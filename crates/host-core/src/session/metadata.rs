@@ -55,6 +55,109 @@ impl SessionController {
             .info
             .agent_config_revision = revision;
     }
+
+    /// Reconciles an open Session whose persisted model is no longer configured
+    /// in `host_config.models` by falling back to the Host's 3-level default
+    /// model chain (Agent default -> Host `default_model` -> first configured
+    /// model) and adjusting incompatible `reasoning`/`web_search` settings.
+    ///
+    /// Sessions whose model is still configured, closed Sessions, and Hosts with
+    /// an empty model catalog are never modified.
+    pub(crate) async fn reconcile_missing_model_owned(
+        self: &Arc<Self>,
+        host_config: &crate::HostConfig,
+        agent_defaults: &SessionDefaults,
+    ) {
+        if host_config.models.is_empty() {
+            return;
+        }
+        let Some(fallback) = host_config.resolve_fallback_model(Some(&agent_defaults.model)) else {
+            return;
+        };
+        let planned = {
+            let mut state = self.state.lock().expect("Session mutex poisoned");
+            if state.lifecycle != SessionLifecycle::Open
+                || state.deleting
+                || state.releasing
+                || state.released
+                || state.reclaimed
+                || state.record_work.is_some()
+            {
+                return;
+            }
+            if host_config
+                .models
+                .iter()
+                .any(|m| m.model == state.info.config.model)
+            {
+                return;
+            }
+            let next_reasoning = if fallback
+                .supported_reasoning
+                .contains(&state.info.config.reasoning)
+            {
+                state.info.config.reasoning
+            } else if fallback
+                .supported_reasoning
+                .contains(&agent_defaults.reasoning)
+            {
+                agent_defaults.reasoning
+            } else if fallback
+                .supported_reasoning
+                .contains(&ReasoningPreference::Auto)
+            {
+                ReasoningPreference::Auto
+            } else {
+                fallback
+                    .supported_reasoning
+                    .first()
+                    .copied()
+                    .unwrap_or(ReasoningPreference::Auto)
+            };
+            let next_web_search = if fallback.api == crate::OpenAiModelApi::Responses {
+                state.info.config.web_search
+            } else {
+                None
+            };
+            let Some(next_revision) = state.info.config_revision.checked_add(1) else {
+                return;
+            };
+            state.info.config.model = fallback.model.clone();
+            state.info.config.reasoning = next_reasoning;
+            state.info.config.web_search = next_web_search;
+            state.info.config_revision = next_revision;
+            if state
+                .block_reason
+                .as_ref()
+                .is_some_and(|fault| fault.kind() == Some(FaultKind::SessionResourceMissing))
+            {
+                state.block_reason = None;
+            }
+            let persistent =
+                if state.info.mode == StorageMode::Persistent && state.record_base.is_some() {
+                    let candidate = self.record(&state);
+                    Some((self.store_owned(), candidate))
+                } else {
+                    None
+                };
+            self.publish(&mut state);
+            persistent
+        };
+        if let Some((Some(store), candidate)) = planned {
+            let saved = candidate.clone();
+            if disk(FaultKind::SessionHistoryWriteFailed, move || {
+                store.save(&saved)
+            })
+            .await
+            .is_ok()
+            {
+                let mut state = self.state.lock().expect("Session mutex poisoned");
+                if state.info.config_revision == candidate.data.config_revision {
+                    state.record_base = Some(candidate);
+                }
+            }
+        }
+    }
     fn record(&self, state: &SessionState) -> SessionRecord {
         let mut record = state
             .record_base

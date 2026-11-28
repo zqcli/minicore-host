@@ -513,11 +513,35 @@ impl SessionController {
                 cancellation: cancellation.clone(),
                 deadline: options.deadline.map(tokio::time::Instant::into_std),
             };
+            let mut attempt_started_at: Option<tokio::time::Instant> = None;
+            let mut first_token_ms: Option<u64> = None;
             let report = driver
                 .call(request, params, &mut |event| {
+                    use minicore_host_runtime::model::ModelCallEvent;
+                    match &event {
+                        ModelCallEvent::AttemptStarted(_) => {
+                            attempt_started_at = Some(tokio::time::Instant::now());
+                            first_token_ms = None;
+                        }
+                        ModelCallEvent::TextDelta(_) | ModelCallEvent::ReasoningDelta(_) => {
+                            if first_token_ms.is_none()
+                                && let Some(started) = attempt_started_at
+                            {
+                                first_token_ms = Some(
+                                    started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+                                );
+                            }
+                        }
+                        ModelCallEvent::RetryWaiting(_) => {}
+                    }
                     self.observe_model_call(turn_id, request_index, event)
                 })
                 .await;
+            let timing =
+                attempt_started_at.map(|started| minicore_host_runtime::model::ModelTiming {
+                    first_token_ms,
+                    duration_ms: Some(started.elapsed().as_millis().min(u64::MAX as u128) as u64),
+                });
             let source = {
                 let mut state = self.state.lock().expect("Session mutex poisoned");
                 let active = state.active.as_mut().expect("owned Turn");
@@ -608,6 +632,7 @@ impl SessionController {
                 provider_replay: response.provider_replay().cloned(),
                 finish_reason: response.finish_reason(),
                 usage: response.usage().copied().unwrap_or_default(),
+                timing,
             });
             if self.save_history(turn_id, &[item]).await.is_err() {
                 return finish.unwrap_or((TurnOutcome::Failed, None));

@@ -998,3 +998,250 @@ async fn constructors_reject_persisted_source_changes_without_rewriting_identity
     );
     assert_eq!(std::fs::read(&path).unwrap(), before);
 }
+
+#[tokio::test]
+async fn stale_session_model_falls_back_to_default_on_reopen_while_valid_and_closed_sessions_stay_intact()
+ {
+    struct CatalogResources {
+        configured: BTreeSet<ModelRef>,
+        model: Arc<dyn Model>,
+    }
+    impl ResourceResolver for CatalogResources {
+        fn validate(&self, config: &SessionConfig) -> Result<(), Fault> {
+            if self.configured.contains(&config.model) {
+                Ok(())
+            } else {
+                Err(Fault::new(
+                    FaultKind::SessionResourceMissing,
+                    format!("model {} is not configured", config.model),
+                ))
+            }
+        }
+        fn resolve<'a>(&'a self, config: &'a SessionConfig) -> ResourceFuture<'a> {
+            Box::pin(async move {
+                self.validate(config)?;
+                Ok(BoundResources {
+                    execution: ExecutionConfig::new(
+                        self.model.clone(),
+                        RuntimeReasoning::Auto,
+                        ToolSet::default(),
+                        None,
+                        Arc::new(DefaultPromptProvider::new(None)),
+                    )
+                    .unwrap(),
+                    options: ExecutionOptions::default(),
+                })
+            })
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let cfg_dir = root.path().join("config");
+    let data_dir = root.path().join("data");
+    std::fs::create_dir_all(cfg_dir.join("roles")).unwrap();
+    std::fs::create_dir_all(cfg_dir.join("agents")).unwrap();
+    std::fs::write(
+        cfg_dir.join("roles/coding.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "Coding",
+            "description": "Test role",
+            "instructions": "test"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let write_files =
+        |default_model: Option<&str>, models: &[(&str, &str, &[&str])], agent_model: &str| {
+            let model_entries: Vec<_> = models
+                .iter()
+                .map(|(name, provider, reasoning)| {
+                    json!({
+                        "name": name,
+                        "provider": provider,
+                        "model": name,
+                        "context_window": 128000,
+                        "reasoning": reasoning,
+                        "supports_tools": true
+                    })
+                })
+                .collect();
+            let mut host_json = json!({
+                "name": "Fallback Host",
+                "providers": {
+                    "resp": {
+                        "baseurl": "https://example.invalid/v1",
+                        "api": "responses",
+                        "api_key": "$TEST_KEY"
+                    },
+                    "chat": {
+                        "baseurl": "https://example.invalid/v1",
+                        "api": "chat_completions",
+                        "api_key": "$TEST_KEY"
+                    }
+                },
+                "models": model_entries,
+                "tools": [],
+                "workspace_roots": [],
+                "network": { "listen": null, "access_key_env": null },
+                "logging": { "level": "info", "output": { "kind": "stderr" } }
+            });
+            if let Some(dm) = default_model {
+                host_json["default_model"] = json!(dm);
+            }
+            std::fs::write(
+                cfg_dir.join("host.json"),
+                serde_json::to_string_pretty(&host_json).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                cfg_dir.join("agents/main.json"),
+                serde_json::to_string_pretty(&json!({
+                    "key": "main",
+                    "name": "Main",
+                    "role": "coding",
+                    "session_defaults": SessionDefaults {
+                        model: agent_model.parse().unwrap(),
+                        ..SessionDefaults::default()
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        };
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let open_host = |calls: Arc<AtomicUsize>| {
+        let data = data_dir.clone();
+        let cfg = cfg_dir.clone();
+        async move {
+            Host::open_directory_configured(&data, &cfg, move |host_config| async move {
+                let configured: BTreeSet<ModelRef> =
+                    host_config.models.iter().map(|m| m.model.clone()).collect();
+                let model: Arc<dyn Model> = Arc::new(FixtureModel {
+                    descriptor: ModelDescriptor::new(
+                        "chat/new-default".parse().unwrap(),
+                        128_000,
+                        BTreeSet::from([RuntimeReasoning::Auto, RuntimeReasoning::High]),
+                        true,
+                    )
+                    .unwrap(),
+                    calls,
+                });
+                let resources: Arc<dyn ResourceResolver> =
+                    Arc::new(CatalogResources { configured, model });
+                PreparedHostConfiguration::new(host_config, resources, vec![], None)
+            })
+            .await
+            .unwrap()
+        }
+    };
+
+    // Phase 1: old-model + kept-model both exist.
+    write_files(
+        Some("resp/old-model"),
+        &[
+            ("resp/old-model", "resp", &["auto", "ultra"]),
+            ("resp/kept-model", "resp", &["auto", "high"]),
+        ],
+        "resp/old-model",
+    );
+    let host = open_host(calls.clone()).await;
+    let conn = host.connect().unwrap();
+    let caller = conn.caller();
+    let agent = target(&host, &caller, "main");
+    let stale_open = SessionRef {
+        agent_id: agent.agent_id.clone(),
+        session_id: host
+            .agent_info(&caller, &agent)
+            .unwrap()
+            .default_session_id
+            .unwrap(),
+    };
+    commit_session_config(
+        &host,
+        &caller,
+        &stale_open,
+        0,
+        &SessionConfigPatch {
+            reasoning: Some(ReasoningPreference::Ultra),
+            web_search: Some(WebSearchMode::Live),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let kept_open = SessionRef {
+        agent_id: agent.agent_id.clone(),
+        session_id: host
+            .create_session_async(
+                &caller,
+                SessionCreate {
+                    operation_id: operation(),
+                    target: agent.clone(),
+                    mode: None,
+                    overrides: Some(SessionOverrides(SessionConfigPatch {
+                        model: Some("resp/kept-model".parse().unwrap()),
+                        ..Default::default()
+                    })),
+                    initial_message: None,
+                },
+            )
+            .await
+            .unwrap()
+            .session_id
+            .unwrap(),
+    };
+    let closed_stale = SessionRef {
+        agent_id: agent.agent_id.clone(),
+        session_id: host
+            .create_session_async(
+                &caller,
+                SessionCreate {
+                    operation_id: operation(),
+                    target: agent.clone(),
+                    mode: None,
+                    overrides: None,
+                    initial_message: None,
+                },
+            )
+            .await
+            .unwrap()
+            .session_id
+            .unwrap(),
+    };
+    host.close_session(&caller, &closed_stale).unwrap();
+    stop(&host, &caller).await;
+    drop(conn);
+    drop(host);
+
+    // Phase 2: rename resp/old-model -> chat/new-default; keep resp/kept-model.
+    write_files(
+        Some("chat/new-default"),
+        &[
+            ("resp/kept-model", "resp", &["auto", "high"]),
+            ("chat/new-default", "chat", &["auto", "high"]),
+        ],
+        "chat/new-default",
+    );
+    let host = open_host(calls.clone()).await;
+    let conn = host.connect().unwrap();
+    let caller = conn.caller();
+
+    // Stale open session automatically fell back to chat/new-default, downgraded
+    // unsupported Ultra reasoning -> Auto, and cleared web_search for ChatCompletions.
+    let stale_info = host.session_info(&caller, &stale_open).unwrap();
+    assert_eq!(stale_info.config.model.as_str(), "chat/new-default");
+    assert_eq!(stale_info.config.reasoning, ReasoningPreference::Auto);
+    assert_eq!(stale_info.config.web_search, None);
+
+    // Valid open session kept its original model untouched.
+    let kept_info = host.session_info(&caller, &kept_open).unwrap();
+    assert_eq!(kept_info.config.model.as_str(), "resp/kept-model");
+
+    // Closed historical session was NOT rewritten.
+    let closed_info = host.session_info(&caller, &closed_stale).unwrap();
+    assert_eq!(closed_info.config.model.as_str(), "resp/old-model");
+
+    stop(&host, &caller).await;
+}

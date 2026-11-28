@@ -170,6 +170,7 @@ impl Resources {
             name: "Real configured Host".into(),
             instructions: "Resource query acceptance framework".into(),
             // Deliberately reverse the two complete, same-leaf references.
+            default_model: None,
             models: ["provider-b/chat", MODEL]
                 .into_iter()
                 .map(|name| OpenAiModelSettings {

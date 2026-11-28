@@ -3,7 +3,8 @@ use super::{SessionClient, connection::Connection};
 use crate::{diagnostics::Correlation, operations::*};
 use minicore_host_core::{
     AgentDetails, AgentListPage, AgentListRequest, AgentSummary, HostConfigSnapshot, HostInfo,
-    ModelDescription, SessionListPage, SessionListRequest, SessionSummary,
+    ModelDescription, SessionListPage, SessionListRequest, SessionSummary, UsageQueryRequest,
+    UsageQueryResult,
 };
 use minicore_host_protocol::*;
 use minicore_host_runtime::tools::ToolSpec;
@@ -49,6 +50,15 @@ impl HostClient {
     /// List configured models by their full reference in lexical order.
     pub async fn models(&self, options: CallOptions) -> Result<Vec<ModelDescription>, CallError> {
         self.call(ListModels(Empty {}), options, |_| Correlation::default())
+            .await
+    }
+    /// Query cross-session token, rate, model, key-profile and daily usage facts.
+    pub async fn usage_query(
+        &self,
+        request: UsageQueryRequest,
+        options: CallOptions,
+    ) -> Result<UsageQueryResult, CallError> {
+        self.call(QueryUsage(request), options, |_| Correlation::default())
             .await
     }
     pub async fn workspace_roots(&self, options: CallOptions) -> Result<DirectoryRoots, CallError> {

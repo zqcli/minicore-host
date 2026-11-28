@@ -87,6 +87,10 @@ fn valid_calls() -> Vec<Value> {
         json!({"action":"send","target":{"kind":"session","agent_id":id(),"session_id":id()},"text":"work","delegate":true,"allow_delegation":false}),
         json!({"action":"inspect"}),
         json!({"action":"inspect","include_config":true,"include_output":true,"history_page":{"limit":2}}),
+        json!({"action":"inspect","target":{"kind":"children"}}),
+        json!({"action":"send","target":{"kind":"parent"},"text":"progress update"}),
+        json!({"action":"wait","mode":"all","timeout_ms":5000}),
+        json!({"action":"wait","mode":"any","targets":[session()],"timeout_ms":5000}),
     ]
 }
 #[test]

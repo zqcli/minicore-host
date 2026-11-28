@@ -12,10 +12,10 @@ pub fn agent_tool_spec() -> ToolSpec {
             "Explicit resource:session may omit text to create an empty Session. resource:agent requires name and mode, copying your Agent unless from_agent_id selects another. ",
             "Only a root Session can set allow_delegation:true on a new create with text or send with delegate:true. Tell the recipient about this grant in the task text. It shares max_children active direct slots across create and send (default 2); pending starts count until released. Grants are not inherited or retained for later delegations. ",
             "Same-Agent children inherit your model, reasoning, approval policy and workspace. Overrides belong in settings (model, reasoning, instructions, role, tools, workspace, execution); choose model IDs from available_models in session context. ",
-            "For ordinary communication, send to the exact agent_id/session_id with kind:session and omit delegate (false). Use kind:agent_default only to address an Agent's default Session. Set delegate:true to enroll an existing exact Session into delegated work. A delegated child without a grant can still communicate and append to active relations in its scope, but cannot start new delegated work. Do not supply grant fields on an append. ",
+            "For ordinary communication, send to the exact agent_id/session_id with kind:session and omit delegate (false). Delegated children should use kind:parent to report progress or ask questions to their direct parent; delegated children cannot send via kind:agent_default or outside their delegation scope. Use kind:agent_default only from non-delegated Sessions to address an Agent's default Session. Set delegate:true to enroll an existing exact Session into delegated work. A delegated child without a grant can still communicate and append to active relations in its scope, but cannot start new delegated work. Do not supply grant fields on an append. ",
             "send defaults to mode:steer: next step when busy, new Turn when idle. Explicit mode:follow_up queues for the next Turn, including delegated sends; it cannot answer a wait in the current Turn, so use steer for active coordination. Creation with text and delegated sends return acceptance, not completion. Final results automatically go only to the direct delegator. Ordinary messages need an explicit send reply; do not duplicate the automatic final handoff. ",
-            "inspect without target shows your current Session; config and output default to false. Explicit targets remain available. Session include_output:true returns a bounded latest history tail unless history_page is set. ",
-            "wait waits for consumable input in your Session, not a specific task, without consuming it. It returns immediately on input_available and defaults to 60000ms; prefer the default over short polling."
+            "inspect without target shows your current Session; config and output default to false. Use target:{kind:children} to inspect a compact status summary of all active and recently settled children in your scope in one call. Released memory children return a closed terminal receipt rather than an error. Explicit targets remain available; Session include_output:true returns a bounded latest history tail unless history_page is set. ",
+            "wait blocks without consuming input; user steer always wakes it immediately. With no targets (mode:any) it wakes on consumable input; pass mode:all and/or targets to wait for delegated children to settle and receive a compact children summary on wake. Defaults to 60000ms; prefer wait over inspect polling."
         ),
         schema()).expect("static agent tool declaration is valid")
     });
@@ -110,7 +110,7 @@ fn schema() -> Value {
         required.extend_from_slice(fields);
         object(Value::Object(properties), &required)
     };
-    let message_target = json!({"oneOf":[target("agent_default", &["host_id","agent_id"]),target("session", &["agent_id","session_id"])]});
+    let message_target = json!({"oneOf":[target("parent", &[]),target("agent_default", &["host_id","agent_id"]),target("session", &["agent_id","session_id"])]});
     let create_task =
         json!({"required":["text"],"properties":{"text":{"type":"string","pattern":"\\S"}}});
     let delegate_true = json!({"required":["delegate"],"properties":{"delegate":{"const":true}}});
@@ -141,7 +141,11 @@ fn schema() -> Value {
         ),
         branch(
             "wait",
-            json!({"timeout_ms":{"type":"integer","minimum":0}}),
+            json!({
+                "timeout_ms":{"type":"integer","minimum":0},
+                "targets":{"type":"array","minItems":1,"items":reference("session_ref")},
+                "mode":{"enum":["any","all"],"default":"any"}
+            }),
             &[],
         ),
         branch(
@@ -198,6 +202,7 @@ fn schema() -> Value {
             true,
         ),
         ("receipt", vec!["host_id", "operation_id"], false, false),
+        ("children", vec![], false, false),
     ] {
         let mut properties = json!({"target":target(kind, &fields)});
         properties["include_config"] = if config {

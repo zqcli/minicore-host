@@ -1,8 +1,16 @@
 # JSON configuration directories
 
-Host 0.13.2 uses one explicit configuration directory. Files are UTF-8 standard
+Host 0.13.5 uses one explicit configuration directory. Files are UTF-8 standard
 JSON: no TOML, comments, legacy-file fallback or automatic migration. Runtime
 persistence stays in the separate data root.
+
+Optional `default_model` in `host.json` names a configured model in `models`.
+When an open persisted Session references a model that was removed or renamed
+out of `host.json`, Host falls back on startup or reload using the 3-level
+chain: the owning Agent's `session_defaults.model` → `host.json.default_model`
+→ the first configured model in `models` (adjusting incompatible `reasoning`
+and `web_search` settings). Sessions whose model is still configured and closed
+Sessions are never rewritten.
 
 ## Files and owners
 

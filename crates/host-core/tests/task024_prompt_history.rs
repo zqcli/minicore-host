@@ -100,6 +100,7 @@ fn assistant(loop_id: LoopId, content: Vec<AssistantPart>) -> HistoryItem {
         ),
         finish_reason: ModelFinishReason::ToolCalls,
         usage: Usage::default(),
+        timing: None,
     })
 }
 fn result(loop_id: LoopId, id: &str) -> HistoryItem {

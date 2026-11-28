@@ -595,6 +595,7 @@ fn seed(path: &Path, pairs: usize, automatic: bool) -> (SessionRef, PathBuf) {
                 provider_replay: None,
                 finish_reason: ModelFinishReason::Stop,
                 usage: Usage::from_optional(Some(200 + index as u64), None, None),
+                timing: None,
             }),
         });
         entries.push(HistoryEntry::TurnFinished {

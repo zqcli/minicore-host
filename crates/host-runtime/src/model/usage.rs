@@ -93,3 +93,15 @@ impl Usage {
         total.checked_add(reasoning)
     }
 }
+
+/// Wall-clock latency facts for the winning model attempt.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelTiming {
+    /// Milliseconds from final attempt start until the first streamed output delta.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_token_ms: Option<u64>,
+    /// Total milliseconds from final attempt start until response completion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+}

@@ -1549,6 +1549,7 @@ turn.cancel 先核对指定执行，仅成功认领取消时才执行附带的�
 | --- | --- | --- |
 | model.list | Q | 查询用户已配置、当前 Host 可提供的模型选项与必要描述 |
 | tool.list | Q | 查询现有已注册工具，必要时按 Agent／Session 的配置查看启用集合 |
+| usage.query | Q | 查询跨会话 Token、速率、模型、Key 环境变量配置与按天/按小时活跃用量统计（增量索引 + 临时内存子任务账本，绝不暴露密钥明文） |
 | session.history.read | Q | 按范围读取活动或已保存历史 |
 | session.context | Q | 上下文用量、压缩与相关执行信息 |
 | session.compact | C | 以 operation_id 关联本次手动压缩，空闲时直接开始；已有活动 Turn、启动或压缩工作时返回忙碌，不进入消息队列 |

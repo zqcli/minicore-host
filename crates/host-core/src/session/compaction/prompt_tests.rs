@@ -27,6 +27,7 @@ fn exchange() -> Vec<HistoryItem> {
         provider_replay: None,
         finish_reason: ModelFinishReason::ToolCalls,
         usage: Usage::default(),
+        timing: None,
     })];
     // Results need not arrive in call order. Every terminal outcome counts as
     // a recorded result, including failure and cancellation.

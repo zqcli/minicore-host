@@ -54,13 +54,18 @@ impl AgentTool {
                 .await
                 .map_err(Into::into),
             AgentAction::Send(request) => {
+                let resolved_target = self.scopes.resolve_send_target(
+                    &self.port.source().session,
+                    request.target,
+                    request.delegate,
+                )?;
                 let input = MessageInput {
                     message_id: MessageId::new().map_err(id_fault)?,
                     mode: request.mode,
                     text: request.text,
                     in_reply_to: request.in_reply_to,
                 };
-                let accepted = match request.target {
+                let accepted = match resolved_target {
                     MessageTarget::Session {
                         agent_id,
                         session_id,
@@ -88,7 +93,48 @@ impl AgentTool {
                 };
                 Ok(encoded(accepted)?)
             }
-            AgentAction::Inspect(request) => Ok(self.port.inspect(request).await?),
+            AgentAction::Inspect(request) => {
+                if matches!(request.target, Some(InspectTarget::Children)) {
+                    return Ok(self
+                        .scopes
+                        .children_summary(&self.port.source().session, self.port.as_ref()));
+                }
+                let session_target = match &request.target {
+                    Some(InspectTarget::Session {
+                        agent_id,
+                        session_id,
+                    }) => Some(SessionRef {
+                        agent_id: agent_id.clone(),
+                        session_id: session_id.clone(),
+                    }),
+                    _ => None,
+                };
+                match self.port.inspect(request).await {
+                    Ok(value) => Ok(value),
+                    Err(fault)
+                        if matches!(
+                            fault.kind(),
+                            Some(FaultKind::AgentSessionNotFound | FaultKind::HostAgentNotFound)
+                        ) =>
+                    {
+                        if let Some(target) = session_target
+                            && let Some(settled) = self
+                                .scopes
+                                .settled_member(&self.port.source().session, &target)
+                        {
+                            return Ok(json!({
+                                "host_id": self.port.source().host_id,
+                                "host_incarnation": self.port.source().host_incarnation,
+                                "agent_id": settled.agent_id,
+                                "session_id": settled.session_id,
+                                "data": settled,
+                            }));
+                        }
+                        Err(fault.into())
+                    }
+                    Err(fault) => Err(fault.into()),
+                }
+            }
             AgentAction::Wait(request) => self.wait(request, context).await,
             AgentAction::Update(UpdateAction::Agent { target, changes }) => {
                 let snapshot = self.port.agent_snapshot(&target)?;
@@ -434,14 +480,49 @@ impl AgentTool {
             .checked_add(Duration::from_millis(timeout_ms))
             .ok_or(ToolFailure::Invalid)?;
         let deadline = business_deadline.min(context.deadline);
-        tokio::select! {
-            biased;
-            _=context.cancellation.cancelled()=>Err(ToolFailure::Cancelled),
-            _=tokio::time::sleep_until(deadline.into())=>{
-                if business_deadline <= context.deadline { Ok(json!({"status":"timed_out"})) }
-                else { Err(ToolFailure::TimedOut) }
-            },
-            result=self.port.wait_input()=>{result?;Ok(json!({"status":"input_available"}))}
+        let watch_children = request.targets.is_some() || request.mode == WaitMode::All;
+        let caller = self.port.source().session.clone();
+        if !watch_children {
+            tokio::select! {
+                biased;
+                _ = context.cancellation.cancelled() => Err(ToolFailure::Cancelled),
+                _ = tokio::time::sleep_until(deadline.into()) => {
+                    if business_deadline <= context.deadline { Ok(json!({"status":"timed_out"})) }
+                    else { Err(ToolFailure::TimedOut) }
+                },
+                result = self.port.wait_input() => { result?; Ok(json!({"status":"input_available"})) }
+            }
+        } else {
+            let targets = request.targets.as_deref();
+            let mode = request.mode;
+            tokio::select! {
+                biased;
+                _ = context.cancellation.cancelled() => Err(ToolFailure::Cancelled),
+                // User steer input ALWAYS wakes wait immediately, even in WaitMode::All.
+                result = self.port.wait_input() => {
+                    result?;
+                    Ok(json!({
+                        "status": "input_available",
+                        "children": self.scopes.children_summary(&caller, self.port.as_ref()),
+                    }))
+                }
+                status = self.scopes.wait_children(&caller, targets, mode) => {
+                    Ok(json!({
+                        "status": status,
+                        "children": self.scopes.children_summary(&caller, self.port.as_ref()),
+                    }))
+                }
+                _ = tokio::time::sleep_until(deadline.into()) => {
+                    if business_deadline <= context.deadline {
+                        Ok(json!({
+                            "status": "timed_out",
+                            "children": self.scopes.children_summary(&caller, self.port.as_ref()),
+                        }))
+                    } else {
+                        Err(ToolFailure::TimedOut)
+                    }
+                }
+            }
         }
     }
 }

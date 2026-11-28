@@ -662,6 +662,7 @@ async fn cold_pages_keep_public_positions_and_input_provenance_across_noncontent
                 provider_replay: None,
                 finish_reason: ModelFinishReason::Stop,
                 usage: Usage::default(),
+                timing: None,
             }),
         },
         HistoryEntry::Partial {

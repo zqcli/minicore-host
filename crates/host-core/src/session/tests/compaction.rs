@@ -207,6 +207,7 @@ fn seed_entries(pairs: usize) -> Vec<HistoryEntry> {
                 provider_replay: None,
                 finish_reason: ModelFinishReason::Stop,
                 usage: Usage::default(),
+                timing: None,
             }),
         });
         entries.push(HistoryEntry::TurnFinished {

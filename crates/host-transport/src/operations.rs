@@ -4,7 +4,7 @@ use minicore_host_core::{
     HostInfo, InteractionAnswerData, MessageSnapshot, ModelDescription, ModelTextSnapshot,
     SessionContextSnapshot, SessionHistorySnapshot, SessionInfo, SessionListPage,
     SessionListRequest, SessionSnapshot, ToolCallSnapshot, ToolTextSnapshot, TurnDetailsSnapshot,
-    TurnListSnapshot, TurnResultSnapshot, WorkspaceSnapshot,
+    TurnListSnapshot, TurnResultSnapshot, UsageQueryRequest, UsageQueryResult, WorkspaceSnapshot,
 };
 use minicore_host_protocol::*;
 use minicore_host_runtime::tools::ToolSpec;
@@ -228,6 +228,7 @@ operations! {
     GetConfig, HostConfigGet, Empty => HostConfigSnapshot, |h, c, _p| { h.config_get(&c) };
     Reload, HostReload, HostReloadRequest => HostReloadReceipt, |h, c, p| { h.reload(&c, p) };
     ListModels, ModelList, Empty => Vec<ModelDescription>, |h, c, _p| { h.model_list(&c) };
+    QueryUsage, UsageQuery, UsageQueryRequest => UsageQueryResult, |h, c, p| { h.usage_query(&c, p).await };
     WorkspaceRoots, WorkspaceRoots, Empty => DirectoryRoots, |h, c, _p| { h.workspace_roots(&c) };
     WorkspaceList, WorkspaceList, DirectoryListRequest => DirectoryListResult, |h, c, p| { h.workspace_list(&c, p).await };
     WorkspaceMkdir, WorkspaceMkdir, DirectoryMkdirRequest => DirectoryMkdirReceipt, |h, c, p| { h.workspace_mkdir(&c, p).await };

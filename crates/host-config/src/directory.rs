@@ -3,7 +3,7 @@ use crate::{
     HostConfig, LogSettings, NetworkSettings, invalid,
     provider_file::{self, ModelFile, ProviderFile},
 };
-use minicore_host_protocol::{AgentConfig, Fault, Role, SessionDefaults, ToolBinding};
+use minicore_host_protocol::{AgentConfig, Fault, ModelRef, Role, SessionDefaults, ToolBinding};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -42,6 +42,8 @@ pub(crate) struct HostFile {
         skip_serializing_if = "Option::is_none"
     )]
     pub(crate) instructions_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) default_model: Option<ModelRef>,
     #[serde(default)]
     pub(crate) providers: BTreeMap<String, ProviderFile>,
     pub(crate) models: Vec<ModelFile>,
@@ -155,6 +157,7 @@ pub fn load_config_directory(root: impl AsRef<Path>) -> Result<LoadedConfigurati
             file.instructions,
             file.instructions_file,
         )?,
+        default_model: file.default_model,
         models,
         inline_model_keys,
         tools: file.tools,

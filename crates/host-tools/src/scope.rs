@@ -1,7 +1,8 @@
 use crate::{action::DelegationGrant, *};
 use minicore_host_protocol::*;
 use serde::Serialize;
-use std::time::Instant;
+use std::collections::VecDeque;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use std::{
     collections::HashMap,
     num::NonZeroUsize,
@@ -12,6 +13,39 @@ use std::{
 };
 use tokio::sync::{Notify, OnceCell};
 use tokio_util::sync::CancellationToken;
+
+/// Root-scope active delegation ceiling preventing runaway multi-level fan-out.
+pub const MAX_SCOPE_ACTIVE_CHILDREN: usize = 12;
+const MAX_SETTLED_RECEIPTS: usize = 128;
+const MAX_RESULT_PREVIEW_CHARS: usize = 400;
+
+fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// Lightweight terminal receipt retained per root scope for released memory
+/// (or closed) delegated children so later `inspect` calls return factual
+/// closure state instead of `AGENT_SESSION_NOT_FOUND`.
+#[derive(Clone, Debug, Serialize)]
+pub struct SettledMember {
+    pub agent_id: AgentId,
+    pub session_id: SessionId,
+    pub parent_session_id: SessionId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub depth: usize,
+    pub temporary: bool,
+    pub ephemeral_released: bool,
+    pub lifecycle: &'static str,
+    pub outcome: String,
+    pub started_at_ms: i64,
+    pub finished_at_ms: i64,
+    pub delivered: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result_preview: Option<String>,
+}
 
 /// One adapter instance belongs to one Host incarnation. Only active scope
 /// membership and pending handoffs live here, not a Host task/result table.
@@ -41,6 +75,8 @@ struct Scope {
     closing: CancellationToken,
     permit: OnceCell<Arc<dyn ScopePort>>,
     members: Mutex<HashMap<SessionRef, Arc<Member>>>,
+    settled: Mutex<VecDeque<SettledMember>>,
+    state_changed: Notify,
     cleanup_gate: tokio::sync::Mutex<()>,
     cleanup_done: AtomicBool,
 }
@@ -48,6 +84,8 @@ struct Member {
     registration: DelegationRegistration,
     // Used only to preserve descendant-first cleanup, not as an admission limit.
     depth: usize,
+    started_at: Instant,
+    started_at_ms: i64,
     child_quota: Option<Arc<ChildQuota>>,
     scope: Weak<Scope>,
     permit: OnceCell<Arc<dyn DelegationPort>>,
@@ -206,6 +244,8 @@ impl ScopeManager {
                     closing: CancellationToken::new(),
                     permit: OnceCell::new(),
                     members: Mutex::new(HashMap::new()),
+                    settled: Mutex::new(VecDeque::new()),
+                    state_changed: Notify::new(),
                     cleanup_gate: tokio::sync::Mutex::new(()),
                     cleanup_done: AtomicBool::new(false),
                 });
@@ -341,6 +381,14 @@ impl ScopeManager {
                     Arc::clone(members.get(&target).expect("registered member"))
                 } else {
                     let mut members = scope.members.lock().expect("scope members poisoned");
+                    if members.len() >= MAX_SCOPE_ACTIVE_CHILDREN {
+                        return Err(Fault::new(
+                            FaultKind::SessionBusy,
+                            format!(
+                                "root delegation scope active child limit ({MAX_SCOPE_ACTIVE_CHILDREN}) reached"
+                            ),
+                        ));
+                    }
                     let parent = members.get(&source.session);
                     if parent.is_none() && source.session != scope.root {
                         return Err(Fault::new(
@@ -368,6 +416,8 @@ impl ScopeManager {
                             name: start.name,
                         },
                         depth: parent.map_or(1, |parent| parent.depth + 1),
+                        started_at: Instant::now(),
+                        started_at_ms: now_unix_ms(),
                         child_quota: match start.grant {
                             Some(DelegationGrant::Allowed(limit)) => Some(Arc::new(ChildQuota {
                                 limit,
@@ -392,6 +442,7 @@ impl ScopeManager {
                             _parent_slot: slot,
                         },
                     );
+                    scope.state_changed.notify_waiters();
                     member
                 }
             }
@@ -497,6 +548,236 @@ impl ScopeManager {
         })
     }
 
+    /// Resolves and enforces delegation-scope send routing (`H7`):
+    /// - Delegated children may use `kind:parent` to target their exact direct parent.
+    /// - Delegated children cannot send via `kind:agent_default` or outside their scope.
+    pub(crate) fn resolve_send_target(
+        &self,
+        caller: &SessionRef,
+        target: SendTarget,
+        delegate: bool,
+    ) -> Result<MessageTarget, Fault> {
+        let registry = self.state.lock().expect("scope registry poisoned");
+        let caller_scope = registry.member_scope(caller);
+        if let Some(scope) = caller_scope {
+            match target {
+                SendTarget::Parent => {
+                    let members = scope.members.lock().expect("scope members poisoned");
+                    let parent = members
+                        .get(caller)
+                        .map(|m| m.registration.parent.clone())
+                        .ok_or_else(|| {
+                            Fault::new(
+                                FaultKind::SessionOwnershipMismatch,
+                                "caller no longer belongs to this delegation scope",
+                            )
+                        })?;
+                    Ok(MessageTarget::Session {
+                        agent_id: parent.agent_id,
+                        session_id: parent.session_id,
+                    })
+                }
+                SendTarget::AgentDefault { .. } => Err(Fault::new(
+                    FaultKind::SessionOwnershipMismatch,
+                    "delegated sessions cannot send to agent_default; use kind:parent or an exact session within the delegation scope",
+                )),
+                SendTarget::Session {
+                    agent_id,
+                    session_id,
+                } => {
+                    let dest = SessionRef {
+                        agent_id: agent_id.clone(),
+                        session_id: session_id.clone(),
+                    };
+                    if !delegate {
+                        let in_scope = dest == scope.root
+                            || scope
+                                .members
+                                .lock()
+                                .expect("scope members poisoned")
+                                .contains_key(&dest);
+                        if !in_scope {
+                            return Err(Fault::new(
+                                FaultKind::SessionOwnershipMismatch,
+                                "delegated sessions cannot send outside their delegation scope; use kind:parent or a session within this scope",
+                            ));
+                        }
+                    }
+                    Ok(MessageTarget::Session {
+                        agent_id,
+                        session_id,
+                    })
+                }
+            }
+        } else {
+            match target {
+                SendTarget::Parent => Err(invalid(
+                    "kind:parent is only valid inside a delegated child session",
+                )),
+                SendTarget::AgentDefault { host_id, agent_id } => {
+                    Ok(MessageTarget::AgentDefault { host_id, agent_id })
+                }
+                SendTarget::Session {
+                    agent_id,
+                    session_id,
+                } => Ok(MessageTarget::Session {
+                    agent_id,
+                    session_id,
+                }),
+            }
+        }
+    }
+
+    /// Looks up a settled (e.g. released memory) child receipt in the caller's scope (`H2`).
+    pub(crate) fn settled_member(
+        &self,
+        caller: &SessionRef,
+        target: &SessionRef,
+    ) -> Option<SettledMember> {
+        let scope = {
+            let registry = self.state.lock().expect("scope registry poisoned");
+            registry
+                .member_scope(caller)
+                .or_else(|| registry.roots.get(caller).cloned())?
+        };
+        let settled = scope.settled.lock().expect("scope settled poisoned");
+        settled
+            .iter()
+            .rev()
+            .find(|item| item.agent_id == target.agent_id && item.session_id == target.session_id)
+            .cloned()
+    }
+
+    /// Compact batch overview of all active and recently settled delegated children
+    /// in the caller's scope (`H3`), without reading any session history bodies.
+    pub(crate) fn children_summary(
+        &self,
+        caller: &SessionRef,
+        port: &dyn TurnPort,
+    ) -> serde_json::Value {
+        let scope = {
+            let registry = self.state.lock().expect("scope registry poisoned");
+            registry
+                .member_scope(caller)
+                .or_else(|| registry.roots.get(caller).cloned())
+        };
+        let Some(scope) = scope else {
+            return serde_json::json!({
+                "scope_root": caller,
+                "active_count": 0,
+                "settled_count": 0,
+                "active": [],
+                "settled": [],
+            });
+        };
+        let active_members: Vec<Arc<Member>> = {
+            let mut list: Vec<_> = scope
+                .members
+                .lock()
+                .expect("scope members poisoned")
+                .values()
+                .cloned()
+                .collect();
+            list.sort_by_key(|m| (m.depth, m.started_at_ms));
+            list
+        };
+        let active: Vec<serde_json::Value> = active_members
+            .iter()
+            .map(|member| {
+                let child = &member.registration.child;
+                let title = port
+                    .session_snapshot(child)
+                    .ok()
+                    .and_then(|snap| snap.title);
+                serde_json::json!({
+                    "agent_id": child.agent_id,
+                    "session_id": child.session_id,
+                    "parent_session_id": member.registration.parent.session_id,
+                    "name": member.registration.name.as_deref().or(title.as_deref()),
+                    "depth": member.depth,
+                    "temporary": member.registration.temporary,
+                    "state": if member.finishing.load(Ordering::Acquire) {
+                        "finishing"
+                    } else if member.accepted.load(Ordering::Acquire) {
+                        "running"
+                    } else {
+                        "starting"
+                    },
+                    "elapsed_ms": member.started_at.elapsed().as_millis() as u64,
+                })
+            })
+            .collect();
+        let settled: Vec<SettledMember> = scope
+            .settled
+            .lock()
+            .expect("scope settled poisoned")
+            .iter()
+            .cloned()
+            .collect();
+        serde_json::json!({
+            "scope_root": scope.root,
+            "active_count": active.len(),
+            "settled_count": settled.len(),
+            "active": active,
+            "settled": settled,
+        })
+    }
+
+    /// Waits for watched delegated children in the caller's scope (`H10`).
+    /// Returns `None` if the caller has no scope (nothing to wait on).
+    pub(crate) async fn wait_children(
+        &self,
+        caller: &SessionRef,
+        targets: Option<&[SessionRef]>,
+        mode: WaitMode,
+    ) -> &'static str {
+        let scope = {
+            let registry = self.state.lock().expect("scope registry poisoned");
+            registry
+                .member_scope(caller)
+                .or_else(|| registry.roots.get(caller).cloned())
+        };
+        let Some(scope) = scope else {
+            return "all_settled";
+        };
+        // Snapshot the initial settled count so WaitMode::Any wakes on the next transition
+        // (or immediately if explicit targets are already settled).
+        let initial_settled_count = scope.settled.lock().expect("scope settled poisoned").len();
+        loop {
+            let notified = scope.state_changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let done_status = {
+                let members = scope.members.lock().expect("scope members poisoned");
+                let settled = scope.settled.lock().expect("scope settled poisoned");
+                match targets {
+                    Some(list) => {
+                        let any_settled = list.iter().any(|t| !members.contains_key(t));
+                        let all_settled = list.iter().all(|t| !members.contains_key(t));
+                        match mode {
+                            WaitMode::All if all_settled => Some("all_settled"),
+                            WaitMode::Any if any_settled => Some("child_settled"),
+                            _ => None,
+                        }
+                    }
+                    None => match mode {
+                        WaitMode::All if members.is_empty() => Some("all_settled"),
+                        WaitMode::Any if settled.len() > initial_settled_count => {
+                            Some("child_settled")
+                        }
+                        WaitMode::Any if members.is_empty() => Some("all_settled"),
+                        _ => None,
+                    },
+                }
+            };
+            if let Some(status) = done_status {
+                return status;
+            }
+            notified.await;
+        }
+    }
+
     fn remove_root(&self, scope: &Arc<Scope>) {
         let mut registry = self.state.lock().expect("scope registry poisoned");
         if registry
@@ -519,6 +800,7 @@ impl ScopeManager {
         {
             members.remove(&member.registration.child);
             registry.members.remove(&member.registration.child);
+            scope.state_changed.notify_waiters();
         }
     }
 }
@@ -529,6 +811,17 @@ impl Scope {
         } else {
             Ok(())
         }
+    }
+    fn record_settled(&self, receipt: SettledMember) {
+        let mut settled = self.settled.lock().expect("scope settled poisoned");
+        settled.retain(|item| {
+            !(item.agent_id == receipt.agent_id && item.session_id == receipt.session_id)
+        });
+        if settled.len() >= MAX_SETTLED_RECEIPTS {
+            settled.pop_front();
+        }
+        settled.push_back(receipt);
+        self.state_changed.notify_waiters();
     }
 }
 impl ScopeHooks for Scope {
@@ -647,6 +940,7 @@ impl Member {
         Ok(())
     }
     async fn complete(self: Arc<Self>, completion: DelegationCompletion) {
+        let mut delivered = false;
         let outcome = async {
             let permit = self
                 .permit
@@ -669,7 +963,10 @@ impl Member {
                     in_reply_to: Some(self.registration.task_message_id.clone()),
                 };
                 match permit.notify(message).await {
-                    Ok(receipt) => DelegationDisposition::Notified(receipt),
+                    Ok(receipt) => {
+                        delivered = true;
+                        DelegationDisposition::Notified(receipt)
+                    }
                     Err(error) => DelegationDisposition::NotificationFailed(error),
                 }
             };
@@ -678,7 +975,66 @@ impl Member {
             permit.release(disposition).await
         }
         .await;
+        if let Some(scope) = self.scope.upgrade() {
+            scope.record_settled(self.settled_receipt(&completion, delivered));
+        }
         self.finish(outcome);
+    }
+
+    fn settled_receipt(&self, completion: &DelegationCompletion, delivered: bool) -> SettledMember {
+        use minicore_host_runtime::{HistoryItem, model::AssistantPart};
+        let outcome = completion
+            .results
+            .last()
+            .and_then(|r| r.info.outcome)
+            .map(|o| match o {
+                TurnOutcome::Completed => "completed",
+                TurnOutcome::Failed => "failed",
+                TurnOutcome::Cancelled => "cancelled",
+            })
+            .unwrap_or("not_executed")
+            .to_owned();
+        let preview = completion.results.last().and_then(|result| {
+            result.history.iter().rev().find_map(|item| match item {
+                HistoryItem::Assistant(response) => {
+                    let text: String = response
+                        .content
+                        .iter()
+                        .filter_map(|part| match part {
+                            AssistantPart::Text(text) => Some(text.as_ref()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let trimmed = text.trim();
+                    (!trimmed.is_empty()).then(|| {
+                        let clipped: String =
+                            trimmed.chars().take(MAX_RESULT_PREVIEW_CHARS).collect();
+                        if trimmed.chars().count() > MAX_RESULT_PREVIEW_CHARS {
+                            format!("{clipped}…")
+                        } else {
+                            clipped
+                        }
+                    })
+                }
+                _ => None,
+            })
+        });
+        SettledMember {
+            agent_id: self.registration.child.agent_id.clone(),
+            session_id: self.registration.child.session_id.clone(),
+            parent_session_id: self.registration.parent.session_id.clone(),
+            name: self.registration.name.clone(),
+            depth: self.depth,
+            temporary: self.registration.temporary,
+            ephemeral_released: self.registration.temporary,
+            lifecycle: "closed",
+            outcome,
+            started_at_ms: self.started_at_ms,
+            finished_at_ms: now_unix_ms(),
+            delivered,
+            result_preview: preview,
+        }
     }
 }
 impl DelegationSink for Sink {

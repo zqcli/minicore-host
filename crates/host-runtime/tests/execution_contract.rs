@@ -152,6 +152,7 @@ fn sample_items(loop_id: LoopId) -> (HistoryItem, HistoryItem, HistoryItem, Hist
         content: vec![AssistantPart::Text("done".into())],
         finish_reason: ModelFinishReason::Stop,
         usage: Usage::new(1, 2, 0),
+        timing: None,
     });
     let tool_result = HistoryItem::ToolResult(ToolResultHistory {
         loop_id,
@@ -384,6 +385,7 @@ fn extended_reasoning_preferences_flow_through_runtime_boundaries() {
             content: vec![AssistantPart::Text("done".into())],
             finish_reason: ModelFinishReason::Stop,
             usage: Usage::new(1, 2, 0),
+            timing: None,
         });
         let history_wire = serde_json::to_value(&history).unwrap();
         assert_eq!(

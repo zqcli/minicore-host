@@ -285,6 +285,7 @@ async fn invalid_next_group_is_rejected_before_finishing_an_oversized_chunk() {
                 provider_replay: None,
                 finish_reason: ModelFinishReason::ToolCalls,
                 usage: Usage::default(),
+                timing: None,
             }),
             HistoryItem::ToolResult(ToolResultHistory {
                 loop_id,

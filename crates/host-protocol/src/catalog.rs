@@ -88,6 +88,7 @@ methods! {
     TurnOutputRead, "turn.output.read", Query, Read;
     ModelList, "model.list", Query, Read;
     ToolList, "tool.list", Query, Read;
+    UsageQuery, "usage.query", Query, Read;
     SessionHistoryRead, "session.history.read", Query, Read;
     SessionContext, "session.context", Query, Read;
     SessionCompact, "session.compact", Command, Operate;

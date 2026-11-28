@@ -361,4 +361,13 @@ impl AgentOwner {
         crate::diagnostics::emit(diagnostic);
         true
     }
+    pub(crate) fn session_handles(&self) -> Vec<Arc<SessionController>> {
+        self.state
+            .lock()
+            .expect("Agent mutex poisoned")
+            .sessions
+            .values()
+            .cloned()
+            .collect()
+    }
 }

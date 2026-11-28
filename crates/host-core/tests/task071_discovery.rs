@@ -116,6 +116,7 @@ async fn actual_host_facilities_and_query_values_do_not_retain_resources() {
     .unwrap();
     let config = HostConfig {
         name: "owner discovery".into(),
+        default_model: None,
         models: vec![OpenAiModelSettings {
             api: minicore_host_core::OpenAiModelApi::ChatCompletions,
             model: "configured/model".parse().unwrap(),

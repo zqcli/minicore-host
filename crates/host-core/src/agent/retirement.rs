@@ -24,6 +24,9 @@ impl AgentOwner {
             if child.storage_mode() != StorageMode::Memory {
                 continue;
             }
+            if let Ok(host) = self.access.host_owned() {
+                host.record_ephemeral_session_usage(&child).await;
+            }
             if child.retire_closed_owned().await.is_ok() {
                 self.remove_retired_session_owned(&child, None);
             }

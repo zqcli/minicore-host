@@ -142,6 +142,7 @@ fn response(turn_id: TurnId, loop_id: LoopId) -> HistoryEntry {
             provider_replay: None,
             finish_reason: ModelFinishReason::Stop,
             usage: Usage::default(),
+            timing: None,
         }),
     }
 }

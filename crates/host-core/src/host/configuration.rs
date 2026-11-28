@@ -181,6 +181,7 @@ impl Host {
             let agents = owner
                 .apply_directory_agents(loaded.agents, existing, &request.operation_id)
                 .await;
+            owner.reconcile_missing_session_models_owned().await;
             let result = if agents.iter().all(AgentConfigurationResult::succeeded) {
                 HostReloadResult::Applied {
                     config_revision: revision,
@@ -238,6 +239,9 @@ impl Host {
             let result = owner
                 .publish_configuration(candidate, expected_revision + 1, store, None, true)
                 .await;
+            if result.is_ok() {
+                owner.reconcile_missing_session_models_owned().await;
+            }
             let _ = sender.send(result);
         });
         receiver.await.map_err(|_| {

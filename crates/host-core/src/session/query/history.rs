@@ -331,6 +331,51 @@ impl HistoryRecordData {
     }
 }
 
+impl SessionController {
+    /// Lightweight metadata snapshot for incremental `usage.query` watermark checks.
+    pub(crate) fn usage_metadata(&self) -> Option<(crate::SessionInfo, bool, Option<usize>)> {
+        let state = self.state.lock().expect("Session mutex poisoned");
+        if state.reclaimed {
+            return None;
+        }
+        let is_delegated = state.delegation.is_some();
+        let in_memory_len = state.readable_history.as_ref().map(Vec::len);
+        Some((state.info.clone(), is_delegated, in_memory_len))
+    }
+
+    /// Reads records starting from `from_position` without loading an unloaded
+    /// persistent session into execution memory.
+    pub(crate) async fn usage_history_delta(
+        &self,
+        from_position: usize,
+    ) -> Option<(crate::SessionInfo, bool, Vec<HistoryRecordData>, usize)> {
+        let (info, is_delegated, in_memory) = {
+            let state = self.state.lock().expect("Session mutex poisoned");
+            if state.reclaimed {
+                return None;
+            }
+            let is_delegated = state.delegation.is_some();
+            let slice = state.readable_history.as_ref().map(|history| {
+                let total = history.len();
+                let start = from_position.min(total);
+                (history[start..].to_vec(), total)
+            });
+            (state.info.clone(), is_delegated, slice)
+        };
+        if let Some((delta, total)) = in_memory {
+            return Some((info, is_delegated, delta, total));
+        }
+        let entries = self.backend.read_cold().await.ok()??;
+        let total = entries.len();
+        let start = from_position.min(total);
+        let delta = entries[start..]
+            .iter()
+            .map(HistoryRecordData::from_record)
+            .collect();
+        Some((info, is_delegated, delta, total))
+    }
+}
+
 fn history_cursor_beyond_tail() -> Fault {
     Fault::new(
         FaultKind::SessionHistoryCursorInvalid,

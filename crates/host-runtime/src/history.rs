@@ -3,7 +3,8 @@ use serde::{Deserialize, Serialize};
 use crate::execution::UserInput;
 use crate::ids::{LoopId, ToolCallId};
 use crate::model::{
-    AssistantPart, ModelFinishReason, ModelRef, ProviderReplay, ReasoningPreference, Usage,
+    AssistantPart, ModelFinishReason, ModelRef, ModelTiming, ProviderReplay, ReasoningPreference,
+    Usage,
 };
 use crate::tools::{ToolName, ToolOutput, ToolResultOutcome};
 use crate::value::Text;
@@ -49,6 +50,8 @@ pub struct AssistantHistory {
     pub provider_replay: Option<ProviderReplay>,
     pub finish_reason: ModelFinishReason,
     pub usage: Usage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing: Option<ModelTiming>,
 }
 
 /// The result of one tool call under its original execution correlation.

@@ -198,6 +198,9 @@ impl Timestamp {
             .map_err(|_| invalid("timestamp is outside the supported range"))?;
         Self::normalized(value)
     }
+    pub fn unix_milliseconds(&self) -> i64 {
+        (self.0.unix_timestamp_nanos() / 1_000_000) as i64
+    }
     fn normalized(value: time::OffsetDateTime) -> Result<Self, ValidationError> {
         value
             .checked_to_offset(time::UtcOffset::UTC)

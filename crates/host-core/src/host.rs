@@ -26,6 +26,7 @@ mod query;
 pub use process::{HostProcessControl, HostProcessSnapshot};
 mod retirement;
 mod shutdown;
+mod usage;
 mod workspace;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, Weak};
@@ -47,6 +48,7 @@ pub struct Host {
     changed: Arc<tokio::sync::Notify>,
     process_changed: tokio::sync::Notify,
     pub(crate) configuration: Arc<ConfigurationOwner>,
+    pub(crate) usage_ledger: Mutex<crate::usage::UsageLedger>,
     logging_health: std::sync::OnceLock<minicore_host_diagnostics::Health>,
     #[cfg(test)]
     directory_gate: Mutex<Option<Arc<directories::tests::DirectoryGate>>>,
@@ -118,6 +120,7 @@ impl Host {
             changed: Arc::new(tokio::sync::Notify::new()),
             process_changed: tokio::sync::Notify::new(),
             configuration,
+            usage_ledger: Mutex::new(crate::usage::UsageLedger::default()),
             logging_health: std::sync::OnceLock::new(),
             #[cfg(test)]
             directory_gate: Mutex::new(None),

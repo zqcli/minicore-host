@@ -433,3 +433,234 @@ async fn dropped_startup_wait_still_cleans_a_created_temporary_session() {
             .any(|event| event == "accept_task")
     );
 }
+
+#[tokio::test]
+async fn f1_delegated_child_uses_parent_target_and_blocks_cross_scope_and_agent_default() {
+    let root = FixtureTurn::new();
+    let scopes = ScopeManager::new();
+    let root_tool = AgentTool::new(root.port(), Arc::clone(&scopes));
+    let created = invoke(
+        &root_tool,
+        json!({"action":"create","name":"worker-1","text":"audit module"}),
+    )
+    .await;
+    let child_ref = SessionRef {
+        agent_id: created["agent_id"].as_str().unwrap().parse().unwrap(),
+        session_id: created["session_id"].as_str().unwrap().parse().unwrap(),
+    };
+    let child_port = root.for_session(child_ref.clone());
+    let child_tool = AgentTool::new(child_port.port(), Arc::clone(&scopes));
+
+    // H7: `kind:parent` resolves directly to the exact parent session.
+    let sent = invoke(
+        &child_tool,
+        json!({"action":"send","target":{"kind":"parent"},"text":"50% done"}),
+    )
+    .await;
+    assert_eq!(sent["agent_id"], root.source.session.agent_id.as_str());
+    assert_eq!(sent["session_id"], root.source.session.session_id.as_str());
+
+    // H7: delegated child is forbidden from sending to `agent_default`.
+    let failed_default = child_tool
+        .execute(
+            ToolInvocation::new(
+                "send-default".parse().unwrap(),
+                "agent".parse().unwrap(),
+                json!({
+                    "action":"send",
+                    "target":{"kind":"agent_default","host_id":root.source.host_id,"agent_id":root.source.session.agent_id},
+                    "text":"misrouted"
+                }),
+            )
+            .unwrap(),
+            context(),
+        )
+        .await
+        .unwrap();
+    let ToolExecutionOutcome::Failed(out) = failed_default else {
+        panic!("delegated child send to agent_default must be rejected");
+    };
+    assert!(
+        out.content().as_str().contains("agent_default"),
+        "{}",
+        out.content().as_str()
+    );
+
+    // H7: delegated child cannot send to an unrelated session outside its scope.
+    let outsider = session();
+    let failed_outside = child_tool
+        .execute(
+            ToolInvocation::new(
+                "send-outside".parse().unwrap(),
+                "agent".parse().unwrap(),
+                json!({
+                    "action":"send",
+                    "target":{"kind":"session","agent_id":outsider.agent_id,"session_id":outsider.session_id},
+                    "text":"cross-scope"
+                }),
+            )
+            .unwrap(),
+            context(),
+        )
+        .await
+        .unwrap();
+    let ToolExecutionOutcome::Failed(out) = failed_outside else {
+        panic!("delegated child cross-scope send must be rejected");
+    };
+    assert!(
+        out.content()
+            .as_str()
+            .contains("outside their delegation scope"),
+        "{}",
+        out.content().as_str()
+    );
+}
+
+#[tokio::test]
+async fn f1_inspect_children_and_released_memory_terminal_receipt() {
+    let root = FixtureTurn::new();
+    let scopes = ScopeManager::new();
+    let root_tool = AgentTool::new(root.port(), Arc::clone(&scopes));
+
+    let created = invoke(
+        &root_tool,
+        json!({"action":"create","name":"fast-worker","text":"check tests"}),
+    )
+    .await;
+    let child_ref = SessionRef {
+        agent_id: created["agent_id"].as_str().unwrap().parse().unwrap(),
+        session_id: created["session_id"].as_str().unwrap().parse().unwrap(),
+    };
+
+    // H3: batch `inspect(target: {kind: "children"})` shows the active child in one call.
+    let active_summary = invoke(
+        &root_tool,
+        json!({"action":"inspect","target":{"kind":"children"}}),
+    )
+    .await;
+    assert_eq!(active_summary["active_count"], 1);
+    assert_eq!(active_summary["active"][0]["name"], "fast-worker");
+    assert_eq!(active_summary["active"][0]["state"], "running");
+
+    // Settle the temporary memory child and simulate Host having released it.
+    let relation = root
+        .state
+        .relations
+        .lock()
+        .unwrap()
+        .get(&child_ref)
+        .cloned()
+        .unwrap();
+    relation
+        .sink
+        .handoff(completion(&relation.registration, TurnOutcome::Completed))
+        .unwrap();
+    released(&root.state, 1).await;
+    root.state.inspect_not_found.store(true, Ordering::Release);
+
+    // H2: inspecting the released memory child returns a semantic closed receipt, not 2202 error.
+    let receipt = invoke(
+        &root_tool,
+        json!({
+            "action":"inspect",
+            "target":{"kind":"session","agent_id":child_ref.agent_id,"session_id":child_ref.session_id}
+        }),
+    )
+    .await;
+    assert_eq!(receipt["data"]["lifecycle"], "closed");
+    assert_eq!(receipt["data"]["ephemeral_released"], true);
+    assert_eq!(receipt["data"]["outcome"], "completed");
+    assert_eq!(receipt["data"]["delivered"], true);
+
+    // H3: `inspect(target: {kind: "children"})` now reports 0 active and 1 settled.
+    let settled_summary = invoke(
+        &root_tool,
+        json!({"action":"inspect","target":{"kind":"children"}}),
+    )
+    .await;
+    assert_eq!(settled_summary["active_count"], 0);
+    assert_eq!(settled_summary["settled_count"], 1);
+    assert_eq!(settled_summary["settled"][0]["ephemeral_released"], true);
+}
+
+#[tokio::test]
+async fn f1_wait_mode_all_settles_with_summary_and_wakes_immediately_on_user_steer() {
+    let root = FixtureTurn::new();
+    let scopes = ScopeManager::new();
+    let root_tool = Arc::new(AgentTool::new(root.port(), Arc::clone(&scopes)));
+
+    let c1 = invoke(
+        &root_tool,
+        json!({"action":"create","name":"w1","text":"part 1"}),
+    )
+    .await;
+    let c2 = invoke(
+        &root_tool,
+        json!({"action":"create","name":"w2","text":"part 2"}),
+    )
+    .await;
+    let r1 = SessionRef {
+        agent_id: c1["agent_id"].as_str().unwrap().parse().unwrap(),
+        session_id: c1["session_id"].as_str().unwrap().parse().unwrap(),
+    };
+    let r2 = SessionRef {
+        agent_id: c2["agent_id"].as_str().unwrap().parse().unwrap(),
+        session_id: c2["session_id"].as_str().unwrap().parse().unwrap(),
+    };
+
+    // H10: user steer wakes `wait(mode: "all")` immediately with children summary.
+    let waiter = tokio::spawn({
+        let tool = Arc::clone(&root_tool);
+        async move {
+            invoke(
+                &tool,
+                json!({"action":"wait","mode":"all","timeout_ms":5000}),
+            )
+            .await
+        }
+    });
+    tokio::task::yield_now().await;
+    root.state.ready.store(true, Ordering::Release);
+    root.state.changed.notify_waiters();
+    let steer_wake = tokio::time::timeout(Duration::from_secs(1), waiter)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(steer_wake["status"], "input_available");
+    assert_eq!(steer_wake["children"]["active_count"], 2);
+
+    // Clear steer and test `wait(mode: "all")` settling once both children finish.
+    root.state.ready.store(false, Ordering::Release);
+    let waiter_all = tokio::spawn({
+        let tool = Arc::clone(&root_tool);
+        async move {
+            invoke(
+                &tool,
+                json!({"action":"wait","mode":"all","timeout_ms":5000}),
+            )
+            .await
+        }
+    });
+    tokio::task::yield_now().await;
+    for child in [&r1, &r2] {
+        let rel = root
+            .state
+            .relations
+            .lock()
+            .unwrap()
+            .get(child)
+            .cloned()
+            .unwrap();
+        rel.sink
+            .handoff(completion(&rel.registration, TurnOutcome::Completed))
+            .unwrap();
+    }
+    released(&root.state, 2).await;
+    let all_done = tokio::time::timeout(Duration::from_secs(1), waiter_all)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(all_done["status"], "all_settled");
+    assert_eq!(all_done["children"]["active_count"], 0);
+    assert_eq!(all_done["children"]["settled_count"], 2);
+}

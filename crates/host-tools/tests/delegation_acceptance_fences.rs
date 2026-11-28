@@ -161,22 +161,29 @@ async fn ungranted_member_cannot_start_new_delegations_but_can_send() {
         count
     );
 
+    // H7: delegated children cannot send outside their delegation scope.
+    child.tool(
+        "blocked-outside",
+        json!({"action":"send","target":target(&peer),"text":"question for outsider"}),
+    );
+    let child = f.next(&child_ref).await;
+    assert!(
+        child.last_tool_result()["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("outside their delegation scope")),
+        "{}",
+        child.last_tool_result()
+    );
+
+    // Ordinary messages within the delegation scope (via `kind:parent`) remain allowed.
     child.tool(
         "ordinary-message",
-        json!({"action":"send","target":target(&peer),"text":"question for peer"}),
+        json!({"action":"send","target":{"kind":"parent"},"text":"question for parent"}),
     );
-    let (child, peer_call) = f.delegated_calls(&child_ref).await;
-    assert_eq!(peer_call.source.session, peer);
+    let (child, parent_reply) = f.delegated_calls(&child_ref).await;
+    assert_eq!(parent_reply.source.session, root);
     assert_eq!(child.last_tool_result()["result"]["delivery"], "accepted");
-    assert!(
-        f.host
-            .session_state(&f.connection.caller(), &peer)
-            .unwrap()
-            .data
-            .delegation
-            .is_none()
-    );
-    peer_call.complete("no automatic handoff for an ordinary message");
+    parent_reply.complete("parent answered ordinary message");
     child.complete("review done");
     let notified = f.next(&root).await;
     notified.complete("review received");
@@ -974,10 +981,10 @@ async fn child_send_defaults_to_steer_while_explicit_follow_up_waits_for_next_tu
         "steered child message must be bound into the running parent Turn immediately"
     );
 
-    // An explicit follow-up to the Agent's default Session stays out of this Turn.
+    // An explicit follow-up to the direct parent (`kind:parent`) stays out of this Turn.
     child_after_first.tool(
         "report-follow-up",
-        json!({"action":"send", "target":{"kind":"agent_default","host_id":root.source.host_id,"agent_id":parent.agent_id}, "mode":"follow_up", "text":"next-turn note"}),
+        json!({"action":"send", "target":{"kind":"parent"}, "mode":"follow_up", "text":"next-turn note"}),
     );
     let child_after_second = f.next(&child).await;
     assert_eq!(

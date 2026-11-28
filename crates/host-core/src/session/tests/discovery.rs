@@ -136,6 +136,7 @@ async fn task071_owned_compaction_reports_only_actual_active_operation() {
                 provider_replay: None,
                 finish_reason: ModelFinishReason::Stop,
                 usage: Usage::default(),
+                timing: None,
             }),
         });
         entries.push(HistoryEntry::TurnFinished {

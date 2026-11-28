@@ -55,6 +55,7 @@ pub fn create_config_directory(
         name: "MiniCore Host".into(),
         instructions: None,
         instructions_file: None,
+        default_model: None,
         providers: BTreeMap::from([(
             "provider".into(),
             ProviderFile {

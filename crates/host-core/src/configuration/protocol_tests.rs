@@ -67,6 +67,7 @@ fn hosted_search_is_opt_in_and_responses_only() {
         assert_eq!(model.web_search, Some(mode));
         assert_eq!(serde_json::to_value(&model).unwrap(), data);
         let mut config = HostConfig {
+            default_model: None,
             models: vec![model],
             ..HostConfig::default()
         };
@@ -85,6 +86,7 @@ fn stream_prefers_only_the_configured_responses_transport() {
         assert_eq!(model.stream, Some(expected));
         assert_eq!(serde_json::to_value(&model).unwrap(), data);
         let mut config = HostConfig {
+            default_model: None,
             models: vec![model],
             ..HostConfig::default()
         };

@@ -155,6 +155,7 @@ impl Drop for HttpFixture {
 pub async fn host(http: &HttpFixture) -> Arc<Host> {
     let config = HostConfig {
         instructions: "Transport framework".into(),
+        default_model: None,
         models: vec![OpenAiModelSettings {
             api: minicore_host_core::OpenAiModelApi::ChatCompletions,
             model: "custom/provider/chat".parse().unwrap(),

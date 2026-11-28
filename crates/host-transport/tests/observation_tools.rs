@@ -463,6 +463,13 @@ async fn observed_and_unobserved_runs_preserve_native_content_and_cold_rpc_recor
                         )
                         .unwrap();
                     }
+                    "assistant" => {
+                        let response = object["response"].as_object_mut().unwrap();
+                        serde_json::from_value::<minicore_host_runtime::model::ModelTiming>(
+                            response.remove("timing").expect("original response timing"),
+                        )
+                        .unwrap();
+                    }
                     "turn_finished" => {
                         serde_json::from_value::<Timestamp>(
                             object

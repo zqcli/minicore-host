@@ -11,6 +11,8 @@ pub struct HostConfig {
     pub name: String,
     #[serde(default)]
     pub instructions: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<ModelRef>,
     pub models: Vec<OpenAiModelSettings>,
     /// Used solely when loading explicit credentials from host.json.
     #[doc(hidden)]
@@ -29,6 +31,7 @@ impl Default for HostConfig {
         Self {
             name: "MiniCore".into(),
             instructions: String::new(),
+            default_model: None,
             models: Vec::new(),
             inline_model_keys: InlineModelKeys::default(),
             tools: Vec::new(),
@@ -83,6 +86,13 @@ impl HostConfig {
                 environment_name(&model.api_key_env)?;
             }
         }
+        if let Some(default_model) = &self.default_model
+            && !models.contains(default_model)
+        {
+            return Err(invalid(format!(
+                "default_model {default_model} is not configured in models"
+            )));
+        }
         let mut tools = BTreeSet::new();
         for tool in &self.tools {
             tool.validate()
@@ -120,6 +130,28 @@ impl HostConfig {
             changes.push(RestartField::Logging);
         }
         changes
+    }
+
+    /// Resolves the fallback model for an open Session whose saved model is no
+    /// longer present in `self.models`:
+    /// 1. The owning Agent's `session_defaults.model` (if configured)
+    /// 2. `self.default_model` (if configured)
+    /// 3. The first configured model in `self.models`
+    pub fn resolve_fallback_model(
+        &self,
+        agent_default: Option<&ModelRef>,
+    ) -> Option<&OpenAiModelSettings> {
+        if let Some(target) = agent_default
+            && let Some(found) = self.models.iter().find(|m| &m.model == target)
+        {
+            return Some(found);
+        }
+        if let Some(target) = &self.default_model
+            && let Some(found) = self.models.iter().find(|m| &m.model == target)
+        {
+            return Some(found);
+        }
+        self.models.first()
     }
 }
 
@@ -247,4 +279,63 @@ fn environment_name(name: &str) -> Result<(), Fault> {
         return Err(invalid("credential environment name is invalid"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_model(name: &str) -> OpenAiModelSettings {
+        OpenAiModelSettings {
+            model: name.parse().unwrap(),
+            api: OpenAiModelApi::Responses,
+            endpoint: "https://provider.example/v1/responses".into(),
+            provider_model: name.into(),
+            api_key_env: "TEST_KEY".into(),
+            context_window: 128_000,
+            supported_reasoning: vec![ReasoningPreference::Auto, ReasoningPreference::High],
+            supports_tools: true,
+            request_timeout_ms: None,
+            stream: None,
+            web_search: None,
+        }
+    }
+
+    #[test]
+    fn default_model_validation_and_three_level_fallback_resolution() {
+        let mut cfg = HostConfig {
+            models: vec![sample_model("p/first"), sample_model("p/second")],
+            default_model: Some("p/missing".parse().unwrap()),
+            ..HostConfig::default()
+        };
+        assert!(cfg.validate().is_err());
+
+        cfg.default_model = Some("p/second".parse().unwrap());
+        assert!(cfg.validate().is_ok());
+
+        let first: ModelRef = "p/first".parse().unwrap();
+        let gone: ModelRef = "p/gone".parse().unwrap();
+        // Level 1: configured Agent default wins.
+        assert_eq!(
+            cfg.resolve_fallback_model(Some(&first)).unwrap().model,
+            first
+        );
+        // Level 2: Host default_model wins when Agent default is absent/gone.
+        assert_eq!(
+            cfg.resolve_fallback_model(Some(&gone))
+                .unwrap()
+                .model
+                .as_str(),
+            "p/second"
+        );
+        // Level 3: First configured model when neither Agent nor Host default exists.
+        cfg.default_model = None;
+        assert_eq!(
+            cfg.resolve_fallback_model(Some(&gone))
+                .unwrap()
+                .model
+                .as_str(),
+            "p/first"
+        );
+    }
 }

@@ -139,6 +139,7 @@ impl Host {
             HostLifecycle::Starting,
         )?;
         owner.load_persistent_agents_owned(agents, &[]).await?;
+        owner.reconcile_missing_session_models_owned().await;
         owner.state.lock().expect("Host mutex poisoned").lifecycle = HostLifecycle::Running;
         owner
             .lifecycle_record("host.started", "running", StorageMode::Persistent, None)

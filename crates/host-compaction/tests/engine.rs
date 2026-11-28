@@ -144,6 +144,7 @@ fn assistant(loop_id: LoopId, content: Vec<AssistantPart>) -> HistoryItem {
         provider_replay: None,
         finish_reason: ModelFinishReason::Stop,
         usage: Usage::default(),
+        timing: None,
     })
 }
 fn snapshot(items: Vec<HistoryItem>) -> HistorySnapshot {

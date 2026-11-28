@@ -17,6 +17,7 @@ impl ResourceResolver for NoResources {
 
 fn config(models: &[&str], network: Option<&str>) -> HostConfig {
     HostConfig {
+        default_model: None,
         models: models
             .iter()
             .enumerate()

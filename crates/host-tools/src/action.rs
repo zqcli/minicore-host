@@ -113,10 +113,24 @@ pub enum CreateAction {
     },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SendTarget {
+    Parent,
+    AgentDefault {
+        host_id: HostId,
+        agent_id: AgentId,
+    },
+    Session {
+        agent_id: AgentId,
+        session_id: SessionId,
+    },
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SendAction {
-    pub target: MessageTarget,
+    pub target: SendTarget,
     pub text: String,
     #[serde(default = "steer")]
     pub mode: MessageMode,
@@ -200,6 +214,15 @@ pub enum InspectTarget {
         host_id: HostId,
         operation_id: OperationId,
     },
+    Children,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitMode {
+    #[default]
+    Any,
+    All,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -245,6 +268,14 @@ pub struct WaitAction {
         deserialize_with = "present"
     )]
     pub timeout_ms: Option<u64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub targets: Option<Vec<SessionRef>>,
+    #[serde(default)]
+    pub mode: WaitMode,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -342,7 +373,7 @@ impl AgentAction {
                 validate_settings(settings.as_ref())
             }
             Self::Send(request) => {
-                if request.delegate && !matches!(request.target, MessageTarget::Session { .. }) {
+                if request.delegate && !matches!(request.target, SendTarget::Session { .. }) {
                     return Err(invalid("delegate:true requires an explicit Session target"));
                 }
                 if request.allow_delegation.is_some() && !request.delegate {
@@ -351,6 +382,12 @@ impl AgentAction {
                 validate_child_limit(request.allow_delegation, request.max_children)
             }
             Self::Inspect(request) => request.validate(),
+            Self::Wait(request) => {
+                if request.targets.as_ref().is_some_and(Vec::is_empty) {
+                    return Err(invalid("wait targets must not be empty when provided"));
+                }
+                Ok(())
+            }
             Self::Update(UpdateAction::Agent { changes, .. }) => changes.validate(),
             Self::Update(UpdateAction::Session { changes, .. }) => changes.validate(),
             _ => Ok(()),

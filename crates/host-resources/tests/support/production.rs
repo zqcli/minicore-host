@@ -64,6 +64,7 @@ pub(crate) fn config(endpoint: &str) -> HostConfig {
         inline_model_keys: Default::default(),
         name: "Production local tools fixture".into(),
         instructions: "FRAMEWORK A".into(),
+        default_model: None,
         models: vec![OpenAiModelSettings {
             api: minicore_host_core::OpenAiModelApi::ChatCompletions,
             model: "custom/provider/chat".parse().unwrap(),

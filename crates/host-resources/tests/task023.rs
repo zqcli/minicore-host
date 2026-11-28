@@ -71,6 +71,7 @@ fn config(endpoint: &str) -> HostConfig {
         inline_model_keys: Default::default(),
         name: "Configured Host".into(),
         instructions: "FRAMEWORK A".into(),
+        default_model: None,
         models: vec![OpenAiModelSettings {
             api: minicore_host_core::OpenAiModelApi::ChatCompletions,
             model: "custom/provider/chat".parse().unwrap(),

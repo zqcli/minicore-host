@@ -31,6 +31,11 @@ mod discovery;
 pub use discovery::*;
 mod session;
 mod types;
+mod usage;
+pub use usage::{
+    DailyUsageRow, KeyUsageRow, ModelUsageRow, SessionUsageRow, UsageQueryRequest,
+    UsageQueryResult, UsageRangeKind, UsageRateTotals, UsageTokenTotals,
+};
 
 pub use backend::{
     HistoryBackend, HistoryReadFuture, JournalHistory, LoadFuture, MemoryHistory, SaveFuture,

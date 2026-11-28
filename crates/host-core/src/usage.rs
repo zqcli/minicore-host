@@ -1,0 +1,1130 @@
+//! Native Host cross-session usage aggregation, incremental derived index
+//! (`usage/index.json`) and durable ephemeral memory-session ledger
+//! (`usage/ephemeral.jsonl`).
+//!
+//! Security boundary: key attribution stores only `provider` + `api_key_env`
+//! variable names from Host configuration, never credential values.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use minicore_host_protocol::{AgentId, SessionId, TurnOutcome};
+use minicore_host_runtime::model::Usage;
+use minicore_host_runtime::tools::ToolResultOutcome;
+use serde::{Deserialize, Serialize};
+
+use crate::{HistoryItemData, HistoryRecordData};
+
+const INDEX_SCHEMA_VERSION: u32 = 1;
+const DEFAULT_TOP_SESSIONS_LIMIT: usize = 50;
+
+fn default_true() -> bool {
+    true
+}
+
+/// Time window filter for `usage.query`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageRangeKind {
+    Days7,
+    Days30,
+    Days90,
+    Year1,
+    #[default]
+    AllTime,
+}
+
+impl UsageRangeKind {
+    fn window_days(self) -> Option<i64> {
+        match self {
+            Self::Days7 => Some(7),
+            Self::Days30 => Some(30),
+            Self::Days90 => Some(90),
+            Self::Year1 => Some(365),
+            Self::AllTime => None,
+        }
+    }
+}
+
+/// Parameters for the read-only `usage.query` Host operation.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsageQueryRequest {
+    #[serde(default)]
+    pub range: UsageRangeKind,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub key_profile: Option<String>,
+    #[serde(default = "default_true")]
+    pub include_delegated: bool,
+    /// Client local timezone offset in minutes east of UTC (e.g. `+480` for UTC+8).
+    #[serde(default)]
+    pub tz_offset_minutes: i32,
+    /// Optional `YYYY-MM-DD` date drilldown filter applied to `top_sessions`.
+    #[serde(default)]
+    pub date: Option<String>,
+    #[serde(default)]
+    pub top_sessions_limit: Option<usize>,
+}
+
+impl Default for UsageQueryRequest {
+    fn default() -> Self {
+        Self {
+            range: UsageRangeKind::AllTime,
+            model: None,
+            key_profile: None,
+            include_delegated: true,
+            tz_offset_minutes: 0,
+            date: None,
+            top_sessions_limit: None,
+        }
+    }
+}
+
+/// Aggregated token & cache totals.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsageTokenTotals {
+    pub total: Option<u64>,
+    pub input: Option<u64>,
+    pub output: Option<u64>,
+    pub reasoning: Option<u64>,
+    pub cache_read: Option<u64>,
+    pub cache_write: Option<u64>,
+    pub cache_hit_pct: Option<f64>,
+}
+
+/// Aggregated rate, latency and success metrics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsageRateTotals {
+    pub active_rpm: Option<f64>,
+    pub peak_rpm: Option<u64>,
+    pub active_tpm: Option<f64>,
+    pub peak_tpm: Option<u64>,
+    pub success_pct: Option<f64>,
+    pub avg_ttft_ms: Option<f64>,
+    pub speed_tok_s: Option<f64>,
+}
+
+/// One local calendar day bucket powering both the heatmap and daily stacked bars.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DailyUsageRow {
+    pub date: String,
+    pub input: u64,
+    pub output: u64,
+    pub reasoning: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub total: u64,
+    pub requests: u64,
+    pub sessions: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_model: Option<String>,
+}
+
+/// Per-model usage breakdown row.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ModelUsageRow {
+    pub model: String,
+    pub requests: u64,
+    pub input: u64,
+    pub output: u64,
+    pub reasoning: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub total: u64,
+    pub cache_hit_pct: Option<f64>,
+    pub sessions: u64,
+}
+
+/// Per-key/provider profile usage breakdown row (env var name only, never secrets).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyUsageRow {
+    pub key_profile: String,
+    pub provider: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+    pub requests: u64,
+    pub total: u64,
+    pub models: Vec<String>,
+    pub sessions: u64,
+    pub last_used_ms: i64,
+}
+
+/// One row in `top_sessions`, ready for direct navigation in TUI and Web.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SessionUsageRow {
+    pub agent_id: AgentId,
+    pub session_id: SessionId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+    pub model: String,
+    pub is_delegated: bool,
+    pub delegated_tasks: u64,
+    pub requests: u64,
+    pub total: u64,
+    pub cache_hit_pct: Option<f64>,
+    pub last_activity_ms: i64,
+    pub ephemeral: bool,
+}
+
+/// Full structured snapshot returned by `usage.query`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsageQueryResult {
+    pub tokens: UsageTokenTotals,
+    pub rates: UsageRateTotals,
+    pub sessions_total: u64,
+    pub main_sessions: u64,
+    pub delegated_sessions: u64,
+    pub requests_total: u64,
+    pub active_days: u64,
+    pub current_streak: u64,
+    pub longest_streak: u64,
+    pub peak_day_tokens: u64,
+    pub daily: Vec<DailyUsageRow>,
+    pub today_date: String,
+    pub today_label: String,
+    pub now_hour: u8,
+    pub hourly_tokens: [u64; 24],
+    pub today_tokens: Option<u64>,
+    pub by_model: Vec<ModelUsageRow>,
+    pub by_key: Vec<KeyUsageRow>,
+    pub top_sessions: Vec<SessionUsageRow>,
+    pub available_models: Vec<String>,
+    pub available_keys: Vec<String>,
+}
+
+/// Compact per-request numeric record stored in `usage/index.json` and `usage/ephemeral.jsonl`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StoredUsageRequest {
+    pub position: u64,
+    pub recorded_at_ms: i64,
+    pub model: String,
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_token_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub aborted: bool,
+}
+
+impl StoredUsageRequest {
+    fn total_tokens(&self) -> Option<u64> {
+        sum_optional([
+            self.input,
+            self.output,
+            self.reasoning,
+            self.cache_read,
+            self.cache_write,
+        ])
+    }
+
+    fn key_profile(&self) -> String {
+        format_key_profile(&self.provider, self.api_key_env.as_deref())
+    }
+}
+
+/// Compact per-session numeric rollup retained in `usage/index.json` or `usage/ephemeral.jsonl`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct StoredSessionUsage {
+    pub agent_id: AgentId,
+    pub session_id: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+    pub default_model: String,
+    pub is_delegated: bool,
+    pub delegated_tasks: u64,
+    pub ephemeral: bool,
+    pub last_activity_ms: i64,
+    pub scanned_records: usize,
+    pub llm_ok: u64,
+    pub llm_failed: u64,
+    pub requests: Vec<StoredUsageRequest>,
+    pub activity_timestamps_ms: Vec<i64>,
+}
+
+impl StoredSessionUsage {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        agent_id: AgentId,
+        session_id: SessionId,
+        title: Option<String>,
+        preview: Option<String>,
+        default_model: String,
+        is_delegated: bool,
+        ephemeral: bool,
+        last_activity_ms: i64,
+    ) -> Self {
+        Self {
+            agent_id,
+            session_id,
+            title,
+            preview,
+            default_model,
+            is_delegated,
+            delegated_tasks: 0,
+            ephemeral,
+            last_activity_ms,
+            scanned_records: 0,
+            llm_ok: 0,
+            llm_failed: 0,
+            requests: Vec::new(),
+            activity_timestamps_ms: Vec::new(),
+        }
+    }
+
+    pub(crate) fn ingest(
+        &mut self,
+        records: &[HistoryRecordData],
+        key_env_by_model: &HashMap<String, String>,
+    ) {
+        let mut seen_positions: BTreeSet<u64> = self.requests.iter().map(|r| r.position).collect();
+        for record in records {
+            let ts_ms = record.recorded_at.unix_milliseconds();
+            self.activity_timestamps_ms.push(ts_ms);
+            if !record.delegations.is_empty() {
+                self.delegated_tasks = self
+                    .delegated_tasks
+                    .saturating_add(record.delegations.len() as u64);
+            }
+            match &record.item {
+                HistoryItemData::Assistant { response } => {
+                    if !seen_positions.insert(record.position) {
+                        continue;
+                    }
+                    self.llm_ok += 1;
+                    let model = response
+                        .model
+                        .as_ref()
+                        .map(|m| m.as_str().to_owned())
+                        .unwrap_or_else(|| self.default_model.clone());
+                    let provider = provider_of(&model).to_owned();
+                    let api_key_env = key_env_by_model
+                        .get(&model)
+                        .filter(|s| !s.is_empty())
+                        .cloned();
+                    self.requests.push(StoredUsageRequest {
+                        position: record.position,
+                        recorded_at_ms: ts_ms,
+                        model,
+                        provider,
+                        api_key_env,
+                        input: response.usage.input_tokens(),
+                        output: response.usage.output_tokens(),
+                        reasoning: response.usage.reasoning_tokens(),
+                        cache_read: response.usage.cache_read_tokens(),
+                        cache_write: response.usage.cache_write_tokens(),
+                        first_token_ms: response.timing.and_then(|t| t.first_token_ms),
+                        duration_ms: response.timing.and_then(|t| t.duration_ms),
+                        aborted: false,
+                    });
+                }
+                HistoryItemData::ToolResult { result, .. } => {
+                    if result.outcome == ToolResultOutcome::Failed {
+                        // Tool failures do not count as LLM API failures.
+                    }
+                }
+                HistoryItemData::TurnFinished { terminal } => {
+                    let retries: u64 = terminal
+                        .model_attempts
+                        .iter()
+                        .map(|a| u64::from(a.saturating_sub(1)))
+                        .sum();
+                    self.llm_failed += retries;
+                    if terminal.outcome == TurnOutcome::Failed {
+                        self.llm_failed += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct UsageIndexFile {
+    schema_version: u32,
+    sessions: BTreeMap<String, StoredSessionUsage>,
+}
+
+/// Host-owned incremental usage cache backed by `data_root/usage/index.json`
+/// (derived cache, rebuildable) and `data_root/usage/ephemeral.jsonl` (durable
+/// ledger for closed `memory` sessions).
+#[derive(Default)]
+pub(crate) struct UsageLedger {
+    loaded: bool,
+    pub(crate) persistent: BTreeMap<String, StoredSessionUsage>,
+    pub(crate) ephemeral: BTreeMap<String, StoredSessionUsage>,
+}
+
+impl UsageLedger {
+    pub(crate) fn session_key(agent_id: &AgentId, session_id: &SessionId) -> String {
+        format!("{agent_id}/{session_id}")
+    }
+
+    pub(crate) fn ensure_loaded(&mut self, data_root: Option<&Path>) {
+        if self.loaded {
+            return;
+        }
+        self.loaded = true;
+        let Some(root) = data_root else {
+            return;
+        };
+        let dir = usage_dir(root);
+        let index_path = dir.join("index.json");
+        if let Ok(bytes) = fs::read(&index_path)
+            && let Ok(parsed) = serde_json::from_slice::<UsageIndexFile>(&bytes)
+            && parsed.schema_version == INDEX_SCHEMA_VERSION
+        {
+            self.persistent = parsed.sessions;
+        }
+        let eph_path = dir.join("ephemeral.jsonl");
+        if let Ok(file) = fs::File::open(&eph_path) {
+            for line in BufReader::new(file).lines().map_while(Result::ok) {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(entry) = serde_json::from_str::<StoredSessionUsage>(trimmed) {
+                    let key = Self::session_key(&entry.agent_id, &entry.session_id);
+                    self.ephemeral.insert(key, entry);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn save_index(&self, data_root: Option<&Path>) {
+        let Some(root) = data_root else {
+            return;
+        };
+        let dir = usage_dir(root);
+        if fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        let payload = UsageIndexFile {
+            schema_version: INDEX_SCHEMA_VERSION,
+            sessions: self.persistent.clone(),
+        };
+        let Ok(bytes) = serde_json::to_vec(&payload) else {
+            return;
+        };
+        let tmp = dir.join("index.json.tmp");
+        let target = dir.join("index.json");
+        if let Ok(mut f) = fs::File::create(&tmp)
+            && f.write_all(&bytes).is_ok()
+            && f.sync_all().is_ok()
+        {
+            let _ = fs::rename(&tmp, &target);
+        }
+    }
+
+    pub(crate) fn record_ephemeral(&mut self, data_root: Option<&Path>, entry: StoredSessionUsage) {
+        self.ensure_loaded(data_root);
+        let key = Self::session_key(&entry.agent_id, &entry.session_id);
+        if let Some(root) = data_root {
+            let dir = usage_dir(root);
+            if fs::create_dir_all(&dir).is_ok()
+                && let Ok(line) = serde_json::to_string(&entry)
+                && let Ok(mut f) = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(dir.join("ephemeral.jsonl"))
+            {
+                let _ = writeln!(f, "{line}");
+                let _ = f.sync_all();
+            }
+        }
+        self.ephemeral.insert(key, entry);
+    }
+
+    pub(crate) fn query(&self, request: &UsageQueryRequest, now_ms: i64) -> UsageQueryResult {
+        let mut all_sessions: Vec<&StoredSessionUsage> =
+            Vec::with_capacity(self.persistent.len() + self.ephemeral.len());
+        for (k, v) in &self.persistent {
+            if !self.ephemeral.contains_key(k) {
+                all_sessions.push(v);
+            }
+        }
+        all_sessions.extend(self.ephemeral.values());
+        aggregate_usage(&all_sessions, request, now_ms)
+    }
+}
+
+fn usage_dir(data_root: &Path) -> PathBuf {
+    data_root.join("usage")
+}
+
+pub(crate) fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+pub(crate) fn provider_of(model: &str) -> &str {
+    model.split('/').next().unwrap_or("unknown")
+}
+
+pub(crate) fn format_key_profile(provider: &str, api_key_env: Option<&str>) -> String {
+    match api_key_env.filter(|s| !s.trim().is_empty()) {
+        Some(env) => format!("{provider} · {env}"),
+        None => format!("{provider} · (legacy / unconfigured)"),
+    }
+}
+
+fn sum_optional<const N: usize>(values: [Option<u64>; N]) -> Option<u64> {
+    let mut any = false;
+    let mut acc = 0u64;
+    for v in values.into_iter().flatten() {
+        any = true;
+        acc = acc.saturating_add(v);
+    }
+    any.then_some(acc)
+}
+
+fn add_opt(target: &mut Option<u64>, add: Option<u64>) {
+    if let Some(v) = add {
+        *target = Some(target.unwrap_or(0).saturating_add(v));
+    }
+}
+
+/// Converts milliseconds since Unix epoch + client timezone offset minutes into
+/// `(local_days_since_epoch, year, month 1..=12, day 1..=31, hour 0..=23)`.
+fn local_parts(ts_ms: i64, tz_offset_minutes: i32) -> (i64, i32, u8, u8, u8) {
+    let offset_ms = i64::from(tz_offset_minutes.clamp(-840, 840)) * 60_000;
+    let local_ms = ts_ms.saturating_add(offset_ms);
+    let local_secs = local_ms.div_euclid(1_000);
+    let days = local_secs.div_euclid(86_400);
+    let sec_of_day = local_secs.rem_euclid(86_400);
+    let hour = (sec_of_day / 3_600) as u8;
+    let (y, m, d) = civil_from_days(days);
+    (days, y, m, d, hour)
+}
+
+/// Howard Hinnant's exact civil-from-days algorithm (days since 1970-01-01).
+fn civil_from_days(days: i64) -> (i32, u8, u8) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    (year as i32, m as u8, d as u8)
+}
+
+fn format_date(y: i32, m: u8, d: u8) -> String {
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+fn month_abbr(m: u8) -> &'static str {
+    match m {
+        1 => "Jan",
+        2 => "Feb",
+        3 => "Mar",
+        4 => "Apr",
+        5 => "May",
+        6 => "Jun",
+        7 => "Jul",
+        8 => "Aug",
+        9 => "Sep",
+        10 => "Oct",
+        11 => "Nov",
+        _ => "Dec",
+    }
+}
+
+pub(crate) fn aggregate_usage(
+    sessions: &[&StoredSessionUsage],
+    request: &UsageQueryRequest,
+    now_ms: i64,
+) -> UsageQueryResult {
+    let (today_days, today_y, today_m, today_d, now_hour) =
+        local_parts(now_ms, request.tz_offset_minutes);
+    let today_date = format_date(today_y, today_m, today_d);
+    let today_label = format!("{} {:02}", month_abbr(today_m), today_d);
+    let min_day = request.range.window_days().map(|d| today_days - (d - 1));
+
+    let mut available_models = BTreeSet::new();
+    let mut available_keys = BTreeSet::new();
+    for s in sessions {
+        for r in &s.requests {
+            available_models.insert(r.model.clone());
+            available_keys.insert(r.key_profile());
+        }
+    }
+
+    let mut total_input: Option<u64> = None;
+    let mut total_output: Option<u64> = None;
+    let mut total_reasoning: Option<u64> = None;
+    let mut total_cache_read: Option<u64> = None;
+    let mut total_cache_write: Option<u64> = None;
+
+    let mut matched_requests: Vec<&StoredUsageRequest> = Vec::new();
+    let mut llm_ok = 0u64;
+    let mut llm_failed = 0u64;
+
+    let mut main_sessions = 0u64;
+    let mut delegated_sessions = 0u64;
+
+    #[derive(Default)]
+    struct DayAcc {
+        date: String,
+        input: u64,
+        output: u64,
+        reasoning: u64,
+        cache_read: u64,
+        cache_write: u64,
+        total: u64,
+        requests: u64,
+        sessions: BTreeSet<String>,
+        model_tokens: HashMap<String, u64>,
+    }
+    let mut daily_map: BTreeMap<i64, DayAcc> = BTreeMap::new();
+    let mut hourly_tokens = [0u64; 24];
+    let mut today_tokens_sum = 0u64;
+    let mut today_has_tokens = false;
+
+    #[derive(Default)]
+    struct ModelAcc {
+        requests: u64,
+        input: u64,
+        output: u64,
+        reasoning: u64,
+        cache_read: u64,
+        cache_write: u64,
+        total: u64,
+        sessions: BTreeSet<String>,
+    }
+    let mut model_map: HashMap<String, ModelAcc> = HashMap::new();
+
+    #[derive(Default)]
+    struct KeyAcc {
+        provider: String,
+        api_key_env: Option<String>,
+        requests: u64,
+        total: u64,
+        models: BTreeSet<String>,
+        sessions: BTreeSet<String>,
+        last_used_ms: i64,
+    }
+    let mut key_map: HashMap<String, KeyAcc> = HashMap::new();
+
+    let mut session_rows: Vec<SessionUsageRow> = Vec::new();
+
+    for s in sessions {
+        if !request.include_delegated && s.is_delegated {
+            continue;
+        }
+        let s_key = UsageLedger::session_key(&s.agent_id, &s.session_id);
+        let mut sess_matched_any = false;
+        let mut sess_reqs = 0u64;
+        let mut sess_total = 0u64;
+        let mut sess_input = 0u64;
+        let mut sess_cache_read = 0u64;
+        let mut sess_last_ms = 0i64;
+        let mut sess_date_match = request.date.is_none();
+        let mut sess_model_tokens: HashMap<&str, u64> = HashMap::new();
+
+        for r in &s.requests {
+            let (r_days, r_y, r_m, r_d, r_hour) =
+                local_parts(r.recorded_at_ms, request.tz_offset_minutes);
+            if min_day.is_some_and(|min| r_days < min) {
+                continue;
+            }
+            if let Some(m_filter) = &request.model
+                && !m_filter.is_empty()
+                && &r.model != m_filter
+            {
+                continue;
+            }
+            let kp = r.key_profile();
+            if let Some(k_filter) = &request.key_profile
+                && !k_filter.is_empty()
+                && &kp != k_filter
+            {
+                continue;
+            }
+
+            sess_matched_any = true;
+            sess_reqs += 1;
+            sess_last_ms = sess_last_ms.max(r.recorded_at_ms);
+            matched_requests.push(r);
+
+            add_opt(&mut total_input, r.input);
+            add_opt(&mut total_output, r.output);
+            add_opt(&mut total_reasoning, r.reasoning);
+            add_opt(&mut total_cache_read, r.cache_read);
+            add_opt(&mut total_cache_write, r.cache_write);
+
+            let inp = r.input.unwrap_or(0);
+            let out = r.output.unwrap_or(0);
+            let rsn = r.reasoning.unwrap_or(0);
+            let cr = r.cache_read.unwrap_or(0);
+            let cw = r.cache_write.unwrap_or(0);
+            let req_tok = r.total_tokens().unwrap_or(0);
+
+            sess_total = sess_total.saturating_add(req_tok);
+            sess_input = sess_input.saturating_add(inp);
+            sess_cache_read = sess_cache_read.saturating_add(cr);
+            *sess_model_tokens.entry(r.model.as_str()).or_default() += req_tok;
+
+            let date_str = format_date(r_y, r_m, r_d);
+            if let Some(date_filter) = &request.date
+                && &date_str == date_filter
+            {
+                sess_date_match = true;
+            }
+
+            let day = daily_map.entry(r_days).or_insert_with(|| DayAcc {
+                date: date_str,
+                ..DayAcc::default()
+            });
+            day.input = day.input.saturating_add(inp);
+            day.output = day.output.saturating_add(out);
+            day.reasoning = day.reasoning.saturating_add(rsn);
+            day.cache_read = day.cache_read.saturating_add(cr);
+            day.cache_write = day.cache_write.saturating_add(cw);
+            day.total = day.total.saturating_add(req_tok);
+            day.requests += 1;
+            day.sessions.insert(s_key.clone());
+            *day.model_tokens.entry(r.model.clone()).or_default() += req_tok;
+
+            if r_days == today_days
+                && let Some(tok) = r.total_tokens()
+            {
+                hourly_tokens[usize::from(r_hour)] =
+                    hourly_tokens[usize::from(r_hour)].saturating_add(tok);
+                today_tokens_sum = today_tokens_sum.saturating_add(tok);
+                today_has_tokens = true;
+            }
+
+            let m_acc = model_map.entry(r.model.clone()).or_default();
+            m_acc.requests += 1;
+            m_acc.input = m_acc.input.saturating_add(inp);
+            m_acc.output = m_acc.output.saturating_add(out);
+            m_acc.reasoning = m_acc.reasoning.saturating_add(rsn);
+            m_acc.cache_read = m_acc.cache_read.saturating_add(cr);
+            m_acc.cache_write = m_acc.cache_write.saturating_add(cw);
+            m_acc.total = m_acc.total.saturating_add(req_tok);
+            m_acc.sessions.insert(s_key.clone());
+
+            let k_acc = key_map.entry(kp).or_insert_with(|| KeyAcc {
+                provider: r.provider.clone(),
+                api_key_env: r.api_key_env.clone(),
+                ..KeyAcc::default()
+            });
+            k_acc.requests += 1;
+            k_acc.total = k_acc.total.saturating_add(req_tok);
+            k_acc.models.insert(r.model.clone());
+            k_acc.sessions.insert(s_key.clone());
+            k_acc.last_used_ms = k_acc.last_used_ms.max(r.recorded_at_ms);
+        }
+
+        if sess_matched_any {
+            if s.is_delegated {
+                delegated_sessions += 1;
+            } else {
+                main_sessions += 1;
+            }
+            if request.model.is_none() && request.key_profile.is_none() {
+                llm_ok += s.llm_ok.min(sess_reqs.max(s.llm_ok));
+                llm_failed += s.llm_failed;
+            } else {
+                llm_ok += sess_reqs;
+            }
+            if sess_date_match {
+                let primary_model = sess_model_tokens
+                    .into_iter()
+                    .max_by_key(|(_, tok)| *tok)
+                    .map(|(m, _)| m.to_owned())
+                    .unwrap_or_else(|| s.default_model.clone());
+                let cache_denom = sess_input.saturating_add(sess_cache_read);
+                let cache_hit_pct = (cache_denom > 0)
+                    .then(|| (sess_cache_read as f64 / cache_denom as f64) * 100.0);
+                session_rows.push(SessionUsageRow {
+                    agent_id: s.agent_id.clone(),
+                    session_id: s.session_id.clone(),
+                    title: s.title.clone(),
+                    preview: s.preview.clone(),
+                    model: primary_model,
+                    is_delegated: s.is_delegated,
+                    delegated_tasks: s.delegated_tasks,
+                    requests: sess_reqs,
+                    total: sess_total,
+                    cache_hit_pct,
+                    last_activity_ms: sess_last_ms.max(s.last_activity_ms),
+                    ephemeral: s.ephemeral,
+                });
+            }
+        }
+    }
+
+    let total_tokens = sum_optional([
+        total_input,
+        total_output,
+        total_reasoning,
+        total_cache_read,
+        total_cache_write,
+    ]);
+    let cache_hit_pct = total_cache_read.and_then(|cr| {
+        let denom = total_input.unwrap_or(0).saturating_add(cr);
+        (denom > 0).then(|| (cr as f64 / denom as f64) * 100.0)
+    });
+    let tokens = UsageTokenTotals {
+        total: total_tokens,
+        input: total_input,
+        output: total_output,
+        reasoning: total_reasoning,
+        cache_read: total_cache_read,
+        cache_write: total_cache_write,
+        cache_hit_pct,
+    };
+
+    let rates = compute_rates(&matched_requests, llm_ok, llm_failed);
+
+    let active_days = daily_map.len() as u64;
+    let peak_day_tokens = daily_map.values().map(|d| d.total).max().unwrap_or(0);
+    let (current_streak, longest_streak) = compute_streaks(today_days, &daily_map);
+
+    let daily: Vec<DailyUsageRow> = daily_map
+        .into_values()
+        .map(|d| {
+            let top_model = d
+                .model_tokens
+                .into_iter()
+                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+                .map(|(m, _)| m);
+            DailyUsageRow {
+                date: d.date,
+                input: d.input,
+                output: d.output,
+                reasoning: d.reasoning,
+                cache_read: d.cache_read,
+                cache_write: d.cache_write,
+                total: d.total,
+                requests: d.requests,
+                sessions: d.sessions.len() as u64,
+                top_model,
+            }
+        })
+        .collect();
+
+    let mut by_model: Vec<ModelUsageRow> = model_map
+        .into_iter()
+        .map(|(model, acc)| {
+            let denom = acc.input.saturating_add(acc.cache_read);
+            ModelUsageRow {
+                model,
+                requests: acc.requests,
+                input: acc.input,
+                output: acc.output,
+                reasoning: acc.reasoning,
+                cache_read: acc.cache_read,
+                cache_write: acc.cache_write,
+                total: acc.total,
+                cache_hit_pct: (denom > 0).then(|| (acc.cache_read as f64 / denom as f64) * 100.0),
+                sessions: acc.sessions.len() as u64,
+            }
+        })
+        .collect();
+    by_model.sort_by(|a, b| b.total.cmp(&a.total).then_with(|| a.model.cmp(&b.model)));
+
+    let mut by_key: Vec<KeyUsageRow> = key_map
+        .into_iter()
+        .map(|(key_profile, acc)| KeyUsageRow {
+            key_profile,
+            provider: acc.provider,
+            api_key_env: acc.api_key_env,
+            requests: acc.requests,
+            total: acc.total,
+            models: acc.models.into_iter().collect(),
+            sessions: acc.sessions.len() as u64,
+            last_used_ms: acc.last_used_ms,
+        })
+        .collect();
+    by_key.sort_by(|a, b| {
+        b.total
+            .cmp(&a.total)
+            .then_with(|| a.key_profile.cmp(&b.key_profile))
+    });
+
+    session_rows.sort_by(|a, b| {
+        b.total
+            .cmp(&a.total)
+            .then_with(|| b.last_activity_ms.cmp(&a.last_activity_ms))
+    });
+    let limit = request
+        .top_sessions_limit
+        .unwrap_or(DEFAULT_TOP_SESSIONS_LIMIT)
+        .min(200);
+    session_rows.truncate(limit);
+
+    UsageQueryResult {
+        tokens,
+        rates,
+        sessions_total: main_sessions.saturating_add(delegated_sessions),
+        main_sessions,
+        delegated_sessions,
+        requests_total: matched_requests.len() as u64,
+        active_days,
+        current_streak,
+        longest_streak,
+        peak_day_tokens,
+        daily,
+        today_date,
+        today_label,
+        now_hour,
+        hourly_tokens,
+        today_tokens: today_has_tokens.then_some(today_tokens_sum),
+        by_model,
+        by_key,
+        top_sessions: session_rows,
+        available_models: available_models.into_iter().collect(),
+        available_keys: available_keys.into_iter().collect(),
+    }
+}
+
+fn compute_rates(
+    requests: &[&StoredUsageRequest],
+    llm_ok: u64,
+    llm_failed: u64,
+) -> UsageRateTotals {
+    let denom = llm_ok.saturating_add(llm_failed);
+    let success_pct = (denom > 0).then(|| (llm_ok as f64 / denom as f64) * 100.0);
+    if requests.is_empty() {
+        return UsageRateTotals {
+            success_pct,
+            ..UsageRateTotals::default()
+        };
+    }
+
+    let mut active_minutes: BTreeSet<i64> = BTreeSet::new();
+    let mut total_tok = 0u64;
+    let mut any_tok = false;
+    let mut timeline: Vec<(i64, u64)> = Vec::with_capacity(requests.len());
+    let mut ttft_sum = 0f64;
+    let mut ttft_n = 0u64;
+    let mut speed_tok = 0u64;
+    let mut speed_ms = 0u64;
+
+    for r in requests {
+        active_minutes.insert(r.recorded_at_ms.div_euclid(60_000));
+        let tok = r.total_tokens().unwrap_or(0);
+        if r.total_tokens().is_some() {
+            any_tok = true;
+            total_tok = total_tok.saturating_add(tok);
+        }
+        timeline.push((r.recorded_at_ms, tok));
+        if let Some(ttft) = r.first_token_ms.or(r.duration_ms) {
+            ttft_sum += ttft as f64;
+            ttft_n += 1;
+        }
+        let gen_out = r.output.or(r.reasoning).map(|_| {
+            r.output
+                .unwrap_or(0)
+                .saturating_add(r.reasoning.unwrap_or(0))
+        });
+        if !r.aborted
+            && let Some(out) = gen_out
+            && out >= 10
+            && let (Some(ft), Some(dur)) = (r.first_token_ms, r.duration_ms)
+            && let Some(gen_ms) = dur.checked_sub(ft)
+            && gen_ms > 0
+        {
+            speed_tok = speed_tok.saturating_add(out);
+            speed_ms = speed_ms.saturating_add(gen_ms);
+        }
+    }
+
+    let mins = active_minutes.len() as f64;
+    timeline.sort_by_key(|&(ts, _)| ts);
+    let mut left = 0usize;
+    let mut win_tok = 0u64;
+    let mut peak_rpm = 0u64;
+    let mut peak_tpm = 0u64;
+    for right in 0..timeline.len() {
+        let (ts_r, tok_r) = timeline[right];
+        win_tok = win_tok.saturating_add(tok_r);
+        while ts_r.saturating_sub(timeline[left].0) >= 60_000 {
+            win_tok = win_tok.saturating_sub(timeline[left].1);
+            left += 1;
+        }
+        peak_rpm = peak_rpm.max((right - left + 1) as u64);
+        peak_tpm = peak_tpm.max(win_tok);
+    }
+
+    UsageRateTotals {
+        active_rpm: (mins > 0.0).then(|| requests.len() as f64 / mins),
+        peak_rpm: Some(peak_rpm),
+        active_tpm: (mins > 0.0 && any_tok).then(|| total_tok as f64 / mins),
+        peak_tpm: any_tok.then_some(peak_tpm),
+        success_pct,
+        avg_ttft_ms: (ttft_n > 0).then(|| ttft_sum / ttft_n as f64),
+        speed_tok_s: (speed_ms > 0).then(|| speed_tok as f64 / (speed_ms as f64 / 1_000.0)),
+    }
+}
+
+fn compute_streaks<T>(today_days: i64, daily: &BTreeMap<i64, T>) -> (u64, u64) {
+    if daily.is_empty() {
+        return (0, 0);
+    }
+    let mut longest = 0u64;
+    let mut run = 0u64;
+    let mut prev: Option<i64> = None;
+    for &day in daily.keys() {
+        if prev.is_some_and(|p| day == p + 1) {
+            run += 1;
+        } else {
+            run = 1;
+        }
+        longest = longest.max(run);
+        prev = Some(day);
+    }
+    let mut cursor = if daily.contains_key(&today_days) {
+        today_days
+    } else if daily.contains_key(&(today_days - 1)) {
+        today_days - 1
+    } else {
+        return (0, longest);
+    };
+    let mut current = 0u64;
+    while daily.contains_key(&cursor) {
+        current += 1;
+        cursor -= 1;
+    }
+    (current, longest)
+}
+
+/// Helper keeping `Usage` import live for doc/test parity.
+#[allow(dead_code)]
+fn _usage_type_anchor(_: Usage) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn civil_from_days_matches_known_dates() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(20_785), (2026, 11, 28));
+    }
+
+    #[test]
+    fn ledger_persists_index_and_ephemeral_memory_records_without_secret_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent_id = AgentId::new().unwrap();
+        let main_id = SessionId::new().unwrap();
+        let eph_id = SessionId::new().unwrap();
+
+        let mut ledger = UsageLedger::default();
+        let mut main = StoredSessionUsage::new(
+            agent_id.clone(),
+            main_id.clone(),
+            Some("Main work".into()),
+            None,
+            "cus-resp/gpt-6-luna".into(),
+            false,
+            false,
+            1_795_860_000_000,
+        );
+        main.llm_ok = 1;
+        main.requests.push(StoredUsageRequest {
+            position: 1,
+            recorded_at_ms: 1_795_860_000_000,
+            model: "cus-resp/gpt-6-luna".into(),
+            provider: "cus-resp".into(),
+            api_key_env: Some("CUS_RESP_API_KEY".into()),
+            input: Some(1_000),
+            output: Some(200),
+            reasoning: Some(50),
+            cache_read: Some(4_000),
+            cache_write: Some(100),
+            first_token_ms: Some(800),
+            duration_ms: Some(3_800),
+            aborted: false,
+        });
+        ledger
+            .persistent
+            .insert(UsageLedger::session_key(&agent_id, &main_id), main);
+        ledger.save_index(Some(dir.path()));
+
+        let mut eph = StoredSessionUsage::new(
+            agent_id.clone(),
+            eph_id.clone(),
+            Some("worker-1".into()),
+            None,
+            "cus-resp/gpt-6-luna".into(),
+            true,
+            true,
+            1_795_860_010_000,
+        );
+        eph.llm_ok = 1;
+        eph.requests.push(StoredUsageRequest {
+            position: 1,
+            recorded_at_ms: 1_795_860_010_000,
+            model: "cus-resp/gpt-6-luna".into(),
+            provider: "cus-resp".into(),
+            api_key_env: Some("CUS_RESP_API_KEY".into()),
+            input: Some(500),
+            output: Some(100),
+            reasoning: None,
+            cache_read: Some(2_000),
+            cache_write: None,
+            first_token_ms: Some(600),
+            duration_ms: Some(2_600),
+            aborted: false,
+        });
+        ledger.record_ephemeral(Some(dir.path()), eph);
+
+        // Reload cleanly from disk in a fresh ledger.
+        let mut reloaded = UsageLedger::default();
+        reloaded.ensure_loaded(Some(dir.path()));
+        let all = reloaded.query(
+            &UsageQueryRequest {
+                include_delegated: true,
+                ..UsageQueryRequest::default()
+            },
+            1_795_860_020_000,
+        );
+        assert_eq!(all.sessions_total, 2);
+        assert_eq!(all.main_sessions, 1);
+        assert_eq!(all.delegated_sessions, 1);
+        assert_eq!(all.tokens.total, Some(7_950));
+        assert_eq!(all.by_key.len(), 1);
+        assert_eq!(all.by_key[0].key_profile, "cus-resp · CUS_RESP_API_KEY");
+
+        // Excluding delegated omits the ephemeral child cleanly.
+        let main_only = reloaded.query(
+            &UsageQueryRequest {
+                include_delegated: false,
+                ..UsageQueryRequest::default()
+            },
+            1_795_860_020_000,
+        );
+        assert_eq!(main_only.sessions_total, 1);
+        assert_eq!(main_only.tokens.total, Some(5_350));
+    }
+}
