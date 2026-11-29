@@ -176,9 +176,10 @@ async fn binary_tools_produce_exact_files_native_results_and_canonical_sources()
         3,
         "read and shell mutations must not be attributed as write/edit"
     );
+    let resolved = fs::canonicalize(workspace.path().join("nested/file")).unwrap();
     for (record, id) in records.iter().zip(["write", "edit", "rejected-edit"]) {
         assert_eq!(record["origin"], "tool");
-        assert_eq!(record["path"], "nested/file");
+        assert_eq!(record["path"], resolved.to_str().unwrap());
         assert_eq!(record["change_ref"]["session_id"], target["session_id"]);
         assert_eq!(
             record["change_ref"]["tool_call"],
