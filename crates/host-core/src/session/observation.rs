@@ -695,13 +695,34 @@ impl SessionController {
                 .data,
             });
         }
+        // Broad subscriptions rehydrate the current conversation, not every
+        // previously visited branch. An explicit Turn subscription remains an
+        // audit view. Build membership once, including failed/cancelled Turns.
+        let visible = (turn.is_none() && state.tree.generation() != 0).then(|| {
+            let records = state.readable_history.as_deref().expect("indexed history");
+            state
+                .tree
+                .route()
+                .iter()
+                .filter_map(|&position| match &records[position].entry {
+                    HistoryEntry::TurnFinished { turn_id, .. } => Some(turn_id),
+                    _ => None,
+                })
+                .chain(state.active.iter().map(|active| &active.info.id))
+                .collect::<std::collections::HashSet<_>>()
+        });
         let turns = state
             .completed
             .values()
             .map(|result| &result.info)
             .chain(state.active.iter().map(|active| &active.info));
         let mut found = turn.is_none();
-        for info in turns.filter(|info| turn.is_none_or(|id| id == &info.id)) {
+        for info in turns.filter(|info| {
+            turn.is_none_or(|id| id == &info.id)
+                && visible
+                    .as_ref()
+                    .is_none_or(|visible| visible.contains(&info.id))
+        }) {
             found = true;
             let source = self.turn_identity(info);
             if states {

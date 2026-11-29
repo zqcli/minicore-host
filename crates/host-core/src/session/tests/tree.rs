@@ -84,6 +84,27 @@ async fn branch_selection_changes_actual_requests_without_replaying_work() {
             .is_none()
     );
     assert_eq!(selection.draft.as_deref(), Some(exact.as_str()));
+    let (baseline, output) = fixture
+        .session
+        .observation_baseline(None, true, true)
+        .unwrap();
+    assert!(baseline.iter().any(
+        |item| matches!(item, crate::StateEvent::Turn { source, .. } if source.turn_id == first)
+    ));
+    assert!(!baseline.iter().any(
+        |item| matches!(item, crate::StateEvent::Turn { source, .. } if source.turn_id == second)
+    ));
+    assert!(output.iter().all(|position| match &position.source {
+        OutputSource::Model { source } => source.turn.turn_id != second,
+        OutputSource::Toolcall { source } => source.turn.turn_id != second,
+    }));
+    let audit = fixture
+        .session
+        .observation_baseline(Some(&second), true, true)
+        .unwrap();
+    assert!(audit.0.iter().any(
+        |item| matches!(item, crate::StateEvent::Turn { source, .. } if source.turn_id == second)
+    ));
     assert_eq!(model.requests.lock().unwrap().len(), 2);
     let error = fixture
         .session
@@ -471,4 +492,84 @@ async fn derived_checkpoint_cannot_bless_an_external_native_edit() {
     assert!(fixture.store.read_tree_page(None, 50).unwrap().is_none());
     fixture.session.checkpoint_tree().await;
     assert!(fixture.store.read_tree_page(None, 50).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn indexed_preview_does_not_wait_for_native_decode_and_release_fences_both_readers() {
+    use crate::backend::TestReadGate;
+    use std::time::Duration;
+    let fixture = setup(
+        Arc::new(Resources {
+            model: model(vec![final_events("answer")]),
+            tools: ToolSet::default(),
+        }),
+        |inner| inner,
+    );
+    let id = complete(&fixture, "question", 1).await;
+    fixture.session.backend.release().await.unwrap();
+    let backend = Arc::new(JournalHistory::new(fixture.store.clone()));
+    let gate = TestReadGate::new();
+    backend.gate_cold_read(gate.clone());
+    let reader = {
+        let backend = backend.clone();
+        tokio::spawn(async move { backend.read_cold().await })
+    };
+    gate.reached().await;
+    let page = tokio::time::timeout(
+        Duration::from_millis(500),
+        backend.tree_page(SessionTreeRequest {
+            offset: None,
+            limit: 50,
+        }),
+    )
+    .await
+    .expect("a valid preview must not wait for authoritative native decoding")
+    .unwrap()
+    .unwrap();
+    assert_eq!(page.meta.selected, Some(id));
+    let mut release = {
+        let backend = backend.clone();
+        tokio::spawn(async move { backend.release().await })
+    };
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), &mut release)
+            .await
+            .is_err()
+    );
+    gate.release();
+    reader.await.unwrap().unwrap();
+    release.await.unwrap().unwrap();
+    assert_eq!(
+        backend
+            .tree_page(SessionTreeRequest::default())
+            .await
+            .unwrap_err()
+            .kind(),
+        Some(FaultKind::SessionLifecycleClosed)
+    );
+
+    let backend = Arc::new(JournalHistory::new(fixture.store.clone()));
+    let preview_gate = TestReadGate::new();
+    let preview = backend.hold_tree_preview_for_test(preview_gate.clone());
+    preview_gate.reached().await;
+    let mut release = {
+        let backend = backend.clone();
+        tokio::spawn(async move { backend.release().await })
+    };
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), &mut release)
+            .await
+            .is_err()
+    );
+    preview_gate.release();
+    preview.await.unwrap();
+    release.await.unwrap().unwrap();
+    assert_eq!(
+        backend
+            .tree_page(SessionTreeRequest::default())
+            .await
+            .unwrap_err()
+            .kind(),
+        Some(FaultKind::SessionLifecycleClosed)
+    );
 }

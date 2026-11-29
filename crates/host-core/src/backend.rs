@@ -9,7 +9,7 @@ use minicore_host_storage::{
 use std::{
     future::Future,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
 };
 
 pub type SaveFuture<'a> =
@@ -107,9 +107,12 @@ impl HistoryBackend for MemoryHistory {
 pub struct JournalHistory {
     mode: StorageMode,
     state: Arc<Mutex<JournalState>>,
+    // One shared store slot, not a second root lease. Valid preview reads do not
+    // wait behind native decoding, and release fences both kinds of readers.
+    store: Arc<RwLock<Option<SessionStore>>>,
 }
 struct JournalState {
-    store: Option<SessionStore>,
+    store: Arc<RwLock<Option<SessionStore>>>,
     journal: Option<SessionJournal>,
     pending: Option<PendingAppend>,
     tree_index_ready: bool,
@@ -127,13 +130,12 @@ enum PendingAppend {
     Accepted(SaveRange),
 }
 impl JournalState {
-    fn store(&self) -> Result<&SessionStore, Fault> {
-        self.store.as_ref().ok_or_else(|| {
-            Fault::new(
-                FaultKind::SessionLifecycleClosed,
-                "history resources were retired",
-            )
-        })
+    fn store(&self) -> Result<SessionStore, Fault> {
+        self.store
+            .read()
+            .expect("store lock poisoned")
+            .clone()
+            .ok_or_else(retired_history)
     }
     fn prepare_original(&mut self) -> Result<SaveRange, Fault> {
         if self.journal.is_none() {
@@ -163,13 +165,7 @@ impl JournalState {
     ) -> Result<minicore_host_protocol::PersistenceState, Fault> {
         let range = self.prepare_original()?;
         let journal = self.journal.as_mut().expect("opened journal");
-        if self
-            .store
-            .as_ref()
-            .is_some_and(|store| store.mode() == StorageMode::Persistent)
-            && !range.is_empty()
-            && journal.pending_range() != Some(range)
-        {
+        if !range.is_empty() && journal.pending_range() != Some(range) {
             return Err(Fault::new(
                 FaultKind::SessionHistoryWriteFailed,
                 "journal no longer owns the original accepted range",
@@ -193,10 +189,13 @@ impl JournalState {
 }
 impl JournalHistory {
     pub fn new(store: SessionStore) -> Self {
+        let mode = store.mode();
+        let store = Arc::new(RwLock::new(Some(store)));
         Self {
-            mode: store.mode(),
+            mode,
+            store: Arc::clone(&store),
             state: Arc::new(Mutex::new(JournalState {
-                store: Some(store),
+                store,
                 journal: None,
                 pending: None,
                 tree_index_ready: false,
@@ -229,7 +228,7 @@ impl HistoryBackend for JournalHistory {
                         "the original pending save must be reconciled before history can reload",
                     ));
                 }
-                let store = current.store()?.clone();
+                let store = current.store()?;
                 // loaded_records is an opening baseline, not a live history cache.
                 // Only a quiescent owner calls load. Never reload to manufacture
                 // acknowledgement of a failed original append.
@@ -303,11 +302,23 @@ impl HistoryBackend for JournalHistory {
     }
     fn tree_page(&self, request: SessionTreeRequest) -> TreePageFuture<'_> {
         let state = Arc::clone(&self.state);
+        let store_slot = Arc::clone(&self.store);
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
+                {
+                    let slot = store_slot.read().expect("store lock poisoned");
+                    let store = slot.as_ref().ok_or_else(retired_history)?;
+                    if let Some(page) = store
+                        .read_tree_page(request.offset, request.limit)
+                        .ok()
+                        .flatten()
+                    {
+                        return Ok(Some(page));
+                    }
+                } // Never wait for the journal while retaining a preview read guard.
                 #[allow(unused_mut)]
                 let mut current = state.lock().expect("journal mutex poisoned");
-                let store = current.store()?.clone();
+                let store = current.store()?;
                 if current.journal.is_some() || current.pending.is_some() {
                     return Ok(None);
                 }
@@ -381,7 +392,7 @@ impl HistoryBackend for JournalHistory {
                     {
                         return Ok(());
                     }
-                    let Some(store) = &current.store else {
+                    let Ok(store) = current.store() else {
                         return Ok(());
                     };
                     let source = current
@@ -493,7 +504,7 @@ impl HistoryBackend for JournalHistory {
                 // The Session's accepted owner fence prevents future append/load.
                 // This disk-only guard also waits for any already-started worker.
                 let journal = current.journal.take();
-                let store = current.store.take();
+                let store = current.store.write().expect("store lock poisoned").take();
                 drop(current);
                 drop(journal);
                 drop(store);
@@ -520,6 +531,12 @@ fn saved_turn_records(records: &[HistoryRecord], id: &TurnId) -> Result<Vec<Hist
         .collect())
 }
 
+fn retired_history() -> Fault {
+    Fault::new(
+        FaultKind::SessionLifecycleClosed,
+        "history resources were retired",
+    )
+}
 fn save_worker_fault(_: tokio::task::JoinError) -> Fault {
     Fault::new(
         FaultKind::SessionHistoryWriteFailed,
@@ -561,6 +578,18 @@ pub(crate) enum TestAppendFault {
 }
 #[cfg(test)]
 impl JournalHistory {
+    pub(crate) fn hold_tree_preview_for_test(
+        &self,
+        gate: Arc<TestReadGate>,
+    ) -> tokio::task::JoinHandle<()> {
+        let store = Arc::clone(&self.store);
+        tokio::task::spawn_blocking(move || {
+            let slot = store.read().unwrap();
+            assert!(slot.is_some());
+            gate.block();
+            drop(slot);
+        })
+    }
     pub(crate) fn tree_native_reads(&self) -> usize {
         self.state.lock().unwrap().tree_native_reads
     }
