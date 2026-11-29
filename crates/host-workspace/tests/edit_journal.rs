@@ -131,12 +131,19 @@ async fn absolute_edit_targets_survive_restore_without_reading_the_target() {
     .unwrap();
     assert_eq!(result.hunks[0].lines[0].text, "retained\n");
     assert!(!target.exists());
+    let sep = std::path::MAIN_SEPARATOR;
     for invalid in [
-        target.join("../escape"),
-        root.path().ancestors().last().unwrap().to_path_buf(),
+        format!("{path}{sep}..{sep}escape"),
+        root.path()
+            .ancestors()
+            .last()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned(),
     ] {
         let actual = journal.append(EditRecord {
-            path: invalid.to_str().unwrap().into(),
+            path: invalid.clone(),
             ..record.clone()
         });
         assert!(
