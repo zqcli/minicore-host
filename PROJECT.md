@@ -1,6 +1,11 @@
 # MiniCore Host
 
-## Current checkpoint: Host 0.13.2
+## Current checkpoint: Host 0.13.6
+
+[Task 130](tasks/130-session-diff-performance/TASK.md) records the Session diff
+and cold history paging changes, their 0.13.5 baselines, and paired TUI checks.
+
+## Previous checkpoint: Host 0.13.2
 
 [Task 129](tasks/129-host-tui-api-cleanup/TASK.md) records the API cleanup and
 paired TUI verification. Compare the Host code checkpoint

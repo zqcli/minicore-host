@@ -1,6 +1,6 @@
 # JSON configuration directories
 
-Host 0.13.5 uses one explicit configuration directory. Files are UTF-8 standard
+Host 0.13.6 uses one explicit configuration directory. Files are UTF-8 standard
 JSON: no TOML, comments, legacy-file fallback or automatic migration. Runtime
 persistence stays in the separate data root.
 
