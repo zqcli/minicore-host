@@ -41,6 +41,7 @@ pub use usage::{
 
 pub use backend::{
     HistoryBackend, HistoryReadFuture, JournalHistory, LoadFuture, MemoryHistory, SaveFuture,
+    TreeCheckpoint, TreePageFuture,
 };
 mod resources;
 pub use control::{CallerContext, ConnectionHandle, NetworkStatus};

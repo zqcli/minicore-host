@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 pub struct HistoryTreeNode {
     pub turn_id: TurnId,
     pub parent: Option<TurnId>,
+    pub depth: u32,
     pub prompt: Option<String>,
     pub reply: Option<String>,
     pub prompt_position: Option<usize>,
@@ -49,6 +50,47 @@ impl HistoryTree {
     }
     pub fn selected(&self) -> Option<&TurnId> {
         self.selected.as_ref()
+    }
+    pub fn selected_offset(&self) -> Option<u64> {
+        self.selected
+            .as_ref()
+            .and_then(|id| self.by_id.get(id))
+            .map(|&index| index as u64)
+    }
+    pub fn index_nodes(&self, start: usize, end: usize) -> Vec<crate::TreeIndexNode> {
+        self.nodes[start..end]
+            .iter()
+            .map(|node| crate::TreeIndexNode {
+                turn_id: node.turn_id.clone(),
+                parent: node.parent.clone(),
+                depth: node.depth,
+                prompt: node.prompt.clone(),
+                reply: node.reply.clone(),
+            })
+            .collect()
+    }
+    /// The caller captures the source stamp before reading authoritative records.
+    /// Complete rebuilds happen only on cache miss; ordinary appends update a tail.
+    pub fn write_index(
+        &self,
+        store: &crate::SessionStore,
+        source: crate::TreeIndexSource,
+        records_len: u64,
+    ) -> Result<bool, crate::StorageError> {
+        for start in (0..self.nodes.len()).step_by(crate::TREE_INDEX_PAGE_SIZE as usize) {
+            let end = (start + crate::TREE_INDEX_PAGE_SIZE as usize).min(self.nodes.len());
+            store.write_tree_page(
+                start as u64 / crate::TREE_INDEX_PAGE_SIZE,
+                &self.index_nodes(start, end),
+            )?;
+        }
+        store.publish_tree_index(&crate::TreeIndexMeta {
+            source,
+            records_len,
+            total_nodes: self.nodes.len() as u64,
+            selected: self.selected.clone(),
+            selected_offset: self.selected_offset(),
+        })
     }
     pub fn generation(&self) -> u64 {
         self.generation
@@ -153,6 +195,11 @@ impl HistoryTree {
                     if *outcome == TurnOutcome::Completed {
                         let node = HistoryTreeNode {
                             turn_id: turn_id.clone(),
+                            depth: pending
+                                .parent
+                                .as_ref()
+                                .and_then(|id| self.node(id))
+                                .map_or(0, |node| node.depth + 1),
                             parent: pending.parent,
                             prompt: pending.prompt,
                             reply: pending.reply,

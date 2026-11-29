@@ -5,6 +5,30 @@ use crate::{SessionTreeData, SessionTreeNode, SessionTreeSelectionData};
 use minicore_host_storage::HistoryTree;
 
 impl SessionController {
+    pub(super) async fn checkpoint_tree(&self) {
+        if self.backend.mode() != StorageMode::Persistent {
+            return;
+        }
+        let checkpoint = {
+            let state = self.state.lock().expect("Session mutex poisoned");
+            if state.readable_history.is_none() || state.history_work.is_some() {
+                return;
+            }
+            let total = state.tree.nodes().len();
+            let start = total.saturating_sub(1)
+                / minicore_host_storage::TREE_INDEX_PAGE_SIZE as usize
+                * minicore_host_storage::TREE_INDEX_PAGE_SIZE as usize;
+            crate::backend::TreeCheckpoint {
+                records_len: state.history_position,
+                total_nodes: total as u64,
+                selected: state.tree.selected().cloned(),
+                selected_offset: state.tree.selected_offset(),
+                tail: state.tree.index_nodes(start, total),
+            }
+        };
+        self.backend.checkpoint_tree(checkpoint).await;
+    }
+
     pub(crate) async fn tree(
         &self,
         caller: &CallerContext,
@@ -20,6 +44,29 @@ impl SessionController {
             let changed = self.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
+            if let Some(page) = self.access.read(caller, || {
+                self.ensure_visible()?;
+                let state = self.state.lock().expect("Session mutex poisoned");
+                Ok(state
+                    .readable_history
+                    .as_ref()
+                    .map(|_| tree_page(&state.tree, request)))
+            })? {
+                return Ok(page);
+            }
+            if let Some(page) = self.backend.tree_page(request).await? {
+                return self.access.read(caller, || {
+                    self.ensure_visible()?;
+                    let state = self.state.lock().expect("Session mutex poisoned");
+                    Ok(if state.readable_history.is_some() {
+                        tree_page(&state.tree, request)
+                    } else {
+                        indexed_page(page)
+                    })
+                });
+            }
+            // Custom backends without sidecar support retain their one cold
+            // in-memory index; real disk backends always check their native stamp.
             if let Some(page) = self.access.read(caller, || {
                 self.ensure_visible()?;
                 let state = self.state.lock().expect("Session mutex poisoned");
@@ -156,6 +203,7 @@ impl SessionController {
                 .as_mut()
                 .expect("loaded history")
                 .push(record.clone());
+            state.last_visible_result = None;
             state.rebuild_context()?;
             state.history_position += 1;
             state.history_loaded = true;
@@ -256,7 +304,12 @@ fn tree_idle(state: &SessionState) -> Result<(), Fault> {
     Ok(())
 }
 fn tree_page(tree: &HistoryTree, request: SessionTreeRequest) -> SessionTreeData {
-    let start = usize::try_from(request.offset)
+    let offset = request.offset.unwrap_or_else(|| {
+        tree.selected_offset()
+            .unwrap_or(0)
+            .saturating_sub(u64::from(request.limit) - 1)
+    });
+    let start = usize::try_from(offset)
         .unwrap_or(usize::MAX)
         .min(tree.nodes().len());
     let end = start
@@ -264,16 +317,37 @@ fn tree_page(tree: &HistoryTree, request: SessionTreeRequest) -> SessionTreeData
         .min(tree.nodes().len());
     SessionTreeData {
         selected: tree.selected().cloned(),
+        start_offset: start as u64,
         nodes: tree.nodes()[start..end]
             .iter()
             .map(|node| SessionTreeNode {
                 turn_id: node.turn_id.clone(),
                 parent: node.parent.clone(),
+                depth: node.depth,
                 prompt: node.prompt.clone(),
                 reply: node.reply.clone(),
             })
             .collect(),
         next_offset: (end < tree.nodes().len()).then_some(end as u64),
+    }
+}
+fn indexed_page(page: minicore_host_storage::TreeIndexPage) -> SessionTreeData {
+    let end = page.offset + page.nodes.len() as u64;
+    SessionTreeData {
+        selected: page.meta.selected,
+        start_offset: page.offset,
+        next_offset: (end < page.meta.total_nodes).then_some(end),
+        nodes: page
+            .nodes
+            .into_iter()
+            .map(|node| SessionTreeNode {
+                turn_id: node.turn_id,
+                parent: node.parent,
+                depth: node.depth,
+                prompt: node.prompt,
+                reply: node.reply,
+            })
+            .collect(),
     }
 }
 fn branch_export(
@@ -306,4 +380,41 @@ fn anchor_missing() -> Fault {
 }
 fn tree_load_fault(error: minicore_host_storage::HistoryProblem) -> Fault {
     Fault::new(FaultKind::SessionHistoryLoadFailed, error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn default_tree_page_fills_fifty_rows_in_a_fifty_one_turn_session() {
+        let id = SessionId::new().unwrap();
+        let rows = (0..51)
+            .map(|position| {
+                HistoryRecord::new(
+                    id.clone(),
+                    position,
+                    HistoryEntry::TurnFinished {
+                        turn_id: TurnId::new().unwrap(),
+                        finished_at: Timestamp::now(),
+                        requests: 0,
+                        tool_rounds: 0,
+                        model_attempts: Vec::new(),
+                        outcome: TurnOutcome::Completed,
+                        reason: None,
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        let tree = minicore_host_storage::HistoryTree::from_records(&rows).unwrap();
+        let page = tree_page(
+            &tree,
+            SessionTreeRequest {
+                offset: None,
+                limit: 50,
+            },
+        );
+        assert_eq!(page.start_offset, 1);
+        assert_eq!(page.nodes.len(), 50);
+        assert_eq!(page.nodes[49].turn_id, page.selected.unwrap());
+    }
 }

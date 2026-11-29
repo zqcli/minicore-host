@@ -75,6 +75,14 @@ pub struct SessionJournal {
     failure: Option<TestFailure>,
 }
 impl SessionJournal {
+    /// Source identity of the last validated/confirmed native bytes, not a fresh
+    /// filesystem observation that could accidentally bless an external edit.
+    pub fn tree_index_source(&self) -> crate::TreeIndexSource {
+        crate::TreeIndexSource {
+            stamp: self.backend.stamp,
+        }
+    }
+
     pub(crate) fn persistent(owner: SessionStore, dir: Directory) -> Result<Self, StorageError> {
         let file = dir.open_history(true)?;
         let mut file = lock_history(file, &dir.path)?;
@@ -489,8 +497,8 @@ pub(crate) fn lock_history(file: File, directory: &Path) -> Result<FileHandle, S
         )),
     }
 }
-#[derive(Clone, Copy, Eq, PartialEq)]
-struct FileStamp {
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct FileStamp {
     dev: u64,
     ino: u64,
     len: u64,
@@ -507,7 +515,7 @@ struct FileStamp {
 }
 impl FileStamp {
     #[cfg(unix)]
-    fn read(file: &File, dir: &Path) -> Result<Self, StorageError> {
+    pub(crate) fn read(file: &File, dir: &Path) -> Result<Self, StorageError> {
         let m = file.metadata().map_err(|e| {
             crate::error::io_error("inspect history range", dir.join("history.jsonl"), e)
         })?;
@@ -521,7 +529,7 @@ impl FileStamp {
     }
 
     #[cfg(windows)]
-    fn read(file: &File, dir: &Path) -> Result<Self, StorageError> {
+    pub(crate) fn read(file: &File, dir: &Path) -> Result<Self, StorageError> {
         use std::os::windows::fs::MetadataExt;
         let metadata = file.metadata().map_err(|e| {
             crate::error::io_error("inspect history range", dir.join("history.jsonl"), e)

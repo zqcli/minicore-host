@@ -259,6 +259,7 @@ impl SessionController {
             state.tree = Default::default();
             state.cold_tree = None;
             state.last_compaction = None;
+            state.last_visible_result = None;
             state.history_loaded = false;
             self.publish(&mut state);
             retired

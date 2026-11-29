@@ -514,10 +514,11 @@ impl SessionStore {
         if dir
             .entries()?
             .iter()
-            .any(|s| s != "session.json" && s != "history.jsonl")
+            .any(|s| s != "session.json" && s != "history.jsonl" && s != "tree-index")
         {
             return Err(StorageError::DirectoryNotEmpty);
         }
+        self.delete_tree_index()?;
         if dir.contains("history.jsonl")? {
             let history = dir.open_history(true)?;
             let _history = crate::journal::lock_history(history, &dir.path)?;

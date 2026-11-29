@@ -157,6 +157,21 @@ async fn routes_copy_and_reopen_without_replaying_turns() {
     assert_eq!(fixture.model.calls.load(Ordering::SeqCst), 2);
     let right = completed(&session, &fixture, "new branch").await;
 
+    let initial = session
+        .tree(
+            SessionTreeRequest {
+                offset: None,
+                limit: 1,
+            },
+            options(5000),
+        )
+        .await
+        .unwrap()
+        .data;
+    assert_eq!(initial.start_offset, 2);
+    assert_eq!(initial.nodes[0].turn_id, right);
+    assert_eq!(initial.next_offset, None);
+
     for (index, turn) in [first.clone(), left.clone(), right.clone()]
         .iter()
         .enumerate()
@@ -164,7 +179,7 @@ async fn routes_copy_and_reopen_without_replaying_turns() {
         let page = session
             .tree(
                 SessionTreeRequest {
-                    offset: index as u64,
+                    offset: Some(index as u64),
                     limit: 1,
                 },
                 options(5000),
@@ -172,10 +187,12 @@ async fn routes_copy_and_reopen_without_replaying_turns() {
             .await
             .unwrap();
         assert_eq!(page.data.selected, Some(right.clone()));
+        assert_eq!(page.data.start_offset, index as u64);
         assert_eq!(page.data.nodes.len(), 1);
         let node = &page.data.nodes[0];
         assert_eq!(&node.turn_id, turn);
         assert_eq!(node.parent, (index != 0).then(|| first.clone()));
+        assert_eq!(node.depth, u32::from(index != 0));
         assert!(node.prompt.as_ref().unwrap().len() < long_input.len());
         assert_eq!(
             page.data.next_offset,
@@ -265,6 +282,21 @@ async fn routes_copy_and_reopen_without_replaying_turns() {
     .unwrap();
     let client = HostClient::in_process(reopened).unwrap();
     let session = client.session(original);
+    let reopened_page = session
+        .tree(
+            SessionTreeRequest {
+                offset: None,
+                limit: 1,
+            },
+            options(5000),
+        )
+        .await
+        .unwrap()
+        .data;
+    assert_eq!(reopened_page.start_offset, 1);
+    assert_eq!(reopened_page.selected, Some(left.clone()));
+    assert_eq!(reopened_page.nodes[0].turn_id, left);
+    assert_eq!(reopened_page.next_offset, Some(2));
     assert_eq!(
         prompts(&session).await,
         ["shared parent".to_owned(), long_input]

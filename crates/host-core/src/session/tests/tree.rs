@@ -74,6 +74,15 @@ async fn branch_selection_changes_actual_requests_without_replaying_work() {
         .await
         .unwrap();
     assert_eq!(selection.selected.as_ref(), Some(&first));
+    assert!(
+        fixture
+            .session
+            .snapshot(&caller)
+            .unwrap()
+            .data
+            .last_result
+            .is_none()
+    );
     assert_eq!(selection.draft.as_deref(), Some(exact.as_str()));
     assert_eq!(model.requests.lock().unwrap().len(), 2);
     let error = fixture
@@ -90,6 +99,17 @@ async fn branch_selection_changes_actual_requests_without_replaying_work() {
         .unwrap_err();
     assert_eq!(error.kind(), Some(FaultKind::SessionHistoryCursorInvalid));
     let third = complete(&fixture, "new branch C", 3).await;
+    assert_eq!(
+        fixture
+            .session
+            .snapshot(&caller)
+            .unwrap()
+            .data
+            .last_result
+            .unwrap()
+            .turn_id,
+        third
+    );
     {
         let requests = model.requests.lock().unwrap();
         let users = requests[2]
@@ -296,4 +316,147 @@ async fn failed_tree_selection_save_reconciles_without_second_append_or_model() 
                 .is_none()
         );
     }
+}
+
+#[tokio::test]
+async fn cold_tree_pages_rebuild_once_and_resident_append_checkpoints_only_the_tail() {
+    let model = model(vec![final_events("live reply")]);
+    let retained = Arc::new(Mutex::new(None));
+    let fixture = setup(
+        Arc::new(Resources {
+            model: model.clone(),
+            tools: ToolSet::default(),
+        }),
+        |backend| {
+            *retained.lock().unwrap() = Some(backend.clone());
+            backend
+        },
+    );
+    let backend = retained.lock().unwrap().clone().unwrap();
+    let ids = (0..300).map(|_| TurnId::new().unwrap()).collect::<Vec<_>>();
+    let mut journal = fixture.store.open_journal().unwrap();
+    journal
+        .accept(
+            ids.iter()
+                .map(|id| HistoryEntry::TurnFinished {
+                    turn_id: id.clone(),
+                    finished_at: Timestamp::now(),
+                    requests: 0,
+                    tool_rounds: 0,
+                    model_attempts: Vec::new(),
+                    outcome: TurnOutcome::Completed,
+                    reason: None,
+                })
+                .collect(),
+        )
+        .unwrap();
+    journal.persist_pending().unwrap();
+    drop(journal);
+    let caller = fixture.connection.caller();
+    let request = SessionTreeRequest {
+        offset: None,
+        limit: 50,
+    };
+    let (page, again) = tokio::join!(
+        fixture.session.tree(&caller, request),
+        fixture.session.tree(&caller, request)
+    );
+    let page = page.unwrap();
+    assert_eq!(page, again.unwrap());
+    assert_eq!(page.start_offset, 250);
+    assert_eq!(page.nodes.len(), 50);
+    assert_eq!(page.nodes[49].depth, 299);
+    assert_eq!(page.selected, Some(ids[299].clone()));
+    assert_eq!(backend.tree_native_reads(), 1);
+    assert_eq!(model.calls.load(Ordering::SeqCst), 0);
+    assert!(
+        fixture
+            .session
+            .state
+            .lock()
+            .unwrap()
+            .readable_history
+            .is_none()
+    );
+    // Editing native history outside the resident owner invalidates its stamp.
+    let mut journal = fixture.store.open_journal().unwrap();
+    journal
+        .accept(vec![HistoryEntry::TreeSelected {
+            turn_id: Some(ids[10].clone()),
+        }])
+        .unwrap();
+    journal.persist_pending().unwrap();
+    drop(journal);
+    let old_anchor = fixture.session.tree(&caller, request).await.unwrap();
+    assert_eq!(old_anchor.start_offset, 0);
+    assert_eq!(old_anchor.selected, Some(ids[10].clone()));
+    assert_eq!(backend.tree_native_reads(), 2);
+    let cache = fixture.store.canonical_path().join("tree-index");
+    let first_page = std::fs::read(cache.join("page-0.json")).unwrap();
+    let first_stamp = std::fs::metadata(cache.join("page-0.json"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    let live = complete(&fixture, "resident branch", 1).await;
+    let saved = fixture.store.read_tree_page(None, 50).unwrap().unwrap();
+    assert_eq!(saved.offset, 251);
+    assert_eq!(saved.nodes.len(), 50);
+    assert_eq!(saved.meta.selected, Some(live.clone()));
+    assert_eq!(saved.nodes[49].parent, Some(ids[10].clone()));
+    assert_eq!(saved.nodes[49].depth, 11);
+    assert_eq!(
+        std::fs::read(cache.join("page-0.json")).unwrap(),
+        first_page
+    );
+    assert_eq!(
+        std::fs::metadata(cache.join("page-0.json"))
+            .unwrap()
+            .modified()
+            .unwrap(),
+        first_stamp
+    );
+    fixture
+        .session
+        .control(
+            &caller,
+            SessionControlRequest {
+                operation_id: OperationId::new().unwrap(),
+            },
+            SessionControlKind::Unload,
+        )
+        .unwrap();
+    backend.release().await.unwrap();
+    let restarted = JournalHistory::new(fixture.store.clone());
+    let cold = restarted.tree_page(request).await.unwrap().unwrap();
+    assert_eq!(cold.meta.selected, Some(live));
+    assert_eq!(cold.nodes.len(), 50);
+    assert_eq!(restarted.tree_native_reads(), 0);
+    assert_eq!(model.calls.load(Ordering::SeqCst), 1);
+    // Cache damage cannot turn valid native history into a failed conversation.
+    std::fs::write(cache.join("manifest.json"), b"invalid").unwrap();
+    let repaired = restarted.tree_page(request).await.unwrap().unwrap();
+    assert_eq!(repaired, cold);
+    assert_eq!(restarted.tree_native_reads(), 1);
+}
+
+#[tokio::test]
+async fn derived_checkpoint_cannot_bless_an_external_native_edit() {
+    let fixture = setup(
+        Arc::new(Resources {
+            model: model(vec![final_events("answer")]),
+            tools: ToolSet::default(),
+        }),
+        |inner| inner,
+    );
+    complete(&fixture, "question", 1).await;
+    assert!(fixture.store.read_tree_page(None, 50).unwrap().is_some());
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(fixture.store.canonical_path().join("history.jsonl"))
+        .unwrap();
+    file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))
+        .unwrap();
+    assert!(fixture.store.read_tree_page(None, 50).unwrap().is_none());
+    fixture.session.checkpoint_tree().await;
+    assert!(fixture.store.read_tree_page(None, 50).unwrap().is_none());
 }

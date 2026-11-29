@@ -459,7 +459,9 @@ impl SessionController {
             }
         };
         let result = history::checked_save(async { self.backend.append(save.1).await }).await;
-        let _ = self.settle_save(&save.0, result);
+        if self.settle_save(&save.0, result).is_ok() {
+            self.checkpoint_tree().await;
+        }
         self.checkpoint_activity();
     }
     fn record_utility(

@@ -1796,7 +1796,13 @@ async fn tree_pages_reuse_one_cold_index_without_loading_execution() {
     loop {
         let page = fixture
             .session
-            .tree(&caller, SessionTreeRequest { offset, limit: 256 })
+            .tree(
+                &caller,
+                SessionTreeRequest {
+                    offset: Some(offset),
+                    limit: 256,
+                },
+            )
             .await
             .unwrap();
         count += page.nodes.len();

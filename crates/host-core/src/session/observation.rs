@@ -864,7 +864,7 @@ impl SessionController {
                     .and_then(|work| work.fault.clone())
                     .or_else(|| state.close_fault.clone()),
                 block_reason: control.block_reason,
-                last_result: state.completion_order.last().map(|id| TurnRef {
+                last_result: state.last_visible_result.as_ref().map(|id| TurnRef {
                     session_id: state.info.id.clone(),
                     turn_id: id.clone(),
                 }),

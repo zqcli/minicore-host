@@ -20,7 +20,8 @@ pub struct SessionForkOrigin {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionTreeRequest {
-    pub offset: u64,
+    /// Omit to load the page containing the current anchor.
+    pub offset: Option<u64>,
     pub limit: u16,
 }
 
@@ -31,7 +32,7 @@ impl SessionTreeRequest {
 impl Default for SessionTreeRequest {
     fn default() -> Self {
         Self {
-            offset: 0,
+            offset: None,
             limit: Self::MAX_LIMIT,
         }
     }

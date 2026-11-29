@@ -14,6 +14,9 @@ use std::{fs, process::Command};
 mod test_support;
 use tempfile::TempDir;
 
+#[path = "storage/tree_index.rs"]
+mod tree_index_tests;
+
 #[path = "../src/testing/read.rs"]
 mod history_fixture;
 use history_fixture::read_history_bytes;

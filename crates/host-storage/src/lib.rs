@@ -27,6 +27,7 @@ mod strict_json;
 #[doc(hidden)]
 pub mod testing;
 mod tree;
+mod tree_index;
 
 pub use compaction::*;
 pub use error::*;
@@ -34,6 +35,7 @@ pub use journal::*;
 pub use objects::*;
 pub use records::*;
 pub use tree::*;
+pub use tree_index::*;
 
 /// Open a stable Host identity while retaining its exclusive root guard.
 ///

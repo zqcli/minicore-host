@@ -246,7 +246,15 @@ impl SessionController {
         entries: Vec<HistoryRecord>,
     ) -> Result<(), Fault> {
         let result = checked_save(async { self.backend.append(entries).await }).await;
-        self.settle_save(&binding, result)
+        self.settle_save(&binding, result)?;
+        if matches!(
+            &binding,
+            SaveBinding::TreeSelection(_) | SaveBinding::Compaction(_)
+        ) || matches!(&binding, SaveBinding::Turn(binding) if binding.boundary == Boundary::Terminal)
+        {
+            self.checkpoint_tree().await;
+        }
+        Ok(())
     }
     pub(super) fn register_compaction_save(
         &self,
@@ -562,6 +570,7 @@ impl SessionController {
                 if owner.settle_save(&binding, result).is_err() {
                     return;
                 }
+                owner.checkpoint_tree().await;
                 if let Some((turn_id, outcome, fault)) = terminal {
                     owner.finish_turn(&turn_id, outcome, fault).await;
                 }

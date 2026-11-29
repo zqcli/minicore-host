@@ -851,6 +851,7 @@ impl SessionController {
             active.started_at,
         );
         state.completion_order.push(turn_id.clone());
+        state.last_visible_result = Some(turn_id.clone());
         let mut inputs = active.consumed_inputs;
         for id in active.bound_inputs {
             if !inputs.contains(&id) {

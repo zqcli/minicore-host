@@ -1,7 +1,11 @@
 use minicore_host_protocol::{
-    Fault, FaultDetails, FaultKind, HistoryLoadDetails, PersistenceState, StorageMode, TurnId,
+    Fault, FaultDetails, FaultKind, HistoryLoadDetails, PersistenceState, SessionTreeRequest,
+    StorageMode, TurnId,
 };
-use minicore_host_storage::{HistoryRecord, SaveRange, SessionJournal, SessionStore};
+use minicore_host_storage::{
+    HistoryRecord, HistoryTree, SaveRange, SessionJournal, SessionStore, TREE_INDEX_PAGE_SIZE,
+    TreeIndexMeta, TreeIndexNode, TreeIndexPage,
+};
 use std::{
     future::Future,
     pin::Pin,
@@ -18,6 +22,17 @@ pub type LoadFuture<'a> =
 /// acquired the journal and must publish its accepted history instead.
 pub type HistoryReadFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Option<Vec<HistoryRecord>>, Fault>> + Send + 'a>>;
+/// Small derived browsing checkpoint, not an execution or save acknowledgement.
+/// At most one physical page is copied, independently of full history size.
+pub struct TreeCheckpoint {
+    pub records_len: u64,
+    pub total_nodes: u64,
+    pub selected: Option<TurnId>,
+    pub selected_offset: Option<u64>,
+    pub tail: Vec<TreeIndexNode>,
+}
+pub type TreePageFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Option<TreeIndexPage>, Fault>> + Send + 'a>>;
 pub trait HistoryBackend: Send + Sync + std::any::Any {
     fn mode(&self) -> StorageMode;
     /// Original entries in save order. The Session separately projects readable
@@ -32,6 +47,18 @@ pub trait HistoryBackend: Send + Sync + std::any::Any {
                 "this history backend does not support cold content reads",
             ))
         })
+    }
+    /// A derived preview page. None lets custom/nonpersistent backends use their
+    /// retained native index. This never acquires model execution resources.
+    fn tree_page(&self, _request: SessionTreeRequest) -> TreePageFuture<'_> {
+        Box::pin(async { Ok(None) })
+    }
+    /// Best-effort display cache only; a miss is rebuilt from native history.
+    fn checkpoint_tree(
+        &self,
+        _checkpoint: TreeCheckpoint,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async {})
     }
     /// Read validated records of one saved Turn without loading execution,
     /// reconciling a save, or requiring a cold journal. Loaded backends may use
@@ -85,6 +112,9 @@ struct JournalState {
     store: Option<SessionStore>,
     journal: Option<SessionJournal>,
     pending: Option<PendingAppend>,
+    tree_index_ready: bool,
+    #[cfg(test)]
+    tree_native_reads: usize,
     #[cfg(test)]
     failure: Option<TestAppendFault>,
     #[cfg(test)]
@@ -169,6 +199,9 @@ impl JournalHistory {
                 store: Some(store),
                 journal: None,
                 pending: None,
+                tree_index_ready: false,
+                #[cfg(test)]
+                tree_native_reads: 0,
                 #[cfg(test)]
                 failure: None,
                 #[cfg(test)]
@@ -202,6 +235,27 @@ impl HistoryBackend for JournalHistory {
                 // acknowledgement of a failed original append.
                 current.journal.take();
                 current.journal = Some(store.open_journal().map_err(load_fault)?);
+                // Execution is already loading native history. Build only a missing
+                // index here; later Turn boundaries replace one bounded tail page.
+                current.tree_index_ready = store.read_tree_page(None, 1).ok().flatten().is_some();
+                if !current.tree_index_ready {
+                    let records = current
+                        .journal
+                        .as_ref()
+                        .expect("opened journal")
+                        .loaded_records();
+                    let source = current
+                        .journal
+                        .as_ref()
+                        .expect("opened journal")
+                        .tree_index_source();
+                    current.tree_index_ready = HistoryTree::from_records(records)
+                        .ok()
+                        .and_then(|tree| {
+                            tree.write_index(&store, source, records.len() as u64).ok()
+                        })
+                        .unwrap_or(false);
+                }
                 Ok(current
                     .journal
                     .as_ref()
@@ -245,6 +299,113 @@ impl HistoryBackend for JournalHistory {
                     "history reader did not return a result",
                 )
             })?
+        })
+    }
+    fn tree_page(&self, request: SessionTreeRequest) -> TreePageFuture<'_> {
+        let state = Arc::clone(&self.state);
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                #[allow(unused_mut)]
+                let mut current = state.lock().expect("journal mutex poisoned");
+                let store = current.store()?.clone();
+                if current.journal.is_some() || current.pending.is_some() {
+                    return Ok(None);
+                }
+                if let Some(page) = store
+                    .read_tree_page(request.offset, request.limit)
+                    .ok()
+                    .flatten()
+                {
+                    return Ok(Some(page));
+                }
+                // The disk-only guard coalesces old/unindexed Session repair.
+                // A malformed cache cannot prevent a valid conversation opening.
+                #[cfg(test)]
+                {
+                    current.tree_native_reads += 1;
+                }
+                let source = store.tree_index_source().map_err(load_fault)?;
+                let records = store.read_history().map_err(load_fault)?.records;
+                let tree = HistoryTree::from_records(&records).map_err(|error| {
+                    Fault::new(FaultKind::SessionHistoryLoadFailed, error.to_string())
+                })?;
+                let _ = tree.write_index(&store, source, records.len() as u64);
+                let start = request
+                    .offset
+                    .unwrap_or_else(|| {
+                        tree.selected_offset()
+                            .unwrap_or(0)
+                            .saturating_sub(u64::from(request.limit) - 1)
+                    })
+                    .min(tree.nodes().len() as u64);
+                let end = start
+                    .saturating_add(u64::from(request.limit))
+                    .min(tree.nodes().len() as u64);
+                Ok(Some(TreeIndexPage {
+                    meta: TreeIndexMeta {
+                        source,
+                        records_len: records.len() as u64,
+                        total_nodes: tree.nodes().len() as u64,
+                        selected: tree.selected().cloned(),
+                        selected_offset: tree.selected_offset(),
+                    },
+                    offset: start,
+                    nodes: tree.index_nodes(start as usize, end as usize),
+                }))
+            })
+            .await
+            .map_err(|_| {
+                Fault::new(
+                    FaultKind::SessionHistoryLoadFailed,
+                    "tree index worker did not return",
+                )
+            })?
+        })
+    }
+    fn checkpoint_tree(
+        &self,
+        checkpoint: TreeCheckpoint,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        let state = Arc::clone(&self.state);
+        Box::pin(async move {
+            // Cache write failures leave a stale watermark, never a failed native
+            // save. A subsequent cold browse validates and repairs the cache.
+            let _ = tokio::task::spawn_blocking(
+                move || -> Result<(), minicore_host_storage::StorageError> {
+                    let current = state.lock().expect("journal mutex poisoned");
+                    if !current.tree_index_ready
+                        || current.pending.is_some()
+                        || current.journal.as_ref().is_none_or(|journal| {
+                            journal.positions().persisted != Some(checkpoint.records_len)
+                        })
+                    {
+                        return Ok(());
+                    }
+                    let Some(store) = &current.store else {
+                        return Ok(());
+                    };
+                    let source = current
+                        .journal
+                        .as_ref()
+                        .expect("checked journal")
+                        .tree_index_source();
+                    if !checkpoint.tail.is_empty() {
+                        store.write_tree_page(
+                            (checkpoint.total_nodes - 1) / TREE_INDEX_PAGE_SIZE,
+                            &checkpoint.tail,
+                        )?;
+                    }
+                    store.publish_tree_index(&TreeIndexMeta {
+                        source,
+                        records_len: checkpoint.records_len,
+                        total_nodes: checkpoint.total_nodes,
+                        selected: checkpoint.selected,
+                        selected_offset: checkpoint.selected_offset,
+                    })?;
+                    Ok(())
+                },
+            )
+            .await;
         })
     }
     fn read_saved_turn(&self, id: &minicore_host_protocol::TurnId) -> LoadFuture<'_> {
@@ -400,6 +561,9 @@ pub(crate) enum TestAppendFault {
 }
 #[cfg(test)]
 impl JournalHistory {
+    pub(crate) fn tree_native_reads(&self) -> usize {
+        self.state.lock().unwrap().tree_native_reads
+    }
     pub(crate) fn gate_cold_read(&self, gate: Arc<TestReadGate>) {
         self.state.lock().unwrap().read_gate = Some(gate);
     }
