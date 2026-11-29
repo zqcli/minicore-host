@@ -1,6 +1,12 @@
 # MiniCore Host
 
-## Current checkpoint: Host 0.13.6
+## Current local change: conversation trees (0.13.6)
+
+[Task 131](tasks/131-session-tree/TASK.md) records same-Session tree
+navigation, independent history copies, and on-demand paging in TUI. This
+work is local only, retains the package versions, and has no remote CI.
+
+## Previous checkpoint: Host 0.13.6
 
 [Task 130](tasks/130-session-diff-performance/TASK.md) records the Session diff
 and cold history paging changes, their 0.13.5 baselines, and paired TUI checks.
