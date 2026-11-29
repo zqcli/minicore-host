@@ -103,6 +103,7 @@ impl SessionController {
                     self.handoff_delegation_owned();
                     return;
                 }
+                state.cold_history = None;
                 state.preparing = true;
                 let candidate = (state.info.config.clone(), state.info.config_revision);
                 self.publish(&mut state);

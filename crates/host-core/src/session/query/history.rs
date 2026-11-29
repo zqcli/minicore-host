@@ -89,14 +89,28 @@ impl SessionController {
         let window = self.history_cursor(request.cursor.as_deref(), request.direction)?;
         let retained = self.access.read(caller, || {
             self.ensure_visible()?;
-            let state = self.state.lock().expect("Session mutex poisoned");
+            let mut state = self.state.lock().expect("Session mutex poisoned");
             // Unload retains accepted content, including unconfirmed saves.
             // Readability is independent of Runtime residency and persistence.
-            state
-                .readable_history
-                .as_ref()
-                .map(|history| self.history_page(history, window, request))
-                .transpose()
+            if let Some(history) = &state.readable_history {
+                return self.history_page(history, window, request).map(Some);
+            }
+            // Only a continuation can reuse a validated fixed window. A fresh
+            // query must still read/validate the current file and capture its tail.
+            if !state.preparing
+                && state.block_reason.is_none()
+                && let Some(window) = window
+                && let Some(cache) = &state.cold_history
+                && let Some(page) = self.cached_history_page(cache, window, request)?
+            {
+                Self::available(&state)?;
+                if page.data.next_cursor.is_none() {
+                    state.cold_history = None;
+                }
+                return Ok(Some(page));
+            }
+            state.cold_history = None;
+            Ok(None)
         })?;
         if let Some(page) = retained {
             return Ok(page);
@@ -150,7 +164,7 @@ impl SessionController {
             changed.as_mut().enable();
             let page = self.access.read(caller, || {
                 self.ensure_visible()?;
-                let state = self.state.lock().expect("Session mutex poisoned");
+                let mut state = self.state.lock().expect("Session mutex poisoned");
                 if let Some(history) = &state.readable_history {
                     // The owner may already have accepted newer, unconfirmed
                     // records. Never replace them with a cold opening snapshot.
@@ -158,7 +172,13 @@ impl SessionController {
                 }
                 Self::available(&state)?;
                 match &mut content {
-                    Ok(page @ Some(_)) => Ok(page.take()),
+                    Ok(page @ Some(_)) => {
+                        let (page, cache) = page.take().expect("cold page");
+                        if !state.preparing && state.block_reason.is_none() {
+                            state.cold_history = cache;
+                        }
+                        Ok(Some(page))
+                    }
                     Ok(None) if state.preparing => Ok(None),
                     Ok(None) => Err(state.block_reason.clone().unwrap_or_else(|| {
                         Fault::new(
@@ -183,22 +203,52 @@ impl SessionController {
         history: &[HistoryRecord],
         window: Option<HistoryWindow>,
         request: &HistoryReadRequest,
-    ) -> Result<SessionHistorySnapshot, Fault> {
-        // The backend validates the whole file. Projection touches only this page.
+    ) -> Result<(SessionHistorySnapshot, Option<ColdHistoryCache>), Fault> {
+        // The backend validates the whole file. Keep only the requested page
+        // and a bounded adjacent block for continuation, never the full transcript.
         let (start, end, upper_bound, next_cursor) =
             self.history_range(history.len(), window, request)?;
         let items = history[start..end]
             .iter()
             .map(HistoryRecordData::from_record)
             .collect();
-        Ok(SessionHistorySnapshot {
+        let cache = next_cursor.as_ref().and_then(|_| {
+            ColdHistoryCache::capture(history, start, end, upper_bound as usize, request.direction)
+        });
+        Ok((
+            SessionHistorySnapshot {
+                source: self.identity(),
+                data: HistoryPageData {
+                    items,
+                    next_cursor,
+                    upper_bound,
+                },
+            },
+            cache,
+        ))
+    }
+    fn cached_history_page(
+        &self,
+        cache: &ColdHistoryCache,
+        window: HistoryWindow,
+        request: &HistoryReadRequest,
+    ) -> Result<Option<SessionHistorySnapshot>, Fault> {
+        if window.upper != cache.upper {
+            return Ok(None);
+        }
+        let (start, end, upper_bound, next_cursor) =
+            self.history_range(cache.upper, Some(window), request)?;
+        if start < cache.start || end > cache.start + cache.items.len() {
+            return Ok(None);
+        }
+        Ok(Some(SessionHistorySnapshot {
             source: self.identity(),
             data: HistoryPageData {
-                items,
+                items: cache.items[start - cache.start..end - cache.start].to_vec(),
                 next_cursor,
                 upper_bound,
             },
-        })
+        }))
     }
     fn history_page(
         &self,
@@ -306,6 +356,74 @@ impl SessionController {
 struct HistoryWindow {
     boundary: usize,
     upper: usize,
+}
+
+/// One read-ahead block for an unloaded Session's fixed pagination window.
+/// It is not execution history or persistence confirmation. Fresh reads replace
+/// it, and finishing pagination or loading/retiring the owner releases it.
+pub(in crate::session) struct ColdHistoryCache {
+    start: usize,
+    upper: usize,
+    items: Vec<HistoryRecordData>,
+}
+
+impl ColdHistoryCache {
+    const MAX_RECORDS: usize = 256;
+    const MAX_BYTES: usize = 2 * 1024 * 1024;
+
+    fn capture(
+        history: &[HistoryRecord],
+        start: usize,
+        end: usize,
+        upper: usize,
+        direction: HistoryDirection,
+    ) -> Option<Self> {
+        let backward = direction == HistoryDirection::Backward;
+        let count = if backward { end } else { upper - start }.min(Self::MAX_RECORDS);
+        let mut budget = CacheByteBudget(Self::MAX_BYTES);
+        let mut items = Vec::new();
+        for offset in 0..count {
+            let index = if backward {
+                end - offset - 1
+            } else {
+                start + offset
+            };
+            let record = &history[index];
+            // Count the native serialized bytes without allocating another body.
+            // Oversized records remain readable; only this optional cache skips them.
+            if serde_json::to_writer(&mut budget, record).is_err() {
+                break;
+            }
+            items.push(HistoryRecordData::from_record(record));
+        }
+        if items.is_empty() {
+            return None;
+        }
+        let start = if backward {
+            items.reverse();
+            end - items.len()
+        } else {
+            start
+        };
+        Some(Self {
+            start,
+            upper,
+            items,
+        })
+    }
+}
+
+struct CacheByteBudget(usize);
+impl std::io::Write for CacheByteBudget {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.checked_sub(bytes.len()).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::WriteZero, "history read-ahead is full")
+        })?;
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 impl HistoryRecordData {

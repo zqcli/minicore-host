@@ -161,6 +161,7 @@ impl SessionController {
             {
                 return Ok(false);
             }
+            state.cold_history = None;
             state.releasing = true;
             [
                 state.driver_task.take(),
@@ -249,6 +250,7 @@ impl SessionController {
                 std::mem::take(&mut state.history),
                 std::mem::take(&mut state.input_provenance),
                 state.readable_history.take(),
+                state.cold_history.take(),
                 std::mem::take(&mut state.messages),
                 std::mem::take(&mut state.completed),
                 std::mem::take(&mut state.completion_order),
@@ -312,6 +314,7 @@ impl SessionController {
                         )
                     }));
             }
+            state.cold_history = None;
             state.releasing = true;
             [
                 state.driver_task.take(),

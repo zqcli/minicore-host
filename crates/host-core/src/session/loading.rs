@@ -26,6 +26,7 @@ impl SessionController {
         {
             return Err(fault.clone());
         }
+        state.cold_history = None;
         state.preparing = true;
         state.residency = Residency::Loading;
         state.resume_after_load = resume.then_some(state.pause_generation);
@@ -362,6 +363,7 @@ impl SessionState {
         self.history_position = entries.len() as u64;
         self.projection = projection;
         self.readable_history = Some(entries.iter().map(HistoryRecordData::from_record).collect());
+        self.cold_history = None;
         for record in entries {
             self.info.last_activity_at = self.info.last_activity_at.max(record.recorded_at);
             if let HistoryEntry::Input { received_at, .. } = &record.entry {

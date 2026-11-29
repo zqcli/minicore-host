@@ -150,6 +150,7 @@ struct SessionState {
     // Accepted content in original order, not model context or save confirmation.
     // None until loaded; retained on unload and released with the Session body.
     readable_history: Option<Vec<HistoryRecordData>>,
+    cold_history: Option<query::ColdHistoryCache>,
     output: BTreeMap<TurnId, observation::TurnObservation>,
     edits: minicore_host_workspace::EditJournal,
     edits_complete: bool,
@@ -276,6 +277,7 @@ impl SessionController {
             last_compaction: None,
             finished_manual_compactions: BTreeMap::new(),
             readable_history,
+            cold_history: None,
             output: BTreeMap::new(),
             edits: minicore_host_workspace::EditJournal::new(id.clone()),
             closed_published: false,

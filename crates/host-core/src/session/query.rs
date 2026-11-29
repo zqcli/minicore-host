@@ -1,4 +1,5 @@
 mod history;
+pub(super) use history::ColdHistoryCache;
 mod output;
 mod saved;
 

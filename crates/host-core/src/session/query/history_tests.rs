@@ -1534,3 +1534,240 @@ async fn native_positions_and_received_times_join_live_saved_and_duplicate_input
     }
     assert_eq!(bound, [1, 2]);
 }
+
+struct CountingReadFixture {
+    inner: Arc<JournalHistory>,
+    reads: Arc<AtomicUsize>,
+}
+impl HistoryBackend for CountingReadFixture {
+    fn mode(&self) -> StorageMode {
+        self.inner.mode()
+    }
+    fn load(&self) -> LoadFuture<'_> {
+        self.inner.load()
+    }
+    fn read_cold(&self) -> HistoryReadFuture<'_> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.read_cold()
+    }
+    fn append<'a>(&'a self, entries: Vec<HistoryRecord>) -> SaveFuture<'a> {
+        self.inner.append(entries)
+    }
+}
+fn counted_fixture(entries: Vec<HistoryEntry>) -> (Fixture, Arc<AtomicUsize>) {
+    let reads = Arc::new(AtomicUsize::new(0));
+    let fixture = setup(|inner| {
+        Arc::new(CountingReadFixture {
+            inner,
+            reads: reads.clone(),
+        })
+    });
+    let mut journal = fixture.store.open_journal().unwrap();
+    journal.accept(entries).unwrap();
+    journal.persist_pending().unwrap();
+    drop(journal);
+    (fixture, reads)
+}
+
+#[tokio::test]
+async fn cold_pagination_reuses_bounded_blocks_in_both_directions() {
+    for direction in [HistoryDirection::Forward, HistoryDirection::Backward] {
+        let (fixture, reads) =
+            counted_fixture((1..750).map(|i| summary(&format!("row {i}"))).collect());
+        let mut cursor = None;
+        for page_index in 0..15 {
+            let page = fixture
+                .session
+                .history_read(
+                    &fixture.connection.caller(),
+                    &HistoryReadRequest {
+                        cursor,
+                        limit: 50,
+                        direction,
+                    },
+                )
+                .await
+                .unwrap();
+            let start = match direction {
+                HistoryDirection::Forward => page_index * 50,
+                HistoryDirection::Backward => 750 - (page_index + 1) * 50,
+            };
+            assert_eq!(page.data.upper_bound, 750);
+            assert_eq!(
+                page.data
+                    .items
+                    .iter()
+                    .map(|row| row.position)
+                    .collect::<Vec<_>>(),
+                (start..start + 50).collect::<Vec<_>>()
+            );
+            cursor = page.data.next_cursor;
+            assert_eq!(cursor.is_none(), page_index == 14);
+            if let Some(cache) = &fixture.session.state.lock().unwrap().cold_history {
+                assert!(cache.items.len() <= ColdHistoryCache::MAX_RECORDS);
+            }
+        }
+        // Three validated blocks, not fifteen full-file decodes. No Runner or
+        // retained execution history was created just to read the transcript.
+        assert_eq!(reads.load(Ordering::SeqCst), 3);
+        let state = fixture.session.state.lock().unwrap();
+        assert!(state.cold_history.is_none());
+        assert!(state.readable_history.is_none());
+        assert!(!state.history_loaded);
+        assert_eq!(fixture.model.calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn cached_pages_check_access_and_fresh_queries_revalidate_the_file() {
+    let (fixture, reads) = counted_fixture(vec![summary("second"), summary("third")]);
+    let request = HistoryReadRequest {
+        limit: 1,
+        ..read_request()
+    };
+    let first = fixture
+        .session
+        .history_read(&fixture.connection.caller(), &request)
+        .await
+        .unwrap();
+    let reader = fixture.session.access.connect().unwrap();
+    let revoked = reader.caller();
+    reader.close();
+    let fault = fixture
+        .session
+        .history_read(
+            &revoked,
+            &HistoryReadRequest {
+                cursor: first.data.next_cursor,
+                ..request.clone()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(fault.kind(), Some(FaultKind::HostAccessInvalid));
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+
+    let mut journal = fixture.store.open_journal().unwrap();
+    journal.accept(vec![summary("new saved tail")]).unwrap();
+    journal.persist_pending().unwrap();
+    drop(journal);
+    let fresh = fixture
+        .session
+        .history_read(&fixture.connection.caller(), &request)
+        .await
+        .unwrap();
+    assert_eq!(fresh.data.upper_bound, 4);
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+
+    // A cached valid prefix must not turn a new query of a corrupt file into
+    // success. The old block is replaced, rather than surviving the failed read.
+    std::fs::write(
+        fixture.store.canonical_path().join("history.jsonl"),
+        b"broken\n",
+    )
+    .unwrap();
+    let fault = fixture
+        .session
+        .history_read(&fixture.connection.caller(), &request)
+        .await
+        .unwrap_err();
+    assert_eq!(fault.kind(), Some(FaultKind::SessionHistoryLoadFailed));
+    assert_eq!(reads.load(Ordering::SeqCst), 3);
+    assert!(fixture.session.state.lock().unwrap().cold_history.is_none());
+}
+
+#[tokio::test]
+async fn owner_load_releases_cold_block_and_retained_history_wins() {
+    let (fixture, reads) = counted_fixture(vec![summary("second")]);
+    fixture
+        .session
+        .history_read(
+            &fixture.connection.caller(),
+            &HistoryReadRequest {
+                limit: 1,
+                ..read_request()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(fixture.session.state.lock().unwrap().cold_history.is_some());
+    load(&fixture);
+    assert!(fixture.session.state.lock().unwrap().cold_history.is_none());
+    settled(&fixture).await;
+    assert!(fixture.session.state.lock().unwrap().cold_history.is_none());
+    fixture
+        .session
+        .send(&fixture.connection.caller(), input("new owner input"))
+        .unwrap();
+    finished(&fixture).await;
+    let page = fixture
+        .session
+        .history_read(&fixture.connection.caller(), &read_request())
+        .await
+        .unwrap();
+    assert_eq!(page.data.upper_bound, 5);
+    assert!(
+        matches!(&page.data.items[2].item, HistoryItemData::User { text, .. } if text == "new owner input")
+    );
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn read_ahead_byte_budget_never_truncates_large_history_records() {
+    let large = "x".repeat(ColdHistoryCache::MAX_BYTES + 1);
+    let (fixture, reads) = counted_fixture(vec![summary(&large), summary("tail")]);
+    let request = HistoryReadRequest {
+        limit: 1,
+        ..read_request()
+    };
+    let first = fixture
+        .session
+        .history_read(&fixture.connection.caller(), &request)
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture
+            .session
+            .state
+            .lock()
+            .unwrap()
+            .cold_history
+            .as_ref()
+            .unwrap()
+            .items
+            .len(),
+        1
+    );
+    let second = fixture
+        .session
+        .history_read(
+            &fixture.connection.caller(),
+            &HistoryReadRequest {
+                cursor: first.data.next_cursor,
+                ..request.clone()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(&second.data.items[0].item, HistoryItemData::Summary { text } if text == &large)
+    );
+    assert!(fixture.session.state.lock().unwrap().cold_history.is_none());
+    let last = fixture
+        .session
+        .history_read(
+            &fixture.connection.caller(),
+            &HistoryReadRequest {
+                cursor: second.data.next_cursor,
+                ..request
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(&last.data.items[0].item, HistoryItemData::Summary { text } if text == "tail")
+    );
+    assert!(last.data.next_cursor.is_none());
+    assert!(fixture.session.state.lock().unwrap().cold_history.is_none());
+    assert_eq!(reads.load(Ordering::SeqCst), 3);
+}
