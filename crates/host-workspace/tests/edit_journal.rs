@@ -135,13 +135,14 @@ async fn absolute_edit_targets_survive_restore_without_reading_the_target() {
         target.join("../escape"),
         root.path().ancestors().last().unwrap().to_path_buf(),
     ] {
-        assert!(matches!(
-            journal.append(EditRecord {
-                path: invalid.to_str().unwrap().into(),
-                ..record.clone()
-            }),
-            Err(WorkspaceError::InvalidPath)
-        ));
+        let actual = journal.append(EditRecord {
+            path: invalid.to_str().unwrap().into(),
+            ..record.clone()
+        });
+        assert!(
+            matches!(actual, Err(WorkspaceError::InvalidPath)),
+            "expected InvalidPath for {invalid:?}, got {actual:?}"
+        );
     }
 }
 

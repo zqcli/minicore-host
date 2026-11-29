@@ -530,6 +530,11 @@ async fn copied_compaction_belongs_to_the_selected_route_and_keeps_its_native_co
         unreachable!()
     };
     assert_eq!(source_position, markers[0].position);
+    // Stop Host before reading raw history.jsonl directly so Windows mandatory
+    // byte-range locks held by the loaded source session are released.
+    stop(&host, &caller).await;
+    drop(connection);
+    drop(host);
     let source_content = std::fs::read_to_string(
         directory
             .path()
@@ -561,9 +566,6 @@ async fn copied_compaction_belongs_to_the_selected_route_and_keeps_its_native_co
         covered_items, source_marker.1,
         "selected summary coverage is retained"
     );
-    stop(&host, &caller).await;
-    drop(connection);
-    drop(host);
 
     let host = open(directory.path(), resources).await;
     let connection = host.connect().unwrap();
