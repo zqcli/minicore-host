@@ -117,6 +117,8 @@ pub use host_control::*;
 
 mod agent_control;
 pub use agent_control::*;
+mod session_tree;
+pub use session_tree::*;
 
 mod session_control;
 pub use session_control::*;

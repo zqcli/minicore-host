@@ -90,6 +90,9 @@ methods! {
     ToolList, "tool.list", Query, Read;
     UsageQuery, "usage.query", Query, Read;
     SessionHistoryRead, "session.history.read", Query, Read;
+    SessionTreeGet, "session.tree.get", Query, Read;
+    SessionTreeSelect, "session.tree.select", Command, Operate;
+    SessionFork, "session.fork", Command, Operate;
     SessionContext, "session.context", Query, Read;
     SessionCompact, "session.compact", Command, Operate;
     SessionCompactCancel, "session.compact.cancel", Command, Operate;
