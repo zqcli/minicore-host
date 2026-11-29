@@ -675,6 +675,17 @@ impl SessionController {
         let state = self.state.lock().expect("Session mutex poisoned");
         state.released || state.reclaimed
     }
+    pub(crate) fn is_active_owned(&self) -> bool {
+        let state = self.state.lock().expect("Session mutex poisoned");
+        !state.released
+            && !state.reclaimed
+            && (state.active.is_some()
+                || state.preparing
+                || !state.next_step.is_empty()
+                || !state.next_turn.is_empty()
+                || state.compaction.is_some()
+                || state.delegation.is_some())
+    }
     pub(super) fn resume_scope_cleanup(&self, state: &mut SessionState) -> bool {
         if state.close_fault.is_some()
             && !state.scope_cleanup_pending

@@ -110,7 +110,12 @@ impl AgentTool {
                     _ => None,
                 };
                 match self.port.inspect(request).await {
-                    Ok(value) => Ok(value),
+                    Ok(value) => {
+                        if let Some(target) = session_target {
+                            self.scopes.touch_retained(&target);
+                        }
+                        Ok(value)
+                    }
                     Err(fault)
                         if matches!(
                             fault.kind(),

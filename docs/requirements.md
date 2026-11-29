@@ -1,7 +1,7 @@
 # Backend Requirements & Bug Tracker
 
 > - **Purpose**: Active feature roadmap and verified backend bugs owned by `minicore-host` (keep items version-free).
-> - **Baseline**: `0.13.8` · **Updated**: `2026-11-29`
+> - **Baseline**: `0.13.9` · **Updated**: `2026-11-29`
 > - **Update when**: Adding a new Host requirement or verified bug, moving status (`[ ]` / `[-]` / `[x]`), or closing completed work.
 > - **Cross-repo**: Terminal frontend → `../minicore-tui/docs/requirements.md` · Web frontend → `../minicore-web/AGENTS.md`
 > - **Status legend**: `[ ]` Planned · `[-]` In progress · `[x]` Completed

@@ -324,7 +324,7 @@ async fn nested_child_accepts_scope_followup_after_temporary_parent_is_reclaimed
         .session_states(&f.connection.caller(), &root)
         .unwrap();
     intermediate_call.complete("intermediate finished before its child");
-    // Temporary close completes before its final notification is accepted.
+    // Memory child remains open and readable after completion until Host exits or explicit close.
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while root_states.snapshot().unwrap().data.next_step.is_empty() {
             root_states.changed().await.unwrap();
@@ -335,8 +335,24 @@ async fn nested_child_accepts_scope_followup_after_temporary_parent_is_reclaimed
     assert!(
         f.host
             .session_info(&f.connection.caller(), &intermediate)
-            .is_err()
+            .is_ok()
     );
+    // Explicitly close and reclaim the intermediate memory parent to verify nested
+    // children still accept scope follow-ups even after parent reclamation.
+    f.host
+        .close_session(&f.connection.caller(), &intermediate)
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while f
+            .host
+            .session_info(&f.connection.caller(), &intermediate)
+            .is_ok()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     let active = f
         .host
         .session_state(&f.connection.caller(), &child)

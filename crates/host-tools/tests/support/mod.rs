@@ -360,6 +360,7 @@ impl TurnPort for FixtureTurn {
                 sink,
                 state: Arc::clone(&self.state),
                 accepted: Mutex::new(Vec::new()),
+                active: AtomicBool::new(false),
             });
             self.state
                 .relations
@@ -391,6 +392,7 @@ pub struct FixtureDelegation {
     pub sink: Arc<dyn DelegationSink>,
     pub state: Arc<FixtureState>,
     pub accepted: Mutex<Vec<MessageId>>,
+    pub active: AtomicBool,
 }
 impl DelegationPort for FixtureDelegation {
     fn association(&self) -> Option<DelegationAssociation> {
@@ -453,6 +455,9 @@ impl DelegationPort for FixtureDelegation {
             }
             Ok(())
         })
+    }
+    fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
     }
 }
 struct FixtureScope {

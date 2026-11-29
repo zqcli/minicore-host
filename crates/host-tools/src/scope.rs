@@ -16,6 +16,10 @@ use tokio_util::sync::CancellationToken;
 
 /// Root-scope active delegation ceiling preventing runaway multi-level fan-out.
 pub const MAX_SCOPE_ACTIVE_CHILDREN: usize = 12;
+/// Global LRU cap on completed temporary (memory) child Sessions kept open for
+/// inspection across the Host. Active/running children are never counted here
+/// and are never evicted.
+pub const MAX_RETAINED_TEMPORARY_CHILDREN: usize = 64;
 const MAX_SETTLED_RECEIPTS: usize = 128;
 const MAX_RESULT_PREVIEW_CHARS: usize = 400;
 
@@ -48,16 +52,32 @@ pub struct SettledMember {
 }
 
 /// One adapter instance belongs to one Host incarnation. Only active scope
-/// membership and pending handoffs live here, not a Host task/result table.
-#[derive(Default)]
+/// membership, bounded retained temporary children, and pending handoffs live
+/// here, not a Host task/result table.
 pub struct ScopeManager {
     state: Mutex<Registry>,
+    retained_temporary_limit: usize,
+}
+impl Default for ScopeManager {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(Registry::default()),
+            retained_temporary_limit: MAX_RETAINED_TEMPORARY_CHILDREN,
+        }
+    }
 }
 #[derive(Default)]
 struct Registry {
     host: Option<(HostId, HostIncarnation)>,
     roots: HashMap<SessionRef, Arc<Scope>>,
     members: HashMap<SessionRef, RegisteredMember>,
+    retained_temporary: VecDeque<RetainedTemporary>,
+}
+struct RetainedTemporary {
+    session: SessionRef,
+    depth: usize,
+    scope: Weak<Scope>,
+    permit: Arc<dyn DelegationPort>,
 }
 struct RegisteredMember {
     scope: Weak<Scope>,
@@ -200,6 +220,43 @@ impl From<ToolCallRef> for DispatchContext {
 impl ScopeManager {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    /// Creates a `ScopeManager` with a custom global LRU cap for settled
+    /// temporary (memory) child Sessions.
+    pub fn with_retained_temporary_limit(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(Registry::default()),
+            retained_temporary_limit: limit,
+        })
+    }
+
+    /// Refreshes LRU recency for a retained settled temporary child Session.
+    pub fn touch_retained(&self, session: &SessionRef) {
+        let mut registry = self.state.lock().expect("scope registry poisoned");
+        Self::prune_retired_locked(&mut registry);
+        if let Some(index) = registry
+            .retained_temporary
+            .iter()
+            .position(|entry| entry.session == *session)
+            && let Some(entry) = registry.retained_temporary.remove(index)
+        {
+            registry.retained_temporary.push_back(entry);
+        }
+    }
+
+    fn prune_retired_locked(registry: &mut Registry) {
+        let mut keep = VecDeque::with_capacity(registry.retained_temporary.len());
+        while let Some(entry) = registry.retained_temporary.pop_front() {
+            if entry.permit.is_retired() {
+                if let Some(scope) = entry.scope.upgrade() {
+                    scope.mark_settled_released(&entry.session);
+                }
+            } else {
+                keep.push_back(entry);
+            }
+        }
+        registry.retained_temporary = keep;
     }
 
     pub(crate) fn reserve_create(
@@ -357,7 +414,10 @@ impl ScopeManager {
                 check_append(start.as_ref())?;
                 member
             }
-            (None, None) => return port.send(SendMessage::new(input, target)).await,
+            (None, None) => {
+                self.touch_retained(&target);
+                return port.send(SendMessage::new(input, target)).await;
+            }
             (None, Some(start)) => {
                 let scope = self.scope(&port).await?;
                 let source = port.source();
@@ -380,6 +440,9 @@ impl ScopeManager {
                     let members = scope.members.lock().expect("scope members poisoned");
                     Arc::clone(members.get(&target).expect("registered member"))
                 } else {
+                    registry
+                        .retained_temporary
+                        .retain(|entry| entry.session != target);
                     let mut members = scope.members.lock().expect("scope members poisoned");
                     if members.len() >= MAX_SCOPE_ACTIVE_CHILDREN {
                         return Err(Fault::new(
@@ -479,7 +542,7 @@ impl ScopeManager {
             Ok(permit) => Arc::clone(permit),
             Err(error) => {
                 member.finish(Err(error.clone()));
-                self.remove_member(&member);
+                let _ = self.finish_member(&member, None);
                 return Err(error);
             }
         };
@@ -788,9 +851,13 @@ impl ScopeManager {
             registry.roots.remove(&scope.root);
         }
     }
-    fn remove_member(&self, member: &Arc<Member>) {
+    fn finish_member(
+        &self,
+        member: &Arc<Member>,
+        retain_temporary: Option<Arc<dyn DelegationPort>>,
+    ) -> Vec<RetainedTemporary> {
         let Some(scope) = member.scope.upgrade() else {
-            return;
+            return Vec::new();
         };
         let mut registry = self.state.lock().expect("scope registry poisoned");
         let mut members = scope.members.lock().expect("scope members poisoned");
@@ -802,6 +869,40 @@ impl ScopeManager {
             registry.members.remove(&member.registration.child);
             scope.state_changed.notify_waiters();
         }
+        drop(members);
+
+        Self::prune_retired_locked(&mut registry);
+
+        let mut to_evict = Vec::new();
+        if let Some(permit) = retain_temporary {
+            registry
+                .retained_temporary
+                .retain(|entry| entry.session != member.registration.child);
+            let entry = RetainedTemporary {
+                session: member.registration.child.clone(),
+                depth: member.depth,
+                scope: member.scope.clone(),
+                permit,
+            };
+            if scope.closing.is_cancelled() || self.retained_temporary_limit == 0 {
+                to_evict.push(entry);
+            } else {
+                registry.retained_temporary.push_back(entry);
+                while registry.retained_temporary.len() > self.retained_temporary_limit {
+                    let Some(index) = registry
+                        .retained_temporary
+                        .iter()
+                        .position(|candidate| !candidate.permit.is_active())
+                    else {
+                        break;
+                    };
+                    if let Some(evicted) = registry.retained_temporary.remove(index) {
+                        to_evict.push(evicted);
+                    }
+                }
+            }
+        }
+        to_evict
     }
 }
 impl Scope {
@@ -822,6 +923,17 @@ impl Scope {
         }
         settled.push_back(receipt);
         self.state_changed.notify_waiters();
+    }
+    fn mark_settled_released(&self, target: &SessionRef) {
+        let mut settled = self.settled.lock().expect("scope settled poisoned");
+        for item in settled.iter_mut() {
+            if item.agent_id == target.agent_id && item.session_id == target.session_id {
+                if item.temporary {
+                    item.ephemeral_released = true;
+                }
+                item.lifecycle = "closed";
+            }
+        }
     }
 }
 impl ScopeHooks for Scope {
@@ -861,6 +973,49 @@ impl ScopeHooks for Scope {
                     first_error.get_or_insert(error);
                 }
             }
+            let retained = if let Some(manager) = self.manager.upgrade() {
+                let mut registry = manager.state.lock().expect("scope registry poisoned");
+                let mut owned = Vec::new();
+                let mut keep = VecDeque::with_capacity(registry.retained_temporary.len());
+                while let Some(entry) = registry.retained_temporary.pop_front() {
+                    if entry
+                        .scope
+                        .upgrade()
+                        .is_some_and(|scope| std::ptr::eq(scope.as_ref(), self))
+                    {
+                        owned.push(entry);
+                    } else {
+                        keep.push_back(entry);
+                    }
+                }
+                registry.retained_temporary = keep;
+                owned.sort_by_key(|entry| std::cmp::Reverse(entry.depth));
+                owned
+            } else {
+                Vec::new()
+            };
+            let mut failed_retained = Vec::new();
+            for entry in retained {
+                match OperationId::new().map_err(id_fault) {
+                    Ok(operation) => match entry.permit.close(operation).await {
+                        Ok(()) => self.mark_settled_released(&entry.session),
+                        Err(error) => {
+                            first_error.get_or_insert(error);
+                            failed_retained.push(entry);
+                        }
+                    },
+                    Err(error) => {
+                        first_error.get_or_insert(error);
+                        failed_retained.push(entry);
+                    }
+                }
+            }
+            if !failed_retained.is_empty()
+                && let Some(manager) = self.manager.upgrade()
+            {
+                let mut registry = manager.state.lock().expect("scope registry poisoned");
+                registry.retained_temporary.extend(failed_retained);
+            }
             if let Some(error) = first_error {
                 return Err(error);
             }
@@ -899,6 +1054,13 @@ impl Member {
         }
     }
     fn finish(self: &Arc<Self>, result: Result<(), Fault>) {
+        let _ = self.finish_with_retention(result, None);
+    }
+    fn finish_with_retention(
+        self: &Arc<Self>,
+        result: Result<(), Fault>,
+        retain_temporary: Option<Arc<dyn DelegationPort>>,
+    ) -> Vec<RetainedTemporary> {
         let succeeded = result.is_ok();
         *self.finish_result.lock().expect("member result poisoned") = Some(result);
         self.settled.store(true, Ordering::Release);
@@ -909,8 +1071,9 @@ impl Member {
                 .upgrade()
                 .and_then(|scope| scope.manager.upgrade())
         {
-            manager.remove_member(self);
+            return manager.finish_member(self, retain_temporary);
         }
+        Vec::new()
     }
     async fn stop(self: &Arc<Self>) -> Result<(), Fault> {
         // Serialize against target registration/acceptance, never against a
@@ -941,19 +1104,16 @@ impl Member {
     }
     async fn complete(self: Arc<Self>, completion: DelegationCompletion) {
         let mut delivered = false;
+        let scope_closed = self
+            .scope
+            .upgrade()
+            .is_none_or(|scope| scope.closing.is_cancelled());
         let outcome = async {
             let permit = self
                 .permit
                 .get()
                 .expect("task accepted only after preparation");
-            if self.registration.temporary {
-                permit.close(OperationId::new().map_err(id_fault)?).await?;
-            }
-            let disposition = if self
-                .scope
-                .upgrade()
-                .is_none_or(|scope| scope.closing.is_cancelled())
-            {
+            let disposition = if scope_closed {
                 DelegationDisposition::ScopeClosed
             } else {
                 let message = MessageInput {
@@ -971,17 +1131,38 @@ impl Member {
                 }
             };
             // This records the true disposition once without retaining text or
-            // retrying a failed/uncertain delivery.
+            // retrying a failed/uncertain delivery. Memory child Sessions stay
+            // open in Host memory under bounded global LRU until their root
+            // scope closes, LRU eviction reclaims them, or Host shuts down.
+            if scope_closed && self.registration.temporary {
+                permit.close(OperationId::new().map_err(id_fault)?).await?;
+            }
             permit.release(disposition).await
         }
         .await;
         if let Some(scope) = self.scope.upgrade() {
-            scope.record_settled(self.settled_receipt(&completion, delivered));
+            scope.record_settled(self.settled_receipt(&completion, delivered, scope_closed));
         }
-        self.finish(outcome);
+        let retain = (!scope_closed && self.registration.temporary && outcome.is_ok())
+            .then(|| self.permit.get().cloned())
+            .flatten();
+        let evicted = self.finish_with_retention(outcome, retain);
+        for entry in evicted {
+            if let Ok(operation) = OperationId::new()
+                && entry.permit.close(operation).await.is_ok()
+                && let Some(scope) = entry.scope.upgrade()
+            {
+                scope.mark_settled_released(&entry.session);
+            }
+        }
     }
 
-    fn settled_receipt(&self, completion: &DelegationCompletion, delivered: bool) -> SettledMember {
+    fn settled_receipt(
+        &self,
+        completion: &DelegationCompletion,
+        delivered: bool,
+        scope_closed: bool,
+    ) -> SettledMember {
         use minicore_host_runtime::{HistoryItem, model::AssistantPart};
         let outcome = completion
             .results
@@ -1027,8 +1208,8 @@ impl Member {
             name: self.registration.name.clone(),
             depth: self.depth,
             temporary: self.registration.temporary,
-            ephemeral_released: self.registration.temporary,
-            lifecycle: "closed",
+            ephemeral_released: scope_closed && self.registration.temporary,
+            lifecycle: if scope_closed { "closed" } else { "open" },
             outcome,
             started_at_ms: self.started_at_ms,
             finished_at_ms: now_unix_ms(),

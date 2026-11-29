@@ -648,3 +648,166 @@ async fn completion_rejects_another_child_and_unbound_input_facts_before_handoff
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn settled_temporary_children_cascade_close_when_root_scope_closes() {
+    let port = FixtureTurn::new();
+    port.state.finish_inline.store(true, Ordering::Release);
+    let scopes = ScopeManager::new();
+    let child = session();
+    scopes
+        .send(
+            port.port(),
+            origin(&port),
+            child.clone(),
+            input(),
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    released(&port.state, 1).await;
+
+    let close_tag = format!("close:{}", child.session_id);
+    assert!(
+        !port.state.events.lock().unwrap().contains(&close_tag),
+        "settled temporary child must stay open while root scope stays open"
+    );
+
+    let hooks = port
+        .state
+        .hooks
+        .lock()
+        .unwrap()
+        .get(&port.source.session)
+        .cloned()
+        .unwrap();
+    hooks.close_members().await.unwrap();
+    assert!(
+        port.state.events.lock().unwrap().contains(&close_tag),
+        "closing root scope must cascade-close settled temporary children"
+    );
+}
+
+#[tokio::test]
+async fn global_lru_evicts_oldest_idle_temporary_child_respecting_touch_and_active() {
+    assert_eq!(MAX_RETAINED_TEMPORARY_CHILDREN, 64);
+
+    let port = FixtureTurn::new();
+    port.state.finish_inline.store(true, Ordering::Release);
+    let scopes = ScopeManager::with_retained_temporary_limit(2);
+
+    let child_a = session();
+    let child_b = session();
+    let child_c = session();
+    let child_d = session();
+
+    for (idx, child) in [&child_a, &child_b].into_iter().enumerate() {
+        scopes
+            .send(
+                port.port(),
+                ToolCallRef {
+                    turn_id: port.source.turn.turn_id.clone(),
+                    tool_call_id: ToolCallId(format!("call-{idx}")),
+                },
+                child.clone(),
+                input(),
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+        released(&port.state, idx + 1).await;
+    }
+
+    // Touch child_a so child_b becomes the least-recently-used settled child.
+    scopes.touch_retained(&child_a);
+
+    scopes
+        .send(
+            port.port(),
+            ToolCallRef {
+                turn_id: port.source.turn.turn_id.clone(),
+                tool_call_id: ToolCallId("call-2".into()),
+            },
+            child_c.clone(),
+            input(),
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    released(&port.state, 3).await;
+    let close_b = format!("close:{}", child_b.session_id);
+    wait_for_event(&port.state, &close_b).await;
+    {
+        let events = port.state.events.lock().unwrap();
+        assert!(events.contains(&close_b), "LRU child_b must be evicted");
+        assert!(
+            !events.contains(&format!("close:{}", child_a.session_id)),
+            "recently touched child_a must remain retained"
+        );
+        assert!(
+            !events.contains(&format!("close:{}", child_c.session_id)),
+            "newest child_c must remain retained"
+        );
+    }
+
+    // Mark child_a active (simulating a direct follow-up turn); completing child_d
+    // must skip active child_a and evict idle child_c instead.
+    port.state
+        .relations
+        .lock()
+        .unwrap()
+        .get(&child_a)
+        .unwrap()
+        .active
+        .store(true, Ordering::Release);
+
+    scopes
+        .send(
+            port.port(),
+            ToolCallRef {
+                turn_id: port.source.turn.turn_id.clone(),
+                tool_call_id: ToolCallId("call-3".into()),
+            },
+            child_d.clone(),
+            input(),
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    released(&port.state, 4).await;
+    let close_c = format!("close:{}", child_c.session_id);
+    wait_for_event(&port.state, &close_c).await;
+    {
+        let events = port.state.events.lock().unwrap();
+        assert!(
+            events.contains(&close_c),
+            "idle child_c must be evicted when oldest child_a is active"
+        );
+        assert!(
+            !events.contains(&format!("close:{}", child_a.session_id)),
+            "active child_a must never be evicted"
+        );
+        assert!(
+            !events.contains(&format!("close:{}", child_d.session_id)),
+            "newest child_d must remain retained"
+        );
+    }
+}
+
+async fn wait_for_event(state: &FixtureState, expected: &str) {
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let notified = state.changed.notified();
+            if state.events.lock().unwrap().iter().any(|e| e == expected) {
+                return;
+            }
+            notified.await;
+        }
+    })
+    .await
+    .expect("expected event within timeout");
+}

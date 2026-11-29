@@ -222,6 +222,18 @@ impl DelegationPermit {
         }
         Ok(())
     }
+    pub fn is_active(&self) -> bool {
+        self.state
+            .child
+            .upgrade()
+            .is_some_and(|child| child.is_active_owned())
+    }
+    pub fn is_retired(&self) -> bool {
+        self.state
+            .child
+            .upgrade()
+            .is_none_or(|child| child.retired_owned())
+    }
     pub async fn close(&self, operation: OperationId) -> Result<(), Fault> {
         self.state
             .close

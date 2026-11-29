@@ -1,7 +1,7 @@
 # Development, Testing & Release Guide
 
 > - **Purpose**: Team engineering standards, quality gates, testing rules, native CI setup, and paired Host-TUI release packaging workflow.
-> - **Baseline**: `0.13.8` · **Updated**: `2026-11-29`
+> - **Baseline**: `0.13.9` · **Updated**: `2026-11-29`
 > - **Update when**: Team workflow conventions, CI gates, test environment caveats, or release/packaging steps change.
 
 ## Table of Contents

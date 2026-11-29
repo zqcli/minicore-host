@@ -605,22 +605,59 @@ async fn run_host_delegation(create_agent: bool, delete_persistent: bool, delete
             )
             .unwrap();
         }
-    }
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if host.session_info(&replacement.caller(), &child).is_err()
-                && (!create_agent
-                    || host
-                        .agent_info(&replacement.caller(), &child_agent)
-                        .is_err())
-            {
-                break;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if host.session_info(&replacement.caller(), &child).is_err()
+                    && (!create_agent
+                        || host
+                            .agent_info(&replacement.caller(), &child_agent)
+                            .is_err())
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
             }
-            tokio::task::yield_now().await;
+        })
+        .await
+        .unwrap();
+    } else {
+        // Memory delegated children stay open and inspectable in Host memory
+        // after completion until Host exits.
+        let child_info = host.session_info(&replacement.caller(), &child).unwrap();
+        assert_eq!(child_info.mode, StorageMode::Memory);
+        let child_history = host
+            .history_read(
+                &replacement.caller(),
+                &child,
+                &HistoryReadRequest {
+                    cursor: None,
+                    limit: 60,
+                    direction: HistoryDirection::Backward,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!child_history.data.items.is_empty());
+        if create_agent {
+            assert!(host.agent_info(&replacement.caller(), &child_agent).is_ok());
         }
-    })
-    .await
-    .unwrap();
+        host.shutdown(
+            &replacement.caller(),
+            HostShutdownRequest {
+                operation_id: OperationId::new().unwrap(),
+                strategy: HostShutdownStrategy::Force,
+            },
+        )
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while host.info(&replacement.caller()).unwrap().lifecycle != HostLifecycle::Stopped {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(host.session_info(&replacement.caller(), &child).is_err());
+    }
     if delete_persistent {
         let retained = host.history(&replacement.caller(), &root).unwrap();
         assert!(retained.iter().any(

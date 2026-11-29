@@ -340,6 +340,12 @@ impl DelegationPort for CoreDelegationPort {
     fn close(&self, operation: OperationId) -> PortFuture<'_, ()> {
         Box::pin(self.0.close(operation))
     }
+    fn is_active(&self) -> bool {
+        self.0.is_active()
+    }
+    fn is_retired(&self) -> bool {
+        self.0.is_retired()
+    }
 }
 struct CoreScopePort(core::ScopePermit);
 impl ScopePort for CoreScopePort {

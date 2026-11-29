@@ -542,7 +542,7 @@ async fn f1_inspect_children_and_released_memory_terminal_receipt() {
     assert_eq!(active_summary["active"][0]["name"], "fast-worker");
     assert_eq!(active_summary["active"][0]["state"], "running");
 
-    // Settle the temporary memory child and simulate Host having released it.
+    // Settle the memory child; it stays open in memory until Host exits or explicit close.
     let relation = root
         .state
         .relations
@@ -556,9 +556,21 @@ async fn f1_inspect_children_and_released_memory_terminal_receipt() {
         .handoff(completion(&relation.registration, TurnOutcome::Completed))
         .unwrap();
     released(&root.state, 1).await;
-    root.state.inspect_not_found.store(true, Ordering::Release);
 
-    // H2: inspecting the released memory child returns a semantic closed receipt, not 2202 error.
+    // H3: `inspect(target: {kind: "children"})` reports 0 active and 1 settled still open in memory.
+    let settled_summary = invoke(
+        &root_tool,
+        json!({"action":"inspect","target":{"kind":"children"}}),
+    )
+    .await;
+    assert_eq!(settled_summary["active_count"], 0);
+    assert_eq!(settled_summary["settled_count"], 1);
+    assert_eq!(settled_summary["settled"][0]["ephemeral_released"], false);
+    assert_eq!(settled_summary["settled"][0]["lifecycle"], "open");
+
+    // H2: if Host later removes the session (e.g. explicit close/delete), inspect falls back to
+    // the semantic settled receipt instead of failing with 2202 AGENT_SESSION_NOT_FOUND.
+    root.state.inspect_not_found.store(true, Ordering::Release);
     let receipt = invoke(
         &root_tool,
         json!({
@@ -567,20 +579,10 @@ async fn f1_inspect_children_and_released_memory_terminal_receipt() {
         }),
     )
     .await;
-    assert_eq!(receipt["data"]["lifecycle"], "closed");
-    assert_eq!(receipt["data"]["ephemeral_released"], true);
+    assert_eq!(receipt["data"]["lifecycle"], "open");
+    assert_eq!(receipt["data"]["ephemeral_released"], false);
     assert_eq!(receipt["data"]["outcome"], "completed");
     assert_eq!(receipt["data"]["delivered"], true);
-
-    // H3: `inspect(target: {kind: "children"})` now reports 0 active and 1 settled.
-    let settled_summary = invoke(
-        &root_tool,
-        json!({"action":"inspect","target":{"kind":"children"}}),
-    )
-    .await;
-    assert_eq!(settled_summary["active_count"], 0);
-    assert_eq!(settled_summary["settled_count"], 1);
-    assert_eq!(settled_summary["settled"][0]["ephemeral_released"], true);
 }
 
 #[tokio::test]

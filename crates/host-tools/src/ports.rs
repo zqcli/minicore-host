@@ -99,6 +99,15 @@ pub trait DelegationPort: Send + Sync + 'static {
     fn release(&self, disposition: DelegationDisposition) -> PortFuture<'_, ()>;
     /// Temporary members use the actual owner close/join path after handoff.
     fn close(&self, operation_id: OperationId) -> PortFuture<'_, ()>;
+    /// Whether the child Session is currently executing or has queued work.
+    /// LRU eviction only reclaims idle settled temporary children.
+    fn is_active(&self) -> bool {
+        false
+    }
+    /// Whether the child Session has already been closed or reclaimed.
+    fn is_retired(&self) -> bool {
+        false
+    }
 }
 
 /// Registered with the root's direct owner. Root close must seal this scope

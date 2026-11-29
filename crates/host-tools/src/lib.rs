@@ -22,6 +22,7 @@ pub use ports::*;
 pub use registry::{AgentToolFactory, ToolFactory, ToolRegistry};
 pub use schema::agent_tool_spec;
 pub use scope::{
-    DispatchContext, MAX_SCOPE_ACTIVE_CHILDREN, ScopeCloseAccepted, ScopeManager, SettledMember,
+    DispatchContext, MAX_RETAINED_TEMPORARY_CHILDREN, MAX_SCOPE_ACTIVE_CHILDREN,
+    ScopeCloseAccepted, ScopeManager, SettledMember,
 };
 pub use tool::AgentTool;

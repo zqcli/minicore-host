@@ -1,10 +1,21 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.13.8` · **Updated**: `2026-11-29`
+> - **Baseline**: `0.13.9` · **Updated**: `2026-11-29`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
+
+## 0.13.9 — 2026-11-29
+
+- Retain completed temporary (`memory`) delegated child Sessions across two
+  bounded layers instead of reclaiming them immediately at child Turn completion:
+  - Cascade reclamation when the owning delegation root Session closes or is
+    deleted (`scope.rs` / `collaboration.rs`).
+  - Bound resident settled temporary children globally via a 64-entry LRU
+    (`MAX_RETAINED_TEMPORARY_CHILDREN = 64`), keeping post-Turn child transcripts
+    and details inspectable from frontends while preserving bounded terminal
+    receipts once evicted.
 
 ## 0.13.8 — 2026-11-29
 
