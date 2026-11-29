@@ -156,6 +156,9 @@ fn fixture() -> Fixture {
         id,
         agent_id,
         SessionData {
+            tree_parent: None,
+            forked_from: None,
+            inherited_history_len: 0,
             created_at: minicore_host_protocol::Timestamp::now(),
             last_activity_at: minicore_host_protocol::Timestamp::now(),
             title: None,

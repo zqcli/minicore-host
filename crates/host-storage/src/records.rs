@@ -1,8 +1,8 @@
 use crate::StorageError;
 use minicore_host_protocol::{
     AgentConfig, AgentConfigurationSource, AgentId, ConfigRevision, DelegationAssociation, HostId,
-    MessageId, MessageMode, MessageSource, SessionConfig, SessionId, SessionRef, StorageMode,
-    Timestamp, TurnId, TurnOutcome,
+    MessageId, MessageMode, MessageSource, SessionConfig, SessionForkOrigin, SessionId, SessionRef,
+    StorageMode, Timestamp, TurnId, TurnOutcome,
 };
 use minicore_host_runtime::{
     LoopId,
@@ -237,6 +237,15 @@ pub struct SessionData {
     /// Bounded first user-origin input, independent of an explicit title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_user_preview: Option<String>,
+    /// Conversation ancestry, independent of execution delegation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree_parent: Option<SessionRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from: Option<SessionForkOrigin>,
+    /// Exclusive native history position copied from another Session. These
+    /// records remain readable but do not represent new usage by this Session.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub inherited_history_len: u64,
     pub mode: StorageMode,
     pub agent_config_revision: ConfigRevision,
     pub config_revision: ConfigRevision,
@@ -253,6 +262,10 @@ pub struct SessionData {
 #[serde(deny_unknown_fields)]
 pub struct SessionClosure {
     pub reason: String,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 impl SessionRecord {
     pub fn new(id: SessionId, agent_id: AgentId, data: SessionData) -> Self {
@@ -288,6 +301,8 @@ impl SaveRange {
     deny_unknown_fields
 )]
 pub enum HistoryEntry {
+    /// Select a settled route without rewriting any earlier transcript bytes.
+    TreeSelected { turn_id: Option<TurnId> },
     Input {
         received_at: Timestamp,
         turn_id: TurnId,
@@ -334,7 +349,7 @@ impl HistoryEntry {
             | Self::Runtime { turn_id, .. }
             | Self::Partial { turn_id, .. }
             | Self::TurnFinished { turn_id, .. } => Some(turn_id),
-            Self::Summary { .. } | Self::Compaction { .. } => None,
+            Self::Summary { .. } | Self::Compaction { .. } | Self::TreeSelected { .. } => None,
         }
     }
     /// A projection, not execution recovery. Partial and finish facts are never
@@ -344,7 +359,10 @@ impl HistoryEntry {
             Self::Input { user, .. } => Some(HistoryItem::User(user.clone())),
             Self::Runtime { item, .. } => Some(item.clone()),
             Self::Summary { summary } => Some(HistoryItem::Summary(summary.clone())),
-            Self::Partial { .. } | Self::TurnFinished { .. } | Self::Compaction { .. } => None,
+            Self::Partial { .. }
+            | Self::TurnFinished { .. }
+            | Self::Compaction { .. }
+            | Self::TreeSelected { .. } => None,
         }
     }
 }

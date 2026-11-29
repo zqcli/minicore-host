@@ -26,12 +26,14 @@ mod strict_json;
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub mod testing;
+mod tree;
 
 pub use compaction::*;
 pub use error::*;
 pub use journal::*;
 pub use objects::*;
 pub use records::*;
+pub use tree::*;
 
 /// Open a stable Host identity while retaining its exclusive root guard.
 ///

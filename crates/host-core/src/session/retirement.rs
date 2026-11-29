@@ -256,6 +256,8 @@ impl SessionController {
                 std::mem::take(&mut state.completion_order),
             );
             state.projection = None;
+            state.tree = Default::default();
+            state.cold_tree = None;
             state.last_compaction = None;
             state.history_loaded = false;
             self.publish(&mut state);

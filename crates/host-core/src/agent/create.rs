@@ -2,7 +2,9 @@ use super::*;
 use crate::persistence::disk;
 use futures_util::FutureExt;
 use minicore_host_diagnostics::Context;
-use minicore_host_storage::{AgentConfiguration, AgentData, SessionData, SessionRecord};
+use minicore_host_storage::{
+    AgentConfiguration, AgentData, HistoryRecord, SessionData, SessionRecord,
+};
 use std::panic::AssertUnwindSafe;
 use tokio::sync::oneshot;
 use tracing::{Instrument, instrument::WithSubscriber};
@@ -20,8 +22,85 @@ struct PreparedSession {
     config: SessionConfig,
     agent_revision: ConfigRevision,
     delegation_provenance: Option<(SessionRef, SessionRef)>,
+    fork: Option<SessionForkSeed>,
+}
+struct SessionForkSeed {
+    config: SessionConfig,
+    agent_revision: ConfigRevision,
+    tree_parent: Option<SessionRef>,
+    origin: SessionForkOrigin,
+    records: Vec<HistoryRecord>,
 }
 impl AgentOwner {
+    pub(crate) async fn fork_session(
+        self: &Arc<Self>,
+        caller: &CallerContext,
+        source: &SessionId,
+        request: SessionForkRequest,
+    ) -> Result<SessionRef, Fault> {
+        let session = self
+            .access
+            .accept_business(caller, || self.session(source))?;
+        let info = session.info(caller)?;
+        let records = session
+            .export_for_fork(caller, request.turn_id.clone())
+            .await?;
+        let source = SessionRef {
+            agent_id: self.id.clone(),
+            session_id: source.clone(),
+        };
+        let fork = SessionForkSeed {
+            config: info.config,
+            agent_revision: info.agent_config_revision,
+            tree_parent: match request.placement {
+                SessionForkPlacement::Child => Some(source.clone()),
+                SessionForkPlacement::Sibling => info.tree_parent,
+            },
+            origin: SessionForkOrigin {
+                session: source,
+                turn_id: request.turn_id,
+            },
+            records,
+        };
+        let context = Context {
+            operation_id: Some(request.operation_id.clone()),
+            ..self.diagnostic_context()
+        };
+        let mut span = Some(context.span());
+        let receiver = self.access.accept_business(caller, || {
+            self.accept_session_creation(
+                request.operation_id,
+                SessionOptions {
+                    mode: Some(info.mode),
+                    overrides: None,
+                },
+                None,
+                CreationOrigin::SessionRequest,
+                None,
+                Some(fork),
+                context,
+                &mut span,
+            )
+        })?;
+        let receipt = receiver.await.map_err(|_| {
+            Fault::new(
+                FaultKind::AgentInternalUnexpected,
+                "Session copy owner ended without a receipt",
+            )
+        })?;
+        if let CreateStep::Failed { error } = receipt.result.steps.session {
+            return Err(error);
+        }
+        Ok(SessionRef {
+            agent_id: self.id.clone(),
+            session_id: receipt.session_id.ok_or_else(|| {
+                Fault::new(
+                    FaultKind::AgentInternalUnexpected,
+                    "Session copy finished without a Session",
+                )
+            })?,
+        })
+    }
     pub(crate) fn begin_initial_creation(&self) {
         let mut state = self.state.lock().expect("Agent mutex poisoned");
         state.creation_committed = false;
@@ -112,6 +191,7 @@ impl AgentOwner {
                 request.initial_message,
                 CreationOrigin::SessionRequest,
                 provenance,
+                None,
                 context.clone(),
                 &mut span,
             )
@@ -161,6 +241,7 @@ impl AgentOwner {
                 CreationOrigin::AgentCreation
             },
             provenance,
+            None,
             context.clone(),
             &mut span,
         );
@@ -184,6 +265,7 @@ impl AgentOwner {
         message: Option<MessageInput>,
         origin: CreationOrigin,
         provenance: Option<(SessionRef, SessionRef)>,
+        fork: Option<SessionForkSeed>,
         context: Context,
         span: &mut Option<tracing::Span>,
     ) -> Result<oneshot::Receiver<SessionCreateReceipt>, Fault> {
@@ -230,16 +312,24 @@ impl AgentOwner {
             .mode
             .session_mode(options.mode)
             .map_err(|error| Fault::new(FaultKind::AgentConfigInvalid, error.to_string()))?;
-        let config =
-            SessionConfig::from_agent(&state.info.config, &options.overrides.unwrap_or_default())
-                .map_err(|error| Fault::new(FaultKind::SessionConfigInvalid, error.to_string()))?;
+        let config = match &fork {
+            Some(fork) => fork.config.clone(),
+            None => SessionConfig::from_agent(
+                &state.info.config,
+                &options.overrides.unwrap_or_default(),
+            )
+            .map_err(|error| Fault::new(FaultKind::SessionConfigInvalid, error.to_string()))?,
+        };
         let prepared = PreparedSession {
             configuration_creation,
             id: id.clone(),
             mode,
             config,
-            agent_revision: state.info.config_revision,
+            agent_revision: fork
+                .as_ref()
+                .map_or(state.info.config_revision, |seed| seed.agent_revision),
             delegation_provenance: provenance,
+            fork,
         };
         let initial = SessionCreateReceipt {
             kind: SessionCreateKind::SessionCreate,
@@ -330,7 +420,7 @@ impl AgentOwner {
     async fn create_session_work(
         self: &Arc<Self>,
         work_id: &SessionId,
-        prepared: PreparedSession,
+        mut prepared: PreparedSession,
         message: Option<MessageInput>,
         make_default: bool,
         context: &Context,
@@ -354,6 +444,14 @@ impl AgentOwner {
         if !prepared.configuration_creation {
             self.access.ensure_execution_owned()?;
         }
+        if let Some(fork) = &mut prepared.fork {
+            for record in &mut fork.records {
+                record.session_id = prepared.id.clone();
+                // The transcript is copied, not a live task association or a
+                // second publication of the source's delegation observations.
+                record.delegations.clear();
+            }
+        }
         let session = if prepared.mode == StorageMode::Persistent {
             *phase = "session_metadata_save";
             let store = self
@@ -374,10 +472,22 @@ impl AgentOwner {
                 prepared.id.clone(),
                 self.id.clone(),
                 SessionData {
+                    tree_parent: prepared
+                        .fork
+                        .as_ref()
+                        .and_then(|seed| seed.tree_parent.clone()),
+                    forked_from: prepared.fork.as_ref().map(|seed| seed.origin.clone()),
+                    inherited_history_len: prepared
+                        .fork
+                        .as_ref()
+                        .map_or(0, |seed| seed.records.len() as u64),
                     created_at,
                     last_activity_at: created_at,
                     title: None,
-                    first_user_preview: None,
+                    first_user_preview: prepared
+                        .fork
+                        .as_ref()
+                        .and_then(|seed| SessionController::history_preview(&seed.records)),
                     mode: prepared.mode,
                     agent_config_revision: prepared.agent_revision,
                     config_revision: 0,
@@ -395,8 +505,13 @@ impl AgentOwner {
             );
             let save_store = store.clone();
             let save_record = record.clone();
+            let inherited = prepared
+                .fork
+                .as_mut()
+                .map(|seed| std::mem::take(&mut seed.records))
+                .unwrap_or_default();
             disk(FaultKind::SessionHistoryWriteFailed, move || {
-                save_store.create(&save_record)
+                save_store.create_with_history(&save_record, inherited)
             })
             .await?;
             SessionController::from_record(
@@ -410,7 +525,7 @@ impl AgentOwner {
                 false, // This Session was just created, not reopened.
             )
         } else {
-            SessionController::new(
+            let session = SessionController::new(
                 prepared.id.clone(),
                 self.id.clone(),
                 self.host_id.clone(),
@@ -422,7 +537,13 @@ impl AgentOwner {
                 Vec::new(),
                 Arc::clone(&self.enabled),
             )
-            .with_delegation_provenance(prepared.delegation_provenance)
+            .with_delegation_provenance(prepared.delegation_provenance);
+            match prepared.fork {
+                Some(fork) => session
+                    .with_fork_origin(fork.tree_parent, fork.origin)
+                    .with_fork_history(fork.records)?,
+                None => session,
+            }
         };
         let session = session
             .hold_root(self.root_lease())

@@ -54,6 +54,10 @@ pub(super) fn validate_envelope(
 #[derive(Default)]
 pub(super) struct Validation {
     native_items: u64,
+    head: Option<TurnId>,
+    parents: BTreeMap<TurnId, Option<TurnId>>,
+    boundaries: BTreeMap<TurnId, BranchBoundary>,
+
     covered_items: u64,
     last_non_result: Option<u64>,
     loops: BTreeMap<LoopId, TurnId>,
@@ -63,6 +67,13 @@ pub(super) struct Validation {
     finished: BTreeSet<TurnId>,
     partial_turns: BTreeSet<TurnId>,
     partial_loops: BTreeSet<LoopId>,
+}
+#[derive(Clone, Default)]
+struct BranchBoundary {
+    native_items: u64,
+    covered_items: u64,
+    last_non_result: Option<u64>,
+    completed: bool,
 }
 #[derive(Clone)]
 struct SavedCall {
@@ -75,6 +86,9 @@ struct SavedCall {
 }
 impl Validation {
     pub(super) fn merge(&mut self, delta: Self) {
+        self.head = delta.head;
+        self.parents.extend(delta.parents);
+        self.boundaries.extend(delta.boundaries);
         self.native_items = delta.native_items;
         self.covered_items = delta.covered_items;
         self.last_non_result = delta.last_non_result;
@@ -99,6 +113,7 @@ impl<'a> Validator<'a> {
             base,
             delta: Validation {
                 native_items: base.native_items,
+                head: base.head.clone(),
                 covered_items: base.covered_items,
                 last_non_result: base.last_non_result,
                 ..Validation::default()
@@ -121,7 +136,33 @@ impl<'a> Validator<'a> {
         {
             return Err(bad("record follows an already finished Turn"));
         }
+        if let Some(turn_id) = entry.turn_id()
+            && !self.base.parents.contains_key(turn_id)
+            && !self.delta.parents.contains_key(turn_id)
+        {
+            self.delta
+                .parents
+                .insert(turn_id.clone(), self.delta.head.clone());
+            self.delta.head = Some(turn_id.clone());
+        }
         match entry {
+            HistoryEntry::TreeSelected { turn_id } => {
+                let boundary = match turn_id {
+                    Some(id) => self
+                        .delta
+                        .boundaries
+                        .get(id)
+                        .or_else(|| self.base.boundaries.get(id))
+                        .filter(|boundary| boundary.completed)
+                        .cloned()
+                        .ok_or_else(|| bad("tree anchor is not a completed Turn"))?,
+                    None => BranchBoundary::default(),
+                };
+                self.delta.native_items = boundary.native_items;
+                self.delta.covered_items = boundary.covered_items;
+                self.delta.last_non_result = boundary.last_non_result;
+                self.delta.head = turn_id.clone();
+            }
             HistoryEntry::Input { turn_id, user, .. } => {
                 if user.input.as_text().is_empty() {
                     return Err(bad("empty consumed input"));
@@ -329,6 +370,15 @@ impl<'a> Validator<'a> {
                     ));
                 }
                 self.delta.finished.insert(turn_id.clone());
+                self.delta.boundaries.insert(
+                    turn_id.clone(),
+                    BranchBoundary {
+                        native_items: self.delta.native_items,
+                        covered_items: self.delta.covered_items,
+                        last_non_result: self.delta.last_non_result,
+                        completed: *outcome == TurnOutcome::Completed,
+                    },
+                );
             }
             HistoryEntry::Summary { .. } => {}
             HistoryEntry::Compaction {
@@ -343,18 +393,30 @@ impl<'a> Validator<'a> {
                     self.delta.covered_items,
                     self.delta.native_items,
                 )?;
+                let mut route = BTreeSet::new();
+                let mut cursor = self.delta.head.clone();
+                while let Some(id) = cursor {
+                    cursor = self
+                        .delta
+                        .parents
+                        .get(&id)
+                        .or_else(|| self.base.parents.get(&id))
+                        .cloned()
+                        .flatten();
+                    route.insert(id);
+                }
                 if self
                     .delta
                     .calls
-                    .values()
+                    .iter()
                     .chain(
                         self.base
                             .calls
                             .iter()
-                            .filter(|(key, _)| !self.delta.calls.contains_key(*key))
-                            .map(|(_, call)| call),
+                            .filter(|(key, _)| !self.delta.calls.contains_key(*key)),
                     )
-                    .any(|call| {
+                    .filter(|((turn_id, _), _)| route.contains(turn_id))
+                    .any(|(_, call)| {
                         projection.splits_exchange(
                             call.native_position,
                             call.result_position,
@@ -365,6 +427,17 @@ impl<'a> Validator<'a> {
                     return Err(crate::compaction::split_exchange());
                 }
                 self.delta.covered_items = *covered_items;
+                if let Some(id) = &self.delta.head
+                    && let Some(boundary) = self
+                        .delta
+                        .boundaries
+                        .get(id)
+                        .or_else(|| self.base.boundaries.get(id))
+                {
+                    let mut boundary = boundary.clone();
+                    boundary.covered_items = *covered_items;
+                    self.delta.boundaries.insert(id.clone(), boundary);
+                }
             }
         }
         match entry {
@@ -388,7 +461,8 @@ impl<'a> Validator<'a> {
             }
             HistoryEntry::Partial { .. }
             | HistoryEntry::TurnFinished { .. }
-            | HistoryEntry::Compaction { .. } => {}
+            | HistoryEntry::Compaction { .. }
+            | HistoryEntry::TreeSelected { .. } => {}
         }
         Ok(())
     }

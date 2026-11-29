@@ -41,7 +41,7 @@ pub(super) struct CompactionWork {
     previous_coverage: u64,
     cancellation: CancellationToken,
     candidate: Option<CompactionProjection>,
-    accepted_record: Option<HistoryRecordData>,
+    accepted_record: Option<HistoryRecord>,
     completion: watch::Sender<Option<Result<(), Fault>>>,
     started: Instant,
     #[cfg(test)]
@@ -591,7 +591,7 @@ impl SessionController {
         state.info.last_activity_at = state.info.last_activity_at.max(recorded_at);
         let work = state.compaction.as_mut().expect("checked work");
         work.candidate = Some(projection);
-        work.accepted_record = Some(HistoryRecordData::from_record(&entry));
+        work.accepted_record = Some(entry.clone());
         work.activity.state = CompactionState::Committing {
             change,
             persistence: PersistenceState::Pending,
@@ -645,15 +645,19 @@ impl SessionController {
                     persistence: *confirmed,
                 };
                 state.projection = work.candidate.take();
+                let record = work
+                    .accepted_record
+                    .take()
+                    .expect("original accepted compaction record");
+                state
+                    .tree
+                    .push(&record.entry)
+                    .expect("committed compaction");
                 state
                     .readable_history
                     .as_mut()
                     .expect("loaded history")
-                    .push(
-                        work.accepted_record
-                            .take()
-                            .expect("original accepted compaction record"),
-                    );
+                    .push(record);
                 self.complete_compaction_locked(state, binding, result, Ok(()))
             }
             Err(error) => {

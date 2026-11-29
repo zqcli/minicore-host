@@ -1,0 +1,582 @@
+//! Independent copies use real owners, storage and Runtime with a scripted model.
+//! These checks do not call a live provider or launch the TUI.
+#[path = "../../../tests/support/input_context.rs"]
+mod input_context;
+use futures_util::stream;
+use minicore_host_core::*;
+use minicore_host_protocol::*;
+use minicore_host_runtime::{
+    ExecutionConfig, ExecutionOptions,
+    model::{
+        Model, ModelCallContext, ModelDescriptor, ModelEvent, ModelFinishReason, ModelMessage,
+        ModelRequest, ModelStartFuture, ModelStream, ReasoningPreference as RuntimeReasoning,
+        Usage,
+    },
+    prompt::DefaultPromptProvider,
+    tools::ToolSet,
+};
+use minicore_host_storage::SessionRecord;
+use std::{
+    collections::BTreeSet,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+struct FixtureModel {
+    descriptor: ModelDescriptor,
+    seen: Arc<Mutex<Vec<ModelRequest>>>,
+}
+impl Model for FixtureModel {
+    fn descriptor(&self) -> &ModelDescriptor {
+        &self.descriptor
+    }
+    fn start<'a>(&'a self, request: ModelRequest, _: ModelCallContext) -> ModelStartFuture<'a> {
+        self.seen.lock().unwrap().push(request);
+        Box::pin(async {
+            Ok(Box::pin(stream::iter([
+                Ok(ModelEvent::text_delta("fixture reply")),
+                Ok(ModelEvent::Usage {
+                    usage: Usage::new(10, 4, 2),
+                }),
+                Ok(ModelEvent::Finish {
+                    reason: ModelFinishReason::Stop,
+                }),
+            ])) as ModelStream)
+        })
+    }
+}
+struct Resources {
+    model: Arc<dyn Model>,
+}
+impl ResourceResolver for Resources {
+    fn validate(&self, config: &SessionConfig) -> Result<(), Fault> {
+        config
+            .validate()
+            .map_err(|error| Fault::new(FaultKind::SessionConfigInvalid, error.to_string()))
+    }
+    fn resolve<'a>(&'a self, _: &'a SessionConfig) -> ResourceFuture<'a> {
+        Box::pin(async move {
+            Ok(BoundResources {
+                execution: ExecutionConfig::new(
+                    self.model.clone(),
+                    RuntimeReasoning::Auto,
+                    ToolSet::default(),
+                    None,
+                    Arc::new(DefaultPromptProvider::new(None)),
+                )
+                .unwrap(),
+                options: ExecutionOptions::default(),
+            })
+        })
+    }
+}
+fn resources() -> (Arc<dyn ResourceResolver>, Arc<Mutex<Vec<ModelRequest>>>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let model = FixtureModel {
+        descriptor: ModelDescriptor::new(
+            "test/model".parse().unwrap(),
+            128_000,
+            BTreeSet::from([RuntimeReasoning::Auto]),
+            true,
+        )
+        .unwrap(),
+        seen: seen.clone(),
+    };
+    (
+        Arc::new(Resources {
+            model: Arc::new(model),
+        }),
+        seen,
+    )
+}
+async fn open(path: &Path, resources: Arc<dyn ResourceResolver>) -> Arc<Host> {
+    Host::open_persistent(
+        path,
+        HostSettings {
+            name: "fork fixture".into(),
+        },
+        resources,
+    )
+    .await
+    .unwrap()
+}
+async fn create(host: &Arc<Host>, caller: &CallerContext, mode: StorageMode) -> SessionRef {
+    let mut config = AgentConfig::default();
+    config.session_defaults.model = "test/model".parse().unwrap();
+    config.session_defaults.execution.compaction.target_percent = 1;
+    config.instructions = "copied current configuration".into();
+    let receipt = host
+        .create_agent_async(
+            caller,
+            AgentCreate {
+                operation_id: OperationId::new().unwrap(),
+                name: "fork fixture".into(),
+                mode,
+                config,
+                default_session: None,
+                initial_message: None,
+            },
+        )
+        .await
+        .unwrap();
+    SessionRef {
+        agent_id: receipt.agent_id.unwrap(),
+        session_id: receipt.session_id.unwrap(),
+    }
+}
+async fn until(mut ready: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !ready() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("owner work must settle");
+}
+async fn send(host: &Host, caller: &CallerContext, target: &SessionRef, text: &str) -> TurnId {
+    let count = host.turns(caller, target).unwrap().len();
+    host.send(
+        caller,
+        SendMessage::new(
+            MessageInput {
+                message_id: MessageId::new().unwrap(),
+                mode: MessageMode::Steer,
+                text: text.into(),
+                in_reply_to: None,
+            },
+            target.clone(),
+        ),
+    )
+    .unwrap();
+    until(|| host.turns(caller, target).unwrap().len() > count).await;
+    let id = host
+        .turns(caller, target)
+        .unwrap()
+        .last()
+        .unwrap()
+        .id
+        .clone();
+    let result = host.wait_turn(caller, target, &id).await.unwrap();
+    assert_eq!(result.info.outcome, Some(TurnOutcome::Completed));
+    until(|| {
+        let state = host.session_state(caller, target).unwrap().data;
+        state.active_turn_id.is_none() && !state.metadata_saving
+    })
+    .await;
+    id
+}
+async fn copy(
+    host: &Host,
+    caller: &CallerContext,
+    target: &SessionRef,
+    turn_id: Option<TurnId>,
+    placement: SessionForkPlacement,
+) -> SessionRef {
+    host.session_fork(
+        caller,
+        target,
+        SessionForkRequest {
+            operation_id: OperationId::new().unwrap(),
+            turn_id,
+            placement,
+        },
+    )
+    .await
+    .unwrap()
+    .data
+}
+async fn history(
+    host: &Host,
+    caller: &CallerContext,
+    target: &SessionRef,
+) -> Vec<HistoryRecordData> {
+    host.history_read(
+        caller,
+        target,
+        &HistoryReadRequest {
+            cursor: None,
+            limit: 1000,
+            direction: HistoryDirection::Forward,
+        },
+    )
+    .await
+    .unwrap()
+    .data
+    .items
+}
+async fn usage(host: &Host, caller: &CallerContext) -> u64 {
+    host.usage_query(caller, UsageQueryRequest::default())
+        .await
+        .unwrap()
+        .tokens
+        .total
+        .unwrap_or(0)
+}
+async fn stop(host: &Arc<Host>, caller: &CallerContext) {
+    host.shutdown(
+        caller,
+        HostShutdownRequest {
+            operation_id: OperationId::new().unwrap(),
+            strategy: HostShutdownStrategy::Graceful,
+        },
+    )
+    .unwrap();
+    until(|| host.info(caller).unwrap().lifecycle == HostLifecycle::Stopped).await;
+}
+fn prompts(request: &ModelRequest) -> Vec<String> {
+    request
+        .messages()
+        .iter()
+        .filter_map(|message| match message {
+            ModelMessage::User(text) => Some(input_context::decode(text).1.to_owned()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn memory_copy_keeps_selected_native_context_but_starts_fresh_execution_and_usage() {
+    let (resources, seen) = resources();
+    let host = Host::memory(resources).unwrap();
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+    let source = create(&host, &caller, StorageMode::Memory).await;
+    let observer = host.connect().unwrap();
+    let denied = host
+        .session_fork(
+            &observer.caller(),
+            &source,
+            SessionForkRequest {
+                operation_id: OperationId::new().unwrap(),
+                turn_id: Some(TurnId::new().unwrap()),
+                placement: SessionForkPlacement::Child,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(denied.kind(), Some(FaultKind::HostAccessReadOnly));
+    let first = send(&host, &caller, &source, "first path").await;
+    send(&host, &caller, &source, "later source work").await;
+    assert_eq!(usage(&host, &caller).await, 32);
+
+    let child = copy(
+        &host,
+        &caller,
+        &source,
+        Some(first.clone()),
+        SessionForkPlacement::Child,
+    )
+    .await;
+    let info = host.session_info(&caller, &child).unwrap();
+    assert_eq!(info.tree_parent.as_ref(), Some(&source));
+    assert_eq!(
+        info.forked_from.unwrap(),
+        SessionForkOrigin {
+            session: source.clone(),
+            turn_id: Some(first.clone())
+        }
+    );
+    assert_eq!(info.first_user_preview.as_deref(), Some("first path"));
+    assert!(info.delegated_by.is_none() && info.delegation_root.is_none());
+    assert_eq!(
+        info.config,
+        host.session_info(&caller, &source).unwrap().config
+    );
+    let state = host.session_state(&caller, &child).unwrap().data;
+    assert!(
+        state.active_turn_id.is_none() && state.next_step.is_empty() && state.next_turn.is_empty()
+    );
+    assert!(state.delegation.is_none() && state.pending_interactions.is_empty());
+    assert!(host.turns(&caller, &child).unwrap().is_empty());
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        2,
+        "copying never reruns a model or tool"
+    );
+    assert_eq!(usage(&host, &caller).await, 32);
+
+    let sibling = copy(
+        &host,
+        &caller,
+        &child,
+        Some(first),
+        SessionForkPlacement::Sibling,
+    )
+    .await;
+    let info = host.session_info(&caller, &sibling).unwrap();
+    assert_eq!(info.tree_parent.as_ref(), Some(&source));
+    assert_eq!(info.forked_from.unwrap().session, child);
+    let empty = copy(&host, &caller, &source, None, SessionForkPlacement::Sibling).await;
+    assert!(
+        host.session_info(&caller, &empty)
+            .unwrap()
+            .tree_parent
+            .is_none()
+    );
+    assert!(history(&host, &caller, &empty).await.is_empty());
+    assert_eq!(usage(&host, &caller).await, 32);
+
+    send(&host, &caller, &child, "independent continuation").await;
+    assert_eq!(
+        prompts(seen.lock().unwrap().last().unwrap()),
+        ["first path", "independent continuation"]
+    );
+    assert_eq!(usage(&host, &caller).await, 48);
+    let sibling_history = history(&host, &caller, &sibling).await;
+    assert!(!format!("{sibling_history:?}").contains("independent continuation"));
+}
+
+#[tokio::test]
+async fn persistent_copy_survives_restart_and_source_deletion_without_recounting_usage() {
+    let directory = tempfile::tempdir().unwrap();
+    let (resources, seen) = resources();
+    let host = open(directory.path(), resources.clone()).await;
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+    let source = create(&host, &caller, StorageMode::Persistent).await;
+    let first = send(&host, &caller, &source, "durable first").await;
+    send(&host, &caller, &source, "excluded later").await;
+    let child = copy(
+        &host,
+        &caller,
+        &source,
+        Some(first),
+        SessionForkPlacement::Child,
+    )
+    .await;
+    let child_dir = directory
+        .path()
+        .join("sessions")
+        .join(child.session_id.as_str());
+    let record: SessionRecord =
+        serde_json::from_slice(&std::fs::read(child_dir.join("session.json")).unwrap()).unwrap();
+    assert!(record.data.inherited_history_len > 0);
+    assert!(record.data.parent.is_none() && record.data.delegation_root.is_none());
+    let copied = std::fs::read_to_string(child_dir.join("history.jsonl")).unwrap();
+    assert!(copied.contains("durable first"));
+    assert!(!copied.contains("excluded later"));
+    assert_eq!(usage(&host, &caller).await, 32);
+    stop(&host, &caller).await;
+    drop(connection);
+    drop(host);
+    // Force rebuilding the derived cache, so inherited exclusion must be durable.
+    let _ = std::fs::remove_file(directory.path().join("usage/index.json"));
+    let host = open(directory.path(), resources).await;
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+    assert_eq!(usage(&host, &caller).await, 32);
+    assert_eq!(
+        host.session_info(&caller, &child).unwrap().tree_parent,
+        Some(source.clone())
+    );
+    host.session_delete(
+        &caller,
+        &source,
+        SessionDeleteRequest {
+            operation_id: OperationId::new().unwrap(),
+            close: true,
+        },
+    )
+    .unwrap();
+    until(|| host.session_info(&caller, &source).is_err()).await;
+    assert!(child_dir.join("history.jsonl").exists());
+    let records = history(&host, &caller, &child).await;
+    assert!(format!("{records:?}").contains("durable first"));
+    send(&host, &caller, &child, "after source deletion").await;
+    assert_eq!(
+        prompts(seen.lock().unwrap().last().unwrap()),
+        ["durable first", "after source deletion"]
+    );
+    assert_eq!(
+        usage(&host, &caller).await,
+        16,
+        "only the remaining Session's new call counts"
+    );
+    stop(&host, &caller).await;
+}
+
+async fn compact(host: &Host, caller: &CallerContext, target: &SessionRef) {
+    host.session_compact(
+        caller,
+        target,
+        CompactRequest {
+            operation_id: OperationId::new().unwrap(),
+        },
+    )
+    .unwrap();
+    until(|| {
+        matches!(
+            host.session_state(caller, target)
+                .unwrap()
+                .data
+                .compaction
+                .as_deref(),
+            Some(CompactionActivity {
+                state: CompactionState::Finished { .. },
+                ..
+            })
+        )
+    })
+    .await;
+    assert!(matches!(
+        host.session_state(caller, target)
+            .unwrap()
+            .data
+            .compaction
+            .as_deref(),
+        Some(CompactionActivity {
+            state: CompactionState::Finished {
+                result: CompactionOutcome::Compacted { .. }
+            },
+            ..
+        })
+    ));
+}
+
+#[tokio::test]
+async fn copied_compaction_belongs_to_the_selected_route_and_keeps_its_native_coverage() {
+    let directory = tempfile::tempdir().unwrap();
+    let (resources, seen) = resources();
+    let host = open(directory.path(), resources.clone()).await;
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+    let source = create(&host, &caller, StorageMode::Persistent).await;
+    let first = send(&host, &caller, &source, &"ancestor A ".repeat(1500)).await;
+    let second = send(&host, &caller, &source, "excluded branch B").await;
+    compact(&host, &caller, &source).await;
+    let early = copy(
+        &host,
+        &caller,
+        &source,
+        Some(first.clone()),
+        SessionForkPlacement::Child,
+    )
+    .await;
+    assert!(
+        !history(&host, &caller, &early)
+            .await
+            .iter()
+            .any(|row| matches!(row.item, HistoryItemData::Compaction { .. }))
+    );
+    let after = copy(
+        &host,
+        &caller,
+        &source,
+        Some(second),
+        SessionForkPlacement::Child,
+    )
+    .await;
+    assert!(
+        history(&host, &caller, &after)
+            .await
+            .iter()
+            .any(|row| matches!(row.item, HistoryItemData::Compaction { .. }))
+    );
+
+    host.session_tree_select(
+        &caller,
+        &source,
+        SessionTreeSelectRequest {
+            turn_id: Some(first),
+            edit_prompt: false,
+        },
+    )
+    .await
+    .unwrap();
+    let other = send(&host, &caller, &source, "independent branch C").await;
+    compact(&host, &caller, &source).await;
+    let before = usage(&host, &caller).await;
+    let fork = copy(
+        &host,
+        &caller,
+        &source,
+        Some(other),
+        SessionForkPlacement::Child,
+    )
+    .await;
+    assert_eq!(usage(&host, &caller).await, before);
+    let file = directory
+        .path()
+        .join("sessions")
+        .join(fork.session_id.as_str())
+        .join("history.jsonl");
+    let content = std::fs::read_to_string(file).unwrap();
+    assert!(!content.contains("excluded branch B"));
+    let native: Vec<minicore_host_storage::HistoryRecord> = content
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let markers: Vec<_> = native
+        .iter()
+        .filter(|row| {
+            matches!(
+                row.entry,
+                minicore_host_storage::HistoryEntry::Compaction { .. }
+            )
+        })
+        .collect();
+    assert_eq!(
+        markers.len(),
+        1,
+        "the earlier branch's summary is not inherited"
+    );
+    let minicore_host_storage::HistoryEntry::Compaction {
+        source_position,
+        covered_items,
+        ..
+    } = markers[0].entry
+    else {
+        unreachable!()
+    };
+    assert_eq!(source_position, markers[0].position);
+    let source_content = std::fs::read_to_string(
+        directory
+            .path()
+            .join("sessions")
+            .join(source.session_id.as_str())
+            .join("history.jsonl"),
+    )
+    .unwrap();
+    let source_marker = source_content
+        .lines()
+        .rev()
+        .find_map(|line| {
+            let record: minicore_host_storage::HistoryRecord = serde_json::from_str(line).unwrap();
+            match record.entry {
+                minicore_host_storage::HistoryEntry::Compaction {
+                    source_position,
+                    covered_items,
+                    ..
+                } => Some((source_position, covered_items)),
+                _ => None,
+            }
+        })
+        .unwrap();
+    assert!(
+        source_marker.0 > source_position,
+        "physical positions are rebased in the copy"
+    );
+    assert_eq!(
+        covered_items, source_marker.1,
+        "selected summary coverage is retained"
+    );
+    stop(&host, &caller).await;
+    drop(connection);
+    drop(host);
+
+    let host = open(directory.path(), resources).await;
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+    send(&host, &caller, &fork, "continue copied summary").await;
+    {
+        let seen = seen.lock().unwrap();
+        let request = seen.last().unwrap();
+        assert!(!format!("{:?}", request.messages()).contains("excluded branch B"));
+        assert_eq!(
+            prompts(request),
+            ["independent branch C", "continue copied summary"]
+        );
+    }
+    stop(&host, &caller).await;
+}

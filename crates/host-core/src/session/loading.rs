@@ -59,7 +59,7 @@ impl SessionController {
                 state.preparing = false;
                 let result = result.and_then(|history| {
                     if persistent {
-                        state.replace_history(&history)?;
+                        state.replace_history(history)?;
                     }
                     Ok(())
                 });
@@ -300,39 +300,10 @@ impl SessionController {
 }
 
 impl SessionState {
-    pub(super) fn replace_history(&mut self, entries: &[HistoryRecord]) -> Result<(), Fault> {
-        let mut raw = Vec::new();
-        let mut input_provenance = input_provenance::InputProvenance::default();
-        let mut projection: Option<minicore_host_storage::CompactionProjection> = None;
-        for record in entries {
-            let position = record.position;
-            let entry = &record.entry;
-            if let HistoryEntry::Compaction {
-                source_position,
-                covered_items,
-                summary,
-            } = entry
-            {
-                let candidate = minicore_host_storage::CompactionProjection::new(
-                    *source_position,
-                    *covered_items,
-                    summary.clone(),
-                );
-                candidate
-                    .validate(
-                        &raw,
-                        position,
-                        projection.as_ref().map_or(0, |value| value.covered_items),
-                    )
-                    .map_err(|error| {
-                        Fault::new(FaultKind::SessionHistoryLoadFailed, error.to_string())
-                    })?;
-                projection = Some(candidate);
-            } else if let Some(item) = entry.runtime_item() {
-                input_provenance.record(raw.len(), entry);
-                raw.push(item);
-            }
-        }
+    pub(super) fn replace_history(&mut self, entries: Vec<HistoryRecord>) -> Result<(), Fault> {
+        let tree = minicore_host_storage::HistoryTree::from_records(&entries)
+            .map_err(|error| Fault::new(FaultKind::SessionHistoryLoadFailed, error.to_string()))?;
+        let (raw, provenance, projection) = route_context(&entries, &tree)?;
         // Old metadata has no preview. Recover only during this ordinary load,
         // before considering any newly queued input; catalog reads stay cheap.
         if self.preview_needs_history {
@@ -358,18 +329,74 @@ impl SessionState {
             self.info.first_user_preview = first.map(input::first_user_preview);
             self.preview_needs_history = false;
         }
-        self.history = Arc::new(raw);
-        self.input_provenance = input_provenance;
         self.history_position = entries.len() as u64;
-        self.projection = projection;
-        self.readable_history = Some(entries.iter().map(HistoryRecordData::from_record).collect());
+        self.tree = tree;
         self.cold_history = None;
-        for record in entries {
+        self.cold_tree = None;
+        for record in &entries {
             self.info.last_activity_at = self.info.last_activity_at.max(record.recorded_at);
             if let HistoryEntry::Input { received_at, .. } = &record.entry {
                 self.info.last_activity_at = self.info.last_activity_at.max(*received_at);
             }
         }
+        self.readable_history = Some(entries);
+        self.history = Arc::new(raw);
+        self.input_provenance = provenance;
+        self.projection = projection;
         Ok(())
     }
+    pub(super) fn rebuild_context(&mut self) -> Result<(), Fault> {
+        let entries = self
+            .readable_history
+            .as_deref()
+            .expect("retained native history");
+        let (raw, provenance, projection) = route_context(entries, &self.tree)?;
+        self.history = Arc::new(raw);
+        self.input_provenance = provenance;
+        self.projection = projection;
+        Ok(())
+    }
+}
+
+type RouteContext = (
+    Vec<HistoryItem>,
+    input_provenance::InputProvenance,
+    Option<minicore_host_storage::CompactionProjection>,
+);
+fn route_context(
+    entries: &[HistoryRecord],
+    tree: &minicore_host_storage::HistoryTree,
+) -> Result<RouteContext, Fault> {
+    let mut raw = Vec::new();
+    let mut provenance = input_provenance::InputProvenance::default();
+    let mut projection: Option<minicore_host_storage::CompactionProjection> = None;
+    for &index in tree.route() {
+        let record = &entries[index];
+        if let HistoryEntry::Compaction {
+            source_position,
+            covered_items,
+            summary,
+        } = &record.entry
+        {
+            let candidate = minicore_host_storage::CompactionProjection::new(
+                *source_position,
+                *covered_items,
+                summary.clone(),
+            );
+            candidate
+                .validate(
+                    &raw,
+                    record.position,
+                    projection.as_ref().map_or(0, |p| p.covered_items),
+                )
+                .map_err(|error| {
+                    Fault::new(FaultKind::SessionHistoryLoadFailed, error.to_string())
+                })?;
+            projection = Some(candidate);
+        } else if let Some(item) = record.entry.runtime_item() {
+            provenance.record(raw.len(), &record.entry);
+            raw.push(item);
+        }
+    }
+    Ok((raw, provenance, projection))
 }

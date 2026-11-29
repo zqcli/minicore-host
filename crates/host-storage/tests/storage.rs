@@ -88,6 +88,9 @@ impl Fixture {
                 session.id().clone(),
                 agent.id().clone(),
                 SessionData {
+                    tree_parent: None,
+                    forked_from: None,
+                    inherited_history_len: 0,
                     created_at: minicore_host_protocol::Timestamp::now(),
                     last_activity_at: minicore_host_protocol::Timestamp::now(),
                     title: None,
@@ -314,6 +317,9 @@ fn memory_records_create_no_files_and_cannot_open_a_journal() {
             session.id().clone(),
             agent_id.clone(),
             SessionData {
+                tree_parent: None,
+                forked_from: None,
+                inherited_history_len: 0,
                 created_at: minicore_host_protocol::Timestamp::now(),
                 last_activity_at: minicore_host_protocol::Timestamp::now(),
                 title: None,
@@ -1047,6 +1053,22 @@ fn same_revision_config_changes_and_creation_provenance_changes_are_rejected() {
     changed = original.clone();
     changed.data.created_at = minicore_host_protocol::Timestamp::from_unix_milliseconds(0).unwrap();
     assert!(f.session.save(&changed).is_err());
+    let origin = minicore_host_protocol::SessionRef {
+        agent_id: f.agent.id().clone(),
+        session_id: SessionId::new().unwrap(),
+    };
+    changed = original.clone();
+    changed.data.tree_parent = Some(origin.clone());
+    assert!(f.session.save(&changed).is_err());
+    changed = original.clone();
+    changed.data.forked_from = Some(minicore_host_protocol::SessionForkOrigin {
+        session: origin,
+        turn_id: None,
+    });
+    assert!(f.session.save(&changed).is_err());
+    changed = original.clone();
+    changed.data.inherited_history_len = 1;
+    assert!(f.session.save(&changed).is_err());
     changed = original;
     changed.data.config_revision = 0;
     assert!(f.session.save(&changed).is_err());
@@ -1272,6 +1294,9 @@ fn broken_default_session_does_not_block_agent_record_or_healthy_sibling_initial
             healthy.id().clone(),
             f.agent.id().clone(),
             SessionData {
+                tree_parent: None,
+                forked_from: None,
+                inherited_history_len: 0,
                 created_at: minicore_host_protocol::Timestamp::now(),
                 last_activity_at: minicore_host_protocol::Timestamp::now(),
                 title: None,
@@ -1320,6 +1345,9 @@ fn create_sibling_session(agent: &AgentStore) -> SessionStore {
             session.id().clone(),
             agent.id().clone(),
             SessionData {
+                tree_parent: None,
+                forked_from: None,
+                inherited_history_len: 0,
                 created_at: minicore_host_protocol::Timestamp::now(),
                 last_activity_at: minicore_host_protocol::Timestamp::now(),
                 title: None,
@@ -1972,4 +2000,41 @@ fn configuration_records_require_one_source_and_fingerprints_do_not_store_bodies
         }))
         .is_err()
     );
+}
+
+#[test]
+fn inherited_history_is_committed_before_copied_session_metadata() {
+    let fixture = Fixture::new();
+    let id = SessionId::new().unwrap();
+    let target = fixture
+        .agent
+        .session(id.clone(), StorageMode::Persistent)
+        .unwrap();
+    let mut record = fixture.session.load().unwrap();
+    assert!(
+        serde_json::to_value(&record).unwrap()["data"]
+            .get("inherited_history_len")
+            .is_none()
+    );
+    record.id = id;
+    record.data.inherited_history_len = 1;
+    // The native envelope belongs to the wrong Session. Admission of the seed
+    // fails after reserving its directory, before any usable metadata exists.
+    let invalid = HistoryRecord::new(
+        fixture.session.id().clone(),
+        0,
+        HistoryEntry::TurnFinished {
+            finished_at: minicore_host_protocol::Timestamp::now(),
+            requests: 0,
+            tool_rounds: 0,
+            model_attempts: Vec::new(),
+            turn_id: TurnId::new().unwrap(),
+            outcome: TurnOutcome::Completed,
+            reason: None,
+        },
+    );
+    assert!(target.create_with_history(&record, vec![invalid]).is_err());
+    assert!(!target.canonical_path().join("session.json").exists());
+    assert!(target.load().is_err());
+    assert!(fixture.session.load().is_ok(), "source is untouched");
 }

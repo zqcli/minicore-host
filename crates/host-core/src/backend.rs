@@ -263,22 +263,12 @@ impl HistoryBackend for JournalHistory {
                     // old saved Turns, never the current execution/history cache.
                     // The Session checks current accepted ownership on both sides
                     // of this read, including finalizing and unconfirmed saves.
-                    return Ok(journal
-                        .loaded_records()
-                        .iter()
-                        .filter(|record| record.entry.turn_id() == Some(&id))
-                        .cloned()
-                        .collect());
+                    return saved_turn_records(journal.loaded_records(), &id);
                 }
                 // Validate the whole file before filtering. Do not accept a
                 // terminal prefix from a corrupt or incomplete history file.
-                Ok(store
-                    .read_history()
-                    .map_err(load_fault)?
-                    .records
-                    .into_iter()
-                    .filter(|record| record.entry.turn_id() == Some(&id))
-                    .collect())
+                let history = store.read_history().map_err(load_fault)?;
+                saved_turn_records(&history.records, &id)
             })
             .await
             .map_err(|_| {
@@ -353,6 +343,22 @@ impl HistoryBackend for JournalHistory {
         })
     }
 }
+/// Saved-result views use the same stable branch-relative positions as history
+/// pages and live events. The original on-disk envelopes are never rewritten.
+fn saved_turn_records(records: &[HistoryRecord], id: &TurnId) -> Result<Vec<HistoryRecord>, Fault> {
+    let tree = minicore_host_storage::HistoryTree::from_records(records)
+        .map_err(|error| Fault::new(FaultKind::SessionHistoryLoadFailed, error.to_string()))?;
+    Ok(records
+        .iter()
+        .filter(|record| record.entry.turn_id() == Some(id))
+        .map(|record| {
+            let mut record = record.clone();
+            record.position = tree.position(record.position as usize) as u64;
+            record
+        })
+        .collect())
+}
+
 fn save_worker_fault(_: tokio::task::JoinError) -> Fault {
     Fault::new(
         FaultKind::SessionHistoryWriteFailed,

@@ -3,7 +3,8 @@ use super::HostClient;
 use crate::{diagnostics::Correlation, operations::*};
 use minicore_host_core::{
     InteractionAnswerData, MessageSnapshot, ModelTextSnapshot, SessionContextSnapshot,
-    SessionHistorySnapshot, SessionInfo, SessionSnapshot, ToolCallSnapshot, ToolTextSnapshot,
+    SessionForkSnapshot, SessionHistorySnapshot, SessionInfo, SessionSnapshot,
+    SessionTreeSelectionSnapshot, SessionTreeSnapshot, ToolCallSnapshot, ToolTextSnapshot,
     TurnDetailsSnapshot, TurnListSnapshot, TurnResultSnapshot, WorkspaceSnapshot,
 };
 use minicore_host_protocol::*;
@@ -386,5 +387,27 @@ impl SessionClient {
     session_read!(changes_diff, ChangesDiff, DiffRequest => WorkspaceSnapshot<DiffResult>);
     session_query!(workspace_status, WorkspaceStatus => WorkspaceSnapshot<StatusResult>);
 
+    session_read!(tree, ReadSessionTree, SessionTreeRequest => SessionTreeSnapshot);
+    session_read!(tree_select, SelectSessionTree, SessionTreeSelectRequest => SessionTreeSelectionSnapshot);
+
+    pub async fn fork_session(
+        &self,
+        request: SessionForkRequest,
+        options: CallOptions,
+    ) -> Result<SessionForkSnapshot, CallError> {
+        self.client
+            .call(
+                ForkSession(SessionRequest {
+                    target: self.target.clone(),
+                    request,
+                }),
+                options,
+                |operation| {
+                    Correlation::session(&operation.0.target)
+                        .operation(&operation.0.request.operation_id)
+                },
+            )
+            .await
+    }
     session_read!(history, ReadHistory, HistoryReadRequest => SessionHistorySnapshot);
 }

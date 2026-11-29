@@ -328,7 +328,8 @@ impl SessionController {
                 .readable_history
                 .as_mut()
                 .expect("loaded history")
-                .push(HistoryRecordData::from_record(&record));
+                .push(record.clone());
+            state.tree.push(&record.entry).expect("accepted input");
             if let Some(message) = state
                 .messages
                 .iter_mut()

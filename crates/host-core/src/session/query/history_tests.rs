@@ -175,6 +175,9 @@ fn setup(wrap: impl FnOnce(Arc<JournalHistory>) -> Arc<dyn HistoryBackend>) -> F
             id.clone(),
             agent_id.clone(),
             SessionData {
+                tree_parent: None,
+                forked_from: None,
+                inherited_history_len: 0,
                 created_at: minicore_host_protocol::Timestamp::now(),
                 last_activity_at: minicore_host_protocol::Timestamp::now(),
                 title: None,
@@ -745,7 +748,7 @@ async fn cold_pages_keep_public_positions_and_input_provenance_across_noncontent
             assert_eq!(
                 cursor,
                 Some(format!(
-                    "v2.{}.{}.f.{}.{}",
+                    "v3.{}.{}.f.{}.{}.0",
                     fixture.session.incarnation,
                     fixture.session.id,
                     actual.len(),
@@ -766,7 +769,7 @@ async fn cold_pages_keep_public_positions_and_input_provenance_across_noncontent
                 &HistoryReadRequest {
                     direction: minicore_host_protocol::HistoryDirection::Forward,
                     cursor: Some(format!(
-                        "v2.{}.{}.f.{position}.{}",
+                        "v3.{}.{}.f.{position}.{}.0",
                         fixture.session.incarnation,
                         fixture.session.id,
                         expected.len()
@@ -1770,4 +1773,42 @@ async fn read_ahead_byte_budget_never_truncates_large_history_records() {
     assert!(last.data.next_cursor.is_none());
     assert!(fixture.session.state.lock().unwrap().cold_history.is_none());
     assert_eq!(reads.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn tree_pages_reuse_one_cold_index_without_loading_execution() {
+    let (fixture, reads) = counted_fixture(
+        (0..1025)
+            .map(|_| HistoryEntry::TurnFinished {
+                finished_at: Timestamp::now(),
+                requests: 0,
+                tool_rounds: 0,
+                model_attempts: Vec::new(),
+                turn_id: TurnId::new().unwrap(),
+                outcome: TurnOutcome::Completed,
+                reason: None,
+            })
+            .collect(),
+    );
+    let caller = fixture.connection.caller();
+    let mut offset = 0;
+    let mut count = 0;
+    loop {
+        let page = fixture
+            .session
+            .tree(&caller, SessionTreeRequest { offset, limit: 256 })
+            .await
+            .unwrap();
+        count += page.nodes.len();
+        match page.next_offset {
+            Some(next) => offset = next,
+            None => break,
+        }
+    }
+    assert_eq!(count, 1025);
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    let state = fixture.session.state.lock().unwrap();
+    assert!(state.readable_history.is_none());
+    assert!(!state.history_loaded);
+    assert_eq!(fixture.model.calls.load(Ordering::SeqCst), 0);
 }

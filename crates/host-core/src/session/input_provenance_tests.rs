@@ -171,7 +171,7 @@ async fn task055_validated_load_and_summary_slices_keep_native_positions_not_row
         .state
         .lock()
         .unwrap()
-        .replace_history(&test_history_records(&owner.id, entries.clone()))
+        .replace_history(test_history_records(&owner.id, entries.clone()))
         .unwrap();
     let original = owner.state.lock().unwrap().history.clone();
     // A committed summary changes native offsets, not provenance identity.
@@ -220,7 +220,7 @@ async fn task055_failed_history_replacement_does_not_publish_new_input_metadata(
         .state
         .lock()
         .unwrap()
-        .replace_history(&test_history_records(&owner.id, [entry.clone()]))
+        .replace_history(test_history_records(&owner.id, [entry.clone()]))
         .unwrap();
     let original = RequestHistory::new(&owner.state.lock().unwrap()).unwrap();
     let invalid = vec![
@@ -238,7 +238,7 @@ async fn task055_failed_history_replacement_does_not_publish_new_input_metadata(
             .state
             .lock()
             .unwrap()
-            .replace_history(&test_history_records(&owner.id, invalid.clone()))
+            .replace_history(test_history_records(&owner.id, invalid.clone()))
             .is_err()
     );
     let retained = RequestHistory::new(&owner.state.lock().unwrap()).unwrap();
@@ -269,7 +269,7 @@ async fn task055_native_legacy_rows_are_not_assigned_adjacent_known_input_facts(
         .state
         .lock()
         .unwrap()
-        .replace_history(&test_history_records(&owner.id, entries.clone()))
+        .replace_history(test_history_records(&owner.id, entries.clone()))
         .unwrap();
     let history = RequestHistory::new(&owner.state.lock().unwrap()).unwrap();
     let messages = project(&history).await;
@@ -277,7 +277,13 @@ async fn task055_native_legacy_rows_are_not_assigned_adjacent_known_input_facts(
     known(&messages[2], &entry);
     assert_eq!(messages[3], ModelMessage::user("same text").unwrap());
     let state = owner.state.lock().unwrap();
-    let public = state.readable_history.as_ref().unwrap();
+    let public = state
+        .readable_history
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(HistoryRecordData::from_record)
+        .collect::<Vec<_>>();
     for position in [0, 2] {
         let expected = serde_json::json!({"kind":"user", "text":"same text"});
         assert_eq!(

@@ -30,6 +30,8 @@ pub use query::*;
 mod discovery;
 pub use discovery::*;
 mod session;
+mod session_tree;
+pub use session_tree::*;
 mod types;
 mod usage;
 pub use usage::{

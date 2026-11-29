@@ -688,6 +688,9 @@ mod activity_tests {
             id,
             agent_id,
             SessionData {
+                tree_parent: None,
+                forked_from: None,
+                inherited_history_len: 0,
                 created_at,
                 last_activity_at: created_at,
                 title: None,

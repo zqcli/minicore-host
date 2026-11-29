@@ -57,6 +57,8 @@ impl SessionController {
                 agent_id: self.agent_id.clone(),
                 title: state.info.title.clone(),
                 first_user_preview: state.info.first_user_preview.clone(),
+                tree_parent: state.info.tree_parent.clone(),
+                forked_from: state.info.forked_from.clone(),
                 mode: state.info.mode,
                 config_revision: state.info.config_revision,
                 lifecycle: state.lifecycle,

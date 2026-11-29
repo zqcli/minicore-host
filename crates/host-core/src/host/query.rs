@@ -214,6 +214,60 @@ impl Host {
             .history_read(caller, request)
             .await
     }
+    pub async fn session_tree(
+        &self,
+        caller: &CallerContext,
+        target: &SessionRef,
+        request: SessionTreeRequest,
+    ) -> Result<crate::SessionTreeSnapshot, Fault> {
+        let data = self.session(caller, target)?.tree(caller, request).await?;
+        Ok(crate::SessionTreeSnapshot {
+            source: self.tree_source(target),
+            data,
+        })
+    }
+
+    pub async fn session_tree_select(
+        &self,
+        caller: &CallerContext,
+        target: &SessionRef,
+        request: SessionTreeSelectRequest,
+    ) -> Result<crate::SessionTreeSelectionSnapshot, Fault> {
+        let data = self
+            .session(caller, target)?
+            .tree_select(caller, request)
+            .await?;
+        Ok(crate::SessionTreeSelectionSnapshot {
+            source: self.tree_source(target),
+            data,
+        })
+    }
+
+    pub async fn session_fork(
+        &self,
+        caller: &CallerContext,
+        target: &SessionRef,
+        request: SessionForkRequest,
+    ) -> Result<crate::SessionForkSnapshot, Fault> {
+        let data = self
+            .agent(caller, &target.agent_id)?
+            .fork_session(caller, &target.session_id, request)
+            .await?;
+        Ok(crate::SessionForkSnapshot {
+            source: self.tree_source(target),
+            data,
+        })
+    }
+
+    fn tree_source(&self, target: &SessionRef) -> SessionIdentity {
+        SessionIdentity {
+            host_id: self.id.clone(),
+            host_incarnation: self.incarnation.clone(),
+            agent_id: target.agent_id.clone(),
+            session_id: target.session_id.clone(),
+        }
+    }
+
     pub fn turn_output_read(
         &self,
         caller: &CallerContext,

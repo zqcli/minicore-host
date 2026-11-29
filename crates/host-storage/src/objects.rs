@@ -404,6 +404,15 @@ impl SessionStore {
     /// Initial admission reserves the Session ID with an exclusive directory
     /// creation. Even an empty existing directory is a conflict, not a retry.
     pub fn create(&self, record: &SessionRecord) -> Result<ObjectSave, StorageError> {
+        self.create_with_history(record, Vec::new())
+    }
+    /// Publish a new Session only after its complete inherited native history
+    /// is durable. A failed seed never leaves loadable Session metadata.
+    pub fn create_with_history(
+        &self,
+        record: &SessionRecord,
+        records: Vec<crate::HistoryRecord>,
+    ) -> Result<ObjectSave, StorageError> {
         self.validate(record)?;
         if self.mode == StorageMode::Memory {
             return Ok(ObjectSave {
@@ -427,6 +436,11 @@ impl SessionStore {
             "sync initial history",
         )?;
         dir.sync()?;
+        if !records.is_empty() {
+            let mut journal = SessionJournal::persistent(self.clone(), self.directory(false)?)?;
+            journal.accept_batch(records)?;
+            journal.persist_pending()?;
+        }
         write_object(&dir, "session.json", record)?;
         Ok(ObjectSave {
             config_revision: record.data.config_revision,
@@ -455,6 +469,9 @@ impl SessionStore {
         }
         if old.data.agent_config_revision != record.data.agent_config_revision
             || old.data.parent != record.data.parent
+            || old.data.tree_parent != record.data.tree_parent
+            || old.data.forked_from != record.data.forked_from
+            || old.data.inherited_history_len != record.data.inherited_history_len
             || old.data.created_at != record.data.created_at
         {
             return Err(StorageError::InvalidObject {

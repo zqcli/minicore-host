@@ -156,7 +156,9 @@ impl SessionController {
         let data = MessageEventData {
             delegations: record.delegations.clone(),
             received_at: record.received_at,
-            history_position: record.history_position,
+            history_position: record
+                .history_position
+                .map(|position| state.tree.position(position as usize) as u64),
             recorded_at: record.history_position.and_then(|position| {
                 state
                     .readable_history
@@ -274,7 +276,8 @@ impl SessionController {
                                 response_index,
                             },
                             data: ModelFinishedData {
-                                history_position: native.position,
+                                history_position: state.tree.position(native.position as usize)
+                                    as u64,
                                 recorded_at: native.recorded_at,
                                 result: result.into(),
                                 output_positions: positions(channels),
@@ -289,7 +292,10 @@ impl SessionController {
                         // history/save handoff never waits for observer timing
                         // or for a cancelled tool's actual cleanup tail.
                         record.data.result = Some(result.into());
-                        record.history_record = Some((native.position, native.recorded_at));
+                        record.history_record = Some((
+                            state.tree.position(native.position as usize) as u64,
+                            native.recorded_at,
+                        ));
                         diagnostics.extend(self.publish_tool_finished(
                             ToolCallIdentity {
                                 turn: source.clone(),
@@ -635,12 +641,12 @@ impl SessionController {
         let source = self.turn_identity(info);
         let mut data = Self::turn_state(info, revision);
         if let Some(row) = state.readable_history.as_ref().and_then(|rows| rows.last())
-            && row.turn_id.as_ref() == Some(&info.id)
-            && let HistoryItemData::TurnFinished { terminal } = &row.item
+            && row.entry.turn_id() == Some(&info.id)
+            && let HistoryEntry::TurnFinished { finished_at, .. } = &row.entry
         {
-            data.history_position = Some(row.position);
+            data.history_position = Some(state.tree.position(row.position as usize) as u64);
             data.recorded_at = Some(row.recorded_at);
-            data.finished_at = Some(terminal.finished_at);
+            data.finished_at = Some(*finished_at);
         }
 
         state

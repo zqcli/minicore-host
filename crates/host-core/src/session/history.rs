@@ -18,9 +18,10 @@ pub(super) struct Binding {
 pub(super) enum SaveBinding {
     Turn(Binding),
     Compaction(compaction::CompactionBinding),
+    TreeSelection(u64),
 }
 pub(super) struct HistorySaveWork {
-    binding: SaveBinding,
+    pub(super) binding: SaveBinding,
     pub(super) running: bool,
     pub(super) fault: Option<Fault>,
 }
@@ -129,8 +130,11 @@ impl SessionController {
                 records
                     .iter()
                     .filter(|record| record.position >= existing)
-                    .map(HistoryRecordData::from_record),
+                    .cloned(),
             );
+            for record in records.iter().filter(|record| record.position >= existing) {
+                state.tree.push(&record.entry).expect("accepted history");
+            }
             for record in &records {
                 state.info.last_activity_at = state.info.last_activity_at.max(record.recorded_at);
             }
@@ -188,7 +192,10 @@ impl SessionController {
                 .readable_history
                 .as_mut()
                 .expect("loaded history")
-                .extend(entries.iter().map(HistoryRecordData::from_record));
+                .extend(entries.iter().cloned());
+            for entry in &entries {
+                state.tree.push(&entry.entry).expect("accepted partial");
+            }
             state.info.last_activity_at = state.info.last_activity_at.max(recorded_at);
             self.checkpoint_activity_locked(&mut state);
             self.publish(&mut state);
@@ -233,7 +240,7 @@ impl SessionController {
         });
         Ok(binding)
     }
-    async fn persist_registered(
+    pub(super) async fn persist_registered(
         self: &Arc<Self>,
         binding: SaveBinding,
         entries: Vec<HistoryRecord>,
@@ -326,6 +333,7 @@ impl SessionController {
         }
         let mut compaction_records = Vec::new();
         match binding {
+            SaveBinding::TreeSelection(_) => {}
             SaveBinding::Turn(binding) => {
                 let active = state.active.as_mut().expect("checked Turn");
                 match &result {
@@ -385,6 +393,9 @@ impl SessionController {
                         Boundary::Terminal => "terminal",
                     },
                 ),
+                SaveBinding::TreeSelection(_) => {
+                    (diagnostic::session_context(&self.identity()), "tree_select")
+                }
                 SaveBinding::Compaction(binding) => (
                     diagnostics::compaction_context(&self.identity(), binding),
                     "compaction",
@@ -484,6 +495,7 @@ impl SessionController {
         }
         let binding = work.binding.clone();
         let turn_id = match &binding {
+            SaveBinding::TreeSelection(_) => None,
             SaveBinding::Turn(binding) => {
                 let active = state
                     .active
@@ -632,7 +644,8 @@ impl SessionController {
                     .readable_history
                     .as_mut()
                     .expect("loaded history")
-                    .push(HistoryRecordData::from_record(&entry));
+                    .push(entry.clone());
+                state.tree.push(&entry.entry).expect("accepted terminal");
                 state.info.last_activity_at = state.info.last_activity_at.max(recorded_at);
                 Some((binding, vec![entry]))
             };

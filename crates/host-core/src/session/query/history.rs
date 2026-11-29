@@ -22,6 +22,7 @@ impl HistoryItemData {
     }
     pub(in crate::session) fn from_entry(entry: &HistoryEntry) -> Option<Self> {
         match entry {
+            HistoryEntry::TreeSelected { .. } => None,
             HistoryEntry::Input {
                 received_at,
                 user,
@@ -93,7 +94,9 @@ impl SessionController {
             // Unload retains accepted content, including unconfirmed saves.
             // Readability is independent of Runtime residency and persistence.
             if let Some(history) = &state.readable_history {
-                return self.history_page(history, window, request).map(Some);
+                return self
+                    .history_page(history, &state.tree, window, request)
+                    .map(Some);
             }
             // Only a continuation can reuse a validated fixed window. A fresh
             // query must still read/validate the current file and capture its tail.
@@ -168,14 +171,17 @@ impl SessionController {
                 if let Some(history) = &state.readable_history {
                     // The owner may already have accepted newer, unconfirmed
                     // records. Never replace them with a cold opening snapshot.
-                    return self.history_page(history, window, request).map(Some);
+                    return self
+                        .history_page(history, &state.tree, window, request)
+                        .map(Some);
                 }
                 Self::available(&state)?;
                 match &mut content {
                     Ok(page @ Some(_)) => {
-                        let (page, cache) = page.take().expect("cold page");
+                        let (page, cache, tree) = page.take().expect("cold page");
                         if !state.preparing && state.block_reason.is_none() {
                             state.cold_history = cache;
+                            state.cold_tree = Some(tree);
                         }
                         Ok(Some(page))
                     }
@@ -203,17 +209,33 @@ impl SessionController {
         history: &[HistoryRecord],
         window: Option<HistoryWindow>,
         request: &HistoryReadRequest,
-    ) -> Result<(SessionHistorySnapshot, Option<ColdHistoryCache>), Fault> {
+    ) -> Result<
+        (
+            SessionHistorySnapshot,
+            Option<ColdHistoryCache>,
+            minicore_host_storage::HistoryTree,
+        ),
+        Fault,
+    > {
         // The backend validates the whole file. Keep only the requested page
         // and a bounded adjacent block for continuation, never the full transcript.
+        let tree = minicore_host_storage::HistoryTree::from_records(history)
+            .map_err(|error| Fault::new(FaultKind::SessionHistoryLoadFailed, error.to_string()))?;
         let (start, end, upper_bound, next_cursor) =
-            self.history_range(history.len(), window, request)?;
-        let items = history[start..end]
+            self.history_range(tree.route().len(), tree.generation(), window, request)?;
+        let items = tree.route()[start..end]
             .iter()
-            .map(HistoryRecordData::from_record)
+            .map(|&index| route_record(&history[index], &tree))
             .collect();
         let cache = next_cursor.as_ref().and_then(|_| {
-            ColdHistoryCache::capture(history, start, end, upper_bound as usize, request.direction)
+            ColdHistoryCache::capture(
+                history,
+                &tree,
+                start,
+                end,
+                upper_bound as usize,
+                request.direction,
+            )
         });
         Ok((
             SessionHistorySnapshot {
@@ -225,6 +247,7 @@ impl SessionController {
                 },
             },
             cache,
+            tree,
         ))
     }
     fn cached_history_page(
@@ -233,11 +256,11 @@ impl SessionController {
         window: HistoryWindow,
         request: &HistoryReadRequest,
     ) -> Result<Option<SessionHistorySnapshot>, Fault> {
-        if window.upper != cache.upper {
+        if window.upper != cache.upper || window.generation != cache.generation {
             return Ok(None);
         }
         let (start, end, upper_bound, next_cursor) =
-            self.history_range(cache.upper, Some(window), request)?;
+            self.history_range(cache.upper, cache.generation, Some(window), request)?;
         if start < cache.start || end > cache.start + cache.items.len() {
             return Ok(None);
         }
@@ -252,14 +275,17 @@ impl SessionController {
     }
     fn history_page(
         &self,
-        history: &[HistoryRecordData],
+        history: &[HistoryRecord],
+        tree: &minicore_host_storage::HistoryTree,
         window: Option<HistoryWindow>,
         request: &HistoryReadRequest,
     ) -> Result<SessionHistorySnapshot, Fault> {
         let (start, end, upper_bound, next_cursor) =
-            self.history_range(history.len(), window, request)?;
-        // Native positions are contiguous, including terminal and compaction facts.
-        let items = history[start..end].to_vec();
+            self.history_range(tree.route().len(), tree.generation(), window, request)?;
+        let items = tree.route()[start..end]
+            .iter()
+            .map(|&index| route_record(&history[index], tree))
+            .collect();
         Ok(SessionHistorySnapshot {
             source: self.identity(),
             data: HistoryPageData {
@@ -272,9 +298,16 @@ impl SessionController {
     fn history_range(
         &self,
         length: usize,
+        generation: u64,
         window: Option<HistoryWindow>,
         request: &HistoryReadRequest,
     ) -> Result<(usize, usize, u64, Option<String>), Fault> {
+        if window.is_some_and(|window| window.generation != generation) {
+            return Err(Fault::new(
+                FaultKind::SessionHistoryCursorInvalid,
+                "history route changed; begin a fresh read",
+            ));
+        }
         let upper = window.map_or(length, |window| window.upper);
         let boundary = window.map_or_else(
             || match request.direction {
@@ -303,7 +336,7 @@ impl SessionController {
         };
         let cursor = next.map(|next| {
             format!(
-                "v2.{}.{}.{direction}.{next}.{upper}",
+                "v3.{}.{}.{direction}.{next}.{upper}.{generation}",
                 self.incarnation, self.id
             )
         });
@@ -328,7 +361,7 @@ impl SessionController {
             HistoryDirection::Forward => "f",
             HistoryDirection::Backward => "b",
         };
-        if parts.next() != Some("v2")
+        if parts.next() != Some("v3")
             || parts.next() != Some(self.incarnation.as_str())
             || parts.next() != Some(self.id.as_str())
             || parts.next() != Some(expected_direction)
@@ -345,15 +378,25 @@ impl SessionController {
             .ok_or_else(invalid)?
             .parse::<usize>()
             .map_err(|_| invalid())?;
+        let generation = parts
+            .next()
+            .ok_or_else(invalid)?
+            .parse::<u64>()
+            .map_err(|_| invalid())?;
         if parts.next().is_some() || boundary > upper {
             return Err(invalid());
         }
-        Ok(Some(HistoryWindow { boundary, upper }))
+        Ok(Some(HistoryWindow {
+            boundary,
+            upper,
+            generation,
+        }))
     }
 }
 
 #[derive(Clone, Copy)]
 struct HistoryWindow {
+    generation: u64,
     boundary: usize,
     upper: usize,
 }
@@ -362,6 +405,7 @@ struct HistoryWindow {
 /// It is not execution history or persistence confirmation. Fresh reads replace
 /// it, and finishing pagination or loading/retiring the owner releases it.
 pub(in crate::session) struct ColdHistoryCache {
+    generation: u64,
     start: usize,
     upper: usize,
     items: Vec<HistoryRecordData>,
@@ -373,6 +417,7 @@ impl ColdHistoryCache {
 
     fn capture(
         history: &[HistoryRecord],
+        tree: &minicore_host_storage::HistoryTree,
         start: usize,
         end: usize,
         upper: usize,
@@ -388,13 +433,13 @@ impl ColdHistoryCache {
             } else {
                 start + offset
             };
-            let record = &history[index];
+            let record = &history[tree.route()[index]];
             // Count the native serialized bytes without allocating another body.
             // Oversized records remain readable; only this optional cache skips them.
             if serde_json::to_writer(&mut budget, record).is_err() {
                 break;
             }
-            items.push(HistoryRecordData::from_record(record));
+            items.push(route_record(record, tree));
         }
         if items.is_empty() {
             return None;
@@ -406,6 +451,7 @@ impl ColdHistoryCache {
             start
         };
         Some(Self {
+            generation: tree.generation(),
             start,
             upper,
             items,
@@ -475,8 +521,17 @@ impl SessionController {
             let is_delegated = state.delegation.is_some();
             let slice = state.readable_history.as_ref().map(|history| {
                 let total = history.len();
-                let start = from_position.min(total);
-                (history[start..].to_vec(), total)
+                let start = from_position
+                    .max(state.inherited_history_len as usize)
+                    .min(total);
+                (
+                    history[start..]
+                        .iter()
+                        .filter(|record| !matches!(record.entry, HistoryEntry::TreeSelected { .. }))
+                        .map(HistoryRecordData::from_record)
+                        .collect(),
+                    total,
+                )
             });
             (state.info.clone(), is_delegated, slice)
         };
@@ -485,9 +540,15 @@ impl SessionController {
         }
         let entries = self.backend.read_cold().await.ok()??;
         let total = entries.len();
-        let start = from_position.min(total);
+        let inherited = self
+            .state
+            .lock()
+            .expect("Session mutex poisoned")
+            .inherited_history_len;
+        let start = from_position.max(inherited as usize).min(total);
         let delta = entries[start..]
             .iter()
+            .filter(|record| !matches!(record.entry, HistoryEntry::TreeSelected { .. }))
             .map(HistoryRecordData::from_record)
             .collect();
         Some((info, is_delegated, delta, total))
@@ -511,3 +572,18 @@ fn history_reader_revoked() -> Fault {
 #[cfg(test)]
 #[path = "history_tests.rs"]
 mod tests;
+
+fn route_record(
+    record: &HistoryRecord,
+    tree: &minicore_host_storage::HistoryTree,
+) -> HistoryRecordData {
+    let mut row = HistoryRecordData::from_record(record);
+    row.position = tree.position(record.position as usize) as u64;
+    if let HistoryItemData::Compaction {
+        source_position, ..
+    } = &mut row.item
+    {
+        *source_position = row.position;
+    }
+    row
+}

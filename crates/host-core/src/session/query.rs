@@ -16,12 +16,19 @@ impl SessionController {
         id: &MessageId,
     ) -> Result<MessageSnapshot, Fault> {
         let record = self.message(caller, id)?;
+        let history_position = self.access.read(caller, || {
+            let state = self.state.lock().expect("Session mutex poisoned");
+            Self::available(&state)?;
+            Ok(record
+                .history_position
+                .map(|position| state.tree.position(position as usize) as u64))
+        })?;
         Ok(MessageSnapshot {
             source: self.identity(),
             message_id: record.input.message_id,
             data: MessageData {
                 received_at: record.received_at,
-                history_position: record.history_position,
+                history_position,
                 text: record.input.text,
                 mode: record.input.mode,
                 source: record.source,
@@ -114,7 +121,18 @@ impl SessionController {
             };
             let (history, partials, _) = saved::project_records(
                 id,
-                state.readable_history.as_deref().expect("retained history"),
+                &state
+                    .readable_history
+                    .as_deref()
+                    .expect("retained history")
+                    .iter()
+                    .filter(|record| record.entry.turn_id() == Some(id))
+                    .map(|record| {
+                        let mut row = HistoryRecordData::from_record(record);
+                        row.position = state.tree.position(record.position as usize) as u64;
+                        row
+                    })
+                    .collect::<Vec<_>>(),
             );
             Ok(Some(TurnResultSnapshot {
                 source: self.turn_identity(&result.info),

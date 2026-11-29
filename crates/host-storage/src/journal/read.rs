@@ -26,30 +26,44 @@ impl LoadedHistory {
     }
 
     pub fn compaction_projection(&self) -> Option<CompactionProjection> {
-        self.records.iter().rev().find_map(|record| {
-            if let HistoryEntry::Compaction {
-                source_position,
-                covered_items,
-                summary,
-            } = &record.entry
-            {
-                Some(CompactionProjection::new(
-                    *source_position,
-                    *covered_items,
-                    summary.clone(),
-                ))
-            } else {
-                None
-            }
-        })
+        let tree = crate::HistoryTree::from_records(&self.records).ok()?;
+        tree.route()
+            .iter()
+            .rev()
+            .find_map(|&index| projection(&self.records[index].entry))
     }
 
     pub fn model_history(&self) -> Result<Vec<HistoryItem>, HistoryProblem> {
-        let raw = self.runtime_history();
-        match self.compaction_projection() {
+        let tree = crate::HistoryTree::from_records(&self.records)?;
+        let raw = tree
+            .route()
+            .iter()
+            .filter_map(|&index| self.records[index].entry.runtime_item())
+            .collect::<Vec<_>>();
+        match tree
+            .route()
+            .iter()
+            .rev()
+            .find_map(|&index| projection(&self.records[index].entry))
+        {
             Some(projection) => projection.project(&raw),
             None => Ok(raw),
         }
+    }
+}
+
+fn projection(entry: &HistoryEntry) -> Option<CompactionProjection> {
+    match entry {
+        HistoryEntry::Compaction {
+            source_position,
+            covered_items,
+            summary,
+        } => Some(CompactionProjection::new(
+            *source_position,
+            *covered_items,
+            summary.clone(),
+        )),
+        _ => None,
     }
 }
 

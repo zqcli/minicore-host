@@ -96,6 +96,10 @@ pub struct SessionSummary {
     /// Bounded first user-origin input, independent of an explicit title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_user_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree_parent: Option<SessionRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from: Option<SessionForkOrigin>,
     pub mode: StorageMode,
     pub config_revision: ConfigRevision,
     pub lifecycle: SessionLifecycle,

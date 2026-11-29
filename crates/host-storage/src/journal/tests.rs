@@ -37,6 +37,9 @@ fn fixture() -> (tempfile::TempDir, SessionStore) {
             session.id().clone(),
             agent.id().clone(),
             SessionData {
+                tree_parent: None,
+                forked_from: None,
+                inherited_history_len: 0,
                 created_at: minicore_host_protocol::Timestamp::now(),
                 last_activity_at: minicore_host_protocol::Timestamp::now(),
                 title: None,
@@ -263,3 +266,109 @@ fn directory_replacement_during_sync_cannot_be_confirmed() {
 mod compaction;
 
 mod lease;
+
+#[test]
+fn tree_routes_restore_branch_local_compaction_and_preserve_all_bytes() {
+    use minicore_host_protocol::{
+        MessageId, MessageMode, MessageSource, Timestamp, TurnId, TurnOutcome,
+    };
+    use minicore_host_runtime::{LoopId, UserHistory, UserInput, UserMessageKind};
+    let (_temp, store) = fixture();
+    let mut journal = store.open_journal().unwrap();
+    let first = TurnId::new().unwrap();
+    let second = TurnId::new().unwrap();
+    let third = TurnId::new().unwrap();
+    let turn = |id: &TurnId, text: &str| {
+        vec![
+            HistoryEntry::Input {
+                received_at: Timestamp::now(),
+                turn_id: id.clone(),
+                message_id: MessageId::new().unwrap(),
+                source: MessageSource::User,
+                mode: MessageMode::FollowUp,
+                in_reply_to: None,
+                user: UserHistory {
+                    loop_id: LoopId::new().unwrap(),
+                    kind: UserMessageKind::Prompt,
+                    input: UserInput::text(text).unwrap(),
+                },
+            },
+            HistoryEntry::TurnFinished {
+                finished_at: Timestamp::now(),
+                requests: 0,
+                tool_rounds: 0,
+                model_attempts: Vec::new(),
+                turn_id: id.clone(),
+                outcome: TurnOutcome::Completed,
+                reason: None,
+            },
+        ]
+    };
+    journal.accept(turn(&first, "A")).unwrap();
+    journal.persist_pending().unwrap();
+    journal.accept(turn(&second, "B")).unwrap();
+    journal.persist_pending().unwrap();
+    journal
+        .accept(vec![HistoryEntry::Compaction {
+            source_position: 4,
+            covered_items: 2,
+            summary: minicore_host_runtime::SummaryHistory {
+                content: Text::new("summary AB"),
+            },
+        }])
+        .unwrap();
+    journal.persist_pending().unwrap();
+    let before = read_owned(&journal);
+    journal
+        .accept(vec![HistoryEntry::TreeSelected {
+            turn_id: Some(first.clone()),
+        }])
+        .unwrap();
+    journal.persist_pending().unwrap();
+    journal.accept(turn(&third, "C")).unwrap();
+    journal.persist_pending().unwrap();
+    journal
+        .accept(vec![HistoryEntry::Compaction {
+            source_position: 8,
+            covered_items: 2,
+            summary: minicore_host_runtime::SummaryHistory {
+                content: Text::new("summary AC"),
+            },
+        }])
+        .unwrap();
+    journal.persist_pending().unwrap();
+    assert!(read_owned(&journal).starts_with(&before));
+    drop(journal);
+    let loaded = store.read_history().unwrap();
+    assert_eq!(loaded.runtime_history().len(), 3); // all actual records remain
+    let model = loaded.model_history().unwrap();
+    assert!(
+        matches!(&model[..], [minicore_host_runtime::HistoryItem::Summary(s)] if s.content.as_str()=="summary AC")
+    );
+    let mut journal = store.open_journal().unwrap();
+    journal
+        .accept(vec![HistoryEntry::TreeSelected {
+            turn_id: Some(second),
+        }])
+        .unwrap();
+    journal.persist_pending().unwrap();
+    drop(journal);
+    let model = store.read_history().unwrap().model_history().unwrap();
+    assert!(
+        matches!(&model[..], [minicore_host_runtime::HistoryItem::Summary(s)] if s.content.as_str()=="summary AB")
+    );
+    let mut journal = store.open_journal().unwrap();
+    journal
+        .accept(vec![HistoryEntry::TreeSelected {
+            turn_id: Some(first),
+        }])
+        .unwrap();
+    journal.persist_pending().unwrap();
+    drop(journal);
+    let loaded = store.read_history().unwrap();
+    assert!(loaded.compaction_projection().is_none());
+    let model = loaded.model_history().unwrap();
+    assert!(
+        matches!(&model[..], [minicore_host_runtime::HistoryItem::User(u)] if u.input.as_text()=="A")
+    );
+}

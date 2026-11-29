@@ -44,6 +44,9 @@ impl SessionController {
         state.info.last_activity_at = record.data.last_activity_at;
         state.info.title = record.data.title.clone();
         state.info.first_user_preview = record.data.first_user_preview.clone();
+        state.info.tree_parent = record.data.tree_parent.clone();
+        state.info.forked_from = record.data.forked_from.clone();
+        state.inherited_history_len = record.data.inherited_history_len;
         state.preview_needs_history = reopened && state.info.first_user_preview.is_none();
         state.info.config_revision = record.data.config_revision;
         state.info.agent_config_revision = record.data.agent_config_revision;
@@ -102,6 +105,20 @@ impl SessionController {
             state.info.delegated_by = Some(parent);
             state.info.delegation_root = Some(root);
         }
+        self
+    }
+    pub(crate) fn with_fork_origin(
+        mut self: Arc<Self>,
+        parent: Option<SessionRef>,
+        origin: SessionForkOrigin,
+    ) -> Arc<Self> {
+        let state = Arc::get_mut(&mut self)
+            .expect("unpublished Session")
+            .state
+            .get_mut()
+            .expect("Session mutex poisoned");
+        state.info.tree_parent = parent;
+        state.info.forked_from = Some(origin);
         self
     }
 }

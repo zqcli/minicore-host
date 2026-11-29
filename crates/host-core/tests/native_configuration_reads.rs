@@ -53,6 +53,9 @@ fn explicit_empty_and_omitted_native_instructions_remain_readable() {
             session.id().clone(),
             agent.id().clone(),
             SessionData {
+                tree_parent: None,
+                forked_from: None,
+                inherited_history_len: 0,
                 created_at: created,
                 last_activity_at: created,
                 title: None,

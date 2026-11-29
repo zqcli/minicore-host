@@ -2,9 +2,10 @@
 use minicore_host_core::{
     AgentDetails, AgentListPage, AgentListRequest, CallerContext, Host, HostConfigSnapshot,
     HostInfo, InteractionAnswerData, MessageSnapshot, ModelDescription, ModelTextSnapshot,
-    SessionContextSnapshot, SessionHistorySnapshot, SessionInfo, SessionListPage,
-    SessionListRequest, SessionSnapshot, ToolCallSnapshot, ToolTextSnapshot, TurnDetailsSnapshot,
-    TurnListSnapshot, TurnResultSnapshot, UsageQueryRequest, UsageQueryResult, WorkspaceSnapshot,
+    SessionContextSnapshot, SessionForkSnapshot, SessionHistorySnapshot, SessionInfo,
+    SessionListPage, SessionListRequest, SessionSnapshot, SessionTreeSelectionSnapshot,
+    SessionTreeSnapshot, ToolCallSnapshot, ToolTextSnapshot, TurnDetailsSnapshot, TurnListSnapshot,
+    TurnResultSnapshot, UsageQueryRequest, UsageQueryResult, WorkspaceSnapshot,
 };
 use minicore_host_protocol::*;
 use minicore_host_runtime::tools::ToolSpec;
@@ -274,6 +275,9 @@ operations! {
     CancelTurn, TurnCancel, CancelTurnParams => TurnCancelReceipt, |h, c, p| { h.turn_cancel(&c, &p.target, TurnCancelRequest { operation_id: p.operation_id, turn_id: p.turn_id, keep_inbox: p.keep_inbox }) };
     GetTurnResult, TurnResult, TurnTarget => TurnResultSnapshot, |h, c, p| { h.turn_result_snapshot(&c, &p.target, &p.turn_id).await };
     ReadHistory, SessionHistoryRead, SessionRequest<HistoryReadRequest> => SessionHistorySnapshot, |h, c, p| { h.history_read(&c, &p.target, &p.request).await };
+    ReadSessionTree, SessionTreeGet, SessionRequest<SessionTreeRequest> => SessionTreeSnapshot, |h, c, p| { h.session_tree(&c, &p.target, p.request).await };
+    SelectSessionTree, SessionTreeSelect, SessionRequest<SessionTreeSelectRequest> => SessionTreeSelectionSnapshot, |h, c, p| { h.session_tree_select(&c, &p.target, p.request).await };
+    ForkSession, SessionFork, SessionRequest<SessionForkRequest> => SessionForkSnapshot, |h, c, p| { h.session_fork(&c, &p.target, p.request).await };
     ReadModelOutput, TurnOutputRead, ModelReadParams => ModelTextSnapshot, |h, c, p| { h.turn_output_read(&c, &p.target, &p.turn_id, p.response_index, &p.request) };
     GetToolcall, ToolcallGet, ToolTargetParams => ToolCallSnapshot, |h, c, p| { h.toolcall_get(&c, &p.target, &p.tool) };
     ReadToolOutput, ToolcallOutputRead, ToolReadParams => ToolTextSnapshot, |h, c, p| { h.toolcall_output_read(&c, &p.target, &p.tool, &p.request) };

@@ -1732,7 +1732,7 @@ async fn automatic_compaction_preserves_bound_input_positions_through_save_and_r
             assert_eq!(rows[3].position, 3);
             assert_eq!(state.history_position, 5);
             assert_eq!(state.active.as_ref().unwrap().save_cursor, 3);
-            rows[3].clone()
+            HistoryRecordData::from_record(&rows[3])
         };
         backend.release.add_permits(1);
         let pending_marker = if fails {
@@ -1931,4 +1931,91 @@ async fn automatic_compaction_preserves_bound_input_positions_through_save_and_r
         }
         assert!(!cold.state.lock().unwrap().history_loaded);
     }
+}
+
+#[tokio::test]
+async fn selecting_before_compaction_excludes_future_summary_from_actual_model_request() {
+    let model = UtilityModel::new(vec![final_events("new branch answer")], false);
+    let fixture = setup(
+        UtilityResources::new(model.clone(), ToolSet::default()),
+        |inner| inner,
+    );
+    seed(&fixture, false).await;
+    let caller = fixture.connection.caller();
+    let nodes = fixture
+        .session
+        .tree(&caller, SessionTreeRequest::default())
+        .await
+        .unwrap()
+        .nodes;
+    let first = nodes[0].turn_id.clone();
+    let original_tip = nodes[2].turn_id.clone();
+    start(&fixture);
+    let compacted = compacted(&fixture).await;
+    assert!(matches!(
+        compacted.state,
+        CompactionState::Finished {
+            result: CompactionOutcome::Compacted { .. }
+        }
+    ));
+    fixture
+        .session
+        .tree_select(
+            &caller,
+            SessionTreeSelectRequest {
+                turn_id: Some(first),
+                edit_prompt: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(fixture.session.state.lock().unwrap().projection.is_none());
+    send(&fixture, "new branch input");
+    until(&fixture, |state| {
+        state.completed.len() == 1 && state.active.is_none()
+    })
+    .await;
+    {
+        let requests = model.requests.lock().unwrap();
+        let request = &requests.iter().find(|(utility, _, _)| !utility).unwrap().1;
+        let text = format!("{:?}", request.messages());
+        assert!(
+            text.contains("old task 0")
+                && text.contains("old answer 0")
+                && text.contains("new branch input")
+        );
+        assert!(
+            !text.contains("old task 1")
+                && !text.contains("old task 2")
+                && !text.contains("Summary: retain")
+        );
+    }
+    let selected = fixture
+        .session
+        .tree(&caller, SessionTreeRequest::default())
+        .await
+        .unwrap()
+        .selected;
+    let branch = fixture
+        .session
+        .export_for_fork(&caller, selected)
+        .await
+        .unwrap();
+    assert!(
+        !branch
+            .iter()
+            .any(|record| matches!(record.entry, HistoryEntry::Compaction { .. }))
+    );
+    let original = fixture
+        .session
+        .export_for_fork(&caller, Some(original_tip))
+        .await
+        .unwrap();
+    let marker = original
+        .iter()
+        .find(|record| matches!(record.entry, HistoryEntry::Compaction { .. }))
+        .unwrap();
+    assert!(
+        matches!(&marker.entry, HistoryEntry::Compaction { source_position, .. } if *source_position == marker.position)
+    );
 }

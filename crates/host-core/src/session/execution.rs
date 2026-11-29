@@ -131,7 +131,7 @@ impl SessionController {
                     }) {
                     Ok(history) => {
                         let mut state = self.state.lock().expect("Session mutex poisoned");
-                        if let Err(fault) = state.replace_history(&history) {
+                        if let Err(fault) = state.replace_history(history) {
                             drop(state);
                             self.preparation_failed(fault);
                             return;

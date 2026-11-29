@@ -26,6 +26,7 @@ mod observation;
 mod query;
 mod tool_edits;
 mod tool_output;
+mod tree;
 pub use tool_output::{ToolOutputBinding, ToolOutputLease, ToolOutputSink};
 mod tool_cleanup;
 pub use tool_cleanup::TurnToolCleanup;
@@ -141,6 +142,7 @@ struct SessionState {
     history: Arc<Vec<HistoryItem>>,
     input_provenance: input_provenance::InputProvenance,
     history_position: u64,
+    inherited_history_len: u64,
     projection: Option<minicore_host_storage::CompactionProjection>,
     compaction: Option<compaction::CompactionWork>,
     compaction_task: Option<tokio::task::JoinHandle<()>>,
@@ -149,7 +151,9 @@ struct SessionState {
         BTreeMap<(OperationId, usize), compaction::FinishedManualCompaction>,
     // Accepted content in original order, not model context or save confirmation.
     // None until loaded; retained on unload and released with the Session body.
-    readable_history: Option<Vec<HistoryRecordData>>,
+    readable_history: Option<Vec<HistoryRecord>>,
+    tree: minicore_host_storage::HistoryTree,
+    cold_tree: Option<minicore_host_storage::HistoryTree>,
     cold_history: Option<query::ColdHistoryCache>,
     output: BTreeMap<TurnId, observation::TurnObservation>,
     edits: minicore_host_workspace::EditJournal,
@@ -220,17 +224,25 @@ impl SessionController {
         let readable_history = (backend.mode() == StorageMode::Memory).then(|| {
             history
                 .iter()
-                .enumerate()
-                .map(|(position, item)| HistoryRecordData {
-                    delegations: Vec::new(),
-                    position: position as u64,
-                    recorded_at: created_at,
-                    turn_id: None,
-                    response_index: None,
-                    item: item.into(),
+                .filter_map(|item| match item {
+                    HistoryItem::Summary(summary) => Some(summary.clone()),
+                    _ => None, // Unbound Runtime test fixtures have no accepted Host records.
                 })
-                .collect()
+                .enumerate()
+                .map(|(position, summary)| {
+                    HistoryRecord::at(
+                        id.clone(),
+                        position as u64,
+                        created_at,
+                        HistoryEntry::Summary { summary },
+                    )
+                })
+                .collect::<Vec<_>>()
         });
+        let tree = minicore_host_storage::HistoryTree::from_records(
+            readable_history.as_deref().unwrap_or_default(),
+        )
+        .expect("new history contains literal summaries only");
         let state = SessionState {
             info: SessionInfo {
                 created_at,
@@ -240,6 +252,8 @@ impl SessionController {
                 agent_id: agent_id.clone(),
                 title: None,
                 first_user_preview: None,
+                tree_parent: None,
+                forked_from: None,
                 mode: backend.mode(),
                 config_revision: 0,
                 config,
@@ -269,6 +283,7 @@ impl SessionController {
             completion_order: Vec::new(),
             edits_complete: history.is_empty(),
             history_position: history.len() as u64,
+            inherited_history_len: 0,
             history: Arc::new(history),
             input_provenance: Default::default(),
             projection: None,
@@ -277,6 +292,8 @@ impl SessionController {
             last_compaction: None,
             finished_manual_compactions: BTreeMap::new(),
             readable_history,
+            tree,
+            cold_tree: None,
             cold_history: None,
             output: BTreeMap::new(),
             edits: minicore_host_workspace::EditJournal::new(id.clone()),
