@@ -435,6 +435,10 @@ impl SessionStore {
             &dir.path.join("history.jsonl"),
             "sync initial history",
         )?;
+        // Close the creation write handle before acquiring the exclusive
+        // history lease; Windows rejects SHARE_READ | SHARE_DELETE while any
+        // writable handle remains open.
+        drop(history);
         dir.sync()?;
         if !records.is_empty() {
             let mut journal = SessionJournal::persistent(self.clone(), self.directory(false)?)?;

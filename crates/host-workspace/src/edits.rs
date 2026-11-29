@@ -178,6 +178,7 @@ fn edit_path(path: &str) -> Result<String> {
         if path.contains('\0')
             || target.file_name().is_none()
             || target.components().any(|part| part == Component::ParentDir)
+            || path.split(['/', '\\']).any(|segment| segment == "..")
         {
             return Err(WorkspaceError::InvalidPath);
         }

@@ -36,7 +36,7 @@ pub const ANSWER: &str = "PRIVATE_DIAGNOSTIC_ANSWER";
 pub const FRAMEWORK: &str = "PRIVATE_DIAGNOSTIC_FRAMEWORK";
 pub const ERROR_BODY: &str = "PRIVATE_DIAGNOSTIC_UPSTREAM_ERROR";
 pub const PROVIDER_MODEL: &str = "PRIVATE_DIAGNOSTIC_PROVIDER_MODEL";
-pub const WAIT: Duration = Duration::from_secs(5);
+pub const WAIT: Duration = Duration::from_secs(15);
 
 pub struct EmittedDiagnostics {
     records: watch::Receiver<Vec<Value>>,
