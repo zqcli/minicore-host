@@ -441,20 +441,32 @@ async fn cold_tree_pages_rebuild_once_and_resident_append_checkpoints_only_the_t
 
 #[tokio::test]
 async fn derived_checkpoint_cannot_bless_an_external_native_edit() {
+    let retained = Arc::new(Mutex::new(None));
     let fixture = setup(
         Arc::new(Resources {
             model: model(vec![final_events("answer")]),
             tools: ToolSet::default(),
         }),
-        |inner| inner,
+        |inner| {
+            *retained.lock().unwrap() = Some(inner.clone());
+            inner
+        },
     );
     complete(&fixture, "question", 1).await;
     assert!(fixture.store.read_tree_page(None, 50).unwrap().is_some());
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .open(fixture.store.canonical_path().join("history.jsonl"))
-        .unwrap();
-    file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))
+    // Mutate through the fixture's already owned handle: Windows correctly
+    // denies a second writer opening the journal, even in a corruption test.
+    let mut bytes = minicore_host_storage::testing::read_history_bytes(
+        fixture.store.canonical_path().join("history.jsonl"),
+    )
+    .unwrap();
+    bytes.push(b' ');
+    retained
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .overwrite_owned_history_for_test(&bytes)
         .unwrap();
     assert!(fixture.store.read_tree_page(None, 50).unwrap().is_none());
     fixture.session.checkpoint_tree().await;
