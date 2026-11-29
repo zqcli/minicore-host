@@ -70,7 +70,15 @@ pub(super) fn stop_scope(child: &mut Box<dyn ChildWrapper>, pid: u32) -> io::Res
     #[cfg(unix)]
     {
         let _ = child;
-        stop_group(pid)
+        match stop_group(pid) {
+            Ok(()) => Ok(()),
+            // Darwin skips zombies when signalling a still-existing group and
+            // returns EPERM when only zombies remain; finish_scope confirms
+            // actual ESRCH or surfaces any lasting permission failure.
+            #[cfg(target_os = "macos")]
+            Err(error) if error.raw_os_error() == Some(nix::errno::Errno::EPERM as i32) => Ok(()),
+            Err(error) => Err(error),
+        }
     }
     #[cfg(windows)]
     {
@@ -90,7 +98,7 @@ fn stop_group(pid: u32) -> io::Result<()> {
 
 #[cfg(unix)]
 pub(super) async fn finish_scope(pid: u32) -> io::Result<bool> {
-    for _ in 0..10 {
+    for _ in 0..25 {
         let observation = match probe_group(pid) {
             Ok(true) => return Ok(true),
             // The leader has been reaped. Stop members that a fork may have
