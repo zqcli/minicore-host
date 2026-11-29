@@ -26,7 +26,7 @@ against that data root.
 `host.json` is required; `agents/*.json` and `roles/*.json` declare separate
 Agents and reusable Roles. Stable Agent keys preserve identity across file
 renames, reloads and restarts. Host ignores frontend files. See the
-[configuration guide](../../docs/configuration.md) for complete examples,
+[configuration guide](../../docs/guide.md) for complete examples,
 three-layer instructions, managed Agents and TUI ownership.
 
 `host.reload` accepts only `operation_id` and `expected_revision`. It rereads the
@@ -35,7 +35,7 @@ to actual owners. Follow its receipt for applied, partially applied, failed or
 restart-required results. There is no file watcher, candidate/path RPC input or
 legacy `--config` fallback.
 
-See [providers and models](../../docs/configuration.md#providers-and-models) for a
+See [providers and models](../../docs/guide.md#providers--models) for a
 complete shared-provider example and the flat-list migration. Responses defaults
 to outbound SSE; `providers.<key>.stream` opts in to WSS. That choice does not
 enable the Host's [client listener](#wss-and-client-ownership).
@@ -166,7 +166,7 @@ Unix process groups and Windows Job Objects retain child cleanup ownership.
 Platform-specific signal/FIFO tests remain scoped to the OS mechanism they test;
 ordinary tool, approval, credential, lease, and process tests run on each platform.
 Exact runner results and remaining platform limits are tracked in
-[`../../docs/ci.md`](../../docs/ci.md).
+[`../../docs/development.md`](../../docs/development.md).
 
 ```sh
 cargo test --locked -p minicore-host --all-targets
@@ -174,4 +174,4 @@ cargo clippy --locked -p minicore-host --all-targets -- -D warnings
 ```
 
 Task 043 records the original immutable executable checkpoint; current composed
-validation and its limits are tracked in [PROJECT.md](../../PROJECT.md).
+validation and its limits are tracked in [CHANGELOG.md](../../CHANGELOG.md).

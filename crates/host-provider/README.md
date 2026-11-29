@@ -124,7 +124,7 @@ metadata; failed requests never authorize unfinished tools.
 
 `OpenAiResponsesModel` uses HTTP SSE by default. To prefer a fresh WebSocket
 per request, set `OpenAiResponsesConfig::prefer_websocket` in Rust or the
-[provider's `stream`](../../docs/configuration.md#providers-and-models) to `wss`
+[provider's `stream`](../../docs/guide.md#providers--models) to `wss`
 in `host.json`. Plain HTTP/WS is limited to numeric loopback. This is the
 outbound model stream, not the inbound Host/TUI/Web transport.
 

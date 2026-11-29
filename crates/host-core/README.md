@@ -122,7 +122,7 @@ Tests use temporary files, production owners, real Runtime and explicitly named 
 Run `scripts/check.sh` from the workspace root for formatting, tests, strict
 all-target Clippy and rustdoc. Tasks 006, 008, 009 and 012 preserve their original
 checkpoints; current composed results and remaining acceptance work are recorded
-in `../../PROJECT.md`, not inferred from those older counts.
+in `../../CHANGELOG.md`, not inferred from those older counts.
 
 Current owner modules implement configuration/reload, explicit owned deletion,
 canonical controls, delegation/result handoff, output/event reads and running
@@ -245,4 +245,4 @@ Session updates keep their semantics.
 sequential direct Agent updates until the real work finishes. Individual Agent
 failure produces `partially_applied`, not a rollback or automatic retry. Its
 accepted worker remains part of shutdown ownership after a caller disconnects.
-See [the configuration guide](../../docs/configuration.md) for the public layout.
+See [the configuration guide](../../docs/guide.md) for the public layout.

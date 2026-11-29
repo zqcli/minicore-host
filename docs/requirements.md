@@ -1,0 +1,46 @@
+# Backend Requirements & Bug Tracker
+
+> - **Purpose**: Active feature roadmap and verified backend bugs owned by `minicore-host` (keep items version-free).
+> - **Baseline**: `0.13.8` · **Updated**: `2026-11-29`
+> - **Update when**: Adding a new Host requirement or verified bug, moving status (`[ ]` / `[-]` / `[x]`), or closing completed work.
+> - **Cross-repo**: Terminal frontend → `../minicore-tui/docs/requirements.md` · Web frontend → `../minicore-web/AGENTS.md`
+> - **Status legend**: `[ ]` Planned · `[-]` In progress · `[x]` Completed
+
+---
+
+## Active Bugs & Improvements
+
+### Security & Transport
+
+- [ ] **`H1` [P1] Enforce strict pre-auth WS/WSS frame & message limits and isolate per-connection faults**
+  - **Location**: `crates/host-transport` (`serve_ws` / `serve_wss`; called by `../minicore-tui/src/host/remote.rs`)
+  - **Problem**: Unauthenticated connections currently bypass `max_frame_size` / `max_message_size` before completing `initialize` access-key auth, allowing memory-amplification DoS or listener disruption.
+  - **Plan**: Enforce tight pre-auth limits (e.g. `64 KiB`), raise to normal protocol bounds only after authentication succeeds, and isolate per-connection task errors from the listener loop.
+
+### Delegation & Observability
+
+- [ ] **`H5` [P2] Preserve L2 descendant summaries after `memory` child release and enrich `host.log`**
+  - **Location**: `crates/host-core` & `crates/host-tools` delegation archive and structured diagnostics
+  - **Problem**: After `memory` L1/L2 children retire, Root archives retain only direct L1 entries (losing L2 tree visibility on reconnect), and `host.log` omits `delegation_name` and `delegated_by`.
+  - **Plan**: Carry compact `descendants` metadata (`session_id`, `parent_session_id`, `name`, `outcome`, timestamps) in L1 handoffs/Root archives and log `delegation_name` + `delegated_by` in `host.log`.
+
+### Session Metadata
+
+- [ ] **`H6` [P2] Optional automatic initial Session title from first user prompt**
+  - **Location**: `crates/host-core` Session metadata / first-user input path
+  - **Problem**: New Sessions without manual `/rename` keep an empty `title`, producing repetitive `Untitled session` rows in clients that rely on `title` (coordinated with `../minicore-web` `W6`; TUI already uses `first_user_preview`).
+  - **Plan**: Evaluate deriving a bounded initial default title (~36 chars) or keeping explicit `title` separate from `first_user_preview` consistently across clients while preserving `/rename` overrides.
+
+---
+
+## Completed Milestones
+
+- [x] **Default model & automatic stale-session fallback** — Added optional `default_model` in `host.json` and 3-level fallback (Agent default → Host `default_model` → first configured model) on startup/reload for open persisted Sessions whose saved model was removed or renamed, leaving valid and closed Sessions untouched.
+- [x] **`F1` [P1] `agent` delegation tool orchestration overhaul (`H2`, `H3`, `H4`, `H7`, `H8`, `H9`, `H10`)**:
+  - `create` guides `resource: "session"` (default `memory`) + inline initial `text` (`H8`, `H10`).
+  - `send` adds `target: { kind: "parent" }` and blocks `agent_default` / cross-scope sends inside delegated scopes (`H7`).
+  - `inspect` adds compact default summaries + batch `target: { kind: "children" }` (`H3`) and bounded terminal receipts (`lifecycle: "closed"`, `ephemeral_released: true`) for released `memory` children (`H2`).
+  - `wait` adds `mode: "any" | "all"` and `targets` while preserving user `Steer` wake-up priority (`H10`).
+  - `scope.rs` enforces `MAX_SCOPE_ACTIVE_CHILDREN = 12` (`H4`) and member spawn grants (`H9`).
+- [x] **`F2` [P1] Native `usage.query` aggregation engine & derived index** — Added read-only `usage.query` RPC, `HostClient::usage_query`, incremental `data_root/usage/index.json` and durable `data_root/usage/ephemeral.jsonl` with `by_model`, `by_key` (`provider · api_key_env` only, never secrets), `daily`, `hourly_tokens` and `top_sessions`.
+- [x] **Per-response telemetry** — Exposed `model` and wall-clock `timing` (`first_token_ms`, `duration_ms`) on `ModelResponseData`.

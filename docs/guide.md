@@ -1,0 +1,229 @@
+# Host Configuration & Tool Approval Guide
+
+> - **Purpose**: Operator and user reference for the Host JSON configuration directory, `default_model` fallback, instruction layers, explicit reload, and built-in tool approval.
+> - **Baseline**: `0.13.8` · **Updated**: `2026-11-29`
+> - **Update when**: Changing `host.json`/`agents/*.json`/`roles/*.json` schemas, CLI startup flags, fallback rules, or tool approval policies. Keep protocol semantics in `SPEC.md`.
+
+## Table of Contents
+
+- [Configuration directory & owners](#configuration-directory--owners)
+- [Startup & default model fallback](#startup--default-model-fallback)
+- [Providers & models](#providers--models)
+- [Agent identity & Role references](#agent-identity--role-references)
+- [Three instruction layers](#three-instruction-layers)
+- [Explicit reload](#explicit-reload)
+- [Persistent storage format (v3)](#persistent-storage-format-v3)
+- [Tool approval policy](#tool-approval-policy)
+
+---
+
+## Configuration directory & owners
+
+Host uses one explicit UTF-8 JSON configuration directory: no TOML, comments,
+legacy-file fallback or automatic migration. Runtime persistence stays in the
+separate data root.
+
+| Path | Meaning | Reader and owner |
+| --- | --- | --- |
+| `host.json` | Host name, shared instructions, providers, models, `default_model`, tools, workspace roots, network and logging | Shared `host-config` loader; Host applies values |
+| `agents/*.json` | One declared Agent per file | Loader resolves references; Host and Agent owners apply values |
+| `roles/*.json` | One reusable Role per file | Loader expands the selected Role into each native Agent configuration |
+| `tui.json` | TUI editor, display and terminal preferences | TUI reads, parses and saves locally |
+| `<data-root>/` | Owner identities, configuration references, independent Session settings and history | Existing durable owners |
+
+Web owns its `web.json` in its own deployment. Host does not parse frontend
+files or expose a general configuration-file API; `host.config.get` returns
+Host-owned values only.
+
+`host.json` is required. Missing `agents/` or `roles/` means an empty
+declaration set. All JSON files in those directories are parsed; unknown fields,
+invalid values, duplicate Agent keys and missing Roles fail validation.
+
+## Startup & default model fallback
+
+Both `minicore-host` and `minicore-tui` accept `--config-dir PATH` (default
+`~/.minicore/config`) and `--data-root PATH` (default `~/.minicore/data`,
+independent of `--config-dir`). Relative paths resolve from the startup working
+directory. Only one running process can own a data root at a time.
+
+```sh
+minicore-host --config-dir /absolute/minicore-config --stdio
+minicore-tui --config-dir /absolute/minicore-config
+```
+
+Copy [example-config](../example-config) and configure your providers, models,
+tools and workspace explicitly. For an interactive TUI, set `logging.output` to
+an absolute file path whose parent directory exists (starter default:
+`~/.minicore/logs/host.log`).
+
+Optional `default_model` in `host.json` names a configured model in `models`.
+When an open persisted Session references a model that was removed or renamed
+out of `host.json`, Host falls back on startup or reload using the 3-level
+chain:
+1. Owning Agent's `session_defaults.model`
+2. `host.json.default_model`
+3. First configured model in `host.json.models`
+
+Incompatible `reasoning` levels are adjusted to a supported level and
+`web_search` is cleared when falling back to a non-Responses model. Sessions
+whose model is still configured and closed historical Sessions are never
+rewritten.
+
+Removed legacy entry points (`--config`, `--home`, `--host-config`,
+`MINICORE_HOME`, `config.toml`, `agent-defaults.json`, `/agent-defaults`) are
+not accepted.
+
+## Providers & models
+
+Declare each upstream connection once in `providers`. Multiple models can share
+one provider while keeping unique MiniCore selection `name` aliases:
+
+```json
+{
+  "name": "Local Host",
+  "default_model": "provider/chat",
+  "providers": {
+    "gateway": {
+      "baseurl": "https://gateway.example.invalid/v1",
+      "api": "responses",
+      "api_key": "$MINICORE_MODEL_KEY"
+    }
+  },
+  "models": [
+    {
+      "name": "provider/chat",
+      "provider": "gateway",
+      "model": "replace-with-chat-model",
+      "context_window": 128000,
+      "reasoning": ["auto"],
+      "supports_tools": true
+    },
+    {
+      "name": "provider/review",
+      "provider": "gateway",
+      "model": "replace-with-review-model",
+      "context_window": 128000,
+      "reasoning": ["auto", "high"],
+      "supports_tools": true
+    }
+  ],
+  "tools": [],
+  "network": {"listen": null, "access_key_env": null},
+  "logging": {"level": "info", "output": {"kind": "stderr"}}
+}
+```
+
+| Field | Use |
+| --- | --- |
+| `default_model` | Optional fallback model alias; must match a `models[].name` entry. |
+| `providers.<key>.baseurl` | Upstream API root including prefixes like `/v1` (no method suffix). HTTPS, or HTTP on numeric loopback only. |
+| `providers.<key>.api` | `chat_completions` or `responses`. Host appends `/chat/completions` or `/responses`. |
+| `providers.<key>.api_key` | Literal key or `$ENV_VAR` (preferred). `${VAR}` and shell interpolation are not supported. |
+| `providers.<key>.stream` | Optional Responses-only transport: `sse` (default) or `wss` (falls back to SSE only on pre-start rejection). |
+| `providers.<key>.request_timeout_ms` | Optional positive timeout in ms shared by models on this provider. |
+| `models[].name` / `provider` / `model` | Unique MiniCore alias, provider key, and upstream model ID. |
+| `models[].context_window` / `reasoning` / `supports_tools` | Declared context window, supported reasoning preferences and tool capability. |
+| `models[].web_search` | Optional Responses hosted search default: `live` or `cached` (omit for off). |
+
+Startup and reload fail if a configured model's credential is missing or
+invalid. Secret bytes are never returned by RPC or written to data records or
+diagnostics. See [host-provider README](../crates/host-provider/README.md#responses)
+for Responses streaming semantics.
+
+### Migrating from a flat model list (pre-0.12.18)
+
+| Old model-row field | New location |
+| --- | --- |
+| `endpoint` | Provider `baseurl` (strip `/responses` or `/chat/completions`; convert `wss://` to `https://` + `stream: "wss"`). |
+| `api`, `stream`, `request_timeout_ms` | Same fields on the named provider. |
+| `api_key_env: "KEY"` | Provider `api_key: "$KEY"`. |
+| `model`, `provider_model`, `supported_reasoning` | Model `name`, `model`, `reasoning` + `provider` reference. |
+
+Keep the previous alias as `name` so existing Agent and Session references keep
+resolving without changing the data root.
+
+## Agent identity & Role references
+
+See [example-config/agents/assistant.json](../example-config/agents/assistant.json)
+and [example-config/roles/coding.json](../example-config/roles/coding.json).
+
+- `key` is the stable declaration identity within one Host; `name` is the
+  display name. First application creates one persistent Agent and its default
+  Session; later startups/reloads reuse that Agent ID even if the filename or
+  display name changes.
+- `role` is one exact filename stem under `roles/` (no path segments).
+- A saved file-managed Agent must retain its declaration; removing it makes
+  startup/reload fail before publication. To remove permanently, delete the
+  declaration and explicitly delete the Agent before reloading.
+- Dynamic Agents (e.g. TUI `/agent-new <name>`) omit `configuration_source` and
+  stay independent of directory declarations.
+
+## Three instruction layers
+
+Instruction fields live on `host.json`, Role JSON and Agent JSON using either
+inline `instructions` or `instructions_file` (relative UTF-8 `.md` inside the
+config directory, never both; JSON `null` is invalid).
+
+Nonempty layers become separate System messages in order:
+**Host → Role → Agent → Workspace → (owner-bound IDs when `agent` tool enabled) → History/Input**.
+Compaction requests omit the owner-bound ID block. Session creation copies Role
+and Agent instructions once; active Turns freeze their snapshot.
+
+## Explicit reload
+
+`host.reload` accepts only `operation_id` and `expected_revision` and rereads
+the startup-bound directory. Restart-only changes (logging, network listener)
+return `restart_required` without partial writes. Otherwise Host publishes its
+configuration, then each direct Agent owner applies its own change (`applied`
+or `partially_applied`). Accepted reload work survives caller disconnect and
+participates in the Host shutdown barrier.
+
+## Persistent storage format (v3)
+
+| Data-root path | Contents |
+| --- | --- |
+| `host.json` | Host ID, configuration source/fingerprint and revision |
+| `agents/<AgentId>.json` | Agent ID, Host ID, configuration source, mode, revision and default Session |
+| `sessions/<SessionId>/session.json` | Session ID, Agent ID, effective config, optional title and first-user preview |
+| `sessions/<SessionId>/history.jsonl` | Canonical native history records |
+| `usage/index.json`, `usage/ephemeral.jsonl` | Derived incremental usage index and released `memory` child usage ledger |
+| `tui/history.jsonl` | Confirmed TUI prompt recall (owned by TUI) |
+
+Object and history schemas are both v3; older schemas and nested Agent/Session
+layouts are rejected without silent conversion.
+
+---
+
+## Tool approval policy
+
+The production Host enforces `execution.approval` with three modes:
+
+| Value | Read-only tools | Mutating tools |
+| --- | --- | --- |
+| `ask` (default) | Execute | Wait for one approval per invocation |
+| `read_only` | Execute | Return a denied `ToolResult` without executing |
+| `auto` | Execute | Execute without asking |
+
+`approval` belongs to `AgentConfig.session_defaults.execution` and
+`SessionConfig.execution` (not Role). Omitting `approval` always selects `ask`;
+there is no fallback to `auto` when no operator is connected. `execution`
+follows whole-field replacement on Session updates and freezes per public Turn.
+
+### Tool classification
+
+- **Read-only built-ins**: `read`, plus `agent(inspect)` and `agent(wait)`.
+- **Mutating built-ins**: `write`, `edit`, `bash` (always mutating regardless of
+  command text), and `agent(create | send | update | control)`.
+- **External statically registered tools**: conservatively classified as
+  mutating even if named `read` or `agent`.
+
+This policy controls trusted compiled tools and is not an OS sandbox.
+
+### Approval interaction flow
+
+When `ask` blocks a mutating call, Runtime emits `interaction.requested` with
+Medium risk and records it in `session.state.pending_interactions`. Clients
+inspect `toolcall.get` for full arguments and answer via `interaction.answer`
+with `{ "kind": "approval", "decision": "allow_once" }` or `"deny"`.
+`allow_once` approves that single invocation only; persistent policy changes
+require an explicit Session configuration update.

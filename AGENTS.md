@@ -1,19 +1,75 @@
-# Engineering instructions
+# AGENTS.md
 
-- The complete design baseline is `SPEC.md` (v4.11.13, SHA-256 `e133254623a587fd03e0c15ff3b82b8723b95eb71f3aed5a02107cecdb045122`). Implement its ownership, execution, and acceptance contracts.
-- Develop on `dev` and short-lived topic branches/worktrees. Do not merge into `main` before independent review and required tests pass.
-- Follow the repository owner's current explicit publication authorization and applicable permissions. Confirm the exact destination and source checkpoint, preserve remote history, and never force-push.
-- Use descriptive English commit subjects in the exact `type(scope): summary` form, for example `feat(core): bind execution resources`. A scope is required. Do not add co-author trailers. Preserve already published commit history.
-- Keep `PROJECT.md` and each task's `tasks/<id>/TASK.md` current with scope, exact commits, commands, outcomes, limits, and next steps.
-- Keep direct ownership: Host -> Agent -> SessionController. The existing Session task owns and drives the whole Turn, prepares complete model requests, and calls internal Runtime model/tool primitives. Do not add cross-layer mutation shortcuts, resource quotas, implicit retries, fake success, or fake integration data. The agent tool's direct-child limit is part of an explicit active delegation grant, not a general resource quota.
-- Keep Runtime in `crates/host-runtime` with a workspace path dependency and the committed Cargo.lock; pin external source dependencies. Runtime must not depend on Host owner crates. Providers remain in `host-provider`. Production results must come from real owners and execution primitives; name test doubles and never present them as live provider or TUI validation.
-- Remove the replaced standalone AgentLoop lifecycle, input/history callbacks, mutable loop configuration, and cumulative report reconciliation. Preserve native durable value formats and actual partial results; an internal LoopId correlation field does not restore a loop lifecycle. Ordinary and compaction requests share model-call safety; each compaction model call initially uses one attempt and explicit deadlines.
-- Task 119 implements original-startup agent cards under SPEC 4.11.5. Preserve Tasks 115–118 configuration, flat storage, errors, agent context, editor, Session identity, reasoning and transcript spacing contracts. Expose only the approved typed delegation facts through existing owner state, message and history projections; add no event family, task entity, execution lifecycle, child body store or compatibility layer. Keep Runtime internal, pin the exact released Host revision in TUI, and leave the independent Web client unchanged.
-- Task 122 (0.12.11) applies the confirmed long-run test fixes under SPEC 4.11.6: transient retry before output, compaction keeping the active request, reasoned tool failures, bounded model copies of bash output and caller-defaulted agent delegation. Keep owner records byte-exact and never echo model-supplied argument names in diagnostics.
-- Never hold owner state locks across I/O or child calls. Accepted work must outlive a caller's wait.
-- Run formatting, lint, unit/integration tests, and documentation checks. Document checks that were not run or are blocked.
-- Count unique test cases with `cargo test --workspace --all-targets --locked -- --list`; nested storage subprocess probe output is not an additional test case.
-- Engineering workers for this project are requested with `gpt-6-astra` and `max` reasoning. Record the requested configuration without claiming independently verified effective runtime settings.
-- Rust Agent/Session creation uses the existing asynchronous owner entries for both storage modes. Memory metadata updates reuse owner commit methods and remain callable without an executor. Serializable delegation facts have one protocol definition, re-exported by core and reused by storage; preserve separate capability and lifecycle boundaries.
-- Parallel contributors own disjoint paths. Coordinate shared manifests and public types before changing them.
-- Use minicore-agent as a code reference and reuse suitable mature components. It is not a compatibility or behavior baseline; follow this Host specification and justify necessary changes without speculative rewrites.
+> - **Purpose**: AI agent entry point and progressive-disclosure navigation map for `minicore-host`.
+> - **Baseline**: `0.13.8` · **Updated**: `2026-11-29`
+> - **Update when**: Workspace crate layout, quality-gate commands, doc routes, or non-negotiable rules change. Current package version lives in `Cargo.toml`.
+
+`minicore-host` is the Rust 2024 multi-agent, multi-session backend workspace
+(14 crates). It owns execution, Agents, Sessions, providers, built-in tools,
+credentials, durable storage, compaction, workspace queries, usage indexing and
+WSS/stdio transports. Current package version and Rust toolchain live in
+`Cargo.toml` and `rust-toolchain.toml`.
+
+## Commands
+
+- Full quality gate: `./scripts/check.sh`
+- Format: `cargo fmt --all -- --check`
+- Lint: `cargo clippy --workspace --all-targets --locked -- -D warnings`
+- Test: `cargo test --workspace --all-targets --locked`
+- Docs: `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked`
+
+## Workspace Map
+
+| Crate | Responsibility (see crate `README.md` for details) |
+|---|---|
+| `crates/host-protocol` | Canonical IDs, snapshots, RPC schemas and wire contracts |
+| `crates/host-runtime` | Internal model/tool execution primitives (no Host owner deps) |
+| `crates/host-config` | `host.json`, `agents/*.json`, `roles/*.json` loader & fallback resolution |
+| `crates/host-storage` | Owner-scoped durable JSON/JSONL storage (schema v3) |
+| `crates/host-provider` | OpenAI-compatible Chat Completions and Responses (SSE/WSS) adapters |
+| `crates/host-core` | Direct owners (`Host` -> `AgentOwner` -> `SessionController`), turns, usage index |
+| `crates/host-compaction` | Context compaction planner, summary engine and markers |
+| `crates/host-workspace` | Scoped directory listing and live Git status/diff queries |
+| `crates/host-local-tools` | Built-in `read`, `write`, `edit`, `bash` tool implementations |
+| `crates/host-tools` | Owner-bound `agent` delegation tool, scope isolation and receipts |
+| `crates/host-resources` | Production resource builder and tool approval policy wiring |
+| `crates/host-transport` | Typed in-process `HostClient`, stdio and WSS/WS transport servers |
+| `crates/host-diagnostics` | Structured diagnostics and file/stderr log routing |
+| `crates/host-app` | Standalone `minicore-host` CLI executable |
+
+## Documentation (Read On Demand)
+
+| When working on... | Read |
+|---|---|
+| Quick start, workspace summary & human overview | [README.md](README.md) |
+| Normative execution, ownership or protocol semantics | [SPEC.md](SPEC.md) + relevant `crates/<crate>/README.md` |
+| Project module overview, ownership tree, lock boundaries & invariants | [docs/architecture.md](docs/architecture.md) ([Module overview](docs/architecture.md#module-overview)) |
+| JSON config directory, `default_model` fallback, tool approval | [docs/guide.md](docs/guide.md) |
+| Dev standards, testing rules, CI gates, packaging & release | [docs/development.md](docs/development.md) |
+| Planned features, roadmap and verified backend bugs | [docs/requirements.md](docs/requirements.md) |
+| Release history | [CHANGELOG.md](CHANGELOG.md) |
+
+## Cross-Repo Navigation
+
+MiniCore is organized into three sibling repositories under the same parent directory:
+- **Backend (`../minicore-host`)**: this repository (execution, protocol, storage, tools).
+- **Terminal Frontend (`../minicore-tui`)**: fullscreen ratatui TUI embedding Host in-process → `../minicore-tui/AGENTS.md` (requirements: `../minicore-tui/docs/requirements.md`).
+- **Web Frontend (`../minicore-web`)**: browser client connecting over WSS/WS → `../minicore-web/AGENTS.md`.
+
+Fix backend defects here; never work around Host faults in a frontend. For
+cross-repo changes, land and verify `minicore-host` first, then pin the pushed
+commit SHA in `minicore-tui/Cargo.toml` (see [docs/development.md](docs/development.md)).
+
+## Non-Negotiable Rules
+
+- Keep direct ownership (`Host -> Agent -> SessionController`); never hold owner
+  state locks across I/O or child calls. Accepted work must outlive a caller's wait.
+- Keep `host-runtime` free of Host owner dependencies; always use `--locked` and
+  preserve pinned dependency revisions.
+- No fake success, implicit retries, compatibility shims or secret values in logs,
+  RPC responses, fixtures or examples (use `"$ENV_VAR"` in examples).
+- Develop on `dev` / topic branches; do not commit, push or tag unless explicitly
+  requested. Commit subjects use `type(scope): summary` (English, imperative, no
+  trailing period, no co-author trailers); stage explicit paths and never force-push.
+- Whenever you modify a document, refresh its header `Baseline` and `Updated`
+  date in the same change.

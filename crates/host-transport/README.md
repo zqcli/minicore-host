@@ -200,7 +200,7 @@ These queries are available to read-only connections. Results preserve complete
 model references and original Runtime `ToolSpec` declarations in lexical order,
 without new resource IDs, per-item kind tags, executors, or credential values.
 `host.config.get` returns the effective model settings. It is not a copy of the
-`host.json` [provider declarations](../../docs/configuration.md#providers-and-models).
+`host.json` [provider declarations](../../docs/guide.md#providers--models).
 It can include environment variable names, not key bytes. An empty
 enabled set is distinct from a missing target or a selected tool removed by a
 successful configuration reload; those missing cases retain the owner's Fault.
@@ -244,7 +244,7 @@ No transport cache or automatic retry is involved. Caller timeout, disconnect,
 or key invalidation cannot cancel accepted preparation/publication/cleanup.
 The prepared `Host::reload_configuration` Rust API remains available to
 programmatic embeddings without a directory binding. See the
-[configuration guide](../../docs/configuration.md).
+[configuration guide](../../docs/guide.md).
 
 ## Manual compaction
 

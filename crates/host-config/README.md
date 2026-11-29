@@ -24,7 +24,7 @@ Named providers in `host.json` expand into effective model settings referenced
 by model `name`. File-only fields do not change the `HostConfig` wire shape.
 The loader separates literal keys from serializable settings; resource
 preparation resolves credentials. See the
-[file format and migration](../../docs/configuration.md#providers-and-models).
+[file format and migration](../../docs/guide.md#providers--models).
 
 An Agent file has `key`, `name`, `role`, optional `instructions`, and complete
 native `session_defaults`. Its `role` is one filename stem from `roles/`, not a

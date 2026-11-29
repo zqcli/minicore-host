@@ -115,8 +115,7 @@ def main():
         if not executable.endswith(".exe"):
             installed.chmod(0o755)
         documents = [root / filename for filename in (
-            "README.md", "SPEC.md", "PROJECT.md", "docs/tool-approval.md",
-            "docs/configuration.md",
+            "README.md", "SPEC.md", "CHANGELOG.md", "docs/guide.md",
         )]
         documents.extend(sorted((root / "example-config").rglob("*.json")))
         documents.extend(sorted((root / "crates").glob("*/README.md")))
