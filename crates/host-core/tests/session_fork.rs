@@ -572,7 +572,11 @@ async fn copied_compaction_belongs_to_the_selected_route_and_keeps_its_native_co
     {
         let seen = seen.lock().unwrap();
         let request = seen.last().unwrap();
-        assert!(!format!("{:?}", request.messages()).contains("excluded branch B"));
+        assert!(
+            !serde_json::to_string(request.messages())
+                .unwrap()
+                .contains("excluded branch B")
+        );
         assert_eq!(
             prompts(request),
             ["independent branch C", "continue copied summary"]

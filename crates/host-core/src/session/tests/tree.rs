@@ -106,7 +106,11 @@ async fn branch_selection_changes_actual_requests_without_replaying_work() {
         assert_eq!(users.len(), 2);
         assert!(users[0].ends_with("\n\nfirst prompt"));
         assert!(users[1].ends_with("\n\nnew branch C"));
-        assert!(!format!("{:?}", requests[2].messages()).contains("answer B"));
+        assert!(
+            !serde_json::to_string(requests[2].messages())
+                .unwrap()
+                .contains("answer B")
+        );
     }
     let tree = fixture
         .session

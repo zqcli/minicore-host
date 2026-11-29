@@ -1978,7 +1978,7 @@ async fn selecting_before_compaction_excludes_future_summary_from_actual_model_r
     {
         let requests = model.requests.lock().unwrap();
         let request = &requests.iter().find(|(utility, _, _)| !utility).unwrap().1;
-        let text = format!("{:?}", request.messages());
+        let text = serde_json::to_string(request.messages()).unwrap();
         assert!(
             text.contains("old task 0")
                 && text.contains("old answer 0")
