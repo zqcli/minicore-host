@@ -215,12 +215,13 @@ async fn ordinary_tools_execute_and_retain_actual_results_edits_and_output_witho
     assert_eq!(snapshots[2].after, snapshots[2].before);
     assert_eq!(snapshots[2].outcome, EditOutcome::NotApplied);
     assert_eq!(records[2].kind, ChangeKind::Unchanged);
+    let resolved = std::fs::canonicalize(root.path().join("nested/file")).unwrap();
     for (record, id) in snapshots
         .iter()
         .zip(["write-original", "edit-original", "edit-failed"])
     {
         assert_eq!(record.tool_call, call(&turn.id, id));
-        assert_eq!(record.path, "nested/file");
+        assert_eq!(record.path, resolved.to_str().unwrap());
     }
     let declarations = host.tool_list_for_session(&caller, &target).unwrap();
     let mut declared: Vec<_> = declarations

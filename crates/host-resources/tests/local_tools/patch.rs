@@ -54,7 +54,13 @@ async fn selected_patch_uses_the_real_workspace_and_session_edit_owner() {
     );
     assert_eq!(edit.after, FileSnapshot::Content(expected.to_vec()));
     assert_eq!(edit.tool_call, call(&turn.id, "patch-original"));
-    assert_eq!(edit.path, "file.txt");
+    assert_eq!(
+        edit.path,
+        std::fs::canonicalize(root.path().join("file.txt"))
+            .unwrap()
+            .to_str()
+            .unwrap()
+    );
     for _ in 0..2 {
         let request = server.request().await;
         let tools = request["tools"].as_array().unwrap();

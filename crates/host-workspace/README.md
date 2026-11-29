@@ -65,7 +65,7 @@ Diffs compare file content, including link text for a Git symlink without follow
 values. `edits.rs` holds caller-owned tool evidence; `diff.rs` shares the content
 comparison implementation. Public crate exports are unchanged.
 
-`EditJournal` is a plain append-only value owned by one Session, with no I/O, locks, tasks or implicit saving. `EditRecord` retains the actual `ToolCallRef`, path, before/after snapshots and observed `Applied` / `NotApplied` / `Unknown` outcome. Each stored position plus the bound Session/ToolCall identifies a record; repeated edits of one file remain separate observations.
+`EditJournal` is a plain append-only value owned by one Session, with no I/O, locks, tasks or implicit saving. `EditRecord` retains the actual `ToolCallRef`, path, before/after snapshots and observed `Applied` / `NotApplied` / `Unknown` outcome. Each stored position plus the bound Session/ToolCall identifies a record; repeated edits of one file remain separate observations. Executed local file mutations carry the resolved absolute target path, even outside the bound workspace. This is recorded after the existing approval and path checks, not a grant to open the file. Session diffs use captured snapshots, not a fresh read of that path.
 
 The integrated write/edit tool owner in `host-local-tools` and its Session sink
 follow this handoff:
@@ -75,7 +75,7 @@ follow this handoff:
 3. Append the actual after observation and outcome once, without turning intended bytes into proof of a completed write.
 4. Retain observations under the actual Session owner. Native ToolResults use its normal history save boundary; edit snapshots themselves are not independently persisted. `records()` is serializable and `from_records` reconstructs the same order, but this is not an automatic persistence or recovery service.
 
-For a diff, use `EditJournal::get` while accessing Session state, clone the returned `Arc<EditRecord>`, release the lock, then call `diff_edit` with the same validated reference. Unknown snapshots fail explicitly; they are never treated as empty files. Capturing or listing current Git state cannot reconstruct missing historical tool observations. Session capture and public Fault mapping are integrated, and `host-transport` exposes the six queries on typed/stdio/WSS connections. `host-transport/tests/workspace_tool_changes.rs` covers real tool edits and missing old coverage after reopen. Actual TUI integration remains unverified.
+For a diff, use `EditJournal::get` while accessing Session state, clone the returned `Arc<EditRecord>`, release the lock, then call `diff_edit` with the same validated reference. Unknown snapshots fail explicitly; they are never treated as empty files. Capturing or listing current Git state cannot reconstruct missing historical tool observations. Session capture and public Fault mapping are integrated, and `host-transport` exposes the six queries on typed/stdio/WSS connections. `host-transport/tests/workspace_tool_changes.rs` covers real tool edits and missing old coverage after reopen.
 
 ## Verification
 

@@ -412,7 +412,6 @@ async fn mutate(
 struct WriteTarget {
     display_path: String,
     target: PathBuf,
-    in_workspace: bool,
 }
 
 fn validate_in_workspace_write(
@@ -457,7 +456,6 @@ fn validate_in_workspace_write(
     Ok(WriteTarget {
         display_path: path.to_owned(),
         target,
-        in_workspace: true,
     })
 }
 
@@ -535,7 +533,6 @@ fn write_target(workspace: &Workspace, path: &str) -> Result<WriteTarget, Failur
     Ok(WriteTarget {
         display_path,
         target,
-        in_workspace: false,
     })
 }
 
@@ -594,11 +591,14 @@ fn mutate_sync(
     let WriteTarget {
         display_path: path,
         target,
-        in_workspace,
     } = match write_target(&binding.workspace, &raw_path) {
         Ok(value) => value,
         Err(error) => return error.result(),
     };
+    let Some(record_path) = target.to_str() else {
+        return Failure::Invalid("non-UTF-8 path").result();
+    };
+    let record_path = record_path.to_owned();
     let before = match capture(&target, Some(context)) {
         Ok(value) => value,
         Err(error) => return error.result(),
@@ -694,29 +694,26 @@ fn mutate_sync(
         windows::sync_directory(parent)?;
         Ok(json!({"status":"applied","path":path,"bytes":bytes.len(),"replacements":replacements}))
     })();
-    // Record workspace-scoped edits in the bound Session's EditJournal.
-    // Outside-workspace edits skip the workspace-relative journal.
-    if in_workspace {
-        // This capture is cleanup after an attempted mutation. Cancellation cannot
-        // erase or pretend to roll back an already committed file replacement.
-        let after = capture(&target, None).unwrap_or(FileSnapshot::Unknown);
-        binding
-            .sink
-            .edit(
-                id,
-                CapturedEdit {
-                    path,
-                    before,
-                    after,
-                    outcome: if applied {
-                        EditOutcome::Applied
-                    } else {
-                        EditOutcome::NotApplied
-                    },
+    // Retain the resolved target even if it is outside the workspace or the
+    // Session later changes its workspace. Approval happens before execution.
+    // Cancellation cannot erase an already committed replacement.
+    let after = capture(&target, None).unwrap_or(FileSnapshot::Unknown);
+    binding
+        .sink
+        .edit(
+            id,
+            CapturedEdit {
+                path: record_path,
+                before,
+                after,
+                outcome: if applied {
+                    EditOutcome::Applied
+                } else {
+                    EditOutcome::NotApplied
                 },
-            )
-            .map_err(|_| ToolError::Internal)?;
-    }
+            },
+        )
+        .map_err(|_| ToolError::Internal)?;
     match result {
         Ok(value) => completed(value),
         Err(Failure::Control(error)) => Err(error),

@@ -30,6 +30,7 @@ pub enum OutputChannel {
 /// Snapshots of this tool's actual target, never inferred from Git status.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CapturedEdit {
+    /// Resolved absolute target, independent of the Session's current workspace.
     pub path: String,
     pub before: FileSnapshot,
     pub after: FileSnapshot,

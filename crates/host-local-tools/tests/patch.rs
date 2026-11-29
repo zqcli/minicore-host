@@ -83,10 +83,12 @@ async fn real_runtime_applies_unified_and_codex_patches_with_exact_edit_records(
         edits[1].1.after,
         FileSnapshot::Content(b"first\nchanged\nlast\n".to_vec())
     );
+    let resolved = fs::canonicalize(root.path().join("file")).unwrap();
     assert!(
         edits
             .iter()
-            .all(|(_, edit)| edit.path == "file" && edit.outcome == EditOutcome::Applied)
+            .all(|(_, edit)| edit.path == resolved.to_str().unwrap()
+                && edit.outcome == EditOutcome::Applied)
     );
 }
 

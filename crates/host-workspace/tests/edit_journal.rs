@@ -99,6 +99,53 @@ async fn retained_tool_edits_use_real_snapshots_not_later_filesystem_or_git_stat
 }
 
 #[tokio::test]
+async fn absolute_edit_targets_survive_restore_without_reading_the_target() {
+    let root = TempDir::new().unwrap();
+    let target = fs::canonicalize(root.path()).unwrap().join("missing/file");
+    let path = target.to_str().unwrap().to_owned();
+    let session = SessionId::new().unwrap();
+    let mut journal = EditJournal::new(session.clone());
+    let record = EditRecord {
+        tool_call: tool(&TurnId::new().unwrap(), "write"),
+        path: path.clone(),
+        before: FileSnapshot::Missing,
+        after: FileSnapshot::Content(b"retained\n".to_vec()),
+        outcome: EditOutcome::Applied,
+    };
+    let reference = journal.append(record.clone()).unwrap();
+    let restored = EditJournal::from_records(session, journal.records().to_vec()).unwrap();
+    assert_eq!(
+        restored
+            .list(list(ChangeScope::Session, 1))
+            .unwrap()
+            .records[0]
+            .path,
+        path
+    );
+    let result = diff_edit(
+        restored.get(&reference).unwrap(),
+        request(reference, 1000),
+        QueryContext::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.hunks[0].lines[0].text, "retained\n");
+    assert!(!target.exists());
+    for invalid in [
+        target.join("../escape"),
+        root.path().ancestors().last().unwrap().to_path_buf(),
+    ] {
+        assert!(matches!(
+            journal.append(EditRecord {
+                path: invalid.to_str().unwrap().into(),
+                ..record.clone()
+            }),
+            Err(WorkspaceError::InvalidPath)
+        ));
+    }
+}
+
+#[tokio::test]
 async fn utf8_diff_fragments_reconstruct_lines_across_multiple_hunks() {
     let session = SessionId::new().unwrap();
     let turn = TurnId::new().unwrap();

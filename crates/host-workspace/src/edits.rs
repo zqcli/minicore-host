@@ -6,7 +6,10 @@ use crate::{
 };
 use minicore_host_protocol::{SessionId, ToolCallRef};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::{
+    path::{Component, Path},
+    sync::Arc,
+};
 
 /// One retained tool observation. Its Session/Turn/ToolCall association comes
 /// from the executing owner, never model-supplied attribution.
@@ -14,6 +17,8 @@ use std::sync::Arc;
 #[serde(deny_unknown_fields)]
 pub struct EditRecord {
     pub tool_call: ToolCallRef,
+    /// Built-in tools supply their resolved absolute target. Relative records
+    /// supplied by other owners remain relative; this journal performs no I/O.
     pub path: String,
     pub before: FileSnapshot,
     pub after: FileSnapshot,
@@ -52,7 +57,7 @@ impl EditJournal {
 
     pub fn from_records(session_id: SessionId, records: Vec<Arc<EditRecord>>) -> Result<Self> {
         for record in &records {
-            normalize(&record.path, false)?;
+            edit_path(&record.path)?;
         }
         Ok(Self {
             session_id,
@@ -68,7 +73,7 @@ impl EditJournal {
     /// A failed capture is `Unknown`, not `Missing`; a successful Git command
     /// alone is never evidence of a tool edit.
     pub fn append(&mut self, mut record: EditRecord) -> Result<ChangeRef> {
-        record.path = relative_path_text(&normalize(&record.path, false)?)?;
+        record.path = edit_path(&record.path)?;
         let reference = ChangeRef::Tool {
             session_id: self.session_id.clone(),
             index: self.records.len(),
@@ -165,4 +170,18 @@ impl EditJournal {
             next_cursor,
         })
     }
+}
+
+fn edit_path(path: &str) -> Result<String> {
+    let target = Path::new(path);
+    if target.is_absolute() {
+        if path.contains('\0')
+            || target.file_name().is_none()
+            || target.components().any(|part| part == Component::ParentDir)
+        {
+            return Err(WorkspaceError::InvalidPath);
+        }
+        return Ok(path.to_owned());
+    }
+    relative_path_text(&normalize(path, false)?)
 }

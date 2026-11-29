@@ -19,6 +19,9 @@ use workspace_common::*;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn actual_edits_remain_bound_to_original_tool_while_workspace_config_changes() {
     let gate = Arc::new(Semaphore::new(0));
+    let outside = tempfile::tempdir().unwrap();
+    let outside_file = outside.path().join("outside.txt");
+    fs::write(&outside_file, "outside before\n").unwrap();
     let mut http = HttpFixture::start(vec![
         tool_reply(
             "original-write",
@@ -29,6 +32,11 @@ async fn actual_edits_remain_bound_to_original_tool_while_workspace_config_chang
             "original-edit",
             "edit",
             json!({"path":"file","old_text":"first","new_text":"second"}),
+        ),
+        tool_reply(
+            "outside-edit",
+            "edit",
+            json!({"path": outside_file, "old_text":"before","new_text":"after"}),
         ),
         compaction_common::gated("finished original Turn", &gate),
     ])
@@ -63,7 +71,7 @@ async fn actual_edits_remain_bound_to_original_tool_while_workspace_config_chang
         ),
     )
     .unwrap();
-    for _ in 0..3 {
+    for _ in 0..4 {
         http.request().await;
     }
     let turn = observer
@@ -77,6 +85,11 @@ async fn actual_edits_remain_bound_to_original_tool_while_workspace_config_chang
         fs::read_to_string(original.path().join("file")).unwrap(),
         "é中 second\n"
     );
+    assert_eq!(
+        fs::read_to_string(&outside_file).unwrap(),
+        "outside after\n"
+    );
+    fs::write(&outside_file, "unrelated later content\n").unwrap();
     fs::write(original.path().join("unrelated"), "external edit\n").unwrap();
     let updated = host
         .session_update(
@@ -133,10 +146,45 @@ async fn actual_edits_remain_bound_to_original_tool_while_workspace_config_chang
             Some(EditOutcome::Applied)
         );
         assert_eq!(first.data.records[0].origin, ChangeOrigin::Tool);
+        assert_eq!(
+            first.data.records[0].path,
+            fs::canonicalize(original.path().join("file"))
+                .unwrap()
+                .to_str()
+                .unwrap()
+        );
         request.cursor = first.data.next_cursor;
-        let second = session.changes_list(request, options()).await.unwrap();
+        let second = session
+            .changes_list(request.clone(), options())
+            .await
+            .unwrap();
         assert_eq!(second.data.records.len(), 1);
-        assert!(second.data.next_cursor.is_none());
+        request.cursor = second.data.next_cursor;
+        let third = session.changes_list(request, options()).await.unwrap();
+        assert_eq!(third.data.records.len(), 1);
+        assert!(third.data.next_cursor.is_none());
+        assert_eq!(
+            third.data.records[0].path,
+            fs::canonicalize(&outside_file).unwrap().to_str().unwrap()
+        );
+        let outside_diff = session
+            .changes_diff(
+                diff(
+                    third.data.records[0].change_ref.clone(),
+                    DiffComparison::ToolBeforeAfter,
+                ),
+                options(),
+            )
+            .await
+            .unwrap();
+        let outside_lines: Vec<_> = outside_diff
+            .data
+            .hunks
+            .iter()
+            .flat_map(|hunk| &hunk.lines)
+            .map(|line| line.text.as_str())
+            .collect();
+        assert_eq!(outside_lines, ["outside before\n", "outside after\n"]);
         assert_ne!(
             first.data.records[0].change_ref,
             second.data.records[0].change_ref
@@ -188,7 +236,7 @@ async fn actual_edits_remain_bound_to_original_tool_while_workspace_config_chang
                 .data
                 .records
                 .len(),
-            2
+            3
         );
         assert_eq!(
             fault(
@@ -224,7 +272,7 @@ async fn actual_edits_remain_bound_to_original_tool_while_workspace_config_chang
             .data
             .records
             .len(),
-        2
+        3
     );
     host.session_close(
         &operator.caller(),

@@ -53,7 +53,12 @@ async fn real_runtime_reads_edits_and_writes_exact_captures_without_an_observer(
     );
     assert_eq!(edits[1].1.before, edits[0].1.after);
     assert_eq!(edits[1].1.outcome, EditOutcome::Applied);
-    assert!(edits.iter().all(|(_, edit)| edit.path == "new/deep.txt"));
+    let resolved = fs::canonicalize(root.path().join("new/deep.txt")).unwrap();
+    assert!(
+        edits
+            .iter()
+            .all(|(_, edit)| edit.path == resolved.to_str().unwrap())
+    );
 }
 
 #[tokio::test]
@@ -178,7 +183,7 @@ async fn model_cannot_supply_owner_identity_and_unknown_tool_is_absent() {
 
 #[tokio::test]
 async fn write_protects_directories_and_git_metadata() {
-    let (root, tools, _) = fixture().await;
+    let (root, tools, records) = fixture().await;
     fs::create_dir(root.path().join("directory")).unwrap();
     fs::write(root.path().join("directory/keep"), "kept").unwrap();
     for path in ["directory", ".git/config", "../repo/.git/config", ""] {
@@ -193,13 +198,14 @@ async fn write_protects_directories_and_git_metadata() {
         fs::read_to_string(root.path().join("directory/keep")).unwrap(),
         "kept"
     );
+    assert!(records.edits.lock().unwrap().is_empty());
     tools.finish().await;
 }
 
 #[tokio::test]
-async fn cross_workspace_read_write_edit_and_patch_skip_workspace_edit_journal() {
+async fn inside_and_outside_edits_retain_resolved_targets_and_actual_snapshots() {
     let (root, tools, records) = fixture().await;
-    let outside = tempfile::TempDir::new().unwrap();
+    let outside = tempfile::TempDir::new_in(root.path().parent().unwrap()).unwrap();
     let target = outside.path().join("sub/ext.txt");
     let target_str = target.to_string_lossy().into_owned();
 
@@ -213,10 +219,13 @@ async fn cross_workspace_read_write_edit_and_patch_skip_workspace_edit_journal()
     assert_eq!(written["status"], "applied");
     assert_eq!(fs::read_to_string(&target).unwrap(), "line1\nline2\n");
 
+    let relative = std::path::Path::new("..")
+        .join(outside.path().file_name().unwrap())
+        .join("sub/ext.txt");
     let edited = invoke(
         &tools,
         "edit",
-        json!({"path": target_str, "old_text": "line2", "new_text": "line2-edited"}),
+        json!({"path": relative, "old_text": "line2", "new_text": "line2-edited"}),
     )
     .await
     .unwrap();
@@ -240,10 +249,50 @@ async fn cross_workspace_read_write_edit_and_patch_skip_workspace_edit_journal()
         .unwrap();
     assert_eq!(read["text"], "line1-patched\nline2-edited\n");
 
-    // Outside-workspace mutations must not record invalid paths into workspace EditJournal.
-    assert!(records.edits.lock().unwrap().is_empty());
+    let unchanged = invoke(
+        &tools,
+        "write",
+        json!({"path": target_str, "content": "line1-patched\nline2-edited\n"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(unchanged["status"], "applied");
+    let failed = invoke(
+        &tools,
+        "edit",
+        json!({"path": target_str, "old_text": "absent", "new_text": "not written"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(failed["status"], "failed");
+    {
+        let edits = records.edits.lock().unwrap();
+        assert_eq!(edits.len(), 5);
+        let resolved = fs::canonicalize(&target).unwrap();
+        assert!(
+            edits
+                .iter()
+                .all(|(_, edit)| edit.path == resolved.to_str().unwrap())
+        );
+        assert_eq!(edits[0].1.before, FileSnapshot::Missing);
+        assert_eq!(
+            edits[0].1.after,
+            FileSnapshot::Content(b"line1\nline2\n".to_vec())
+        );
+        for pair in edits.windows(2) {
+            assert_eq!(pair[0].1.after, pair[1].1.before);
+        }
+        assert_eq!(
+            edits[2].1.after,
+            FileSnapshot::Content(b"line1-patched\nline2-edited\n".to_vec())
+        );
+        assert_eq!(edits[3].1.before, edits[3].1.after);
+        assert_eq!(edits[3].1.outcome, EditOutcome::Applied);
+        assert_eq!(edits[4].1.before, edits[4].1.after);
+        assert_eq!(edits[4].1.outcome, EditOutcome::NotApplied);
+    }
 
-    // Absolute paths that resolve inside the workspace still record edits with relative paths.
+    // Tool results keep their relative display path; retained evidence is absolute.
     let inside_abs = root
         .path()
         .join("inside.txt")
@@ -260,8 +309,11 @@ async fn cross_workspace_read_write_edit_and_patch_skip_workspace_edit_journal()
     assert_eq!(inside_written["path"], "inside.txt");
     {
         let edits = records.edits.lock().unwrap();
-        assert_eq!(edits.len(), 1);
-        assert_eq!(edits[0].1.path, "inside.txt");
+        assert_eq!(edits.len(), 6);
+        assert_eq!(
+            edits[5].1.path,
+            fs::canonicalize(&inside_abs).unwrap().to_str().unwrap()
+        );
     }
     tools.finish().await;
 }

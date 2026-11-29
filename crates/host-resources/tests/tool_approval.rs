@@ -15,6 +15,7 @@ use minicore_host_runtime::{
     },
 };
 use minicore_host_tools::{ToolFactory, ToolRegistry, TurnPort};
+use minicore_host_workspace::{ChangeScope, ChangesListRequest, EditOutcome, FileSnapshot};
 use serde_json::json;
 use std::{
     sync::{
@@ -257,6 +258,127 @@ async fn registered_external_explicit_auto_executes() {
         ApprovalAnswer::AllowOnce,
     )
     .await;
+}
+
+#[tokio::test]
+async fn outside_workspace_writes_are_recorded_only_after_ask_approval() {
+    for decision in [ApprovalAnswer::Deny, ApprovalAnswer::AllowOnce] {
+        let workspace_root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let file = outside.path().join("file");
+        std::fs::write(&file, "before\n").unwrap();
+        let mut server = Server::start(vec![
+            (
+                tool_answer(
+                    "outside-write",
+                    "write",
+                    json!({"path": file, "content": "after\n"}),
+                ),
+                None,
+            ),
+            (answer("write settled"), None),
+        ])
+        .await;
+        let builder = HostResourceBuilder::builtins().unwrap();
+        let host =
+            Host::memory_configured(prepare(&builder, config(&server.endpoint)).await).unwrap();
+        let connection = host.connect().unwrap();
+        let caller = connection.caller();
+        let mut creation = request(selection(&["write"]), workspace(workspace_root.path()));
+        creation.config.session_defaults.execution.approval = ApprovalMode::Ask;
+        let created = host.create_agent_async(&caller, creation).await.unwrap();
+        let target = SessionRef {
+            agent_id: created.agent_id.unwrap(),
+            session_id: created.session_id.unwrap(),
+        };
+        let changes = || {
+            host.session_changes(
+                &caller,
+                &target,
+                ChangesListRequest {
+                    scope: ChangeScope::Session,
+                    limit: 10,
+                    cursor: None,
+                },
+            )
+            .unwrap()
+            .records
+        };
+        send(&host, &caller, &target, "write outside workspace");
+        server.request().await;
+        let snapshot = pending(&host, &caller, &target).await;
+        assert_eq!(std::fs::read(&file).unwrap(), b"before\n");
+        assert!(changes().is_empty());
+        let waiting = &snapshot.data.pending_interactions[0];
+        let InteractionRequestData::Approval { prompt, .. } = &waiting.request else {
+            panic!("outside write must ask for approval");
+        };
+        assert!(prompt.contains("outside workspace"));
+        assert!(prompt.contains(std::fs::canonicalize(&file).unwrap().to_str().unwrap()));
+        host.answer_interaction(
+            &caller,
+            &target,
+            InteractionAnswerRequest {
+                operation_id: OperationId::new().unwrap(),
+                turn_id: snapshot.data.active_turn_id.unwrap(),
+                load_id: snapshot.data.load_id.unwrap(),
+                interaction_id: waiting.interaction_id.clone(),
+                answer: InteractionAnswerData::Approval { decision },
+            },
+        )
+        .unwrap();
+        server.request().await;
+        settled(&host, &caller, &target, 1).await;
+        let allowed = decision == ApprovalAnswer::AllowOnce;
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            if allowed {
+                b"after\n".as_slice()
+            } else {
+                b"before\n".as_slice()
+            }
+        );
+        let records = changes();
+        assert_eq!(records.len(), usize::from(allowed));
+        if allowed {
+            assert_eq!(
+                records[0].path,
+                std::fs::canonicalize(&file).unwrap().to_str().unwrap()
+            );
+            let retained = host
+                .session_change_record(&caller, &target, &records[0].change_ref)
+                .unwrap();
+            assert_eq!(retained.before, FileSnapshot::Content(b"before\n".to_vec()));
+            assert_eq!(retained.after, FileSnapshot::Content(b"after\n".to_vec()));
+            assert_eq!(retained.outcome, EditOutcome::Applied);
+        }
+        let history = host.history(&caller, &target).unwrap();
+        let result = history
+            .iter()
+            .find_map(|item| match item {
+                HistoryItem::ToolResult(result) if result.call_id.as_str() == "outside-write" => {
+                    Some(result)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            result.outcome,
+            if allowed {
+                ToolResultOutcome::Success
+            } else {
+                ToolResultOutcome::Denied
+            }
+        );
+        host.shutdown(
+            &caller,
+            HostShutdownRequest {
+                operation_id: OperationId::new().unwrap(),
+                strategy: HostShutdownStrategy::Force,
+            },
+        )
+        .unwrap();
+    }
 }
 
 #[tokio::test]
