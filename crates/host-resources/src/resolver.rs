@@ -1,7 +1,11 @@
 //! Resolve one immutable Session selection into Turn or compaction resources.
 //! Turn preparation alone receives owner capabilities and executable tools;
 //! compaction receives only model resources, declarations and a frozen prompt.
-use crate::{approval, prompt::BoundPrompt, workspaces::WorkspaceBindings};
+use crate::{
+    approval,
+    prompt::{AgentPromptContext, BoundPrompt, load_workspace_agents_md},
+    workspaces::WorkspaceBindings,
+};
 use minicore_host_core::{
     BoundCompactionResources, BoundResources, CompactionResourceFuture, PreparedTurnBinding,
     ResourceFuture, ResourceResolver, ToolOutputBinding,
@@ -34,13 +38,18 @@ impl ProductionResources {
             Some(selection) => Some(self.workspaces.bind(selection).await?),
             None => None,
         };
-        let agent_source = binding
+        let is_delegated = binding
             .as_ref()
-            .filter(|_| {
-                self.tools.has_builtin_agent()
-                    && config.tools.iter().any(|tool| tool.name == "agent")
-            })
-            .map(|binding| binding.source().clone());
+            .is_some_and(PreparedTurnBinding::is_delegated);
+        let agent_binding = binding.as_ref().and_then(|binding| {
+            let scopes = self.tools.builtin_agent_scopes()?;
+            config
+                .tools
+                .iter()
+                .any(|tool| tool.name == "agent")
+                .then(|| (binding.source().clone(), binding.capability(), scopes))
+        });
+        let has_turn_binding = binding.is_some();
         let selected = if config.tools.is_empty() {
             ToolSet::default()
         } else {
@@ -65,19 +74,34 @@ impl ProductionResources {
         let workspace_root = workspace
             .as_ref()
             .map(|workspace| workspace.root().to_path_buf());
+        let workspace_agents_md = if has_turn_binding && !is_delegated {
+            if let Some(root) = &workspace_root {
+                load_workspace_agents_md(root.clone()).await
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let mut prompt = BoundPrompt::new(
             &self.framework,
             &config.role.instructions,
             &config.instructions,
             workspace,
-        );
-        if let Some(source) = agent_source {
-            let models: Vec<&str> = self
+        )
+        .with_workspace_agents_md(workspace_agents_md);
+        if let Some((source, capability, scopes)) = agent_binding {
+            let models: Vec<String> = self
                 .models
                 .keys()
-                .map(minicore_host_protocol::ModelRef::as_str)
+                .map(|model| model.as_str().to_owned())
                 .collect();
-            prompt = prompt.with_agent_context(&source, &models);
+            prompt = prompt.with_agent_context(AgentPromptContext {
+                source,
+                models,
+                capability,
+                scopes,
+            });
         }
         let execution = ExecutionConfig::new(
             self.models[&config.model].clone(),

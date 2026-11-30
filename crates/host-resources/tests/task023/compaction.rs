@@ -207,7 +207,7 @@ async fn http_manual_compaction_uses_real_model_prompt_specs_without_a_turn_or_t
     );
     let messages = next["messages"].as_array().unwrap();
     assert_eq!(messages[0]["content"], "FRAMEWORK A");
-    assert_eq!(messages[1]["content"], "ROLE A");
+    assert_eq!(messages[1]["content"], "ROLE A\n\nAGENT A");
     assert!(messages.iter().any(|message| {
         message["content"]
             .as_str()

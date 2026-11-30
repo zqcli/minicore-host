@@ -205,6 +205,56 @@ impl Host {
             ))
         }
     }
+    pub(crate) fn agent_name_owned(&self, id: &AgentId) -> Option<String> {
+        let agent = {
+            let state = self.state.lock().expect("Host mutex poisoned");
+            state.agents.get(id).cloned()
+        }?;
+        let name = agent.name_owned();
+        (!name.is_empty()).then_some(name)
+    }
+    pub(crate) fn session_owned(&self, target: &SessionRef) -> Option<Arc<SessionController>> {
+        let agent = {
+            let state = self.state.lock().expect("Host mutex poisoned");
+            state.agents.get(&target.agent_id).cloned()
+        }?;
+        agent.session(&target.session_id).ok()
+    }
+    pub(crate) fn enrich_agent_source(
+        &self,
+        sender_ref: &SessionRef,
+        receiver_ref: &SessionRef,
+        message_kind: AgentMessageKind,
+    ) -> MessageSource {
+        let agent_name = self.agent_name_owned(&sender_ref.agent_id);
+        let sender_facts = self
+            .session_owned(sender_ref)
+            .map(|session| session.sender_facts_owned());
+        let receiver_facts = self
+            .session_owned(receiver_ref)
+            .map(|session| session.sender_facts_owned());
+        let role = sender_facts
+            .as_ref()
+            .map(|facts| facts.role.clone())
+            .filter(|role| !role.is_empty());
+        let member = sender_facts.as_ref().and_then(|facts| facts.member.clone());
+        let relation = compute_agent_relation(
+            sender_ref,
+            sender_facts.as_ref(),
+            receiver_ref,
+            receiver_facts.as_ref(),
+        );
+        MessageSource::agent_with(
+            sender_ref.clone(),
+            AgentSenderContext {
+                member,
+                agent_name,
+                role,
+                relation: Some(relation),
+                message_kind: Some(message_kind),
+            },
+        )
+    }
     pub fn send(
         &self,
         caller: &CallerContext,
@@ -220,7 +270,19 @@ impl Host {
                 session_id,
             } => self.agent(caller, agent_id)?.session(session_id)?,
         };
-        session.send(caller, request.input())
+        let source = match caller.source() {
+            MessageSource::Agent {
+                source: sender_ref, ..
+            } => {
+                let target_ref = SessionRef {
+                    agent_id: session.agent_id.clone(),
+                    session_id: session.id.clone(),
+                };
+                self.enrich_agent_source(&sender_ref, &target_ref, AgentMessageKind::Message)
+            }
+            other => other,
+        };
+        session.send_with_source(caller, request.input(), source)
     }
     pub fn pause(&self, caller: &CallerContext, target: &SessionRef) -> Result<(), Fault> {
         self.session_pause(
@@ -347,4 +409,46 @@ impl Drop for Host {
             task.abort();
         }
     }
+}
+
+fn compute_agent_relation(
+    sender_ref: &SessionRef,
+    sender_facts: Option<&crate::session::SessionSenderFacts>,
+    receiver_ref: &SessionRef,
+    receiver_facts: Option<&crate::session::SessionSenderFacts>,
+) -> AgentMessageRelation {
+    if receiver_facts
+        .and_then(|facts| facts.delegated_by.as_ref())
+        .is_some_and(|parent| parent == sender_ref)
+    {
+        return AgentMessageRelation::Parent;
+    }
+    if sender_facts
+        .and_then(|facts| facts.delegated_by.as_ref())
+        .is_some_and(|parent| parent == receiver_ref)
+    {
+        return AgentMessageRelation::Child;
+    }
+    let sender_root = sender_facts.and_then(|facts| {
+        facts
+            .delegation_root
+            .as_ref()
+            .or_else(|| facts.is_root_scope.then_some(sender_ref))
+    });
+    let receiver_root = receiver_facts.and_then(|facts| {
+        facts
+            .delegation_root
+            .as_ref()
+            .or_else(|| facts.is_root_scope.then_some(receiver_ref))
+    });
+    if let (Some(left), Some(right)) = (sender_root, receiver_root)
+        && left == right
+    {
+        return if left == sender_ref {
+            AgentMessageRelation::Parent
+        } else {
+            AgentMessageRelation::Peer
+        };
+    }
+    AgentMessageRelation::External
 }

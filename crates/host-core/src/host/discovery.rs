@@ -110,6 +110,25 @@ impl Host {
             .items)
     }
 
+    /// All currently active, enabled Agent info snapshots in Agent-ID order.
+    pub fn agent_infos(&self, caller: &CallerContext) -> Result<Vec<crate::AgentInfo>, Fault> {
+        let agents = self.access.read(caller, || {
+            let state = self.state.lock().expect("Host mutex poisoned");
+            Ok(state.agents.values().cloned().collect::<Vec<_>>())
+        })?;
+        let mut items = Vec::with_capacity(agents.len());
+        for agent in agents {
+            if !agent.enabled.load(std::sync::atomic::Ordering::Acquire) {
+                continue;
+            }
+            let info = agent.info(caller)?;
+            if info.lifecycle == AgentLifecycle::Active && info.deletion.is_none() {
+                items.push(info);
+            }
+        }
+        Ok(items)
+    }
+
     pub fn list_sessions(
         &self,
         caller: &CallerContext,

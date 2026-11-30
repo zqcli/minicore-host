@@ -234,7 +234,7 @@ impl SessionController {
                             "Session still owns execution or save work",
                         ));
                     }
-                    if !state.next_step.is_empty() || !state.next_turn.is_empty() {
+                    if state.has_any_input() {
                         state.unloaded_with_input = true;
                     }
                     state.residency = Residency::Unloaded;

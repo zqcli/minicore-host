@@ -61,12 +61,15 @@ async fn same_text_user_and_peer_keep_actual_source_reply_and_bytes_across_resta
     let receipt = tool_result(&host, &caller, &parent, "peer-send");
     let peer_id: MessageId = serde_json::from_value(receipt["message_id"].clone()).unwrap();
     let record = host.message(&caller, &target, &peer_id).unwrap();
-    assert_eq!(
-        record.source,
+    assert!(matches!(
+        &record.source,
         MessageSource::Agent {
-            source: parent.clone()
-        }
-    );
+            source,
+            relation: Some(AgentMessageRelation::External),
+            message_kind: Some(AgentMessageKind::Message),
+            ..
+        } if source == &parent
+    ));
     assert_eq!(record.input.in_reply_to, Some(original.clone()));
     let peer_http = peer_http.unwrap();
     assert_fixed(&first_http, "TARGET");
@@ -442,13 +445,21 @@ async fn delegated_first_input_has_parent_context_and_existing_completion_stays_
     let child_request = child_request.unwrap();
     let child_http = child_request.body.clone();
     let task_id: MessageId = serde_json::from_value(receipt["message_id"].clone()).unwrap();
+    let task_record = host.message(&caller, &child, &task_id).unwrap();
+    assert!(matches!(
+        &task_record.source,
+        MessageSource::Agent {
+            source,
+            relation: Some(AgentMessageRelation::Parent),
+            message_kind: Some(AgentMessageKind::Task),
+            ..
+        } if source == &parent
+    ));
     assert_fixed(&child_http, "CHILD");
     assert_input(
         &child_http["messages"][2],
         &task_id,
-        MessageSource::Agent {
-            source: parent.clone(),
-        },
+        task_record.source,
         None,
         "child raw task",
     );
@@ -466,10 +477,10 @@ async fn delegated_first_input_has_parent_context_and_existing_completion_stays_
             .last()
             .unwrap(),
     );
-    assert_eq!(
-        notice_context["source"],
-        json!({"kind": "agent", "source": child})
-    );
+    assert_eq!(notice_context["source"]["kind"], "agent");
+    assert_eq!(notice_context["source"]["source"], json!(child));
+    assert_eq!(notice_context["source"]["relation"], "child");
+    assert_eq!(notice_context["source"]["message_kind"], "result");
     let notice: Value = serde_json::from_str(notice_text).unwrap();
     let native_notice = host.history(&caller, &parent).unwrap();
     // This message is still unhanded while its model request is outstanding;

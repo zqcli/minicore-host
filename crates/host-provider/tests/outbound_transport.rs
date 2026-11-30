@@ -59,13 +59,16 @@ fn generate_test_tls() -> (Arc<ServerConfig>, Vec<u8>) {
     let cert_der = generated.cert.der().clone();
     let ca_pem = der_to_pem(cert_der.as_ref());
     let key_der = PrivatePkcs8KeyDer::from(generated.signing_key.serialize_der());
-    let server =
+    let mut server =
         ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_no_client_auth()
             .with_single_cert(vec![cert_der], key_der.into())
             .unwrap();
+    // Advertise h2 ahead of http/1.1 (matching Cloudflare/OpenAI upstreams) to
+    // verify the client negotiates HTTP/1.1 without triggering a hyper-util h2 panic.
+    server.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     (Arc::new(server), ca_pem)
 }
 

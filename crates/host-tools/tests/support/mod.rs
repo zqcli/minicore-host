@@ -66,6 +66,11 @@ pub struct FixtureState {
     pub update_conflict: AtomicBool,
     pub inspect_not_found: AtomicBool,
     pub session_creates: Mutex<Vec<SessionCreate>>,
+    pub available_agents: Mutex<Vec<AvailableAgentEntry>>,
+    pub agent_instructions: Mutex<HashMap<AgentId, String>>,
+    pub sent_messages: Mutex<Vec<(SessionRef, MessageInput)>>,
+    pub cancelled_sessions: Mutex<Vec<SessionRef>>,
+    pub closed_sessions: Mutex<Vec<SessionRef>>,
 }
 pub struct FixtureTurn {
     pub source: ToolSource,
@@ -133,12 +138,26 @@ impl TurnPort for FixtureTurn {
             ))
         }
     }
-    fn agent_snapshot(&self, _: &AgentRef) -> Result<AgentConfigSnapshot, Fault> {
+    fn available_agents(&self) -> Result<Vec<AvailableAgentEntry>, Fault> {
+        self.check_active()?;
+        Ok(self.state.available_agents.lock().unwrap().clone())
+    }
+    fn agent_snapshot(&self, target: &AgentRef) -> Result<AgentConfigSnapshot, Fault> {
         self.check_active()?;
         self.state.snapshot_reads.fetch_add(1, Ordering::Relaxed);
+        let mut config = AgentConfig::default();
+        if let Some(instructions) = self
+            .state
+            .agent_instructions
+            .lock()
+            .unwrap()
+            .get(&target.agent_id)
+        {
+            config.instructions = instructions.clone();
+        }
         Ok(AgentConfigSnapshot {
             name: "fixture name".into(),
-            config: AgentConfig::default(),
+            config,
             config_revision: 7,
         })
     }
@@ -244,7 +263,13 @@ impl TurnPort for FixtureTurn {
                 },
                 _ => return Err(unsupported()),
             };
-            Ok(self.accepted(target, request.input()))
+            let input = request.input();
+            self.state
+                .sent_messages
+                .lock()
+                .unwrap()
+                .push((target.clone(), input.clone()));
+            Ok(self.accepted(target, input))
         })
     }
     fn send_delegated<'a>(
@@ -263,6 +288,11 @@ impl TurnPort for FixtureTurn {
                 .cloned()
                 .expect("sink must be registered before send");
             self.event("accept_task");
+            self.state
+                .sent_messages
+                .lock()
+                .unwrap()
+                .push((registration.child.clone(), input.clone()));
             let receipt = self.accepted(registration.child.clone(), input.clone());
             relation.accepted.lock().unwrap().push(input.message_id);
             if self.state.finish_inline.load(Ordering::Acquire) {
@@ -311,17 +341,57 @@ impl TurnPort for FixtureTurn {
     }
     fn cancel_session(
         &self,
-        _: SessionRef,
-        _: SessionCancelRequest,
+        target: SessionRef,
+        request: SessionCancelRequest,
     ) -> PortFuture<'_, SessionCancelReceipt> {
-        Box::pin(async { Err(unsupported()) })
+        Box::pin(async move {
+            self.check_active()?;
+            self.state
+                .cancelled_sessions
+                .lock()
+                .unwrap()
+                .push(target.clone());
+            Ok(SessionCancelReceipt {
+                kind: SessionCancelKind::SessionCancel,
+                host_id: self.source.host_id.clone(),
+                host_incarnation: self.source.host_incarnation.clone(),
+                operation_id: request.operation_id,
+                agent_id: target.agent_id,
+                session_id: target.session_id,
+                turn_id: None,
+                result: SessionCancelResult {
+                    cancel_claimed: false,
+                    turn_state: None,
+                    controller_revision: 1,
+                },
+            })
+        })
     }
     fn close_session(
         &self,
-        _: SessionRef,
-        _: SessionCloseRequest,
+        target: SessionRef,
+        request: SessionCloseRequest,
     ) -> PortFuture<'_, SessionCloseReceipt> {
-        Box::pin(async { Err(unsupported()) })
+        Box::pin(async move {
+            self.check_active()?;
+            self.state
+                .closed_sessions
+                .lock()
+                .unwrap()
+                .push(target.clone());
+            Ok(SessionCloseReceipt {
+                kind: SessionCloseKind::SessionClose,
+                host_id: self.source.host_id.clone(),
+                host_incarnation: self.source.host_incarnation.clone(),
+                operation_id: request.operation_id,
+                agent_id: target.agent_id,
+                session_id: target.session_id,
+                result: SessionCloseResult {
+                    lifecycle: SessionCloseLifecycle::Closed,
+                    controller_revision: 1,
+                },
+            })
+        })
     }
     fn wait_input(&self) -> PortFuture<'_, ()> {
         Box::pin(async move {

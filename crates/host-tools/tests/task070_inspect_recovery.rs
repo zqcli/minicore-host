@@ -659,7 +659,7 @@ async fn actual_child_input_and_completion_notification_keep_sources_after_resta
         json!({
             "action":"create", "resource":"session", "target":{
                 "host_id":start.source.host_id, "agent_id":parent.agent_id,
-            }, "mode":"persistent", "text":"actual child input\n完整任务原文",
+            }, "member":"persistent-child", "mode":"persistent", "text":"actual child input\n完整任务原文",
         }),
     );
     let a = tokio::time::timeout(Duration::from_secs(5), f.calls.recv())
@@ -702,12 +702,17 @@ async fn actual_child_input_and_completion_notification_keep_sources_after_resta
         })
         .unwrap();
     let (context, body) = input_context::decode(text);
-    assert_eq!(
-        context.source,
+    assert!(matches!(
+        &context.source,
         MessageSource::Agent {
-            source: child.clone()
-        }
-    );
+            source,
+            member: Some(member),
+            relation: Some(AgentMessageRelation::Child),
+            message_kind: Some(AgentMessageKind::Result),
+            ..
+        } if source == &child && member == "persistent-child"
+    ));
+    let notification_source = context.source.clone();
     assert_eq!(context.in_reply_to, Some(child_input.message_id.clone()));
     assert!(body.contains("actual child answer — 完整结果"));
     let notification_input = MessageInput {
@@ -718,18 +723,22 @@ async fn actual_child_input_and_completion_notification_keep_sources_after_resta
     };
     notification.complete("notification consumed");
     f.finished(&notification.source).await;
-    let child_expected = input_row(
-        &child_input,
+    let child_task_source = f
+        .host
+        .message(&f.connection.caller(), &child, &child_input.message_id)
+        .unwrap()
+        .source;
+    assert!(matches!(
+        &child_task_source,
         MessageSource::Agent {
-            source: parent.clone(),
-        },
-    );
-    let notification_expected = input_row(
-        &notification_input,
-        MessageSource::Agent {
-            source: child.clone(),
-        },
-    );
+            source,
+            relation: Some(AgentMessageRelation::Parent),
+            message_kind: Some(AgentMessageKind::Task),
+            ..
+        } if source == &parent
+    ));
+    let child_expected = input_row(&child_input, child_task_source);
+    let notification_expected = input_row(&notification_input, notification_source);
     let child_history = history_rows(&f, &child).await;
     let child_expected = with_record_identity(child_expected, &child_history[0]);
     let parent_history = history_rows(&f, &parent).await;
@@ -743,7 +752,7 @@ async fn actual_child_input_and_completion_notification_keep_sources_after_resta
             tool_call_id: ToolCallId("delegate-persistent".into()),
         },
         child: child.clone(),
-        name: Some("actual child input".into()),
+        name: Some("persistent-child".into()),
         task_message_id: child_input.message_id.clone(),
         accepted_message_ids: vec![child_input.message_id.clone()],
         inputs: vec![DelegationInputRange {

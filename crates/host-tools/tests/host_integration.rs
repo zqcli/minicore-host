@@ -145,9 +145,9 @@ impl Model for FixtureModel {
             let target = self.agent.lock().unwrap().clone().unwrap();
             let call = "upstream-delegate".parse().unwrap();
             let arguments = if self.create_agent {
-                json!({"action":"create","resource":"agent","target":{"host_id":target.host_id},"name":"delegated reviewer","from_agent_id":target.agent_id,"mode":self.child_mode,"text":"child work"})
+                json!({"action":"create","resource":"agent","target":{"host_id":target.host_id},"name":"delegated reviewer","member":"delegated-reviewer","from_agent_id":target.agent_id,"mode":self.child_mode,"text":"child work"})
             } else {
-                json!({"action":"create","resource":"session","target":target,"mode":self.child_mode,"text":"child work"})
+                json!({"action":"create","resource":"session","target":target,"member":"child-work","mode":self.child_mode,"text":"child work"})
             };
             vec![
                 ModelEvent::ToolCallStart {
@@ -389,12 +389,15 @@ async fn run_host_delegation(create_agent: bool, delete_persistent: bool, delete
         })
         .unwrap();
     assert_eq!(body, "child work");
-    assert_eq!(
-        context.source,
+    assert!(matches!(
+        &context.source,
         MessageSource::Agent {
-            source: root.clone()
-        }
-    );
+            source,
+            relation: Some(AgentMessageRelation::Parent),
+            message_kind: Some(AgentMessageKind::Task),
+            ..
+        } if source == &root
+    ));
     assert_eq!(
         serde_json::to_value(context.message_id).unwrap(),
         launch["message_id"]

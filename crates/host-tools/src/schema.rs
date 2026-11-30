@@ -8,14 +8,19 @@ pub fn agent_tool_spec() -> ToolSpec {
         ToolSpec::new("agent".parse().expect("static tool name"),
         concat!(
             "Manage Agents and Sessions with create, send, inspect, wait, update and control. ",
-            "create with text and no resource starts a child Session asynchronously; text must be nonblank. Defaults are your own Agent and memory mode; target and mode may override them. Use a short descriptive name. ",
-            "Explicit resource:session may omit text to create an empty Session. resource:agent requires name and mode, copying your Agent unless from_agent_id selects another. ",
-            "Only a root Session can set allow_delegation:true on a new create with text or send with delegate:true. Tell the recipient about this grant in the task text. It shares max_children active direct slots across create and send (default 2); pending starts count until released. Grants are not inherited or retained for later delegations. ",
-            "Same-Agent children inherit your model, reasoning, approval policy and workspace. Overrides belong in settings (model, reasoning, instructions, role, tools, workspace, execution); choose model IDs from available_models in session context. ",
-            "For ordinary communication, send to the exact agent_id/session_id with kind:session and omit delegate (false). Delegated children should use kind:parent to report progress or ask questions to their direct parent; delegated children cannot send via kind:agent_default or outside their delegation scope. Use kind:agent_default only from non-delegated Sessions to address an Agent's default Session. Set delegate:true to enroll an existing exact Session into delegated work. A delegated child without a grant can still communicate and append to active relations in its scope, but cannot start new delegated work. Do not supply grant fields on an append. ",
-            "send defaults to mode:steer: next step when busy, new Turn when idle. Explicit mode:follow_up queues for the next Turn, including delegated sends; it cannot answer a wait in the current Turn, so use steer for active coordination. Creation with text and delegated sends return acceptance, not completion. Final results automatically go only to the direct delegator. Ordinary messages need an explicit send reply; do not duplicate the automatic final handoff. ",
-            "inspect without target shows your current Session; config and output default to false. Use target:{kind:children} to inspect a compact status summary of all active and recently settled children in your scope in one call. Released memory children return a closed terminal receipt rather than an error. Explicit targets remain available; Session include_output:true returns a bounded latest history tail unless history_page is set. ",
-            "wait blocks without consuming input; user steer always wakes it immediately. With no targets (mode:any) it wakes on consumable input; pass mode:all and/or targets to wait for delegated children to settle and receive a compact children summary on wake. Defaults to 60000ms; prefer wait over inspect polling."
+            "create with nonblank text starts a delegated child Session asynchronously (defaults: your own Agent and memory mode). ",
+            "Select an expert blueprint via agent from available_agents (e.g. \"reviewer\", \"coder\"; omit to clone your own Agent, or pass explicit target:{host_id,agent_id}). ",
+            "Every delegated create with text MUST assign a unique short member handle ([A-Za-z0-9._-], e.g. \"reviewer\", \"auth-api\", \"auth-ui\") within this session's active delegation scope; use that member handle across send, inspect, wait and control. ",
+            "Explicit resource:session without text creates an empty non-delegated Session (omit member). resource:agent requires name and mode, copying your Agent unless from_agent or from_agent_id selects another. ",
+            "Only a root Session can set allow_delegation:true on a new delegation (shares max_children active direct slots, default 2). ",
+            "Same-Agent children inherit your model, reasoning, approval policy and workspace; overrides go in settings (model, reasoning, instructions, role, tools, workspace, execution). On create, settings.instructions appends session-specific guidance after the target Agent's Role and Agent instructions rather than overwriting them. ",
+            "send supports symmetrical scope routing plus explicit IDs: target:{kind:\"parent\"} messages your direct parent; target:{kind:\"member\",member:\"<member>\"} messages a specific active child or teammate in your scope; target:{kind:\"children\"} broadcasts to all your currently active direct children. ",
+            "Explicit target:{kind:\"session\",agent_id,session_id} and non-delegated target:{kind:\"agent_default\",host_id,agent_id} remain supported; enrolling a new Session with delegate:true requires member. ",
+            "send defaults to mode:steer (next step when busy, new Turn when idle); mode:follow_up queues for the next Turn and cannot wake a current-Turn wait, so use steer for active coordination. ",
+            "Creation with text and delegated sends return acceptance, not completion. When a delegated Turn finishes with an empty queue, Host automatically hands off ONLY your final Assistant reply text to your direct parent; put your complete final deliverable in that final Assistant reply and do NOT duplicate it via send. ",
+            "inspect without target shows your current Session. Scope targets mirror send: target:{kind:\"parent\"} inspects your direct parent, target:{kind:\"member\",member:\"<member>\"} inspects a specific active or settled member (falling back to its settled receipt after temporary release), and target:{kind:\"children\"} returns a compact summary of all active and settled members in one call. Explicit ID targets (agent, session, turn, toolcall, message, receipt) remain available; Session/Parent/Member include_output:true reads a bounded latest history tail unless history_page is set. ",
+            "wait blocks without consuming input (default 60000ms; user steer always wakes immediately). With no members/targets (mode:any) it wakes on incoming messages; pass mode:all and/or members:[\"<member>\"] (or targets:[session_ref]) to wait for delegated children to settle. ",
+            "control (cancel_turn, cancel_session, close_session) accepts target:{member:\"<member>\"} or target:{agent_id,session_id}; close_scope closes the root scope."
         ),
         schema()).expect("static agent tool declaration is valid")
     });
@@ -52,6 +57,18 @@ fn delegation_fields(mut branch: Value, startup: Value) -> Value {
 }
 fn schema() -> Value {
     let id = json!({"type":"string","pattern":"^[0123456789abcdefghjkmnpqrstvwxyz]{20}$"});
+    let member_name = json!({
+        "type":"string",
+        "minLength":1,
+        "maxLength":60,
+        "pattern":"^[A-Za-z0-9][A-Za-z0-9._-]{0,59}$"
+    });
+    let agent_selector = json!({
+        "type":"string",
+        "minLength":1,
+        "maxLength":128,
+        "pattern":"^\\S+$"
+    });
     let text = json!({"type":"string"});
     let boolean = json!({"type":"boolean","default":false});
     let host = object(json!({"host_id":id}), &["host_id"]);
@@ -63,6 +80,12 @@ fn schema() -> Value {
         json!({"agent_id":id,"session_id":id}),
         &["agent_id", "session_id"],
     );
+    let session_selector = json!({
+        "oneOf":[
+            object(json!({"member":reference("member_name")}), &["member"]),
+            reference("session_ref")
+        ]
+    });
     let role = object(
         json!({"name":{"type":"string","minLength":1},"description":text,"instructions":text}),
         &["name", "description"],
@@ -101,6 +124,8 @@ fn schema() -> Value {
                 (*field).into(),
                 if *field == "tool_call_id" {
                     text.clone()
+                } else if *field == "member" {
+                    reference("member_name")
                 } else {
                     id.clone()
                 },
@@ -110,31 +135,68 @@ fn schema() -> Value {
         required.extend_from_slice(fields);
         object(Value::Object(properties), &required)
     };
-    let message_target = json!({"oneOf":[target("parent", &[]),target("agent_default", &["host_id","agent_id"]),target("session", &["agent_id","session_id"])]});
-    let create_task =
+    let message_target = json!({
+        "oneOf":[
+            target("parent", &[]),
+            target("member", &["member"]),
+            target("children", &[]),
+            target("agent_default", &["host_id","agent_id"]),
+            target("session", &["agent_id","session_id"])
+        ]
+    });
+    let create_agent_task =
         json!({"required":["text"],"properties":{"text":{"type":"string","pattern":"\\S"}}});
+    let create_session_task = json!({
+        "required":["member","text"],
+        "properties":{"text":{"type":"string","pattern":"\\S"}}
+    });
     let delegate_true = json!({"required":["delegate"],"properties":{"delegate":{"const":true}}});
     let mut alternatives = vec![
         delegation_fields(
             branch(
                 "create",
-                json!({"resource":{"const":"agent"},"target":reference("host_target"),"name":{"type":"string","minLength":1},"mode":reference("mode"),"from_agent_id":id,"settings":reference("settings"),"text":text}),
+                json!({
+                    "resource":{"const":"agent"},
+                    "target":reference("host_target"),
+                    "name":{"type":"string","minLength":1},
+                    "member":reference("member_name"),
+                    "mode":reference("mode"),
+                    "from_agent":agent_selector,
+                    "from_agent_id":id,
+                    "settings":reference("settings"),
+                    "text":text
+                }),
                 &["resource", "name", "mode"],
             ),
-            create_task.clone(),
+            create_agent_task.clone(),
         ),
         delegation_fields(
             branch(
                 "create",
-                json!({"resource":{"const":"session","default":"session"},"target":reference("agent_ref"),"name":{"type":"string","minLength":1,"maxLength":60},"mode":reference("mode"),"settings":reference("settings"),"text":text}),
+                json!({
+                    "resource":{"const":"session","default":"session"},
+                    "agent":agent_selector,
+                    "target":reference("agent_ref"),
+                    "member":reference("member_name"),
+                    "mode":reference("mode"),
+                    "settings":reference("settings"),
+                    "text":text
+                }),
                 &[],
             ),
-            create_task.clone(),
+            create_session_task.clone(),
         ),
         delegation_fields(
             branch(
                 "send",
-                json!({"target":message_target,"text":text,"mode":{"enum":["steer","follow_up"],"default":"steer"},"delegate":boolean,"in_reply_to":id}),
+                json!({
+                    "target":message_target,
+                    "text":text,
+                    "mode":{"enum":["steer","follow_up"],"default":"steer"},
+                    "delegate":boolean,
+                    "member":reference("member_name"),
+                    "in_reply_to":id
+                }),
                 &["target", "text"],
             ),
             delegate_true.clone(),
@@ -143,6 +205,7 @@ fn schema() -> Value {
             "wait",
             json!({
                 "timeout_ms":{"type":"integer","minimum":0},
+                "members":{"type":"array","minItems":1,"items":reference("member_name")},
                 "targets":{"type":"array","minItems":1,"items":reference("session_ref")},
                 "mode":{"enum":["any","all"],"default":"any"}
             }),
@@ -160,17 +223,17 @@ fn schema() -> Value {
         ),
         branch(
             "control",
-            json!({"operation":{"const":"cancel_turn"},"target":reference("session_ref"),"turn_id":id,"keep_inbox":boolean}),
+            json!({"operation":{"const":"cancel_turn"},"target":reference("session_selector"),"turn_id":id,"keep_inbox":boolean}),
             &["operation", "target", "turn_id"],
         ),
         branch(
             "control",
-            json!({"operation":{"const":"cancel_session"},"target":reference("session_ref"),"keep_inbox":boolean}),
+            json!({"operation":{"const":"cancel_session"},"target":reference("session_selector"),"keep_inbox":boolean}),
             &["operation", "target"],
         ),
         branch(
             "control",
-            json!({"operation":{"const":"close_session"},"target":reference("session_ref")}),
+            json!({"operation":{"const":"close_session"},"target":reference("session_selector")}),
             &["operation", "target"],
         ),
         branch(
@@ -181,6 +244,9 @@ fn schema() -> Value {
     ];
     // Each inspect branch exposes only the flags which apply to its target.
     for (kind, fields, config, output) in [
+        ("parent", vec![], true, true),
+        ("member", vec!["member"], true, true),
+        ("children", vec![], false, false),
         ("agent", vec!["host_id", "agent_id"], true, false),
         ("session", vec!["agent_id", "session_id"], true, true),
         (
@@ -202,7 +268,6 @@ fn schema() -> Value {
             true,
         ),
         ("receipt", vec!["host_id", "operation_id"], false, false),
-        ("children", vec![], false, false),
     ] {
         let mut properties = json!({"target":target(kind, &fields)});
         properties["include_config"] = if config {
@@ -216,7 +281,7 @@ fn schema() -> Value {
             json!({"const":false})
         };
         let mut rules = Vec::new();
-        if kind == "session" {
+        if matches!(kind, "session" | "parent" | "member") {
             properties["history_page"] = reference("history_page");
             rules.push(json!({"if":{"required":["history_page"]},"then":{"required":["include_output"],"properties":{"include_output":{"const":true}}}}));
         }
@@ -244,10 +309,33 @@ fn schema() -> Value {
         }
         alternatives.push(inspect);
     }
-    // Shorthand creation requires a task; explicit Session creation may be empty.
-    alternatives[1]["anyOf"] = json!([{"required":["resource"]}, create_task]);
-    // The delegate flag cannot resolve an Agent default as a delegation target.
-    alternatives[2]["allOf"].as_array_mut().expect("send grant constraints").push(json!({"if":delegate_true,"then":{"properties":{"target":target("session", &["agent_id","session_id"])}}}));
+    alternatives[0]["allOf"]
+        .as_array_mut()
+        .expect("agent create constraints")
+        .extend([
+            json!({"not":{"required":["from_agent","from_agent_id"]}}),
+            json!({"if":{"required":["member"]},"then":create_agent_task}),
+        ]);
+    // Shorthand creation requires member+text; explicit Session creation may be empty.
+    alternatives[1]["anyOf"] = json!([{"required":["resource"]}, create_session_task.clone()]);
+    alternatives[1]["allOf"]
+        .as_array_mut()
+        .expect("session create constraints")
+        .extend([
+            json!({"not":{"required":["agent","target"]}}),
+            json!({"if":{"required":["text"]},"then":create_session_task.clone()}),
+            json!({"if":{"required":["member"]},"then":create_session_task}),
+        ]);
+    // The delegate flag cannot resolve an Agent default/member/children/parent as a new delegation target.
+    alternatives[2]["allOf"]
+        .as_array_mut()
+        .expect("send grant constraints")
+        .extend([
+            json!({"if":delegate_true.clone(),"then":{"properties":{"target":target("session", &["agent_id","session_id"])}}}),
+            json!({"if":{"required":["member"]},"then":delegate_true}),
+            json!({"if":{"required":["in_reply_to"]},"then":{"not":{"properties":{"target":{"properties":{"kind":{"const":"children"}},"required":["kind"]}}}}}),
+        ]);
+    alternatives[3]["not"] = json!({"required":["members","targets"]});
     let output_range = object(
         json!({"channel":{"type":"string","minLength":1},"start":{"type":"integer","minimum":0},"end":{"type":"integer","minimum":0},"max_bytes":positive}),
         &["channel", "start", "end", "max_bytes"],
@@ -256,5 +344,19 @@ fn schema() -> Value {
         json!({"cursor":{"type":["string","null"]},"limit":positive}),
         &["limit"],
     );
-    json!({"type":"object","oneOf":alternatives,"$defs":{"host_target":host,"agent_ref":agent,"session_ref":session,"mode":{"enum":["persistent","memory"]},"settings":object(settings_properties, &[]),"output_range":output_range,"history_page":history_page}})
+    json!({
+        "type":"object",
+        "oneOf":alternatives,
+        "$defs":{
+            "host_target":host,
+            "agent_ref":agent,
+            "session_ref":session,
+            "session_selector":session_selector,
+            "member_name":member_name,
+            "mode":{"enum":["persistent","memory"]},
+            "settings":object(settings_properties, &[]),
+            "output_range":output_range,
+            "history_page":history_page
+        }
+    })
 }

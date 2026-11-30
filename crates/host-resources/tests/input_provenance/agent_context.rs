@@ -30,6 +30,7 @@ fn first_delegation(body: &Value) -> Value {
     json!({
         "action":"create", "resource":"session",
         "target":{"host_id":current["host_id"],"agent_id":current["agent_id"]},
+        "member":"child-1",
         "mode":"memory",
         "settings":{
             "role":{"name":"Child","description":"Fixture child","instructions":"CHILD"},
@@ -75,33 +76,40 @@ async fn first_agent_call_uses_only_bound_http_context_and_receives_real_child_c
             "agent_id": parent.agent_id,
             "session_id": parent.session_id,
             "available_models": ["custom/provider/chat"],
+            "available_agents": [{
+                "agent": parent.agent_id,
+                "role": "Assistant",
+                "description": "",
+                "default_model": "custom/provider/chat",
+                "tools": ["agent"],
+                "self": true,
+            }],
         })
     );
     let messages = first.body["messages"].as_array().unwrap();
-    assert_eq!(messages.len(), 6);
+    assert_eq!(messages.len(), 5);
     assert_eq!(messages[0]["content"], "FRAMEWORK");
-    assert_eq!(messages[1]["content"], "PARENT");
-    assert_eq!(messages[2]["content"], "AGENT INSTRUCTIONS");
+    assert_eq!(messages[1]["content"], "PARENT\n\nAGENT INSTRUCTIONS");
     assert!(
-        messages[3]["content"]
+        messages[2]["content"]
             .as_str()
             .unwrap()
             .starts_with("Workspace directory: ")
     );
     assert!(
-        messages[4]["content"]
+        messages[3]["content"]
             .as_str()
             .unwrap()
             .starts_with(CONTEXT)
     );
-    assert_eq!(messages[5]["role"], "user");
+    assert_eq!(messages[4]["role"], "user");
     first.finish(tool_answer("first-delegation", "agent", arguments));
 
     let mut child_request = None;
     let mut accepted = None;
     for _ in 0..2 {
         let next = fixture.next().await;
-        if next.role() == "CHILD" {
+        if next.role() == "CHILD\n\nAGENT INSTRUCTIONS" {
             assert!(next.body.get("tools").is_none());
             assert!(!next.body.to_string().contains(CONTEXT));
             child_request = Some(next);
@@ -175,5 +183,328 @@ async fn registered_but_unselected_agent_adds_no_current_context() {
     assert!(!ordinary.body.to_string().contains(CONTEXT));
     ordinary.finish(answer("ordinary completion"));
     settled(&host, &caller, &target, 1).await;
+    stop(&host).await;
+}
+
+#[tokio::test]
+async fn workspace_agents_md_scoping_prompt_concat_and_live_team_collaboration() {
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(
+        workspace.path().join("AGENTS.md"),
+        "Project guidelines from root AGENTS.md",
+    )
+    .unwrap();
+    let mut fixture = Fixture::start().await;
+    let builder = HostResourceBuilder::builtins().unwrap();
+    let mut configured = config(&fixture.endpoint);
+    configured.workspace_roots = vec![workspace.path().to_str().unwrap().into()];
+    let host = Host::memory_configured(prepared(&builder, configured).await).unwrap();
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+
+    let mut coder_req = base::request(selection(&["agent"]), base::workspace(workspace.path()));
+    coder_req.name = "Coder UI Display Name".into();
+    coder_req.config.role = Role {
+        name: "Engineer".into(),
+        description: "Implements backend changes".into(),
+        instructions: "ROLE CODER".into(),
+    };
+    coder_req.config.instructions = "AGENT CODER".into();
+    let coder_created = host.create_agent_async(&caller, coder_req).await.unwrap();
+    let root = SessionRef {
+        agent_id: coder_created.agent_id.unwrap(),
+        session_id: coder_created.session_id.unwrap(),
+    };
+
+    let mut reviewer_req = base::request(selection(&["agent"]), base::workspace(workspace.path()));
+    reviewer_req.name = "Reviewer UI Display Name".into();
+    reviewer_req.config.role = Role {
+        name: "Code Reviewer".into(),
+        description: "Audits security and regressions".into(),
+        instructions: "ROLE REVIEWER".into(),
+    };
+    reviewer_req.config.instructions = "AGENT REVIEWER".into();
+    let reviewer_created = host
+        .create_agent_async(&caller, reviewer_req)
+        .await
+        .unwrap();
+    let reviewer_agent_id = reviewer_created.agent_id.unwrap();
+
+    send(
+        &host,
+        &caller,
+        &root,
+        MessageMode::FollowUp,
+        "build and audit auth",
+        None,
+    );
+
+    // 1. Root receives combined Role+Agent, Workspace directory, AGENTS.md, and available_agents.
+    let root_turn1 = fixture.next().await;
+    let root_messages = root_turn1.body["messages"].as_array().unwrap();
+    assert_eq!(root_messages[0]["content"], "FRAMEWORK");
+    assert_eq!(root_messages[1]["content"], "ROLE CODER\n\nAGENT CODER");
+    assert!(
+        root_messages[2]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("Workspace directory: ")
+    );
+    assert_eq!(
+        root_messages[3]["content"],
+        "Workspace instructions (AGENTS.md):\nProject guidelines from root AGENTS.md"
+    );
+    let root_ctx = current_context(&root_turn1.body);
+    let available = root_ctx["available_agents"].as_array().unwrap();
+    assert_eq!(available.len(), 2);
+    assert!(available.iter().any(|entry| {
+        entry["agent"] == reviewer_agent_id.as_str()
+            && entry["role"] == "Code Reviewer"
+            && entry["description"] == "Audits security and regressions"
+            && entry["self"] == false
+    }));
+    assert!(available.iter().any(|entry| {
+        entry["agent"] == root.agent_id.as_str()
+            && entry["role"] == "Engineer"
+            && entry["self"] == true
+    }));
+
+    // Root launches Peer A ("auth-api") with appended session instructions first.
+    root_turn1.finish(tool_answer(
+        "launch-api",
+        "agent",
+        json!({
+            "action": "create",
+            "agent": root.agent_id,
+            "member": "auth-api",
+            "settings": {"instructions": "SESSION EXTRA"},
+            "text": "implement auth api and wait for reviewer"
+        }),
+    ));
+
+    // Both root (next step) and auth-api (step 1) make requests.
+    let mut root_step2 = None;
+    let mut api_step1 = None;
+    for _ in 0..2 {
+        let req = fixture.next().await;
+        if req.role() == "ROLE CODER\n\nAGENT CODER\n\nSESSION EXTRA" {
+            api_step1 = Some(req);
+        } else {
+            root_step2 = Some(req);
+        }
+    }
+    let api_step1 = api_step1.unwrap();
+    let root_step2 = root_step2.unwrap();
+
+    // 2. Ordinary child auth-api:
+    //    - has combined Role + Agent + appended settings.instructions
+    //    - has Workspace directory, NO AGENTS.md
+    //    - has delegation context (no available_agents / no available_models) + protocol
+    assert!(
+        !api_step1
+            .body
+            .to_string()
+            .contains("Project guidelines from root AGENTS.md"),
+        "delegated child must not load workspace AGENTS.md"
+    );
+    let api_ctx1 = current_context(&api_step1.body);
+    assert!(api_ctx1.get("available_agents").is_none());
+    assert!(api_ctx1.get("available_models").is_none());
+    assert_eq!(api_ctx1["delegation"]["self"]["member"], "auth-api");
+    assert_eq!(api_ctx1["delegation"]["allow_delegation"], false);
+    assert_eq!(api_ctx1["delegation"]["team"], json!([]));
+    assert!(
+        api_step1
+            .body
+            .to_string()
+            .contains("Delegated subagent protocol:")
+    );
+
+    // auth-api calls wait() before Peer B even exists.
+    api_step1.finish(tool_answer("api-wait", "agent", json!({"action": "wait"})));
+
+    // Root launches Peer B ("sec-review") with allow_delegation:true (sub-leader!).
+    root_step2.finish(tool_answer(
+        "launch-review",
+        "agent",
+        json!({
+            "action": "create",
+            "agent": reviewer_agent_id,
+            "member": "sec-review",
+            "allow_delegation": true,
+            "max_children": 3,
+            "text": "coordinate with auth-api"
+        }),
+    ));
+
+    let mut root_step3 = None;
+    let mut review_step1 = None;
+    for _ in 0..2 {
+        let req = fixture.next().await;
+        if req.role() == "ROLE REVIEWER\n\nAGENT REVIEWER" {
+            review_step1 = Some(req);
+        } else {
+            root_step3 = Some(req);
+        }
+    }
+    let review_step1 = review_step1.unwrap();
+    let root_step3 = root_step3.unwrap();
+
+    // 3. Sub-leader sec-review:
+    //    - NO AGENTS.md
+    //    - has BOTH delegation (allow_delegation:true, max_children:3, live team containing auth-api)
+    //      AND available_agents + available_models!
+    assert!(
+        !review_step1
+            .body
+            .to_string()
+            .contains("Project guidelines from root AGENTS.md")
+    );
+    let review_ctx = current_context(&review_step1.body);
+    assert!(review_ctx["available_agents"].as_array().unwrap().len() == 2);
+    assert!(review_ctx["available_models"].as_array().unwrap().len() == 1);
+    assert_eq!(review_ctx["delegation"]["self"]["member"], "sec-review");
+    assert_eq!(review_ctx["delegation"]["allow_delegation"], true);
+    assert_eq!(review_ctx["delegation"]["max_children"], 3);
+    let review_team = review_ctx["delegation"]["team"].as_array().unwrap();
+    assert_eq!(review_team.len(), 1);
+    assert_eq!(review_team[0]["member"], "auth-api");
+    assert_eq!(review_team[0]["role"], "Engineer");
+
+    // Root finishes its launch Turn.
+    root_step3.finish(answer("dispatched auth-api and sec-review"));
+    settled(&host, &caller, &root, 1).await;
+
+    // 4. sec-review sends a steer message to auth-api via kind:"member", waking auth-api's wait!
+    review_step1.finish(tool_answer(
+        "ping-api",
+        "agent",
+        json!({
+            "action": "send",
+            "target": {"kind": "member", "member": "auth-api"},
+            "text": "please confirm token expiry"
+        }),
+    ));
+
+    let mut api_step2 = None;
+    let mut review_step2 = None;
+    for _ in 0..2 {
+        let req = fixture.next().await;
+        if req.role() == "ROLE CODER\n\nAGENT CODER\n\nSESSION EXTRA" {
+            api_step2 = Some(req);
+        } else {
+            review_step2 = Some(req);
+        }
+    }
+    let api_step2 = api_step2.unwrap();
+    let review_step2 = review_step2.unwrap();
+
+    // 5. CRITICAL LIVE REFRESH CHECK: auth-api's NEXT request in the SAME Turn now sees
+    //    late-launched sec-review inside delegation.team!
+    let api_ctx2 = current_context(&api_step2.body);
+    let api_team = api_ctx2["delegation"]["team"].as_array().unwrap();
+    assert_eq!(api_team.len(), 1);
+    assert_eq!(api_team[0]["member"], "sec-review");
+    assert_eq!(api_team[0]["role"], "Code Reviewer");
+    assert!(
+        api_step2
+            .body
+            .to_string()
+            .contains("please confirm token expiry")
+    );
+
+    // Finish both children and confirm parent receives member-tagged completion notifications.
+    api_step2.finish(answer("auth-api completed"));
+    review_step2.finish(answer("sec-review completed"));
+
+    let mut noticed_members = Vec::new();
+    for _ in 0..2 {
+        let notice_req = fixture.next().await;
+        for msg in notice_req.body["messages"].as_array().unwrap() {
+            if msg["role"] == "user"
+                && let Some(content) = msg["content"].as_str()
+                && let Some((_, body)) = content.split_once("\n\n")
+                && let Ok(parsed) = serde_json::from_str::<Value>(body)
+                && let Some(member) = parsed.get("member").and_then(Value::as_str)
+                && !noticed_members.contains(&member.to_owned())
+            {
+                noticed_members.push(member.to_owned());
+            }
+        }
+        notice_req.finish(answer("acknowledged"));
+        if noticed_members.len() == 2 {
+            break;
+        }
+    }
+    noticed_members.sort();
+    assert_eq!(noticed_members, vec!["auth-api", "sec-review"]);
+    stop(&host).await;
+}
+
+#[tokio::test]
+async fn workspace_agents_md_truncates_at_32kib_and_blocks_outside_symlink() {
+    let workspace = tempfile::tempdir().unwrap();
+    let big_content = "你".repeat(15_000); // 45,000 UTF-8 bytes (> 32 KiB)
+    std::fs::write(workspace.path().join("AGENTS.md"), &big_content).unwrap();
+
+    let mut fixture = Fixture::start().await;
+    let builder = HostResourceBuilder::builtins().unwrap();
+    let mut configured = config(&fixture.endpoint);
+    configured.workspace_roots = vec![workspace.path().to_str().unwrap().into()];
+    let host = Host::memory_configured(prepared(&builder, configured).await).unwrap();
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+
+    let created = host
+        .create_agent_async(
+            &caller,
+            base::request(Vec::new(), base::workspace(workspace.path())),
+        )
+        .await
+        .unwrap();
+    let session = SessionRef {
+        agent_id: created.agent_id.unwrap(),
+        session_id: created.session_id.unwrap(),
+    };
+    send(&host, &caller, &session, MessageMode::FollowUp, "hi", None);
+    let req = fixture.next().await;
+    let agents_msg = req.body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|msg| {
+            msg["content"]
+                .as_str()
+                .filter(|s| s.starts_with("Workspace instructions (AGENTS.md):"))
+        })
+        .expect("truncated AGENTS.md must be injected");
+    assert!(agents_msg.contains("[... AGENTS.md truncated at 32 KiB ...]"));
+    assert!(agents_msg.len() <= 32 * 1024 + 128);
+    req.finish(answer("ok"));
+    settled(&host, &caller, &session, 1).await;
+
+    // Outside symlink check (Unix): symlink to a file outside workspace must never be read.
+    #[cfg(unix)]
+    {
+        let outside = tempfile::tempdir().unwrap();
+        let secret_file = outside.path().join("secret.md");
+        std::fs::write(&secret_file, "SECRET_OUTSIDE_WORKSPACE").unwrap();
+        std::fs::remove_file(workspace.path().join("AGENTS.md")).unwrap();
+        std::os::unix::fs::symlink(&secret_file, workspace.path().join("AGENTS.md")).unwrap();
+
+        send(
+            &host,
+            &caller,
+            &session,
+            MessageMode::FollowUp,
+            "second",
+            None,
+        );
+        let req2 = fixture.next().await;
+        assert!(!req2.body.to_string().contains("SECRET_OUTSIDE_WORKSPACE"));
+        req2.finish(answer("ok2"));
+        settled(&host, &caller, &session, 2).await;
+    }
+
     stop(&host).await;
 }

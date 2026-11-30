@@ -1,10 +1,58 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.13.10` · **Updated**: `2026-11-30`
+> - **Baseline**: `0.14.0` · **Updated**: `2026-11-30`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
+
+## 0.14.0 — 2026-11-30
+
+- Separate Session queued inputs into two independent instances of a reusable
+  `InputLanes` queue abstraction (`user_inputs` and `agent_inputs`), keeping
+  Agent-origin `steer` (`agent_next_step`) and `follow_up` (`agent_next_turn`)
+  messages completely isolated from the User input lanes (`next_step` /
+  `next_turn`). Preserve human priority when taking turn batches (`user`
+  `next-step` → `agent` `next-step` → single `user` `next-turn` → batch of all
+  blocked `agent` `next-turn` inputs).
+- Extend `InputList`, `SessionStateData`, `SessionSummary`, and
+  `ContextQueuedInputs` with `agent_next_step` / `agent_next_turn`, add
+  `received_at: Option<Timestamp>` to `QueuedInputRecord`, add
+  `channel: Option<InputChannel>` to `InputRemoveResult`, and expose
+  `role: String` on `AgentSummary` and `SessionSummary`.
+- Enrich `MessageSource::Agent` authoritatively on Host with `member`,
+  `agent_name`, `role`, `relation` (`parent` / `child` / `peer` / `self`), and
+  `message_kind` (`message` / `result`), and include `mode` and `received_at`
+  in the model `Input context` header for Agent-origin inputs while keeping
+  User-origin prompt context unchanged.
+- Fix TLS ALPN negotiation in `crates/host-provider/src/outbound.rs` to
+  advertise `http/1.1` only (preventing `hyper`/`reqwest` `h2` panics when
+  building without the `http2` feature against HTTP/2-capable TLS endpoints).
+
+## 0.13.11 — 2026-11-30
+
+- Concatenate nonempty `Role.instructions` and `Agent.instructions` (`\n\n`) into
+  a single `ModelMessage::System` message instead of separate messages; when
+  `agent(create)` specifies `settings.instructions`, append it after the target
+  Agent's instructions rather than overwriting them.
+- Auto-load bounded workspace root `AGENTS.md` (32 KiB cap, canonical workspace
+  containment check blocking outside symlinks) for top-level non-delegated
+  Sessions only; delegated subagents receive only `Workspace directory: <path>`.
+- Inject `available_agents` (`agent`, `role`, `description`, `default_model`,
+  `tools`, `self`) into top-level and `allow_delegation:true` Sessions so models
+  discover declared Agents on the first request without matching mutable UI
+  display names.
+- Isolate ordinary subagent prompts (`allow_delegation:false`) from
+  `available_agents`/`available_models` and inject per-request live `delegation`
+  context (`self`, `parent`, `allow_delegation`, live `team` with read-only
+  `agent_id`/`session_id`) plus concise subagent collaboration & final-handoff
+  rules.
+- Unify delegated instance naming on a parent-assigned, scope-unique `member`
+  handle (replacing separate `Session.name` / instance name while preserving
+  explicit ID-based targets across every action), and add symmetrical
+  `parent` / `member` / `children` routing across `send` (single, peer-to-peer,
+  and direct-children broadcast), `inspect` (parent, active/settled member, and
+  children overview), `wait(members)`, and `control({ member })`.
 
 ## 0.13.10 — 2026-11-30
 

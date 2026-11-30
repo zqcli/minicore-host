@@ -97,11 +97,23 @@ async fn all_valid_agent_branches_are_classified_from_the_dispatch_parser() {
             false,
         ),
         (
-            json!({"action":"create","resource":"session","target":agent_ref,"text":"delegate child"}),
+            json!({"action":"create","resource":"session","target":agent_ref,"member":"child-1","text":"delegate child"}),
             false,
         ),
         (
-            json!({"action":"create","text":"delegate child","allow_delegation":true}),
+            json!({"action":"create","agent":"reviewer","member":"child-2","text":"delegate child","allow_delegation":true}),
+            false,
+        ),
+        (
+            json!({"action":"send","target":{"kind":"parent"},"text":"progress"}),
+            false,
+        ),
+        (
+            json!({"action":"send","target":{"kind":"member","member":"child-1"},"text":"peer ping"}),
+            false,
+        ),
+        (
+            json!({"action":"send","target":{"kind":"children"},"text":"broadcast"}),
             false,
         ),
         (
@@ -140,12 +152,23 @@ async fn all_valid_agent_branches_are_classified_from_the_dispatch_parser() {
             json!({"action":"control","operation":"close_session","target":session_ref}),
             false,
         ),
+        (
+            json!({"action":"control","operation":"close_session","target":{"member":"child-1"}}),
+            false,
+        ),
         (json!({"action":"control","operation":"close_scope"}), false),
         (json!({"action":"inspect"}), true),
         (json!({"action":"wait"}), true),
+        (
+            json!({"action":"wait","members":["child-1"],"mode":"all"}),
+            true,
+        ),
         (json!({"action":"wait","timeout_ms":0}), true),
     ];
     for target in [
+        json!({"kind":"parent"}),
+        json!({"kind":"member","member":"child-1"}),
+        json!({"kind":"children"}),
         json!({"kind":"agent","host_id":host,"agent_id":agent}),
         json!({"kind":"session","agent_id":agent,"session_id":session}),
         json!({"kind":"turn","agent_id":agent,"session_id":session,"turn_id":turn}),

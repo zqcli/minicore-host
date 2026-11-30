@@ -67,7 +67,7 @@ async fn shorthand_create_and_inspect_use_the_calling_session_defaults() {
     let started = f.next(&root).await;
     started.tool(
         "start-review",
-        json!({"action":"create","text":"review changes","name":"review"}),
+        json!({"action":"create","text":"review changes","member":"review"}),
     );
     let (accepted, child_call) = f.delegated_calls(&root).await;
     let child = child_call.source.session.clone();
@@ -113,9 +113,10 @@ async fn ungranted_member_cannot_start_new_delegations_but_can_send() {
     let root = f.agent().await;
     let peer = f.agent().await;
     f.send(&root, "coordinate review");
-    f.next(&root)
-        .await
-        .tool("launch", json!({"action":"create","text":"review changes"}));
+    f.next(&root).await.tool(
+        "launch",
+        json!({"action":"create","member":"review","text":"review changes"}),
+    );
     let (accepted, mut child) = f.delegated_calls(&root).await;
     let child_ref = child.source.session.clone();
     accepted.tool("change-grant-on-append", json!({"action":"send","target":target(&child_ref),"text":"more work","delegate":true,"allow_delegation":false}));
@@ -139,7 +140,7 @@ async fn ungranted_member_cannot_start_new_delegations_but_can_send() {
     for (id, args) in [
         (
             "blocked-create",
-            json!({"action":"create","text":"new task"}),
+            json!({"action":"create","member":"sub","text":"new task"}),
         ),
         (
             "blocked-send",
@@ -214,7 +215,7 @@ async fn granted_member_shares_two_active_slots_across_create_and_send() {
     assert_eq!(worker_call.source.session, worker);
     coordinating.tool(
         "create-worker",
-        json!({"action":"create","text":"independent work"}),
+        json!({"action":"create","member":"worker-2","text":"independent work"}),
     );
     let (mut coordinating, created_worker) = f.delegated_calls(&lead).await;
     assert_eq!(created_worker.source.session.agent_id, lead.agent_id);
@@ -249,7 +250,7 @@ async fn granted_member_shares_two_active_slots_across_create_and_send() {
     );
     worker_call.tool(
         "no-inherited-grant",
-        json!({"action":"create","text":"new descendant"}),
+        json!({"action":"create","member":"descendant","text":"new descendant"}),
     );
     let worker_call = f.next(&worker).await;
     assert_eq!(
@@ -299,6 +300,7 @@ async fn nested_child_accepts_scope_followup_after_temporary_parent_is_reclaimed
         json!({
             "action":"create", "resource":"session",
             "target":{"host_id":started.source.host_id, "agent_id":root.agent_id},
+            "member":"intermediate",
             "mode":"memory", "text":"delegate independent work", "allow_delegation":true
         }),
     );
@@ -326,12 +328,19 @@ async fn nested_child_accepts_scope_followup_after_temporary_parent_is_reclaimed
     intermediate_call.complete("intermediate finished before its child");
     // Memory child remains open and readable after completion until Host exits or explicit close.
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while root_states.snapshot().unwrap().data.next_step.is_empty() {
+        while root_states
+            .snapshot()
+            .unwrap()
+            .data
+            .agent_next_step
+            .is_empty()
+        {
             root_states.changed().await.unwrap();
         }
     })
     .await
     .unwrap();
+    assert!(root_states.snapshot().unwrap().data.next_step.is_empty());
     assert!(
         f.host
             .session_info(&f.connection.caller(), &intermediate)
@@ -401,12 +410,15 @@ async fn nested_child_accepts_scope_followup_after_temporary_parent_is_reclaimed
         .message(&f.connection.caller(), &child, &supplemental)
         .unwrap();
     assert_eq!(received.input.text, "root supplemental steer");
-    assert_eq!(
-        received.source,
+    assert!(matches!(
+        &received.source,
         MessageSource::Agent {
-            source: root.clone()
-        }
-    );
+            source,
+            relation: Some(AgentMessageRelation::Parent),
+            message_kind: Some(AgentMessageKind::Message),
+            ..
+        } if source == &root
+    ));
     assert!(
         matches!(received.binding, MessageBinding::Bound { turn_id } if turn_id == child_call.source.turn.turn_id)
     );
@@ -643,12 +655,15 @@ async fn shared_range_with_real_tools(end: End) {
                 let (context, original) = input_context::decode(text);
                 let notice = serde_json::from_str::<Value>(original).ok()?;
                 if notice.get("task_message_id").is_some() {
-                    assert_eq!(
-                        context.source,
+                    assert!(matches!(
+                        &context.source,
                         MessageSource::Agent {
-                            source: child.clone()
-                        }
-                    );
+                            source,
+                            relation: Some(AgentMessageRelation::Child),
+                            message_kind: Some(AgentMessageKind::Result),
+                            ..
+                        } if source == &child
+                    ));
                 }
                 Some(notice)
             } else {
@@ -826,7 +841,7 @@ async fn reused_child_has_new_anchor_and_cannot_extend_old_delegation() {
         if number == 1 {
             delegated.tool(
                 "no-prior-grant",
-                json!({"action":"create","text":"unexpected subtask"}),
+                json!({"action":"create","member":"subtask","text":"unexpected subtask"}),
             );
             delegated = f.next(&child).await;
             assert_eq!(
@@ -1015,13 +1030,22 @@ async fn child_send_defaults_to_steer_while_explicit_follow_up_waits_for_next_tu
         .session_states(&f.connection.caller(), &parent)
         .unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while parent_states.snapshot().unwrap().data.next_step.is_empty() {
+        while parent_states
+            .snapshot()
+            .unwrap()
+            .data
+            .agent_next_step
+            .is_empty()
+        {
             parent_states.changed().await.unwrap();
         }
     })
     .await
-    .expect("completion notification must arrive in next_step");
-    assert_eq!(parent_states.snapshot().unwrap().data.next_turn.len(), 1);
+    .expect("completion notification must arrive in agent_next_step");
+    let snap = parent_states.snapshot().unwrap().data;
+    assert_eq!(snap.agent_next_turn.len(), 1);
+    assert!(snap.next_step.is_empty());
+    assert!(snap.next_turn.is_empty());
 
     // Completion can continue the current Turn, but follow-up must remain queued.
     parent_woke.complete("parent initial answer");
@@ -1059,8 +1083,242 @@ async fn child_send_defaults_to_steer_while_explicit_follow_up_waits_for_next_tu
             .session_state(&f.connection.caller(), &parent)
             .unwrap()
             .data
-            .next_turn
+            .agent_next_turn
             .is_empty(),
         "the explicitly queued follow-up must be consumed by the new Turn"
     );
+}
+
+#[tokio::test]
+async fn agent_inbox_separates_from_user_queue_and_batches_blocked_steers_before_follow_up() {
+    let mut f = Fixture::new();
+    let caller = f.connection.caller();
+    let mut parent_cfg = AgentConfig::default();
+    parent_cfg.role.name = "Orchestrator".into();
+    parent_cfg.session_defaults.tools = vec![ToolBinding {
+        name: "agent".into(),
+    }];
+    let parent_rc = f
+        .host
+        .create_agent_async(
+            &caller,
+            AgentCreate {
+                operation_id: OperationId::new().unwrap(),
+                name: "main-orch".into(),
+                mode: StorageMode::Memory,
+                config: parent_cfg,
+                default_session: None,
+                initial_message: None,
+            },
+        )
+        .await
+        .unwrap();
+    let parent = SessionRef {
+        agent_id: parent_rc.agent_id.unwrap(),
+        session_id: parent_rc.session_id.unwrap(),
+    };
+    let mut child_cfg = AgentConfig::default();
+    child_cfg.role.name = "Backend".into();
+    child_cfg.session_defaults.tools = vec![ToolBinding {
+        name: "agent".into(),
+    }];
+    let child_rc = f
+        .host
+        .create_agent_async(
+            &caller,
+            AgentCreate {
+                operation_id: OperationId::new().unwrap(),
+                name: "auth-worker".into(),
+                mode: StorageMode::Memory,
+                config: child_cfg,
+                default_session: None,
+                initial_message: None,
+            },
+        )
+        .await
+        .unwrap();
+    let child = SessionRef {
+        agent_id: child_rc.agent_id.unwrap(),
+        session_id: child_rc.session_id.unwrap(),
+    };
+
+    // Verify AgentSummary.role and SessionSummary.role expose effective role names.
+    let agents = f.host.agents(&caller).unwrap();
+    let child_agent_summary = agents
+        .iter()
+        .find(|agent| agent.id == child.agent_id)
+        .unwrap();
+    assert_eq!(child_agent_summary.role, "Backend");
+    assert_eq!(child_agent_summary.sessions[0].role, "Backend");
+
+    // Delegate initial work from parent to child, holding child inside its first model call.
+    f.send(&parent, "delegate work");
+    let root = f.next(&parent).await;
+    root.tool(
+        "delegate-child",
+        json!({"action":"send", "target":target(&child), "text":"initial task", "delegate":true}),
+    );
+    let (parent_after_delegate, child_call) = f.delegated_calls(&parent).await;
+
+    // Queue 2 agent steers, 1 agent follow-up, and 1 user steer + 1 user follow-up while child is busy.
+    parent_after_delegate.tool(
+        "send-steer-1",
+        json!({"action":"send", "target":target(&child), "mode":"steer", "text":"agent steer 1"}),
+    );
+    let parent_turn = f.next(&parent).await;
+    parent_turn.tool(
+        "send-steer-2",
+        json!({"action":"send", "target":target(&child), "mode":"steer", "text":"agent steer 2"}),
+    );
+    let parent_turn = f.next(&parent).await;
+    let steer2_id: MessageId =
+        serde_json::from_value(parent_turn.last_tool_result()["message_id"].clone()).unwrap();
+    parent_turn.tool(
+        "send-steer-3",
+        json!({"action":"send", "target":target(&child), "mode":"steer", "text":"agent steer 3"}),
+    );
+    let parent_turn = f.next(&parent).await;
+    parent_turn.tool(
+        "send-followup",
+        json!({"action":"send", "target":target(&child), "mode":"follow_up", "text":"agent follow-up 1"}),
+    );
+    let parent_turn = f.next(&parent).await;
+
+    // Also enqueue one User steer and one User follow-up directly on child.
+    let user_steer_id = MessageId::new().unwrap();
+    f.host
+        .send(
+            &caller,
+            SendMessage::new(
+                MessageInput {
+                    message_id: user_steer_id.clone(),
+                    mode: MessageMode::Steer,
+                    text: "human steer".into(),
+                    in_reply_to: None,
+                },
+                child.clone(),
+            ),
+        )
+        .unwrap();
+    let user_follow_id = MessageId::new().unwrap();
+    f.host
+        .send(
+            &caller,
+            SendMessage::new(
+                MessageInput {
+                    message_id: user_follow_id.clone(),
+                    mode: MessageMode::FollowUp,
+                    text: "human follow-up".into(),
+                    in_reply_to: None,
+                },
+                child.clone(),
+            ),
+        )
+        .unwrap();
+
+    // Verify independent User vs Agent inbox lanes in both InputList and SessionStateData.
+    let list = f.host.input_list(&caller, &child).unwrap();
+    assert_eq!(list.next_step.len(), 1);
+    assert_eq!(list.next_turn.len(), 1);
+    assert_eq!(list.agent_next_step.len(), 3);
+    assert_eq!(list.agent_next_turn.len(), 1);
+    assert!(list.next_step[0].received_at.is_some());
+    assert!(list.agent_next_step[0].received_at.is_some());
+    assert!(matches!(
+        &list.agent_next_step[0].source,
+        MessageSource::Agent {
+            source,
+            agent_name: Some(name),
+            role: Some(role),
+            relation: Some(AgentMessageRelation::Parent),
+            message_kind: Some(AgentMessageKind::Message),
+            ..
+        } if *source == parent && name == "main-orch" && role == "Orchestrator"
+    ));
+
+    // Remove the middle agent steer and verify channel attribution in the receipt.
+    let removed = f
+        .host
+        .input_remove(
+            &caller,
+            &child,
+            InputRemoveRequest {
+                operation_id: OperationId::new().unwrap(),
+                message_id: steer2_id,
+                expected_controller_revision: Some(list.controller_revision),
+            },
+        )
+        .unwrap();
+    assert_eq!(removed.result.channel, Some(InputChannel::Agent));
+    assert_eq!(removed.result.queue, InputQueue::NextStep);
+
+    let snap = f.host.session_state(&caller, &child).unwrap().data;
+    assert_eq!(snap.next_step.len(), 1);
+    assert_eq!(snap.next_turn.len(), 1);
+    assert_eq!(snap.agent_next_step.len(), 2);
+    assert_eq!(snap.agent_next_turn.len(), 1);
+
+    // Finish child's first response: Turn 1 must continue immediately with
+    // [human steer, agent steer 1, agent steer 3] in FIFO order (human first),
+    // while both follow-ups wait for later turns.
+    child_call.complete("step 1 done");
+    let child_steered = f.next(&child).await;
+    assert_eq!(child_steered.source.turn, child_call.source.turn);
+    let user_msgs: Vec<(input_context::Context, &str)> = child_steered
+        .request
+        .messages()
+        .iter()
+        .filter_map(|msg| match msg {
+            ModelMessage::User(text) => Some(input_context::decode(text)),
+            _ => None,
+        })
+        .collect();
+    let texts: Vec<&str> = user_msgs.iter().map(|(_, body)| *body).collect();
+    assert_eq!(
+        texts,
+        vec![
+            "initial task",
+            "human steer",
+            "agent steer 1",
+            "agent steer 3"
+        ]
+    );
+    // Verify model context perception: user steer omits mode/received_at, agent steers carry both + role/name.
+    assert!(user_msgs[1].0.mode.is_none());
+    assert!(user_msgs[1].0.received_at.is_none());
+    assert_eq!(user_msgs[2].0.mode, Some(MessageMode::Steer));
+    assert!(user_msgs[2].0.received_at.is_some());
+
+    // End Turn 1 -> Turn 2 starts with human follow-up first, then Turn 3 runs agent follow-up!
+    child_steered.complete("steered done");
+    let child_turn2 = f.next(&child).await;
+    assert_ne!(child_turn2.source.turn, child_call.source.turn);
+    assert!(
+        child_turn2
+            .request
+            .messages()
+            .iter()
+            .any(|m| matches!(m, ModelMessage::User(t) if t.contains("human follow-up")))
+    );
+    assert!(
+        !child_turn2
+            .request
+            .messages()
+            .iter()
+            .any(|m| matches!(m, ModelMessage::User(t) if t.contains("agent follow-up 1")))
+    );
+    child_turn2.complete("human follow-up done");
+
+    let child_turn3 = f.next(&child).await;
+    assert_ne!(child_turn3.source.turn, child_turn2.source.turn);
+    assert!(
+        child_turn3
+            .request
+            .messages()
+            .iter()
+            .any(|m| matches!(m, ModelMessage::User(t) if t.contains("agent follow-up 1")))
+    );
+    child_turn3.complete("agent follow-up done");
+    parent_turn.complete("parent done");
+    f.finished(&root.source).await;
 }

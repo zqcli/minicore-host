@@ -158,10 +158,12 @@ impl CoreTurnPort {
                 self.check_host(&host_id)?;
                 encoded(self.capability.receipt(&operation_id)?)
             }
-            InspectTarget::Children => Err(Fault::new(
-                FaultKind::SessionInputInvalid,
-                "children inspection is handled by the delegation scope manager",
-            )),
+            InspectTarget::Children | InspectTarget::Parent | InspectTarget::Member { .. } => {
+                Err(Fault::new(
+                    FaultKind::SessionInputInvalid,
+                    "delegation-scoped inspection is handled by the delegation scope manager",
+                ))
+            }
         }
     }
 }
@@ -171,6 +173,40 @@ impl TurnPort for CoreTurnPort {
     }
     fn check_active(&self) -> Result<(), Fault> {
         self.capability.check_active()
+    }
+    fn available_agents(&self) -> Result<Vec<AvailableAgentEntry>, Fault> {
+        let caller_agent = &self.source.session.agent_id;
+        let mut entries: Vec<AvailableAgentEntry> = self
+            .capability
+            .agent_infos()?
+            .into_iter()
+            .map(|info| {
+                let agent = info
+                    .configuration_source
+                    .as_ref()
+                    .map(|src| src.key.clone())
+                    .unwrap_or_else(|| info.id.as_str().to_owned());
+                let is_self = &info.id == caller_agent;
+                let tools = info
+                    .config
+                    .session_defaults
+                    .tools
+                    .into_iter()
+                    .map(|tool| tool.name)
+                    .collect();
+                AvailableAgentEntry {
+                    agent,
+                    agent_id: info.id,
+                    role: info.config.role.name,
+                    description: info.config.role.description,
+                    default_model: info.config.session_defaults.model,
+                    tools,
+                    is_self,
+                }
+            })
+            .collect();
+        entries.sort_by(|left, right| left.agent.cmp(&right.agent));
+        Ok(entries)
     }
     fn agent_snapshot(&self, target: &AgentRef) -> Result<AgentConfigSnapshot, Fault> {
         let snapshot = self.capability.agent_snapshot(target)?;

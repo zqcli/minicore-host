@@ -171,7 +171,10 @@ impl OutboundTransport {
             .with_root_certificates(roots)
             .with_no_client_auth();
         let mut http_tls = ws_tls.clone();
-        http_tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        // `reqwest` is built without the `http2` feature (`default-features = false`).
+        // Advertising `h2` here causes `hyper-util` to panic whenever an upstream
+        // server (e.g. Cloudflare / OpenAI) negotiates HTTP/2 over ALPN.
+        http_tls.alpn_protocols = vec![b"http/1.1".to_vec()];
 
         Ok(Self {
             inner: Arc::new(OutboundInner {

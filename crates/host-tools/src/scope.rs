@@ -1,7 +1,7 @@
 use crate::{action::DelegationGrant, *};
 use minicore_host_protocol::*;
 use serde::Serialize;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use std::{
     collections::HashMap,
@@ -23,6 +23,26 @@ pub const MAX_RETAINED_TEMPORARY_CHILDREN: usize = 64;
 const MAX_SETTLED_RECEIPTS: usize = 128;
 const MAX_RESULT_PREVIEW_CHARS: usize = 400;
 
+/// Live snapshot of an active delegated member's scope context for prompt injection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemberPromptSnapshot {
+    pub self_member: String,
+    pub parent: SessionRef,
+    pub root: SessionRef,
+    pub allow_delegation: bool,
+    pub max_children: Option<usize>,
+    pub team: Vec<TeamMemberSnapshot>,
+}
+
+/// Active teammate entry inside a delegation scope for prompt context.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TeamMemberSnapshot {
+    pub member: String,
+    pub session: SessionRef,
+    pub parent_session_id: SessionId,
+    pub depth: usize,
+}
+
 fn now_unix_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -38,6 +58,8 @@ pub struct SettledMember {
     pub session_id: SessionId,
     pub parent_session_id: SessionId,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub member: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub depth: usize,
     pub temporary: bool,
@@ -49,6 +71,12 @@ pub struct SettledMember {
     pub delivered: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result_preview: Option<String>,
+}
+
+/// Resolution result for `inspect({ target: { kind: "member", member } })`.
+pub(crate) enum MemberInspectTarget {
+    Active(SessionRef),
+    Settled(SettledMember),
 }
 
 /// One adapter instance belongs to one Host incarnation. Only active scope
@@ -71,6 +99,7 @@ struct Registry {
     host: Option<(HostId, HostIncarnation)>,
     roots: HashMap<SessionRef, Arc<Scope>>,
     members: HashMap<SessionRef, RegisteredMember>,
+    reserved_names: HashSet<(SessionRef, String)>,
     retained_temporary: VecDeque<RetainedTemporary>,
 }
 struct RetainedTemporary {
@@ -126,14 +155,47 @@ pub(crate) struct DelegationStart {
     pub reservation: Option<CreateReservation>,
 }
 
-/// Reserve before owner creation I/O. Carry the same slot into registration,
-/// or release it on failure without touching the active relationship tables.
-pub(crate) struct CreateReservation(Option<ChildSlot>);
+/// Reserve before owner creation I/O. Carry the same slot and member-name
+/// reservation into registration, or release both on drop without touching
+/// the active relationship tables.
+pub(crate) struct CreateReservation {
+    slot: Option<ChildSlot>,
+    name: Option<NameReservation>,
+}
+struct NameReservation {
+    manager: Weak<ScopeManager>,
+    key: (SessionRef, String),
+    released: bool,
+}
+impl NameReservation {
+    fn take_key(&mut self) -> (SessionRef, String) {
+        self.released = true;
+        self.key.clone()
+    }
+}
+impl Drop for NameReservation {
+    fn drop(&mut self) {
+        if !self.released
+            && let Some(manager) = self.manager.upgrade()
+            && let Ok(mut registry) = manager.state.lock()
+        {
+            registry.reserved_names.remove(&self.key);
+        }
+    }
+}
 impl CreateReservation {
-    fn into_slot(self, quota: Option<&Arc<ChildQuota>>) -> Result<Option<ChildSlot>, Fault> {
-        match (&self.0, quota) {
+    fn into_slot(
+        mut self,
+        quota: Option<&Arc<ChildQuota>>,
+        registry: &mut Registry,
+    ) -> Result<Option<ChildSlot>, Fault> {
+        if let Some(mut reserved) = self.name.take() {
+            let key = reserved.take_key();
+            registry.reserved_names.remove(&key);
+        }
+        match (&self.slot, quota) {
             (None, None) => Ok(None),
-            (Some(slot), Some(quota)) if Arc::ptr_eq(&slot.0, quota) => Ok(self.0),
+            (Some(slot), Some(quota)) if Arc::ptr_eq(&slot.0, quota) => Ok(self.slot.take()),
             _ => Err(Fault::new(
                 FaultKind::SessionOwnershipMismatch,
                 "caller delegation changed before task acceptance",
@@ -260,21 +322,54 @@ impl ScopeManager {
     }
 
     pub(crate) fn reserve_create(
-        &self,
+        self: &Arc<Self>,
         source: &SessionRef,
         grant: Option<DelegationGrant>,
+        member: Option<&str>,
     ) -> Result<CreateReservation, Fault> {
-        let registry = self.state.lock().expect("scope registry poisoned");
-        let Some(scope) = registry.member_scope(source) else {
-            if let Some(scope) = registry.roots.get(source) {
-                scope.ensure_open()?;
+        let mut registry = self.state.lock().expect("scope registry poisoned");
+        let member_scope = registry.member_scope(source);
+        let root = member_scope
+            .as_ref()
+            .map(|scope| scope.root.clone())
+            .unwrap_or_else(|| source.clone());
+        let existing_scope = member_scope
+            .as_ref()
+            .cloned()
+            .or_else(|| registry.roots.get(&root).cloned());
+        if let Some(scope) = &existing_scope {
+            scope.ensure_open()?;
+        }
+        if let Some(member_name) = member {
+            let active_members = existing_scope
+                .as_ref()
+                .map(|scope| active_member_names(scope))
+                .unwrap_or_default();
+            let key = (root.clone(), member_name.to_owned());
+            if registry.reserved_names.contains(&key)
+                || active_members
+                    .iter()
+                    .any(|existing| existing == member_name)
+            {
+                return Err(duplicate_member_fault(&active_members));
             }
-            return Ok(CreateReservation(None));
+        }
+        let slot = if let Some(scope) = &member_scope {
+            let members = scope.members.lock().expect("scope members poisoned");
+            Some(members[source].quota_for_delegation(grant)?.reserve()?)
+        } else {
+            None
         };
-        scope.ensure_open()?;
-        let members = scope.members.lock().expect("scope members poisoned");
-        let slot = members[source].quota_for_delegation(grant)?.reserve()?;
-        Ok(CreateReservation(Some(slot)))
+        let name = member.map(|member_name| {
+            let key = (root, member_name.to_owned());
+            registry.reserved_names.insert(key.clone());
+            NameReservation {
+                manager: Arc::downgrade(self),
+                key,
+                released: false,
+            }
+        });
+        Ok(CreateReservation { slot, name })
     }
 
     async fn scope(self: &Arc<Self>, port: &Arc<dyn TurnPort>) -> Result<Arc<Scope>, Fault> {
@@ -411,14 +506,14 @@ impl ScopeManager {
         };
         let member = match (existing, start) {
             (Some(member), start) => {
-                check_append(start.as_ref())?;
+                check_append(start.as_ref(), &member)?;
                 member
             }
             (None, None) => {
                 self.touch_retained(&target);
                 return port.send(SendMessage::new(input, target)).await;
             }
-            (None, Some(start)) => {
+            (None, Some(mut start)) => {
                 let scope = self.scope(&port).await?;
                 let source = port.source();
                 let mut registry = self.state.lock().expect("scope registry poisoned");
@@ -436,9 +531,10 @@ impl ScopeManager {
                             "Session already belongs to another delegation scope",
                         ));
                     }
-                    check_append(Some(&start))?;
                     let members = scope.members.lock().expect("scope members poisoned");
-                    Arc::clone(members.get(&target).expect("registered member"))
+                    let registered = Arc::clone(members.get(&target).expect("registered member"));
+                    check_append(Some(&start), &registered)?;
+                    registered
                 } else {
                     registry
                         .retained_temporary
@@ -462,10 +558,20 @@ impl ScopeManager {
                     let quota = parent
                         .map(|parent| parent.quota_for_delegation(start.grant))
                         .transpose()?;
-                    let slot = match start.reservation {
+                    let slot = match start.reservation.take() {
                         None => quota.map(ChildQuota::reserve).transpose()?,
-                        Some(reservation) => reservation.into_slot(quota)?,
+                        Some(reservation) => reservation.into_slot(quota, &mut registry)?,
                     };
+                    if let Some(member_name) = start.name.as_deref() {
+                        let active_names = active_member_names_from_map(&members);
+                        if registry
+                            .reserved_names
+                            .contains(&(scope.root.clone(), member_name.to_owned()))
+                            || active_names.iter().any(|existing| existing == member_name)
+                        {
+                            return Err(duplicate_member_fault(&active_names));
+                        }
+                    }
                     let member = Arc::new(Member {
                         registration: DelegationRegistration {
                             host_id: source.host_id.clone(),
@@ -611,8 +717,73 @@ impl ScopeManager {
         })
     }
 
+    /// Live snapshot of an active delegated member's scope context for per-request
+    /// prompt injection, ensuring peers launched later in the same scope become
+    /// visible on the very next model request.
+    pub fn member_prompt_snapshot(&self, caller: &SessionRef) -> Option<MemberPromptSnapshot> {
+        let scope = {
+            let registry = self.state.lock().expect("scope registry poisoned");
+            registry.member_scope(caller)?
+        };
+        let members = scope.members.lock().expect("scope members poisoned");
+        let self_member = members.get(caller)?;
+        let self_name = self_member
+            .registration
+            .name
+            .clone()
+            .unwrap_or_else(|| caller.session_id.as_str().to_owned());
+        let allow_delegation = self_member.child_quota.is_some();
+        let max_children = self_member
+            .child_quota
+            .as_ref()
+            .map(|quota| quota.limit.get());
+        let mut peers: Vec<_> = members
+            .values()
+            .filter(|member| {
+                member.registration.child != *caller
+                    && !member.finishing.load(Ordering::Acquire)
+                    && !member.settled.load(Ordering::Acquire)
+            })
+            .collect();
+        peers.sort_by(|left, right| {
+            (
+                left.depth,
+                left.started_at_ms,
+                left.registration.name.as_deref().unwrap_or(""),
+                left.registration.child.session_id.as_str(),
+            )
+                .cmp(&(
+                    right.depth,
+                    right.started_at_ms,
+                    right.registration.name.as_deref().unwrap_or(""),
+                    right.registration.child.session_id.as_str(),
+                ))
+        });
+        let team =
+            peers
+                .into_iter()
+                .map(|member| TeamMemberSnapshot {
+                    member: member.registration.name.clone().unwrap_or_else(|| {
+                        member.registration.child.session_id.as_str().to_owned()
+                    }),
+                    session: member.registration.child.clone(),
+                    parent_session_id: member.registration.parent.session_id.clone(),
+                    depth: member.depth,
+                })
+                .collect();
+        Some(MemberPromptSnapshot {
+            self_member: self_name,
+            parent: self_member.registration.parent.clone(),
+            root: scope.root.clone(),
+            allow_delegation,
+            max_children,
+            team,
+        })
+    }
+
     /// Resolves and enforces delegation-scope send routing (`H7`):
     /// - Delegated children may use `kind:parent` to target their exact direct parent.
+    /// - Both parents and delegated members may use `kind:member` within their scope.
     /// - Delegated children cannot send via `kind:agent_default` or outside their scope.
     pub(crate) fn resolve_send_target(
         &self,
@@ -622,6 +793,38 @@ impl ScopeManager {
     ) -> Result<MessageTarget, Fault> {
         let registry = self.state.lock().expect("scope registry poisoned");
         let caller_scope = registry.member_scope(caller);
+        let scope_for_member = caller_scope
+            .clone()
+            .or_else(|| registry.roots.get(caller).cloned());
+        if let SendTarget::Member { member } = target {
+            let Some(scope) = scope_for_member else {
+                return Err(invalid(
+                    "no active delegation scope; create a delegated member first",
+                ));
+            };
+            scope.ensure_open()?;
+            let members = scope.members.lock().expect("scope members poisoned");
+            if let Some(found) = members.values().find(|entry| {
+                !entry.finishing.load(Ordering::Acquire)
+                    && !entry.settled.load(Ordering::Acquire)
+                    && entry.registration.name.as_deref() == Some(member.as_str())
+            }) {
+                if found.registration.child == *caller {
+                    return Err(invalid("cannot send a message to yourself"));
+                }
+                return Ok(MessageTarget::Session {
+                    agent_id: found.registration.child.agent_id.clone(),
+                    session_id: found.registration.child.session_id.clone(),
+                });
+            }
+            let active = active_other_member_names(&members, caller);
+            return Err(unknown_active_member_fault(&active));
+        }
+        if matches!(target, SendTarget::Children) {
+            return Err(invalid(
+                "kind:children broadcast is handled via active_direct_children",
+            ));
+        }
         if let Some(scope) = caller_scope {
             match target {
                 SendTarget::Parent => {
@@ -642,7 +845,7 @@ impl ScopeManager {
                 }
                 SendTarget::AgentDefault { .. } => Err(Fault::new(
                     FaultKind::SessionOwnershipMismatch,
-                    "delegated sessions cannot send to agent_default; use kind:parent or an exact session within the delegation scope",
+                    "delegated sessions cannot send to agent_default; use kind:parent, kind:member, or an exact session within the delegation scope",
                 )),
                 SendTarget::Session {
                     agent_id,
@@ -662,7 +865,7 @@ impl ScopeManager {
                         if !in_scope {
                             return Err(Fault::new(
                                 FaultKind::SessionOwnershipMismatch,
-                                "delegated sessions cannot send outside their delegation scope; use kind:parent or a session within this scope",
+                                "delegated sessions cannot send outside their delegation scope; use kind:parent, kind:member, or a session within this scope",
                             ));
                         }
                     }
@@ -671,6 +874,7 @@ impl ScopeManager {
                         session_id,
                     })
                 }
+                SendTarget::Member { .. } | SendTarget::Children => unreachable!(),
             }
         } else {
             match target {
@@ -687,6 +891,185 @@ impl ScopeManager {
                     agent_id,
                     session_id,
                 }),
+                SendTarget::Member { .. } | SendTarget::Children => unreachable!(),
+            }
+        }
+    }
+
+    /// Returns all currently active direct children owned by `caller` in deterministic order.
+    pub(crate) fn active_direct_children(
+        &self,
+        caller: &SessionRef,
+    ) -> Result<Vec<(String, SessionRef)>, Fault> {
+        let scope = {
+            let registry = self.state.lock().expect("scope registry poisoned");
+            registry
+                .member_scope(caller)
+                .or_else(|| registry.roots.get(caller).cloned())
+        };
+        let Some(scope) = scope else {
+            return Err(invalid("caller has no active direct children to send to"));
+        };
+        scope.ensure_open()?;
+        let members = scope.members.lock().expect("scope members poisoned");
+        let mut children: Vec<_> = members
+            .values()
+            .filter(|entry| {
+                entry.registration.parent == *caller
+                    && !entry.finishing.load(Ordering::Acquire)
+                    && !entry.settled.load(Ordering::Acquire)
+            })
+            .collect();
+        if children.is_empty() {
+            return Err(invalid("caller has no active direct children to send to"));
+        }
+        children.sort_by(|left, right| {
+            (
+                left.started_at_ms,
+                left.registration.name.as_deref().unwrap_or(""),
+                left.registration.child.session_id.as_str(),
+            )
+                .cmp(&(
+                    right.started_at_ms,
+                    right.registration.name.as_deref().unwrap_or(""),
+                    right.registration.child.session_id.as_str(),
+                ))
+        });
+        Ok(children
+            .into_iter()
+            .map(|entry| {
+                let handle = entry
+                    .registration
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| entry.registration.child.session_id.as_str().to_owned());
+                (handle, entry.registration.child.clone())
+            })
+            .collect())
+    }
+
+    /// Resolves `kind:parent` for `inspect` inside a delegated child Session.
+    pub(crate) fn resolve_parent_session(&self, caller: &SessionRef) -> Result<SessionRef, Fault> {
+        let scope = {
+            let registry = self.state.lock().expect("scope registry poisoned");
+            registry.member_scope(caller)
+        };
+        let Some(scope) = scope else {
+            return Err(invalid(
+                "kind:parent is only valid inside a delegated child session",
+            ));
+        };
+        let members = scope.members.lock().expect("scope members poisoned");
+        members
+            .get(caller)
+            .map(|member| member.registration.parent.clone())
+            .ok_or_else(|| {
+                Fault::new(
+                    FaultKind::SessionOwnershipMismatch,
+                    "caller no longer belongs to this delegation scope",
+                )
+            })
+    }
+
+    /// Resolves `kind:member` for `inspect` within the caller's delegation scope,
+    /// preferring active members and falling back to the latest settled receipt.
+    pub(crate) fn resolve_member_for_inspect(
+        &self,
+        caller: &SessionRef,
+        member_name: &str,
+    ) -> Result<MemberInspectTarget, Fault> {
+        let scope = {
+            let registry = self.state.lock().expect("scope registry poisoned");
+            registry
+                .member_scope(caller)
+                .or_else(|| registry.roots.get(caller).cloned())
+        };
+        let Some(scope) = scope else {
+            return Err(invalid("no delegation scope exists for this session"));
+        };
+        let members = scope.members.lock().expect("scope members poisoned");
+        if let Some(found) = members
+            .values()
+            .find(|entry| entry.registration.name.as_deref() == Some(member_name))
+        {
+            return Ok(MemberInspectTarget::Active(
+                found.registration.child.clone(),
+            ));
+        }
+        let settled = scope.settled.lock().expect("scope settled poisoned");
+        if let Some(found) = settled
+            .iter()
+            .rev()
+            .find(|entry| entry.member.as_deref() == Some(member_name))
+        {
+            return Ok(MemberInspectTarget::Settled(found.clone()));
+        }
+        let known = known_member_names(&members, &settled);
+        Err(unknown_scope_member_fault(&known))
+    }
+
+    /// Resolves `wait({ members: [...] })` into exact `SessionRef`s within the
+    /// caller's scope (supporting already-settled members so fast children wake
+    /// immediately rather than failing).
+    pub(crate) fn resolve_wait_members(
+        &self,
+        caller: &SessionRef,
+        member_names: &[String],
+    ) -> Result<Vec<SessionRef>, Fault> {
+        let scope = {
+            let registry = self.state.lock().expect("scope registry poisoned");
+            registry
+                .member_scope(caller)
+                .or_else(|| registry.roots.get(caller).cloned())
+        };
+        let Some(scope) = scope else {
+            return Err(invalid("no delegation scope exists for this session"));
+        };
+        let members = scope.members.lock().expect("scope members poisoned");
+        let settled = scope.settled.lock().expect("scope settled poisoned");
+        let mut resolved = Vec::with_capacity(member_names.len());
+        for name in member_names {
+            let target = members
+                .values()
+                .find(|entry| entry.registration.name.as_deref() == Some(name.as_str()))
+                .map(|entry| entry.registration.child.clone())
+                .or_else(|| {
+                    settled
+                        .iter()
+                        .rev()
+                        .find(|entry| entry.member.as_deref() == Some(name.as_str()))
+                        .map(|entry| SessionRef {
+                            agent_id: entry.agent_id.clone(),
+                            session_id: entry.session_id.clone(),
+                        })
+                });
+            let Some(target) = target else {
+                let known = known_member_names(&members, &settled);
+                return Err(unknown_scope_member_fault(&known));
+            };
+            if !resolved.contains(&target) {
+                resolved.push(target);
+            }
+        }
+        Ok(resolved)
+    }
+
+    /// Resolves a `control` `SessionSelector` (`{ member }` or `{ agent_id, session_id }`).
+    pub(crate) fn resolve_session_selector(
+        &self,
+        caller: &SessionRef,
+        selector: SessionSelector,
+    ) -> Result<SessionRef, Fault> {
+        match selector {
+            SessionSelector::Session(target) => Ok(target),
+            SessionSelector::Member { member } => {
+                match self.resolve_member_for_inspect(caller, &member)? {
+                    MemberInspectTarget::Active(target) => Ok(target),
+                    MemberInspectTarget::Settled(settled) => Ok(SessionRef {
+                        agent_id: settled.agent_id,
+                        session_id: settled.session_id,
+                    }),
+                }
             }
         }
     }
@@ -753,6 +1136,7 @@ impl ScopeManager {
                     .ok()
                     .and_then(|snap| snap.title);
                 serde_json::json!({
+                    "member": member.registration.name,
                     "agent_id": child.agent_id,
                     "session_id": child.session_id,
                     "parent_session_id": member.registration.parent.session_id,
@@ -1205,6 +1589,7 @@ impl Member {
             agent_id: self.registration.child.agent_id.clone(),
             session_id: self.registration.child.session_id.clone(),
             parent_session_id: self.registration.parent.session_id.clone(),
+            member: self.registration.name.clone(),
             name: self.registration.name.clone(),
             depth: self.depth,
             temporary: self.registration.temporary,
@@ -1276,10 +1661,97 @@ impl DelegationSink for Sink {
         Ok(())
     }
 }
-fn check_append(start: Option<&DelegationStart>) -> Result<(), Fault> {
+fn active_member_names(scope: &Scope) -> Vec<String> {
+    let members = scope.members.lock().expect("scope members poisoned");
+    active_member_names_from_map(&members)
+}
+fn active_member_names_from_map(members: &HashMap<SessionRef, Arc<Member>>) -> Vec<String> {
+    let mut names: Vec<String> = members
+        .values()
+        .filter(|entry| {
+            !entry.finishing.load(Ordering::Acquire) && !entry.settled.load(Ordering::Acquire)
+        })
+        .filter_map(|entry| entry.registration.name.clone())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+fn active_other_member_names(
+    members: &HashMap<SessionRef, Arc<Member>>,
+    caller: &SessionRef,
+) -> Vec<String> {
+    let mut names: Vec<String> = members
+        .values()
+        .filter(|entry| {
+            entry.registration.child != *caller
+                && !entry.finishing.load(Ordering::Acquire)
+                && !entry.settled.load(Ordering::Acquire)
+        })
+        .filter_map(|entry| entry.registration.name.clone())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+fn known_member_names(
+    members: &HashMap<SessionRef, Arc<Member>>,
+    settled: &VecDeque<SettledMember>,
+) -> Vec<String> {
+    let mut names: Vec<String> = members
+        .values()
+        .filter_map(|entry| entry.registration.name.clone())
+        .chain(settled.iter().filter_map(|entry| entry.member.clone()))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+fn duplicate_member_fault(active: &[String]) -> Fault {
+    if active.is_empty() {
+        invalid(
+            "member name is already reserved or active in this delegation scope; choose a unique member name",
+        )
+    } else {
+        invalid(format!(
+            "member name is already active in this delegation scope (active members: {}); choose a unique member name",
+            active.join(", ")
+        ))
+    }
+}
+fn unknown_active_member_fault(active: &[String]) -> Fault {
+    if active.is_empty() {
+        invalid(
+            "target member is not active in this delegation scope (no other active members in scope)",
+        )
+    } else {
+        invalid(format!(
+            "target member is not active in this delegation scope (active members: {})",
+            active.join(", ")
+        ))
+    }
+}
+fn unknown_scope_member_fault(known: &[String]) -> Fault {
+    if known.is_empty() {
+        invalid("target member does not exist in this delegation scope (no named members in scope)")
+    } else {
+        invalid(format!(
+            "target member does not exist in this delegation scope (known members: {})",
+            known.join(", ")
+        ))
+    }
+}
+fn check_append(start: Option<&DelegationStart>, existing: &Member) -> Result<(), Fault> {
     if start.is_some_and(|start| start.grant.is_some()) {
         return Err(invalid(
             "delegation grant fields cannot change an existing relationship",
+        ));
+    }
+    if let Some(requested_name) = start.and_then(|start| start.name.as_deref())
+        && existing.registration.name.as_deref() != Some(requested_name)
+    {
+        return Err(invalid(
+            "cannot rename an existing delegated member on append",
         ));
     }
     Ok(())
@@ -1334,10 +1806,14 @@ fn notification_text(
             "persistence_fault":result.info.persistence_fault,"output":output,"partials":partials})
         })
         .collect::<Vec<_>>();
-    serde_json::to_string(&serde_json::json!({
+    let mut payload = serde_json::json!({
         "source":registration.child,"task_message_id":registration.task_message_id,
         "origin":registration.origin,"inputs":completion.inputs,"discarded_inputs":completion.discarded_inputs,
         "status":if completion.results.is_empty() {"not_executed"} else {"ended"},"results":results,
-    }))
-    .map_err(|error| Fault::new(FaultKind::HostInternalUnexpected, error.to_string()))
+    });
+    if let Some(member) = &registration.name {
+        payload["member"] = serde_json::Value::String(member.clone());
+    }
+    serde_json::to_string(&payload)
+        .map_err(|error| Fault::new(FaultKind::HostInternalUnexpected, error.to_string()))
 }

@@ -21,6 +21,9 @@ impl AgentToolFactory {
             scopes,
         }
     }
+    pub fn scopes(&self) -> &Arc<ScopeManager> {
+        &self.scopes
+    }
 }
 impl ToolFactory for AgentToolFactory {
     fn spec(&self) -> &ToolSpec {
@@ -104,6 +107,12 @@ impl ToolRegistry {
             self.entries.get("agent"),
             Some(RegisteredTool::BuiltinAgent(_))
         )
+    }
+    pub fn builtin_agent_scopes(&self) -> Option<Arc<ScopeManager>> {
+        match self.entries.get("agent") {
+            Some(RegisteredTool::BuiltinAgent(factory)) => Some(Arc::clone(factory.scopes())),
+            _ => None,
+        }
     }
     pub fn requires_local(&self, selected: &[ToolBinding]) -> bool {
         selected.iter().any(|selection| {

@@ -792,7 +792,15 @@ mod activity_tests {
             saved.data.created_at,
             Timestamp::from_unix_milliseconds(0).unwrap()
         );
-        assert!(owner.state.lock().unwrap().next_turn.is_empty());
+        assert!(
+            owner
+                .state
+                .lock()
+                .unwrap()
+                .user_inputs
+                .next_turn()
+                .is_empty()
+        );
         assert!(!owner.state.lock().unwrap().history_loaded);
         assert!(store.read_history().unwrap().records.is_empty());
         let before = store.load().unwrap();
@@ -949,7 +957,7 @@ mod activity_tests {
             .accept_message(
                 task,
                 UserInput::text("agent task").unwrap(),
-                MessageSource::Agent { source: peer },
+                MessageSource::agent(peer),
             )
             .unwrap()
             .1
@@ -1014,7 +1022,7 @@ mod activity_tests {
             session_id: SessionId::new().unwrap(),
         };
         let entries = [
-            (MessageSource::Agent { source }, "agent-origin delegation"),
+            (MessageSource::agent(source), "agent-origin delegation"),
             (MessageSource::User, "First original\nuser prompt"),
             (MessageSource::User, "Second original user prompt"),
         ]

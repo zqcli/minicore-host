@@ -99,6 +99,7 @@ fn queued_inputs_validate_each_fifo_without_inventing_global_order_or_turn() {
         source: MessageSource::User,
         queue,
         order,
+        received_at: None,
     };
     let list = InputList {
         host_id: HostId::new().unwrap(),
@@ -111,6 +112,8 @@ fn queued_inputs_validate_each_fifo_without_inventing_global_order_or_turn() {
             entry(InputQueue::NextStep, 9),
         ],
         next_turn: vec![entry(InputQueue::NextTurn, 2)],
+        agent_next_step: Vec::new(),
+        agent_next_turn: Vec::new(),
     };
     let value = serde_json::to_value(&list).unwrap();
     assert_eq!(

@@ -2,6 +2,14 @@ use super::*;
 use crate::collaboration::*;
 use std::collections::BTreeSet;
 
+pub(crate) struct SessionSenderFacts {
+    pub(crate) role: String,
+    pub(crate) member: Option<String>,
+    pub(crate) delegated_by: Option<SessionRef>,
+    pub(crate) delegation_root: Option<SessionRef>,
+    pub(crate) is_root_scope: bool,
+}
+
 pub(super) struct DelegationSlot {
     relation: Arc<DelegationState>,
     sink: Arc<dyn DelegationSink>,
@@ -136,11 +144,35 @@ impl SessionController {
         });
         Ok(DelegationPermit { state: relation })
     }
+    pub(crate) fn sender_facts_owned(&self) -> SessionSenderFacts {
+        let state = self.state.lock().expect("Session mutex poisoned");
+        let member = state
+            .delegation
+            .as_ref()
+            .and_then(|slot| slot.relation.registration.name.clone());
+        let delegated_by = state
+            .delegation
+            .as_ref()
+            .map(|slot| slot.relation.registration.parent.clone())
+            .or_else(|| state.info.delegated_by.clone());
+        let delegation_root = state
+            .delegation
+            .as_ref()
+            .map(|slot| slot.relation.registration.root.clone())
+            .or_else(|| state.info.delegation_root.clone());
+        SessionSenderFacts {
+            role: state.info.config.role.name.clone(),
+            member,
+            delegated_by,
+            delegation_root,
+            is_root_scope: state.root_scope.is_some(),
+        }
+    }
     pub(crate) fn receive_delegated_owned(
         self: &Arc<Self>,
         registration: &DelegationRegistration,
         scope: &Arc<ScopeState>,
-        source: SessionRef,
+        source: MessageSource,
         message: MessageInput,
     ) -> Result<
         (
@@ -173,7 +205,8 @@ impl SessionController {
                 "delegation result has already been handed off",
             ));
         }
-        if slot.accepted.is_empty() {
+        let is_initial_task = slot.accepted.is_empty();
+        if is_initial_task {
             self.access.ensure_business_owned()?;
             if message.message_id != registration.task_message_id {
                 return Err(Fault::new(
@@ -182,13 +215,30 @@ impl SessionController {
                 ));
             }
         }
+        let source = match source {
+            MessageSource::Agent {
+                source,
+                member,
+                agent_name,
+                role,
+                relation,
+                message_kind: _,
+            } => MessageSource::Agent {
+                source,
+                member,
+                agent_name,
+                role,
+                relation: relation.or(Some(AgentMessageRelation::Parent)),
+                message_kind: Some(if is_initial_task {
+                    AgentMessageKind::Task
+                } else {
+                    AgentMessageKind::Message
+                }),
+            },
+            other => other,
+        };
         let id = message.message_id.clone();
-        let receipt = self.accept_message_locked(
-            &mut state,
-            message,
-            runtime,
-            MessageSource::Agent { source },
-        )?;
+        let receipt = self.accept_message_locked(&mut state, message, runtime, source)?;
         state
             .delegation
             .as_mut()
@@ -208,6 +258,7 @@ impl SessionController {
     pub(crate) fn receive_notification_owned(
         self: &Arc<Self>,
         relation: &DelegationState,
+        source: MessageSource,
         mut message: MessageInput,
     ) -> Result<(MessageAccepted, Record), Fault> {
         let mut state = self.state.lock().expect("Session mutex poisoned");
@@ -235,9 +286,7 @@ impl SessionController {
             &mut state,
             message,
             runtime,
-            MessageSource::Agent {
-                source: relation.registration.child.clone(),
-            },
+            source,
             delegations,
         )
     }
@@ -316,8 +365,7 @@ impl SessionController {
                 || state.record_work.is_some()
                 || state.preparing
                 || state.handoff_pending
-                || !state.next_step.is_empty()
-                || !state.next_turn.is_empty()
+                || state.has_any_input()
             {
                 return;
             }
@@ -490,6 +538,10 @@ impl SessionController {
             .as_ref()
             .map(|slot| slot.relation.registration.root.clone())
             .or_else(|| state.info.delegation_root.clone())
+    }
+    pub(crate) fn is_delegated_owned(&self) -> bool {
+        let state = self.state.lock().expect("Session mutex poisoned");
+        state.delegation.is_some() || state.info.delegated_by.is_some()
     }
     pub(crate) fn delegation_association_owned(
         &self,
@@ -681,8 +733,7 @@ impl SessionController {
             && !state.reclaimed
             && (state.active.is_some()
                 || state.preparing
-                || !state.next_step.is_empty()
-                || !state.next_turn.is_empty()
+                || state.has_any_input()
                 || state.compaction.is_some()
                 || state.delegation.is_some())
     }

@@ -76,7 +76,7 @@ impl SessionController {
     pub(crate) fn shutdown_status_owned(&self) -> SessionShutdownStatus {
         let state = self.state.lock().expect("Session mutex poisoned");
         let quiescent = Self::work_settled(&state);
-        let drained = quiescent && state.next_step.is_empty() && state.next_turn.is_empty();
+        let drained = quiescent && !state.has_any_input();
         let fault = state
             .history_work
             .as_ref()
@@ -281,10 +281,7 @@ impl SessionController {
                         "release requires closed memory or explicitly deleted persistent ownership",
                     ));
                 }
-            } else if !state.host_draining
-                || (!state.host_stopping
-                    && (!state.next_step.is_empty() || !state.next_turn.is_empty()))
-            {
+            } else if !state.host_draining || (!state.host_stopping && state.has_any_input()) {
                 return Err(Fault::new(
                     FaultKind::SessionBusy,
                     "Session retirement has no accepted shutdown fence",

@@ -49,6 +49,10 @@ pub struct SessionContextData {
 pub struct ContextQueuedInputs {
     pub next_step: u64,
     pub next_turn: u64,
+    #[serde(default)]
+    pub agent_next_step: u64,
+    #[serde(default)]
+    pub agent_next_turn: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

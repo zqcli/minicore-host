@@ -35,8 +35,10 @@ impl SessionController {
                     compaction_settings: active.context_binding.compaction_settings.clone(),
                 }),
                 queued_inputs: ContextQueuedInputs {
-                    next_step: state.next_step.len() as u64,
-                    next_turn: state.next_turn.len() as u64,
+                    next_step: state.user_inputs.next_step_len() as u64,
+                    next_turn: state.user_inputs.next_turn_len() as u64,
+                    agent_next_step: state.agent_inputs.next_step_len() as u64,
+                    agent_next_turn: state.agent_inputs.next_turn_len() as u64,
                 },
                 history: state.readable_history.as_ref().map(|_| {
                     context_history(

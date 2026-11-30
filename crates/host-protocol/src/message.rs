@@ -106,13 +106,107 @@ impl SendMessage {
     }
 }
 
+/// Logical input channel separating human user input from inter-agent messages.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputChannel {
+    User,
+    Agent,
+}
+impl InputChannel {
+    pub const fn from_source(source: &MessageSource) -> Self {
+        match source {
+            MessageSource::User => Self::User,
+            MessageSource::Agent { .. } => Self::Agent,
+        }
+    }
+}
+
+/// Sender's collaboration relationship relative to the receiving Session.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentMessageRelation {
+    Parent,
+    Peer,
+    Child,
+    External,
+}
+
+/// Authoritative classification of an Agent-originated message.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentMessageKind {
+    Task,
+    Message,
+    Result,
+}
+
+/// Host-authored sender facts attached to `MessageSource::Agent` at acceptance.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AgentSenderContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relation: Option<AgentMessageRelation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_kind: Option<AgentMessageKind>,
+}
+
 /// Historical provenance only, populated by a trusted owner at acceptance.
 /// Deserializing persisted provenance never grants live internal authority.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MessageSource {
     User,
-    Agent { source: SessionRef },
+    Agent {
+        source: SessionRef,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        member: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        relation: Option<AgentMessageRelation>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_kind: Option<AgentMessageKind>,
+    },
+}
+
+impl MessageSource {
+    pub fn agent(source: SessionRef) -> Self {
+        Self::Agent {
+            source,
+            member: None,
+            agent_name: None,
+            role: None,
+            relation: None,
+            message_kind: None,
+        }
+    }
+
+    pub fn agent_with(source: SessionRef, context: AgentSenderContext) -> Self {
+        Self::Agent {
+            source,
+            member: context.member,
+            agent_name: context.agent_name,
+            role: context.role,
+            relation: context.relation,
+            message_kind: context.message_kind,
+        }
+    }
+
+    pub fn channel(&self) -> InputChannel {
+        InputChannel::from_source(self)
+    }
+
+    pub fn is_agent(&self) -> bool {
+        matches!(self, Self::Agent { .. })
+    }
 }
 
 #[derive(Deserialize)]
@@ -127,13 +221,46 @@ struct MessageSourceWire {
     kind: MessageSourceKind,
     #[serde(default, deserialize_with = "crate::present")]
     source: Option<SessionRef>,
+    #[serde(default, deserialize_with = "crate::present")]
+    member: Option<String>,
+    #[serde(default, deserialize_with = "crate::present")]
+    agent_name: Option<String>,
+    #[serde(default, deserialize_with = "crate::present")]
+    role: Option<String>,
+    #[serde(default, deserialize_with = "crate::present")]
+    relation: Option<AgentMessageRelation>,
+    #[serde(default, deserialize_with = "crate::present")]
+    message_kind: Option<AgentMessageKind>,
 }
 impl<'de> Deserialize<'de> for MessageSource {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let wire = MessageSourceWire::deserialize(d)?;
-        match (wire.kind, wire.source) {
-            (MessageSourceKind::User, None) => Ok(Self::User),
-            (MessageSourceKind::Agent, Some(source)) => Ok(Self::Agent { source }),
+        match (
+            wire.kind,
+            wire.source,
+            wire.member,
+            wire.agent_name,
+            wire.role,
+            wire.relation,
+            wire.message_kind,
+        ) {
+            (MessageSourceKind::User, None, None, None, None, None, None) => Ok(Self::User),
+            (
+                MessageSourceKind::Agent,
+                Some(source),
+                member,
+                agent_name,
+                role,
+                relation,
+                message_kind,
+            ) => Ok(Self::Agent {
+                source,
+                member,
+                agent_name,
+                role,
+                relation,
+                message_kind,
+            }),
             _ => Err(serde::de::Error::custom(
                 "Agent provenance requires its source; user provenance cannot claim one",
             )),

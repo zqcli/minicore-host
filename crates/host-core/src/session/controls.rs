@@ -28,18 +28,16 @@ impl SessionController {
             let mut state = self.state.lock().expect("Session mutex poisoned");
             Self::available(&state)?;
             let position = state
-                .next_step
-                .iter()
-                .position(|input| &input.message.message_id == message_id)
-                .map(|index| (InputQueue::NextStep, index))
+                .user_inputs
+                .find(message_id)
+                .map(|(queue, index)| (InputChannel::User, queue, index))
                 .or_else(|| {
                     state
-                        .next_turn
-                        .iter()
-                        .position(|input| &input.message.message_id == message_id)
-                        .map(|index| (InputQueue::NextTurn, index))
+                        .agent_inputs
+                        .find(message_id)
+                        .map(|(queue, index)| (InputChannel::Agent, queue, index))
                 });
-            let Some((queue, index)) = position else {
+            let Some((channel, queue, index)) = position else {
                 let bound = state.messages.iter().any(|input| {
                     &input.input.message_id == message_id
                         && matches!(input.binding, MessageBinding::Bound { .. })
@@ -62,11 +60,10 @@ impl SessionController {
                     "input removal Controller revision changed",
                 ));
             }
-            let removed = match queue {
-                InputQueue::NextStep => state.next_step.remove(index),
-                InputQueue::NextTurn => state.next_turn.remove(index),
-            }
-            .expect("located input");
+            let removed = state
+                .lanes_mut(channel)
+                .remove_at(queue, index)
+                .expect("located input");
             mark_message(&mut state, &removed, MessageBinding::Removed);
             self.publish(&mut state);
             let receipt = InputRemoveReceipt {
@@ -78,6 +75,7 @@ impl SessionController {
                 session_id: self.id.clone(),
                 message_id: request.message_id.clone(),
                 result: InputRemoveResult {
+                    channel: Some(channel),
                     queue,
                     order: removed.order,
                     controller_revision: state.controller_revision,

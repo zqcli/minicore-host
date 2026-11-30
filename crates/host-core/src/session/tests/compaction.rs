@@ -516,8 +516,8 @@ async fn compaction_manual_keeps_both_queues_and_explicit_pause_and_stale_cancel
     assert!(state.paused);
     assert!(state.active.is_none());
     assert!(state.completed.is_empty());
-    assert_eq!(state.next_step.len(), 1);
-    assert_eq!(state.next_turn.len(), 1);
+    assert_eq!(state.user_inputs.next_step().len(), 1);
+    assert_eq!(state.user_inputs.next_turn().len(), 1);
     assert!(state.last_compaction.as_ref().unwrap().state.finished());
 }
 
@@ -608,7 +608,17 @@ async fn compaction_manual_and_turn_preparation_share_one_admission_boundary() {
             .kind(),
         Some(FaultKind::SessionBusy)
     );
-    assert!(fixture.session.state.lock().unwrap().next_turn.len() == 1);
+    assert!(
+        fixture
+            .session
+            .state
+            .lock()
+            .unwrap()
+            .user_inputs
+            .next_turn()
+            .len()
+            == 1
+    );
     gate.add_permits(1);
     until(&fixture, |state| state.completed.len() == 1).await;
 }
@@ -1076,7 +1086,7 @@ async fn compaction_automatic_af_rebuild_uses_new_projection_and_preserves_queue
     let result = state.completed.values().next().unwrap();
     assert_eq!(result.info.requests, 1);
     assert_eq!(result.history.len(), 3);
-    assert!(state.next_step.is_empty());
+    assert!(state.user_inputs.next_step().is_empty());
 }
 
 struct VerboseTool {

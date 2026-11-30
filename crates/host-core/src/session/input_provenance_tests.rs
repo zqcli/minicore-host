@@ -126,12 +126,10 @@ async fn task055_validated_load_and_summary_slices_keep_native_positions_not_row
     let first = input("same text", MessageSource::User, None);
     let peer = input(
         "same text",
-        MessageSource::Agent {
-            source: SessionRef {
-                agent_id: AgentId::new().unwrap(),
-                session_id: SessionId::new().unwrap(),
-            },
-        },
+        MessageSource::agent(SessionRef {
+            agent_id: AgentId::new().unwrap(),
+            session_id: SessionId::new().unwrap(),
+        }),
         Some(id(&first).clone()),
     );
     let final_input = input("same text", MessageSource::User, Some(id(&peer).clone()));

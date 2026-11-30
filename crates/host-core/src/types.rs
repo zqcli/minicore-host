@@ -111,6 +111,10 @@ pub struct SessionStateData {
     pub pending_interactions: Vec<crate::PendingInteractionData>,
     pub next_step: Vec<InputSummary>,
     pub next_turn: Vec<InputSummary>,
+    #[serde(default)]
+    pub agent_next_step: Vec<InputSummary>,
+    #[serde(default)]
+    pub agent_next_turn: Vec<InputSummary>,
     pub preparing: bool,
     pub compaction: Option<Box<CompactionActivity>>,
     pub saving: bool,

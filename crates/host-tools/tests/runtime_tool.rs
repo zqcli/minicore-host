@@ -88,7 +88,7 @@ async fn runtime_pairs_agent_acceptance_with_actual_upstream_call_id() {
         selected.specs()[0].input_schema()
     ));
     let call = "provider-call-42".parse().unwrap();
-    let arguments = json!({"action":"create","resource":"session","target":{"host_id":port.source.host_id,"agent_id":port.source.session.agent_id},"text":"review"});
+    let arguments = json!({"action":"create","resource":"session","target":{"host_id":port.source.host_id,"agent_id":port.source.session.agent_id},"member":"review","text":"review"});
     let model = Arc::new(FixtureModel {
         descriptor: ModelDescriptor::new(
             "fixture/model".parse().unwrap(),

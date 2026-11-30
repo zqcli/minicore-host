@@ -76,7 +76,7 @@ pub(crate) fn input(
         .attribute("controller_revision", revision)
         .attribute("next_step_len", next_step as u64)
         .attribute("next_turn_len", next_turn as u64);
-    if let MessageSource::Agent { source } = &record.source {
+    if let MessageSource::Agent { source, .. } = &record.source {
         data = data
             .attribute("origin_agent_id", source.agent_id.as_str())
             .attribute("origin_session_id", source.session_id.as_str());

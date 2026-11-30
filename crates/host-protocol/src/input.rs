@@ -1,7 +1,7 @@
-//! The Session owner's two queues and explicit removal of unconsumed input.
+//! The Session owner's user and agent input queues and explicit removal of unconsumed input.
 use crate::{
-    AgentId, ControllerRevision, HostId, HostIncarnation, InputQueue, MessageId, MessageInput,
-    MessageSource, OperationId, SessionId, ValidationError, invalid,
+    AgentId, ControllerRevision, HostId, HostIncarnation, InputChannel, InputQueue, MessageId,
+    MessageInput, MessageSource, OperationId, SessionId, Timestamp, ValidationError, invalid,
 };
 use serde::{Deserialize, Serialize};
 
@@ -12,6 +12,8 @@ pub struct QueuedInputRecord {
     pub source: MessageSource,
     pub queue: InputQueue,
     pub order: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub received_at: Option<Timestamp>,
 }
 validated_dto!(InputList, InputListWire, "InputListWire" {
     host_id: HostId,
@@ -21,12 +23,18 @@ validated_dto!(InputList, InputListWire, "InputListWire" {
     controller_revision: ControllerRevision,
     next_step: Vec<QueuedInputRecord>,
     next_turn: Vec<QueuedInputRecord>,
+    #[serde(default)]
+    agent_next_step: Vec<QueuedInputRecord>,
+    #[serde(default)]
+    agent_next_turn: Vec<QueuedInputRecord>,
 });
 impl InputList {
     pub fn validate(&self) -> Result<(), ValidationError> {
         for (queue, entries) in [
             (InputQueue::NextStep, &self.next_step),
             (InputQueue::NextTurn, &self.next_turn),
+            (InputQueue::NextStep, &self.agent_next_step),
+            (InputQueue::NextTurn, &self.agent_next_turn),
         ] {
             if entries.iter().any(|entry| entry.queue != queue)
                 || entries
@@ -59,6 +67,8 @@ pub struct InputRemoveResult {
     pub queue: InputQueue,
     pub order: u64,
     pub controller_revision: ControllerRevision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<InputChannel>,
 }
 
 control_receipt!(InputRemoveReceipt, InputRemoveKind, InputRemove, "input.remove", InputRemoveResult, agent_id: AgentId, session_id: SessionId, message_id: MessageId);

@@ -1,5 +1,5 @@
 use crate::{
-    scope::{CreateReservation, DelegationStart},
+    scope::{CreateReservation, DelegationStart, MemberInspectTarget},
     *,
 };
 use minicore_host_protocol::*;
@@ -14,15 +14,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn normalize_task_name(raw: Option<&str>) -> Option<String> {
-    let trimmed: String = raw?
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())?
-        .chars()
-        .take(60)
-        .collect();
-    (!trimmed.is_empty()).then_some(trimmed)
+fn merge_instructions(base: &str, extra: &str) -> String {
+    let base = base.trim();
+    let extra = extra.trim();
+    match (base.is_empty(), extra.is_empty()) {
+        (true, _) => extra.to_owned(),
+        (_, true) => base.to_owned(),
+        (false, false) => format!("{base}\n\n{extra}"),
+    }
 }
 
 #[derive(Clone)]
@@ -41,6 +40,30 @@ impl AgentTool {
             scopes,
         }
     }
+    fn resolve_agent_selector(&self, selector: &str) -> Result<AgentId, Fault> {
+        let available = self.port.available_agents()?;
+        if let Some(found) = available.iter().find(|entry| entry.agent == selector) {
+            return Ok(found.agent_id.clone());
+        }
+        if let Ok(parsed_id) = selector.parse::<AgentId>() {
+            if let Some(found) = available.iter().find(|entry| entry.agent_id == parsed_id) {
+                return Ok(found.agent_id.clone());
+            }
+            if available.is_empty() {
+                return Ok(parsed_id);
+            }
+        }
+        let message = if available.is_empty() {
+            "requested agent is not configured or active".to_owned()
+        } else {
+            let names: Vec<&str> = available.iter().map(|entry| entry.agent.as_str()).collect();
+            format!(
+                "requested agent is not configured or active (available agents: {})",
+                names.join(", ")
+            )
+        };
+        Err(Fault::new(FaultKind::HostAgentNotFound, message))
+    }
     async fn dispatch(
         &self,
         action: AgentAction,
@@ -53,93 +76,8 @@ impl AgentTool {
                 .create(action, origin, &context)
                 .await
                 .map_err(Into::into),
-            AgentAction::Send(request) => {
-                let resolved_target = self.scopes.resolve_send_target(
-                    &self.port.source().session,
-                    request.target,
-                    request.delegate,
-                )?;
-                let input = MessageInput {
-                    message_id: MessageId::new().map_err(id_fault)?,
-                    mode: request.mode,
-                    text: request.text,
-                    in_reply_to: request.in_reply_to,
-                };
-                let accepted = match resolved_target {
-                    MessageTarget::Session {
-                        agent_id,
-                        session_id,
-                    } => {
-                        self.scopes
-                            .dispatch_message(
-                                Arc::clone(&self.port),
-                                DispatchContext::new(origin, &context),
-                                SessionRef {
-                                    agent_id,
-                                    session_id,
-                                },
-                                input,
-                                request.delegate.then_some(DelegationStart {
-                                    grant: DelegationGrant::requested(
-                                        request.allow_delegation,
-                                        request.max_children,
-                                    ),
-                                    ..DelegationStart::default()
-                                }),
-                            )
-                            .await?
-                    }
-                    target => self.port.send(SendMessage::new(input, target)).await?,
-                };
-                Ok(encoded(accepted)?)
-            }
-            AgentAction::Inspect(request) => {
-                if matches!(request.target, Some(InspectTarget::Children)) {
-                    return Ok(self
-                        .scopes
-                        .children_summary(&self.port.source().session, self.port.as_ref()));
-                }
-                let session_target = match &request.target {
-                    Some(InspectTarget::Session {
-                        agent_id,
-                        session_id,
-                    }) => Some(SessionRef {
-                        agent_id: agent_id.clone(),
-                        session_id: session_id.clone(),
-                    }),
-                    _ => None,
-                };
-                match self.port.inspect(request).await {
-                    Ok(value) => {
-                        if let Some(target) = session_target {
-                            self.scopes.touch_retained(&target);
-                        }
-                        Ok(value)
-                    }
-                    Err(fault)
-                        if matches!(
-                            fault.kind(),
-                            Some(FaultKind::AgentSessionNotFound | FaultKind::HostAgentNotFound)
-                        ) =>
-                    {
-                        if let Some(target) = session_target
-                            && let Some(settled) = self
-                                .scopes
-                                .settled_member(&self.port.source().session, &target)
-                        {
-                            return Ok(json!({
-                                "host_id": self.port.source().host_id,
-                                "host_incarnation": self.port.source().host_incarnation,
-                                "agent_id": settled.agent_id,
-                                "session_id": settled.session_id,
-                                "data": settled,
-                            }));
-                        }
-                        Err(fault.into())
-                    }
-                    Err(fault) => Err(fault.into()),
-                }
-            }
+            AgentAction::Send(request) => self.send(request, origin, context).await,
+            AgentAction::Inspect(request) => self.inspect(request).await,
             AgentAction::Wait(request) => self.wait(request, context).await,
             AgentAction::Update(UpdateAction::Agent { target, changes }) => {
                 let snapshot = self.port.agent_snapshot(&target)?;
@@ -159,19 +97,27 @@ impl AgentTool {
                 target,
                 turn_id,
                 keep_inbox,
-            }) => Ok(encoded(
-                self.port
-                    .cancel_turn(
-                        target,
-                        TurnCancelRequest {
-                            operation_id: OperationId::new().map_err(id_fault)?,
-                            turn_id,
-                            keep_inbox,
-                        },
-                    )
-                    .await?,
-            )?),
+            }) => {
+                let target = self
+                    .scopes
+                    .resolve_session_selector(&self.port.source().session, target)?;
+                Ok(encoded(
+                    self.port
+                        .cancel_turn(
+                            target,
+                            TurnCancelRequest {
+                                operation_id: OperationId::new().map_err(id_fault)?,
+                                turn_id,
+                                keep_inbox,
+                            },
+                        )
+                        .await?,
+                )?)
+            }
             AgentAction::Control(ControlAction::CancelSession { target, keep_inbox }) => {
+                let target = self
+                    .scopes
+                    .resolve_session_selector(&self.port.source().session, target)?;
                 Ok(encoded(
                     self.port
                         .cancel_session(
@@ -184,19 +130,245 @@ impl AgentTool {
                         .await?,
                 )?)
             }
-            AgentAction::Control(ControlAction::CloseSession { target }) => Ok(encoded(
-                self.port
-                    .close_session(
-                        target,
-                        SessionCloseRequest {
-                            operation_id: OperationId::new().map_err(id_fault)?,
-                        },
-                    )
-                    .await?,
-            )?),
+            AgentAction::Control(ControlAction::CloseSession { target }) => {
+                let target = self
+                    .scopes
+                    .resolve_session_selector(&self.port.source().session, target)?;
+                Ok(encoded(
+                    self.port
+                        .close_session(
+                            target,
+                            SessionCloseRequest {
+                                operation_id: OperationId::new().map_err(id_fault)?,
+                            },
+                        )
+                        .await?,
+                )?)
+            }
             AgentAction::Control(ControlAction::CloseScope {}) => {
                 Ok(encoded(self.scopes.close_scope(self.port.as_ref())?)?)
             }
+        }
+    }
+    async fn send(
+        &self,
+        request: SendAction,
+        origin: ToolCallRef,
+        context: ToolContext,
+    ) -> Result<Value, ToolFailure> {
+        if matches!(request.target, SendTarget::Children) {
+            let children = self
+                .scopes
+                .active_direct_children(&self.port.source().session)?;
+            let mut deliveries = Vec::with_capacity(children.len());
+            let mut delivered_count = 0usize;
+            let mut failed_count = 0usize;
+            let mut first_error = None;
+            for (member_name, child) in children {
+                let input = MessageInput {
+                    message_id: MessageId::new().map_err(id_fault)?,
+                    mode: request.mode,
+                    text: request.text.clone(),
+                    in_reply_to: None,
+                };
+                match self
+                    .scopes
+                    .dispatch_message(
+                        Arc::clone(&self.port),
+                        DispatchContext::new(origin.clone(), &context),
+                        child.clone(),
+                        input,
+                        None,
+                    )
+                    .await
+                {
+                    Ok(accepted) => {
+                        delivered_count += 1;
+                        deliveries.push(json!({
+                            "member": member_name,
+                            "agent_id": child.agent_id,
+                            "session_id": child.session_id,
+                            "message_id": accepted.message_id,
+                            "status": "accepted",
+                            "result": accepted.result,
+                        }));
+                    }
+                    Err(error) => {
+                        failed_count += 1;
+                        if first_error.is_none() {
+                            first_error = Some(error.clone());
+                        }
+                        deliveries.push(json!({
+                            "member": member_name,
+                            "agent_id": child.agent_id,
+                            "session_id": child.session_id,
+                            "status": "failed",
+                            "error": error,
+                        }));
+                    }
+                }
+            }
+            if delivered_count == 0
+                && let Some(error) = first_error
+            {
+                return Err(error.into());
+            }
+            return Ok(json!({
+                "kind": "children.send",
+                "host_id": self.port.source().host_id,
+                "host_incarnation": self.port.source().host_incarnation,
+                "delivered_count": delivered_count,
+                "failed_count": failed_count,
+                "deliveries": deliveries,
+            }));
+        }
+        let resolved_target = self.scopes.resolve_send_target(
+            &self.port.source().session,
+            request.target,
+            request.delegate,
+        )?;
+        let input = MessageInput {
+            message_id: MessageId::new().map_err(id_fault)?,
+            mode: request.mode,
+            text: request.text,
+            in_reply_to: request.in_reply_to,
+        };
+        let accepted = match resolved_target {
+            MessageTarget::Session {
+                agent_id,
+                session_id,
+            } => {
+                self.scopes
+                    .dispatch_message(
+                        Arc::clone(&self.port),
+                        DispatchContext::new(origin, &context),
+                        SessionRef {
+                            agent_id,
+                            session_id,
+                        },
+                        input,
+                        request.delegate.then_some(DelegationStart {
+                            grant: DelegationGrant::requested(
+                                request.allow_delegation,
+                                request.max_children,
+                            ),
+                            name: request.member,
+                            ..DelegationStart::default()
+                        }),
+                    )
+                    .await?
+            }
+            target => self.port.send(SendMessage::new(input, target)).await?,
+        };
+        Ok(encoded(accepted)?)
+    }
+    async fn inspect(&self, mut request: InspectAction) -> Result<Value, ToolFailure> {
+        let caller = self.port.source().session.clone();
+        match &request.target {
+            Some(InspectTarget::Children) => {
+                return Ok(self.scopes.children_summary(&caller, self.port.as_ref()));
+            }
+            Some(InspectTarget::Parent) => {
+                let parent = self.scopes.resolve_parent_session(&caller)?;
+                request.target = Some(InspectTarget::Session {
+                    agent_id: parent.agent_id,
+                    session_id: parent.session_id,
+                });
+                return Ok(self.port.inspect(request).await?);
+            }
+            Some(InspectTarget::Member { member }) => {
+                let member_name = member.clone();
+                let (session_target, settled_fallback) = match self
+                    .scopes
+                    .resolve_member_for_inspect(&caller, &member_name)?
+                {
+                    MemberInspectTarget::Active(target) => (target, None),
+                    MemberInspectTarget::Settled(settled) => (
+                        SessionRef {
+                            agent_id: settled.agent_id.clone(),
+                            session_id: settled.session_id.clone(),
+                        },
+                        Some(settled),
+                    ),
+                };
+                request.target = Some(InspectTarget::Session {
+                    agent_id: session_target.agent_id.clone(),
+                    session_id: session_target.session_id.clone(),
+                });
+                match self.port.inspect(request).await {
+                    Ok(mut value) => {
+                        self.scopes.touch_retained(&session_target);
+                        if let Some(obj) = value.as_object_mut() {
+                            obj.insert("member".into(), Value::String(member_name));
+                        }
+                        return Ok(value);
+                    }
+                    Err(fault)
+                        if matches!(
+                            fault.kind(),
+                            Some(FaultKind::AgentSessionNotFound | FaultKind::HostAgentNotFound)
+                        ) =>
+                    {
+                        if let Some(settled) = settled_fallback
+                            .or_else(|| self.scopes.settled_member(&caller, &session_target))
+                        {
+                            return Ok(json!({
+                                "host_id": self.port.source().host_id,
+                                "host_incarnation": self.port.source().host_incarnation,
+                                "member": member_name,
+                                "agent_id": settled.agent_id,
+                                "session_id": settled.session_id,
+                                "data": settled,
+                            }));
+                        }
+                        return Err(fault.into());
+                    }
+                    Err(fault) => return Err(fault.into()),
+                }
+            }
+            _ => {}
+        }
+        let session_target = match &request.target {
+            Some(InspectTarget::Session {
+                agent_id,
+                session_id,
+            }) => Some(SessionRef {
+                agent_id: agent_id.clone(),
+                session_id: session_id.clone(),
+            }),
+            _ => None,
+        };
+        match self.port.inspect(request).await {
+            Ok(value) => {
+                if let Some(target) = session_target {
+                    self.scopes.touch_retained(&target);
+                }
+                Ok(value)
+            }
+            Err(fault)
+                if matches!(
+                    fault.kind(),
+                    Some(FaultKind::AgentSessionNotFound | FaultKind::HostAgentNotFound)
+                ) =>
+            {
+                if let Some(target) = session_target
+                    && let Some(settled) = self.scopes.settled_member(&caller, &target)
+                {
+                    let mut value = json!({
+                        "host_id": self.port.source().host_id,
+                        "host_incarnation": self.port.source().host_incarnation,
+                        "agent_id": settled.agent_id,
+                        "session_id": settled.session_id,
+                        "data": settled,
+                    });
+                    if let Some(member) = &settled.member {
+                        value["member"] = Value::String(member.clone());
+                    }
+                    return Ok(value);
+                }
+                Err(fault.into())
+            }
+            Err(fault) => Err(fault.into()),
         }
     }
     async fn create(
@@ -210,7 +382,9 @@ impl AgentTool {
             CreateAction::Agent {
                 target,
                 name,
+                member,
                 mode,
+                from_agent,
                 from_agent_id,
                 settings,
                 text,
@@ -227,19 +401,32 @@ impl AgentTool {
                 // Without an explicit source the new Agent copies its creator,
                 // so it has a usable model instead of empty defaults.
                 let caller_agent = self.port.source().session.agent_id.clone();
-                let same_agent = from_agent_id.as_ref().is_none_or(|id| id == &caller_agent);
+                let source_agent_id = match (from_agent, from_agent_id) {
+                    (Some(selector), None) => self.resolve_agent_selector(&selector)?,
+                    (None, Some(id)) => id,
+                    (None, None) => caller_agent.clone(),
+                    (Some(_), Some(_)) => {
+                        return Err(invalid(
+                            "specify either from_agent or from_agent_id on create, not both",
+                        ));
+                    }
+                };
+                let same_agent = source_agent_id == caller_agent;
                 let source = self
                     .port
                     .agent_snapshot(&AgentRef {
                         host_id,
-                        agent_id: from_agent_id.unwrap_or(caller_agent),
+                        agent_id: source_agent_id,
                     })?
                     .config;
-                let settings = self.inherited(same_agent, settings)?;
+                let settings = self.inherited(same_agent, settings, &source.instructions)?;
                 let config = agent_config_from_settings(&source, &settings)?;
                 let grant = DelegationGrant::requested(allow_delegation, max_children);
-                let initial = self.reserve_initial(text, grant, &dispatch)?;
-                let task_name = normalize_task_name(Some(&name));
+                let task_member = text
+                    .as_ref()
+                    .map(|_| member.unwrap_or_else(|| name.clone()));
+                let initial =
+                    self.reserve_initial(text, grant, task_member.as_deref(), &dispatch)?;
                 let request = AgentCreate {
                     operation_id: OperationId::new().map_err(id_fault)?,
                     name,
@@ -270,7 +457,7 @@ impl AgentTool {
                                 .clone()
                                 .ok_or_else(missing_created_id)?,
                         };
-                        self.title_child(&child, task_name.as_deref().unwrap_or(&input.text))
+                        self.title_child(&child, task_member.as_deref().unwrap_or(&input.text))
                             .await;
                         match self
                             .scopes
@@ -282,7 +469,7 @@ impl AgentTool {
                                 Some(DelegationStart {
                                     grant,
                                     temporary: mode == StorageMode::Memory,
-                                    name: task_name,
+                                    name: task_member.clone(),
                                     reservation: Some(reservation),
                                 }),
                             )
@@ -305,11 +492,16 @@ impl AgentTool {
                         receipt.result = AgentCreateResult::without_delivery(steps);
                     }
                 }
-                encoded(receipt)
+                let mut value = encoded(receipt)?;
+                if let Some(member) = task_member {
+                    value["member"] = Value::String(member);
+                }
+                Ok(value)
             }
             CreateAction::Session {
+                agent,
                 target,
-                name,
+                member,
                 mode,
                 settings,
                 text,
@@ -317,20 +509,40 @@ impl AgentTool {
                 max_children,
             } => {
                 let grant = DelegationGrant::requested(allow_delegation, max_children);
-                let initial = self.reserve_initial(text, grant, &dispatch)?;
-                let task_name = normalize_task_name(name.as_deref());
+                let own = AgentRef {
+                    host_id: self.port.source().host_id.clone(),
+                    agent_id: self.port.source().session.agent_id.clone(),
+                };
+                let target = match (agent, target) {
+                    (Some(selector), None) => AgentRef {
+                        host_id: self.port.source().host_id.clone(),
+                        agent_id: self.resolve_agent_selector(&selector)?,
+                    },
+                    (None, Some(explicit)) => explicit,
+                    (None, None) => own.clone(),
+                    (Some(_), Some(_)) => {
+                        return Err(invalid(
+                            "specify either agent or target on create, not both",
+                        ));
+                    }
+                };
+                let base_instructions = if settings
+                    .as_ref()
+                    .and_then(|patch| patch.instructions.as_ref())
+                    .is_some()
+                {
+                    self.port.agent_snapshot(&target)?.config.instructions
+                } else {
+                    String::new()
+                };
+                let settings = self.inherited(target == own, settings, &base_instructions)?;
+                let initial = self.reserve_initial(text, grant, member.as_deref(), &dispatch)?;
                 // Delegated child Sessions default to memory unless explicitly persistent.
                 let mode = if initial.is_some() {
                     mode.or(Some(StorageMode::Memory))
                 } else {
                     mode
                 };
-                let own = AgentRef {
-                    host_id: self.port.source().host_id.clone(),
-                    agent_id: self.port.source().session.agent_id.clone(),
-                };
-                let target = target.unwrap_or_else(|| own.clone());
-                let settings = self.inherited(target == own, settings)?;
                 let request = SessionCreate {
                     operation_id: OperationId::new().map_err(id_fault)?,
                     target,
@@ -361,7 +573,7 @@ impl AgentTool {
                                 .ok_or_else(missing_created_id)?,
                         };
                         let temporary = cleanup.is_some();
-                        self.title_child(&child, task_name.as_deref().unwrap_or(&input.text))
+                        self.title_child(&child, member.as_deref().unwrap_or(&input.text))
                             .await;
                         match self
                             .scopes
@@ -373,7 +585,7 @@ impl AgentTool {
                                 Some(DelegationStart {
                                     grant,
                                     temporary,
-                                    name: task_name,
+                                    name: member.clone(),
                                     reservation: Some(reservation),
                                 }),
                             )
@@ -396,7 +608,11 @@ impl AgentTool {
                         receipt.result = SessionCreateResult::without_delivery(steps);
                     }
                 }
-                encoded(receipt)
+                let mut value = encoded(receipt)?;
+                if let Some(member) = member {
+                    value["member"] = Value::String(member);
+                }
+                Ok(value)
             }
         }
     }
@@ -404,13 +620,14 @@ impl AgentTool {
         &self,
         text: Option<String>,
         grant: Option<DelegationGrant>,
+        member: Option<&str>,
         dispatch: &DispatchContext,
     ) -> Result<Option<(MessageInput, CreateReservation)>, Fault> {
         text.map(|text| {
             dispatch.check()?;
-            let reservation = self
-                .scopes
-                .reserve_create(&self.port.source().session, grant)?;
+            let reservation =
+                self.scopes
+                    .reserve_create(&self.port.source().session, grant, member)?;
             let input = MessageInput {
                 message_id: MessageId::new().map_err(id_fault)?,
                 mode: MessageMode::FollowUp,
@@ -421,9 +638,9 @@ impl AgentTool {
         })
         .transpose()
     }
-    /// Names an untitled delegated Session after its task's first line, so
-    /// Session lists show what each child is doing. Best effort: delegation
-    /// does not depend on the title.
+    /// Names an untitled delegated Session after its member handle (or task's
+    /// first line), so Session lists and Tasks views show the member handle.
+    /// Best effort: delegation does not depend on the title.
     async fn title_child(&self, child: &SessionRef, task: &str) {
         let title: String = task
             .lines()
@@ -451,20 +668,25 @@ impl AgentTool {
     /// and workspace, so a child cannot silently block on approvals its parent
     /// no longer asks for. The same Agent also keeps the caller's model and
     /// reasoning. Explicit settings always win; partial execution overrides
-    /// merge onto the caller's execution settings.
+    /// merge onto the caller's execution settings. Explicit `settings.instructions`
+    /// appends after the target Agent's instructions rather than overwriting them.
     fn inherited(
         &self,
         same_agent: bool,
         explicit: Option<AgentSettingsPatch>,
+        base_instructions: &str,
     ) -> Result<SessionConfigPatch, Fault> {
         let caller = self
             .port
             .session_snapshot(&self.port.source().session)?
             .config;
-        let explicit = explicit
+        let mut explicit = explicit
             .unwrap_or_default()
             .resolve(&caller.execution)
             .map_err(|error| Fault::new(FaultKind::SessionConfigInvalid, error.to_string()))?;
+        if let Some(extra) = explicit.instructions.take() {
+            explicit.instructions = Some(merge_instructions(base_instructions, &extra));
+        }
         Ok(SessionConfigPatch {
             model: explicit.model.or(same_agent.then_some(caller.model)),
             reasoning: explicit
@@ -485,8 +707,16 @@ impl AgentTool {
             .checked_add(Duration::from_millis(timeout_ms))
             .ok_or(ToolFailure::Invalid)?;
         let deadline = business_deadline.min(context.deadline);
-        let watch_children = request.targets.is_some() || request.mode == WaitMode::All;
         let caller = self.port.source().session.clone();
+        let resolved_targets = match (request.members.as_deref(), request.targets) {
+            (Some(members), None) => Some(self.scopes.resolve_wait_members(&caller, members)?),
+            (None, Some(targets)) => Some(targets),
+            (None, None) => None,
+            (Some(_), Some(_)) => {
+                return Err(invalid("specify either members or targets on wait, not both").into());
+            }
+        };
+        let watch_children = resolved_targets.is_some() || request.mode == WaitMode::All;
         if !watch_children {
             tokio::select! {
                 biased;
@@ -498,7 +728,7 @@ impl AgentTool {
                 result = self.port.wait_input() => { result?; Ok(json!({"status":"input_available"})) }
             }
         } else {
-            let targets = request.targets.as_deref();
+            let targets = resolved_targets.as_deref();
             let mode = request.mode;
             tokio::select! {
                 biased;

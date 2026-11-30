@@ -7,6 +7,7 @@ use minicore_host_storage::{HistoryEntry, HistoryRecord, SessionRecord, SessionS
 
 mod close;
 mod collaboration;
+pub(crate) use collaboration::SessionSenderFacts;
 mod compaction;
 mod context;
 mod controls;
@@ -51,7 +52,7 @@ use tracing::Instrument;
 use crate::backend::HistoryBackend;
 use crate::resources::{BoundResources, ResourceResolver};
 use execution::runtime_model_fault;
-use input::{QueuedInput, clear_inbox, mark_message, take_batch};
+use input::{InputLanes, QueuedInput, clear_inbox, mark_message, take_batch};
 pub use observation::SessionSubscription;
 use tokio_util::sync::CancellationToken;
 
@@ -130,10 +131,8 @@ struct SessionState {
     load_id: Option<LoadId>,
     controller_revision: u64,
     runner_revision: u64,
-    next_step: VecDeque<QueuedInput>,
-    next_turn: VecDeque<QueuedInput>,
-    next_step_order: u64,
-    next_turn_order: u64,
+    user_inputs: InputLanes,
+    agent_inputs: InputLanes,
     messages: Vec<MessageRecord>,
     active: Option<ActiveTurn>,
     completed: BTreeMap<TurnId, RetainedTurnResult>,
@@ -188,6 +187,26 @@ struct SessionState {
     scope_cleanup_pending: bool,
     delegation: Option<collaboration::DelegationSlot>,
     handoff_pending: bool,
+}
+impl SessionState {
+    fn lanes_mut(&mut self, channel: InputChannel) -> &mut InputLanes {
+        match channel {
+            InputChannel::User => &mut self.user_inputs,
+            InputChannel::Agent => &mut self.agent_inputs,
+        }
+    }
+    fn has_any_input(&self) -> bool {
+        !self.user_inputs.is_empty() || !self.agent_inputs.is_empty()
+    }
+    fn has_any_next_step(&self) -> bool {
+        self.user_inputs.has_next_step() || self.agent_inputs.has_next_step()
+    }
+    fn total_next_step_len(&self) -> usize {
+        self.user_inputs.next_step_len() + self.agent_inputs.next_step_len()
+    }
+    fn total_next_turn_len(&self) -> usize {
+        self.user_inputs.next_turn_len() + self.agent_inputs.next_turn_len()
+    }
 }
 
 pub(crate) struct SessionController {
@@ -273,10 +292,8 @@ impl SessionController {
             load_id: None,
             controller_revision: 0,
             runner_revision: 0,
-            next_step: VecDeque::new(),
-            next_turn: VecDeque::new(),
-            next_step_order: 0,
-            next_turn_order: 0,
+            user_inputs: InputLanes::default(),
+            agent_inputs: InputLanes::default(),
             messages: Vec::new(),
             active: None,
             completed: BTreeMap::new(),

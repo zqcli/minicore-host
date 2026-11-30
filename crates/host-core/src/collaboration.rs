@@ -172,6 +172,33 @@ impl DelegationPermit {
                     "original direct parent is no longer available",
                 )
             })?;
+            let child_agent_name = access
+                .host_owned()
+                .ok()
+                .and_then(|host| host.agent_name_owned(&self.state.registration.child.agent_id));
+            let child_facts = self
+                .state
+                .child
+                .upgrade()
+                .map(|child| child.sender_facts_owned());
+            let source = MessageSource::agent_with(
+                self.state.registration.child.clone(),
+                AgentSenderContext {
+                    member: self
+                        .state
+                        .registration
+                        .name
+                        .clone()
+                        .or_else(|| child_facts.as_ref().and_then(|f| f.member.clone())),
+                    agent_name: child_agent_name,
+                    role: child_facts
+                        .as_ref()
+                        .map(|f| f.role.clone())
+                        .filter(|role| !role.is_empty()),
+                    relation: Some(AgentMessageRelation::Child),
+                    message_kind: Some(AgentMessageKind::Result),
+                },
+            );
             let (receipt, record) = access.accept_internal_owned(|| {
                 access.ensure_execution_owned()?;
                 self.state.scope.check_open()?;
@@ -189,7 +216,7 @@ impl DelegationPermit {
                         "a final notification requires a new MessageId",
                     ));
                 }
-                parent.receive_notification_owned(&self.state, input)
+                parent.receive_notification_owned(&self.state, source, input)
             })?;
             record.emit();
             parent.wake_owned();

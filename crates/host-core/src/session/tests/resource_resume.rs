@@ -165,8 +165,8 @@ impl RecoveryFixture {
         let state = self.session.state.lock().unwrap();
         assert!(state.active.is_none());
         assert!(state.completed.is_empty());
-        assert_eq!(state.next_turn.len(), 1);
-        assert_eq!(&state.next_turn[0].message.message_id, id);
+        assert_eq!(state.user_inputs.next_turn().len(), 1);
+        assert_eq!(&state.user_inputs.next_turn()[0].message.message_id, id);
         assert!(state.history.is_empty());
         assert_eq!(self.resources.attempts.load(Ordering::SeqCst), attempts);
         assert_eq!(self.model.calls.load(Ordering::SeqCst), 0);
@@ -174,7 +174,7 @@ impl RecoveryFixture {
     fn assert_completed(&self, id: &MessageId, attempts: usize) {
         let state = self.session.state.lock().unwrap();
         assert!(state.block_reason.is_none());
-        assert!(state.next_turn.is_empty());
+        assert!(state.user_inputs.next_turn().is_empty());
         assert_eq!(state.completed.len(), 1);
         assert_eq!(state.messages.len(), 1);
         assert_eq!(&state.messages[0].input.message_id, id);

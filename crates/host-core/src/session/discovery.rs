@@ -53,6 +53,7 @@ impl SessionController {
                 workspace: state.info.config.workspace.clone(),
                 model: state.info.config.model.clone(),
                 reasoning: state.info.config.reasoning,
+                role: state.info.config.role.name.clone(),
                 id: self.id.clone(),
                 agent_id: self.agent_id.clone(),
                 title: state.info.title.clone(),
@@ -66,8 +67,10 @@ impl SessionController {
                 pause_reasons: control.pause_reasons,
                 residency: state.residency,
                 active_turn_id: state.active.as_ref().map(|active| active.info.id.clone()),
-                next_step: state.next_step.len(),
-                next_turn: state.next_turn.len(),
+                next_step: state.user_inputs.next_step_len(),
+                next_turn: state.user_inputs.next_turn_len(),
+                agent_next_step: state.agent_inputs.next_step_len(),
+                agent_next_turn: state.agent_inputs.next_turn_len(),
                 pending_interactions: usize::from(
                     state
                         .active

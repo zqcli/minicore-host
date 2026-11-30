@@ -93,7 +93,7 @@ async fn sessions_default_to_the_callers_agent_and_inherit_its_session_settings(
 async fn create_registers_receiver_before_acceptance_and_returns_real_facts() {
     let port = FixtureTurn::new();
     let tool = AgentTool::new(port.port(), ScopeManager::new());
-    let output=invoke(&tool,json!({"action":"create","resource":"session","target":{"host_id":port.source.host_id,"agent_id":port.source.session.agent_id},"text":"work"})).await;
+    let output=invoke(&tool,json!({"action":"create","resource":"session","target":{"host_id":port.source.host_id,"agent_id":port.source.session.agent_id},"member":"worker-1","text":"work"})).await;
     assert_eq!(output["kind"], "session.create");
     assert_eq!(output["result"]["delivery"], "accepted");
     assert_eq!(output["result"]["steps"]["message"]["status"], "succeeded");
@@ -127,15 +127,16 @@ async fn create_registers_receiver_before_acceptance_and_returns_real_facts() {
     assert!(relation.registration.temporary);
 }
 #[tokio::test]
-async fn delegated_session_defaults_to_memory_and_propagates_name() {
+async fn delegated_session_defaults_to_memory_and_propagates_member() {
     let port = FixtureTurn::new();
     let tool = AgentTool::new(port.port(), ScopeManager::new());
     let output = invoke(
         &tool,
-        json!({"action":"create","name":"css-audit","text":"audit styles"}),
+        json!({"action":"create","member":"css-audit","text":"audit styles"}),
     )
     .await;
     assert_eq!(output["result"]["delivery"], "accepted");
+    assert_eq!(output["member"], "css-audit");
     let created = port.state.session_creates.lock().unwrap().clone();
     assert_eq!(created[0].mode, Some(StorageMode::Memory));
     let relation = port
@@ -315,7 +316,7 @@ async fn pending_creation_reserves_shared_quota_until_failed_preparation_release
         async move {
             invoke(
                 lead.as_ref(),
-                json!({"action":"create","text":"pending start"}),
+                json!({"action":"create","member":"pending-worker","text":"pending start"}),
             )
             .await
         }
@@ -333,7 +334,7 @@ async fn pending_creation_reserves_shared_quota_until_failed_preparation_release
         tokio::join!(
             invoke(
                 lead.as_ref(),
-                json!({"action":"create","mode":"persistent","text":"extra work"})
+                json!({"action":"create","member":"extra-worker","mode":"persistent","text":"extra work"})
             ),
             invoke(lead.as_ref(), send.clone()),
         )
@@ -367,7 +368,7 @@ async fn dropped_startup_wait_still_cleans_a_created_temporary_session() {
     let tool = Arc::new(AgentTool::new(port.port(), ScopeManager::new()));
     let context = context();
     let cancellation = context.cancellation.clone();
-    let args = json!({"action":"create","resource":"session","target":{"host_id":port.source.host_id,"agent_id":port.source.session.agent_id},"text":"work"});
+    let args = json!({"action":"create","resource":"session","target":{"host_id":port.source.host_id,"agent_id":port.source.session.agent_id},"member":"dropped-worker","text":"work"});
     let caller = tokio::spawn({
         let tool = Arc::clone(&tool);
         async move {
@@ -441,7 +442,7 @@ async fn f1_delegated_child_uses_parent_target_and_blocks_cross_scope_and_agent_
     let root_tool = AgentTool::new(root.port(), Arc::clone(&scopes));
     let created = invoke(
         &root_tool,
-        json!({"action":"create","name":"worker-1","text":"audit module"}),
+        json!({"action":"create","member":"worker-1","text":"audit module"}),
     )
     .await;
     let child_ref = SessionRef {
@@ -524,7 +525,7 @@ async fn f1_inspect_children_and_released_memory_terminal_receipt() {
 
     let created = invoke(
         &root_tool,
-        json!({"action":"create","name":"fast-worker","text":"check tests"}),
+        json!({"action":"create","member":"fast-worker","text":"check tests"}),
     )
     .await;
     let child_ref = SessionRef {
@@ -593,12 +594,12 @@ async fn f1_wait_mode_all_settles_with_summary_and_wakes_immediately_on_user_ste
 
     let c1 = invoke(
         &root_tool,
-        json!({"action":"create","name":"w1","text":"part 1"}),
+        json!({"action":"create","member":"w1","text":"part 1"}),
     )
     .await;
     let c2 = invoke(
         &root_tool,
-        json!({"action":"create","name":"w2","text":"part 2"}),
+        json!({"action":"create","member":"w2","text":"part 2"}),
     )
     .await;
     let r1 = SessionRef {
@@ -665,4 +666,285 @@ async fn f1_wait_mode_all_settles_with_summary_and_wakes_immediately_on_user_ste
     assert_eq!(all_done["status"], "all_settled");
     assert_eq!(all_done["children"]["active_count"], 0);
     assert_eq!(all_done["children"]["settled_count"], 2);
+}
+
+#[tokio::test]
+async fn v01311_agent_selector_member_uniqueness_symmetry_and_cross_root_isolation() {
+    let root = FixtureTurn::new();
+    let scopes = ScopeManager::new();
+    let reviewer_agent_id = AgentId::new().unwrap();
+    let coder_agent_id = AgentId::new().unwrap();
+    *root.state.available_agents.lock().unwrap() = vec![
+        AvailableAgentEntry {
+            agent: "coder".into(),
+            agent_id: coder_agent_id.clone(),
+            role: "Engineer".into(),
+            description: "Implements features".into(),
+            default_model: "fixture/model".parse().unwrap(),
+            tools: vec!["read".into(), "agent".into()],
+            is_self: false,
+        },
+        AvailableAgentEntry {
+            agent: "reviewer".into(),
+            agent_id: reviewer_agent_id.clone(),
+            role: "Code Reviewer".into(),
+            description: "Reviews changes".into(),
+            default_model: "fixture/model".parse().unwrap(),
+            tools: vec!["read".into(), "agent".into()],
+            is_self: false,
+        },
+    ];
+    root.state
+        .agent_instructions
+        .lock()
+        .unwrap()
+        .insert(coder_agent_id.clone(), "BASE CODER INSTRUCTIONS".into());
+
+    let root_tool = Arc::new(AgentTool::new(root.port(), Arc::clone(&scopes)));
+
+    // 1. Display names with spaces fail syntax validation before dispatch; unknown valid
+    //    selectors fail cleanly at dispatch with the available agents list.
+    assert!(
+        AgentAction::parse(
+            json!({"action":"create","agent":"Code Reviewer","member":"bad","text":"nope"})
+        )
+        .is_err()
+    );
+    let unknown_agent = invoke(
+        root_tool.as_ref(),
+        json!({"action":"create","agent":"nonexistent","member":"bad","text":"nope"}),
+    )
+    .await;
+    assert!(
+        unknown_agent["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("coder, reviewer"),
+        "{unknown_agent}"
+    );
+
+    // 2. Create by `agent` key appends `settings.instructions` rather than overwriting.
+    let api_created = invoke(
+        root_tool.as_ref(),
+        json!({
+            "action":"create",
+            "agent":"coder",
+            "member":"auth-api",
+            "settings":{"instructions":"Focus on token refresh"},
+            "text":"build auth api"
+        }),
+    )
+    .await;
+    assert_eq!(api_created["result"]["delivery"], "accepted");
+    assert_eq!(api_created["agent_id"], coder_agent_id.as_str());
+    assert_eq!(api_created["member"], "auth-api");
+    let created_overrides = root
+        .state
+        .session_creates
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .overrides
+        .clone()
+        .unwrap();
+    assert_eq!(
+        created_overrides.0.instructions.as_deref(),
+        Some("BASE CODER INSTRUCTIONS\n\nFocus on token refresh")
+    );
+
+    // 3. Duplicate active `member` in the same scope is rejected before creating a session.
+    let before_count = root.state.session_creates.lock().unwrap().len();
+    let dup = invoke(
+        root_tool.as_ref(),
+        json!({"action":"create","agent":"coder","member":"auth-api","text":"duplicate"}),
+    )
+    .await;
+    assert!(
+        dup["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("already active"),
+        "{dup}"
+    );
+    assert_eq!(
+        root.state.session_creates.lock().unwrap().len(),
+        before_count
+    );
+
+    // 4. Different root session on the same Host can reuse the exact same `member` name ("auth-api") with zero collision.
+    let other_root = root.for_session(session());
+    let other_tool = AgentTool::new(other_root.port(), Arc::clone(&scopes));
+    let other_created = invoke(
+        &other_tool,
+        json!({"action":"create","agent":"reviewer","member":"auth-api","text":"isolated scope"}),
+    )
+    .await;
+    assert_eq!(other_created["result"]["delivery"], "accepted");
+    assert_eq!(other_created["member"], "auth-api");
+
+    // 5. Spawn a second peer in root scope (`auth-ui`), then verify send/inspect symmetry.
+    let ui_created = invoke(
+        root_tool.as_ref(),
+        json!({"action":"create","agent":"reviewer","member":"auth-ui","text":"review ui"}),
+    )
+    .await;
+    assert_eq!(ui_created["result"]["delivery"], "accepted");
+
+    let api_ref = SessionRef {
+        agent_id: api_created["agent_id"].as_str().unwrap().parse().unwrap(),
+        session_id: api_created["session_id"].as_str().unwrap().parse().unwrap(),
+    };
+    let ui_ref = SessionRef {
+        agent_id: ui_created["agent_id"].as_str().unwrap().parse().unwrap(),
+        session_id: ui_created["session_id"].as_str().unwrap().parse().unwrap(),
+    };
+    let api_tool = AgentTool::new(
+        root.for_session(api_ref.clone()).port(),
+        Arc::clone(&scopes),
+    );
+
+    // Peer-to-peer send (`kind: "member"`): auth-api -> auth-ui works; self-send rejected.
+    let peer_sent = invoke(
+        &api_tool,
+        json!({"action":"send","target":{"kind":"member","member":"auth-ui"},"text":"schema ready"}),
+    )
+    .await;
+    assert_eq!(peer_sent["session_id"], ui_ref.session_id.as_str());
+    let self_send = invoke(
+        &api_tool,
+        json!({"action":"send","target":{"kind":"member","member":"auth-api"},"text":"self"}),
+    )
+    .await;
+    assert!(
+        self_send["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("yourself"),
+        "{self_send}"
+    );
+    let missing_peer = invoke(
+        &api_tool,
+        json!({"action":"send","target":{"kind":"member","member":"ghost"},"text":"hi"}),
+    )
+    .await;
+    assert!(
+        missing_peer["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("auth-ui"),
+        "{missing_peer}"
+    );
+
+    // Broadcast send (`kind: "children"`): root broadcasts to both auth-api and auth-ui.
+    let broadcast = invoke(
+        root_tool.as_ref(),
+        json!({"action":"send","target":{"kind":"children"},"text":"switch prefix to /v2"}),
+    )
+    .await;
+    assert_eq!(broadcast["kind"], "children.send");
+    assert_eq!(broadcast["delivered_count"], 2);
+    assert_eq!(broadcast["failed_count"], 0);
+    let members_delivered: Vec<&str> = broadcast["deliveries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["member"].as_str().unwrap())
+        .collect();
+    assert!(members_delivered.contains(&"auth-api"));
+    assert!(members_delivered.contains(&"auth-ui"));
+
+    // Symmetric inspect: child inspects parent, peer inspects peer, root inspects member.
+    let parent_inspect = invoke(
+        &api_tool,
+        json!({"action":"inspect","target":{"kind":"parent"}}),
+    )
+    .await;
+    assert_eq!(
+        parent_inspect["fixture_target"]["session_id"],
+        root.source.session.session_id.as_str()
+    );
+    let peer_inspect = invoke(
+        &api_tool,
+        json!({"action":"inspect","target":{"kind":"member","member":"auth-ui"}}),
+    )
+    .await;
+    assert_eq!(peer_inspect["member"], "auth-ui");
+    assert_eq!(
+        peer_inspect["fixture_target"]["session_id"],
+        ui_ref.session_id.as_str()
+    );
+
+    // Control by `member`: cancel_session and close_session resolve to exact SessionRef.
+    let cancelled = invoke(
+        root_tool.as_ref(),
+        json!({"action":"control","operation":"cancel_session","target":{"member":"auth-ui"}}),
+    )
+    .await;
+    assert_eq!(cancelled["session_id"], ui_ref.session_id.as_str());
+    let closed = invoke(
+        root_tool.as_ref(),
+        json!({"action":"control","operation":"close_session","target":{"member":"auth-ui"}}),
+    )
+    .await;
+    assert_eq!(closed["session_id"], ui_ref.session_id.as_str());
+    assert_eq!(
+        root.state.cancelled_sessions.lock().unwrap().as_slice(),
+        std::slice::from_ref(&ui_ref)
+    );
+    assert_eq!(
+        root.state.closed_sessions.lock().unwrap().as_slice(),
+        std::slice::from_ref(&ui_ref)
+    );
+
+    // Wait by `members` wakes when auth-api settles; settled member inspect falls back cleanly
+    // when removed; and settled `member` name can be reused in a later dispatch!
+    let wait_task = tokio::spawn({
+        let tool = Arc::clone(&root_tool);
+        async move {
+            invoke(
+                tool.as_ref(),
+                json!({"action":"wait","members":["auth-api"],"mode":"all","timeout_ms":5000}),
+            )
+            .await
+        }
+    });
+    tokio::task::yield_now().await;
+    let api_rel = root
+        .state
+        .relations
+        .lock()
+        .unwrap()
+        .get(&api_ref)
+        .cloned()
+        .unwrap();
+    api_rel
+        .sink
+        .handoff(completion(&api_rel.registration, TurnOutcome::Completed))
+        .unwrap();
+    released(&root.state, 1).await;
+    let waited = tokio::time::timeout(Duration::from_secs(1), wait_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(waited["status"], "all_settled");
+    assert_eq!(waited["children"]["settled"][0]["member"], "auth-api");
+
+    root.state.inspect_not_found.store(true, Ordering::Release);
+    let settled_inspect = invoke(
+        root_tool.as_ref(),
+        json!({"action":"inspect","target":{"kind":"member","member":"auth-api"}}),
+    )
+    .await;
+    assert_eq!(settled_inspect["member"], "auth-api");
+    assert_eq!(settled_inspect["data"]["outcome"], "completed");
+
+    // Reusing settled member name "auth-api" in the same scope succeeds cleanly.
+    let reused = invoke(
+        root_tool.as_ref(),
+        json!({"action":"create","agent":"coder","member":"auth-api","text":"second round"}),
+    )
+    .await;
+    assert_eq!(reused["result"]["delivery"], "accepted");
+    assert_eq!(reused["member"], "auth-api");
 }

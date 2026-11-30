@@ -339,7 +339,12 @@ async fn settled_delegation_survives_delayed_acceptance_and_saves_typed_notice()
         )
         .unwrap();
     let (_, record, delayed_acceptance, _) = child
-        .receive_delegated_owned(&registration, &scope.state, parent_ref, input)
+        .receive_delegated_owned(
+            &registration,
+            &scope.state,
+            MessageSource::agent(parent_ref),
+            input,
+        )
         .unwrap();
     record.emit();
     child.wake_owned();
@@ -503,7 +508,12 @@ async fn task071_result_handoff_and_scope_cleanup_are_published_before_waits() {
         .unwrap();
     fixture
         .session
-        .receive_delegated_owned(&registration, &scope.state, root_ref, message)
+        .receive_delegated_owned(
+            &registration,
+            &scope.state,
+            MessageSource::agent(root_ref),
+            message,
+        )
         .unwrap()
         .1
         .emit();

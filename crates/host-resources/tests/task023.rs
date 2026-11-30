@@ -374,26 +374,21 @@ async fn old_turn_resources_after_reload(network_operator: bool) {
             1
         );
         assert_eq!(
-            messages.iter().filter(|m| m["content"] == "ROLE A").count(),
-            1
-        );
-        assert_eq!(
             messages
                 .iter()
-                .filter(|m| m["content"] == "AGENT A")
+                .filter(|m| m["content"] == "ROLE A\n\nAGENT A")
                 .count(),
             1
         );
         for (message, expected) in messages.iter().zip([
             "FRAMEWORK A",
-            "ROLE A",
-            "AGENT A",
+            "ROLE A\n\nAGENT A",
             workspace_context.as_str(),
         ]) {
             assert_eq!(message["role"], "system");
             assert_eq!(message["content"], expected);
         }
-        assert_eq!(messages[4]["role"], "user");
+        assert_eq!(messages[3]["role"], "user");
         assert!(
             messages
                 .iter()
@@ -421,20 +416,15 @@ async fn old_turn_resources_after_reload(network_operator: bool) {
         1
     );
     assert_eq!(
-        messages.iter().filter(|m| m["content"] == "ROLE B").count(),
-        1
-    );
-    assert_eq!(
         messages
             .iter()
-            .filter(|m| m["content"] == "AGENT B")
+            .filter(|m| m["content"] == "ROLE B\n\nAGENT B")
             .count(),
         1
     );
     for (message, expected) in messages.iter().zip([
         "FRAMEWORK B",
-        "ROLE B",
-        "AGENT B",
+        "ROLE B\n\nAGENT B",
         workspace_context.as_str(),
     ]) {
         assert_eq!(message["role"], "system");
@@ -895,6 +885,8 @@ fn assert_single_input(request: &Value, id: &MessageId, original: &str) {
             message_id: id.clone(),
             source: MessageSource::User,
             in_reply_to: None,
+            mode: None,
+            received_at: None,
         }
     );
     assert_eq!(text, original);

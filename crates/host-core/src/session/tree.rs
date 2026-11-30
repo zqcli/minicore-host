@@ -291,8 +291,7 @@ fn tree_idle(state: &SessionState) -> Result<(), Fault> {
         || state.preparing
         || state.compaction.is_some()
         || state.history_work.is_some()
-        || !state.next_step.is_empty()
-        || !state.next_turn.is_empty()
+        || state.has_any_input()
         || state.scope_cleanup_pending
         || state.handoff_pending
     {

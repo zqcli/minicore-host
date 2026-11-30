@@ -7,11 +7,27 @@ pub use minicore_host_core::{
     TurnSource as ToolSource,
 };
 use minicore_host_protocol::*;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{future::Future, pin::Pin, sync::Arc};
 use tokio_util::sync::CancellationToken;
 
 pub type PortFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, Fault>> + Send + 'a>>;
+
+/// Summary of an active enabled Agent exposed in `available_agents` and used to
+/// resolve `agent` blueprint selectors without matching mutable UI display names.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AvailableAgentEntry {
+    pub agent: String,
+    #[serde(skip_serializing)]
+    pub agent_id: AgentId,
+    pub role: String,
+    pub description: String,
+    pub default_model: ModelRef,
+    pub tools: Vec<String>,
+    #[serde(rename = "self")]
+    pub is_self: bool,
+}
 
 /// Narrow owner operations bound by the backend to one admitted public Turn.
 /// Implementations must check the opaque owner's active capability at each
@@ -20,6 +36,9 @@ pub type PortFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, Fault>> + Sen
 pub trait TurnPort: Send + Sync + 'static {
     fn source(&self) -> &ToolSource;
     fn check_active(&self) -> Result<(), Fault>;
+    fn available_agents(&self) -> Result<Vec<AvailableAgentEntry>, Fault> {
+        Ok(Vec::new())
+    }
     fn agent_snapshot(&self, target: &AgentRef) -> Result<AgentConfigSnapshot, Fault>;
     fn session_snapshot(&self, target: &SessionRef) -> Result<SessionConfigSnapshot, Fault>;
     fn create_agent(&self, request: AgentCreate) -> PortFuture<'_, AgentCreateReceipt>;

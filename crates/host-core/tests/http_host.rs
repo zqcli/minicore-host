@@ -137,6 +137,8 @@ fn assert_user(message: &Value, id: &MessageId, original: &str) {
             message_id: id.clone(),
             source: MessageSource::User,
             in_reply_to: None,
+            mode: None,
+            received_at: None,
         }
     );
     assert_eq!(

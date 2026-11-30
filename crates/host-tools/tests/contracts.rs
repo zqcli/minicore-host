@@ -74,22 +74,32 @@ fn valid_calls() -> Vec<Value> {
         json!({"action":"inspect","target":{"kind":"receipt","host_id":id(),"operation_id":id()}}),
         json!({"action":"wait"}),
         json!({"action":"control","operation":"cancel_turn","target":session(),"turn_id":id()}),
+        json!({"action":"control","operation":"cancel_turn","target":{"member":"review"},"turn_id":id()}),
         json!({"action":"control","operation":"cancel_session","target":session()}),
+        json!({"action":"control","operation":"cancel_session","target":{"member":"review"}}),
         json!({"action":"control","operation":"close_session","target":session()}),
+        json!({"action":"control","operation":"close_session","target":{"member":"review"}}),
         json!({"action":"control","operation":"close_scope"}),
         json!({"action":"update","resource":"agent","target":agent(),"changes":{"name":"name","model":"new"}}),
         json!({"action":"update","resource":"session","target":session(),"changes":{"title":null,"workspace":null}}),
-        json!({"action":"create","text":"review changes"}),
-        json!({"action":"create","text":"review changes","name":"review","target":agent(),"mode":"persistent","settings":{"reasoning":"high"}}),
-        json!({"action":"create","text":"coordinate work","allow_delegation":true}),
+        json!({"action":"create","member":"review","text":"review changes"}),
+        json!({"action":"create","agent":"reviewer","member":"review-1","text":"review changes"}),
+        json!({"action":"create","text":"review changes","member":"review","target":agent(),"mode":"persistent","settings":{"reasoning":"high"}}),
+        json!({"action":"create","member":"lead","text":"coordinate work","allow_delegation":true}),
         json!({"action":"create","resource":"agent","name":"lead","mode":"memory","text":"coordinate work","allow_delegation":true,"max_children":1}),
-        json!({"action":"send","target":{"kind":"session","agent_id":id(),"session_id":id()},"text":"lead","delegate":true,"allow_delegation":true,"max_children":6}),
+        json!({"action":"create","resource":"agent","name":"Code Reviewer","member":"sec-review","from_agent":"reviewer","mode":"memory","text":"audit"}),
+        json!({"action":"send","target":{"kind":"session","agent_id":id(),"session_id":id()},"text":"lead","delegate":true,"member":"lead","allow_delegation":true,"max_children":6}),
         json!({"action":"send","target":{"kind":"session","agent_id":id(),"session_id":id()},"text":"work","delegate":true,"allow_delegation":false}),
         json!({"action":"inspect"}),
         json!({"action":"inspect","include_config":true,"include_output":true,"history_page":{"limit":2}}),
+        json!({"action":"inspect","target":{"kind":"parent"},"include_output":true,"history_page":{"limit":2}}),
+        json!({"action":"inspect","target":{"kind":"member","member":"review"},"include_config":true,"include_output":true,"history_page":{"limit":2}}),
         json!({"action":"inspect","target":{"kind":"children"}}),
         json!({"action":"send","target":{"kind":"parent"},"text":"progress update"}),
+        json!({"action":"send","target":{"kind":"member","member":"auth-ui"},"text":"schema update"}),
+        json!({"action":"send","target":{"kind":"children"},"text":"broadcast update"}),
         json!({"action":"wait","mode":"all","timeout_ms":5000}),
+        json!({"action":"wait","mode":"all","members":["auth-api","auth-ui"],"timeout_ms":5000}),
         json!({"action":"wait","mode":"any","targets":[session()],"timeout_ms":5000}),
     ]
 }
@@ -132,13 +142,25 @@ fn branch_specific_fields_and_nullability_are_strict() {
         json!({"action":"control","operation":"close_scope","target":session()}),
         json!({"action":"control","operation":"close_session","target":session(),"keep_inbox":true}),
         json!({"action":"create","resource":"session","target":agent(),"from_agent_id":id()}),
+        json!({"action":"create","resource":"session","agent":"reviewer","target":agent()}),
+        json!({"action":"create","resource":"session","member":"orphan"}),
+        json!({"action":"create","text":"missing member"}),
+        json!({"action":"create","member":"bad space","text":"review"}),
         json!({"action":"create","resource":"agent","target":{"host_id":id()},"name":"reviewer"}),
+        json!({"action":"create","resource":"agent","name":"Bad Name With Spaces","mode":"memory","text":"needs explicit member"}),
         json!({"action":"create"}),
         json!({"action":"create","text":" \n\t"}),
         json!({"action":"create","text":null}),
         json!({"action":"create","text":123}),
         json!({"action":"create","resource":null,"text":"review"}),
         json!({"action":"send","target":{"kind":"agent_default","host_id":id(),"agent_id":id()},"text":"work","delegate":true}),
+        json!({"action":"send","target":{"kind":"member","member":"auth-api"},"text":"work","delegate":true}),
+        json!({"action":"send","target":{"kind":"children"},"text":"work","delegate":true}),
+        json!({"action":"send","target":{"kind":"children"},"text":"work","in_reply_to":id()}),
+        json!({"action":"send","target":{"kind":"session","agent_id":id(),"session_id":id()},"text":"work","member":"only-when-delegating"}),
+        json!({"action":"wait","members":["a"],"targets":[session()]}),
+        json!({"action":"wait","members":[]}),
+        json!({"action":"control","operation":"cancel_session","target":{"member":"a","agent_id":id()}}),
         json!({"action":"update","resource":"agent","target":agent(),"changes":{}}),
         json!({"action":"update","resource":"agent","target":agent(),"changes":{"mode":"memory"}}),
         json!({"action":"update","resource":"agent","target":agent(),"changes":{"name":null}}),
@@ -146,6 +168,9 @@ fn branch_specific_fields_and_nullability_are_strict() {
         json!({"action":"update","resource":"session","target":session(),"changes":{"execution":{"tool_timeout_ms":0}}}),
         json!({"action":"inspect","target":{"kind":"turn","agent_id":id(),"session_id":id(),"turn_id":id()},"include_config":true}),
         json!({"action":"inspect","target":{"kind":"receipt","host_id":id(),"operation_id":id()},"include_output":true}),
+        json!({"action":"inspect","target":{"kind":"children"},"include_output":true}),
+        json!({"action":"inspect","target":{"kind":"parent"},"history_page":{"limit":2}}),
+        json!({"action":"inspect","target":{"kind":"member","member":"a"},"history_page":{"limit":2}}),
         json!({"action":"inspect","target":null}),
         json!({"action":"inspect","history_page":{"limit":2}}),
         json!({"action":"inspect","include_output":true,"output_range":{"channel":"text","start":0,"end":5,"max_bytes":5}}),
@@ -161,6 +186,7 @@ fn branch_specific_fields_and_nullability_are_strict() {
         AgentAction::parse(json!({
             "action": "create",
             "resource": "session",
+            "member": "auto-check",
             "settings": {"execution": {"approval": "auto"}},
             "text": "auto check"
         }))
@@ -170,12 +196,20 @@ fn branch_specific_fields_and_nullability_are_strict() {
 #[test]
 fn defaults_are_business_defaults_and_wait_has_no_implicit_timeout() {
     let AgentAction::Create(CreateAction::Session {
-        target, mode, text, ..
-    }) = AgentAction::parse(json!({"action":"create","text":"review changes"})).unwrap()
+        agent,
+        target,
+        member,
+        mode,
+        text,
+        ..
+    }) = AgentAction::parse(json!({"action":"create","member":"review","text":"review changes"}))
+        .unwrap()
     else {
         panic!()
     };
+    assert!(agent.is_none());
     assert!(target.is_none());
+    assert_eq!(member.as_deref(), Some("review"));
     assert!(mode.is_none());
     assert_eq!(text.as_deref(), Some("review changes"));
     let AgentAction::Inspect(inspect) = AgentAction::parse(json!({"action":"inspect"})).unwrap()
@@ -368,7 +402,7 @@ fn actual_runtime_spec_has_only_six_actions_and_strict_objects() {
         session_create["anyOf"],
         json!([
             {"required":["resource"]},
-            {"required":["text"],"properties":{"text":{"type":"string","pattern":"\\S"}}}
+            {"required":["member","text"],"properties":{"text":{"type":"string","pattern":"\\S"}}}
         ])
     );
     for branch in schema["oneOf"]

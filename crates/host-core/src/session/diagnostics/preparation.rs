@@ -42,8 +42,8 @@ impl SessionController {
                 .attribute("phase", "preparing")
                 .attribute("config_revision", state.info.config_revision)
                 .attribute("controller_revision", state.controller_revision)
-                .attribute("next_step_len", state.next_step.len() as u64)
-                .attribute("next_turn_len", state.next_turn.len() as u64),
+                .attribute("next_step_len", state.total_next_step_len() as u64)
+                .attribute("next_turn_len", state.total_next_turn_len() as u64),
         )
     }
 }

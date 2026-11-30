@@ -27,6 +27,7 @@ pub struct TurnSource {
 pub struct PreparedTurnBinding {
     capability: TurnCapability,
     cleanup: Arc<Mutex<Option<ToolCleanupHandles>>>,
+    delegated: bool,
 }
 type ToolCleanupHandles = Vec<Arc<dyn crate::TurnToolCleanup>>;
 impl PreparedTurnBinding {
@@ -35,8 +36,10 @@ impl PreparedTurnBinding {
         source: TurnSource,
         access: &Arc<ConnectionRegistry>,
     ) -> Self {
+        let delegated = owner.is_delegated_owned();
         Self {
             cleanup: Arc::new(Mutex::new(Some(Vec::new()))),
+            delegated,
             capability: TurnCapability {
                 access: Arc::downgrade(access),
                 authority: Arc::new(TurnAuthority {
@@ -49,6 +52,9 @@ impl PreparedTurnBinding {
     }
     pub fn source(&self) -> &TurnSource {
         self.capability.source()
+    }
+    pub fn is_delegated(&self) -> bool {
+        self.delegated
     }
     pub fn capability(&self) -> TurnCapability {
         self.capability.clone()
@@ -127,9 +133,7 @@ impl InternalAuthority for TurnAuthority {
         }
     }
     fn source(&self) -> MessageSource {
-        MessageSource::Agent {
-            source: self.source.session.clone(),
-        }
+        MessageSource::agent(self.source.session.clone())
     }
 }
 
@@ -162,6 +166,9 @@ impl TurnCapability {
     }
     pub fn agent_snapshot(&self, target: &AgentRef) -> Result<AgentInfo, Fault> {
         self.host()?.agent_info(&self.caller()?, target)
+    }
+    pub fn agent_infos(&self) -> Result<Vec<AgentInfo>, Fault> {
+        self.host()?.agent_infos(&self.caller()?)
     }
     pub fn agent_summary(&self, target: &AgentRef) -> Result<crate::AgentSummary, Fault> {
         self.host()?.agent_summary(&self.caller()?, target)

@@ -20,20 +20,136 @@ impl QueuedInput {
             order: self.order,
         }
     }
+    pub(super) fn record(&self) -> QueuedInputRecord {
+        QueuedInputRecord {
+            input: self.message.clone(),
+            source: self.source.clone(),
+            queue: self.queue,
+            order: self.order,
+            received_at: Some(self.received_at),
+        }
+    }
 }
+
+/// Reusable two-lane FIFO queue (next-step steer + next-turn follow-up).
+/// `SessionState` instantiates two independent instances: `user_inputs` for
+/// user-origin messages and `agent_inputs` for agent-origin messages.
+#[derive(Default)]
+pub(super) struct InputLanes {
+    next_step: VecDeque<QueuedInput>,
+    next_turn: VecDeque<QueuedInput>,
+    next_step_order: u64,
+    next_turn_order: u64,
+}
+impl InputLanes {
+    pub(super) fn alloc_order(&mut self, queue: InputQueue) -> Result<u64, Fault> {
+        let next_order = match queue {
+            InputQueue::NextStep => &mut self.next_step_order,
+            InputQueue::NextTurn => &mut self.next_turn_order,
+        };
+        let order = *next_order;
+        *next_order = order.checked_add(1).ok_or_else(|| {
+            Fault::new(
+                FaultKind::SessionInternalUnexpected,
+                "queue order exhausted",
+            )
+        })?;
+        Ok(order)
+    }
+    pub(super) fn push(&mut self, entry: QueuedInput) {
+        match entry.queue {
+            InputQueue::NextStep => self.next_step.push_back(entry),
+            InputQueue::NextTurn => self.next_turn.push_back(entry),
+        }
+    }
+    pub(super) fn find(&self, message_id: &MessageId) -> Option<(InputQueue, usize)> {
+        self.next_step
+            .iter()
+            .position(|input| &input.message.message_id == message_id)
+            .map(|index| (InputQueue::NextStep, index))
+            .or_else(|| {
+                self.next_turn
+                    .iter()
+                    .position(|input| &input.message.message_id == message_id)
+                    .map(|index| (InputQueue::NextTurn, index))
+            })
+    }
+    pub(super) fn remove_at(&mut self, queue: InputQueue, index: usize) -> Option<QueuedInput> {
+        match queue {
+            InputQueue::NextStep => self.next_step.remove(index),
+            InputQueue::NextTurn => self.next_turn.remove(index),
+        }
+    }
+    pub(super) fn drain_next_step(&mut self) -> Vec<QueuedInput> {
+        self.next_step.drain(..).collect()
+    }
+    pub(super) fn pop_next_turn(&mut self) -> Option<QueuedInput> {
+        self.next_turn.pop_front()
+    }
+    pub(super) fn drain_next_turn_all(&mut self) -> Vec<QueuedInput> {
+        self.next_turn.drain(..).collect()
+    }
+    pub(super) fn drain_all(&mut self) -> Vec<QueuedInput> {
+        let mut entries = self.next_step.drain(..).collect::<Vec<_>>();
+        entries.extend(self.next_turn.drain(..));
+        entries
+    }
+    pub(super) fn is_empty(&self) -> bool {
+        self.next_step.is_empty() && self.next_turn.is_empty()
+    }
+    pub(super) fn has_next_step(&self) -> bool {
+        !self.next_step.is_empty()
+    }
+    pub(super) fn next_step_len(&self) -> usize {
+        self.next_step.len()
+    }
+    pub(super) fn next_turn_len(&self) -> usize {
+        self.next_turn.len()
+    }
+    pub(super) fn next_step_summaries(&self) -> Vec<InputSummary> {
+        self.next_step.iter().map(QueuedInput::summary).collect()
+    }
+    pub(super) fn next_turn_summaries(&self) -> Vec<InputSummary> {
+        self.next_turn.iter().map(QueuedInput::summary).collect()
+    }
+    pub(super) fn next_step_records(&self) -> Vec<QueuedInputRecord> {
+        self.next_step.iter().map(QueuedInput::record).collect()
+    }
+    pub(super) fn next_turn_records(&self) -> Vec<QueuedInputRecord> {
+        self.next_turn.iter().map(QueuedInput::record).collect()
+    }
+    #[cfg(test)]
+    pub(super) fn next_step(&self) -> &VecDeque<QueuedInput> {
+        &self.next_step
+    }
+    #[cfg(test)]
+    pub(super) fn next_turn(&self) -> &VecDeque<QueuedInput> {
+        &self.next_turn
+    }
+}
+
 impl SessionController {
+    #[cfg(test)]
     pub(crate) fn send(
         self: &Arc<Self>,
         caller: &CallerContext,
         message: MessageInput,
     ) -> Result<MessageAccepted, Fault> {
+        self.send_with_source(caller, message, caller.source())
+    }
+    pub(crate) fn send_with_source(
+        self: &Arc<Self>,
+        caller: &CallerContext,
+        message: MessageInput,
+        source: MessageSource,
+    ) -> Result<MessageAccepted, Fault> {
         self.ensure_executor()?;
         self.access.ensure_execution_owned()?;
         let runtime = UserInput::text(&message.text)
             .map_err(|_| Fault::new(FaultKind::SessionInputInvalid, "input must not be empty"))?;
-        let (receipt, record) = self.access.accept_business(caller, || {
-            self.accept_message(message, runtime, caller.source())
-        })?;
+        let (receipt, record) = self
+            .access
+            .accept_business(caller, || self.accept_message(message, runtime, source))?;
         record.emit();
         self.wake();
         Ok(receipt)
@@ -102,17 +218,8 @@ impl SessionController {
         } else {
             message.mode.requested_queue()
         };
-        let next_order = match queue {
-            InputQueue::NextStep => &mut state.next_step_order,
-            InputQueue::NextTurn => &mut state.next_turn_order,
-        };
-        let order = *next_order;
-        *next_order = order.checked_add(1).ok_or_else(|| {
-            Fault::new(
-                FaultKind::SessionInternalUnexpected,
-                "queue order exhausted",
-            )
-        })?;
+        let channel = source.channel();
+        let order = state.lanes_mut(channel).alloc_order(queue)?;
         let received_at = Timestamp::now();
         state.info.last_activity_at = state.info.last_activity_at.max(received_at);
         if !state.preview_needs_history
@@ -140,10 +247,7 @@ impl SessionController {
             order,
             binding: MessageBinding::Queued,
         });
-        match queue {
-            InputQueue::NextStep => state.next_step.push_back(entry),
-            InputQueue::NextTurn => state.next_turn.push_back(entry),
-        }
+        state.lanes_mut(channel).push(entry);
         // Register the metadata owner before an accepted input can be cleared
         // by shutdown; acceptance and its timestamp leave no quiescent gap.
         self.checkpoint_activity_locked(state);
@@ -187,7 +291,7 @@ impl SessionController {
                 let state = self.state.lock().expect("Session mutex poisoned");
                 Self::open(&state)?;
                 if self.schedulable(&state)
-                    && !state.next_step.is_empty()
+                    && state.has_any_next_step()
                     && state.active.as_ref().is_some_and(|active| {
                         active.info.id == capability.source().turn.turn_id
                             && active.info.state != TurnState::Cancelling
@@ -202,8 +306,10 @@ impl SessionController {
 }
 
 pub(super) fn mark_message(state: &mut SessionState, input: &QueuedInput, binding: MessageBinding) {
+    let channel = input.source.channel();
     if let Some(record) = state.messages.iter_mut().find(|record| {
-        record.input.message_id == input.message.message_id
+        record.source.channel() == channel
+            && record.input.message_id == input.message.message_id
             && record.queue == input.queue
             && record.order == input.order
     }) {
@@ -221,8 +327,8 @@ pub(super) fn mark_message(state: &mut SessionState, input: &QueuedInput, bindin
     }
 }
 pub(super) fn clear_inbox(state: &mut SessionState) -> Vec<MessageId> {
-    let mut entries = state.next_step.drain(..).collect::<Vec<_>>();
-    entries.extend(state.next_turn.drain(..));
+    let mut entries = state.user_inputs.drain_all();
+    entries.extend(state.agent_inputs.drain_all());
     let ids = entries
         .iter()
         .map(|input| input.message.message_id.clone())
@@ -237,20 +343,13 @@ pub(super) fn take_batch(
     new_turn: bool,
     turn_id: &TurnId,
 ) -> Vec<QueuedInput> {
-    let mut batch = state.next_step.drain(..).collect::<Vec<_>>();
-    if new_turn && let Some(input) = state.next_turn.pop_front() {
-        let is_agent = matches!(input.source, MessageSource::Agent { .. });
-        batch.push(input);
-        if is_agent {
-            while state
-                .next_turn
-                .front()
-                .is_some_and(|next| matches!(next.source, MessageSource::Agent { .. }))
-            {
-                if let Some(next) = state.next_turn.pop_front() {
-                    batch.push(next);
-                }
-            }
+    let mut batch = state.user_inputs.drain_next_step();
+    batch.extend(state.agent_inputs.drain_next_step());
+    if new_turn {
+        if let Some(input) = state.user_inputs.pop_next_turn() {
+            batch.push(input);
+        } else if batch.is_empty() {
+            batch.extend(state.agent_inputs.drain_next_turn_all());
         }
     }
     for input in &batch {
@@ -284,7 +383,7 @@ impl SessionController {
     ) -> Vec<Record> {
         let bindings = batch
             .iter()
-            .map(|input| (input.queue, input.order))
+            .map(|input| (input.source.channel(), input.queue, input.order))
             .collect::<Vec<_>>();
         let active = state.active.as_ref().expect("owned Turn");
         let turn_id = active.info.id.clone();
@@ -294,6 +393,7 @@ impl SessionController {
             state.active.as_mut().expect("owned Turn").info.persistence = PersistenceState::Pending;
         }
         for (index, input) in batch.into_iter().enumerate() {
+            let channel = input.source.channel();
             let message_id = input.message.message_id.clone();
             let user = minicore_host_runtime::UserHistory {
                 loop_id,
@@ -330,11 +430,11 @@ impl SessionController {
                 .expect("loaded history")
                 .push(record.clone());
             state.tree.push(&record.entry).expect("accepted input");
-            if let Some(message) = state
-                .messages
-                .iter_mut()
-                .find(|message| message.queue == input.queue && message.order == input.order)
-            {
+            if let Some(message) = state.messages.iter_mut().find(|message| {
+                message.source.channel() == channel
+                    && message.queue == input.queue
+                    && message.order == input.order
+            }) {
                 message.history_position = Some(position);
             }
             state
@@ -348,11 +448,12 @@ impl SessionController {
         let active = state.active.as_ref().expect("owned Turn");
         bindings
             .iter()
-            .filter_map(|(queue, order)| {
-                state
-                    .messages
-                    .iter()
-                    .find(|message| &message.queue == queue && &message.order == order)
+            .filter_map(|(channel, queue, order)| {
+                state.messages.iter().find(|message| {
+                    message.source.channel() == *channel
+                        && &message.queue == queue
+                        && &message.order == order
+                })
             })
             .map(|message| self.observe_message(state, message, Some(&active.info)))
             .collect()

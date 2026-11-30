@@ -277,20 +277,16 @@ impl SessionController {
         self.access.read(caller, || {
             self.ensure_visible()?;
             let state = self.state.lock().expect("Session mutex poisoned");
-            let entry = |queued: &QueuedInput| QueuedInputRecord {
-                input: queued.message.clone(),
-                source: queued.source.clone(),
-                queue: queued.queue,
-                order: queued.order,
-            };
             Ok(InputList {
                 host_id: self.host_id.clone(),
                 host_incarnation: self.incarnation.clone(),
                 agent_id: self.agent_id.clone(),
                 session_id: self.id.clone(),
                 controller_revision: state.controller_revision,
-                next_step: state.next_step.iter().map(entry).collect(),
-                next_turn: state.next_turn.iter().map(entry).collect(),
+                next_step: state.user_inputs.next_step_records(),
+                next_turn: state.user_inputs.next_turn_records(),
+                agent_next_step: state.agent_inputs.next_step_records(),
+                agent_next_turn: state.agent_inputs.next_turn_records(),
             })
         })
     }

@@ -62,7 +62,7 @@ impl SessionController {
         if state.driver_running
             || state.preparing
             || !self.schedulable(&state)
-            || (state.next_step.is_empty() && state.next_turn.is_empty())
+            || !state.has_any_input()
         {
             return;
         }
@@ -91,7 +91,7 @@ impl SessionController {
                 if !self.schedulable(&state)
                     || state.preparing
                     || state.active.is_some()
-                    || (state.next_step.is_empty() && state.next_turn.is_empty())
+                    || !state.has_any_input()
                 {
                     let previous = state.lifecycle;
                     Self::finish_memory_close(&mut state);
@@ -646,7 +646,7 @@ impl SessionController {
                     let mut state = self.state.lock().expect("Session mutex poisoned");
                     if self.stop_turn_locked(&mut state, turn_id, options.deadline) {
                         (false, Vec::new())
-                    } else if self.schedulable(&state) && !state.next_step.is_empty() {
+                    } else if self.schedulable(&state) && state.has_any_next_step() {
                         let batch = take_batch(&mut state, false, turn_id);
                         let records = self.accept_bound_inputs(&mut state, batch);
                         self.publish(&mut state);
@@ -781,7 +781,7 @@ impl SessionController {
                 .active
                 .as_ref()
                 .is_none_or(|a| &a.info.id != turn_id || a.info.state != TurnState::Running)
-            || state.next_step.is_empty()
+            || !state.has_any_next_step()
         {
             return false;
         }

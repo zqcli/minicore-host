@@ -1,7 +1,7 @@
 # Host Configuration & Tool Approval Guide
 
 > - **Purpose**: Operator and user reference for the Host JSON configuration directory, `default_model` fallback, instruction layers, explicit reload, and built-in tool approval.
-> - **Baseline**: `0.13.10` · **Updated**: `2026-11-30`
+> - **Baseline**: `0.13.11` · **Updated**: `2026-11-30`
 > - **Update when**: Changing `host.json`/`agents/*.json`/`roles/*.json` schemas, CLI startup flags, fallback rules, or tool approval policies. Keep protocol semantics in `SPEC.md`.
 
 ## Table of Contents
@@ -237,16 +237,40 @@ and [example-config/roles/coding.json](../example-config/roles/coding.json).
 - Dynamic Agents (e.g. TUI `/agent-new <name>`) omit `configuration_source` and
   stay independent of directory declarations.
 
-## Three instruction layers
+## Three instruction layers & prompt assembly
 
 Instruction fields live on `host.json`, Role JSON and Agent JSON using either
 inline `instructions` or `instructions_file` (relative UTF-8 `.md` inside the
 config directory, never both; JSON `null` is invalid).
 
-Nonempty layers become separate System messages in order:
-**Host → Role → Agent → Workspace → (owner-bound IDs when `agent` tool enabled) → History/Input**.
-Compaction requests omit the owner-bound ID block. Session creation copies Role
-and Agent instructions once; active Turns freeze their snapshot.
+Prompt assembly builds System messages in order:
+1. **Host** (`host.json` instructions, omitted when empty).
+2. **Role + Agent** (`Role.instructions` and `Agent.instructions` concatenated
+   with `\n\n` into a single System message; when `agent(create)` supplies
+   `settings.instructions`, it appends after the target Agent's instructions
+   rather than overwriting them).
+3. **Workspace** (`Workspace directory: <path>`, plus bounded workspace root
+   `AGENTS.md` up to `32 KiB` with canonical containment check on **top-level
+   non-delegated Sessions only**; delegated subagents omit `AGENTS.md`).
+4. **Live session & collaboration context** (only when the built-in `agent` tool
+   is selected; omitted for compaction):
+   - Top-level Sessions receive `available_models` and `available_agents`
+     (`agent` selector = file `key` or dynamic `agent_id`, plus `role`,
+     `description`, `default_model`, `tools`, `self`).
+   - Ordinary subagents (`allow_delegation: false`) omit `available_models` /
+     `available_agents` and receive per-request live `delegation` context
+     (`self`, `parent`, `team` with read-only `agent_id`/`session_id`) plus
+     concise subagent collaboration & final-handoff rules.
+   - Sub-leaders (`allow_delegation: true`) receive both live `delegation` and
+     `available_models` / `available_agents`.
+
+Session creation copies Role and Agent instructions once; active Turns freeze
+the instruction snapshot while refreshing live `delegation.team` on each step.
+Delegated `create` calls assign a scope-unique `member` handle (isolated per
+root Session and reusable after settlement), which is used directly across
+`send` (`parent` / `member` / `children`), `inspect` (`parent` / `member` /
+`children`), `wait(members)`, and `control({ member })` alongside explicit
+ID-based targets.
 
 ## Explicit reload
 

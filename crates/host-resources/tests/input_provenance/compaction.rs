@@ -35,7 +35,7 @@ async fn peer_history(
     host: &Arc<Host>,
     caller: &CallerContext,
     target: &SessionRef,
-) -> (SessionRef, MessageId, MessageId, String, Value) {
+) -> (MessageSource, MessageId, MessageId, String, Value) {
     let parent = create(host, caller, "SOURCE", false, true).await;
     let original = send(
         host,
@@ -80,17 +80,25 @@ async fn peer_history(
     settled(host, caller, &parent, 1).await;
     let receipt = tool_result(host, caller, &parent, "peer-to-summary");
     let id: MessageId = serde_json::from_value(receipt["message_id"].clone()).unwrap();
+    let peer_record = host.message(caller, target, &id).unwrap();
+    assert!(matches!(
+        &peer_record.source,
+        MessageSource::Agent {
+            source,
+            relation: Some(AgentMessageRelation::External),
+            message_kind: Some(AgentMessageKind::Message),
+            ..
+        } if source == &parent
+    ));
     let peer_http = peer_http.unwrap();
     assert_input(
         &peer_http["messages"][4],
         &id,
-        MessageSource::Agent {
-            source: parent.clone(),
-        },
+        peer_record.source.clone(),
         Some(&original),
         &peer_text,
     );
-    (parent, original, id, peer_text, peer_http)
+    (peer_record.source, original, id, peer_text, peer_http)
 }
 
 #[tokio::test]
@@ -109,7 +117,7 @@ async fn manual_utility_and_uncovered_inputs_keep_provenance_and_persistent_mark
     let connection = host.connect().unwrap();
     let caller = connection.caller();
     let target = target(&host, &caller, true, false).await;
-    let (parent, original, peer_id, peer_text, peer_http) =
+    let (peer_source, original, peer_id, peer_text, peer_http) =
         peer_history(&mut fixture, &host, &caller, &target).await;
     let recent = send(
         &host,
@@ -139,9 +147,7 @@ async fn manual_utility_and_uncovered_inputs_keep_provenance_and_persistent_mark
     assert_input(
         &peer,
         &peer_id,
-        MessageSource::Agent {
-            source: parent.clone(),
-        },
+        peer_source.clone(),
         Some(&original),
         &peer_text,
     );
@@ -281,7 +287,7 @@ async fn automatic_utility_uses_peer_projection_and_protects_actual_fresh_input(
     let connection = host.connect().unwrap();
     let caller = connection.caller();
     let target = target(&host, &caller, false, true).await;
-    let (parent, original, peer_id, peer_text, peer_http) =
+    let (peer_source, original, peer_id, peer_text, peer_http) =
         peer_history(&mut fixture, &host, &caller, &target).await;
     let before = host.history(&caller, &target).unwrap();
     let fresh = send(
@@ -295,13 +301,7 @@ async fn automatic_utility_uses_peer_projection_and_protects_actual_fresh_input(
     let utility = fixture.next().await;
     let data = utility_data(&utility.body);
     let peer = utility_input(&data, &peer_id);
-    assert_input(
-        &peer,
-        &peer_id,
-        MessageSource::Agent { source: parent },
-        Some(&original),
-        &peer_text,
-    );
+    assert_input(&peer, &peer_id, peer_source, Some(&original), &peer_text);
     assert_eq!(peer, peer_http["messages"][4]);
     assert!(!data.to_string().contains(fresh.as_str()));
     assert!(!data.to_string().contains("automatic fresh input"));

@@ -31,7 +31,7 @@ pub(crate) struct AgentOwner {
     access: Arc<ConnectionRegistry>,
     resources: Mutex<Option<Arc<dyn ResourceResolver>>>,
     state: Mutex<AgentState>,
-    enabled: Arc<AtomicBool>,
+    pub(crate) enabled: Arc<AtomicBool>,
     store: Mutex<Option<AgentStore>>,
     changed: Arc<tokio::sync::Notify>,
     root_lease: Mutex<Option<Arc<dyn Send + Sync>>>,
@@ -62,6 +62,14 @@ struct AgentState {
     deleting: bool,
 }
 impl AgentOwner {
+    pub(crate) fn name_owned(&self) -> String {
+        self.state
+            .lock()
+            .expect("Agent mutex poisoned")
+            .info
+            .name
+            .clone()
+    }
     pub(crate) fn new(
         id: AgentId,
         host_id: HostId,

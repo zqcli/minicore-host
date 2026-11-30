@@ -198,8 +198,8 @@ impl SessionController {
             context,
             record,
             state.controller_revision,
-            state.next_step.len(),
-            state.next_turn.len(),
+            state.total_next_step_len(),
+            state.total_next_turn_len(),
             turn.is_some(),
         )
     }
@@ -390,7 +390,7 @@ impl SessionController {
             return false;
         }
         // The final input check and request admission are one atomic boundary.
-        if self.schedulable(&state) && !state.next_step.is_empty() {
+        if self.schedulable(&state) && state.has_any_next_step() {
             return false;
         }
         let active = state.active.as_mut().expect("owned Turn");
@@ -867,8 +867,10 @@ impl SessionController {
                     })
                     .into_iter()
                     .collect(),
-                next_step: state.next_step.iter().map(QueuedInput::summary).collect(),
-                next_turn: state.next_turn.iter().map(QueuedInput::summary).collect(),
+                next_step: state.user_inputs.next_step_summaries(),
+                next_turn: state.user_inputs.next_turn_summaries(),
+                agent_next_step: state.agent_inputs.next_step_summaries(),
+                agent_next_turn: state.agent_inputs.next_turn_summaries(),
                 preparing: state.preparing,
                 compaction: state
                     .compaction

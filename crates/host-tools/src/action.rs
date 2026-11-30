@@ -34,7 +34,21 @@ pub enum CreateAction {
         )]
         target: Option<HostTarget>,
         name: String,
+        /// Optional explicit scope handle when `text` starts delegated work;
+        /// defaults to `name` when omitted on `resource:agent`.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "present"
+        )]
+        member: Option<String>,
         mode: StorageMode,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "present"
+        )]
+        from_agent: Option<String>,
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
@@ -67,19 +81,28 @@ pub enum CreateAction {
         max_children: Option<NonZeroUsize>,
     },
     Session {
-        /// Omitted: the calling Agent.
+        /// Canonical blueprint selector (`key` or `agent_id` from `available_agents`).
+        /// Omitted (along with `target`): the calling Agent.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "present"
+        )]
+        agent: Option<String>,
+        /// Explicit ID target (`{ host_id, agent_id }`), mutually exclusive with `agent`.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
             deserialize_with = "present"
         )]
         target: Option<AgentRef>,
+        /// Required unique scope handle when `text` starts a delegated child Session.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
             deserialize_with = "present"
         )]
-        name: Option<String>,
+        member: Option<String>,
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
@@ -117,6 +140,10 @@ pub enum CreateAction {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SendTarget {
     Parent,
+    Member {
+        member: String,
+    },
+    Children,
     AgentDefault {
         host_id: HostId,
         agent_id: AgentId,
@@ -136,6 +163,13 @@ pub struct SendAction {
     pub mode: MessageMode,
     #[serde(default)]
     pub delegate: bool,
+    /// Scope member handle when enrolling a new `Session` via `delegate:true`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub member: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -186,6 +220,11 @@ impl DelegationGrant {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum InspectTarget {
+    Parent,
+    Member {
+        member: String,
+    },
+    Children,
     Agent {
         host_id: HostId,
         agent_id: AgentId,
@@ -214,7 +253,6 @@ pub enum InspectTarget {
         host_id: HostId,
         operation_id: OperationId,
     },
-    Children,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -273,27 +311,80 @@ pub struct WaitAction {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "present"
     )]
+    pub members: Option<Vec<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
     pub targets: Option<Vec<SessionRef>>,
     #[serde(default)]
     pub mode: WaitMode,
+}
+
+/// Target selector for `control` operations: either a delegation-scope `member`
+/// handle or an explicit `{ agent_id, session_id }` pair.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum SessionSelector {
+    Member { member: String },
+    Session(SessionRef),
+}
+
+impl<'de> Deserialize<'de> for SessionSelector {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct MemberTarget {
+            member: String,
+        }
+        let map = serde_json::Map::<String, serde_json::Value>::deserialize(d)?;
+        if map.contains_key("member")
+            && !map.contains_key("agent_id")
+            && !map.contains_key("session_id")
+        {
+            let parsed: MemberTarget = serde_json::from_value(serde_json::Value::Object(map))
+                .map_err(|error| {
+                    serde::de::Error::custom(parse_error(error).message().to_owned())
+                })?;
+            Ok(Self::Member {
+                member: parsed.member,
+            })
+        } else {
+            let parsed: SessionRef = serde_json::from_value(serde_json::Value::Object(map))
+                .map_err(|error| {
+                    serde::de::Error::custom(parse_error(error).message().to_owned())
+                })?;
+            Ok(Self::Session(parsed))
+        }
+    }
+}
+
+impl SessionSelector {
+    pub fn validate(&self) -> Result<(), Fault> {
+        match self {
+            Self::Member { member } => validate_member(member),
+            Self::Session(_) => Ok(()),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ControlAction {
     CancelTurn {
-        target: SessionRef,
+        target: SessionSelector,
         turn_id: TurnId,
         #[serde(default)]
         keep_inbox: bool,
     },
     CancelSession {
-        target: SessionRef,
+        target: SessionSelector,
         #[serde(default)]
         keep_inbox: bool,
     },
     CloseSession {
-        target: SessionRef,
+        target: SessionSelector,
     },
     CloseScope {},
 }
@@ -348,33 +439,87 @@ impl AgentAction {
         match self {
             Self::Create(CreateAction::Agent {
                 name,
+                member,
+                from_agent,
+                from_agent_id,
                 settings,
                 text,
                 allow_delegation,
                 max_children,
                 ..
             }) => {
+                if from_agent.is_some() && from_agent_id.is_some() {
+                    return Err(invalid(
+                        "specify either from_agent or from_agent_id on create, not both",
+                    ));
+                }
+                if let Some(from_agent) = from_agent {
+                    validate_agent_selector(from_agent)?;
+                }
                 validate_create_grant(text.as_deref(), *allow_delegation, *max_children)?;
                 validate_name(name)?;
+                if let Some(task) = text.as_deref() {
+                    if task.trim().is_empty() {
+                        return Err(invalid("create task text must be nonblank when provided"));
+                    }
+                    let effective_member = member.as_deref().unwrap_or(name.as_str());
+                    validate_member(effective_member)?;
+                } else if member.is_some() {
+                    return Err(invalid("member on create requires nonblank text"));
+                }
                 validate_settings(settings.as_ref())
             }
             Self::Create(CreateAction::Session {
-                name,
+                agent,
+                target,
+                member,
                 settings,
                 text,
                 allow_delegation,
                 max_children,
                 ..
             }) => {
+                if agent.is_some() && target.is_some() {
+                    return Err(invalid(
+                        "specify either agent or target on create, not both",
+                    ));
+                }
+                if let Some(agent) = agent {
+                    validate_agent_selector(agent)?;
+                }
                 validate_create_grant(text.as_deref(), *allow_delegation, *max_children)?;
-                if let Some(name) = name {
-                    validate_name(name)?;
+                if let Some(task) = text.as_deref() {
+                    if task.trim().is_empty() {
+                        return Err(invalid("create task text must be nonblank when provided"));
+                    }
+                    let Some(member) = member.as_deref() else {
+                        return Err(invalid(
+                            "delegated session create with text requires a unique member handle",
+                        ));
+                    };
+                    validate_member(member)?;
+                } else if member.is_some() {
+                    return Err(invalid("member on create requires nonblank text"));
                 }
                 validate_settings(settings.as_ref())
             }
             Self::Send(request) => {
+                if let SendTarget::Member { member } = &request.target {
+                    validate_member(member)?;
+                }
+                if let Some(member) = &request.member {
+                    if !request.delegate {
+                        return Err(invalid("member on send requires delegate:true"));
+                    }
+                    validate_member(member)?;
+                }
                 if request.delegate && !matches!(request.target, SendTarget::Session { .. }) {
                     return Err(invalid("delegate:true requires an explicit Session target"));
+                }
+                if request.in_reply_to.is_some() && matches!(request.target, SendTarget::Children) {
+                    return Err(invalid(
+                        "in_reply_to cannot be used with kind:children broadcast",
+                    ));
                 }
                 if request.allow_delegation.is_some() && !request.delegate {
                     return Err(invalid("allow_delegation on send requires delegate:true"));
@@ -383,11 +528,27 @@ impl AgentAction {
             }
             Self::Inspect(request) => request.validate(),
             Self::Wait(request) => {
+                if request.members.is_some() && request.targets.is_some() {
+                    return Err(invalid(
+                        "specify either members or targets on wait, not both",
+                    ));
+                }
+                if let Some(members) = &request.members {
+                    if members.is_empty() {
+                        return Err(invalid("wait members must not be empty when provided"));
+                    }
+                    for member in members {
+                        validate_member(member)?;
+                    }
+                }
                 if request.targets.as_ref().is_some_and(Vec::is_empty) {
                     return Err(invalid("wait targets must not be empty when provided"));
                 }
                 Ok(())
             }
+            Self::Control(ControlAction::CancelTurn { target, .. })
+            | Self::Control(ControlAction::CancelSession { target, .. })
+            | Self::Control(ControlAction::CloseSession { target }) => target.validate(),
             Self::Update(UpdateAction::Agent { changes, .. }) => changes.validate(),
             Self::Update(UpdateAction::Session { changes, .. }) => changes.validate(),
             _ => Ok(()),
@@ -476,19 +637,31 @@ fn parse_error(error: serde_json::Error) -> Fault {
 }
 impl InspectAction {
     pub fn validate(&self) -> Result<(), Fault> {
+        if let Some(InspectTarget::Member { member }) = &self.target {
+            validate_member(member)?;
+        }
         if self.include_config
             && !matches!(
                 self.target,
-                None | Some(InspectTarget::Agent { .. } | InspectTarget::Session { .. })
+                None | Some(
+                    InspectTarget::Agent { .. }
+                        | InspectTarget::Session { .. }
+                        | InspectTarget::Parent
+                        | InspectTarget::Member { .. }
+                )
             )
         {
-            return Err(invalid("include_config is only valid for Agent or Session"));
+            return Err(invalid(
+                "include_config is only valid for Agent, Session, Parent or Member",
+            ));
         }
         if self.include_output
             && !matches!(
                 self.target,
                 None | Some(
                     InspectTarget::Session { .. }
+                        | InspectTarget::Parent
+                        | InspectTarget::Member { .. }
                         | InspectTarget::Turn { .. }
                         | InspectTarget::Toolcall { .. }
                         | InspectTarget::Message { .. }
@@ -496,7 +669,7 @@ impl InspectAction {
             )
         {
             return Err(invalid(
-                "include_output requires Session, Turn, ToolCall or Message",
+                "include_output requires Session, Parent, Member, Turn, ToolCall or Message",
             ));
         }
         if let Some(range) = &self.output_range {
@@ -529,10 +702,17 @@ impl InspectAction {
         }
         if let Some(page) = &self.history_page {
             if !self.include_output
-                || !matches!(self.target, None | Some(InspectTarget::Session { .. }))
+                || !matches!(
+                    self.target,
+                    None | Some(
+                        InspectTarget::Session { .. }
+                            | InspectTarget::Parent
+                            | InspectTarget::Member { .. }
+                    )
+                )
             {
                 return Err(invalid(
-                    "history_page requires Session with include_output:true",
+                    "history_page requires Session, Parent or Member with include_output:true",
                 ));
             }
             page.validate()
@@ -555,6 +735,38 @@ fn validate_settings(settings: Option<&AgentSettingsPatch>) -> Result<(), Fault>
 pub(crate) fn validate_name(value: &str) -> Result<(), Fault> {
     if value.trim().is_empty() || value.contains('\0') {
         return Err(invalid("name/title must be nonblank and contain no NUL"));
+    }
+    Ok(())
+}
+pub fn is_valid_member_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 60
+        && value
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+pub(crate) fn validate_member(value: &str) -> Result<(), Fault> {
+    if !is_valid_member_name(value) {
+        return Err(invalid(
+            "member must be 1..=60 ASCII characters matching ^[A-Za-z0-9][A-Za-z0-9._-]*$",
+        ));
+    }
+    Ok(())
+}
+pub(crate) fn validate_agent_selector(value: &str) -> Result<(), Fault> {
+    if value.is_empty()
+        || value.len() > 128
+        || value
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err(invalid(
+            "agent selector must be 1..=128 non-whitespace, non-control characters",
+        ));
     }
     Ok(())
 }

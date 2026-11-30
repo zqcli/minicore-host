@@ -362,7 +362,7 @@ async fn active_capability_outlives_external_connection_but_not_original_turn() 
     cap.send(SendMessage::new(message.clone(), target.clone()))
         .unwrap();
     assert!(
-        matches!(cap.message(&target, &message.message_id).unwrap().source, MessageSource::Agent { source } if source == parent)
+        matches!(cap.message(&target, &message.message_id).unwrap().source, MessageSource::Agent { source, .. } if source == parent)
     );
     let replacement = f.host.connect().unwrap();
     f.connection = replacement;
@@ -748,9 +748,11 @@ async fn busy_steer_delegation_transfers_all_inputs_that_actually_shared_the_tur
     let result = recv(&mut results).await;
     assert_eq!(result.inputs.len(), 1);
     assert_eq!(result.inputs[0].turn, child_binding.source().turn);
+    // User steer (`external`) drains before Agent steer (`task`) when both
+    // channels have pending next-step inputs at the same turn boundary.
     assert_eq!(
         result.inputs[0].message_ids,
-        vec![earlier.message_id, task.message_id, external.message_id]
+        vec![earlier.message_id, external.message_id, task.message_id]
     );
     let receipt = permit.notify(input(MessageMode::Steer)).await.unwrap();
     permit

@@ -56,6 +56,8 @@ pub struct AgentSummary {
     pub id: AgentId,
     pub host_id: HostId,
     pub name: String,
+    #[serde(default)]
+    pub role: String,
     pub mode: StorageMode,
     pub lifecycle: AgentLifecycle,
     pub config_revision: ConfigRevision,
@@ -90,6 +92,8 @@ pub struct SessionSummary {
     pub workspace: Option<WorkspaceRef>,
     pub model: ModelRef,
     pub reasoning: ReasoningPreference,
+    #[serde(default)]
+    pub role: String,
     pub id: SessionId,
     pub agent_id: AgentId,
     pub title: Option<String>,
@@ -109,6 +113,10 @@ pub struct SessionSummary {
     pub active_turn_id: Option<TurnId>,
     pub next_step: usize,
     pub next_turn: usize,
+    #[serde(default)]
+    pub agent_next_step: usize,
+    #[serde(default)]
+    pub agent_next_turn: usize,
     pub pending_interactions: usize,
     pub owned_work: Box<SessionOwnedWork>,
     pub block_reason: Option<BlockReason>,
