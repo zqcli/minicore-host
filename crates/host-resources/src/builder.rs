@@ -6,16 +6,18 @@ use crate::{
     workspaces::WorkspaceBindings,
 };
 use minicore_host_core::{
-    HostConfig, HostConfigurationFuture, HostConfigurationPreparer, OpenAiModelApi,
-    OpenAiWebSearch, PreparedHostConfiguration,
+    DIRECT_OUTBOUND, DollarValue, HeaderStringSource, HeaderValueSource, HostConfig,
+    HostConfigurationFuture, HostConfigurationPreparer, ModelHeaderEntry, OpenAiModelApi,
+    OpenAiModelSettings, OpenAiWebSearch, PreparedHostConfiguration, parse_dollar_value,
 };
 use minicore_host_protocol::{Fault, FaultKind};
 use minicore_host_provider::{
-    OpenAiChatConfig, OpenAiChatModel, OpenAiResponsesConfig, OpenAiResponsesModel, SecretApiKey,
+    CustomHeaders, DEFAULT_CONNECT_TIMEOUT, OpenAiChatConfig, OpenAiChatModel,
+    OpenAiResponsesConfig, OpenAiResponsesModel, OutboundConfig, OutboundTransport, SecretApiKey,
 };
 use minicore_host_runtime::model::{Model, ModelDescriptor};
 use minicore_host_tools::{ScopeManager, ToolRegistry};
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 
 /// The deployment's statically compiled registry. Keep one builder across
 /// reloads: agent-tool delegation scopes remain owned across public Turns.
@@ -105,6 +107,7 @@ impl HostResourceBuilder {
                 })?;
                 selected_specs.push(spec.clone());
             }
+            let mut outbound_cache: BTreeMap<String, OutboundTransport> = BTreeMap::new();
             let mut models = BTreeMap::new();
             for settings in &config.models {
                 let descriptor = ModelDescriptor::new(
@@ -129,6 +132,16 @@ impl HostResourceBuilder {
                     .ok_or_else(|| {
                         invalid(format!("model {} credential is missing", settings.model))
                     })?;
+                let outbound_name = config.effective_outbound(settings);
+                let outbound = match outbound_cache.get(outbound_name) {
+                    Some(transport) => transport.clone(),
+                    None => {
+                        let built = prepare_outbound(&config, outbound_name)?;
+                        outbound_cache.insert(outbound_name.to_owned(), built.clone());
+                        built
+                    }
+                };
+                let headers = prepare_model_headers(&config, settings)?;
                 let timeout = settings.request_timeout_ms.map(Duration::from_millis);
                 let model = match settings.api {
                     OpenAiModelApi::ChatCompletions => {
@@ -138,6 +151,8 @@ impl HostResourceBuilder {
                             descriptor,
                         );
                         connection.request_timeout = timeout;
+                        connection.outbound = Some(outbound);
+                        connection.headers = headers;
                         OpenAiChatModel::new(connection, key)
                             .map(|model| Arc::new(model) as Arc<dyn Model>)
                     }
@@ -154,6 +169,8 @@ impl HostResourceBuilder {
                         connection.web_search = settings
                             .web_search
                             .map(|mode| mode == OpenAiWebSearch::Live);
+                        connection.outbound = Some(outbound);
+                        connection.headers = headers;
                         OpenAiResponsesModel::new(connection, key)
                             .map(|model| Arc::new(model) as Arc<dyn Model>)
                     }
@@ -179,6 +196,158 @@ impl HostResourceBuilder {
         })
         .await
         .map_err(|_| invalid("resource preparation worker did not finish"))?
+    }
+}
+
+fn prepare_outbound(config: &HostConfig, name: &str) -> Result<OutboundTransport, Fault> {
+    if name == DIRECT_OUTBOUND {
+        return OutboundTransport::direct()
+            .map_err(|err| invalid(format!("outbound {DIRECT_OUTBOUND}: {err}")));
+    }
+    let settings = config.network.outbounds.get(name).ok_or_else(|| {
+        invalid(format!(
+            "outbound {name:?} is not defined in network.outbounds"
+        ))
+    })?;
+
+    let proxy = match config
+        .inline_model_keys
+        .outbound_proxy(name)
+        .or(settings.proxy.as_deref())
+    {
+        None => None,
+        Some(raw) => {
+            let resolved = resolve_dollar_field(raw, &format!("outbound {name} proxy"))?;
+            let trimmed = resolved.trim();
+            if trimmed.is_empty() {
+                return Err(invalid(format!("outbound {name}: proxy value is empty")));
+            }
+            Some(trimmed.to_owned())
+        }
+    };
+
+    let no_proxy = match settings.no_proxy.as_deref() {
+        None => None,
+        Some(raw) => {
+            let resolved = resolve_dollar_field(raw, &format!("outbound {name} no_proxy"))?;
+            if resolved.chars().any(char::is_control) {
+                return Err(invalid(format!(
+                    "outbound {name}: no_proxy contains control characters"
+                )));
+            }
+            let trimmed = resolved.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+    };
+
+    let ca_pem = match settings.ca_cert_file.as_deref() {
+        None => None,
+        Some(raw) => {
+            let resolved = resolve_dollar_field(raw, &format!("outbound {name} ca_cert_file"))?;
+            let trimmed = resolved.trim();
+            if trimmed.is_empty() || trimmed.contains('\0') || !Path::new(trimmed).is_absolute() {
+                return Err(invalid(format!(
+                    "outbound {name}: ca_cert_file must resolve to an absolute file path"
+                )));
+            }
+            let bytes = std::fs::read(trimmed).map_err(|err| {
+                invalid(format!(
+                    "outbound {name}: cannot read ca_cert_file {trimmed}: {err}"
+                ))
+            })?;
+            Some(bytes)
+        }
+    };
+
+    let connect_timeout = settings
+        .connect_timeout_ms
+        .map(Duration::from_millis)
+        .unwrap_or(DEFAULT_CONNECT_TIMEOUT);
+
+    OutboundTransport::new(OutboundConfig {
+        proxy,
+        no_proxy,
+        ca_pem,
+        connect_timeout,
+        system_certs: true,
+    })
+    .map_err(|err| invalid(format!("outbound {name}: {err}")))
+}
+
+fn prepare_model_headers(
+    config: &HostConfig,
+    settings: &OpenAiModelSettings,
+) -> Result<CustomHeaders, Fault> {
+    let mut headers = CustomHeaders::new();
+    for entry in &settings.headers {
+        match entry {
+            ModelHeaderEntry::Pair { name, value } => {
+                let resolved_name = match name {
+                    HeaderStringSource::Literal(lit) => lit.clone(),
+                    HeaderStringSource::Env(env) => std::env::var(env).map_err(|_| {
+                        invalid(format!(
+                            "model {}: header key environment variable {env} is unavailable",
+                            settings.model
+                        ))
+                    })?,
+                };
+                let (resolved_value, sensitive) =
+                    match value {
+                        HeaderValueSource::Inline(index) => {
+                            let lit = config.inline_model_keys.header_literal(*index).ok_or_else(
+                                || {
+                                    invalid(format!(
+                                        "model {}: inline header value is unavailable",
+                                        settings.model
+                                    ))
+                                },
+                            )?;
+                            (lit.to_owned(), false)
+                        }
+                        HeaderValueSource::Env(env) => {
+                            let val = std::env::var(env).map_err(|_| {
+                                invalid(format!(
+                                    "model {}: header environment variable {env} is unavailable",
+                                    settings.model
+                                ))
+                            })?;
+                            (val, true)
+                        }
+                    };
+                headers
+                    .insert(&resolved_name, &resolved_value, sensitive)
+                    .map_err(|err| invalid(format!("model {}: {err}", settings.model)))?;
+            }
+            ModelHeaderEntry::EnvLine { env } => {
+                let line = std::env::var(env).map_err(|_| {
+                    invalid(format!(
+                        "model {}: header environment variable {env} is unavailable",
+                        settings.model
+                    ))
+                })?;
+                let (raw_name, raw_val) = line.split_once(':').ok_or_else(|| {
+                    invalid(format!(
+                        "model {}: header environment variable {env} must use \"Name: Value\" format",
+                        settings.model
+                    ))
+                })?;
+                headers
+                    .insert(raw_name, raw_val, true)
+                    .map_err(|err| invalid(format!("model {}: {err}", settings.model)))?;
+            }
+        }
+    }
+    Ok(headers)
+}
+
+fn resolve_dollar_field(raw: &str, label: &str) -> Result<String, Fault> {
+    match parse_dollar_value(raw.trim()).map_err(|err| invalid(format!("{label}: {err}")))? {
+        DollarValue::Literal(lit) => Ok(lit.into_owned()),
+        DollarValue::Env(env) => std::env::var(env).map_err(|_| {
+            invalid(format!(
+                "{label}: environment variable {env} is unavailable"
+            ))
+        }),
     }
 }
 

@@ -9,15 +9,19 @@
 mod config;
 mod diagnostics;
 mod error;
+mod outbound;
 mod request;
 mod responses;
 mod sse;
 mod stream;
 
-pub use config::{OpenAiChatConfig, OpenAiResponsesConfig, ProviderConfigError, SecretApiKey};
+pub use config::{
+    CustomHeaders, OpenAiChatConfig, OpenAiResponsesConfig, ProviderConfigError, SecretApiKey,
+};
+pub use outbound::{DEFAULT_CONNECT_TIMEOUT, OutboundConfig, OutboundTransport};
 pub use responses::OpenAiResponsesModel;
 
-use std::{fmt, time::Instant};
+use std::{fmt, sync::Arc, time::Instant};
 
 use futures_util::{StreamExt, stream as futures_stream};
 use minicore_host_runtime::model::{
@@ -35,9 +39,12 @@ use tracing::Instrument;
 pub struct OpenAiChatModel {
     descriptor: ModelDescriptor,
     client: reqwest::Client,
+    outbound: OutboundTransport,
     endpoint: reqwest::Url,
     provider_model: String,
     authorization: HeaderValue,
+    custom_headers: CustomHeaders,
+    secrets: Arc<[String]>,
 }
 
 impl fmt::Debug for OpenAiChatModel {
@@ -60,28 +67,21 @@ impl OpenAiChatModel {
         allow_websocket: bool,
     ) -> Result<Self, ProviderConfigError> {
         let endpoint = config.validate(allow_websocket)?;
-        let authorization = key.into_authorization()?;
-        let mut client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            // reqwest's default policy can retry protocol NACKs. Disable it:
-            // only Runtime has the evidence and budgets to authorize retries.
-            .retry(reqwest::retry::never())
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .user_agent(concat!(
-                "minicore-host-provider/",
-                env!("CARGO_PKG_VERSION")
-            ));
-        if let Some(timeout) = config.request_timeout {
-            client = client.timeout(timeout);
-        }
-        let client = client
-            .build()
-            .map_err(|_| ProviderConfigError::ClientBuild)?;
+        let (authorization, raw_key) = key.into_authorization()?;
+        let outbound = match config.outbound {
+            Some(outbound) => outbound,
+            None => OutboundTransport::direct()?,
+        };
+        let client = outbound.build_http_client(config.request_timeout)?;
+        let secrets = config.headers.collect_secrets(raw_key);
         Ok(Self {
             descriptor: config.descriptor,
             provider_model: config.provider_model,
             endpoint,
             authorization,
+            custom_headers: config.headers,
+            secrets,
+            outbound,
             client,
         })
     }
@@ -106,12 +106,7 @@ impl OpenAiChatModel {
         let body = request::encode(&self.provider_model, &self.descriptor, &request)?;
         let response = self.send(body, &context, diagnostic).await?;
         let deadline = TokioInstant::from_std(context.deadline);
-        let state = stream::State::new(
-            response,
-            context.cancellation,
-            deadline,
-            &self.authorization,
-        );
+        let state = stream::State::new(response, context.cancellation, deadline, &self.secrets);
         // Initial explicit SSE rejections must reach start(), before Runtime
         // consumes a model event. Never retry a partially observed generation.
         let (first, state) = stream::next(state)
@@ -132,12 +127,16 @@ impl OpenAiChatModel {
         context: &ModelCallContext,
         diagnostic: &mut diagnostics::Request,
     ) -> Result<reqwest::Response, ModelError> {
-        let http_request = self
+        let mut builder = self
             .client
             .post(self.endpoint.clone())
             .header(AUTHORIZATION, self.authorization.clone())
             .header(ACCEPT, "text/event-stream")
-            .header(CONTENT_TYPE, "application/json")
+            .header(CONTENT_TYPE, "application/json");
+        for (name, value) in self.custom_headers.iter() {
+            builder = builder.header(name.clone(), value.clone());
+        }
+        let http_request = builder
             .body(body)
             .build()
             .map_err(|_| error::local(ModelErrorKind::InvalidRequest))?;
@@ -150,7 +149,7 @@ impl OpenAiChatModel {
         };
         diagnostic.response(response.status().as_u16());
         if !response.status().is_success() {
-            return Err(error::http(response, context, deadline, &self.authorization).await);
+            return Err(error::http(response, context, deadline, &self.secrets).await);
         }
         let is_sse = response
             .headers()
@@ -159,7 +158,7 @@ impl OpenAiChatModel {
             .and_then(|value| value.split(';').next())
             .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/event-stream"));
         if !is_sse {
-            return Err(error::ResponseContext::new(&response, &self.authorization)
+            return Err(error::ResponseContext::new(&response, &self.secrets)
                 .attach(error::unknown(ModelErrorKind::InvalidProviderResponse)));
         }
         Ok(response)

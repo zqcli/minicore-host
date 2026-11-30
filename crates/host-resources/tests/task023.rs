@@ -84,11 +84,14 @@ fn config(endpoint: &str) -> HostConfig {
             request_timeout_ms: None,
             stream: None,
             web_search: None,
+            outbound: None,
+            headers: Vec::new(),
         }],
         tools: vec![],
         network: NetworkSettings {
             listen: None,
             access_key_env: Some("TASK023_HOST_KEY".into()),
+            ..NetworkSettings::default()
         },
         logging: LogSettings::default(),
     }

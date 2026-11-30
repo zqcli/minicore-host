@@ -77,11 +77,14 @@ pub(crate) fn config(endpoint: &str) -> HostConfig {
             request_timeout_ms: None,
             stream: None,
             web_search: None,
+            outbound: None,
+            headers: Vec::new(),
         }],
         tools: selection(&["read", "write", "edit", "bash"]),
         network: NetworkSettings {
             listen: None,
             access_key_env: None,
+            ..NetworkSettings::default()
         },
         logging: LogSettings::default(),
     }

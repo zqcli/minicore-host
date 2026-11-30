@@ -1,10 +1,31 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.13.9` · **Updated**: `2026-11-29`
+> - **Baseline**: `0.13.10` · **Updated**: `2026-11-30`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
+
+## 0.13.10 — 2026-11-30
+
+- Load OS system root certificates (`rustls-native-certs`) merged with bundled
+  `webpki-roots` across model HTTP/SSE, Responses WebSocket (`wss`), and
+  `load_tls_client_config`, with optional per-outbound `ca_cert_file` PEM bundles.
+- Add named outbound transport profiles (`network.outbounds.<name>`,
+  `network.default_outbound`, and per-provider `outbound` with built-in reserved
+  `"direct"`), supporting explicit `http://`, `https://`, `socks5://` and
+  `socks5h://` proxies, `no_proxy` bypass lists, `connect_timeout_ms`, and
+  `"$ENV_VAR"` indirection across both HTTP/SSE and Responses WSS while ignoring
+  ambient process proxy environment variables.
+- Support optional custom model request `headers` on `providers.<key>` and
+  `models[]` in both Map (`{"Key": "$ENV"}`) and key-omitted List
+  (`["Key: Value", "$RAW_HEADER_ENV"]`) forms, merging provider then model
+  headers with case-insensitive overwrite on matching names, append on distinct
+  names, framing-header protection, and sensitive value redaction.
+- Exclude all `"$ENV_VAR"` names referenced by `network.outbounds` and `headers`
+  from local `bash` tool subprocess environments (`ToolEnvironmentExclusions`),
+  keeping local tools direct while `agent` subagent model turns naturally follow
+  each child Session's configured model provider outbound.
 
 ## 0.13.9 — 2026-11-29
 

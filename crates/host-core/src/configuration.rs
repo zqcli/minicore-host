@@ -13,8 +13,10 @@ use std::{
 };
 
 pub use minicore_host_config::{
-    HostConfig, HostConfigSnapshot, LogLevel, LogOutput, LogSettings, ModelDescription,
-    NetworkSettings, OpenAiModelApi, OpenAiModelSettings, OpenAiWebSearch, ResponsesStream,
+    DIRECT_OUTBOUND, DollarValue, HeaderStringSource, HeaderValueSource, HeadersConfig, HostConfig,
+    HostConfigSnapshot, LogLevel, LogOutput, LogSettings, ModelDescription, ModelHeaderEntry,
+    NetworkSettings, OpenAiModelApi, OpenAiModelSettings, OpenAiWebSearch, OutboundSettings,
+    ResponsesStream, is_valid_env_identifier, parse_dollar_value,
 };
 
 impl From<crate::HostSettings> for HostConfig {
@@ -117,14 +119,7 @@ impl ToolEnvironmentExclusions {
     }
     pub(crate) fn include(&self, config: &HostConfig) {
         let mut names = self.0.lock().expect("tool environment mutex poisoned");
-        names.extend(
-            config
-                .models
-                .iter()
-                .filter(|model| !model.api_key_env.is_empty())
-                .map(|model| model.api_key_env.clone()),
-        );
-        names.extend(config.network.access_key_env.iter().cloned());
+        names.extend(config.credential_environment_names());
     }
     /// Snapshot at child-launch filtering time. The lock is released before
     /// command construction or spawn; already-started children are unaffected.

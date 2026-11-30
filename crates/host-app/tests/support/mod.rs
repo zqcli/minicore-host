@@ -39,6 +39,8 @@ pub fn config(endpoint: Option<String>, network: bool) -> HostConfig {
             request_timeout_ms: Some(20_000),
             stream: None,
             web_search: None,
+            outbound: None,
+            headers: Vec::new(),
         });
     }
     if network {

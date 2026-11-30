@@ -46,12 +46,12 @@ impl State {
         response: reqwest::Response,
         cancellation: CancellationToken,
         deadline: Instant,
-        authorization: &reqwest::header::HeaderValue,
+        secrets: &std::sync::Arc<[String]>,
     ) -> Self {
         // Retain response metadata before bytes_stream consumes the response.
         // An explicit first-frame rejection uses the same header lower bound
         // as an HTTP error. Runtime alone decides whether/how long to retry.
-        let error_context = error::ResponseContext::new(&response, authorization);
+        let error_context = error::ResponseContext::new(&response, secrets);
         Self {
             frames: Frames::new(Box::pin(response.bytes_stream())),
             error_context,

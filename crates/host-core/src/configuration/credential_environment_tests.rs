@@ -33,11 +33,14 @@ fn config(models: &[&str], network: Option<&str>) -> HostConfig {
                 request_timeout_ms: None,
                 stream: None,
                 web_search: None,
+                outbound: None,
+                headers: Vec::new(),
             })
             .collect(),
         network: NetworkSettings {
             listen: None,
             access_key_env: network.map(str::to_owned),
+            ..NetworkSettings::default()
         },
         ..HostConfig::default()
     }

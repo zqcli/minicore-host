@@ -15,10 +15,12 @@ mod control;
 mod diagnostics;
 pub use collaboration::*;
 pub use configuration::{
-    HostConfig, HostConfigSnapshot, HostConfigurationFuture, HostConfigurationPreparer,
-    HostReloadResult, LogLevel, LogOutput, LogSettings, ModelDescription, NetworkSettings,
-    OpenAiModelApi, OpenAiModelSettings, OpenAiWebSearch, PreparedHostConfiguration,
-    ResponsesStream, RestartField, ToolEnvironmentExclusions,
+    DIRECT_OUTBOUND, DollarValue, HeaderStringSource, HeaderValueSource, HeadersConfig, HostConfig,
+    HostConfigSnapshot, HostConfigurationFuture, HostConfigurationPreparer, HostReloadResult,
+    LogLevel, LogOutput, LogSettings, ModelDescription, ModelHeaderEntry, NetworkSettings,
+    OpenAiModelApi, OpenAiModelSettings, OpenAiWebSearch, OutboundSettings,
+    PreparedHostConfiguration, ResponsesStream, RestartField, ToolEnvironmentExclusions,
+    is_valid_env_identifier, parse_dollar_value,
 };
 pub use context::*;
 mod host;

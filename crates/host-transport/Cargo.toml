@@ -18,8 +18,10 @@ serde_json.workspace = true
 tokio = { workspace = true, default-features = true, features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net"] }
 
 futures-util = { workspace = true, features = ["sink"] }
+rustls-native-certs.workspace = true
 tokio-rustls = { workspace = true, features = ["ring", "tls12"] }
 tokio-tungstenite = { workspace = true, features = ["handshake"] }
+webpki-roots.workspace = true
 
 [dev-dependencies]
 tracing-core = { workspace = true, features = ["std"] }

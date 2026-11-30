@@ -3,7 +3,10 @@
 //! source facts cross the model boundary. Raw responses and reqwest errors are
 //! never copied into diagnostics; diagnostic events do not record message text.
 
-use std::time::{Duration, Instant, SystemTime};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant, SystemTime},
+};
 
 use futures_util::StreamExt;
 use minicore_host_runtime::{
@@ -14,49 +17,40 @@ use minicore_host_runtime::{
 use serde_json::Value;
 use tokio::time::Instant as TokioInstant;
 
-/// Response facts and the credential bound to this exact attempt. This remains
+/// Response facts and the credentials bound to this exact attempt. This remains
 /// provider-private and is never serialized or exposed by Debug.
 pub(crate) struct ResponseContext {
     pub(crate) status: u16,
     pub(crate) retry_at: Option<Instant>,
     request_id: Option<String>,
-    authorization: reqwest::header::HeaderValue,
+    secrets: Arc<[String]>,
 }
 
 impl ResponseContext {
     #[cfg(test)]
     pub(crate) fn fixture(status: u16) -> Self {
-        let mut authorization: reqwest::header::HeaderValue = "Bearer fixture-key".parse().unwrap();
-        authorization.set_sensitive(true);
         Self {
             status,
             retry_at: None,
             request_id: None,
-            authorization,
+            secrets: Arc::from([String::from("fixture-key")]),
         }
     }
 
-    pub(crate) fn new(
-        response: &reqwest::Response,
-        authorization: &reqwest::header::HeaderValue,
-    ) -> Self {
-        Self::from_headers(
-            response.status().as_u16(),
-            response.headers(),
-            authorization,
-        )
+    pub(crate) fn new(response: &reqwest::Response, secrets: &Arc<[String]>) -> Self {
+        Self::from_headers(response.status().as_u16(), response.headers(), secrets)
     }
 
     pub(crate) fn from_headers(
         status: u16,
         headers: &reqwest::header::HeaderMap,
-        authorization: &reqwest::header::HeaderValue,
+        secrets: &Arc<[String]>,
     ) -> Self {
         let mut context = Self {
             status,
             retry_at: retry_after(headers),
             request_id: None,
-            authorization: authorization.clone(),
+            secrets: Arc::clone(secrets),
         };
         context.request_id = ["x-request-id", "request-id"]
             .into_iter()
@@ -69,17 +63,15 @@ impl ResponseContext {
         if value.trim().is_empty() {
             return None;
         }
-        // Redact before control escaping so a credential with punctuation is
-        // matched exactly. The sensitive header is the original Turn binding.
-        let credential = self
-            .authorization
-            .to_str()
-            .ok()
-            .and_then(|value| value.strip_prefix("Bearer "));
-        let value = match credential.filter(|value| !value.is_empty()) {
-            Some(credential) => value.replace(credential, "[REDACTED]"),
-            None => value.to_owned(),
-        };
+        // Redact before control escaping so credentials with punctuation are
+        // matched exactly, covering both the API key and secret custom headers.
+        let mut redacted = value.to_owned();
+        for secret in self.secrets.iter().filter(|secret| !secret.is_empty()) {
+            if redacted.contains(secret.as_str()) {
+                redacted = redacted.replace(secret.as_str(), "[REDACTED]");
+            }
+        }
+        let value = redacted;
         // DiagnosticSummary accepts LF/TAB but no other control characters.
         // Show those characters explicitly without dropping the useful message.
         let mut safe = String::with_capacity(value.len());
@@ -348,9 +340,9 @@ pub(crate) async fn http(
     response: reqwest::Response,
     context: &ModelCallContext,
     deadline: TokioInstant,
-    authorization: &reqwest::header::HeaderValue,
+    secrets: &Arc<[String]>,
 ) -> ModelError {
-    let source = ResponseContext::new(&response, authorization);
+    let source = ResponseContext::new(&response, secrets);
     let mut bytes = response.bytes_stream();
     let mut body = Vec::new();
     loop {

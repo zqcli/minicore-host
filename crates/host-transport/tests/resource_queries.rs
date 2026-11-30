@@ -185,12 +185,15 @@ impl Resources {
                     request_timeout_ms: None,
                     stream: None,
                     web_search: None,
+                    outbound: None,
+                    headers: Vec::new(),
                 })
                 .collect(),
             tools: selection(),
             network: NetworkSettings {
                 listen: None,
                 access_key_env: Some("TASK027_HOST_KEY".into()),
+                ..NetworkSettings::default()
             },
             logging: LogSettings::default(),
         };

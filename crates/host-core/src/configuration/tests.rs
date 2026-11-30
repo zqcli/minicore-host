@@ -27,6 +27,7 @@ pub(super) fn config(name: &str) -> HostConfig {
         network: NetworkSettings {
             listen: None,
             access_key_env: Some("TASK023_PRIVATE_FIXTURE_KEY".into()),
+            ..NetworkSettings::default()
         },
         ..Default::default()
     }

@@ -23,6 +23,9 @@ pub fn declaration(config: &HostConfig) -> Value {
         if let Some(stream) = entry.stream {
             route["stream"] = json!(stream);
         }
+        if let Some(outbound) = &entry.outbound {
+            route["outbound"] = json!(outbound);
+        }
         providers.insert(provider.clone(), route);
         let mut model = json!({
             "name": entry.model, "provider": provider, "model": entry.provider_model,
@@ -31,6 +34,10 @@ pub fn declaration(config: &HostConfig) -> Value {
         });
         if let Some(search) = entry.web_search {
             model["web_search"] = json!(search);
+        }
+        let headers = config.header_declarations(entry);
+        if !headers.is_empty() {
+            model["headers"] = json!(headers);
         }
         models.push(model);
     }

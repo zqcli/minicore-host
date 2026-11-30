@@ -64,6 +64,8 @@ pub fn create_config_directory(
                 api_key: "$MINICORE_MODEL_KEY".into(),
                 stream: None,
                 request_timeout_ms: Some(120_000),
+                outbound: None,
+                headers: None,
             },
         )]),
         models: vec![ModelFile {
@@ -74,6 +76,7 @@ pub fn create_config_directory(
             reasoning: vec![Default::default()],
             supports_tools: true,
             web_search: None,
+            headers: None,
         }],
         tools: tools.clone(),
         workspace_roots: vec![workspace.clone()],

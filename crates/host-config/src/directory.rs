@@ -146,9 +146,10 @@ pub fn load_config_directory(root: impl AsRef<Path>) -> Result<LoadedConfigurati
         )));
     }
     let host_path = directory.join("host.json");
-    let file: HostFile = read_json(&host_path)?;
-    let (models, inline_model_keys) = provider_file::expand(&file.providers, file.models)
-        .map_err(|error| file_error(&host_path, "validate model declarations", error))?;
+    let mut file: HostFile = read_json(&host_path)?;
+    let (models, inline_model_keys) =
+        provider_file::expand(&file.providers, file.models, &mut file.network)
+            .map_err(|error| file_error(&host_path, "validate model declarations", error))?;
     let host = HostConfig {
         name: file.name,
         instructions: resolve_instructions(

@@ -156,6 +156,8 @@ async fn canonical_wss_rotation_keeps_an_accepted_http_turn_and_next_turn_binds_
         request_timeout_ms: None,
         stream: None,
         web_search: None,
+        outbound: None,
+        headers: Vec::new(),
     }];
     let (host, preparer) = CredentialFixture::host(original.clone(), false).await;
     let server = tls_server(host.clone()).await;

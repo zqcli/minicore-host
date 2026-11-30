@@ -7,22 +7,29 @@ license.workspace = true
 description = "OpenAI-compatible model transports for MiniCore Host"
 
 [dependencies]
+base64.workspace = true
 minicore-host-diagnostics.workspace = true
 tracing = { workspace = true, features = ["std"] }
 minicore-host-runtime.workspace = true
 bytes.workspace = true
 futures-util = { workspace = true, features = ["sink"] }
 httpdate.workspace = true
-reqwest = { workspace = true, features = ["json", "stream", "rustls-tls"] }
+percent-encoding.workspace = true
+reqwest = { workspace = true, features = ["json", "socks", "stream", "rustls-tls", "rustls-tls-native-roots"] }
+rustls-native-certs.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["macros", "time"] }
-tokio-tungstenite = { workspace = true, features = ["connect", "rustls-tls-webpki-roots"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "time"] }
+tokio-rustls = { workspace = true, features = ["ring", "tls12"] }
+tokio-tungstenite = { workspace = true, features = ["handshake"] }
 tokio-util = { workspace = true, features = ["rt"] }
+webpki-roots.workspace = true
 
 [dev-dependencies]
+rcgen = { workspace = true, features = ["ring"] }
+tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "io-util", "net", "sync", "test-util"] }
 
 [lints.rust]

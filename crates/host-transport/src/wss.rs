@@ -93,6 +93,43 @@ fn protocol(message: &str) -> CallError {
     }
 }
 
+/// Load OS system root certificates merged with bundled `webpki-roots` and an
+/// optional custom CA PEM file into a rustls `ClientConfig`.
+pub fn load_tls_client_config(
+    ca_cert: Option<&std::path::Path>,
+) -> Result<Arc<ClientConfig>, &'static str> {
+    use tokio_rustls::rustls::{
+        RootCertStore,
+        crypto::ring::default_provider,
+        pki_types::{CertificateDer, pem::PemObject},
+    };
+    let mut store = RootCertStore::empty();
+    for cert in rustls_native_certs::load_native_certs().certs {
+        let _ = store.add(cert);
+    }
+    store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if let Some(path) = ca_cert {
+        let certs = CertificateDer::pem_file_iter(path)
+            .map_err(|_| "cannot read TLS CA certificate bundle")?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| "invalid TLS CA certificate bundle")?;
+        if certs.is_empty() {
+            return Err("TLS CA certificate bundle is empty");
+        }
+        for cert in certs {
+            store
+                .add(cert)
+                .map_err(|_| "invalid TLS CA certificate bundle")?;
+        }
+    }
+    let config = ClientConfig::builder_with_provider(Arc::new(default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|_| "cannot initialize TLS protocol versions")?
+        .with_root_certificates(store)
+        .with_no_client_auth();
+    Ok(Arc::new(config))
+}
+
 /// Load a PEM certificate chain and private key into a rustls `ServerConfig`.
 pub fn load_tls_server_config(
     cert: &std::path::Path,

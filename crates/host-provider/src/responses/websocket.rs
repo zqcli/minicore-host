@@ -1,20 +1,21 @@
 //! One Responses request per socket. Host history remains the source of truth.
 
-use std::time::Duration;
-
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use minicore_host_runtime::model::{ModelCallContext, ModelError, ModelErrorKind};
-use reqwest::header::AUTHORIZATION;
-use tokio::{net::TcpStream, time::Instant};
+use reqwest::header::{AUTHORIZATION, HeaderValue, USER_AGENT};
+use tokio::time::Instant;
 use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, connect_async,
-    tungstenite::{Error, Message, client::IntoClientRequest},
+    WebSocketStream,
+    tungstenite::{Message, client::IntoClientRequest},
 };
 
-use crate::{OpenAiChatModel, diagnostics, error};
+use crate::{
+    OpenAiChatModel, diagnostics, error,
+    outbound::{BoxStream, WsDialError},
+};
 
-pub(super) type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+pub(super) type Socket = WebSocketStream<BoxStream>;
 
 pub(super) async fn start(
     connection: &OpenAiChatModel,
@@ -28,11 +29,21 @@ pub(super) async fn start(
         .as_str()
         .into_client_request()
         .map_err(|_| error::local(ModelErrorKind::InvalidRequest))?;
+    request.headers_mut().insert(
+        USER_AGENT,
+        HeaderValue::from_static(concat!(
+            "minicore-host-provider/",
+            env!("CARGO_PKG_VERSION")
+        )),
+    );
     request
         .headers_mut()
         .insert(AUTHORIZATION, connection.authorization.clone());
+    for (name, value) in connection.custom_headers.iter() {
+        request.headers_mut().insert(name.clone(), value.clone());
+    }
     let body = String::from_utf8(body).map_err(|_| error::local(ModelErrorKind::InvalidRequest))?;
-    let connect_deadline = deadline.min(Instant::now() + Duration::from_secs(10));
+    let connect_deadline = deadline.min(Instant::now() + connection.outbound.connect_timeout());
     let opened = tokio::select! {
         biased;
         _ = context.cancellation.cancelled() => return Err(error::local(ModelErrorKind::Cancelled)),
@@ -42,14 +53,14 @@ pub(super) async fn start(
             }
             return Err(error::local(ModelErrorKind::Timeout));
         }
-        opened = connect_async(request) => opened,
+        opened = connection.outbound.connect_websocket(endpoint, request) => opened,
     };
     let response_context = |status, headers| {
-        error::ResponseContext::from_headers(status, headers, &connection.authorization)
+        error::ResponseContext::from_headers(status, headers, &connection.secrets)
     };
     let (mut socket, response) = match opened {
         Ok(opened) => opened,
-        Err(Error::Http(response)) => {
+        Err(WsDialError::Http(response)) => {
             let status = response.status().as_u16();
             diagnostic.response(status);
             if matches!(status, 200 | 400 | 404 | 405 | 426 | 501) {
@@ -62,8 +73,8 @@ pub(super) async fn start(
         }
         // No response.create was sent. Only upgrade/connection failures are safe
         // here; certificate errors must remain visible rather than be bypassed.
-        Err(Error::Protocol(_) | Error::Io(_)) => return Ok(None),
-        Err(_) => return Err(error::connect_unavailable()),
+        Err(WsDialError::Transport) => return Ok(None),
+        Err(WsDialError::Tls) => return Err(error::connect_unavailable()),
     };
     let status = response.status().as_u16();
     diagnostic.response(status);

@@ -25,6 +25,7 @@ async fn host(root: &Path) -> Arc<Host> {
                 network: NetworkSettings {
                     listen: None,
                     access_key_env: Some("DIRECTORY_PICKER_TEST_KEY".into()),
+                    ..NetworkSettings::default()
                 },
                 ..Default::default()
             },
@@ -190,6 +191,7 @@ async fn file_picker_uses_session_workspace_and_configured_roots_across_transpor
                     network: NetworkSettings {
                         listen: None,
                         access_key_env: Some("DIRECTORY_PICKER_TEST_KEY".into()),
+                        ..NetworkSettings::default()
                     },
                     ..Default::default()
                 },

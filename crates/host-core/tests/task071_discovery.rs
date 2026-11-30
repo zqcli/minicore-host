@@ -129,6 +129,8 @@ async fn actual_host_facilities_and_query_values_do_not_retain_resources() {
             request_timeout_ms: None,
             stream: None,
             web_search: None,
+            outbound: None,
+            headers: Vec::new(),
         }],
         tools: vec![ToolBinding {
             name: "fixture".into(),

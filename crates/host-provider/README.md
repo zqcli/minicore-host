@@ -52,10 +52,14 @@ ExecutionConfig. The secret must remain Host-private; do not place it in
 Session defaults, public descriptors, RPC results or query URLs. No credential
 is serialized by this crate. Diagnostics and Debug omit endpoint/body/secrets.
 
-The supplied endpoint is exact. HTTPS certificate validation remains enabled.
-Only numeric loopback IP addresses can use HTTP for local fixtures. Redirects
-are refused, preventing bearer forwarding. System proxy configuration follows
-reqwest; no proxy/TLS weakening is performed by this adapter.
+The supplied endpoint is exact. HTTPS certificate validation remains enabled,
+trusting OS system root certificates merged with bundled `webpki-roots` plus any
+explicit `OutboundConfig::ca_pem` bundle. Only numeric loopback IP addresses can
+use HTTP for local fixtures. Redirects are refused, preventing bearer forwarding.
+Ambient process proxy variables are ignored; outbound `http://`, `https://`,
+`socks5://` and `socks5h://` proxies, `no_proxy` bypass rules, and validated
+`CustomHeaders` apply only when explicitly configured on `OutboundTransport` and
+the model config across both HTTP/SSE and Responses WebSockets.
 
 Chat Completions supports one streamed choice (`n=1`), text, `reasoning_content` / `reasoning`,
 refusal text, parallel function calls with original provider IDs, assistant/tool

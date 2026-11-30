@@ -59,6 +59,7 @@ pub fn config() -> HostConfig {
         network: NetworkSettings {
             listen: None,
             access_key_env: Some(SOURCE_A.into()),
+            ..NetworkSettings::default()
         },
         ..HostConfig::default()
     }

@@ -147,7 +147,7 @@ impl OpenAiResponsesModel {
             .connection
             .send(encode(false)?, &context, diagnostic)
             .await?;
-        let error_context = error::ResponseContext::new(&response, &self.connection.authorization);
+        let error_context = error::ResponseContext::new(&response, &self.connection.secrets);
         let source = stream::Source::sse(response);
         let state = stream::State::new(
             source,

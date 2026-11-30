@@ -1,9 +1,37 @@
 //! Readable Host values, without owners, credentials or runtime resources.
 use minicore_host_protocol::*;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, fmt, net::SocketAddr};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    net::SocketAddr,
+    path::Path,
+    sync::Arc,
+};
 
 use crate::invalid;
+
+/// Built-in reserved outbound profile name representing a direct connection
+/// using the OS system root certificate store merged with `webpki-roots`.
+pub const DIRECT_OUTBOUND: &str = "direct";
+
+const FORBIDDEN_HEADER_NAMES: &[&str] = &[
+    "accept",
+    "authorization",
+    "connection",
+    "content-length",
+    "content-type",
+    "host",
+    "proxy-authorization",
+    "sec-websocket-accept",
+    "sec-websocket-extensions",
+    "sec-websocket-key",
+    "sec-websocket-protocol",
+    "sec-websocket-version",
+    "transfer-encoding",
+    "upgrade",
+];
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -14,7 +42,7 @@ pub struct HostConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_model: Option<ModelRef>,
     pub models: Vec<OpenAiModelSettings>,
-    /// Used solely when loading explicit credentials from host.json.
+    /// Used solely when loading explicit inline values from `host.json`.
     #[doc(hidden)]
     #[serde(skip)]
     pub inline_model_keys: InlineModelKeys,
@@ -41,21 +69,151 @@ impl Default for HostConfig {
         }
     }
 }
-/// Private input to resource preparation; not serialized or shown in Debug.
+
+/// Private input to resource preparation; never serialized or shown in Debug.
 #[derive(Clone, Default, Eq, PartialEq)]
-pub struct InlineModelKeys(std::collections::BTreeMap<ModelRef, std::sync::Arc<str>>);
+pub struct InlineModelKeys {
+    model_keys: BTreeMap<ModelRef, Arc<str>>,
+    outbound_proxies: BTreeMap<String, Arc<str>>,
+    header_literals: Vec<Arc<str>>,
+}
 impl fmt::Debug for InlineModelKeys {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("InlineModelKeys([REDACTED])")
     }
 }
 impl InlineModelKeys {
-    pub(crate) fn insert(&mut self, model: ModelRef, key: std::sync::Arc<str>) {
-        self.0.insert(model, key);
+    pub(crate) fn insert(&mut self, model: ModelRef, key: Arc<str>) {
+        self.model_keys.insert(model, key);
     }
     pub fn get(&self, model: &ModelRef) -> Option<&str> {
-        self.0.get(model).map(AsRef::as_ref)
+        self.model_keys.get(model).map(AsRef::as_ref)
     }
+    pub(crate) fn insert_outbound_proxy(&mut self, name: String, proxy: Arc<str>) {
+        self.outbound_proxies.insert(name, proxy);
+    }
+    pub fn outbound_proxy(&self, name: &str) -> Option<&str> {
+        self.outbound_proxies.get(name).map(AsRef::as_ref)
+    }
+    pub fn push_header_literal(&mut self, value: impl Into<Arc<str>>) -> usize {
+        let index = self.header_literals.len();
+        self.header_literals.push(value.into());
+        index
+    }
+    pub fn header_literal(&self, index: usize) -> Option<&str> {
+        self.header_literals.get(index).map(AsRef::as_ref)
+    }
+}
+
+/// Parsed `"$ENV_VAR"` or literal value (with `"$$..."` escaping a leading `$`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DollarValue<'a> {
+    Literal(Cow<'a, str>),
+    Env(&'a str),
+}
+
+pub fn is_valid_env_identifier(value: &str) -> bool {
+    let mut bytes = value.bytes();
+    bytes
+        .next()
+        .is_some_and(|b| b == b'_' || b.is_ascii_alphabetic())
+        && bytes.all(|b| b == b'_' || b.is_ascii_alphanumeric())
+}
+
+pub fn parse_dollar_value(raw: &str) -> Result<DollarValue<'_>, Fault> {
+    if let Some(escaped) = raw.strip_prefix("$$") {
+        return Ok(DollarValue::Literal(Cow::Owned(format!("${escaped}"))));
+    }
+    if let Some(env) = raw.strip_prefix('$') {
+        if is_valid_env_identifier(env) {
+            return Ok(DollarValue::Env(env));
+        }
+        return Err(invalid(format!(
+            "invalid environment variable reference {raw:?}"
+        )));
+    }
+    Ok(DollarValue::Literal(Cow::Borrowed(raw)))
+}
+
+pub(crate) fn validate_proxy_literal(raw: &str) -> Result<url::Url, Fault> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err(invalid(
+            "outbound proxy URL must be nonblank and contain no control characters",
+        ));
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|_| invalid("outbound proxy URL is invalid"))?;
+    if !matches!(parsed.scheme(), "http" | "https" | "socks5" | "socks5h") {
+        return Err(invalid(
+            "outbound proxy scheme must be http, https, socks5 or socks5h",
+        ));
+    }
+    if parsed.host_str().is_none_or(str::is_empty)
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !matches!(parsed.path(), "" | "/")
+    {
+        return Err(invalid(
+            "outbound proxy URL must contain a host without path, query or fragment",
+        ));
+    }
+    if matches!(parsed.scheme(), "socks5" | "socks5h")
+        && parsed.username().is_empty()
+        && parsed.password().is_some()
+    {
+        return Err(invalid(
+            "SOCKS5 proxy credentials require a non-empty username",
+        ));
+    }
+    Ok(parsed)
+}
+
+pub(crate) fn is_valid_http_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+pub(crate) fn validate_literal_header_name(name: &str) -> Result<(), Fault> {
+    let trimmed = name.trim();
+    if !is_valid_http_header_name(trimmed) {
+        return Err(invalid(format!("custom header name {name:?} is invalid")));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if FORBIDDEN_HEADER_NAMES.contains(&lower.as_str()) {
+        return Err(invalid(format!(
+            "custom header {trimmed:?} cannot override a protocol-owned header"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_literal_header_value(value: &str) -> Result<(), Fault> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+        return Err(invalid(
+            "custom header value must be nonblank visible ASCII",
+        ));
+    }
+    Ok(())
 }
 
 impl HostConfig {
@@ -65,6 +223,25 @@ impl HostConfig {
             || self.instructions.contains('\0')
         {
             return Err(invalid("Host name and framework instructions are invalid"));
+        }
+        for (name, outbound) in &self.network.outbounds {
+            if name == DIRECT_OUTBOUND {
+                return Err(invalid("outbound name \"direct\" is reserved"));
+            }
+            if name.trim().is_empty()
+                || name.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+            {
+                return Err(invalid(format!("outbound name {name:?} is invalid")));
+            }
+            outbound.validate(name)?;
+        }
+        if let Some(default_outbound) = &self.network.default_outbound
+            && default_outbound != DIRECT_OUTBOUND
+            && !self.network.outbounds.contains_key(default_outbound)
+        {
+            return Err(invalid(format!(
+                "default_outbound {default_outbound:?} is not defined in network.outbounds"
+            )));
         }
         let mut models = BTreeSet::new();
         for model in &self.models {
@@ -81,6 +258,18 @@ impl HostConfig {
             }
             if model.stream.is_some() && model.api != OpenAiModelApi::Responses {
                 return Err(invalid("stream requires the Responses API"));
+            }
+            if let Some(outbound) = &model.outbound
+                && outbound != DIRECT_OUTBOUND
+                && !self.network.outbounds.contains_key(outbound)
+            {
+                return Err(invalid(format!(
+                    "model {} references unknown outbound {outbound:?}",
+                    model.model
+                )));
+            }
+            for header in &model.headers {
+                header.validate(&self.inline_model_keys)?;
             }
             if self.inline_model_keys.get(&model.model).is_none() {
                 environment_name(&model.api_key_env)?;
@@ -102,7 +291,7 @@ impl HostConfig {
             }
         }
         for root in &self.workspace_roots {
-            if !std::path::Path::new(root).is_absolute() || root.contains('\0') {
+            if !Path::new(root).is_absolute() || root.contains('\0') {
                 return Err(invalid("workspace roots must be absolute directory paths"));
             }
         }
@@ -115,12 +304,13 @@ impl HostConfig {
             ));
         }
         if let LogOutput::File { path } = &self.logging.output
-            && (!std::path::Path::new(path).is_absolute() || path.contains('\0'))
+            && (!Path::new(path).is_absolute() || path.contains('\0'))
         {
             return Err(invalid("log file must be an absolute path"));
         }
         Ok(())
     }
+
     pub fn restart_changes(&self, candidate: &Self) -> Vec<RestartField> {
         let mut changes = Vec::new();
         if self.network.listen != candidate.network.listen {
@@ -130,6 +320,83 @@ impl HostConfig {
             changes.push(RestartField::Logging);
         }
         changes
+    }
+
+    /// Resolves the effective outbound profile name for `model`:
+    /// `model.outbound` > `network.default_outbound` > `"direct"`.
+    pub fn effective_outbound<'a>(&'a self, model: &'a OpenAiModelSettings) -> &'a str {
+        model
+            .outbound
+            .as_deref()
+            .or(self.network.default_outbound.as_deref())
+            .unwrap_or(DIRECT_OUTBOUND)
+    }
+
+    /// Reconstructs list-form header strings for file fixture adapters.
+    #[doc(hidden)]
+    pub fn header_declarations(&self, model: &OpenAiModelSettings) -> Vec<String> {
+        model
+            .headers
+            .iter()
+            .map(|entry| match entry {
+                ModelHeaderEntry::EnvLine { env } => format!("${env}"),
+                ModelHeaderEntry::Pair { name, value } => {
+                    let k = match name {
+                        HeaderStringSource::Literal(s) => s.clone(),
+                        HeaderStringSource::Env(e) => format!("${e}"),
+                    };
+                    let v = match value {
+                        HeaderValueSource::Inline(idx) => self
+                            .inline_model_keys
+                            .header_literal(*idx)
+                            .unwrap_or("inline")
+                            .to_owned(),
+                        HeaderValueSource::Env(e) => format!("${e}"),
+                    };
+                    format!("{k}: {v}")
+                }
+            })
+            .collect()
+    }
+
+    /// Collects every environment variable name referenced by model keys,
+    /// network access keys, outbound blocks (`proxy`, `no_proxy`, `ca_cert_file`),
+    /// and model custom headers so child tool processes never inherit them.
+    pub fn credential_environment_names(&self) -> BTreeSet<String> {
+        let mut names = BTreeSet::new();
+        for model in &self.models {
+            if !model.api_key_env.is_empty() {
+                names.insert(model.api_key_env.clone());
+            }
+            for header in &model.headers {
+                match header {
+                    ModelHeaderEntry::Pair { name, value } => {
+                        if let HeaderStringSource::Env(env) = name {
+                            names.insert(env.clone());
+                        }
+                        if let HeaderValueSource::Env(env) = value {
+                            names.insert(env.clone());
+                        }
+                    }
+                    ModelHeaderEntry::EnvLine { env } => {
+                        names.insert(env.clone());
+                    }
+                }
+            }
+        }
+        if let Some(access) = &self.network.access_key_env {
+            names.insert(access.clone());
+        }
+        for outbound in self.network.outbounds.values() {
+            for field in [&outbound.proxy, &outbound.no_proxy, &outbound.ca_cert_file] {
+                if let Some(raw) = field
+                    && let Ok(DollarValue::Env(env)) = parse_dollar_value(raw.trim())
+                {
+                    names.insert(env.to_owned());
+                }
+            }
+        }
+        names
     }
 
     /// Resolves the fallback model for an open Session whose saved model is no
@@ -179,6 +446,92 @@ pub enum OpenAiWebSearch {
     Cached,
 }
 
+/// Flexible `headers` declaration accepted in `host.json` (`providers` & `models`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum HeadersConfig {
+    Map(BTreeMap<String, String>),
+    List(Vec<String>),
+}
+
+/// Sanitized header declaration on `OpenAiModelSettings` (never exposes literal values).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ModelHeaderEntry {
+    Pair {
+        name: HeaderStringSource,
+        value: HeaderValueSource,
+    },
+    EnvLine {
+        env: String,
+    },
+}
+
+impl ModelHeaderEntry {
+    fn validate(&self, inline: &InlineModelKeys) -> Result<(), Fault> {
+        match self {
+            Self::Pair { name, value } => {
+                match name {
+                    HeaderStringSource::Literal(lit) => validate_literal_header_name(lit)?,
+                    HeaderStringSource::Env(env) => {
+                        if !is_valid_env_identifier(env) {
+                            return Err(invalid(format!(
+                                "custom header key environment name {env:?} is invalid"
+                            )));
+                        }
+                    }
+                }
+                match value {
+                    HeaderValueSource::Inline(index) => {
+                        if let Some(lit) = inline.header_literal(*index) {
+                            validate_literal_header_value(lit)?;
+                        }
+                    }
+                    HeaderValueSource::Env(env) => {
+                        if !is_valid_env_identifier(env) {
+                            return Err(invalid(format!(
+                                "custom header value environment name {env:?} is invalid"
+                            )));
+                        }
+                    }
+                }
+            }
+            Self::EnvLine { env } => {
+                if !is_valid_env_identifier(env) {
+                    return Err(invalid(format!(
+                        "custom header line environment name {env:?} is invalid"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "source",
+    content = "value",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum HeaderStringSource {
+    Literal(String),
+    Env(String),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "source",
+    content = "value",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum HeaderValueSource {
+    Inline(usize),
+    Env(String),
+}
+
 /// Explicit OpenAI-compatible configuration. Capability values are declarations
 /// from the user's model configuration, not discovered or guessed capabilities.
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -197,6 +550,10 @@ pub struct OpenAiModelSettings {
     pub stream: Option<ResponsesStream>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_search: Option<OpenAiWebSearch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbound: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub headers: Vec<ModelHeaderEntry>,
 }
 impl fmt::Debug for OpenAiModelSettings {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -209,12 +566,78 @@ impl fmt::Debug for OpenAiModelSettings {
             .finish_non_exhaustive()
     }
 }
+
+/// Named outbound transport profile declared under `network.outbounds`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutboundSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_proxy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_cert_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect_timeout_ms: Option<u64>,
+}
+
+impl OutboundSettings {
+    fn validate(&self, name: &str) -> Result<(), Fault> {
+        if self.connect_timeout_ms == Some(0) {
+            return Err(invalid(format!(
+                "outbound {name}: connect_timeout_ms must be greater than zero"
+            )));
+        }
+        if let Some(proxy) = &self.proxy {
+            match parse_dollar_value(proxy.trim())? {
+                DollarValue::Env(_) => {}
+                DollarValue::Literal(lit) => {
+                    validate_proxy_literal(&lit)
+                        .map_err(|err| invalid(format!("outbound {name}: {err}")))?;
+                }
+            }
+        }
+        if let Some(no_proxy) = &self.no_proxy {
+            match parse_dollar_value(no_proxy.trim())? {
+                DollarValue::Env(_) => {}
+                DollarValue::Literal(lit) => {
+                    if lit.chars().any(char::is_control) {
+                        return Err(invalid(format!(
+                            "outbound {name}: no_proxy must not contain control characters"
+                        )));
+                    }
+                }
+            }
+        }
+        if let Some(ca_file) = &self.ca_cert_file {
+            match parse_dollar_value(ca_file.trim())? {
+                DollarValue::Env(_) => {}
+                DollarValue::Literal(lit) => {
+                    if lit.trim().is_empty()
+                        || lit.contains('\0')
+                        || !Path::new(lit.as_ref()).is_absolute()
+                    {
+                        return Err(invalid(format!(
+                            "outbound {name}: ca_cert_file must be an absolute file path"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkSettings {
     /// Listener startup value. Reload does not start, replace, or stop listeners.
     pub listen: Option<SocketAddr>,
     pub access_key_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_outbound: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub outbounds: BTreeMap<String, OutboundSettings>,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -298,6 +721,8 @@ mod tests {
             request_timeout_ms: None,
             stream: None,
             web_search: None,
+            outbound: None,
+            headers: Vec::new(),
         }
     }
 
@@ -315,12 +740,10 @@ mod tests {
 
         let first: ModelRef = "p/first".parse().unwrap();
         let gone: ModelRef = "p/gone".parse().unwrap();
-        // Level 1: configured Agent default wins.
         assert_eq!(
             cfg.resolve_fallback_model(Some(&first)).unwrap().model,
             first
         );
-        // Level 2: Host default_model wins when Agent default is absent/gone.
         assert_eq!(
             cfg.resolve_fallback_model(Some(&gone))
                 .unwrap()
@@ -328,7 +751,6 @@ mod tests {
                 .as_str(),
             "p/second"
         );
-        // Level 3: First configured model when neither Agent nor Host default exists.
         cfg.default_model = None;
         assert_eq!(
             cfg.resolve_fallback_model(Some(&gone))
@@ -336,6 +758,56 @@ mod tests {
                 .model
                 .as_str(),
             "p/first"
+        );
+    }
+
+    #[test]
+    fn outbound_validation_reserves_direct_and_collects_env_names() {
+        let mut cfg = HostConfig {
+            models: vec![sample_model("p/first")],
+            ..HostConfig::default()
+        };
+        cfg.network
+            .outbounds
+            .insert("direct".into(), OutboundSettings::default());
+        assert!(cfg.validate().is_err());
+
+        cfg.network.outbounds.clear();
+        cfg.network.outbounds.insert(
+            "corp".into(),
+            OutboundSettings {
+                proxy: Some("$CORP_PROXY_URL".into()),
+                no_proxy: Some("$CORP_NO_PROXY".into()),
+                ca_cert_file: Some("$CORP_CA_FILE".into()),
+                connect_timeout_ms: Some(5_000),
+            },
+        );
+        cfg.network.default_outbound = Some("missing".into());
+        assert!(cfg.validate().is_err());
+
+        cfg.network.default_outbound = Some("corp".into());
+        cfg.models[0].headers = vec![
+            ModelHeaderEntry::Pair {
+                name: HeaderStringSource::Env("DYN_HEADER_KEY".into()),
+                value: HeaderValueSource::Env("DYN_HEADER_VAL".into()),
+            },
+            ModelHeaderEntry::EnvLine {
+                env: "RAW_HEADER_LINE".into(),
+            },
+        ];
+        assert!(cfg.validate().is_ok());
+        assert_eq!(cfg.effective_outbound(&cfg.models[0]), "corp");
+        assert_eq!(
+            cfg.credential_environment_names(),
+            BTreeSet::from([
+                "CORP_CA_FILE".into(),
+                "CORP_NO_PROXY".into(),
+                "CORP_PROXY_URL".into(),
+                "DYN_HEADER_KEY".into(),
+                "DYN_HEADER_VAL".into(),
+                "RAW_HEADER_LINE".into(),
+                "TEST_KEY".into(),
+            ])
         );
     }
 }

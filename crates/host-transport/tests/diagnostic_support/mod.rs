@@ -182,6 +182,8 @@ pub fn configuration(endpoint: &str) -> HostConfig {
         request_timeout_ms: Some(5_000),
         stream: None,
         web_search: None,
+        outbound: None,
+        headers: Vec::new(),
     });
     config
 }

@@ -34,11 +34,14 @@ pub async fn candidate(http: &HttpFixture, tools: Vec<ToolBinding>) -> PreparedH
             request_timeout_ms: None,
             stream: None,
             web_search: None,
+            outbound: None,
+            headers: Vec::new(),
         }],
         tools,
         network: NetworkSettings {
             listen: None,
             access_key_env: Some("TASK044_HOST_KEY".into()),
+            ..NetworkSettings::default()
         },
         ..Default::default()
     };

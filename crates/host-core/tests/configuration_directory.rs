@@ -699,6 +699,7 @@ async fn key_rotation_does_not_cancel_new_configured_agent_creation() {
         network: NetworkSettings {
             access_key_env: Some("OLD".into()),
             listen: None,
+            ..NetworkSettings::default()
         },
         ..HostConfig::default()
     });
@@ -715,6 +716,7 @@ async fn key_rotation_does_not_cancel_new_configured_agent_creation() {
         network: NetworkSettings {
             access_key_env: Some("NEW".into()),
             listen: None,
+            ..NetworkSettings::default()
         },
         ..HostConfig::default()
     });

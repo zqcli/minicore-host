@@ -1,6 +1,9 @@
 //! File declarations expand to the existing effective model catalog.
 use crate::{
-    InlineModelKeys, OpenAiModelApi, OpenAiModelSettings, OpenAiWebSearch, ResponsesStream, invalid,
+    DollarValue, HeaderStringSource, HeaderValueSource, HeadersConfig, InlineModelKeys,
+    ModelHeaderEntry, NetworkSettings, OpenAiModelApi, OpenAiModelSettings, OpenAiWebSearch,
+    ResponsesStream, invalid, is_valid_env_identifier, parse_dollar_value,
+    validate_literal_header_name, validate_literal_header_value, validate_proxy_literal,
 };
 use minicore_host_protocol::{Fault, ModelRef, ReasoningPreference};
 use serde::{Deserialize, Serialize};
@@ -16,6 +19,10 @@ pub(crate) struct ProviderFile {
     pub(crate) stream: Option<ResponsesStream>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) request_timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) outbound: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) headers: Option<HeadersConfig>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -29,12 +36,37 @@ pub(crate) struct ModelFile {
     pub(crate) supports_tools: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) web_search: Option<OpenAiWebSearch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) headers: Option<HeadersConfig>,
 }
 
 pub(crate) fn expand(
     providers: &BTreeMap<String, ProviderFile>,
     models: Vec<ModelFile>,
+    network: &mut NetworkSettings,
 ) -> Result<(Vec<OpenAiModelSettings>, InlineModelKeys), Fault> {
+    let mut keys = InlineModelKeys::default();
+
+    for (name, outbound) in &mut network.outbounds {
+        if let Some(raw_proxy) = outbound.proxy.as_deref() {
+            let trimmed = raw_proxy.trim();
+            if let DollarValue::Literal(lit) = parse_dollar_value(trimmed)? {
+                let mut url = validate_proxy_literal(&lit)
+                    .map_err(|err| invalid(format!("outbound {name}: {err}")))?;
+                if !url.username().is_empty() || url.password().is_some() {
+                    keys.insert_outbound_proxy(name.clone(), Arc::<str>::from(lit.as_ref()));
+                    let _ = url.set_password(None);
+                    let _ = url.set_username("REDACTED");
+                    let mut redacted = String::from(url);
+                    if !lit.ends_with('/') && redacted.ends_with('/') {
+                        redacted.pop();
+                    }
+                    outbound.proxy = Some(redacted);
+                }
+            }
+        }
+    }
+
     let providers = providers
         .iter()
         .map(|(name, provider)| {
@@ -42,7 +74,7 @@ pub(crate) fn expand(
                 return Err(invalid("invalid provider name"));
             }
             let (env, literal) = match provider.api_key.strip_prefix('$') {
-                Some(name) if valid_env(name) => (name.to_owned(), None),
+                Some(env_name) if is_valid_env_identifier(env_name) => (env_name.to_owned(), None),
                 Some(_) => {
                     return Err(invalid(format!(
                         "provider {name} has an invalid API key environment reference"
@@ -78,7 +110,6 @@ pub(crate) fn expand(
         })
         .collect::<Result<BTreeMap<_, _>, Fault>>()?;
 
-    let mut keys = InlineModelKeys::default();
     let models = models
         .into_iter()
         .map(|model| {
@@ -92,6 +123,23 @@ pub(crate) fn expand(
             if let Some(secret) = literal {
                 keys.insert(model.name.clone(), Arc::clone(secret));
             }
+            let mut headers = Vec::new();
+            if let Some(decl) = &provider.headers {
+                append_headers(
+                    &mut headers,
+                    &mut keys,
+                    decl,
+                    &format!("provider {}", model.provider),
+                )?;
+            }
+            if let Some(decl) = &model.headers {
+                append_headers(
+                    &mut headers,
+                    &mut keys,
+                    decl,
+                    &format!("model {}", model.name),
+                )?;
+            }
             Ok(OpenAiModelSettings {
                 model: model.name,
                 api: provider.api,
@@ -104,18 +152,111 @@ pub(crate) fn expand(
                 request_timeout_ms: provider.request_timeout_ms,
                 stream: provider.stream,
                 web_search: model.web_search,
+                outbound: provider.outbound.clone(),
+                headers,
             })
         })
         .collect::<Result<Vec<_>, Fault>>()?;
     Ok((models, keys))
 }
 
-fn valid_env(value: &str) -> bool {
-    let mut bytes = value.bytes();
-    bytes
-        .next()
-        .is_some_and(|b| b == b'_' || b.is_ascii_alphabetic())
-        && bytes.all(|b| b == b'_' || b.is_ascii_alphanumeric())
+fn append_headers(
+    out: &mut Vec<ModelHeaderEntry>,
+    keys: &mut InlineModelKeys,
+    decl: &HeadersConfig,
+    scope: &str,
+) -> Result<(), Fault> {
+    match decl {
+        HeadersConfig::Map(map) => {
+            for (raw_name, raw_val) in map {
+                let entry = parse_header_pair(raw_name, raw_val, keys, scope)?;
+                push_or_overwrite_static(out, entry);
+            }
+        }
+        HeadersConfig::List(list) => {
+            for raw_item in list {
+                let trimmed = raw_item.trim();
+                if let Some((left, right)) = trimmed.split_once(':') {
+                    let entry = parse_header_pair(left.trim(), right.trim(), keys, scope)?;
+                    push_or_overwrite_static(out, entry);
+                } else if !trimmed.starts_with("$$")
+                    && let Some(env) = trimmed.strip_prefix('$')
+                    && is_valid_env_identifier(env)
+                {
+                    out.push(ModelHeaderEntry::EnvLine {
+                        env: env.to_owned(),
+                    });
+                } else {
+                    return Err(invalid(format!(
+                        "{scope}: header list entry must be \"Name: Value\" or \"$ENV_VAR\""
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_header_pair(
+    raw_name: &str,
+    raw_val: &str,
+    keys: &mut InlineModelKeys,
+    scope: &str,
+) -> Result<ModelHeaderEntry, Fault> {
+    let name = match parse_dollar_value(raw_name.trim())
+        .map_err(|err| invalid(format!("{scope}: {err}")))?
+    {
+        DollarValue::Env(env) => HeaderStringSource::Env(env.to_owned()),
+        DollarValue::Literal(lit) => {
+            let trimmed = lit.trim();
+            validate_literal_header_name(trimmed)
+                .map_err(|err| invalid(format!("{scope}: {err}")))?;
+            HeaderStringSource::Literal(trimmed.to_owned())
+        }
+    };
+    let value = match parse_dollar_value(raw_val.trim())
+        .map_err(|err| invalid(format!("{scope}: {err}")))?
+    {
+        DollarValue::Env(env) => HeaderValueSource::Env(env.to_owned()),
+        DollarValue::Literal(lit) => {
+            let trimmed = lit.trim();
+            validate_literal_header_value(trimmed)
+                .map_err(|err| invalid(format!("{scope}: {err}")))?;
+            let index = keys.push_header_literal(trimmed);
+            HeaderValueSource::Inline(index)
+        }
+    };
+    Ok(ModelHeaderEntry::Pair { name, value })
+}
+
+fn push_or_overwrite_static(out: &mut Vec<ModelHeaderEntry>, entry: ModelHeaderEntry) {
+    if let ModelHeaderEntry::Pair {
+        name: HeaderStringSource::Literal(ref new_name),
+        ..
+    } = entry
+        && let Some(pos) = out.iter().rposition(|existing| {
+            matches!(
+                existing,
+                ModelHeaderEntry::Pair {
+                    name: HeaderStringSource::Literal(old_name),
+                    ..
+                } if old_name.eq_ignore_ascii_case(new_name)
+            )
+        })
+        && out[pos + 1..].iter().all(|later| {
+            matches!(
+                later,
+                ModelHeaderEntry::Pair {
+                    name: HeaderStringSource::Literal(_),
+                    ..
+                }
+            )
+        })
+    {
+        out[pos] = entry;
+        return;
+    }
+    out.push(entry);
 }
 
 fn endpoint(base: &str, api: OpenAiModelApi) -> Option<String> {
