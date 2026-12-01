@@ -1,10 +1,15 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.14.2` · **Updated**: `2026-12-01`
+> - **Baseline**: `0.14.3` · **Updated**: `2026-12-01`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
+
+## 0.14.3 — 2026-12-01
+
+- Reject delegated waits that would include the calling session. The root can still wait for its entire scope.
+- Share single-session message dispatch and inspection paths; use `inspect(team)` instead of `inspect(children)`. The `send(children)` broadcast is unchanged.
 
 ## 0.14.2 — 2026-12-01
 
