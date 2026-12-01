@@ -11,14 +11,14 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use minicore_host_protocol::{AgentId, SessionId, TurnOutcome};
+use minicore_host_protocol::{AgentId, SessionId, SessionRef, TurnOutcome};
 use minicore_host_runtime::model::Usage;
 use minicore_host_runtime::tools::ToolResultOutcome;
 use serde::{Deserialize, Serialize};
 
 use crate::{HistoryItemData, HistoryRecordData};
 
-const INDEX_SCHEMA_VERSION: u32 = 1;
+const INDEX_SCHEMA_VERSION: u32 = 2;
 const DEFAULT_TOP_SESSIONS_LIMIT: usize = 50;
 
 fn default_true() -> bool {
@@ -69,6 +69,12 @@ pub struct UsageQueryRequest {
     pub date: Option<String>,
     #[serde(default)]
     pub top_sessions_limit: Option<usize>,
+    /// Optional root session filter; matches the root session plus any delegated descendants.
+    #[serde(default)]
+    pub root_session: Option<SessionRef>,
+    /// Optional exact single-session filter (matches live, persistent, or reclaimed ephemeral).
+    #[serde(default)]
+    pub session: Option<SessionRef>,
 }
 
 impl Default for UsageQueryRequest {
@@ -81,6 +87,8 @@ impl Default for UsageQueryRequest {
             tz_offset_minutes: 0,
             date: None,
             top_sessions_limit: None,
+            root_session: None,
+            session: None,
         }
     }
 }
@@ -154,6 +162,23 @@ pub struct KeyUsageRow {
     pub last_used_ms: i64,
 }
 
+/// Per-tool call & success breakdown row.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolUsageRow {
+    pub name: String,
+    pub calls: u64,
+    pub ok: u64,
+}
+
+/// Aggregated message-role counts across matched sessions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageMessageTotals {
+    pub user: u64,
+    pub assistant: u64,
+    pub tool: u64,
+    pub err: u64,
+}
+
 /// One row in `top_sessions`, ready for direct navigation in TUI and Web.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SessionUsageRow {
@@ -171,6 +196,12 @@ pub struct SessionUsageRow {
     pub cache_hit_pct: Option<f64>,
     pub last_activity_ms: i64,
     pub ephemeral: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_by: Option<SessionRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation_root: Option<SessionRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_name: Option<String>,
 }
 
 /// Full structured snapshot returned by `usage.query`.
@@ -197,6 +228,10 @@ pub struct UsageQueryResult {
     pub top_sessions: Vec<SessionUsageRow>,
     pub available_models: Vec<String>,
     pub available_keys: Vec<String>,
+    #[serde(default)]
+    pub messages: UsageMessageTotals,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub by_tool: Vec<ToolUsageRow>,
 }
 
 /// Compact per-request numeric record stored in `usage/index.json` and `usage/ephemeral.jsonl`.
@@ -255,10 +290,20 @@ pub(crate) struct StoredSessionUsage {
     pub is_delegated: bool,
     pub delegated_tasks: u64,
     pub ephemeral: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_by: Option<SessionRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation_root: Option<SessionRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_name: Option<String>,
     pub last_activity_ms: i64,
     pub scanned_records: usize,
     pub llm_ok: u64,
     pub llm_failed: u64,
+    #[serde(default)]
+    pub messages: UsageMessageTotals,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tools: BTreeMap<String, (u64, u64)>,
     pub requests: Vec<StoredUsageRequest>,
     pub activity_timestamps_ms: Vec<i64>,
 }
@@ -284,10 +329,15 @@ impl StoredSessionUsage {
             is_delegated,
             delegated_tasks: 0,
             ephemeral,
+            delegated_by: None,
+            delegation_root: None,
+            member_name: None,
             last_activity_ms,
             scanned_records: 0,
             llm_ok: 0,
             llm_failed: 0,
+            messages: UsageMessageTotals::default(),
+            tools: BTreeMap::new(),
             requests: Vec::new(),
             activity_timestamps_ms: Vec::new(),
         }
@@ -308,10 +358,14 @@ impl StoredSessionUsage {
                     .saturating_add(record.delegations.len() as u64);
             }
             match &record.item {
+                HistoryItemData::User { .. } => {
+                    self.messages.user += 1;
+                }
                 HistoryItemData::Assistant { response } => {
                     if !seen_positions.insert(record.position) {
                         continue;
                     }
+                    self.messages.assistant += 1;
                     self.llm_ok += 1;
                     let model = response
                         .model
@@ -339,9 +393,19 @@ impl StoredSessionUsage {
                         aborted: false,
                     });
                 }
-                HistoryItemData::ToolResult { result, .. } => {
-                    if result.outcome == ToolResultOutcome::Failed {
-                        // Tool failures do not count as LLM API failures.
+                HistoryItemData::Partial { .. } => {
+                    self.messages.err += 1;
+                }
+                HistoryItemData::ToolResult { name, result, .. } => {
+                    let stat = self.tools.entry(name.clone()).or_default();
+                    stat.0 += 1;
+                    if result.outcome == ToolResultOutcome::Success {
+                        stat.1 += 1;
+                        self.messages.tool += 1;
+                    } else if result.outcome == ToolResultOutcome::Failed {
+                        self.messages.err += 1;
+                    } else {
+                        self.messages.tool += 1;
                     }
                 }
                 HistoryItemData::TurnFinished { terminal } => {
@@ -353,6 +417,7 @@ impl StoredSessionUsage {
                     self.llm_failed += retries;
                     if terminal.outcome == TurnOutcome::Failed {
                         self.llm_failed += 1;
+                        self.messages.err += 1;
                     }
                 }
                 _ => {}
@@ -633,9 +698,26 @@ pub(crate) fn aggregate_usage(
     let mut key_map: HashMap<String, KeyAcc> = HashMap::new();
 
     let mut session_rows: Vec<SessionUsageRow> = Vec::new();
+    let mut messages = UsageMessageTotals::default();
+    let mut tool_map: BTreeMap<String, (u64, u64)> = BTreeMap::new();
 
     for s in sessions {
-        if !request.include_delegated && s.is_delegated {
+        if let Some(target) = &request.session {
+            if s.agent_id != target.agent_id || s.session_id != target.session_id {
+                continue;
+            }
+        } else if let Some(root) = &request.root_session {
+            let is_root = s.agent_id == root.agent_id && s.session_id == root.session_id;
+            let belongs = is_root
+                || s.delegation_root.as_ref() == Some(root)
+                || s.delegated_by.as_ref() == Some(root);
+            if !belongs {
+                continue;
+            }
+            if !request.include_delegated && !is_root {
+                continue;
+            }
+        } else if !request.include_delegated && s.is_delegated {
             continue;
         }
         let s_key = UsageLedger::session_key(&s.agent_id, &s.session_id);
@@ -743,6 +825,24 @@ pub(crate) fn aggregate_usage(
             k_acc.last_used_ms = k_acc.last_used_ms.max(r.recorded_at_ms);
         }
 
+        let include_empty_scoped = !sess_matched_any
+            && (request.session.is_some() || request.root_session.is_some())
+            && request.range == UsageRangeKind::AllTime
+            && request.model.is_none()
+            && request.key_profile.is_none();
+
+        if sess_matched_any || include_empty_scoped {
+            messages.user = messages.user.saturating_add(s.messages.user);
+            messages.assistant = messages.assistant.saturating_add(s.messages.assistant);
+            messages.tool = messages.tool.saturating_add(s.messages.tool);
+            messages.err = messages.err.saturating_add(s.messages.err);
+            for (name, &(calls, ok)) in &s.tools {
+                let entry = tool_map.entry(name.clone()).or_default();
+                entry.0 = entry.0.saturating_add(calls);
+                entry.1 = entry.1.saturating_add(ok);
+            }
+        }
+
         if sess_matched_any {
             if s.is_delegated {
                 delegated_sessions += 1;
@@ -777,6 +877,9 @@ pub(crate) fn aggregate_usage(
                     cache_hit_pct,
                     last_activity_ms: sess_last_ms.max(s.last_activity_ms),
                     ephemeral: s.ephemeral,
+                    delegated_by: s.delegated_by.clone(),
+                    delegation_root: s.delegation_root.clone(),
+                    member_name: s.member_name.clone(),
                 });
             }
         }
@@ -882,6 +985,12 @@ pub(crate) fn aggregate_usage(
         .min(200);
     session_rows.truncate(limit);
 
+    let mut by_tool: Vec<ToolUsageRow> = tool_map
+        .into_iter()
+        .map(|(name, (calls, ok))| ToolUsageRow { name, calls, ok })
+        .collect();
+    by_tool.sort_by(|a, b| b.calls.cmp(&a.calls).then_with(|| a.name.cmp(&b.name)));
+
     UsageQueryResult {
         tokens,
         rates,
@@ -904,6 +1013,8 @@ pub(crate) fn aggregate_usage(
         top_sessions: session_rows,
         available_models: available_models.into_iter().collect(),
         available_keys: available_keys.into_iter().collect(),
+        messages,
+        by_tool,
     }
 }
 
@@ -1081,6 +1192,24 @@ mod tests {
             true,
             1_795_860_010_000,
         );
+        let main_ref = SessionRef {
+            agent_id: agent_id.clone(),
+            session_id: main_id.clone(),
+        };
+        let eph_ref = SessionRef {
+            agent_id: agent_id.clone(),
+            session_id: eph_id.clone(),
+        };
+        eph.delegated_by = Some(main_ref.clone());
+        eph.delegation_root = Some(main_ref.clone());
+        eph.member_name = Some("edge_audit".into());
+        eph.messages = UsageMessageTotals {
+            user: 1,
+            assistant: 1,
+            tool: 2,
+            err: 0,
+        };
+        eph.tools.insert("bash".into(), (2, 2));
         eph.llm_ok = 1;
         eph.requests.push(StoredUsageRequest {
             position: 1,
@@ -1115,6 +1244,10 @@ mod tests {
         assert_eq!(all.tokens.total, Some(7_950));
         assert_eq!(all.by_key.len(), 1);
         assert_eq!(all.by_key[0].key_profile, "cus-resp · CUS_RESP_API_KEY");
+        assert_eq!(all.by_tool.len(), 1);
+        assert_eq!(all.by_tool[0].name, "bash");
+        assert_eq!(all.by_tool[0].calls, 2);
+        assert_eq!(all.messages.tool, 2);
 
         // Excluding delegated omits the ephemeral child cleanly.
         let main_only = reloaded.query(
@@ -1126,5 +1259,36 @@ mod tests {
         );
         assert_eq!(main_only.sessions_total, 1);
         assert_eq!(main_only.tokens.total, Some(5_350));
+
+        // Scoped root_session query returns main + its delegated ephemeral child.
+        let tree = reloaded.query(
+            &UsageQueryRequest {
+                root_session: Some(main_ref.clone()),
+                include_delegated: true,
+                ..UsageQueryRequest::default()
+            },
+            1_795_860_020_000,
+        );
+        assert_eq!(tree.sessions_total, 2);
+        assert_eq!(tree.tokens.total, Some(7_950));
+        assert!(tree.top_sessions.iter().any(|row| {
+            row.session_id == eph_id
+                && row.member_name.as_deref() == Some("edge_audit")
+                && row.delegation_root.as_ref() == Some(&main_ref)
+        }));
+
+        // Scoped single-session query returns the reclaimed ephemeral subagent alone.
+        let single_child = reloaded.query(
+            &UsageQueryRequest {
+                session: Some(eph_ref),
+                ..UsageQueryRequest::default()
+            },
+            1_795_860_020_000,
+        );
+        assert_eq!(single_child.sessions_total, 1);
+        assert_eq!(single_child.delegated_sessions, 1);
+        assert_eq!(single_child.tokens.total, Some(2_600));
+        assert_eq!(single_child.by_tool[0].name, "bash");
+        assert_eq!(single_child.messages.user, 1);
     }
 }

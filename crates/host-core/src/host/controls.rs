@@ -49,8 +49,11 @@ impl Host {
         target: &SessionRef,
         request: SessionControlRequest,
     ) -> Result<SessionControlReceipt, Fault> {
-        self.session(caller, target)?
-            .control(caller, request, SessionControlKind::Pause)
+        let receipt =
+            self.session(caller, target)?
+                .control(caller, request, SessionControlKind::Pause)?;
+        self.cascade_parent_pause(target, true);
+        Ok(receipt)
     }
     pub fn session_resume(
         &self,
@@ -58,8 +61,63 @@ impl Host {
         target: &SessionRef,
         request: SessionControlRequest,
     ) -> Result<SessionControlReceipt, Fault> {
-        self.session(caller, target)?
-            .control(caller, request, SessionControlKind::Resume)
+        let receipt =
+            self.session(caller, target)?
+                .control(caller, request, SessionControlKind::Resume)?;
+        if !receipt
+            .result
+            .pause_reasons
+            .contains(&PauseReason::Explicit)
+        {
+            self.cascade_parent_pause(target, false);
+        }
+        Ok(receipt)
+    }
+
+    fn cascade_parent_pause(&self, ancestor: &SessionRef, paused: bool) {
+        let agents: Vec<Arc<AgentOwner>> = {
+            let state = self.state.lock().expect("Host mutex poisoned");
+            state.agents.values().cloned().collect()
+        };
+        let mut sessions = std::collections::HashMap::new();
+        for agent in agents {
+            for session in agent.session_handles() {
+                let (session_ref, parent, explicitly_paused) = session.delegation_pause_link();
+                sessions.insert(session_ref, (session, parent, explicitly_paused));
+            }
+        }
+        let max_depth = sessions.len();
+        let mut targets = Vec::new();
+        for (session_ref, (controller, parent, _)) in &sessions {
+            if session_ref == ancestor {
+                continue;
+            }
+            let mut cursor = parent.as_ref();
+            let mut blocked_by_explicit = false;
+            let mut steps = 0usize;
+            while let Some(current) = cursor {
+                if current == ancestor {
+                    if paused || !blocked_by_explicit {
+                        targets.push(Arc::clone(controller));
+                    }
+                    break;
+                }
+                steps += 1;
+                if steps > max_depth {
+                    break;
+                }
+                let Some((_, next_parent, next_explicit)) = sessions.get(current) else {
+                    break;
+                };
+                if *next_explicit {
+                    blocked_by_explicit = true;
+                }
+                cursor = next_parent.as_ref();
+            }
+        }
+        for child in targets {
+            child.set_parent_paused(paused);
+        }
     }
     pub fn session_load(
         &self,

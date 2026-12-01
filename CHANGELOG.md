@@ -1,10 +1,23 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.14.3` · **Updated**: `2026-12-01`
+> - **Baseline**: `0.14.7` · **Updated**: `2026-12-02`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
+
+## 0.14.7 — 2026-12-02
+
+- **Structured Iterative Compaction & Long-Running Subagent Reliability**:
+  - Explicitly disable hosted `web_search` (`WebSearchMode::Off`) on compaction summarization utility requests in `host-compaction` so Responses models with default `web_search` enabled never invoke web search while summarizing conversation history.
+  - Upgrade the compaction summarizer prompt to a structured iterative handoff layout (`Current Objective & Constraints`, `Instruction Timeline & Shifts`, `Completed & Superseded Work`, `Key Files, Symbols & Tool Facts`, `Active Delegations & Team State`, `Current Work & Immediate Next Step`) where newer turns and mid-turn steering supersede earlier directions instead of resurrecting stale prompts.
+  - Decouple mid-turn continuation framing (`ContinuationHint`) from single-user verbatim matching: always append a continuation note across 2nd+ automatic compactions within long Turns, filter verbatim carry-over strictly to authoritative directives of the active Turn (`MessageSource::User` on top-level sessions; `User` or non-result `Parent` messages on delegated subagents, never `[delegation result]` or peer chatter), cap verbatim carry-over at `4 KiB`, and fall back to summary+continuation before failing with `NoProgress`.
+- **Cascade `/pause` & `/continue` to Delegated Subagents (`PauseReason::ParentPaused`)**:
+  - `Host::session_pause` now cascades `PauseReason::ParentPaused` to all open descendant delegated sessions (including nested subagent trees) and newly registered delegations under a paused parent, halting child Turns at their next safe step boundary.
+  - `Host::session_resume` clears `ParentPaused` on descendants while preserving any individually paused (`PauseReason::Explicit`) child or subtree; explicitly resuming a `ParentPaused` child directly unpauses that child.
+- **Scoped Session & Delegation-Tree Usage Queries**:
+  - `StoredSessionUsage` and `SessionUsageRow` now retain `delegated_by`, `delegation_root`, `member_name`, per-tool call/success counts (`by_tool`), and message counts (`messages`) across both `usage/index.json` (schema v2) and durable `usage/ephemeral.jsonl` memory-session ledgers.
+  - `UsageQueryRequest` adds optional `root_session` and `session` filters so frontends can inspect individual delegated subagents (including reclaimed `StorageMode::Memory` tasks) and root+descendant totals natively via `usage.query`.
 
 ## 0.14.3 — 2026-12-01
 

@@ -1,7 +1,7 @@
 # Architecture
 
 > - **Purpose**: Workspace module overview, direct ownership hierarchy, crate layering, concurrency boundaries, and core execution invariants.
-> - **Baseline**: `0.14.2` · **Updated**: `2026-12-01`
+> - **Baseline**: `0.14.7` · **Updated**: `2026-12-02`
 > - **Update when**: Adding/splitting crates or major modules, changing lock/ownership boundaries, storage schema, or execution/compaction/usage architecture.
 
 ## Table of Contents
@@ -103,7 +103,12 @@ Consult each crate's `crates/<crate>/README.md` for module-level contracts and
 - A public Turn freezes its effective model, reasoning, tools, approval policy,
   Role/Agent instructions and workspace at Turn start.
 - Ordinary and compaction model calls share transport safety and explicit
-  deadlines; transient retries occur only before output begins.
+  deadlines; transient retries occur only before output begins. Compaction
+  utility requests explicitly set `WebSearchMode::Off`, produce structured
+  iterative handoff summaries where newer turns/steering supersede earlier
+  goals, and carry turn-scoped source-aware `ContinuationHint` directives
+  (preserving continuation framing across repeated mid-turn compactions while
+  filtering out `[delegation result]` and peer chatter).
 - The `agent` delegation tool binds strictly to the calling root delegation
   scope:
   - `send(target: { kind: "parent" })` resolves the exact parent Session;
@@ -115,15 +120,26 @@ Consult each crate's `crates/<crate>/README.md` for module-level contracts and
     immediate wake-up priority for user `Steer` inputs.
   - Root scopes enforce `MAX_SCOPE_ACTIVE_CHILDREN = 12` and per-member spawn
     grants (`allow_spawn` / delegation depth).
+  - `Host::session_pause` halts active Turns at their next safe step boundary
+    and cascades `PauseReason::ParentPaused` recursively to open delegated
+    descendants (with newly registered delegations under a paused parent
+    inheriting `ParentPaused`). `Host::session_resume` clears `ParentPaused` on
+    descendants while preserving any explicitly paused (`PauseReason::Explicit`)
+    child or subtree; directly resuming a `ParentPaused` child unpauses it.
 
 ## Usage telemetry index
 
-`Host::usage_query` (`usage.query` RPC) owns all cross-session aggregation:
+`Host::usage_query` (`usage.query` RPC) owns all cross-session and scoped
+delegation-tree aggregation:
 - Maintains an incremental derived index at `<data-root>/usage/index.json`
-  (tracking per-session `last_activity_ms` and `scanned_records`) plus a durable
-  ephemeral ledger at `<data-root>/usage/ephemeral.jsonl` recorded before
-  `memory` children are retired.
-- Frontends never scan `<data-root>/sessions` directly.
+  (schema v2, tracking per-session `last_activity_ms`, `scanned_records`,
+  `delegated_by`, `delegation_root`, `member_name`, `messages`, and per-tool
+  `by_tool` counts) plus a durable ephemeral ledger at
+  `<data-root>/usage/ephemeral.jsonl` recorded before `memory` children are
+  retired.
+- Supports optional `root_session` and `session` filters so frontends can
+  inspect individual delegated subagents (including reclaimed `memory` tasks)
+  and combined root+descendant totals without scanning `<data-root>/sessions`.
 
 ## Security & credential boundaries
 

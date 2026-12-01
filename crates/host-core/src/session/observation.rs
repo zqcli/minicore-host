@@ -389,8 +389,8 @@ impl SessionController {
             self.publish(&mut state);
             return false;
         }
-        // An explicit pause stops the Turn before issuing the next model request.
-        if state.paused {
+        // An explicit or parent-cascaded pause stops the Turn before issuing the next model request.
+        if state.is_step_paused() {
             return false;
         }
         // The final input check and request admission are one atomic boundary.

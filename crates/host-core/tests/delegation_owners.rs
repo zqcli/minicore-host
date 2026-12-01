@@ -1733,3 +1733,141 @@ async fn successful_preparation_after_close_transfers_discarded_task_before_reti
 async fn failed_preparation_after_close_transfers_discarded_task_before_retirement() {
     close_during_preparation_hands_off_discarded_task(true).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parent_pause_cascades_to_delegated_children_and_resume_preserves_explicit_child_pause() {
+    let mut f = setup(3, None, false);
+    let caller = f.connection.caller();
+    let parent = agent(&f).await;
+    let child_a = agent(&f).await;
+    let child_b = agent(&f).await;
+
+    send(&f, &parent);
+    let cap = recv(&mut f.bindings).await.capability();
+    recv(&mut f.starts).await;
+    cap.prepare_scope(hooks()).unwrap();
+
+    let task_a = input(MessageMode::FollowUp);
+    let rel_a = registration(&cap, child_a.clone(), &task_a);
+    let (sink_a, mut results_a) = mpsc::unbounded_channel();
+    let _permit_a = cap
+        .prepare_delegation(rel_a.clone(), Arc::new(Sink(sink_a)))
+        .unwrap();
+
+    let task_b = input(MessageMode::FollowUp);
+    let rel_b = registration(&cap, child_b.clone(), &task_b);
+    let (sink_b, _results_b) = mpsc::unbounded_channel();
+    let _permit_b = cap
+        .prepare_delegation(rel_b.clone(), Arc::new(Sink(sink_b)))
+        .unwrap();
+
+    // Explicitly pause child_b before pausing parent.
+    let child_b_paused = f
+        .host
+        .session_pause(
+            &caller,
+            &child_b,
+            SessionControlRequest {
+                operation_id: OperationId::new().unwrap(),
+            },
+        )
+        .unwrap();
+    assert_eq!(child_b_paused.result.pause_reasons, [PauseReason::Explicit]);
+
+    // Pausing parent cascades ParentPaused to both delegated children.
+    let parent_paused = f
+        .host
+        .session_pause(
+            &caller,
+            &parent,
+            SessionControlRequest {
+                operation_id: OperationId::new().unwrap(),
+            },
+        )
+        .unwrap();
+    assert_eq!(parent_paused.result.pause_reasons, [PauseReason::Explicit]);
+
+    let state_a = f.host.session_state(&caller, &child_a).unwrap();
+    assert_eq!(state_a.data.scheduling, Scheduling::Paused);
+    assert_eq!(state_a.data.pause_reasons, [PauseReason::ParentPaused]);
+
+    let state_b = f.host.session_state(&caller, &child_b).unwrap();
+    assert_eq!(state_b.data.scheduling, Scheduling::Paused);
+    assert_eq!(
+        state_b.data.pause_reasons,
+        [PauseReason::Explicit, PauseReason::ParentPaused]
+    );
+
+    // Delegating work to child_a while parent is paused queues without starting a Turn.
+    cap.send_delegated(&rel_a, task_a).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(120), f.starts.recv())
+            .await
+            .is_err(),
+        "child_a must remain paused until parent resumes"
+    );
+
+    // Resuming parent clears ParentPaused on child_a and starts its queued Turn,
+    // while keeping child_b explicitly paused.
+    let parent_resumed = f
+        .host
+        .session_resume(
+            &caller,
+            &parent,
+            SessionControlRequest {
+                operation_id: OperationId::new().unwrap(),
+            },
+        )
+        .unwrap();
+    assert_eq!(parent_resumed.result.scheduling, Scheduling::Auto);
+
+    let state_a_after = f.host.session_state(&caller, &child_a).unwrap();
+    assert_eq!(state_a_after.data.scheduling, Scheduling::Auto);
+    assert!(state_a_after.data.pause_reasons.is_empty());
+
+    let state_b_after = f.host.session_state(&caller, &child_b).unwrap();
+    assert_eq!(state_b_after.data.scheduling, Scheduling::Paused);
+    assert_eq!(state_b_after.data.pause_reasons, [PauseReason::Explicit]);
+
+    recv(&mut f.bindings).await;
+    recv(&mut f.starts).await;
+    complete(&f.events[1], "child_a resumed");
+    let completion_a = recv(&mut results_a).await;
+    assert_eq!(
+        completion_a.results[0].info.outcome,
+        Some(TurnOutcome::Completed)
+    );
+
+    // Individual resume on a ParentPaused child works even while parent is paused.
+    f.host
+        .session_pause(
+            &caller,
+            &parent,
+            SessionControlRequest {
+                operation_id: OperationId::new().unwrap(),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        f.host
+            .session_state(&caller, &child_a)
+            .unwrap()
+            .data
+            .pause_reasons,
+        [PauseReason::ParentPaused]
+    );
+    let child_a_unpaused = f
+        .host
+        .session_resume(
+            &caller,
+            &child_a,
+            SessionControlRequest {
+                operation_id: OperationId::new().unwrap(),
+            },
+        )
+        .unwrap();
+    assert_eq!(child_a_unpaused.result.scheduling, Scheduling::Auto);
+    assert!(child_a_unpaused.result.pause_reasons.is_empty());
+
+    f.host.cancel_session(&caller, &parent, false).unwrap();
+}

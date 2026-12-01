@@ -1,7 +1,7 @@
 # Backend Requirements & Bug Tracker
 
 > - **Purpose**: Active feature roadmap and verified backend bugs owned by `minicore-host` (keep items version-free).
-> - **Baseline**: `0.14.2` · **Updated**: `2026-12-01`
+> - **Baseline**: `0.14.7` · **Updated**: `2026-12-02`
 > - **Update when**: Adding a new Host requirement or verified bug, moving status (`[ ]` / `[-]` / `[x]`), or closing completed work.
 > - **Cross-repo**: Terminal frontend → `../minicore-tui/docs/requirements.md` · Web frontend → `../minicore-web/AGENTS.md`
 > - **Status legend**: `[ ]` Planned · `[-]` In progress · `[x]` Completed
@@ -35,6 +35,9 @@
 
 ## Completed Milestones
 
+- [x] **Structured iterative compaction & long-running subagent reliability** — Explicitly disabled `web_search` on compaction utility requests, upgraded summarizer prompt to an iterative structured handoff where newer turns/steering supersede earlier goals, and added turn-scoped source-aware `ContinuationHint` (preserving continuation framing across 2nd+ mid-turn compactions and filtering out `[delegation result]` / peer messages with a 4 KiB verbatim cap).
+- [x] **Cascade `/pause` & `/continue` across delegated subtrees (`PauseReason::ParentPaused`)** — `Host::session_pause` halts active Turns at safe step boundaries and cascades `ParentPaused` to open delegated descendants (including newly registered children under a paused parent); `Host::session_resume` clears `ParentPaused` while preserving any individually paused (`Explicit`) child or subtree, and explicitly resuming a `ParentPaused` child unpauses it directly.
+- [x] **Scoped delegation usage attribution (`usage/index.json` v2 & `root_session`/`session` filters)** — Retained `delegated_by`, `delegation_root`, `member_name`, `messages`, and per-tool `by_tool` counts in both `usage/index.json` and `usage/ephemeral.jsonl`, with optional `root_session` and `session` filters on `UsageQueryRequest`.
 - [x] **Default model & automatic stale-session fallback** — Added optional `default_model` in `host.json` and 3-level fallback (Agent default → Host `default_model` → first configured model) on startup/reload for open persisted Sessions whose saved model was removed or renamed, leaving valid and closed Sessions untouched.
 - [x] **`F1` [P1] `agent` delegation tool orchestration overhaul (`H2`, `H3`, `H4`, `H7`, `H8`, `H9`, `H10`)**:
   - `create` guides `resource: "session"` (default `memory`) + inline initial `text` (`H8`, `H10`).

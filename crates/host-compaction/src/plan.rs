@@ -60,6 +60,20 @@ pub struct ContextEstimate {
     pub basis: EstimateBasis,
 }
 
+/// Optional turn-scoped continuation hints supplied by the Session owner.
+/// When omitted (e.g. standalone engine callers), `generate()` infers mid-turn
+/// continuation directly from `HistoryItem` variants.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ContinuationHint {
+    /// Effective indices in `source.items` of authoritative directives belonging
+    /// to the currently active Turn (excluding earlier completed Turns, child
+    /// `[delegation result]` notifications, and non-controlling peer messages).
+    pub active_directives: Vec<usize>,
+    /// Whether compaction is running mid-Turn (automatic before a model step)
+    /// rather than on an idle Session.
+    pub active_turn: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct CompactionPlan {
     pub(crate) source: HistorySnapshot,
@@ -71,8 +85,13 @@ pub struct CompactionPlan {
     pub(crate) summary_target: u64,
     pub(crate) original_estimated_tokens: u64,
     pub(crate) estimate: ContextEstimate,
+    pub(crate) continuation: Option<ContinuationHint>,
 }
 impl CompactionPlan {
+    pub fn with_continuation(mut self, hint: ContinuationHint) -> Self {
+        self.continuation = Some(hint);
+        self
+    }
     pub fn source(&self) -> &HistorySnapshot {
         &self.source
     }
@@ -310,6 +329,7 @@ fn prepare_estimated(
         summary_target,
         original_estimated_tokens,
         estimate,
+        continuation: None,
     }))
 }
 

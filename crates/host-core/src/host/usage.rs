@@ -9,6 +9,7 @@ struct PendingUsageUpdate {
     key: String,
     info: crate::SessionInfo,
     is_delegated: bool,
+    member_name: Option<String>,
     delta: Vec<HistoryRecordData>,
     total_len: usize,
     is_ephemeral: bool,
@@ -37,7 +38,8 @@ impl Host {
     /// Captures a closed `StorageMode::Memory` session's usage rollup into the
     /// durable `usage/ephemeral.jsonl` ledger before its memory history is reclaimed.
     pub(crate) async fn record_ephemeral_session_usage(&self, session: &Arc<SessionController>) {
-        let Some((info, is_delegated, delta, total_len)) = session.usage_history_delta(0).await
+        let Some((info, is_delegated, member_name, delta, total_len)) =
+            session.usage_history_delta(0).await
         else {
             return;
         };
@@ -56,6 +58,9 @@ impl Host {
             true,
             info.last_activity_at.unix_milliseconds(),
         );
+        entry.delegated_by = info.delegated_by;
+        entry.delegation_root = info.delegation_root;
+        entry.member_name = member_name;
         entry.ingest(&delta, &key_env);
         entry.scanned_records = total_len;
         if entry.requests.is_empty() {
@@ -129,13 +134,14 @@ impl Host {
             }
             let from_pos = cached.map_or(0, |(_, len)| len);
             let is_ephemeral = info.mode == StorageMode::Memory;
-            if let Some((fresh_info, fresh_del, delta, total_len)) =
+            if let Some((fresh_info, fresh_del, member_name, delta, total_len)) =
                 session.usage_history_delta(from_pos).await
             {
                 updates.push(PendingUsageUpdate {
                     key,
                     info: fresh_info,
                     is_delegated: fresh_del,
+                    member_name,
                     delta,
                     total_len,
                     is_ephemeral,
@@ -153,6 +159,7 @@ impl Host {
             key,
             info,
             is_delegated,
+            member_name,
             delta,
             total_len,
             is_ephemeral,
@@ -175,6 +182,15 @@ impl Host {
             entry.preview = info.first_user_preview;
             entry.default_model = info.config.model.as_str().to_owned();
             entry.is_delegated = is_delegated;
+            if info.delegated_by.is_some() {
+                entry.delegated_by = info.delegated_by;
+            }
+            if info.delegation_root.is_some() {
+                entry.delegation_root = info.delegation_root;
+            }
+            if member_name.is_some() {
+                entry.member_name = member_name;
+            }
             entry.last_activity_ms = info.last_activity_at.unix_milliseconds();
             if !delta.is_empty() {
                 entry.ingest(&delta, &key_env);

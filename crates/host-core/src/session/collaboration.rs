@@ -11,7 +11,7 @@ pub(crate) struct SessionSenderFacts {
 }
 
 pub(super) struct DelegationSlot {
-    relation: Arc<DelegationState>,
+    pub(super) relation: Arc<DelegationState>,
     sink: Arc<dyn DelegationSink>,
     accepted: BTreeSet<MessageId>,
     first_bound_turn: Option<TurnId>,

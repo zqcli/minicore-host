@@ -4,6 +4,7 @@ use super::*;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::session) struct Schedule {
     paused: bool,
+    parent_paused: bool,
     failure_paused: bool,
     unloaded_with_input: bool,
     residency: Residency,
@@ -13,6 +14,7 @@ impl Schedule {
     pub(in crate::session) fn capture(state: &SessionState) -> Self {
         Self {
             paused: state.paused,
+            parent_paused: state.parent_paused,
             failure_paused: state.failure_paused,
             unloaded_with_input: state.unloaded_with_input,
             residency: state.residency,
@@ -43,6 +45,7 @@ impl SessionController {
                     "reason",
                     "controller_revision",
                     "paused",
+                    "parent_paused",
                     "execution_failure",
                     "unloaded_with_input",
                     "residency",
@@ -61,6 +64,7 @@ impl SessionController {
                 .attribute("reason", reason)
                 .attribute("controller_revision", state.controller_revision)
                 .attribute("paused", current.paused)
+                .attribute("parent_paused", current.parent_paused)
                 .attribute("execution_failure", current.failure_paused)
                 .attribute("unloaded_with_input", current.unloaded_with_input)
                 .attribute("blocked", current.blocked)

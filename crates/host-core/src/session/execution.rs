@@ -801,11 +801,14 @@ impl SessionController {
         stopped
     }
     fn is_explicitly_paused(&self) -> bool {
-        self.state.lock().expect("Session mutex poisoned").paused
+        self.state
+            .lock()
+            .expect("Session mutex poisoned")
+            .is_step_paused()
     }
-    /// Waits at a safe Turn step boundary while `state.paused` is set, waking
-    /// immediately on resume, cancel, Session close, Agent stop, Host stop, or
-    /// Turn deadline. Returns `true` when execution may proceed, `false` when
+    /// Waits at a safe Turn step boundary while `state.paused` or `state.parent_paused`
+    /// is set, waking immediately on resume, cancel, Session close, Agent stop, Host
+    /// stop, or Turn deadline. Returns `true` when execution may proceed, `false` when
     /// the Turn has been stopped.
     async fn wait_while_paused(
         &self,
@@ -823,7 +826,7 @@ impl SessionController {
                     self.publish(&mut state);
                     return false;
                 }
-                if !state.paused {
+                if !state.is_step_paused() {
                     return true;
                 }
                 if let Some(active) = state

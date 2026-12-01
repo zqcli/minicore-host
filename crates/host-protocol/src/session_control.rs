@@ -67,6 +67,7 @@ crate::control_receipt!(SessionCloseReceipt, SessionCloseKind, SessionClose, "se
 #[serde(rename_all = "snake_case")]
 pub enum PauseReason {
     Explicit,
+    ParentPaused,
     ExecutionFailure,
     UnloadedWithInput,
 }

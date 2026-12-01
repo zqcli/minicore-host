@@ -11,9 +11,10 @@ mod source;
 mod utility;
 
 pub use plan::{
-    CompactionCandidate, CompactionPlan, ContextEstimate, EstimateBasis, HistorySnapshot,
-    UsageAnchor, estimate_context, estimate_context_with_anchor, estimate_request_tokens, prepare,
-    prepare_automatic, prepare_automatic_with_anchor, prepare_with_anchor,
+    CompactionCandidate, CompactionPlan, ContextEstimate, ContinuationHint, EstimateBasis,
+    HistorySnapshot, UsageAnchor, estimate_context, estimate_context_with_anchor,
+    estimate_request_tokens, prepare, prepare_automatic, prepare_automatic_with_anchor,
+    prepare_with_anchor,
 };
 pub use utility::{GenerationFailure, UtilityUsage, generate};
 

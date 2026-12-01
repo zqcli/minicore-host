@@ -123,6 +123,7 @@ struct SessionState {
     lifecycle: SessionLifecycle,
     end_reason: Option<String>,
     paused: bool,
+    parent_paused: bool,
     pause_generation: u64,
     failure_paused: bool,
     unloaded_with_input: bool,
@@ -207,6 +208,9 @@ impl SessionState {
     fn total_next_turn_len(&self) -> usize {
         self.user_inputs.next_turn_len() + self.agent_inputs.next_turn_len()
     }
+    pub(super) fn is_step_paused(&self) -> bool {
+        self.paused || self.parent_paused
+    }
 }
 
 pub(crate) struct SessionController {
@@ -284,6 +288,7 @@ impl SessionController {
             lifecycle: SessionLifecycle::Open,
             end_reason: None,
             paused: false,
+            parent_paused: false,
             pause_generation: 0,
             failure_paused: false,
             unloaded_with_input: false,
@@ -428,6 +433,7 @@ impl SessionController {
                 .as_ref()
                 .is_some_and(|scope| scope.sealed.load(Ordering::SeqCst))
             && !state.paused
+            && !state.parent_paused
             && state.compaction.is_none()
             && !state.failure_paused
             && !state.unloaded_with_input

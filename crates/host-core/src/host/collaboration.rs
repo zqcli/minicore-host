@@ -26,10 +26,15 @@ impl Host {
         let parent = self.session(&caller, &registration.parent)?;
         let child = self.session(&caller, &registration.child)?;
         let scope = parent.scope_owned(&registration.root)?;
-        self.access.accept_business(&caller, || {
+        let parent_paused = parent.is_paused_for_delegation();
+        let permit = self.access.accept_business(&caller, || {
             scope.check_open()?;
             child.register_delegation_owned(registration, Arc::downgrade(&parent), scope, sink)
-        })
+        })?;
+        if parent_paused {
+            child.set_parent_paused(true);
+        }
+        Ok(permit)
     }
     pub(crate) fn send_delegated_owned(
         &self,

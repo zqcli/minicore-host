@@ -95,6 +95,7 @@ impl SessionController {
     pub(super) fn control_facts(state: &SessionState) -> SessionControlFacts {
         let pause_reasons = [
             state.paused.then_some(PauseReason::Explicit),
+            state.parent_paused.then_some(PauseReason::ParentPaused),
             state
                 .failure_paused
                 .then_some(PauseReason::ExecutionFailure),
@@ -304,5 +305,65 @@ impl SessionController {
         if enabled {
             self.wake();
         }
+    }
+
+    pub(crate) fn is_paused_for_delegation(&self) -> bool {
+        let state = self.state.lock().expect("Session mutex poisoned");
+        state.is_step_paused()
+    }
+
+    pub(crate) fn delegation_pause_link(&self) -> (SessionRef, Option<SessionRef>, bool) {
+        let state = self.state.lock().expect("Session mutex poisoned");
+        let self_ref = SessionRef {
+            agent_id: self.agent_id.clone(),
+            session_id: self.id.clone(),
+        };
+        let parent = state
+            .delegation
+            .as_ref()
+            .map(|slot| slot.relation.registration.parent.clone())
+            .or_else(|| state.info.delegated_by.clone());
+        (self_ref, parent, state.paused)
+    }
+
+    pub(crate) fn set_parent_paused(self: &Arc<Self>, paused: bool) -> bool {
+        if !paused {
+            let _ = self.ensure_executor();
+        }
+        let (changed, record) = {
+            let mut state = self.state.lock().expect("Session mutex poisoned");
+            if state.lifecycle != SessionLifecycle::Open
+                || state.releasing
+                || state.released
+                || state.reclaimed
+            {
+                return false;
+            }
+            if state.parent_paused == paused {
+                return false;
+            }
+            let previous = diagnostics::Schedule::capture(&state);
+            state.parent_paused = paused;
+            if paused {
+                state.pause_generation = state.pause_generation.saturating_add(1);
+            }
+            self.publish(&mut state);
+            let record = self.scheduling_record(
+                &state,
+                previous,
+                if paused {
+                    "parent_pause"
+                } else {
+                    "parent_resume"
+                },
+                None,
+            );
+            (true, record)
+        };
+        diagnostic::emit(record);
+        if changed && !paused {
+            self.wake();
+        }
+        changed
     }
 }

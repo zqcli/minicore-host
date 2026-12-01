@@ -1,11 +1,11 @@
 # minicore-host
 
 > - **Purpose**: Human landing page, quickstart, and top-level documentation index for `minicore-host`.
-> - **Baseline**: `0.13.9` · **Updated**: `2026-11-29`
+> - **Baseline**: `0.14.7` · **Updated**: `2026-12-02`
 > - **Update when**: Quickstart commands, core capabilities, or top-level doc links change. Keep detailed config/approval rules in `docs/guide.md`.
 
 Multi-agent, multi-session Host backend workspace for MiniCore. The workspace
-implements [SPEC.md](SPEC.md) (design v4.11.13) with strict owner boundaries,
+implements [SPEC.md](SPEC.md) (design v4.11.16) with strict owner boundaries,
 native durable storage, Session-owned Turn execution, OpenAI-compatible
 providers (Chat Completions and Responses SSE/WSS), scoped workspace/diff
 queries, native `usage.query` telemetry indexing, and the owner-bound `agent`

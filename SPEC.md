@@ -1,8 +1,8 @@
 > - **Purpose**: Normative backend, object-ownership, execution, and protocol specification (single source of truth for Host semantics).
-> - **Baseline**: `0.14.3` (design `v4.11.15`) · **Updated**: `2026-12-01`
+> - **Baseline**: `0.14.7` (design `v4.11.16`) · **Updated**: `2026-12-02`
 > - **Update when**: Changing any protocol schema, ownership boundary, Turn/delegation/tree rule, persistence semantics, or acceptance invariant. Keep operational config details in `docs/guide.md`.
 
-**设计基线：v4.11.15｜2026-11-30。** Host 管理自身与直属对象，其他 Host 的连接与调用归工具。对象按直接归属标识，会话内操作复用已有 Session 调用上下文；普通消息正文仅为 text。异步委派采用 DSH 模式：启动工具返回受理事实后结束，子 Session 独立执行，最终结果作为新消息通知原直接父方。SessionController 通过可复用的 `InputLanes` 抽象分别持有独立的 User 队列（`next_step` / `next_turn`）与 Agent 队列（`agent_next_step` / `agent_next_turn`），由既有任务唯一驱动完整 Turn，并保持人工优先消费顺序；同 workspace 的内部 Runtime 提供模型调用和工具执行原语。`MessageSource::Agent` 由 Host 权威补齐 `member`、`agent_name`、`role`、`relation` 与 `message_kind`，Agent 来源的 `Input context` 额外附带 `mode` 与 `received_at`。`AgentSummary` 与 `SessionSummary` 暴露 `role` 与双通道排队计数。模型响应结束、Turn 结束和子执行结束分别表达。核心流程保留明确的状态、交接与竞争边界；辅助接口首版提供实际对接所需的基本功能。回执、事件、状态、读取、持久记录、执行交接、配置、错误与交互共用已有身份和类型定义，各自表达对应事实。
+**设计基线：v4.11.16｜2026-12-02。** Host 管理自身与直属对象，其他 Host 的连接与调用归工具。对象按直接归属标识，会话内操作复用已有 Session 调用上下文；普通消息正文仅为 text。异步委派采用 DSH 模式：启动工具返回受理事实后结束，子 Session 独立执行，最终结果作为新消息通知原直接父方。SessionController 通过可复用的 `InputLanes` 抽象分别持有独立的 User 队列（`next_step` / `next_turn`）与 Agent 队列（`agent_next_step` / `agent_next_turn`），由既有任务唯一驱动完整 Turn，并保持人工优先消费顺序；同 workspace 的内部 Runtime 提供模型调用和工具执行原语。`MessageSource::Agent` 由 Host 权威补齐 `member`、`agent_name`、`role`、`relation` 与 `message_kind`，Agent 来源的 `Input context` 额外附带 `mode` 与 `received_at`。`AgentSummary` 与 `SessionSummary` 暴露 `role` 与双通道排队计数。模型响应结束、Turn 结束和子执行结束分别表达。核心流程保留明确的状态、交接与竞争边界；辅助接口首版提供实际对接所需的基本功能。回执、事件、状态、读取、持久记录、执行交接、配置、错误与交互共用已有身份和类型定义，各自表达对应事实。
 
 阅读主线：先确定对象和直接所有者，再看创建、输入、执行、工具结果交接与关闭，最后核对接口、观察、错误和验收。每类规则在对应章节集中定义，接口目录只维护一份；验收章节保留用于验证这些规则的场景。
 
@@ -325,8 +325,8 @@ SessionController 管理活动 Turn、next-step 与 next-turn、交互、保存�
 | --- | --- | --- |
 | session.load | 加载 open Session 的内存上下文或校验 persistent 历史 | 不清除显式暂停或硬阻塞；closed 不重开 |
 | session.unload | 无活动 Turn、交互、压缩及待收尾工具时释放 Runner；有队列时先暂停 | Controller 保留两队列及必要上下文；有效委派通知不绑定旧 LoadId，正常加载后仍可接收 |
-| session.pause | 阻止两队列的未绑定输入消费 | 当前 Turn 及已接受子执行可继续；仍可收件和回答已有交互 |
-| session.resume | 校验必要历史后清除允许解除的暂停，调度本次运行中的输入 | 不重放旧 bound 输入，不重建上次运行的队列或委派 |
+| session.pause | 阻止两队列的未绑定输入消费，在安全步骤边界（模型请求或工具批次前）暂停活动 Turn，并向未关闭的委派子树级联 `parent_paused` | 已发出的模型/工具步骤完成后停在安全边界；仍可收件和回答已有交互；新建委派自动继承父暂停 |
+| session.resume | 校验必要历史后清除允许解除的暂停（对子孙会话清除 `parent_paused` 且保留其独立 `explicit` 暂停；直接恢复 `parent_paused` 子会话可单独放行），调度本次运行中的输入 | 不重放旧 bound 输入，不重建上次运行的队列或委派 |
 | turn.cancel | 核对指定活动 Turn 后取消本轮，默认清除当时两队列的未绑定输入；keep_inbox=true 时保留 | 不自动设置 Session 暂停，不取消已独立受理的子执行；未成功认领取消不清队列；该 Turn 已在取消或收尾时不再清队列 |
 | session.cancel | 取消本 Session 当时的活动执行，默认清除已有两队列；keep_inbox=true 时保留 | 不封闭收件、不自动暂停；取消后新到的 waking 输入留给下一 Turn，显式暂停仍然有效 |
 | session.close | 封闭接收和新 Turn，取消自身活动并明确处置未消费输入 | 普通成员关闭只处理自身；若为根协作范围持有者，先封闭并收尾该范围再 closed |
@@ -1025,7 +1025,7 @@ type SessionControlReceipt<K extends SessionControlKind> =
 
 agent.stop 在目标 Agent 已封闭本方接收与调度、接管逐层停止工作后返回 stopping 或实际 stopped；下层取消仍按原 keep_inbox 语义保留约定队列，不借用普通取消的默认清队列行为。Agent 不因回执新增独立 revision，stopped 也不表示所属 Session 已 closed。
 
-session.pause 先落实暂停再返回，scheduling 必须反映 paused；当前 Turn 及独立子执行仍按原规则继续。session.resume 保留历史校验、可解除暂停及真实硬阻塞要求：尚在加载或校验时返回真实驻留、暂停或阻塞事实，不声称已经恢复执行；条件满足后才按原边界解除相应暂停。后续状态变化与失败沿用 Session 状态、事件和查询，不另返回第二份原调用结果。
+session.pause 先落实暂停再返回，scheduling 必须反映 paused，并在安全步骤边界暂停活动 Turn 同时向未关闭的委派子孙级联 `parent_paused`（在暂停期间新登记的子委派自动继承 `parent_paused`）。session.resume 保留历史校验、可解除暂停及真实硬阻塞要求：尚在加载或校验时返回真实驻留、暂停或阻塞事实，不声称已经恢复执行；条件满足后才按原边界解除相应暂停，并对委派子孙仅清除 `parent_paused` 而不覆盖其独立 `explicit` 暂停（直接对 `parent_paused` 子会话调用 `session.resume` 可单独解除其暂停）。后续状态变化与失败沿用 Session 状态、事件和查询，不另返回第二份原调用结果。
 
 session.load 不解除暂停，加载中如实返回 loading，失败沿既有 Fault 与 unloaded 状态处理。session.unload 仍先核对无活动 Turn、交互、压缩及待收尾工具等前置条件；有队列时先暂停，回执共同带出真实 scheduling、pause_reasons 和 residency。unloading 不等于 unloaded，load_id 按实际驻留适用性保留；唯一必要上下文仍由 Controller 持有。提前返回不放宽这些检查，不把状态字段当成已经完成或可以立即执行后续业务的保证。
 
@@ -1553,7 +1553,7 @@ turn.cancel 先核对指定执行，仅成功认领取消时才执行附带的�
 | --- | --- | --- |
 | model.list | Q | 查询用户已配置、当前 Host 可提供的模型选项与必要描述 |
 | tool.list | Q | 查询现有已注册工具，必要时按 Agent／Session 的配置查看启用集合 |
-| usage.query | Q | 查询跨会话 Token、速率、模型、Key 环境变量配置与按天/按小时活跃用量统计（增量索引 + 临时内存子任务账本，绝不暴露密钥明文） |
+| usage.query | Q | 查询跨会话及按根会话/单会话（`root_session`/`session`）筛选的 Token、消息、按工具统计、速率、模型、Key 环境变量配置与按天/按小时活跃用量统计（schema v2 增量索引 + 临时内存子任务账本，绝不暴露密钥明文） |
 | session.history.read | Q | 按范围读取活动或已保存历史 |
 | session.tree.get | Q | 查询会话的已结束回合树和当前选中的节点 |
 | session.tree.select | C | 切换当前会话的后续上下文路线，不删除或重跑旧回合 |

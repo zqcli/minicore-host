@@ -512,13 +512,23 @@ impl SessionController {
     pub(crate) async fn usage_history_delta(
         &self,
         from_position: usize,
-    ) -> Option<(crate::SessionInfo, bool, Vec<HistoryRecordData>, usize)> {
-        let (info, is_delegated, in_memory) = {
+    ) -> Option<(
+        crate::SessionInfo,
+        bool,
+        Option<String>,
+        Vec<HistoryRecordData>,
+        usize,
+    )> {
+        let (info, is_delegated, member_name, in_memory) = {
             let state = self.state.lock().expect("Session mutex poisoned");
             if state.reclaimed {
                 return None;
             }
             let is_delegated = state.delegation.is_some();
+            let member_name = state
+                .delegation
+                .as_ref()
+                .and_then(|slot| slot.relation.registration.name.clone());
             let slice = state.readable_history.as_ref().map(|history| {
                 let total = history.len();
                 let start = from_position
@@ -533,10 +543,10 @@ impl SessionController {
                     total,
                 )
             });
-            (state.info.clone(), is_delegated, slice)
+            (state.info.clone(), is_delegated, member_name, slice)
         };
         if let Some((delta, total)) = in_memory {
-            return Some((info, is_delegated, delta, total));
+            return Some((info, is_delegated, member_name, delta, total));
         }
         let entries = self.backend.read_cold().await.ok()??;
         let total = entries.len();
@@ -551,7 +561,7 @@ impl SessionController {
             .filter(|record| !matches!(record.entry, HistoryEntry::TreeSelected { .. }))
             .map(HistoryRecordData::from_record)
             .collect();
-        Some((info, is_delegated, delta, total))
+        Some((info, is_delegated, member_name, delta, total))
     }
 }
 

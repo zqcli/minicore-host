@@ -1,4 +1,8 @@
-use super::incomplete_tail;
+use super::{incomplete_tail, is_authoritative_directive};
+use minicore_host_protocol::{
+    AgentId, AgentMessageKind, AgentMessageRelation, AgentSenderContext, MessageSource, SessionId,
+    SessionRef,
+};
 use minicore_host_runtime::{
     AssistantHistory, HistoryItem, LoopId, SummaryHistory, Text, ToolResultHistory,
     model::{AssistantPart, ModelFinishReason, ReasoningPreference, ToolCall, Usage},
@@ -81,4 +85,82 @@ fn incomplete_tail_does_not_use_earlier_results_for_reused_calls() {
     }));
     assert_eq!(incomplete_tail(&items), None);
     assert_eq!(incomplete_tail(&[]), None);
+}
+
+#[test]
+fn authoritative_directive_filters_agent_results_and_peers_by_session_role() {
+    let parent = SessionRef {
+        agent_id: AgentId::new().unwrap(),
+        session_id: SessionId::new().unwrap(),
+    };
+    let peer = SessionRef {
+        agent_id: AgentId::new().unwrap(),
+        session_id: SessionId::new().unwrap(),
+    };
+    let child_result = MessageSource::agent_with(
+        peer.clone(),
+        AgentSenderContext {
+            relation: Some(AgentMessageRelation::Child),
+            message_kind: Some(AgentMessageKind::Result),
+            ..AgentSenderContext::default()
+        },
+    );
+    let parent_task = MessageSource::agent_with(
+        parent.clone(),
+        AgentSenderContext {
+            relation: Some(AgentMessageRelation::Parent),
+            message_kind: Some(AgentMessageKind::Task),
+            ..AgentSenderContext::default()
+        },
+    );
+    let parent_steer = MessageSource::agent_with(
+        parent.clone(),
+        AgentSenderContext {
+            relation: Some(AgentMessageRelation::Parent),
+            message_kind: Some(AgentMessageKind::Message),
+            ..AgentSenderContext::default()
+        },
+    );
+    let peer_message = MessageSource::agent_with(
+        peer.clone(),
+        AgentSenderContext {
+            relation: Some(AgentMessageRelation::Peer),
+            message_kind: Some(AgentMessageKind::Message),
+            ..AgentSenderContext::default()
+        },
+    );
+    let parent_untyped = MessageSource::agent(parent.clone());
+
+    // Top-level session: only User inputs are authoritative directives.
+    assert!(is_authoritative_directive(Some(&MessageSource::User), None));
+    assert!(!is_authoritative_directive(Some(&child_result), None));
+    assert!(!is_authoritative_directive(Some(&parent_steer), None));
+    assert!(!is_authoritative_directive(Some(&peer_message), None));
+
+    // Delegated subagent: User and direct Parent Task/Message are authoritative;
+    // child results and peer messages are not.
+    assert!(is_authoritative_directive(
+        Some(&MessageSource::User),
+        Some(&parent)
+    ));
+    assert!(is_authoritative_directive(
+        Some(&parent_task),
+        Some(&parent)
+    ));
+    assert!(is_authoritative_directive(
+        Some(&parent_steer),
+        Some(&parent)
+    ));
+    assert!(is_authoritative_directive(
+        Some(&parent_untyped),
+        Some(&parent)
+    ));
+    assert!(!is_authoritative_directive(
+        Some(&child_result),
+        Some(&parent)
+    ));
+    assert!(!is_authoritative_directive(
+        Some(&peer_message),
+        Some(&parent)
+    ));
 }

@@ -17,6 +17,8 @@ pub(super) struct RequestHistory {
     revision: u64,
     covered: usize,
     preserve_from: usize,
+    active_turn_start: Option<usize>,
+    delegated_by: Option<SessionRef>,
     pub(super) previous_coverage: u64,
 }
 impl RequestHistory {
@@ -47,6 +49,10 @@ impl RequestHistory {
         if let Some(start) = incomplete_tail(&state.history[..preserve]) {
             preserve = preserve.min(start);
         }
+        let active_turn_start = state
+            .active
+            .as_ref()
+            .map(|active| prefix + active.start_history.saturating_sub(covered_index));
         Ok(Self {
             raw: Arc::clone(&state.history),
             summary,
@@ -54,8 +60,39 @@ impl RequestHistory {
             revision: state.history_position,
             covered: covered_index,
             preserve_from: prefix + preserve.saturating_sub(covered_index),
+            active_turn_start,
+            delegated_by: state.info.delegated_by.clone(),
             previous_coverage: covered,
         })
+    }
+    pub(super) fn continuation_hint(&self) -> engine::ContinuationHint {
+        let Some(turn_start) = self.active_turn_start else {
+            return engine::ContinuationHint {
+                active_directives: Vec::new(),
+                active_turn: false,
+            };
+        };
+        let active_directives = self
+            .view()
+            .iter()
+            .enumerate()
+            .skip(turn_start)
+            .filter_map(|(index, item)| {
+                matches!(item, HistoryItem::User(_))
+                    .then(|| {
+                        is_authoritative_directive(
+                            self.input_provenance.source(index),
+                            self.delegated_by.as_ref(),
+                        )
+                        .then_some(index)
+                    })
+                    .flatten()
+            })
+            .collect();
+        engine::ContinuationHint {
+            active_directives,
+            active_turn: true,
+        }
     }
     pub(super) fn view(&self) -> HistoryView<'_> {
         HistoryView::new(self.summary.as_slice(), &self.raw[self.covered..])
@@ -184,6 +221,7 @@ impl RequestHistory {
         .map_err(|error| failure(error.to_string()))?
         .with_web_search(Some(minicore_host_runtime::model::WebSearchMode::Off));
         let anchor = self.usage_anchor(resources.model.descriptor().model_ref.as_str());
+        let continuation = self.continuation_hint();
         engine::prepare_with_anchor(
             source,
             self.view().len(),
@@ -192,7 +230,40 @@ impl RequestHistory {
             request,
             anchor,
         )
+        .map(|plan| plan.map(|plan| plan.with_continuation(continuation)))
         .map_err(|error| failure(error.to_string()))
+    }
+}
+
+/// Returns true if a `HistoryItem::User` entry represents an authoritative
+/// controlling directive for this Session rather than a child completion
+/// notification or non-controlling peer message:
+/// - Top-level sessions accept `MessageSource::User` (never child `[delegation result]` notices).
+/// - Delegated subagents accept `MessageSource::User` (direct operator steer) or
+///   non-result directives from their direct parent (`relation == Parent`, or
+///   matching `delegated_by` when `relation` is absent).
+/// - Synthetic entries with no provenance (`None`) remain accepted for unit fixtures.
+pub(super) fn is_authoritative_directive(
+    source: Option<&MessageSource>,
+    delegated_by: Option<&SessionRef>,
+) -> bool {
+    match source {
+        None | Some(MessageSource::User) => true,
+        Some(MessageSource::Agent {
+            source: sender,
+            relation,
+            message_kind,
+            ..
+        }) => {
+            let Some(parent) = delegated_by else {
+                return false;
+            };
+            if *message_kind == Some(AgentMessageKind::Result) {
+                return false;
+            }
+            *relation == Some(AgentMessageRelation::Parent)
+                || (relation.is_none() && sender == parent)
+        }
     }
 }
 
@@ -306,6 +377,7 @@ impl SessionController {
         else {
             return Ok(request);
         };
+        let plan = plan.with_continuation(history.continuation_hint());
         if plan.covered().end <= usize::from(history.previous_coverage > 0) {
             return Ok(request);
         }

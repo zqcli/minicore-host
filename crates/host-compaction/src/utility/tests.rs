@@ -54,6 +54,7 @@ fn plan(reasoning: ReasoningPreference, limits: ModelLimits) -> CompactionPlan {
             automatic_due: false,
             basis: crate::EstimateBasis::Estimated,
         },
+        continuation: None,
     }
 }
 
@@ -92,6 +93,7 @@ fn full_request(
         plan.original.reasoning(),
     )
     .map_err(|_| CompactionError::InvalidResponse)
+    .map(|request| request.with_web_search(Some(minicore_host_runtime::model::WebSearchMode::Off)))
 }
 
 #[test]
@@ -344,7 +346,24 @@ async fn invalid_next_group_is_rejected_before_finishing_an_oversized_chunk() {
 }
 
 #[test]
-fn only_a_summarized_newest_request_is_carried_verbatim() {
+fn utility_request_always_disables_hosted_web_search() {
+    let mut plan = plan(
+        ReasoningPreference::High,
+        ModelLimits::new(None, None).unwrap(),
+    );
+    plan.original = plan
+        .original
+        .with_web_search(Some(minicore_host_runtime::model::WebSearchMode::Live));
+    let request = utility_request(&plan, None, "").unwrap();
+    assert_eq!(
+        request.web_search(),
+        Some(minicore_host_runtime::model::WebSearchMode::Off)
+    );
+    assert!(request.tools().is_empty());
+}
+
+#[test]
+fn mid_turn_continuation_handles_first_second_oversized_and_scoped_directives() {
     let user = |text: &str| {
         HistoryItem::User(minicore_host_runtime::UserHistory {
             loop_id: LoopId::new().unwrap(),
@@ -371,14 +390,44 @@ fn only_a_summarized_newest_request_is_carried_verbatim() {
         ReasoningPreference::High,
         ModelLimits::new(None, None).unwrap(),
     );
+    // Standalone fallback: 1st mid-turn compaction carries the newest covered request verbatim.
     plan.source.items = vec![user("old"), note("a"), user("重构分段日志"), result()].into();
     plan.covered_end = 3;
-    assert_eq!(covered_current_request(&plan), Some("重构分段日志"));
-    // An idle history ends with an answer, not a tool result.
+    assert_eq!(mid_turn_continuation(&plan), Some(Some("重构分段日志")));
+    // Idle history ends with an answer/summary, not a tool result.
     plan.source.items = vec![user("old"), note("a"), user("重构分段日志"), note("b")].into();
-    assert_eq!(covered_current_request(&plan), None);
+    assert_eq!(mid_turn_continuation(&plan), None);
+    // Uncovered user message in the tail needs no continuation suffix.
     plan.source.items = vec![user("old"), note("a"), note("b"), user("newer")].into();
-    assert_eq!(covered_current_request(&plan), None);
+    assert_eq!(mid_turn_continuation(&plan), None);
+    // 2nd+ mid-turn compaction (no User in covered prefix) STILL returns Some(None)
+    // so the continuation directive is preserved without resurrecting old prompts.
     plan.source.items = vec![note("a"), note("b"), note("c"), result()].into();
-    assert_eq!(covered_current_request(&plan), None);
+    assert_eq!(mid_turn_continuation(&plan), Some(None));
+    // Oversized newest directive skips verbatim carry-over AND never falls back
+    // to an earlier superseded directive.
+    let huge = "x".repeat(MAX_VERBATIM_INSTRUCTION_BYTES + 16);
+    plan.source.items = vec![user("superseded"), note("a"), user(&huge), result()].into();
+    assert_eq!(mid_turn_continuation(&plan), Some(None));
+    // Explicit owner ContinuationHint excludes earlier Turns and non-directive messages
+    // (such as child `[delegation result]` notices) even when they appear later in history.
+    plan.source.items = vec![
+        user("earlier turn"),
+        user("active turn task"),
+        user("[delegation result] member=worker-1 outcome=completed"),
+        result(),
+    ]
+    .into();
+    plan.covered_end = 3;
+    plan.continuation = Some(crate::ContinuationHint {
+        active_directives: vec![1],
+        active_turn: true,
+    });
+    assert_eq!(mid_turn_continuation(&plan), Some(Some("active turn task")));
+    // Idle manual compaction with active_turn: false never appends continuation text.
+    plan.continuation = Some(crate::ContinuationHint {
+        active_directives: vec![1],
+        active_turn: false,
+    });
+    assert_eq!(mid_turn_continuation(&plan), None);
 }

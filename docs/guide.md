@@ -1,7 +1,7 @@
 # Host Configuration & Tool Approval Guide
 
 > - **Purpose**: Operator and user reference for the Host JSON configuration directory, `default_model` fallback, instruction layers, explicit reload, and built-in tool approval.
-> - **Baseline**: `0.14.2` · **Updated**: `2026-12-01`
+> - **Baseline**: `0.14.7` · **Updated**: `2026-12-02`
 > - **Update when**: Changing `host.json`/`agents/*.json`/`roles/*.json` schemas, CLI startup flags, fallback rules, or tool approval policies. Keep protocol semantics in `SPEC.md`.
 
 ## Table of Contents
@@ -236,6 +236,10 @@ and [example-config/roles/coding.json](../example-config/roles/coding.json).
   declaration and explicitly delete the Agent before reloading.
 - Dynamic Agents (e.g. TUI `/agent-new <name>`) omit `configuration_source` and
   stay independent of directory declarations.
+- Per-Agent context compaction is configured under
+  `session_defaults.execution.compaction` (`enabled`, `trigger_percent` default
+  `95`, `target_percent` default `50`; requires `0 < target_percent < trigger_percent <= 100`)
+  and can also be overridden per delegated child via `agent(create/update, settings.execution.compaction)`.
 
 ## Three instruction layers & prompt assembly
 
@@ -265,7 +269,8 @@ Prompt assembly builds System messages in order:
      `available_models` / `available_agents`.
 
 Session creation copies Role and Agent instructions once; active Turns freeze
-the instruction snapshot while refreshing live `delegation.team` on each step.
+the instruction snapshot (including `[System 4]` collaboration metadata) while
+`agent(inspect, target: { kind: "team" })` queries live team state on demand.
 Delegated `create` calls assign a scope-unique `member` handle (isolated per
 root Session and reusable after settlement), which is used directly across
 `send` (`parent` / `member` / `children`), `inspect` (`parent` / `member` /
@@ -289,7 +294,7 @@ participates in the Host shutdown barrier.
 | `agents/<AgentId>.json` | Agent ID, Host ID, configuration source, mode, revision and default Session |
 | `sessions/<SessionId>/session.json` | Session ID, Agent ID, effective config, optional title and first-user preview |
 | `sessions/<SessionId>/history.jsonl` | Canonical native history records |
-| `usage/index.json`, `usage/ephemeral.jsonl` | Derived incremental usage index and released `memory` child usage ledger |
+| `usage/index.json`, `usage/ephemeral.jsonl` | Derived incremental usage index (schema v2, incl. delegation attribution & tool/message counts) and released `memory` child usage ledger |
 | `tui/history.jsonl` | Confirmed TUI prompt recall (owned by TUI) |
 
 Object and history schemas are both v3; older schemas and nested Agent/Session

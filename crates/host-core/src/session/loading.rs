@@ -136,6 +136,7 @@ impl SessionController {
             && state.block_reason.is_none()
         {
             state.paused = false;
+            state.parent_paused = false;
             state.failure_paused = false;
             state.unloaded_with_input = false;
         }
@@ -214,6 +215,7 @@ impl SessionController {
                                 return Err(fault.clone());
                             }
                             state.paused = false;
+                            state.parent_paused = false;
                             state.failure_paused = false;
                             state.unloaded_with_input = false;
                             self.publish(&mut state);

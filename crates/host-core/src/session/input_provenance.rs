@@ -87,6 +87,10 @@ impl InputProvenance {
         }
     }
 
+    pub(super) fn source(&self, position: usize) -> Option<&MessageSource> {
+        self.0.get(&position).map(|context| &context.source)
+    }
+
     pub(super) fn entry(
         &self,
         position: usize,

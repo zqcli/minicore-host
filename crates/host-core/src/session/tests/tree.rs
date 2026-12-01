@@ -183,7 +183,7 @@ async fn branch_selection_changes_actual_requests_without_replaying_work() {
     );
     let raw = records(&fixture);
     assert_eq!(raw.len(), 10);
-    assert_eq!(fixture.session.usage_history_delta(0).await.unwrap().3, 10);
+    assert_eq!(fixture.session.usage_history_delta(0).await.unwrap().4, 10);
     let branch = fixture
         .session
         .export_for_fork(&caller, Some(second.clone()))
