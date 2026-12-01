@@ -156,6 +156,15 @@ impl AgentTool {
         origin: ToolCallRef,
         context: ToolContext,
     ) -> Result<Value, ToolFailure> {
+        let send_to_session = |target, input, delegation| {
+            self.scopes.dispatch_message(
+                Arc::clone(&self.port),
+                DispatchContext::new(origin.clone(), &context),
+                target,
+                input,
+                delegation,
+            )
+        };
         if matches!(request.target, SendTarget::Children) {
             let children = self
                 .scopes
@@ -171,17 +180,7 @@ impl AgentTool {
                     text: request.text.clone(),
                     in_reply_to: None,
                 };
-                match self
-                    .scopes
-                    .dispatch_message(
-                        Arc::clone(&self.port),
-                        DispatchContext::new(origin.clone(), &context),
-                        child.clone(),
-                        input,
-                        None,
-                    )
-                    .await
-                {
+                match send_to_session(child.clone(), input, None).await {
                     Ok(accepted) => {
                         delivered_count += 1;
                         deliveries.push(json!({
@@ -238,25 +237,22 @@ impl AgentTool {
                 agent_id,
                 session_id,
             } => {
-                self.scopes
-                    .dispatch_message(
-                        Arc::clone(&self.port),
-                        DispatchContext::new(origin, &context),
-                        SessionRef {
-                            agent_id,
-                            session_id,
-                        },
-                        input,
-                        request.delegate.then_some(DelegationStart {
-                            grant: DelegationGrant::requested(
-                                request.allow_delegation,
-                                request.max_children,
-                            ),
-                            name: request.member,
-                            ..DelegationStart::default()
-                        }),
-                    )
-                    .await?
+                send_to_session(
+                    SessionRef {
+                        agent_id,
+                        session_id,
+                    },
+                    input,
+                    request.delegate.then_some(DelegationStart {
+                        grant: DelegationGrant::requested(
+                            request.allow_delegation,
+                            request.max_children,
+                        ),
+                        name: request.member,
+                        ..DelegationStart::default()
+                    }),
+                )
+                .await?
             }
             target => self.port.send(SendMessage::new(input, target)).await?,
         };
@@ -264,20 +260,12 @@ impl AgentTool {
     }
     async fn inspect(&self, mut request: InspectAction) -> Result<Value, ToolFailure> {
         let caller = self.port.source().session.clone();
-        match &request.target {
+        let (mut member_name, settled_fallback) = match &request.target {
             Some(InspectTarget::Team) => {
                 return Ok(self.scopes.team_summary(&caller, self.port.as_ref()));
             }
             Some(InspectTarget::Children) => {
                 return Ok(self.scopes.children_summary(&caller, self.port.as_ref()));
-            }
-            Some(InspectTarget::Parent) => {
-                let parent = self.scopes.resolve_parent_session(&caller)?;
-                request.target = Some(InspectTarget::Session {
-                    agent_id: parent.agent_id,
-                    session_id: parent.session_id,
-                });
-                return Ok(self.port.inspect(request).await?);
             }
             Some(InspectTarget::Member { member }) => {
                 let member_name = member.clone();
@@ -295,43 +283,23 @@ impl AgentTool {
                     ),
                 };
                 request.target = Some(InspectTarget::Session {
-                    agent_id: session_target.agent_id.clone(),
-                    session_id: session_target.session_id.clone(),
+                    agent_id: session_target.agent_id,
+                    session_id: session_target.session_id,
                 });
-                match self.port.inspect(request).await {
-                    Ok(mut value) => {
-                        self.scopes.touch_retained(&session_target);
-                        if let Some(obj) = value.as_object_mut() {
-                            obj.insert("member".into(), Value::String(member_name));
-                        }
-                        return Ok(value);
-                    }
-                    Err(fault)
-                        if matches!(
-                            fault.kind(),
-                            Some(FaultKind::AgentSessionNotFound | FaultKind::HostAgentNotFound)
-                        ) =>
-                    {
-                        if let Some(settled) = settled_fallback
-                            .or_else(|| self.scopes.settled_member(&caller, &session_target))
-                        {
-                            return Ok(json!({
-                                "host_id": self.port.source().host_id,
-                                "host_incarnation": self.port.source().host_incarnation,
-                                "member": member_name,
-                                "agent_id": settled.agent_id,
-                                "session_id": settled.session_id,
-                                "data": settled,
-                            }));
-                        }
-                        return Err(fault.into());
-                    }
-                    Err(fault) => return Err(fault.into()),
-                }
+                (Some(member_name), settled_fallback)
             }
-            _ => {}
-        }
+            _ => (None, None),
+        };
         let session_target = match &request.target {
+            Some(InspectTarget::Parent) => {
+                let parent = self.scopes.resolve_parent_session(&caller)?;
+                request.target = Some(InspectTarget::Session {
+                    agent_id: parent.agent_id,
+                    session_id: parent.session_id,
+                });
+                // Parent/self reads do not refresh or fall back to a retained child receipt.
+                None
+            }
             Some(InspectTarget::Session {
                 agent_id,
                 session_id,
@@ -341,12 +309,12 @@ impl AgentTool {
             }),
             _ => None,
         };
-        match self.port.inspect(request).await {
+        let mut value = match self.port.inspect(request).await {
             Ok(value) => {
                 if let Some(target) = session_target {
                     self.scopes.touch_retained(&target);
                 }
-                Ok(value)
+                value
             }
             Err(fault)
                 if matches!(
@@ -354,25 +322,31 @@ impl AgentTool {
                     Some(FaultKind::AgentSessionNotFound | FaultKind::HostAgentNotFound)
                 ) =>
             {
-                if let Some(target) = session_target
-                    && let Some(settled) = self.scopes.settled_member(&caller, &target)
-                {
-                    let mut value = json!({
-                        "host_id": self.port.source().host_id,
-                        "host_incarnation": self.port.source().host_incarnation,
-                        "agent_id": settled.agent_id,
-                        "session_id": settled.session_id,
-                        "data": settled,
-                    });
-                    if let Some(member) = &settled.member {
-                        value["member"] = Value::String(member.clone());
-                    }
-                    return Ok(value);
-                }
-                Err(fault.into())
+                let settled = settled_fallback.or_else(|| {
+                    session_target
+                        .as_ref()
+                        .and_then(|target| self.scopes.settled_member(&caller, target))
+                });
+                let Some(settled) = settled else {
+                    return Err(fault.into());
+                };
+                member_name = member_name.or_else(|| settled.member.clone());
+                json!({
+                    "host_id": self.port.source().host_id,
+                    "host_incarnation": self.port.source().host_incarnation,
+                    "agent_id": settled.agent_id,
+                    "session_id": settled.session_id,
+                    "data": settled,
+                })
             }
-            Err(fault) => Err(fault.into()),
+            Err(fault) => return Err(fault.into()),
+        };
+        if let Some(member) = member_name
+            && let Some(object) = value.as_object_mut()
+        {
+            object.insert("member".into(), Value::String(member));
         }
+        Ok(value)
     }
     async fn create(
         &self,

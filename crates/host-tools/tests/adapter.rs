@@ -571,19 +571,38 @@ async fn f1_inspect_children_and_released_memory_terminal_receipt() {
 
     // H2: if Host later removes the session (e.g. explicit close/delete), inspect falls back to
     // the semantic settled receipt instead of failing with 2202 AGENT_SESSION_NOT_FOUND.
-    root.state.inspect_not_found.store(true, Ordering::Release);
-    let receipt = invoke(
-        &root_tool,
-        json!({
-            "action":"inspect",
-            "target":{"kind":"session","agent_id":child_ref.agent_id,"session_id":child_ref.session_id}
-        }),
-    )
-    .await;
-    assert_eq!(receipt["data"]["lifecycle"], "open");
-    assert_eq!(receipt["data"]["ephemeral_released"], false);
-    assert_eq!(receipt["data"]["outcome"], "completed");
-    assert_eq!(receipt["data"]["delivered"], true);
+    let targets = [
+        json!({"kind":"session","agent_id":child_ref.agent_id,"session_id":child_ref.session_id}),
+        json!({"kind":"member","member":"fast-worker"}),
+    ];
+    for kind in [
+        FaultKind::AgentSessionNotFound,
+        FaultKind::HostAgentNotFound,
+    ] {
+        *root.state.inspect_fault.lock().unwrap() = Some(Fault::new(kind, "removed"));
+        let mut receipts = Vec::new();
+        for target in &targets {
+            let receipt = invoke(&root_tool, json!({"action":"inspect","target":target})).await;
+            assert_eq!(receipt["member"], "fast-worker");
+            assert_eq!(receipt["data"]["lifecycle"], "open");
+            assert_eq!(receipt["data"]["ephemeral_released"], false);
+            assert_eq!(receipt["data"]["outcome"], "completed");
+            assert_eq!(receipt["data"]["delivered"], true);
+            receipts.push(receipt);
+        }
+        assert_eq!(receipts[0], receipts[1]);
+        let current = invoke(&root_tool, json!({"action":"inspect"})).await;
+        assert_eq!(current["error"]["message"], "removed");
+    }
+    *root.state.inspect_fault.lock().unwrap() = Some(Fault::new(
+        FaultKind::SessionOwnershipMismatch,
+        "inspection denied",
+    ));
+    for target in targets {
+        let denied = invoke(&root_tool, json!({"action":"inspect","target":target})).await;
+        assert_eq!(denied["error"]["message"], "inspection denied");
+        assert!(denied.get("data").is_none());
+    }
 }
 
 #[tokio::test]
@@ -853,6 +872,22 @@ async fn v01311_agent_selector_member_uniqueness_symmetry_and_cross_root_isolati
         .collect();
     assert!(members_delivered.contains(&"auth-api"));
     assert!(members_delivered.contains(&"auth-ui"));
+    {
+        let sent = root.state.sent_messages.lock().unwrap();
+        let messages: Vec<_> = sent
+            .iter()
+            .filter(|(_, input)| input.text == "switch prefix to /v2")
+            .collect();
+        assert_eq!(messages.len(), 2);
+        assert_ne!(messages[0].1.message_id, messages[1].1.message_id);
+        for (index, (target, input)) in messages.into_iter().enumerate() {
+            let delivery = &broadcast["deliveries"][index];
+            assert_eq!(delivery["session_id"], target.session_id.as_str());
+            assert_eq!(delivery["message_id"], input.message_id.as_str());
+            assert_eq!(input.mode, MessageMode::Steer);
+            assert!(input.in_reply_to.is_none());
+        }
+    }
 
     // Symmetric inspect: child inspects parent, peer inspects peer, root inspects member.
     let parent_inspect = invoke(
@@ -930,7 +965,10 @@ async fn v01311_agent_selector_member_uniqueness_symmetry_and_cross_root_isolati
     assert_eq!(waited["status"], "all_settled");
     assert_eq!(waited["children"]["settled"][0]["member"], "auth-api");
 
-    root.state.inspect_not_found.store(true, Ordering::Release);
+    *root.state.inspect_fault.lock().unwrap() = Some(Fault::new(
+        FaultKind::AgentSessionNotFound,
+        "Session does not belong to this Agent",
+    ));
     let settled_inspect = invoke(
         root_tool.as_ref(),
         json!({"action":"inspect","target":{"kind":"member","member":"auth-api"}}),

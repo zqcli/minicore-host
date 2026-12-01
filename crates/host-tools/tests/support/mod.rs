@@ -64,7 +64,7 @@ pub struct FixtureState {
     pub snapshot_reads: AtomicUsize,
     pub writes: Mutex<Vec<AgentUpdateCandidate>>,
     pub update_conflict: AtomicBool,
-    pub inspect_not_found: AtomicBool,
+    pub inspect_fault: Mutex<Option<Fault>>,
     pub session_creates: Mutex<Vec<SessionCreate>>,
     pub available_agents: Mutex<Vec<AvailableAgentEntry>>,
     pub agent_instructions: Mutex<HashMap<AgentId, String>>,
@@ -306,11 +306,8 @@ impl TurnPort for FixtureTurn {
     fn inspect(&self, request: InspectAction) -> PortFuture<'_, Value> {
         Box::pin(async move {
             self.check_active()?;
-            if self.state.inspect_not_found.load(Ordering::Acquire) {
-                return Err(Fault::new(
-                    FaultKind::AgentSessionNotFound,
-                    "Session does not belong to this Agent",
-                ));
+            if let Some(fault) = self.state.inspect_fault.lock().unwrap().clone() {
+                return Err(fault);
             }
             Ok(json!({"fixture_target":request.target}))
         })
