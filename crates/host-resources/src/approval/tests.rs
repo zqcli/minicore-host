@@ -168,7 +168,7 @@ async fn all_valid_agent_branches_are_classified_from_the_dispatch_parser() {
     for target in [
         json!({"kind":"parent"}),
         json!({"kind":"member","member":"child-1"}),
-        json!({"kind":"children"}),
+        json!({"kind":"team"}),
         json!({"kind":"agent","host_id":host,"agent_id":agent}),
         json!({"kind":"session","agent_id":agent,"session_id":session}),
         json!({"kind":"turn","agent_id":agent,"session_id":session,"turn_id":turn}),
