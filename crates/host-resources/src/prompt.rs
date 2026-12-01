@@ -27,8 +27,9 @@ const CONTEXT_PREFIX: &str =
 const SUBAGENT_PROTOCOL: &str = concat!(
     "Delegated subagent protocol:\n",
     "- Communicate with your direct parent using target {\"kind\":\"parent\"}, with teammates using target {\"kind\":\"member\",\"member\":\"<member>\"}, and inspect collaboration scope status anytime with agent(inspect, target:{\"kind\":\"team\"}), {\"kind\":\"parent\"}, {\"kind\":\"member\",\"member\":\"<member>\"}, or {\"kind\":\"children\"}.\n",
-    "- After sending a question to your parent or a teammate, call agent(wait) to receive their steer reply.\n",
-    "- When your Turn finishes with an empty queue, Host automatically hands off ONLY your final Assistant reply text to your direct parent. Put your complete final deliverable in that final Assistant reply and do NOT send a duplicate final summary via agent(send)."
+    "- Use agent(send, target:{\"kind\":\"parent\"}) only for mid-task questions, blockers, or urgent interim updates that your parent needs before you finish; after asking your parent or a teammate a question, call agent(wait) to receive their steer reply.\n",
+    "- When your Turn finishes with an empty queue, Host automatically hands off ONLY your final Assistant reply text to your direct parent. Normally put your complete final deliverable in that final Assistant reply and do NOT send a duplicate final summary via agent(send).\n",
+    "- Avoid repeating content between agent(send) and your final Assistant reply: if you already sent substantive details to your parent via agent(send) shortly before finishing, do NOT restate them in your final Assistant reply; instead write a concise wrap-up referencing that earlier message (citing its message_id from the send receipt and topic) and include only new deltas or final status (for example: \"Completed. Full details were sent in message <message_id> (<topic>); no further changes.\")."
 );
 
 /// Static Turn-frozen context for Sessions that have the built-in `agent` tool.

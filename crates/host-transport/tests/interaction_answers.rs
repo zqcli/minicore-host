@@ -236,14 +236,11 @@ async fn real_answer_survives_operator_replacement_preserves_pause_and_retains_r
                 .await
                 .is_err()
         );
-        started.recv().await.unwrap();
-        events[1]
-            .send(ModelEvent::text_delta("after actual input"))
-            .unwrap();
-        finish(&events[1]);
         let mut resolutions = 0;
         let mut tool_result = None;
-        loop {
+        // Answering resolves the pending tool interaction while keeping the
+        // explicit pause active at the step boundary before the next model call.
+        while resolutions == 0 || tool_result.is_none() {
             match next(&mut sub).await {
                 ObservationEvent::Activity(ActivityEvent::InteractionResolved {
                     interaction_id,
@@ -257,13 +254,35 @@ async fn real_answer_survives_operator_replacement_preserves_pause_and_retains_r
                 ObservationEvent::Activity(ActivityEvent::ToolFinished { data, .. }) => {
                     tool_result = Some(data.result);
                 }
-                ObservationEvent::Activity(ActivityEvent::TurnFinished {
-                    source: ended, ..
-                }) => {
-                    assert_eq!(ended, source.turn);
-                    break;
-                }
                 _ => {}
+            }
+        }
+        assert_eq!(
+            target.state(options(2000)).await.unwrap().data.scheduling,
+            Scheduling::Paused
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), started.recv())
+                .await
+                .is_err(),
+            "next model step must wait while Session remains explicitly paused"
+        );
+        target
+            .resume(common::control(), options(2000))
+            .await
+            .unwrap();
+        started.recv().await.unwrap();
+        events[1]
+            .send(ModelEvent::text_delta("after actual input"))
+            .unwrap();
+        finish(&events[1]);
+        loop {
+            if let ObservationEvent::Activity(ActivityEvent::TurnFinished {
+                source: ended, ..
+            }) = next(&mut sub).await
+            {
+                assert_eq!(ended, source.turn);
+                break;
             }
         }
         assert_eq!(resolutions, 1);
@@ -276,7 +295,7 @@ async fn real_answer_survives_operator_replacement_preserves_pause_and_retains_r
         );
         assert_eq!(
             target.state(options(2000)).await.unwrap().data.scheduling,
-            Scheduling::Paused
+            Scheduling::Auto
         );
         replacement.close();
         observer.close();

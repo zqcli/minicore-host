@@ -1,10 +1,29 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.14.1` · **Updated**: `2026-12-01`
+> - **Baseline**: `0.14.2` · **Updated**: `2026-12-01`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
+
+## 0.14.2 — 2026-12-01
+
+- **Safe-Boundary `/pause` for Active Multi-Step Turns**:
+  - `SessionController::run_steps` now honors explicit `session.pause` at safe
+    Turn step boundaries (before each `ModelRequest` admission and before
+    starting a `ToolBatch`), clearing `active.info.phase` to `None` while
+    waiting on `changed` / `cancellation` / Turn deadline so running multi-step
+    Turns genuinely halt instead of continuing through remaining tool rounds.
+  - Resuming via `session.resume` continues seamlessly from the exact paused
+    boundary without losing history or tool outputs; cancelling or stopping
+    while paused before a tool batch still authors `Cancelled` `ToolResult`
+    entries without executing any tool.
+- **Subagent `agent(send)` vs. Final Reply Protocol Guidance**:
+  - Refine `SUBAGENT_PROTOCOL` in `host-resources` to clarify that
+    `agent(send, target: {"kind": "parent"})` is for mid-task questions,
+    blockers, or urgent interim updates, and instruct subagents not to repeat
+    details already sent shortly before finishing—instead writing a concise
+    final wrap-up citing the earlier `message_id` and topic plus any new delta.
 
 ## 0.14.1 — 2026-12-01
 

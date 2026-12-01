@@ -1416,3 +1416,213 @@ async fn agent_scope_covers_later_direct_sessions_without_rebuilding() {
         other => panic!("unexpected later child event: {other:?}"),
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_pause_halts_active_turn_between_tool_and_next_model_step_and_resumes() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("pause_fixture.txt");
+    std::fs::write(&path, "paused-boundary").unwrap();
+    let (entered, mut arrivals) = mpsc::unbounded_channel();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let retained_sink = Arc::new(Mutex::new(None));
+    let tool = Arc::new(GatedFileTool {
+        spec: minicore_host_runtime::tools::ToolSpec::new(
+            "read_fixture".parse().unwrap(),
+            minicore_host_runtime::Text::new("read fixture"),
+            serde_json::json!({
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"]
+            }),
+        )
+        .unwrap(),
+        entered,
+        gate: Arc::clone(&gate),
+        retained_sink,
+    });
+    let (host, connection, events, mut starts) = setup(2, Some(tool));
+    let caller = connection.caller();
+    let target = agent(&host, &caller).await;
+    let mut sub = subscribe(
+        &host,
+        &caller,
+        session_scope(&target),
+        &[EventCategory::State, EventCategory::Completion],
+    );
+    send(&host, &caller, &target, MessageMode::FollowUp);
+    starts.recv().await.unwrap();
+    call_file(&events[0], &path);
+    arrivals.recv().await.unwrap();
+
+    // Pause while step 1's tool is actively running.
+    let paused = host
+        .session_pause(
+            &caller,
+            &target,
+            SessionControlRequest {
+                operation_id: OperationId::new().unwrap(),
+            },
+        )
+        .unwrap();
+    assert_eq!(paused.result.scheduling, Scheduling::Paused);
+    assert_eq!(paused.result.pause_reasons, [PauseReason::Explicit]);
+
+    // Release the running tool so it finishes and saves its ToolResult.
+    gate.add_permits(1);
+
+    // Wait until the Turn clears its active phase at the paused boundary.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let state = host.session_state(&caller, &target).unwrap();
+            let turn_id = state
+                .data
+                .active_turn_id
+                .as_ref()
+                .expect("Turn remains active while paused");
+            let turn = host.turn_info(&caller, &target, turn_id).unwrap();
+            if turn.phase.is_none() && turn.tool_rounds == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("Turn should enter paused step boundary with phase=None");
+
+    // Step 2's model request MUST NOT start while paused.
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(120), starts.recv())
+            .await
+            .is_err(),
+        "step 2 model request must not start while Session is paused"
+    );
+
+    // Resume and verify step 2 runs immediately and completes the Turn.
+    let resumed = host
+        .session_resume(
+            &caller,
+            &target,
+            SessionControlRequest {
+                operation_id: OperationId::new().unwrap(),
+            },
+        )
+        .unwrap();
+    assert_eq!(resumed.result.scheduling, Scheduling::Auto);
+    tokio::time::timeout(std::time::Duration::from_secs(5), starts.recv())
+        .await
+        .expect("step 2 should start immediately after resume")
+        .unwrap();
+    complete(&events[1], "resumed and done");
+    let finished = finish(&mut sub).await;
+    let turn = host.turn_info(&caller, &target, &finished.turn_id).unwrap();
+    assert_eq!(turn.outcome, Some(TurnOutcome::Completed));
+    assert_eq!(turn.requests, 2);
+    assert_eq!(turn.tool_rounds, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_pause_during_model_halts_before_tool_batch_and_cancel_cleans_up() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("pause_before_tool.txt");
+    std::fs::write(&path, "never-read").unwrap();
+    let (entered, mut arrivals) = mpsc::unbounded_channel();
+    let gate = Arc::new(tokio::sync::Semaphore::new(1));
+    let retained_sink = Arc::new(Mutex::new(None));
+    let tool = Arc::new(GatedFileTool {
+        spec: minicore_host_runtime::tools::ToolSpec::new(
+            "read_fixture".parse().unwrap(),
+            minicore_host_runtime::Text::new("read fixture"),
+            serde_json::json!({
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"]
+            }),
+        )
+        .unwrap(),
+        entered,
+        gate,
+        retained_sink,
+    });
+    let (host, connection, events, mut starts) = setup(1, Some(tool));
+    let caller = connection.caller();
+    let target = agent(&host, &caller).await;
+    let mut sub = subscribe(
+        &host,
+        &caller,
+        session_scope(&target),
+        &[EventCategory::State, EventCategory::Completion],
+    );
+    send(&host, &caller, &target, MessageMode::FollowUp);
+    starts.recv().await.unwrap();
+
+    // Pause while model response is in flight, then finish model with a tool call.
+    host.session_pause(
+        &caller,
+        &target,
+        SessionControlRequest {
+            operation_id: OperationId::new().unwrap(),
+        },
+    )
+    .unwrap();
+    call_file(&events[0], &path);
+
+    // Wait until the Turn pauses before executing tools (phase clears to None).
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let state = host.session_state(&caller, &target).unwrap();
+            let turn_id = state
+                .data
+                .active_turn_id
+                .as_ref()
+                .expect("Turn remains active while paused before tools");
+            let turn = host.turn_info(&caller, &target, turn_id).unwrap();
+            if turn.phase.is_none() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("Turn should pause before starting tool batch");
+
+    // The tool must NOT have been executed while paused.
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(120), arrivals.recv())
+            .await
+            .is_err(),
+        "tool must not start while paused before tool batch"
+    );
+
+    // Cancelling while paused must still author cancelled ToolResults without running the tool.
+    let cancel = host
+        .session_cancel(
+            &caller,
+            &target,
+            SessionCancelRequest {
+                operation_id: OperationId::new().unwrap(),
+                keep_inbox: false,
+            },
+        )
+        .unwrap();
+    assert!(cancel.result.cancel_claimed);
+    let finished = finish(&mut sub).await;
+    let turn = host.turn_info(&caller, &target, &finished.turn_id).unwrap();
+    assert_eq!(turn.outcome, Some(TurnOutcome::Cancelled));
+    assert!(
+        arrivals.try_recv().is_err(),
+        "cancelled tool batch must not execute any tool"
+    );
+    let history = host.history(&caller, &target).unwrap();
+    let tool_results: Vec<_> = history
+        .iter()
+        .filter_map(|item| match item {
+            minicore_host_runtime::HistoryItem::ToolResult(result) => Some(result),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tool_results.len(), 1);
+    assert_eq!(
+        tool_results[0].outcome,
+        minicore_host_runtime::tools::ToolResultOutcome::Cancelled
+    );
+}

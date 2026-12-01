@@ -166,7 +166,10 @@ impl SessionController {
                     self.publish(&mut state);
                 }
                 SessionControlKind::Resume => {
-                    if state.history_work.is_some()
+                    if state
+                        .history_work
+                        .as_ref()
+                        .is_some_and(|work| !work.running || work.fault.is_some())
                         || state
                             .record_work
                             .as_ref()

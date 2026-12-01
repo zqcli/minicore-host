@@ -102,10 +102,18 @@ async fn real_files_confirm_response_tool_and_turn_boundaries_before_continuatio
             .saving
     );
     gates[0].add_permits(1);
+    // Explicit pause halts the active Turn right after the response save before
+    // running the tool batch; resuming continues through the remaining boundaries.
+    until(&fixture, |state| state.history_work.is_none()).await;
+    assert_eq!(tool_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(records(&fixture).len(), 2);
+    fixture
+        .session
+        .resume(&fixture.connection.caller())
+        .unwrap();
     assert_eq!(rx.recv().await, Some(1));
     assert_eq!(tool_calls.load(Ordering::SeqCst), 1);
     assert_eq!(model.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(records(&fixture).len(), 2);
     gates[1].add_permits(1);
     assert_eq!(rx.recv().await, Some(2));
     assert_eq!(model.calls.load(Ordering::SeqCst), 2);

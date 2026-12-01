@@ -445,6 +445,12 @@ impl SessionController {
             (active.loop_id, active.cancellation.clone())
         };
         loop {
+            if !self
+                .wait_while_paused(turn_id, options.deadline, &cancellation)
+                .await
+            {
+                return (TurnOutcome::Cancelled, None);
+            }
             // Rebuilding this same request for newly accepted steering does
             // not reset its preparation deadline or its response index.
             let mut prompt_deadline = options
@@ -503,6 +509,18 @@ impl SessionController {
                 if !self.begin_model_request(turn_id, request_index, options.deadline) {
                     if self.turn_stopped(turn_id, options.deadline) {
                         return (TurnOutcome::Cancelled, None);
+                    }
+                    if self.is_explicitly_paused() {
+                        if !self
+                            .wait_while_paused(turn_id, options.deadline, &cancellation)
+                            .await
+                        {
+                            return (TurnOutcome::Cancelled, None);
+                        }
+                        prompt_deadline = options
+                            .deadline
+                            .unwrap_or_else(|| tokio::time::Instant::now() + options.prompt_timeout)
+                            .min(tokio::time::Instant::now() + options.prompt_timeout);
                     }
                     continue;
                 }
@@ -667,6 +685,14 @@ impl SessionController {
                 }
                 return (TurnOutcome::Completed, None);
             }
+            if !self
+                .wait_while_paused(turn_id, options.deadline, &cancellation)
+                .await
+            {
+                // Still let run_tool_batch author cancellation results for these
+                // already-accepted calls without starting any tool execution.
+                cancellation.cancel();
+            }
             if self.turn_stopped(turn_id, options.deadline) {
                 // The batch still authors cancellation results for these
                 // accepted calls. The primitive cannot start cancelled work.
@@ -773,6 +799,57 @@ impl SessionController {
             self.publish(&mut state);
         }
         stopped
+    }
+    fn is_explicitly_paused(&self) -> bool {
+        self.state.lock().expect("Session mutex poisoned").paused
+    }
+    /// Waits at a safe Turn step boundary while `state.paused` is set, waking
+    /// immediately on resume, cancel, Session close, Agent stop, Host stop, or
+    /// Turn deadline. Returns `true` when execution may proceed, `false` when
+    /// the Turn has been stopped.
+    async fn wait_while_paused(
+        &self,
+        turn_id: &TurnId,
+        deadline: Option<tokio::time::Instant>,
+        cancellation: &CancellationToken,
+    ) -> bool {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            {
+                let mut state = self.state.lock().expect("Session mutex poisoned");
+                if self.stop_turn_locked(&mut state, turn_id, deadline) {
+                    self.publish(&mut state);
+                    return false;
+                }
+                if !state.paused {
+                    return true;
+                }
+                if let Some(active) = state
+                    .active
+                    .as_mut()
+                    .filter(|active| &active.info.id == turn_id)
+                    && active.info.phase.is_some()
+                {
+                    active.info.phase = None;
+                    self.publish(&mut state);
+                    continue;
+                }
+            }
+            if let Some(deadline) = deadline {
+                tokio::select! {
+                    _ = changed => {}
+                    _ = cancellation.cancelled() => {}
+                    _ = tokio::time::sleep_until(deadline) => {}
+                }
+            } else {
+                tokio::select! {
+                    _ = changed => {}
+                    _ = cancellation.cancelled() => {}
+                }
+            }
+        }
     }
     fn consume_steering(&self, turn_id: &TurnId) -> bool {
         let mut state = self.state.lock().expect("Session mutex poisoned");
