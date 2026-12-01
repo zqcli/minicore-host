@@ -264,9 +264,6 @@ impl AgentTool {
             Some(InspectTarget::Team) => {
                 return Ok(self.scopes.team_summary(&caller, self.port.as_ref()));
             }
-            Some(InspectTarget::Children) => {
-                return Ok(self.scopes.children_summary(&caller, self.port.as_ref()));
-            }
             Some(InspectTarget::Member { member }) => {
                 let member_name = member.clone();
                 let (session_target, settled_fallback) = match self

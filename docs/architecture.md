@@ -1,7 +1,7 @@
 # Architecture
 
 > - **Purpose**: Workspace module overview, direct ownership hierarchy, crate layering, concurrency boundaries, and core execution invariants.
-> - **Baseline**: `0.13.9` · **Updated**: `2026-11-29`
+> - **Baseline**: `0.14.2` · **Updated**: `2026-12-01`
 > - **Update when**: Adding/splitting crates or major modules, changing lock/ownership boundaries, storage schema, or execution/compaction/usage architecture.
 
 ## Table of Contents
@@ -108,7 +108,7 @@ Consult each crate's `crates/<crate>/README.md` for module-level contracts and
   scope:
   - `send(target: { kind: "parent" })` resolves the exact parent Session;
     `agent_default` and cross-scope targets are rejected inside delegated scopes.
-  - `inspect(target: { kind: "children" })` returns compact batch summaries;
+  - `inspect(target: { kind: "team" })` returns active and settled scope members;
     released `memory` children retain bounded terminal receipts
     (`lifecycle: "closed"`, `ephemeral_released: true`).
   - `wait(mode: "any" | "all", targets)` blocks cleanly while preserving

@@ -94,7 +94,7 @@ fn valid_calls() -> Vec<Value> {
         json!({"action":"inspect","include_config":true,"include_output":true,"history_page":{"limit":2}}),
         json!({"action":"inspect","target":{"kind":"parent"},"include_output":true,"history_page":{"limit":2}}),
         json!({"action":"inspect","target":{"kind":"member","member":"review"},"include_config":true,"include_output":true,"history_page":{"limit":2}}),
-        json!({"action":"inspect","target":{"kind":"children"}}),
+        json!({"action":"inspect","target":{"kind":"team"}}),
         json!({"action":"send","target":{"kind":"parent"},"text":"progress update"}),
         json!({"action":"send","target":{"kind":"member","member":"auth-ui"},"text":"schema update"}),
         json!({"action":"send","target":{"kind":"children"},"text":"broadcast update"}),
@@ -168,7 +168,8 @@ fn branch_specific_fields_and_nullability_are_strict() {
         json!({"action":"update","resource":"session","target":session(),"changes":{"execution":{"tool_timeout_ms":0}}}),
         json!({"action":"inspect","target":{"kind":"turn","agent_id":id(),"session_id":id(),"turn_id":id()},"include_config":true}),
         json!({"action":"inspect","target":{"kind":"receipt","host_id":id(),"operation_id":id()},"include_output":true}),
-        json!({"action":"inspect","target":{"kind":"children"},"include_output":true}),
+        json!({"action":"inspect","target":{"kind":"children"}}),
+        json!({"action":"inspect","target":{"kind":"team"},"include_output":true}),
         json!({"action":"inspect","target":{"kind":"parent"},"history_page":{"limit":2}}),
         json!({"action":"inspect","target":{"kind":"member","member":"a"},"history_page":{"limit":2}}),
         json!({"action":"inspect","target":null}),
@@ -411,6 +412,10 @@ fn actual_runtime_spec_has_only_six_actions_and_strict_objects() {
         .iter()
         .filter(|branch| branch["properties"]["action"]["const"] == "inspect")
     {
+        assert_ne!(
+            branch["properties"]["target"]["properties"]["kind"]["const"],
+            "children"
+        );
         let expected = if branch["properties"]["target"]["properties"]["kind"]["const"] == "session"
         {
             json!(["action"])

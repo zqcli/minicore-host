@@ -518,7 +518,7 @@ async fn f1_delegated_child_uses_parent_target_and_blocks_cross_scope_and_agent_
 }
 
 #[tokio::test]
-async fn f1_inspect_children_and_released_memory_terminal_receipt() {
+async fn inspect_team_and_released_memory_terminal_receipt() {
     let root = FixtureTurn::new();
     let scopes = ScopeManager::new();
     let root_tool = AgentTool::new(root.port(), Arc::clone(&scopes));
@@ -533,10 +533,10 @@ async fn f1_inspect_children_and_released_memory_terminal_receipt() {
         session_id: created["session_id"].as_str().unwrap().parse().unwrap(),
     };
 
-    // H3: batch `inspect(target: {kind: "children"})` shows the active child in one call.
+    // Team inspection shows the active child in one call.
     let active_summary = invoke(
         &root_tool,
-        json!({"action":"inspect","target":{"kind":"children"}}),
+        json!({"action":"inspect","target":{"kind":"team"}}),
     )
     .await;
     assert_eq!(active_summary["active_count"], 1);
@@ -558,10 +558,10 @@ async fn f1_inspect_children_and_released_memory_terminal_receipt() {
         .unwrap();
     released(&root.state, 1).await;
 
-    // H3: `inspect(target: {kind: "children"})` reports 0 active and 1 settled still open in memory.
+    // The same team snapshot includes settled members still open in memory.
     let settled_summary = invoke(
         &root_tool,
-        json!({"action":"inspect","target":{"kind":"children"}}),
+        json!({"action":"inspect","target":{"kind":"team"}}),
     )
     .await;
     assert_eq!(settled_summary["active_count"], 0);

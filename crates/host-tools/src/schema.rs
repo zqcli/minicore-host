@@ -18,7 +18,7 @@ pub fn agent_tool_spec() -> ToolSpec {
             "Explicit target:{kind:\"session\",agent_id,session_id} and non-delegated target:{kind:\"agent_default\",host_id,agent_id} remain supported; enrolling a new Session with delegate:true requires member. ",
             "send defaults to mode:steer (next step when busy, new Turn when idle); mode:follow_up queues for the next Turn and cannot wake a current-Turn wait, so use steer for active coordination. ",
             "Creation with text and delegated sends return acceptance, not completion. When a delegated Turn finishes with an empty queue, Host automatically hands off ONLY your final Assistant reply text to your direct parent; put your complete final deliverable in that final Assistant reply and do NOT duplicate it via send. ",
-            "inspect without target shows your current Session. Scope targets mirror send: target:{kind:\"team\"} returns a complete live snapshot of every active and settled member in the collaboration scope (including each member's state, role, inbox counts, and settled summary), target:{kind:\"parent\"} inspects your direct parent, target:{kind:\"member\",member:\"<member>\"} inspects a specific active or settled member (falling back to its settled receipt after temporary release), and target:{kind:\"children\"} returns a compact summary of active and settled members. Explicit ID targets (agent, session, turn, toolcall, message, receipt) remain available; Session/Parent/Member include_output:true reads a bounded latest history tail unless history_page is set. ",
+            "inspect without target shows your current Session. target:{kind:\"team\"} returns a complete live snapshot of every active and settled member in the collaboration scope (including each member's state, role, inbox counts, and settled summary); target:{kind:\"parent\"} inspects your direct parent; target:{kind:\"member\",member:\"<member>\"} inspects a specific active or settled member (falling back to its settled receipt after temporary release). Explicit ID targets (agent, session, turn, toolcall, message, receipt) remain available; Session/Parent/Member include_output:true reads a bounded latest history tail unless history_page is set. ",
             "wait blocks without consuming input (default 60000ms; user steer always wakes immediately). With no members/targets (mode:any) it wakes on incoming messages; pass mode:all and/or members:[\"<member>\"] (or targets:[session_ref]) to wait for delegated children to settle. ",
             "control (cancel_turn, cancel_session, close_session) accepts target:{member:\"<member>\"} or target:{agent_id,session_id}; close_scope closes the root scope."
         ),
@@ -248,7 +248,6 @@ fn schema() -> Value {
         ("parent", vec![], true, true),
         ("member", vec!["member"], true, true),
         ("team", vec![], false, false),
-        ("children", vec![], false, false),
         ("agent", vec!["host_id", "agent_id"], true, false),
         ("session", vec!["agent_id", "session_id"], true, true),
         (

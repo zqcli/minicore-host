@@ -30,7 +30,7 @@ pub struct AvailableAgentEntry {
 }
 
 /// Authoritative live Session runtime status sampled from Host for
-/// `agent(inspect, target: {"kind": "team" | "children"})`.
+/// `agent(inspect, target: {"kind": "team"})` and `wait` summaries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SessionRuntimeStatus {
     pub state: &'static str,

@@ -158,13 +158,12 @@ impl CoreTurnPort {
                 self.check_host(&host_id)?;
                 encoded(self.capability.receipt(&operation_id)?)
             }
-            InspectTarget::Team
-            | InspectTarget::Children
-            | InspectTarget::Parent
-            | InspectTarget::Member { .. } => Err(Fault::new(
-                FaultKind::SessionInputInvalid,
-                "delegation-scoped inspection is handled by the delegation scope manager",
-            )),
+            InspectTarget::Team | InspectTarget::Parent | InspectTarget::Member { .. } => {
+                Err(Fault::new(
+                    FaultKind::SessionInputInvalid,
+                    "delegation-scoped inspection is handled by the delegation scope manager",
+                ))
+            }
         }
     }
 }

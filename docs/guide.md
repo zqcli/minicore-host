@@ -1,7 +1,7 @@
 # Host Configuration & Tool Approval Guide
 
 > - **Purpose**: Operator and user reference for the Host JSON configuration directory, `default_model` fallback, instruction layers, explicit reload, and built-in tool approval.
-> - **Baseline**: `0.13.11` · **Updated**: `2026-11-30`
+> - **Baseline**: `0.14.2` · **Updated**: `2026-12-01`
 > - **Update when**: Changing `host.json`/`agents/*.json`/`roles/*.json` schemas, CLI startup flags, fallback rules, or tool approval policies. Keep protocol semantics in `SPEC.md`.
 
 ## Table of Contents
@@ -269,7 +269,7 @@ the instruction snapshot while refreshing live `delegation.team` on each step.
 Delegated `create` calls assign a scope-unique `member` handle (isolated per
 root Session and reusable after settlement), which is used directly across
 `send` (`parent` / `member` / `children`), `inspect` (`parent` / `member` /
-`children`), `wait(members)`, and `control({ member })` alongside explicit
+`team`), `wait(members)`, and `control({ member })` alongside explicit
 ID-based targets.
 
 ## Explicit reload

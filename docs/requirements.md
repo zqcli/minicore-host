@@ -1,7 +1,7 @@
 # Backend Requirements & Bug Tracker
 
 > - **Purpose**: Active feature roadmap and verified backend bugs owned by `minicore-host` (keep items version-free).
-> - **Baseline**: `0.13.9` · **Updated**: `2026-11-29`
+> - **Baseline**: `0.14.2` · **Updated**: `2026-12-01`
 > - **Update when**: Adding a new Host requirement or verified bug, moving status (`[ ]` / `[-]` / `[x]`), or closing completed work.
 > - **Cross-repo**: Terminal frontend → `../minicore-tui/docs/requirements.md` · Web frontend → `../minicore-web/AGENTS.md`
 > - **Status legend**: `[ ]` Planned · `[-]` In progress · `[x]` Completed
@@ -39,7 +39,7 @@
 - [x] **`F1` [P1] `agent` delegation tool orchestration overhaul (`H2`, `H3`, `H4`, `H7`, `H8`, `H9`, `H10`)**:
   - `create` guides `resource: "session"` (default `memory`) + inline initial `text` (`H8`, `H10`).
   - `send` adds `target: { kind: "parent" }` and blocks `agent_default` / cross-scope sends inside delegated scopes (`H7`).
-  - `inspect` adds compact default summaries + batch `target: { kind: "children" }` (`H3`) and bounded terminal receipts (`lifecycle: "closed"`, `ephemeral_released: true`) for released `memory` children (`H2`).
+  - `inspect` exposes compact default summaries + scope-wide `target: { kind: "team" }` (`H3`) and bounded terminal receipts (`lifecycle: "closed"`, `ephemeral_released: true`) for released `memory` children (`H2`).
   - `wait` adds `mode: "any" | "all"` and `targets` while preserving user `Steer` wake-up priority (`H10`).
   - `scope.rs` enforces `MAX_SCOPE_ACTIVE_CHILDREN = 12` (`H4`) and member spawn grants (`H9`).
 - [x] **`F2` [P1] Native `usage.query` aggregation engine & derived index** — Added read-only `usage.query` RPC, `HostClient::usage_query`, incremental `data_root/usage/index.json` and durable `data_root/usage/ephemeral.jsonl` with `by_model`, `by_key` (`provider · api_key_env` only, never secrets), `daily`, `hourly_tokens` and `top_sessions`.
