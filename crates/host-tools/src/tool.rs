@@ -719,6 +719,8 @@ impl AgentTool {
                 return Err(invalid("specify either members or targets on wait, not both").into());
             }
         };
+        self.scopes
+            .validate_wait_targets(&caller, resolved_targets.as_deref(), request.mode)?;
         let watch_children = resolved_targets.is_some() || request.mode == WaitMode::All;
         if !watch_children {
             tokio::select! {

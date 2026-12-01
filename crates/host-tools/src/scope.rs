@@ -1225,8 +1225,34 @@ impl ScopeManager {
         })
     }
 
+    /// Validate before polling input so a pending steer cannot hide a self-wait.
+    pub(crate) fn validate_wait_targets(
+        &self,
+        caller: &SessionRef,
+        targets: Option<&[SessionRef]>,
+        mode: WaitMode,
+    ) -> Result<(), Fault> {
+        if targets.is_some_and(|targets| targets.contains(caller)) {
+            return Err(invalid("wait targets must not include the calling session"));
+        }
+        if mode == WaitMode::All
+            && targets.is_none()
+            && self
+                .state
+                .lock()
+                .expect("scope registry poisoned")
+                .member_scope(caller)
+                .is_some()
+        {
+            return Err(invalid(
+                "delegated members must specify members or targets for wait(mode:all)",
+            ));
+        }
+        Ok(())
+    }
+
     /// Waits for watched delegated children in the caller's scope (`H10`).
-    /// Returns `None` if the caller has no scope (nothing to wait on).
+    /// With no scope, there are no children to wait on.
     pub(crate) async fn wait_children(
         &self,
         caller: &SessionRef,
