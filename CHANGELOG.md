@@ -1,10 +1,47 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.14.0` · **Updated**: `2026-11-30`
+> - **Baseline**: `0.14.1` · **Updated**: `2026-12-01`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
+
+## 0.14.1 — 2026-12-01
+
+- **Pure `inspect(team)` & Turn-static `[System 4]` (Zero Prefix Cache Invalidation)**:
+  - Remove dynamic `delegation.team` from `[System 4]` and freeze `[System 4]`
+    via `OnceLock` on the Turn's first active prompt preparation so `[System 0..5]`
+    stays byte-for-byte immutable across multi-step Turns even when teammates
+    spawn or settle, preserving upstream Prefix Prompt Cache hits.
+  - Add `agent(inspect, target: {"kind": "team"})` returning authoritative live
+    scope state (`self`, `parent`, `active[]`, `settled[]`) with real Host
+    runtime states (`starting`, `running`, `waiting_input`, `paused`, `finishing`,
+    `idle`, `settled`), `pending_inbox: { steer, follow_up }`, `agent`, `role`,
+    `parent_member`, `depth`, and settled receipts. Share the same projection
+    builder with `inspect(children)`.
+- **Subagent Hosted `web_search` Support & Inheritance**:
+  - Add optional `settings.web_search` (`"live" | "cached" | "off"`) to
+    `AgentSettingsPatch` and the `agent` tool schema.
+  - Inherit the caller's `web_search` preference automatically when creating a
+    subagent on a Responses API model, while dropping inherited `web_search`
+    cleanly if the subagent explicitly switches to a Chat Completions model.
+- **Compact Unescaped Delegation Result Delivery**:
+  - Replace double-escaped JSON blobs in `notification_text` with a compact
+    `[delegation result] member=<m> outcome=<o> session=<sid>` header followed
+    by optional `fault:` / `persistence_fault:` / `discarded_inputs:` metadata
+    lines and the raw unescaped Markdown final reply body, removing duplicated
+    envelope identifiers and saving input tokens.
+- **Hybrid Context Compaction Estimation & Denoised Counting**:
+  - Replace full serialized internal `ModelRequest` byte counting (`bytes / 4`)
+    with semantic estimation that strips `provider_replay` (preventing double
+    counting with `parts`) and `ReasoningContent.signature`, prefers plaintext
+    reasoning text/summary, and bounds pure opaque encrypted reasoning to a
+    small fixed ceiling (`<= 256` tokens).
+  - Introduce `UsageAnchor` hybrid counting (`EstimateBasis::Hybrid`): anchor to
+    the latest same-model completed `HistoryItem::Assistant` upstream `usage`
+    (`uncached + cache_read + cache_write` prompt tokens + `output_tokens`) and
+    estimate only strictly post-anchor delta items, with apples-to-apples
+    `NoProgress` comparison and calibrated group splitting.
 
 ## 0.14.0 — 2026-11-30
 

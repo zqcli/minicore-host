@@ -481,18 +481,20 @@ async fn delegated_first_input_has_parent_context_and_existing_completion_stays_
     assert_eq!(notice_context["source"]["source"], json!(child));
     assert_eq!(notice_context["source"]["relation"], "child");
     assert_eq!(notice_context["source"]["message_kind"], "result");
-    let notice: Value = serde_json::from_str(notice_text).unwrap();
+    assert_eq!(notice_context["in_reply_to"], receipt["message_id"]);
     let native_notice = host.history(&caller, &parent).unwrap();
     // This message is still unhanded while its model request is outstanding;
     // its unchanged body is checked after the real response boundary below.
-    assert_eq!(notice["source"], serde_json::to_value(&child).unwrap());
-    assert_eq!(notice["task_message_id"], receipt["message_id"]);
-    assert_eq!(notice["origin"]["tool_call_id"], "delegate-start");
-    assert_eq!(notice["status"], "ended");
-    assert_eq!(notice["results"][0]["outcome"], "completed");
-    assert_eq!(
-        notice["results"][0]["output"],
-        json!(["actual child result"])
+    assert!(
+        notice_text.starts_with(&format!(
+            "[delegation result] outcome=completed session={}",
+            child.session_id
+        )),
+        "unexpected compact notification: {notice_text}"
+    );
+    assert!(
+        notice_text.ends_with("\n\nactual child result"),
+        "expected raw unescaped body: {notice_text}"
     );
     notification.finish(answer("parent incorporated completion"));
     settled(&host, &caller, &parent, 2).await;

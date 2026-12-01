@@ -653,8 +653,7 @@ async fn shared_range_with_real_tools(end: End) {
         .filter_map(|message| {
             if let ModelMessage::User(text) = message {
                 let (context, original) = input_context::decode(text);
-                let notice = serde_json::from_str::<Value>(original).ok()?;
-                if notice.get("task_message_id").is_some() {
+                if original.starts_with("[delegation result]") {
                     assert!(matches!(
                         &context.source,
                         MessageSource::Agent {
@@ -664,25 +663,21 @@ async fn shared_range_with_real_tools(end: End) {
                             ..
                         } if source == &child
                     ));
+                    assert_eq!(context.in_reply_to.as_ref(), Some(&first));
+                    Some(original.to_owned())
+                } else {
+                    None
                 }
-                Some(notice)
             } else {
                 None
             }
         })
-        .find(|value| value.get("task_message_id").is_some())
+        .next()
         .expect("one actual final notification");
-    assert_eq!(notice["source"], json!(child));
-    assert_eq!(notice["task_message_id"], json!(first));
-    assert_eq!(notice["origin"]["tool_call_id"], "delegate-first");
-    assert_eq!(notice["status"], "ended");
-    assert_eq!(notice["inputs"][0]["turn"], json!(old.source.turn));
-    assert_eq!(notice["inputs"][0]["message_ids"], json!(expected_all));
-    assert_eq!(
-        notice["inputs"][0]["delegated_message_ids"],
-        json!(expected_delegated)
+    assert!(
+        notice.contains(&format!("session={}", child.session_id)),
+        "missing session header: {notice}"
     );
-    assert_eq!(notice["results"].as_array().unwrap().len(), 1);
     let completed = f
         .host
         .toolcall_get(&f.connection.caller(), &parent, &original_tool)
@@ -690,36 +685,67 @@ async fn shared_range_with_real_tools(end: End) {
     let settled = &completed.data.state.delegations[0];
     assert_eq!(settled.origin, original_tool);
     assert_eq!(settled.inputs.len(), 1);
+    assert_eq!(settled.inputs[0].turn, old.source.turn);
+    assert_eq!(settled.inputs[0].message_ids, expected_all);
+    assert_eq!(settled.inputs[0].delegated_message_ids, expected_delegated);
     assert_eq!(settled.completion.as_ref().unwrap().turns.len(), 1);
     assert_eq!(
-        serde_json::to_value(&settled.inputs).unwrap(),
-        notice["inputs"]
-    );
-    assert_eq!(
-        serde_json::to_value(&settled.completion.as_ref().unwrap().discarded_inputs).unwrap(),
-        notice["discarded_inputs"]
+        settled.completion.as_ref().unwrap().turns[0].turn.turn_id,
+        old.source.turn.turn_id
     );
     assert!(completed.data.state.runner_revision > startup.data.state.runner_revision);
     assert_eq!(
         completed.data.state.state,
         minicore_host_core::ToolCallState::Finished
     );
-    assert_eq!(
-        notice["results"][0]["turn_id"],
-        json!(old.source.turn.turn_id)
-    );
     match end {
-        End::Complete | End::RemoveFirst => assert_eq!(
-            notice["results"][0]["output"],
-            json!(["actual supplemental answer"])
+        End::Complete | End::RemoveFirst => {
+            assert!(
+                notice.starts_with(&format!(
+                    "[delegation result] outcome=completed session={}",
+                    child.session_id
+                )),
+                "unexpected header: {notice}"
+            );
+            assert!(
+                notice.ends_with("\n\nactual supplemental answer"),
+                "expected raw answer body: {notice}"
+            );
+        }
+        End::Cancel => assert!(
+            notice.starts_with(&format!(
+                "[delegation result] outcome=cancelled session={}",
+                child.session_id
+            )),
+            "unexpected cancelled header: {notice}"
         ),
-        End::Cancel => assert_eq!(notice["results"][0]["outcome"], "cancelled"),
-        End::Fail => assert_eq!(notice["results"][0]["outcome"], "failed"),
+        End::Fail => assert!(
+            notice.starts_with(&format!(
+                "[delegation result] outcome=failed session={}",
+                child.session_id
+            )),
+            "unexpected failed header: {notice}"
+        ),
     }
     if matches!(end, End::RemoveFirst) {
-        assert_eq!(notice["discarded_inputs"], json!([first]));
+        assert_eq!(
+            settled.completion.as_ref().unwrap().discarded_inputs,
+            vec![first.clone()]
+        );
+        assert!(
+            notice.contains(&format!("discarded_inputs: {}", first.as_str())),
+            "missing discarded_inputs line: {notice}"
+        );
     } else {
-        assert_eq!(notice["discarded_inputs"], json!([]));
+        assert!(
+            settled
+                .completion
+                .as_ref()
+                .unwrap()
+                .discarded_inputs
+                .is_empty()
+        );
+        assert!(!notice.contains("discarded_inputs:"));
     }
     let child_result = f
         .host

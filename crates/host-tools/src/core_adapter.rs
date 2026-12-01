@@ -158,12 +158,13 @@ impl CoreTurnPort {
                 self.check_host(&host_id)?;
                 encoded(self.capability.receipt(&operation_id)?)
             }
-            InspectTarget::Children | InspectTarget::Parent | InspectTarget::Member { .. } => {
-                Err(Fault::new(
-                    FaultKind::SessionInputInvalid,
-                    "delegation-scoped inspection is handled by the delegation scope manager",
-                ))
-            }
+            InspectTarget::Team
+            | InspectTarget::Children
+            | InspectTarget::Parent
+            | InspectTarget::Member { .. } => Err(Fault::new(
+                FaultKind::SessionInputInvalid,
+                "delegation-scoped inspection is handled by the delegation scope manager",
+            )),
         }
     }
 }
@@ -207,6 +208,32 @@ impl TurnPort for CoreTurnPort {
             .collect();
         entries.sort_by(|left, right| left.agent.cmp(&right.agent));
         Ok(entries)
+    }
+    fn model_supports_web_search(&self, model: &ModelRef) -> Result<bool, Fault> {
+        self.capability.model_supports_web_search(model)
+    }
+    fn session_runtime_status(
+        &self,
+        target: &SessionRef,
+    ) -> Result<Option<SessionRuntimeStatus>, Fault> {
+        let Ok(snapshot) = self.capability.session_state(target) else {
+            return Ok(None);
+        };
+        let data = &snapshot.data;
+        let state = if !data.pending_interactions.is_empty() {
+            "waiting_input"
+        } else if data.scheduling == Scheduling::Paused {
+            "paused"
+        } else if data.active_turn_id.is_some() || data.owned_work.preparing {
+            "running"
+        } else {
+            "idle"
+        };
+        Ok(Some(SessionRuntimeStatus {
+            state,
+            pending_steer: data.next_step.len() + data.agent_next_step.len(),
+            pending_follow_up: data.next_turn.len() + data.agent_next_turn.len(),
+        }))
     }
     fn agent_snapshot(&self, target: &AgentRef) -> Result<AgentConfigSnapshot, Fault> {
         let snapshot = self.capability.agent_snapshot(target)?;

@@ -935,3 +935,113 @@ async fn raw_model_text_uses_runtime_normalization_across_delta_boundaries() {
     );
     assert!(candidate.utility_usage[0].completed);
 }
+
+#[tokio::test]
+async fn encrypted_reasoning_and_provider_replay_do_not_inflate_compaction_estimate() {
+    use minicore_host_runtime::model::ReasoningContent;
+    let model = ScriptedModel::summary(4000);
+    let huge_encrypted = "A".repeat(80_000);
+    let huge_signature = "S".repeat(8_000);
+    let replay_blob = json!({
+        "items": [{"type": "reasoning", "encrypted_content": "B".repeat(80_000)}]
+    });
+    let reasoning =
+        ReasoningContent::new(None, None, Some(huge_encrypted), Some(huge_signature)).unwrap();
+    let replay = ProviderReplay::new("openai_responses", replay_blob).unwrap();
+    let messages = vec![
+        ModelMessage::system("You are helpful.").unwrap(),
+        ModelMessage::user("Short question").unwrap(),
+        ModelMessage::assistant_with_provider_replay(
+            vec![
+                AssistantPart::Reasoning(reasoning),
+                AssistantPart::Text(Arc::from("Short answer")),
+            ],
+            Some(replay),
+        )
+        .unwrap(),
+        ModelMessage::user("Follow-up question").unwrap(),
+    ];
+    let req = ModelRequest::new(
+        messages,
+        vec![],
+        ModelLimits::default(),
+        ReasoningPreference::Auto,
+    )
+    .unwrap();
+    let estimate =
+        estimate_context(model.descriptor(), &CompactionSettings::default(), &req).unwrap();
+    // 160 KB of ciphertext + replay would previously be estimated as >40,000 tokens
+    // and falsely trigger compaction on a 4,000-token window.
+    assert!(
+        estimate.input_tokens < 500,
+        "encrypted reasoning & replay must not inflate estimate: {estimate:?}"
+    );
+    assert!(!estimate.automatic_due);
+    assert_eq!(estimate.basis, EstimateBasis::Estimated);
+}
+
+#[tokio::test]
+async fn hybrid_usage_anchor_locks_known_prefix_and_estimates_only_post_anchor_delta() {
+    let model = ScriptedModel::summary(10_000);
+    let items = vec![
+        user("older question ".repeat(500)),
+        HistoryItem::Assistant(AssistantHistory {
+            loop_id: LoopId::new().unwrap(),
+            request_index: 0,
+            model: "fixture/model".parse().unwrap(),
+            reasoning: ReasoningPreference::Auto,
+            content: vec![AssistantPart::Text(Arc::from("Concise reply"))],
+            provider_replay: None,
+            finish_reason: ModelFinishReason::Stop,
+            usage: Usage::new(1200, 30, 0).with_cache_read_tokens(Some(800)),
+            timing: None,
+        }),
+        user("brand new short message"),
+    ];
+    let req = request(&items, model.descriptor()).await;
+    // Upstream reported 2000 total input tokens (1200 uncached + 800 cache read) and 30 output.
+    let anchor = UsageAnchor {
+        effective_item_index: 1,
+        input_tokens: 2000,
+        output_tokens: Some(30),
+    };
+    let auto_settings = CompactionSettings {
+        enabled: true,
+        trigger_percent: 85,
+        target_percent: 40,
+    };
+    let estimate = estimate_context_with_anchor(
+        model.descriptor(),
+        &auto_settings,
+        &req,
+        items.len(),
+        Some(anchor),
+    )
+    .unwrap();
+    assert!(matches!(
+        estimate.basis,
+        EstimateBasis::Hybrid {
+            anchor_input_tokens: 2000,
+            delta_tokens
+        } if delta_tokens > 30 && delta_tokens < 100
+    ));
+    assert!(estimate.input_tokens > 2030 && estimate.input_tokens < 2100);
+    assert!(!estimate.automatic_due);
+
+    // If upstream usage reports 9100 input tokens (>= 85% of 10_000), automatic_due triggers
+    // even if raw text looks smaller.
+    let high_anchor = UsageAnchor {
+        effective_item_index: 1,
+        input_tokens: 9100,
+        output_tokens: Some(30),
+    };
+    let high = estimate_context_with_anchor(
+        model.descriptor(),
+        &auto_settings,
+        &req,
+        items.len(),
+        Some(high_anchor),
+    )
+    .unwrap();
+    assert!(high.automatic_due);
+}

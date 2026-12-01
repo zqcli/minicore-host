@@ -512,22 +512,23 @@ async fn run_host_delegation(create_agent: bool, delete_persistent: bool, delete
     let notification = continued
         .history
         .iter()
-        .filter_map(|item| match item {
-            HistoryItem::User(input) => serde_json::from_str::<Value>(input.input.as_text()).ok(),
+        .find_map(|item| match item {
+            HistoryItem::User(input)
+                if input.input.as_text().starts_with("[delegation result]") =>
+            {
+                Some(input.input.as_text().to_owned())
+            }
             _ => None,
         })
-        .find(|value| value.get("task_message_id").is_some())
         .unwrap();
-    assert_eq!(
-        notification["source"],
-        serde_json::to_value(&child).unwrap()
+    assert!(
+        notification.starts_with("[delegation result] ")
+            && notification.contains(&format!("outcome=completed session={}", child.session_id)),
+        "unexpected compact notification: {notification}"
     );
-    assert_eq!(notification["task_message_id"], launch["message_id"]);
-    assert_eq!(notification["origin"]["tool_call_id"], "upstream-delegate");
-    assert_eq!(notification["results"][0]["outcome"], "completed");
-    assert_eq!(
-        notification["results"][0]["output"][0],
-        "actual child result"
+    assert!(
+        notification.ends_with("\n\nactual child result"),
+        "expected raw unescaped body: {notification}"
     );
     let original = host
         .turn_result(&replacement.caller(), &root, &turns[0].id)
@@ -666,7 +667,9 @@ async fn run_host_delegation(create_agent: bool, delete_persistent: bool, delete
         assert!(retained.iter().any(
             |item| matches!(item,HistoryItem::ToolResult(result) if result.output == tool.output)
         ));
-        assert!(retained.iter().any(|item| matches!(item,HistoryItem::User(input) if serde_json::from_str::<Value>(input.input.as_text()).ok().as_ref() == Some(&notification))));
+        assert!(retained.iter().any(
+            |item| matches!(item, HistoryItem::User(input) if input.input.as_text() == notification)
+        ));
         let child_path = directory.join("sessions").join(child.session_id.as_str());
         assert!(!child_path.exists());
         host.shutdown(

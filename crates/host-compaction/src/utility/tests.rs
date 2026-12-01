@@ -45,12 +45,14 @@ fn plan(reasoning: ReasoningPreference, limits: ModelLimits) -> CompactionPlan {
         original,
         message_offset: 0,
         summary_target: 1,
+        original_estimated_tokens: input_tokens,
         estimate: ContextEstimate {
             input_tokens,
             context_window: 4096,
             trigger_tokens: 4096,
             target_tokens: 2048,
             automatic_due: false,
+            basis: crate::EstimateBasis::Estimated,
         },
     }
 }
@@ -140,7 +142,7 @@ fn incremental_size_matches_serialized_requests_with_escaping_and_runtime_option
                     assert_eq!(bytes, serde_json::to_vec(&request).unwrap().len() as u64);
                     assert_eq!(
                         bytes.div_ceil(4),
-                        estimate_request_tokens(&request).unwrap()
+                        serialized_request_bytes(&request).unwrap().div_ceil(4)
                     );
                 }
             }
@@ -214,7 +216,7 @@ fn full_request_chunks(plan: &CompactionPlan, records: &[Value]) -> Vec<Vec<u8>>
         let mut end = position;
         while end < records.len() {
             let proposed = full_request(plan, previous, &records[position..=end]).unwrap();
-            if end > position && estimate_request_tokens(&proposed).unwrap() > goal {
+            if end > position && serialized_request_bytes(&proposed).unwrap().div_ceil(4) > goal {
                 break;
             }
             end += 1;
@@ -236,8 +238,9 @@ async fn chunk_boundaries_and_requests_match_full_estimation_including_oversized
         ModelLimits::new(None, Some(97)).unwrap(),
     );
     let records = records(&plan);
-    let boundary =
-        estimate_request_tokens(&full_request(&plan, None, &records[..2]).unwrap()).unwrap();
+    let boundary = serialized_request_bytes(&full_request(&plan, None, &records[..2]).unwrap())
+        .unwrap()
+        .div_ceil(4);
     // Exact threshold, one token below it, and an indivisible oversized group.
     for goal in [boundary, boundary - 1, 1] {
         let window = goal + plan.summary_target;

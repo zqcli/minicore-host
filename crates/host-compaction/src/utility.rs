@@ -167,10 +167,13 @@ async fn generate_inner(
         ));
     }
     let request = plan.project(&summary)?;
-    let after_tokens = estimate_request_tokens(&request)?;
-    if after_tokens >= plan.estimate.input_tokens {
+    let after_estimated = estimate_request_tokens(&request)?;
+    if after_estimated >= plan.original_estimated_tokens {
         return Err(CompactionError::NoProgress);
     }
+    let after_tokens = plan
+        .scale_tokens(after_estimated)
+        .min(plan.estimate.input_tokens.saturating_sub(1));
     Ok(CompactionCandidate {
         source: plan.source.clone(),
         covered_end: plan.covered_end,

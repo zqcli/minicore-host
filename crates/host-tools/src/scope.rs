@@ -23,7 +23,10 @@ pub const MAX_RETAINED_TEMPORARY_CHILDREN: usize = 64;
 const MAX_SETTLED_RECEIPTS: usize = 128;
 const MAX_RESULT_PREVIEW_CHARS: usize = 400;
 
-/// Live snapshot of an active delegated member's scope context for prompt injection.
+/// Turn-static snapshot of an active delegated member's immutable identity and
+/// delegation grant for System prompt injection. Live teammate roster and
+/// runtime status are queried on demand via `agent(inspect, target:{"kind":"team"})`
+/// so `[System 0..5]` stays constant for Prefix Prompt Cache hits.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemberPromptSnapshot {
     pub self_member: String,
@@ -31,16 +34,6 @@ pub struct MemberPromptSnapshot {
     pub root: SessionRef,
     pub allow_delegation: bool,
     pub max_children: Option<usize>,
-    pub team: Vec<TeamMemberSnapshot>,
-}
-
-/// Active teammate entry inside a delegation scope for prompt context.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TeamMemberSnapshot {
-    pub member: String,
-    pub session: SessionRef,
-    pub parent_session_id: SessionId,
-    pub depth: usize,
 }
 
 fn now_unix_ms() -> i64 {
@@ -717,9 +710,8 @@ impl ScopeManager {
         })
     }
 
-    /// Live snapshot of an active delegated member's scope context for per-request
-    /// prompt injection, ensuring peers launched later in the same scope become
-    /// visible on the very next model request.
+    /// Turn-static snapshot of an active delegated member's immutable identity
+    /// and delegation grant for System prompt injection.
     pub fn member_prompt_snapshot(&self, caller: &SessionRef) -> Option<MemberPromptSnapshot> {
         let scope = {
             let registry = self.state.lock().expect("scope registry poisoned");
@@ -737,47 +729,12 @@ impl ScopeManager {
             .child_quota
             .as_ref()
             .map(|quota| quota.limit.get());
-        let mut peers: Vec<_> = members
-            .values()
-            .filter(|member| {
-                member.registration.child != *caller
-                    && !member.finishing.load(Ordering::Acquire)
-                    && !member.settled.load(Ordering::Acquire)
-            })
-            .collect();
-        peers.sort_by(|left, right| {
-            (
-                left.depth,
-                left.started_at_ms,
-                left.registration.name.as_deref().unwrap_or(""),
-                left.registration.child.session_id.as_str(),
-            )
-                .cmp(&(
-                    right.depth,
-                    right.started_at_ms,
-                    right.registration.name.as_deref().unwrap_or(""),
-                    right.registration.child.session_id.as_str(),
-                ))
-        });
-        let team =
-            peers
-                .into_iter()
-                .map(|member| TeamMemberSnapshot {
-                    member: member.registration.name.clone().unwrap_or_else(|| {
-                        member.registration.child.session_id.as_str().to_owned()
-                    }),
-                    session: member.registration.child.clone(),
-                    parent_session_id: member.registration.parent.session_id.clone(),
-                    depth: member.depth,
-                })
-                .collect();
         Some(MemberPromptSnapshot {
             self_member: self_name,
             parent: self_member.registration.parent.clone(),
             root: scope.root.clone(),
             allow_delegation,
             max_children,
-            team,
         })
     }
 
@@ -1127,42 +1084,140 @@ impl ScopeManager {
             list.sort_by_key(|m| (m.depth, m.started_at_ms));
             list
         };
-        let active: Vec<serde_json::Value> = active_members
-            .iter()
-            .map(|member| {
-                let child = &member.registration.child;
-                let title = port
-                    .session_snapshot(child)
-                    .ok()
-                    .and_then(|snap| snap.title);
-                serde_json::json!({
-                    "member": member.registration.name,
-                    "agent_id": child.agent_id,
-                    "session_id": child.session_id,
-                    "parent_session_id": member.registration.parent.session_id,
-                    "name": member.registration.name.as_deref().or(title.as_deref()),
-                    "depth": member.depth,
-                    "temporary": member.registration.temporary,
-                    "state": if member.finishing.load(Ordering::Acquire) {
-                        "finishing"
-                    } else if member.accepted.load(Ordering::Acquire) {
-                        "running"
-                    } else {
-                        "starting"
-                    },
-                    "elapsed_ms": member.started_at.elapsed().as_millis() as u64,
-                })
-            })
-            .collect();
-        let settled: Vec<SettledMember> = scope
+        let settled_members: Vec<SettledMember> = scope
             .settled
             .lock()
             .expect("scope settled poisoned")
             .iter()
             .cloned()
             .collect();
+        let (active, settled) =
+            project_scope_members(&scope.root, &active_members, &settled_members, port);
         serde_json::json!({
             "scope_root": scope.root,
+            "active_count": active.len(),
+            "settled_count": settled.len(),
+            "active": active,
+            "settled": settled,
+        })
+    }
+
+    /// Complete live collaboration-scope snapshot for `inspect({ target: { kind: "team" } })`,
+    /// combining authoritative Host runtime state (`waiting_input`, `paused`, `running`,
+    /// `idle`, `pending_inbox`) with settled receipts. Calling this appends a normal
+    /// `ToolResult` at the tail and never perturbs the static System prompt prefix.
+    pub(crate) fn team_summary(
+        &self,
+        caller: &SessionRef,
+        port: &dyn TurnPort,
+    ) -> serde_json::Value {
+        let agents = available_agent_lookup(port);
+        let agent_meta = |agent_id: &AgentId| -> (String, String) {
+            agents
+                .get(agent_id)
+                .cloned()
+                .unwrap_or_else(|| (agent_id.as_str().to_owned(), String::new()))
+        };
+        let scope = {
+            let registry = self.state.lock().expect("scope registry poisoned");
+            registry
+                .member_scope(caller)
+                .or_else(|| registry.roots.get(caller).cloned())
+        };
+        let Some(scope) = scope else {
+            let (self_agent, self_role) = agent_meta(&caller.agent_id);
+            return serde_json::json!({
+                "kind": "team.inspect",
+                "host_id": port.source().host_id,
+                "scope_root": caller,
+                "self": {
+                    "member": "root",
+                    "agent": self_agent,
+                    "role": self_role,
+                    "depth": 0,
+                    "agent_id": caller.agent_id,
+                    "session_id": caller.session_id,
+                },
+                "parent": serde_json::Value::Null,
+                "active_count": 0,
+                "settled_count": 0,
+                "active": [],
+                "settled": [],
+            });
+        };
+        let active_members: Vec<Arc<Member>> = {
+            let mut list: Vec<_> = scope
+                .members
+                .lock()
+                .expect("scope members poisoned")
+                .values()
+                .cloned()
+                .collect();
+            list.sort_by_key(|m| (m.depth, m.started_at_ms));
+            list
+        };
+        let settled_members: Vec<SettledMember> = scope
+            .settled
+            .lock()
+            .expect("scope settled poisoned")
+            .iter()
+            .cloned()
+            .collect();
+        let names = scope_member_name_map(&scope.root, &active_members, &settled_members);
+        let caller_member = active_members
+            .iter()
+            .find(|m| &m.registration.child == caller);
+        let (self_agent, self_role) = agent_meta(&caller.agent_id);
+        let self_obj = if let Some(m) = caller_member {
+            serde_json::json!({
+                "member": m.registration.name.as_deref().unwrap_or(caller.session_id.as_str()),
+                "agent": self_agent,
+                "role": self_role,
+                "depth": m.depth,
+                "agent_id": caller.agent_id,
+                "session_id": caller.session_id,
+            })
+        } else {
+            serde_json::json!({
+                "member": "root",
+                "agent": self_agent,
+                "role": self_role,
+                "depth": 0,
+                "agent_id": caller.agent_id,
+                "session_id": caller.session_id,
+            })
+        };
+        let parent_obj = if let Some(m) = caller_member {
+            let parent = &m.registration.parent;
+            let (p_agent, p_role) = agent_meta(&parent.agent_id);
+            let p_member = names
+                .get(&parent.session_id)
+                .cloned()
+                .unwrap_or_else(|| parent.session_id.as_str().to_owned());
+            let p_state = port
+                .session_runtime_status(parent)
+                .ok()
+                .flatten()
+                .map_or("unknown", |s| s.state);
+            serde_json::json!({
+                "member": p_member,
+                "agent": p_agent,
+                "role": p_role,
+                "state": p_state,
+                "agent_id": parent.agent_id,
+                "session_id": parent.session_id,
+            })
+        } else {
+            serde_json::Value::Null
+        };
+        let (active, settled) =
+            project_scope_members(&scope.root, &active_members, &settled_members, port);
+        serde_json::json!({
+            "kind": "team.inspect",
+            "host_id": port.source().host_id,
+            "scope_root": scope.root,
+            "self": self_obj,
+            "parent": parent_obj,
             "active_count": active.len(),
             "settled_count": settled.len(),
             "active": active,
@@ -1765,55 +1820,219 @@ fn closed() -> Fault {
 fn id_fault(error: IdGenerationError) -> Fault {
     Fault::new(FaultKind::HostInternalUnexpected, error.to_string())
 }
+fn available_agent_lookup(port: &dyn TurnPort) -> HashMap<AgentId, (String, String)> {
+    port.available_agents()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|entry| (entry.agent_id, (entry.agent, entry.role)))
+        .collect()
+}
+
+fn scope_member_name_map(
+    root: &SessionRef,
+    active: &[Arc<Member>],
+    settled: &[SettledMember],
+) -> HashMap<SessionId, String> {
+    let mut names = HashMap::new();
+    names.insert(root.session_id.clone(), "root".to_owned());
+    for entry in settled {
+        let label = entry
+            .member
+            .clone()
+            .or_else(|| entry.name.clone())
+            .unwrap_or_else(|| entry.session_id.as_str().to_owned());
+        names.insert(entry.session_id.clone(), label);
+    }
+    for member in active {
+        let label = member
+            .registration
+            .name
+            .clone()
+            .unwrap_or_else(|| member.registration.child.session_id.as_str().to_owned());
+        names.insert(member.registration.child.session_id.clone(), label);
+    }
+    names
+}
+
+fn project_scope_members(
+    root: &SessionRef,
+    active_members: &[Arc<Member>],
+    settled_members: &[SettledMember],
+    port: &dyn TurnPort,
+) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+    let agents = available_agent_lookup(port);
+    let names = scope_member_name_map(root, active_members, settled_members);
+    let agent_meta = |agent_id: &AgentId| -> (String, String) {
+        agents
+            .get(agent_id)
+            .cloned()
+            .unwrap_or_else(|| (agent_id.as_str().to_owned(), String::new()))
+    };
+    let active = active_members
+        .iter()
+        .map(|member| {
+            let child = &member.registration.child;
+            let title = port
+                .session_snapshot(child)
+                .ok()
+                .and_then(|snap| snap.title);
+            let runtime = port.session_runtime_status(child).ok().flatten();
+            let state = if member.finishing.load(Ordering::Acquire) {
+                "finishing"
+            } else if !member.accepted.load(Ordering::Acquire) {
+                "starting"
+            } else if let Some(rt) = runtime {
+                rt.state
+            } else {
+                "running"
+            };
+            let (pending_steer, pending_follow_up) =
+                runtime.map_or((0, 0), |rt| (rt.pending_steer, rt.pending_follow_up));
+            let (agent, role) = agent_meta(&child.agent_id);
+            let parent_member = names
+                .get(&member.registration.parent.session_id)
+                .cloned()
+                .unwrap_or_else(|| member.registration.parent.session_id.as_str().to_owned());
+            serde_json::json!({
+                "member": member.registration.name,
+                "agent": agent,
+                "role": role,
+                "agent_id": child.agent_id,
+                "session_id": child.session_id,
+                "parent_member": parent_member,
+                "parent_session_id": member.registration.parent.session_id,
+                "name": member.registration.name.as_deref().or(title.as_deref()),
+                "depth": member.depth,
+                "temporary": member.registration.temporary,
+                "state": state,
+                "pending_inbox": {
+                    "steer": pending_steer,
+                    "follow_up": pending_follow_up,
+                },
+                "elapsed_ms": member.started_at.elapsed().as_millis() as u64,
+            })
+        })
+        .collect();
+    let settled = settled_members
+        .iter()
+        .map(|entry| {
+            let (agent, role) = agent_meta(&entry.agent_id);
+            let parent_member = names
+                .get(&entry.parent_session_id)
+                .cloned()
+                .unwrap_or_else(|| entry.parent_session_id.as_str().to_owned());
+            let mut value = serde_json::to_value(entry).unwrap_or_else(|_| serde_json::json!({}));
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("state".into(), serde_json::Value::String("settled".into()));
+                obj.insert("agent".into(), serde_json::Value::String(agent));
+                obj.insert("role".into(), serde_json::Value::String(role));
+                obj.insert(
+                    "parent_member".into(),
+                    serde_json::Value::String(parent_member),
+                );
+            }
+            value
+        })
+        .collect();
+    (active, settled)
+}
+
 fn notification_text(
     registration: &DelegationRegistration,
     completion: &DelegationCompletion,
 ) -> Result<String, Fault> {
     use minicore_host_runtime::{HistoryItem, model::AssistantPart};
-    // Transfer only the actual last response's public text and marked partial
-    // text, not the child's history, reasoning, tool trace, or replay metadata.
-    let results = completion
-        .results
-        .iter()
-        .map(|result| {
-            let output = result.history.iter().rev().find_map(|item| match item {
-                HistoryItem::Assistant(response) => Some(
-                    response
+    // Deliver a compact, unescaped result header + raw Markdown body instead of
+    // duplicating Input context identity, empty arrays, and double-escaped JSON.
+    let mut header = String::from("[delegation result]");
+    if let Some(member) = registration
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|member| !member.is_empty())
+    {
+        header.push_str(" member=");
+        header.push_str(member);
+    }
+    let last = completion.results.last();
+    if let Some(result) = last {
+        let outcome = match result.info.outcome {
+            Some(TurnOutcome::Completed) => "completed",
+            Some(TurnOutcome::Failed) => "failed",
+            Some(TurnOutcome::Cancelled) => "cancelled",
+            None => "ended",
+        };
+        header.push_str(" outcome=");
+        header.push_str(outcome);
+    } else {
+        header.push_str(" status=not_executed");
+    }
+    header.push_str(" session=");
+    header.push_str(registration.child.session_id.as_str());
+
+    let mut lines = vec![header];
+    if let Some(fault) = last.and_then(|r| r.info.fault.as_ref()) {
+        lines.push(format!("fault: {}", fault.message()));
+    }
+    if let Some(fault) = last.and_then(|r| r.info.persistence_fault.as_ref()) {
+        lines.push(format!("persistence_fault: {}", fault.message()));
+    }
+    if !completion.discarded_inputs.is_empty() {
+        let ids: Vec<&str> = completion
+            .discarded_inputs
+            .iter()
+            .map(MessageId::as_str)
+            .collect();
+        lines.push(format!("discarded_inputs: {}", ids.join(", ")));
+    }
+
+    let mut body_sections: Vec<String> = Vec::new();
+    for result in &completion.results {
+        let output = result
+            .history
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                HistoryItem::Assistant(response) => {
+                    let parts: Vec<&str> = response
                         .content
                         .iter()
                         .filter_map(|part| match part {
                             AssistantPart::Text(text) => Some(text.as_ref()),
                             _ => None,
                         })
-                        .collect::<Vec<_>>(),
-                ),
+                        .collect();
+                    let joined = parts.join("\n\n");
+                    (!joined.trim().is_empty()).then_some(joined)
+                }
                 _ => None,
-            });
-            let partials = result
-                .partials
-                .iter()
-                .map(|partial| {
-                    serde_json::json!({
-                        "response_index":partial.response_index,
-                        "text":partial.partial.content.iter().filter_map(|part|match part {
-                            AssistantPart::Text(text) => Some(text.as_ref()), _ => None,
-                        }).collect::<Vec<_>>()
+            })
+            .or_else(|| {
+                let partial: String = result
+                    .partials
+                    .iter()
+                    .flat_map(|partial| {
+                        partial
+                            .partial
+                            .content
+                            .iter()
+                            .filter_map(|part| match part {
+                                AssistantPart::Text(text) => Some(text.as_ref()),
+                                _ => None,
+                            })
                     })
-                })
-                .collect::<Vec<_>>();
-            serde_json::json!({"turn_id":result.info.id,"outcome":result.info.outcome,
-            "persistence":result.info.persistence,"fault":result.info.fault,
-            "persistence_fault":result.info.persistence_fault,"output":output,"partials":partials})
-        })
-        .collect::<Vec<_>>();
-    let mut payload = serde_json::json!({
-        "source":registration.child,"task_message_id":registration.task_message_id,
-        "origin":registration.origin,"inputs":completion.inputs,"discarded_inputs":completion.discarded_inputs,
-        "status":if completion.results.is_empty() {"not_executed"} else {"ended"},"results":results,
-    });
-    if let Some(member) = &registration.name {
-        payload["member"] = serde_json::Value::String(member.clone());
+                    .collect();
+                (!partial.trim().is_empty()).then(|| format!("{partial}\n\n(partial response)"))
+            });
+        if let Some(text) = output {
+            body_sections.push(text);
+        }
     }
-    serde_json::to_string(&payload)
-        .map_err(|error| Fault::new(FaultKind::HostInternalUnexpected, error.to_string()))
+
+    let mut text = lines.join("\n");
+    if !body_sections.is_empty() {
+        text.push_str("\n\n");
+        text.push_str(&body_sections.join("\n\n---\n\n"));
+    }
+    Ok(text)
 }

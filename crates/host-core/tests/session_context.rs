@@ -597,7 +597,11 @@ fn seed(path: &Path, pairs: usize, automatic: bool) -> (SessionRef, PathBuf) {
                 )],
                 provider_replay: None,
                 finish_reason: ModelFinishReason::Stop,
-                usage: Usage::from_optional(Some(200 + index as u64), None, None),
+                usage: Usage::from_optional(
+                    Some(if automatic { 2200 } else { 200 } + index as u64),
+                    None,
+                    None,
+                ),
                 timing: None,
             }),
         });
@@ -1074,9 +1078,11 @@ async fn automatic_compaction_context_is_owned_by_active_turn_and_query_never_la
 async fn automatic_compaction_on_continuation_uses_public_response_index_everywhere() {
     let first = Arc::new(Semaphore::new(0));
     let utility = Arc::new(Semaphore::new(0));
+    let mut first_script = Script::gated(first.clone());
+    first_script.usage = Some(Usage::new(2350, 7, 0));
     let model = ScriptedModel::new(
         4096,
-        vec![Script::gated(first.clone()), Script::answer(None)],
+        vec![first_script, Script::answer(None)],
         Some(utility.clone()),
     );
     let (host, connection, target) = memory(Resources::new(model.clone())).await;

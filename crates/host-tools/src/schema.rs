@@ -13,12 +13,12 @@ pub fn agent_tool_spec() -> ToolSpec {
             "Every delegated create with text MUST assign a unique short member handle ([A-Za-z0-9._-], e.g. \"reviewer\", \"auth-api\", \"auth-ui\") within this session's active delegation scope; use that member handle across send, inspect, wait and control. ",
             "Explicit resource:session without text creates an empty non-delegated Session (omit member). resource:agent requires name and mode, copying your Agent unless from_agent or from_agent_id selects another. ",
             "Only a root Session can set allow_delegation:true on a new delegation (shares max_children active direct slots, default 2). ",
-            "Same-Agent children inherit your model, reasoning, approval policy and workspace; overrides go in settings (model, reasoning, instructions, role, tools, workspace, execution). On create, settings.instructions appends session-specific guidance after the target Agent's Role and Agent instructions rather than overwriting them. ",
+            "Same-Agent children inherit your model, reasoning, web_search (when supported), approval policy and workspace; overrides go in settings (model, reasoning, web_search, instructions, role, tools, workspace, execution). On create, settings.instructions appends session-specific guidance after the target Agent's Role and Agent instructions rather than overwriting them. ",
             "send supports symmetrical scope routing plus explicit IDs: target:{kind:\"parent\"} messages your direct parent; target:{kind:\"member\",member:\"<member>\"} messages a specific active child or teammate in your scope; target:{kind:\"children\"} broadcasts to all your currently active direct children. ",
             "Explicit target:{kind:\"session\",agent_id,session_id} and non-delegated target:{kind:\"agent_default\",host_id,agent_id} remain supported; enrolling a new Session with delegate:true requires member. ",
             "send defaults to mode:steer (next step when busy, new Turn when idle); mode:follow_up queues for the next Turn and cannot wake a current-Turn wait, so use steer for active coordination. ",
             "Creation with text and delegated sends return acceptance, not completion. When a delegated Turn finishes with an empty queue, Host automatically hands off ONLY your final Assistant reply text to your direct parent; put your complete final deliverable in that final Assistant reply and do NOT duplicate it via send. ",
-            "inspect without target shows your current Session. Scope targets mirror send: target:{kind:\"parent\"} inspects your direct parent, target:{kind:\"member\",member:\"<member>\"} inspects a specific active or settled member (falling back to its settled receipt after temporary release), and target:{kind:\"children\"} returns a compact summary of all active and settled members in one call. Explicit ID targets (agent, session, turn, toolcall, message, receipt) remain available; Session/Parent/Member include_output:true reads a bounded latest history tail unless history_page is set. ",
+            "inspect without target shows your current Session. Scope targets mirror send: target:{kind:\"team\"} returns a complete live snapshot of every active and settled member in the collaboration scope (including each member's state, role, inbox counts, and settled summary), target:{kind:\"parent\"} inspects your direct parent, target:{kind:\"member\",member:\"<member>\"} inspects a specific active or settled member (falling back to its settled receipt after temporary release), and target:{kind:\"children\"} returns a compact summary of active and settled members. Explicit ID targets (agent, session, turn, toolcall, message, receipt) remain available; Session/Parent/Member include_output:true reads a bounded latest history tail unless history_page is set. ",
             "wait blocks without consuming input (default 60000ms; user steer always wakes immediately). With no members/targets (mode:any) it wakes on incoming messages; pass mode:all and/or members:[\"<member>\"] (or targets:[session_ref]) to wait for delegated children to settle. ",
             "control (cancel_turn, cancel_session, close_session) accepts target:{member:\"<member>\"} or target:{agent_id,session_id}; close_scope closes the root scope."
         ),
@@ -104,6 +104,7 @@ fn schema() -> Value {
         "instructions":text,
         "model":{"type":"string","minLength":1,"maxLength":256,"pattern":"^[A-Za-z0-9_.:/-]+$"},
         "reasoning":{"enum":["auto","disabled","low","medium","high","xhigh","max","ultra"]},
+        "web_search":{"enum":["live","cached","off"]},
         "tools":{"type":"array","items":object(json!({"name":{"type":"string","minLength":1}}), &["name"])},
         "workspace":{"anyOf":[{"type":"null"},object(json!({"path":{"type":"string","minLength":1}}), &["path"])]},
         "execution":execution
@@ -246,6 +247,7 @@ fn schema() -> Value {
     for (kind, fields, config, output) in [
         ("parent", vec![], true, true),
         ("member", vec!["member"], true, true),
+        ("team", vec![], false, false),
         ("children", vec![], false, false),
         ("agent", vec!["host_id", "agent_id"], true, false),
         ("session", vec!["agent_id", "session_id"], true, true),

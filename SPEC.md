@@ -1,5 +1,5 @@
 > - **Purpose**: Normative backend, object-ownership, execution, and protocol specification (single source of truth for Host semantics).
-> - **Baseline**: `0.14.0` (design `v4.11.15`) · **Updated**: `2026-11-30`
+> - **Baseline**: `0.14.1` (design `v4.11.15`) · **Updated**: `2026-12-01`
 > - **Update when**: Changing any protocol schema, ownership boundary, Turn/delegation/tree rule, persistence semantics, or acceptance invariant. Keep operational config details in `docs/guide.md`.
 
 **设计基线：v4.11.15｜2026-11-30。** Host 管理自身与直属对象，其他 Host 的连接与调用归工具。对象按直接归属标识，会话内操作复用已有 Session 调用上下文；普通消息正文仅为 text。异步委派采用 DSH 模式：启动工具返回受理事实后结束，子 Session 独立执行，最终结果作为新消息通知原直接父方。SessionController 通过可复用的 `InputLanes` 抽象分别持有独立的 User 队列（`next_step` / `next_turn`）与 Agent 队列（`agent_next_step` / `agent_next_turn`），由既有任务唯一驱动完整 Turn，并保持人工优先消费顺序；同 workspace 的内部 Runtime 提供模型调用和工具执行原语。`MessageSource::Agent` 由 Host 权威补齐 `member`、`agent_name`、`role`、`relation` 与 `message_kind`，Agent 来源的 `Input context` 额外附带 `mode` 与 `received_at`。`AgentSummary` 与 `SessionSummary` 暴露 `role` 与双通道排队计数。模型响应结束、Turn 结束和子执行结束分别表达。核心流程保留明确的状态、交接与竞争边界；辅助接口首版提供实际对接所需的基本功能。回执、事件、状态、读取、持久记录、执行交接、配置、错误与交互共用已有身份和类型定义，各自表达对应事实。
@@ -1208,9 +1208,9 @@ Host 运行环境的装配代码登记可用工具模块，复用同一声明供
 | update，resource=agent | target:AgentRef、changes | changes 允许 name 及下述业务配置字段；不接受 mode、归属或默认 Session 指针 |
 | update，resource=session | target:SessionRef、changes | changes 允许 title 及下述业务配置字段；不接受 mode、归属或 Agent 默认值修改 |
 
-省略 resource 的 create 必须携带有效首条 text 与当前会话协作域活跃期唯一的短句柄 `member`（`^[A-Za-z0-9][A-Za-z0-9._-]{0,59}$`），不把缺少任务的简写解释为空对象创建；可通过 `agent` 模板选择器（文件 `key` 或 20 位 `AgentId`）或显式 `target:AgentRef` 指定目标 Agent。`member` 同时写入 `DelegationAssociation.name` 与子会话标题；不同主会话的协作域完全隔离，允许使用相同的 `member`，同一主会话内前序 `member` 结算后也可复用。`send` 与 `inspect` 均对称支持协作域目标 `kind=parent`（向上单发/单查）、`kind=member`（按 `member` 单发/单查与同伴互发/互查）与 `kind=children`（父方对活跃直属子成员群发广播 / 协作域成员紧凑群查），并完整保留 `session`／`agent_default` 及各类精确 ID 目标。`wait` 支持 `members` 列表（以及 `targets` 与 `mode:all`），`control` 的 `cancel_turn`/`cancel_session`/`close_session` 同时支持 `{member}` 与 `{agent_id,session_id}`。启动新委派时可用的顶层参数 allow_delegation、max_children 见下文。
+省略 resource 的 create 必须携带有效首条 text 与当前会话协作域活跃期唯一的短句柄 `member`（`^[A-Za-z0-9][A-Za-z0-9._-]{0,59}$`），不把缺少任务的简写解释为空对象创建；可通过 `agent` 模板选择器（文件 `key` 或 20 位 `AgentId`）或显式 `target:AgentRef` 指定目标 Agent。`member` 同时写入 `DelegationAssociation.name` 与子会话标题；不同主会话的协作域完全隔离，允许使用相同的 `member`，同一主会话内前序 `member` 结算后也可复用。`send` 与 `inspect` 均对称支持协作域目标 `kind=parent`（向上单发/单查）、`kind=member`（按 `member` 单发/单查与同伴互发/互查）与 `kind=children`（父方对活跃直属子成员群发广播 / 协作域成员紧凑群查）；`inspect` 额外支持 `kind=team`（按需查询完整实时协作域花名册、成员运行态与待处理队列，而 `[System 4]` 保持 Turn 内静态不变以保护上游 Prefix Prompt Cache），并完整保留 `session`／`agent_default` 及各类精确 ID 目标。`wait` 支持 `members` 列表（以及 `targets` 与 `mode:all`），`control` 的 `cancel_turn`/`cancel_session`/`close_session` 同时支持 `{member}` 与 `{agent_id,session_id}`。启动新委派时可用的顶层参数 allow_delegation、max_children 见下文。
 
-settings 是创建时的配置输入；changes 是更新时的明确字段赋值，两者复用相同业务字段的值类型。配置字段包括 role、model、reasoning、tools、workspace、execution：role 复用完整 Role，model 等复用当前资源引用与参数类型，execution 仅开放现有执行和压缩配置中允许修改的字段，不接受任意内部配置。Agent 分支将 role 放入 AgentConfig.role，其余配置放入 session_defaults；Session 分支映射为本 Session 的创建覆盖或有效配置更新。name／title 是元数据，分别由所属对象处理。
+settings 是创建时的配置输入；changes 是更新时的明确字段赋值，两者复用相同业务字段的值类型。配置字段包括 role、model、reasoning、web_search、tools、workspace、execution：role 复用完整 Role，model 等复用当前资源引用与参数类型，web_search 可取 `live`/`cached`/`off`（委派省略时若目标模型支持 Responses 联网则继承调用方配置，切换至 Chat Completions 模型时自动省略继承项），execution 仅开放现有执行和压缩配置中允许修改的字段，不接受任意内部配置。Agent 分支将 role 放入 AgentConfig.role，其余配置放入 session_defaults；Session 分支映射为本 Session 的创建覆盖或有效配置更新。name／title 是元数据，分别由所属对象处理。
 
 | inspect.target.kind | 定位字段 | 对应读取 |
 | --- | --- | --- |

@@ -170,6 +170,12 @@ impl TurnCapability {
     pub fn agent_infos(&self) -> Result<Vec<AgentInfo>, Fault> {
         self.host()?.agent_infos(&self.caller()?)
     }
+    pub fn model_supports_web_search(&self, model: &ModelRef) -> Result<bool, Fault> {
+        let models = self.host()?.model_list(&self.caller()?)?;
+        Ok(models
+            .iter()
+            .any(|item| &item.model == model && item.api == crate::OpenAiModelApi::Responses))
+    }
     pub fn agent_summary(&self, target: &AgentRef) -> Result<crate::AgentSummary, Fault> {
         self.host()?.agent_summary(&self.caller()?, target)
     }

@@ -1,6 +1,6 @@
-//! Frozen Host, Role, Agent, canonical Workspace, and live delegation context
-//! for model prompts. History preparation continues through core's existing
-//! provenance adapter.
+//! Frozen Host, Role, Agent, canonical Workspace, and Turn-static delegation
+//! context for model prompts. History preparation continues through core's
+//! existing provenance adapter.
 use minicore_host_core::{AgentInfo, TurnCapability, TurnSource};
 use minicore_host_protocol::AgentId;
 use minicore_host_runtime::{
@@ -12,11 +12,10 @@ use minicore_host_tools::ScopeManager;
 use minicore_host_workspace::Workspace;
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
     fs::File,
     io::Read,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 /// Maximum bytes read from a workspace root `AGENTS.md` for top-level Sessions.
@@ -27,17 +26,65 @@ const CONTEXT_PREFIX: &str =
 
 const SUBAGENT_PROTOCOL: &str = concat!(
     "Delegated subagent protocol:\n",
-    "- Communicate with your direct parent using target {\"kind\":\"parent\"}, with teammates in delegation.team using target {\"kind\":\"member\",\"member\":\"<member>\"}, and inspect scope status using {\"kind\":\"parent\"}, {\"kind\":\"member\",\"member\":\"<member>\"}, or {\"kind\":\"children\"}.\n",
+    "- Communicate with your direct parent using target {\"kind\":\"parent\"}, with teammates using target {\"kind\":\"member\",\"member\":\"<member>\"}, and inspect collaboration scope status anytime with agent(inspect, target:{\"kind\":\"team\"}), {\"kind\":\"parent\"}, {\"kind\":\"member\",\"member\":\"<member>\"}, or {\"kind\":\"children\"}.\n",
     "- After sending a question to your parent or a teammate, call agent(wait) to receive their steer reply.\n",
     "- When your Turn finishes with an empty queue, Host automatically hands off ONLY your final Assistant reply text to your direct parent. Put your complete final deliverable in that final Assistant reply and do NOT send a duplicate final summary via agent(send)."
 );
 
-/// Owner-backed live context builder for Sessions that have the built-in `agent` tool.
+/// Static Turn-frozen context for Sessions that have the built-in `agent` tool.
+/// Computed on the Turn's first active `PromptProvider::prepare` call and cached
+/// in `OnceLock` so `[System 0..5]` stays byte-for-byte immutable across steps,
+/// preserving Prefix Prompt Cache even as teammates spawn or settle.
 pub(super) struct AgentPromptContext {
     pub(super) source: TurnSource,
     pub(super) models: Vec<String>,
     pub(super) capability: TurnCapability,
     pub(super) scopes: Arc<ScopeManager>,
+    cached: OnceLock<Vec<ModelMessage>>,
+}
+
+impl AgentPromptContext {
+    pub(super) fn new(
+        source: TurnSource,
+        models: Vec<String>,
+        capability: TurnCapability,
+        scopes: Arc<ScopeManager>,
+    ) -> Self {
+        Self {
+            source,
+            models,
+            capability,
+            scopes,
+            cached: OnceLock::new(),
+        }
+    }
+
+    fn messages(&self) -> &[ModelMessage] {
+        self.cached.get_or_init(|| {
+            let infos = self.capability.agent_infos().unwrap_or_default();
+            let self_agent = infos
+                .iter()
+                .find(|info| info.id == self.source.session.agent_id)
+                .map(agent_selector)
+                .unwrap_or_else(|| self.source.session.agent_id.as_str().to_owned());
+            let delegation = self.scopes.member_prompt_snapshot(&self.source.session);
+            let include_catalog = delegation
+                .as_ref()
+                .is_none_or(|snapshot| snapshot.allow_delegation);
+            let available_agents = if include_catalog {
+                available_agents_json(&infos, &self.source.session.agent_id)
+            } else {
+                Vec::new()
+            };
+            build_agent_context_messages(
+                &self.source,
+                &self.models,
+                &available_agents,
+                &self_agent,
+                delegation.as_ref(),
+            )
+        })
+    }
 }
 
 /// Frozen Host/Role/Agent/Workspace context plus live per-step agent/delegation context.
@@ -169,55 +216,29 @@ fn available_agents_json(infos: &[AgentInfo], caller_agent: &AgentId) -> Vec<Val
     entries.into_iter().map(|(_, entry)| entry).collect()
 }
 
-fn build_agent_context_messages(context: &AgentPromptContext) -> Vec<ModelMessage> {
-    let infos = context.capability.agent_infos().unwrap_or_default();
-    let by_agent_id: HashMap<&AgentId, &AgentInfo> =
-        infos.iter().map(|info| (&info.id, info)).collect();
-    let source = &context.source;
-    let delegation = context.scopes.member_prompt_snapshot(&source.session);
-
+fn build_agent_context_messages(
+    source: &TurnSource,
+    models: &[String],
+    available_agents: &[Value],
+    self_agent: &str,
+    delegation: Option<&minicore_host_tools::MemberPromptSnapshot>,
+) -> Vec<ModelMessage> {
     let mut payload = serde_json::Map::new();
     payload.insert("host_id".into(), json!(source.host_id));
     payload.insert("agent_id".into(), json!(source.session.agent_id));
     payload.insert("session_id".into(), json!(source.session.session_id));
 
-    let include_catalog = delegation
-        .as_ref()
-        .is_none_or(|snapshot| snapshot.allow_delegation);
+    let include_catalog = delegation.is_none_or(|snapshot| snapshot.allow_delegation);
     if include_catalog {
-        payload.insert("available_models".into(), json!(context.models));
+        payload.insert("available_models".into(), json!(models));
         payload.insert(
             "available_agents".into(),
-            Value::Array(available_agents_json(&infos, &source.session.agent_id)),
+            Value::Array(available_agents.to_vec()),
         );
     }
 
     let mut messages = Vec::with_capacity(2);
     if let Some(snapshot) = delegation {
-        let self_agent = by_agent_id
-            .get(&source.session.agent_id)
-            .map(|info| agent_selector(info))
-            .unwrap_or_else(|| source.session.agent_id.as_str().to_owned());
-        let team: Vec<Value> = snapshot
-            .team
-            .iter()
-            .map(|peer| {
-                let peer_info = by_agent_id.get(&peer.session.agent_id);
-                let peer_agent = peer_info
-                    .map(|info| agent_selector(info))
-                    .unwrap_or_else(|| peer.session.agent_id.as_str().to_owned());
-                let peer_role = peer_info
-                    .map(|info| info.config.role.name.as_str())
-                    .unwrap_or("");
-                json!({
-                    "member": peer.member,
-                    "agent": peer_agent,
-                    "role": peer_role,
-                    "agent_id": peer.session.agent_id,
-                    "session_id": peer.session.session_id,
-                })
-            })
-            .collect();
         let mut delegation_obj = json!({
             "self": {
                 "member": snapshot.self_member,
@@ -225,7 +246,6 @@ fn build_agent_context_messages(context: &AgentPromptContext) -> Vec<ModelMessag
             },
             "parent": { "kind": "parent" },
             "allow_delegation": snapshot.allow_delegation,
-            "team": team,
         });
         if let Some(limit) = snapshot.max_children {
             delegation_obj["max_children"] = json!(limit);
@@ -275,7 +295,7 @@ impl PromptProvider for BoundPrompt {
                 prefix.push(ModelMessage::System(Arc::clone(agents_md)));
             }
             if let Some(context) = &self.agent_context {
-                prefix.extend(build_agent_context_messages(context));
+                prefix.extend(context.messages().iter().cloned());
             }
             prefix.append(&mut prompt.messages);
             prompt.messages = prefix;

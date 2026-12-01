@@ -155,6 +155,12 @@ pub struct AgentSettingsPatch {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "present"
     )]
+    pub web_search: Option<WebSearchMode>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
     pub tools: Option<Vec<ToolBinding>>,
     #[serde(default, skip_serializing_if = "NullablePatch::is_unchanged")]
     pub workspace: NullablePatch<WorkspaceRef>,
@@ -171,6 +177,7 @@ impl AgentSettingsPatch {
             && self.instructions.is_none()
             && self.model.is_none()
             && self.reasoning.is_none()
+            && self.web_search.is_none()
             && self.tools.is_none()
             && self.workspace.is_unchanged()
             && self.execution.is_none()
@@ -189,7 +196,7 @@ impl AgentSettingsPatch {
             instructions: self.instructions.clone(),
             model: self.model.clone(),
             reasoning: self.reasoning,
-            web_search: None,
+            web_search: self.web_search,
             tools: self.tools.clone(),
             workspace: self.workspace.clone(),
             execution,

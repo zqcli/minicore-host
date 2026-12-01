@@ -20,6 +20,16 @@ fn current_context(body: &Value) -> Value {
     serde_json::from_str(contexts[0]).unwrap()
 }
 
+fn system_messages(body: &Value) -> Vec<String> {
+    body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "system")
+        .map(|message| message["content"].as_str().unwrap().to_owned())
+        .collect()
+}
+
 // This is the entire provider-side input for forming the first legal call.
 // No Host, caller, created receipt or target ID is passed into this function.
 fn first_delegation(body: &Value) -> Value {
@@ -137,21 +147,29 @@ async fn first_agent_call_uses_only_bound_http_context_and_receives_real_child_c
         .finish(answer("real child completion"));
     let notification = fixture.next().await;
     assert_eq!(current_context(&notification.body), identity);
-    let (_, text) = input_data(
+    let (notice_context, text) = input_data(
         notification.body["messages"]
             .as_array()
             .unwrap()
             .last()
             .unwrap(),
     );
-    let notice: Value = serde_json::from_str(text).unwrap();
     let accepted = accepted.unwrap();
-    assert_eq!(notice["origin"]["tool_call_id"], "first-delegation");
-    assert_eq!(notice["task_message_id"], accepted["message_id"]);
-    assert_eq!(notice["results"][0]["outcome"], "completed");
-    assert_eq!(
-        notice["results"][0]["output"],
-        json!(["real child completion"])
+    assert_eq!(notice_context["in_reply_to"], accepted["message_id"]);
+    assert_eq!(notice_context["source"]["relation"], "child");
+    assert_eq!(notice_context["source"]["message_kind"], "result");
+    assert!(
+        text.starts_with(&format!(
+            "[delegation result] member=child-1 outcome=completed session={}",
+            notice_context["source"]["source"]["session_id"]
+                .as_str()
+                .unwrap()
+        )),
+        "unexpected compact notification: {text}"
+    );
+    assert!(
+        text.ends_with("\n\nreal child completion"),
+        "expected raw unescaped body: {text}"
     );
     notification.finish(answer("parent received completion"));
     settled(&host, &caller, &parent, 2).await;
@@ -299,7 +317,7 @@ async fn workspace_agents_md_scoping_prompt_concat_and_live_team_collaboration()
     // 2. Ordinary child auth-api:
     //    - has combined Role + Agent + appended settings.instructions
     //    - has Workspace directory, NO AGENTS.md
-    //    - has delegation context (no available_agents / no available_models) + protocol
+    //    - has Turn-static delegation identity (no available_agents / no available_models / no dynamic team) + protocol
     assert!(
         !api_step1
             .body
@@ -307,17 +325,26 @@ async fn workspace_agents_md_scoping_prompt_concat_and_live_team_collaboration()
             .contains("Project guidelines from root AGENTS.md"),
         "delegated child must not load workspace AGENTS.md"
     );
+    let api_sys1 = system_messages(&api_step1.body);
     let api_ctx1 = current_context(&api_step1.body);
     assert!(api_ctx1.get("available_agents").is_none());
     assert!(api_ctx1.get("available_models").is_none());
     assert_eq!(api_ctx1["delegation"]["self"]["member"], "auth-api");
     assert_eq!(api_ctx1["delegation"]["allow_delegation"], false);
-    assert_eq!(api_ctx1["delegation"]["team"], json!([]));
+    assert!(
+        api_ctx1["delegation"].get("team").is_none(),
+        "delegation.team must not live in System prompt (preserves Prefix Prompt Cache)"
+    );
     assert!(
         api_step1
             .body
             .to_string()
             .contains("Delegated subagent protocol:")
+    );
+    assert!(
+        api_sys1
+            .iter()
+            .any(|msg| msg.contains("agent(inspect, target:{\"kind\":\"team\"})"))
     );
 
     // auth-api calls wait() before Peer B even exists.
@@ -352,7 +379,7 @@ async fn workspace_agents_md_scoping_prompt_concat_and_live_team_collaboration()
 
     // 3. Sub-leader sec-review:
     //    - NO AGENTS.md
-    //    - has BOTH delegation (allow_delegation:true, max_children:3, live team containing auth-api)
+    //    - has static delegation identity (allow_delegation:true, max_children:3, NO dynamic team)
     //      AND available_agents + available_models!
     assert!(
         !review_step1
@@ -360,23 +387,58 @@ async fn workspace_agents_md_scoping_prompt_concat_and_live_team_collaboration()
             .to_string()
             .contains("Project guidelines from root AGENTS.md")
     );
+    let review_sys1 = system_messages(&review_step1.body);
     let review_ctx = current_context(&review_step1.body);
     assert!(review_ctx["available_agents"].as_array().unwrap().len() == 2);
     assert!(review_ctx["available_models"].as_array().unwrap().len() == 1);
     assert_eq!(review_ctx["delegation"]["self"]["member"], "sec-review");
     assert_eq!(review_ctx["delegation"]["allow_delegation"], true);
     assert_eq!(review_ctx["delegation"]["max_children"], 3);
-    let review_team = review_ctx["delegation"]["team"].as_array().unwrap();
-    assert_eq!(review_team.len(), 1);
-    assert_eq!(review_team[0]["member"], "auth-api");
-    assert_eq!(review_team[0]["role"], "Engineer");
+    assert!(review_ctx["delegation"].get("team").is_none());
 
     // Root finishes its launch Turn.
     root_step3.finish(answer("dispatched auth-api and sec-review"));
     settled(&host, &caller, &root, 1).await;
 
-    // 4. sec-review sends a steer message to auth-api via kind:"member", waking auth-api's wait!
+    // 4. sec-review inspects the live team roster & runtime states via agent(inspect, target:{"kind":"team"}).
     review_step1.finish(tool_answer(
+        "review-inspect-team",
+        "agent",
+        json!({
+            "action": "inspect",
+            "target": {"kind": "team"}
+        }),
+    ));
+    let review_step2 = fixture.next().await;
+    assert_eq!(
+        system_messages(&review_step2.body),
+        review_sys1,
+        "System prefix must remain byte-for-byte identical across steps"
+    );
+    let review_team_tool = review_step2.body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "tool" && m["tool_call_id"] == "review-inspect-team")
+        .expect("team inspect tool result");
+    let review_team_json: Value =
+        serde_json::from_str(review_team_tool["content"].as_str().unwrap()).unwrap();
+    assert_eq!(review_team_json["kind"], "team.inspect");
+    assert_eq!(review_team_json["self"]["member"], "sec-review");
+    assert_eq!(review_team_json["parent"]["member"], "root");
+    assert_eq!(review_team_json["parent"]["state"], "idle");
+    let review_active = review_team_json["active"].as_array().unwrap();
+    assert_eq!(review_active.len(), 2);
+    let api_entry = review_active
+        .iter()
+        .find(|entry| entry["member"] == "auth-api")
+        .expect("auth-api visible in team.inspect");
+    assert_eq!(api_entry["role"], "Engineer");
+    assert_eq!(api_entry["parent_member"], "root");
+    assert_eq!(api_entry["state"], "running");
+
+    // 5. sec-review sends a steer message to auth-api via kind:"member", waking auth-api's wait!
+    review_step2.finish(tool_answer(
         "ping-api",
         "agent",
         json!({
@@ -387,35 +449,63 @@ async fn workspace_agents_md_scoping_prompt_concat_and_live_team_collaboration()
     ));
 
     let mut api_step2 = None;
-    let mut review_step2 = None;
+    let mut review_step3 = None;
     for _ in 0..2 {
         let req = fixture.next().await;
         if req.role() == "ROLE CODER\n\nAGENT CODER\n\nSESSION EXTRA" {
             api_step2 = Some(req);
         } else {
-            review_step2 = Some(req);
+            review_step3 = Some(req);
         }
     }
     let api_step2 = api_step2.unwrap();
-    let review_step2 = review_step2.unwrap();
+    let review_step3 = review_step3.unwrap();
 
-    // 5. CRITICAL LIVE REFRESH CHECK: auth-api's NEXT request in the SAME Turn now sees
-    //    late-launched sec-review inside delegation.team!
-    let api_ctx2 = current_context(&api_step2.body);
-    let api_team = api_ctx2["delegation"]["team"].as_array().unwrap();
-    assert_eq!(api_team.len(), 1);
-    assert_eq!(api_team[0]["member"], "sec-review");
-    assert_eq!(api_team[0]["role"], "Code Reviewer");
+    // 6. CRITICAL PREFIX CACHE CHECK: auth-api's System messages stay 100% byte-for-byte
+    //    identical even after sec-review joined mid-Turn; auth-api discovers sec-review on
+    //    demand via agent(inspect, target:{"kind":"team"}).
+    assert_eq!(
+        system_messages(&api_step2.body),
+        api_sys1,
+        "auth-api System prompt must not mutate when new teammates join (preserves Prefix Prompt Cache)"
+    );
     assert!(
         api_step2
             .body
             .to_string()
             .contains("please confirm token expiry")
     );
+    api_step2.finish(tool_answer(
+        "api-inspect-team",
+        "agent",
+        json!({
+            "action": "inspect",
+            "target": {"kind": "team"}
+        }),
+    ));
+    let api_step3 = fixture.next().await;
+    assert_eq!(system_messages(&api_step3.body), api_sys1);
+    let api_team_tool = api_step3.body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "tool" && m["tool_call_id"] == "api-inspect-team")
+        .expect("api team inspect tool result");
+    let api_team_json: Value =
+        serde_json::from_str(api_team_tool["content"].as_str().unwrap()).unwrap();
+    let sec_entry = api_team_json["active"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["member"] == "sec-review")
+        .expect("late-launched sec-review visible in team.inspect");
+    assert_eq!(sec_entry["role"], "Code Reviewer");
+    assert_eq!(sec_entry["parent_member"], "root");
+    assert_eq!(sec_entry["state"], "running");
 
-    // Finish both children and confirm parent receives member-tagged completion notifications.
-    api_step2.finish(answer("auth-api completed"));
-    review_step2.finish(answer("sec-review completed"));
+    // Finish both children and confirm parent receives compact member-tagged completion notifications.
+    api_step3.finish(answer("auth-api completed"));
+    review_step3.finish(answer("sec-review completed"));
 
     let mut noticed_members = Vec::new();
     for _ in 0..2 {
@@ -424,8 +514,11 @@ async fn workspace_agents_md_scoping_prompt_concat_and_live_team_collaboration()
             if msg["role"] == "user"
                 && let Some(content) = msg["content"].as_str()
                 && let Some((_, body)) = content.split_once("\n\n")
-                && let Ok(parsed) = serde_json::from_str::<Value>(body)
-                && let Some(member) = parsed.get("member").and_then(Value::as_str)
+                && let Some(header) = body.lines().next()
+                && header.starts_with("[delegation result]")
+                && let Some(member) = header
+                    .split_whitespace()
+                    .find_map(|tok| tok.strip_prefix("member="))
                 && !noticed_members.contains(&member.to_owned())
             {
                 noticed_members.push(member.to_owned());

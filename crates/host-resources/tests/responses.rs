@@ -20,6 +20,8 @@ fn response(id: &str, text: &str) -> String {
         "type":"message", "id":item_id, "role":"assistant",
         "status":"completed", "phase":"final_answer", "content":[part]
     });
+    let output_tokens = ((text.len() as u64) / 4).max(18);
+    let input_tokens = ((text.len() as u64) / 2).max(41);
     let frames = [
         json!({"type":"response.created", "response":{"id":response_id,"status":"in_progress","output":[]}}),
         json!({"type":"response.output_item.added", "output_index":0, "item":{"type":"message","id":item_id,"role":"assistant","status":"in_progress","phase":"final_answer","content":[]}}),
@@ -28,8 +30,63 @@ fn response(id: &str, text: &str) -> String {
         json!({"type":"response.output_text.done", "output_index":0,"item_id":item_id,"content_index":0,"text":text}),
         json!({"type":"response.content_part.done", "output_index":0,"item_id":item_id,"content_index":0,"part":part}),
         json!({"type":"response.output_item.done", "output_index":0,"item":item}),
-        json!({"type":"response.completed", "response":{"id":response_id,"status":"completed","output":[item],"usage":{"input_tokens":41,"output_tokens":18,"total_tokens":59}}}),
+        json!({"type":"response.completed", "response":{"id":response_id,"status":"completed","output":[item],"usage":{"input_tokens":input_tokens,"output_tokens":output_tokens,"total_tokens":input_tokens + output_tokens}}}),
     ];
+    frames
+        .into_iter()
+        .enumerate()
+        .map(|(sequence, mut frame)| {
+            frame["sequence_number"] = json!(sequence);
+            format!("data: {frame}\n\n")
+        })
+        .collect()
+}
+
+fn tool_calls_response(id: &str, calls: &[(&str, &str, Value)]) -> String {
+    let response_id = format!("resp_{id}");
+    let mut frames = vec![json!({
+        "type":"response.created",
+        "response":{"id":response_id,"status":"in_progress","output":[]}
+    })];
+    let mut outputs = Vec::new();
+    for (index, (call_id, name, args)) in calls.iter().enumerate() {
+        let item_id = format!("fc_{id}_{index}");
+        let args_str = args.to_string();
+        let in_progress = json!({
+            "type":"function_call",
+            "id":item_id,
+            "call_id":call_id,
+            "name":name,
+            "arguments":"",
+            "status":"in_progress"
+        });
+        let completed = json!({
+            "type":"function_call",
+            "id":item_id,
+            "call_id":call_id,
+            "name":name,
+            "arguments":args_str,
+            "status":"completed"
+        });
+        frames.push(
+            json!({"type":"response.output_item.added", "output_index":index, "item":in_progress}),
+        );
+        frames.push(json!({"type":"response.function_call_arguments.delta", "output_index":index, "item_id":item_id, "delta":args_str}));
+        frames.push(json!({"type":"response.function_call_arguments.done", "output_index":index, "item_id":item_id, "arguments":args_str}));
+        frames.push(
+            json!({"type":"response.output_item.done", "output_index":index, "item":completed}),
+        );
+        outputs.push(completed);
+    }
+    frames.push(json!({
+        "type":"response.completed",
+        "response":{
+            "id":response_id,
+            "status":"completed",
+            "output":outputs,
+            "usage":{"input_tokens":120,"output_tokens":60,"total_tokens":180}
+        }
+    }));
     frames
         .into_iter()
         .enumerate()
@@ -230,5 +287,131 @@ async fn reload_selects_responses_for_new_bindings_and_keeps_an_accepted_chat_tu
     assert_eq!(
         settled(&host, &caller, &existing, 1).await[0].outcome,
         Some(TurnOutcome::Completed)
+    );
+}
+
+#[tokio::test]
+async fn subagent_inherits_web_search_on_responses_overrides_and_omits_on_chat() {
+    let mut responses_server = Server::start(vec![
+        (
+            tool_calls_response(
+                "spawn",
+                &[
+                    (
+                        "call-inherit",
+                        "agent",
+                        json!({
+                            "action": "create",
+                            "member": "search-inherited",
+                            "text": "search web with inherited mode"
+                        }),
+                    ),
+                    (
+                        "call-off",
+                        "agent",
+                        json!({
+                            "action": "create",
+                            "member": "search-off",
+                            "settings": {"web_search": "off"},
+                            "text": "work without web search"
+                        }),
+                    ),
+                    (
+                        "call-chat",
+                        "agent",
+                        json!({
+                            "action": "create",
+                            "member": "chat-child",
+                            "settings": {"model": "chat-model"},
+                            "text": "work on chat completions model"
+                        }),
+                    ),
+                ],
+            ),
+            None,
+        ),
+        (response("r2", "ok"), None),
+        (response("r3", "ok"), None),
+        (response("r4", "ok"), None),
+        (response("r5", "ok"), None),
+        (response("r6", "ok"), None),
+        (response("r7", "ok"), None),
+    ])
+    .await;
+    let mut chat_server = Server::start(vec![(answer("chat child completed"), None)]).await;
+
+    let builder = HostResourceBuilder::builtins().unwrap();
+    let mut host_config = responses_config(&responses_server.endpoint);
+    let mut chat_model = host_config.models[0].clone();
+    chat_model.model = "chat-model".parse().unwrap();
+    chat_model.api = OpenAiModelApi::ChatCompletions;
+    chat_model.endpoint = chat_server.endpoint.clone();
+    host_config.models.push(chat_model);
+    host_config.tools = selection(&["agent"]);
+
+    let host = Host::memory_configured(prepare(&builder, host_config).await).unwrap();
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+
+    let mut creation = request(selection(&["agent"]), None);
+    creation.config.session_defaults.web_search = Some(WebSearchMode::Live);
+    let created = host.create_agent_async(&caller, creation).await.unwrap();
+    let parent = SessionRef {
+        agent_id: created.agent_id.unwrap(),
+        session_id: created.session_id.unwrap(),
+    };
+
+    send(&host, &caller, &parent, "dispatch three subagents");
+    // 1. Parent request itself includes web_search.
+    let parent_req = responses_server.request().await;
+    assert_responses_request(&parent_req);
+    assert!(
+        parent_req["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["type"] == "web_search"),
+        "parent Responses request must include hosted web_search"
+    );
+
+    // 2. Chat child arrives cleanly on chat_server without failing Responses-only web_search validation!
+    let chat_child_req = chat_server.request().await;
+    assert!(chat_child_req["messages"].is_array());
+    assert!(
+        chat_child_req
+            .to_string()
+            .contains("work on chat completions model")
+    );
+
+    // 3. Collect the next 3 Responses requests (2 Responses children + parent step 2).
+    let mut inherited_req = None;
+    let mut off_req = None;
+    for _ in 0..3 {
+        let req = responses_server.request().await;
+        let body = req.to_string();
+        if body.contains("search web with inherited mode") {
+            inherited_req = Some(req);
+        } else if body.contains("work without web search") {
+            off_req = Some(req);
+        }
+    }
+    let inherited_req = inherited_req.expect("inherited web_search child request");
+    let off_req = off_req.expect("explicit web_search=off child request");
+
+    assert!(
+        inherited_req["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["type"] == "web_search"),
+        "subagent must inherit caller web_search=live on Responses model: {inherited_req}"
+    );
+    assert!(
+        !off_req["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["type"] == "web_search"),
+        "explicit settings.web_search=\"off\" must disable hosted web_search: {off_req}"
     );
 }

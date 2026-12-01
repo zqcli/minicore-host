@@ -265,6 +265,9 @@ impl AgentTool {
     async fn inspect(&self, mut request: InspectAction) -> Result<Value, ToolFailure> {
         let caller = self.port.source().session.clone();
         match &request.target {
+            Some(InspectTarget::Team) => {
+                return Ok(self.scopes.team_summary(&caller, self.port.as_ref()));
+            }
             Some(InspectTarget::Children) => {
                 return Ok(self.scopes.children_summary(&caller, self.port.as_ref()));
             }
@@ -419,7 +422,12 @@ impl AgentTool {
                         agent_id: source_agent_id,
                     })?
                     .config;
-                let settings = self.inherited(same_agent, settings, &source.instructions)?;
+                let settings = self.inherited(
+                    same_agent,
+                    settings,
+                    &source.instructions,
+                    &source.session_defaults.model,
+                )?;
                 let config = agent_config_from_settings(&source, &settings)?;
                 let grant = DelegationGrant::requested(allow_delegation, max_children);
                 let task_member = text
@@ -526,16 +534,22 @@ impl AgentTool {
                         ));
                     }
                 };
+                let target_config = self.port.agent_snapshot(&target)?.config;
                 let base_instructions = if settings
                     .as_ref()
                     .and_then(|patch| patch.instructions.as_ref())
                     .is_some()
                 {
-                    self.port.agent_snapshot(&target)?.config.instructions
+                    target_config.instructions.as_str()
                 } else {
-                    String::new()
+                    ""
                 };
-                let settings = self.inherited(target == own, settings, &base_instructions)?;
+                let settings = self.inherited(
+                    target == own,
+                    settings,
+                    base_instructions,
+                    &target_config.session_defaults.model,
+                )?;
                 let initial = self.reserve_initial(text, grant, member.as_deref(), &dispatch)?;
                 // Delegated child Sessions default to memory unless explicitly persistent.
                 let mode = if initial.is_some() {
@@ -675,6 +689,7 @@ impl AgentTool {
         same_agent: bool,
         explicit: Option<AgentSettingsPatch>,
         base_instructions: &str,
+        target_default_model: &ModelRef,
     ) -> Result<SessionConfigPatch, Fault> {
         let caller = self
             .port
@@ -687,11 +702,28 @@ impl AgentTool {
         if let Some(extra) = explicit.instructions.take() {
             explicit.instructions = Some(merge_instructions(base_instructions, &extra));
         }
+        let model = explicit.model.or(same_agent.then_some(caller.model));
+        let effective_model = model.as_ref().unwrap_or(target_default_model);
+        let web_search = match explicit.web_search {
+            Some(mode) => Some(mode),
+            None => match caller.web_search {
+                Some(mode)
+                    if self
+                        .port
+                        .model_supports_web_search(effective_model)
+                        .unwrap_or(false) =>
+                {
+                    Some(mode)
+                }
+                _ => None,
+            },
+        };
         Ok(SessionConfigPatch {
-            model: explicit.model.or(same_agent.then_some(caller.model)),
+            model,
             reasoning: explicit
                 .reasoning
                 .or(same_agent.then_some(caller.reasoning)),
+            web_search,
             execution: explicit.execution.or(Some(caller.execution)),
             workspace: match (explicit.workspace, caller.workspace) {
                 (NullablePatch::Unchanged, Some(workspace)) => NullablePatch::Set(workspace),

@@ -29,6 +29,15 @@ pub struct AvailableAgentEntry {
     pub is_self: bool,
 }
 
+/// Authoritative live Session runtime status sampled from Host for
+/// `agent(inspect, target: {"kind": "team" | "children"})`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionRuntimeStatus {
+    pub state: &'static str,
+    pub pending_steer: usize,
+    pub pending_follow_up: usize,
+}
+
 /// Narrow owner operations bound by the backend to one admitted public Turn.
 /// Implementations must check the opaque owner's active capability at each
 /// acceptance boundary. An external connection CallerContext is NOT a valid
@@ -38,6 +47,15 @@ pub trait TurnPort: Send + Sync + 'static {
     fn check_active(&self) -> Result<(), Fault>;
     fn available_agents(&self) -> Result<Vec<AvailableAgentEntry>, Fault> {
         Ok(Vec::new())
+    }
+    fn model_supports_web_search(&self, _model: &ModelRef) -> Result<bool, Fault> {
+        Ok(true)
+    }
+    fn session_runtime_status(
+        &self,
+        _target: &SessionRef,
+    ) -> Result<Option<SessionRuntimeStatus>, Fault> {
+        Ok(None)
     }
     fn agent_snapshot(&self, target: &AgentRef) -> Result<AgentConfigSnapshot, Fault>;
     fn session_snapshot(&self, target: &SessionRef) -> Result<SessionConfigSnapshot, Fault>;

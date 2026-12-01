@@ -224,6 +224,7 @@ pub enum InspectTarget {
     Member {
         member: String,
     },
+    Team,
     Children,
     Agent {
         host_id: HostId,

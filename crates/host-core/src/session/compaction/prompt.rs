@@ -66,6 +66,35 @@ impl RequestHistory {
             items: self.view().iter().cloned().collect::<Vec<_>>().into(),
         }
     }
+    pub(super) fn usage_anchor(&self, current_model: &str) -> Option<engine::UsageAnchor> {
+        let len = self.view().len();
+        self.view()
+            .iter()
+            .rev()
+            .enumerate()
+            .find_map(|(rev_index, item)| {
+                let effective_item_index = len - 1 - rev_index;
+                let HistoryItem::Assistant(response) = item else {
+                    return None;
+                };
+                if response.model.as_str() != current_model {
+                    return None;
+                }
+                let usage = response.usage;
+                let uncached = usage.input_tokens()?;
+                let input_tokens = uncached
+                    .saturating_add(usage.cache_read_tokens().unwrap_or(0))
+                    .saturating_add(usage.cache_write_tokens().unwrap_or(0));
+                if input_tokens == 0 {
+                    return None;
+                }
+                Some(engine::UsageAnchor {
+                    effective_item_index,
+                    input_tokens,
+                    output_tokens: usage.output_tokens(),
+                })
+            })
+    }
     pub(super) fn matches(&self, state: &SessionState) -> bool {
         self.revision == state.history_position
             && Arc::ptr_eq(&self.raw, &state.history)
@@ -154,12 +183,14 @@ impl RequestHistory {
         )
         .map_err(|error| failure(error.to_string()))?
         .with_web_search(Some(minicore_host_runtime::model::WebSearchMode::Off));
-        engine::prepare(
+        let anchor = self.usage_anchor(resources.model.descriptor().model_ref.as_str());
+        engine::prepare_with_anchor(
             source,
             self.view().len(),
             resources.model.descriptor(),
             settings,
             request,
+            anchor,
         )
         .map_err(|error| failure(error.to_string()))
     }
@@ -261,12 +292,15 @@ impl SessionController {
         if !settings.enabled {
             return Ok(request);
         }
-        let Some(plan) = engine::prepare_automatic(
+        let anchor = history.usage_anchor(execution.descriptor().model_ref.as_str());
+        let Some(plan) = engine::prepare_automatic_with_anchor(
             || history.snapshot(),
+            history.view().len(),
             history.preserve_from,
             execution.descriptor(),
             &settings,
             request.clone(),
+            anchor,
         )
         .map_err(|error| failure(error.to_string()))?
         else {

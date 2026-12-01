@@ -3,7 +3,7 @@
 //! compaction receives only model resources, declarations and a frozen prompt.
 use crate::{
     approval,
-    prompt::{AgentPromptContext, BoundPrompt, load_workspace_agents_md},
+    prompt::{BoundPrompt, load_workspace_agents_md},
     workspaces::WorkspaceBindings,
 };
 use minicore_host_core::{
@@ -96,12 +96,9 @@ impl ProductionResources {
                 .keys()
                 .map(|model| model.as_str().to_owned())
                 .collect();
-            prompt = prompt.with_agent_context(AgentPromptContext {
-                source,
-                models,
-                capability,
-                scopes,
-            });
+            prompt = prompt.with_agent_context(crate::prompt::AgentPromptContext::new(
+                source, models, capability, scopes,
+            ));
         }
         let execution = ExecutionConfig::new(
             self.models[&config.model].clone(),

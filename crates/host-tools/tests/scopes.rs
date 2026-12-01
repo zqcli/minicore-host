@@ -32,9 +32,15 @@ async fn instant_completion_is_owned_before_start_call_returns_and_delivered_onc
         notifications[0].1.in_reply_to.as_ref(),
         Some(&accepted.message_id)
     );
-    let text: serde_json::Value = serde_json::from_str(&notifications[0].1.text).unwrap();
-    assert_eq!(text["results"][0]["outcome"], "completed");
-    assert!(text["results"][0].get("history").is_none());
+    let text = &notifications[0].1.text;
+    assert!(
+        text.starts_with(&format!(
+            "[delegation result] outcome=completed session={}",
+            child.session_id
+        )),
+        "unexpected compact notification: {text}"
+    );
+    assert!(!text.contains("\"history\""));
     drop(notifications);
     let relation = port
         .state
@@ -86,8 +92,14 @@ async fn old_turn_without_task_input_cannot_deliver_a_result() {
         .unwrap();
     released(&port.state, 1).await;
     let notifications = port.state.notifications.lock().unwrap();
-    let text: serde_json::Value = serde_json::from_str(&notifications[0].1.text).unwrap();
-    assert_eq!(text["results"][0]["outcome"], "failed");
+    let text = &notifications[0].1.text;
+    assert!(
+        text.starts_with(&format!(
+            "[delegation result] outcome=failed session={}",
+            child.session_id
+        )),
+        "unexpected compact notification: {text}"
+    );
 }
 #[tokio::test]
 async fn append_keeps_original_parent_task_and_single_receiver() {
@@ -493,12 +505,20 @@ async fn explicitly_discarded_unconsumed_task_never_fabricates_a_turn_result() {
         .unwrap();
     released(&port.state, 1).await;
     let messages = port.state.notifications.lock().unwrap();
-    let body: serde_json::Value = serde_json::from_str(&messages[0].1.text).unwrap();
-    assert_eq!(body["status"], "not_executed");
-    assert_eq!(body["results"], serde_json::json!([]));
-    assert_eq!(
-        body["discarded_inputs"][0],
-        relation.registration.task_message_id.as_str()
+    let body = &messages[0].1.text;
+    assert!(
+        body.starts_with(&format!(
+            "[delegation result] status=not_executed session={}",
+            child.session_id
+        )),
+        "unexpected not_executed notification: {body}"
+    );
+    assert!(
+        body.contains(&format!(
+            "discarded_inputs: {}",
+            relation.registration.task_message_id.as_str()
+        )),
+        "missing discarded_inputs line: {body}"
     );
 }
 
@@ -596,10 +616,16 @@ async fn cancellation_after_real_input_binding_does_not_report_not_executed() {
     relation.sink.handoff(actual).unwrap();
     released(&port.state, 1).await;
     let notifications = port.state.notifications.lock().unwrap();
-    let text: serde_json::Value = serde_json::from_str(&notifications[0].1.text).unwrap();
-    assert_eq!(text["status"], "ended");
-    assert_eq!(text["results"][0]["outcome"], "cancelled");
-    assert_eq!(text["discarded_inputs"], serde_json::json!([]));
+    let text = &notifications[0].1.text;
+    assert!(
+        text.starts_with(&format!(
+            "[delegation result] outcome=cancelled session={}",
+            child.session_id
+        )),
+        "unexpected cancelled notification: {text}"
+    );
+    assert!(!text.contains("not_executed"));
+    assert!(!text.contains("discarded_inputs:"));
 }
 
 #[tokio::test]
