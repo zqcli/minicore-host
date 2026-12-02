@@ -1,7 +1,7 @@
 # Host Configuration & Tool Approval Guide
 
 > - **Purpose**: Operator and user reference for the Host JSON configuration directory, `default_model` fallback, instruction layers, explicit reload, and built-in tool approval.
-> - **Baseline**: `0.14.7` · **Updated**: `2026-12-02`
+> - **Baseline**: `0.14.10` · **Updated**: `2026-12-02`
 > - **Update when**: Changing `host.json`/`agents/*.json`/`roles/*.json` schemas, CLI startup flags, fallback rules, or tool approval policies. Keep protocol semantics in `SPEC.md`.
 
 ## Table of Contents
@@ -122,10 +122,11 @@ one provider while keeping unique MiniCore selection `name` aliases:
 | `providers.<key>.api_key` | Literal key or `$ENV_VAR` (preferred). `${VAR}` and shell interpolation are not supported. |
 | `providers.<key>.stream` | Optional Responses-only transport: `sse` (default) or `wss` (falls back to SSE only on pre-start rejection). |
 | `providers.<key>.request_timeout_ms` | Optional positive timeout in ms shared by models on this provider. |
-| `providers.<key>.outbound` | Optional outbound profile name (`"direct"` or a key in `network.outbounds`); overrides `network.default_outbound`. |
+| `providers.<key>.outbound` | Optional outbound profile name (`"direct"` or a key in `network.network`; alias `network`); overrides `network.default_outbound`. |
 | `providers.<key>.headers` | Optional custom HTTP/WSS headers (object map or string list; supports `$ENV_VAR`). |
 | `models[].name` / `provider` / `model` | Unique MiniCore alias, provider key, and upstream model ID. |
 | `models[].context_window` / `reasoning` / `supports_tools` | Declared context window, supported reasoning preferences and tool capability. |
+| `models[].default_effort` | Optional default `ReasoningPreference` applied when selecting this model (must appear in `reasoning`). |
 | `models[].web_search` | Optional Responses hosted search default: `live` or `cached` (omit for off). |
 | `models[].headers` | Optional per-model custom headers merged after `providers.<key>.headers` (same name overwrites case-insensitively; new name appends). |
 
@@ -141,9 +142,11 @@ compaction, and hosted `web_search`) trusts the OS system root certificate store
 merged with bundled `webpki-roots`, and ignores ambient `HTTP_PROXY` /
 `HTTPS_PROXY` / `ALL_PROXY` environment variables unless explicitly referenced.
 
-Define named outbound blocks under `network.outbounds` and select them globally
-via `network.default_outbound` or per provider via `providers.<key>.outbound`
-(`"direct"` is a built-in reserved profile that always connects directly):
+Define named outbound blocks under `network.network` (legacy alias `network.outbounds`
+remains accepted on load) and select them globally via `network.default_outbound`
+(alias `default_network`), per provider via `providers.<key>.outbound` (alias `network`),
+or dynamically per Session via `SessionConfig.network` (`"direct"` is a built-in reserved
+profile that always connects directly):
 
 ```json
 {
@@ -174,12 +177,14 @@ via `network.default_outbound` or per provider via `providers.<key>.outbound`
     "listen": null,
     "access_key_env": null,
     "default_outbound": "direct",
-    "outbounds": {
+    "network": {
       "edge_socks": {
+        "description": "Edge SOCKS5 proxy",
         "proxy": "$MINICORE_SOCKS_PROXY",
         "no_proxy": "127.0.0.1,::1,localhost"
       },
       "corp_proxy": {
+        "description": "Corporate HTTP gateway",
         "proxy": "http://127.0.0.1:8080",
         "no_proxy": "$CORP_NO_PROXY",
         "ca_cert_file": "$CORP_CA_BUNDLE",
@@ -190,10 +195,12 @@ via `network.default_outbound` or per provider via `providers.<key>.outbound`
 }
 ```
 
-- **Proxy schemes & `$ENV_VAR`**: `proxy` accepts `http://`, `https://`,
-  `socks5://` (local DNS) and `socks5h://` (proxy DNS), with optional
-  `user:pass@host:port` credentials. `proxy`, `no_proxy` and `ca_cert_file`
-  accept literal strings or `$ENV_VAR` (`$$` escapes a leading literal `$`).
+- **Proxy schemes, `description` & `$ENV_VAR`**: Each entry supports an optional
+  single-line `description` displayed by frontends (such as `/network`). `proxy`
+  accepts `http://`, `https://`, `socks5://` (local DNS) and `socks5h://` (proxy
+  DNS), with optional `user:pass@host:port` credentials. `proxy`, `no_proxy` and
+  `ca_cert_file` accept literal strings or `$ENV_VAR` (`$$` escapes a leading
+  literal `$`).
 - **Header forms & merge order**: `headers` accepts either `{ "Key": "Value" }`
   (both key and value may use `$ENV_VAR`) or `[ "Key: Value", "$RAW_LINE_ENV" ]`
   (where `$RAW_LINE_ENV` resolves to `"Name: Value"`). `models[].headers` merges
@@ -202,12 +209,16 @@ via `network.default_outbound` or per provider via `providers.<key>.outbound`
   allowed; overriding framing/auth headers (`Authorization`, `Host`, `Accept`,
   `Content-Type`, `Content-Length`, WebSocket handshake headers) is rejected.
 - **Tool & subagent isolation**: Local tools (`bash`, `read`, `write`, `edit`)
-  never use `network.outbounds`, and every `$ENV_VAR` referenced in `api_key`,
-  `network.outbounds` and `headers` is stripped from `bash` child environments.
-  Delegated `agent` subagent Sessions resolve their own configured model and
-  therefore follow that model provider's `outbound` and `headers` automatically.
-- **Live reload**: Updating `network.outbounds`, `default_outbound`, `outbound`
-  or `headers` applies via `host.reload` (`/reload`) without restarting Host.
+  never use `network.network`, and every `$ENV_VAR` referenced in `api_key`,
+  `network.network` and `headers` is stripped from `bash` child environments.
+  Delegated `agent` subagent Sessions inherit an explicit parent Session
+  `network` override (unless overridden) and otherwise follow their resolved
+  model provider's `outbound` and `headers` automatically.
+- **Live reload & runtime switch**: Updating `network.network`,
+  `default_outbound`, `outbound` or `headers` applies via `host.reload`
+  (`/reload`) without restarting Host; Sessions may also switch between
+  `"direct"` and declared `network.network` profiles at runtime via
+  `session.update` (`SessionConfigPatch.network`).
 
 ### Migrating from a flat model list (pre-0.12.18)
 

@@ -19,7 +19,7 @@ pub(crate) struct ProviderFile {
     pub(crate) stream: Option<ResponsesStream>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) request_timeout_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "network")]
     pub(crate) outbound: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) headers: Option<HeadersConfig>,
@@ -33,6 +33,8 @@ pub(crate) struct ModelFile {
     pub(crate) model: String,
     pub(crate) context_window: u64,
     pub(crate) reasoning: Vec<ReasoningPreference>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) default_effort: Option<ReasoningPreference>,
     pub(crate) supports_tools: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) web_search: Option<OpenAiWebSearch>,
@@ -47,7 +49,7 @@ pub(crate) fn expand(
 ) -> Result<(Vec<OpenAiModelSettings>, InlineModelKeys), Fault> {
     let mut keys = InlineModelKeys::default();
 
-    for (name, outbound) in &mut network.outbounds {
+    for (name, outbound) in &mut network.network {
         if let Some(raw_proxy) = outbound.proxy.as_deref() {
             let trimmed = raw_proxy.trim();
             if let DollarValue::Literal(lit) = parse_dollar_value(trimmed)? {
@@ -148,6 +150,7 @@ pub(crate) fn expand(
                 api_key_env: env.clone(),
                 context_window: model.context_window,
                 supported_reasoning: model.reasoning,
+                default_effort: model.default_effort,
                 supports_tools: model.supports_tools,
                 request_timeout_ms: provider.request_timeout_ms,
                 stream: provider.stream,

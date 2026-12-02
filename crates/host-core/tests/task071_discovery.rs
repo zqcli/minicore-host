@@ -125,6 +125,7 @@ async fn actual_host_facilities_and_query_values_do_not_retain_resources() {
             api_key_env: "TASK071_TEST_SECRET".into(),
             context_window: 4096,
             supported_reasoning: vec![ReasoningPreference::Auto],
+            default_effort: None,
             supports_tools: true,
             request_timeout_ms: None,
             stream: None,

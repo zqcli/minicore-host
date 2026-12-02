@@ -1,10 +1,19 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.14.9` · **Updated**: `2026-12-02`
+> - **Baseline**: `0.14.10` · **Updated**: `2026-12-02`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
+
+## 0.14.10 — 2026-12-02
+
+- **Per-Model `default_effort` Configuration**:
+  - `host.json` `models[].default_effort`, `OpenAiModelSettings.default_effort`, and `ModelDescription.default_effort` allow each configured model to declare its preferred default `ReasoningPreference` (validated against `reasoning` / `supported_reasoning`), with `effective_default_effort()` resolving explicit `default_effort`, else `auto` when supported, else the first supported level.
+  - Automatic missing-model reconciliation respects `fallback.default_effort` when migrating open Sessions onto a fallback model.
+- **Named Outbound Profiles (`network.network` + `description`) & Per-Session Network Switching**:
+  - Renamed the outbound profile map key under `host.json` `network` from `outbounds` to `network` (accepting legacy `outbounds`, `default_network`, and `providers.<key>.network` aliases for backward compatibility) and added optional `description` on each profile for frontend display.
+  - Added `SessionDefaults.network`, `SessionConfig.network`, and `SessionConfigPatch.network` (`NullablePatch<String>`) with dynamic cached `OutboundTransport` switching (`OpenAiChatModel::with_outbound` / `OpenAiResponsesModel::with_outbound`) across Turns, context compaction, and delegated subagents, including explicit `"direct"` overrides without editing `host.json` or restarting Host.
 
 ## 0.14.9 — 2026-12-02
 

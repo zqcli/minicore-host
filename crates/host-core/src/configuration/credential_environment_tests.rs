@@ -29,6 +29,7 @@ fn config(models: &[&str], network: Option<&str>) -> HostConfig {
                 api_key_env: (*name).into(),
                 context_window: 1_000,
                 supported_reasoning: vec![ReasoningPreference::Auto],
+                default_effort: None,
                 supports_tools: true,
                 request_timeout_ms: None,
                 stream: None,

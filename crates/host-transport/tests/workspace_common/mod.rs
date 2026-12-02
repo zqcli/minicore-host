@@ -30,6 +30,7 @@ pub async fn candidate(http: &HttpFixture, tools: Vec<ToolBinding>) -> PreparedH
             api_key_env: "TASK044_MODEL_KEY".into(),
             context_window: 32_000,
             supported_reasoning: vec![ReasoningPreference::Auto],
+            default_effort: None,
             supports_tools: true,
             request_timeout_ms: None,
             stream: None,

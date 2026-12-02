@@ -2,7 +2,7 @@
 //! One builder shares the compiled tool registry and weak Workspace bindings
 //! across reloads; only explicitly configured credential sources are read.
 use crate::{
-    resolver::{ProductionResources, reasoning},
+    resolver::{PreparedModel, ProductionResources, reasoning},
     workspaces::WorkspaceBindings,
 };
 use minicore_host_core::{
@@ -15,7 +15,7 @@ use minicore_host_provider::{
     CustomHeaders, DEFAULT_CONNECT_TIMEOUT, OpenAiChatConfig, OpenAiChatModel,
     OpenAiResponsesConfig, OpenAiResponsesModel, OutboundConfig, OutboundTransport, SecretApiKey,
 };
-use minicore_host_runtime::model::{Model, ModelDescriptor};
+use minicore_host_runtime::model::ModelDescriptor;
 use minicore_host_tools::{ScopeManager, ToolRegistry};
 use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 
@@ -107,8 +107,13 @@ impl HostResourceBuilder {
                 })?;
                 selected_specs.push(spec.clone());
             }
-            let mut outbound_cache: BTreeMap<String, OutboundTransport> = BTreeMap::new();
+            let mut outbounds: BTreeMap<String, Result<OutboundTransport, Fault>> = BTreeMap::new();
+            outbounds.insert(
+                DIRECT_OUTBOUND.to_owned(),
+                Ok(prepare_outbound(&config, DIRECT_OUTBOUND)?),
+            );
             let mut models = BTreeMap::new();
+            let mut default_outbounds = BTreeMap::new();
             for settings in &config.models {
                 let descriptor = ModelDescriptor::new(
                     settings
@@ -133,11 +138,12 @@ impl HostResourceBuilder {
                         invalid(format!("model {} credential is missing", settings.model))
                     })?;
                 let outbound_name = config.effective_outbound(settings);
-                let outbound = match outbound_cache.get(outbound_name) {
-                    Some(transport) => transport.clone(),
+                let outbound = match outbounds.get(outbound_name) {
+                    Some(Ok(transport)) => transport.clone(),
+                    Some(Err(fault)) => return Err(fault.clone()),
                     None => {
                         let built = prepare_outbound(&config, outbound_name)?;
-                        outbound_cache.insert(outbound_name.to_owned(), built.clone());
+                        outbounds.insert(outbound_name.to_owned(), Ok(built.clone()));
                         built
                     }
                 };
@@ -154,7 +160,7 @@ impl HostResourceBuilder {
                         connection.outbound = Some(outbound);
                         connection.headers = headers;
                         OpenAiChatModel::new(connection, key)
-                            .map(|model| Arc::new(model) as Arc<dyn Model>)
+                            .map(|model| PreparedModel::Chat(Arc::new(model)))
                     }
                     OpenAiModelApi::Responses => {
                         let mut connection = OpenAiResponsesConfig::new(
@@ -172,10 +178,11 @@ impl HostResourceBuilder {
                         connection.outbound = Some(outbound);
                         connection.headers = headers;
                         OpenAiResponsesModel::new(connection, key)
-                            .map(|model| Arc::new(model) as Arc<dyn Model>)
+                            .map(|model| PreparedModel::Responses(Arc::new(model)))
                     }
                 }
                 .map_err(|error| invalid(format!("model {}: {error}", settings.model)))?;
+                default_outbounds.insert(settings.model.clone(), outbound_name.to_owned());
                 models.insert(settings.model.clone(), model);
             }
             if !credentials.model_keys.is_empty() {
@@ -183,10 +190,28 @@ impl HostResourceBuilder {
                     "credentials include an unconfigured model reference",
                 ));
             }
+            // Prepare any additional declared network profiles so Sessions can
+            // switch to them dynamically via SessionConfig.network without reload.
+            // Unreferenced profiles whose optional env vars are unset keep their
+            // preparation error until explicitly selected.
+            for name in config.network.network.keys() {
+                if !outbounds.contains_key(name) {
+                    let result = prepare_outbound(&config, name);
+                    if config.network.default_outbound.as_deref() == Some(name.as_str()) {
+                        let transport = result?;
+                        outbounds.insert(name.clone(), Ok(transport));
+                    } else {
+                        outbounds.insert(name.clone(), result);
+                    }
+                }
+            }
             let access_key = credentials.network_access_key;
             let resources = Arc::new(ProductionResources {
                 workspaces,
                 models,
+                default_outbounds,
+                outbounds,
+                model_variants: std::sync::Mutex::new(BTreeMap::new()),
                 tools,
                 enabled: config.tools.iter().map(|tool| tool.name.clone()).collect(),
                 framework: config.instructions.clone(),
@@ -204,9 +229,9 @@ fn prepare_outbound(config: &HostConfig, name: &str) -> Result<OutboundTransport
         return OutboundTransport::direct()
             .map_err(|err| invalid(format!("outbound {DIRECT_OUTBOUND}: {err}")));
     }
-    let settings = config.network.outbounds.get(name).ok_or_else(|| {
+    let settings = config.network.network.get(name).ok_or_else(|| {
         invalid(format!(
-            "outbound {name:?} is not defined in network.outbounds"
+            "network profile {name:?} is not defined in network.network"
         ))
     })?;
 

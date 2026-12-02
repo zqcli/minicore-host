@@ -178,6 +178,7 @@ pub fn configuration(endpoint: &str) -> HostConfig {
         api_key_env: "TASK053_EXPLICIT_FIXTURE_ONLY".into(),
         context_window: 128_000,
         supported_reasoning: vec![ReasoningPreference::Auto],
+        default_effort: None,
         supports_tools: true,
         request_timeout_ms: Some(5_000),
         stream: None,

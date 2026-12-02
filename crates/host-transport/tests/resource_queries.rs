@@ -181,6 +181,7 @@ impl Resources {
                     api_key_env: "TASK027_MODEL_KEY".into(),
                     context_window: 64_000,
                     supported_reasoning: vec![ReasoningPreference::Auto, ReasoningPreference::High],
+                    default_effort: None,
                     supports_tools: true,
                     request_timeout_ms: None,
                     stream: None,

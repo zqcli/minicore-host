@@ -56,6 +56,7 @@ fn directory_expands_outbounds_headers_redacts_secrets_and_collects_env_exclusio
                 "model": "gpt-5.4",
                 "context_window": 272000,
                 "reasoning": ["auto", "high"],
+                "default_effort": "high",
                 "supports_tools": true,
                 "headers": [
                     "x-route: model-override",
@@ -85,14 +86,16 @@ fn directory_expands_outbounds_headers_redacts_secrets_and_collects_env_exclusio
             "listen": null,
             "access_key_env": null,
             "default_outbound": "corp_http",
-            "outbounds": {
+            "network": {
                 "corp_http": {
+                    "description": "Corporate HTTP gateway",
                     "proxy": "http://alice:top-secret-pass@127.0.0.1:8080",
                     "no_proxy": "$CORP_NO_PROXY_ENV",
                     "ca_cert_file": ca_str,
                     "connect_timeout_ms": 8000
                 },
                 "hk_socks": {
+                    "description": "Hong Kong SOCKS5 relay",
                     "proxy": "$HK_SOCKS_URL_ENV",
                     "ca_cert_file": "$HK_CA_FILE_ENV"
                 }
@@ -116,6 +119,26 @@ fn directory_expands_outbounds_headers_redacts_secrets_and_collects_env_exclusio
     assert_eq!(cfg.effective_outbound(&cfg.models[0]), "hk_socks");
     assert_eq!(cfg.effective_outbound(&cfg.models[1]), "direct");
     assert_eq!(cfg.effective_outbound(&cfg.models[2]), "corp_http");
+    assert_eq!(
+        cfg.models[0].default_effort,
+        Some(minicore_host_protocol::ReasoningPreference::High)
+    );
+    assert_eq!(
+        cfg.models[0].effective_default_effort(),
+        minicore_host_protocol::ReasoningPreference::High
+    );
+    assert_eq!(
+        cfg.models[1].effective_default_effort(),
+        minicore_host_protocol::ReasoningPreference::Auto
+    );
+    assert_eq!(
+        cfg.network.network["corp_http"].description.as_deref(),
+        Some("Corporate HTTP gateway")
+    );
+    assert_eq!(
+        cfg.network.network["hk_socks"].description.as_deref(),
+        Some("Hong Kong SOCKS5 relay")
+    );
 
     // 2. Serialized HostConfig NEVER leaks inline proxy credentials or literal header values!
     let serialized = serde_json::to_string(cfg).unwrap();
@@ -124,7 +147,7 @@ fn directory_expands_outbounds_headers_redacts_secrets_and_collects_env_exclusio
     assert!(!serialized.contains("model-override"));
     assert!(!serialized.contains("literal-dollar"));
     assert_eq!(
-        cfg.network.outbounds["corp_http"].proxy.as_deref(),
+        cfg.network.network["corp_http"].proxy.as_deref(),
         Some("http://REDACTED@127.0.0.1:8080")
     );
     assert_eq!(
@@ -201,4 +224,66 @@ fn directory_rejects_reserved_direct_outbound_and_forbidden_headers() {
         .unwrap();
         assert!(load_config_directory(dir.path()).is_err());
     }
+}
+
+#[test]
+fn directory_accepts_legacy_outbounds_alias_and_rejects_invalid_default_effort() {
+    let dir = tempfile::tempdir().unwrap();
+    let legacy = json!({
+        "name": "Legacy Alias Host",
+        "providers": {
+            "p": {
+                "baseurl": "https://api.example.com/v1",
+                "api": "responses",
+                "api_key": "$TEST_KEY",
+                "network": "jp"
+            }
+        },
+        "models": [{
+            "name": "p/m",
+            "provider": "p",
+            "model": "m",
+            "context_window": 32000,
+            "reasoning": ["low", "medium", "high"],
+            "default_effort": "medium",
+            "supports_tools": true
+        }],
+        "tools": [],
+        "network": {
+            "listen": null,
+            "access_key_env": null,
+            "outbounds": {
+                "jp": {
+                    "description": "Tokyo proxy",
+                    "proxy": "http://127.0.0.1:8080"
+                }
+            }
+        },
+        "logging": {"level": "info", "output": {"kind": "stderr"}}
+    });
+    std::fs::write(
+        dir.path().join("host.json"),
+        serde_json::to_string_pretty(&legacy).unwrap(),
+    )
+    .unwrap();
+    let loaded = load_config_directory(dir.path()).unwrap();
+    assert_eq!(loaded.host.effective_outbound(&loaded.host.models[0]), "jp");
+    assert_eq!(
+        loaded.host.network.network["jp"].description.as_deref(),
+        Some("Tokyo proxy")
+    );
+    assert_eq!(
+        loaded.host.models[0].effective_default_effort(),
+        minicore_host_protocol::ReasoningPreference::Medium
+    );
+
+    // Invalid default_effort (not in reasoning list) must fail validation.
+    let mut bad = legacy;
+    bad["models"][0]["default_effort"] = json!("max");
+    std::fs::write(
+        dir.path().join("host.json"),
+        serde_json::to_string_pretty(&bad).unwrap(),
+    )
+    .unwrap();
+    assert!(load_config_directory(dir.path()).is_err());
 }

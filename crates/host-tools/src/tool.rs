@@ -721,6 +721,10 @@ impl AgentTool {
                 .reasoning
                 .or(same_agent.then_some(caller.reasoning)),
             web_search,
+            network: match (explicit.network, caller.network) {
+                (NullablePatch::Unchanged, Some(network)) => NullablePatch::Set(network),
+                (explicit, _) => explicit,
+            },
             execution: explicit.execution.or(Some(caller.execution)),
             workspace: match (explicit.workspace, caller.workspace) {
                 (NullablePatch::Unchanged, Some(workspace)) => NullablePatch::Set(workspace),

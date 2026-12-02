@@ -152,6 +152,7 @@ async fn canonical_wss_rotation_keeps_an_accepted_http_turn_and_next_turn_binds_
         api_key_env: "TASK035_MODEL".into(),
         context_window: 64_000,
         supported_reasoning: vec![ReasoningPreference::Auto],
+        default_effort: None,
         supports_tools: true,
         request_timeout_ms: None,
         stream: None,

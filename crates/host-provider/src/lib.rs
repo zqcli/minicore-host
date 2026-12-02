@@ -40,6 +40,7 @@ pub struct OpenAiChatModel {
     descriptor: ModelDescriptor,
     client: reqwest::Client,
     outbound: OutboundTransport,
+    request_timeout: Option<std::time::Duration>,
     endpoint: reqwest::Url,
     provider_model: String,
     authorization: HeaderValue,
@@ -72,7 +73,8 @@ impl OpenAiChatModel {
             Some(outbound) => outbound,
             None => OutboundTransport::direct()?,
         };
-        let client = outbound.build_http_client(config.request_timeout)?;
+        let request_timeout = config.request_timeout;
+        let client = outbound.build_http_client(request_timeout)?;
         let secrets = config.headers.collect_secrets(raw_key);
         Ok(Self {
             descriptor: config.descriptor,
@@ -82,7 +84,25 @@ impl OpenAiChatModel {
             custom_headers: config.headers,
             secrets,
             outbound,
+            request_timeout,
             client,
+        })
+    }
+
+    /// Clone this client with a different pre-validated outbound transport
+    /// without re-reading credentials.
+    pub fn with_outbound(&self, outbound: OutboundTransport) -> Result<Self, ProviderConfigError> {
+        let client = outbound.build_http_client(self.request_timeout)?;
+        Ok(Self {
+            descriptor: self.descriptor.clone(),
+            client,
+            outbound,
+            request_timeout: self.request_timeout,
+            endpoint: self.endpoint.clone(),
+            provider_model: self.provider_model.clone(),
+            authorization: self.authorization.clone(),
+            custom_headers: self.custom_headers.clone(),
+            secrets: Arc::clone(&self.secrets),
         })
     }
 

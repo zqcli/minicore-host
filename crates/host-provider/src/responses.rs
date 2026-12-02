@@ -81,6 +81,20 @@ impl OpenAiResponsesModel {
         Self::new(config, SecretApiKey::from_env(name)?)
     }
 
+    /// Clone this Responses client with a different pre-validated outbound
+    /// transport without re-reading credentials.
+    pub fn with_outbound(
+        &self,
+        outbound: crate::OutboundTransport,
+    ) -> Result<Self, ProviderConfigError> {
+        Ok(Self {
+            connection: self.connection.with_outbound(outbound)?,
+            websocket_endpoint: self.websocket_endpoint.clone(),
+            request_timeout: self.request_timeout,
+            web_search: self.web_search,
+        })
+    }
+
     async fn start_request(
         &self,
         request: ModelRequest,

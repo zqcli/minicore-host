@@ -10,7 +10,8 @@ use minicore_host_core::{
     BoundCompactionResources, BoundResources, CompactionResourceFuture, PreparedTurnBinding,
     ResourceFuture, ResourceResolver, ToolOutputBinding,
 };
-use minicore_host_protocol::{Fault, FaultKind, ReasoningPreference, SessionConfig};
+use minicore_host_protocol::{Fault, FaultKind, ModelRef, ReasoningPreference, SessionConfig};
+use minicore_host_provider::{OpenAiChatModel, OpenAiResponsesModel, OutboundTransport};
 use minicore_host_runtime::{
     ExecutionConfig, ExecutionOptions,
     model::{Model, ReasoningPreference as RuntimeReasoning},
@@ -18,16 +19,96 @@ use minicore_host_runtime::{
 };
 use minicore_host_tools::{BoundLocalTools, CoreTurnPort, ToolRegistry};
 use minicore_host_workspace::Workspace;
-use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+pub(super) enum PreparedModel {
+    Chat(Arc<OpenAiChatModel>),
+    Responses(Arc<OpenAiResponsesModel>),
+}
+impl PreparedModel {
+    fn as_model(&self) -> Arc<dyn Model> {
+        match self {
+            Self::Chat(model) => Arc::clone(model) as Arc<dyn Model>,
+            Self::Responses(model) => Arc::clone(model) as Arc<dyn Model>,
+        }
+    }
+    fn descriptor(&self) -> &minicore_host_runtime::model::ModelDescriptor {
+        match self {
+            Self::Chat(model) => model.descriptor(),
+            Self::Responses(model) => model.descriptor(),
+        }
+    }
+    fn with_outbound(&self, outbound: OutboundTransport) -> Result<Arc<dyn Model>, Fault> {
+        match self {
+            Self::Chat(model) => model
+                .with_outbound(outbound)
+                .map(|client| Arc::new(client) as Arc<dyn Model>)
+                .map_err(|err| session_invalid(format!("network override failed: {err}"))),
+            Self::Responses(model) => model
+                .with_outbound(outbound)
+                .map(|client| Arc::new(client) as Arc<dyn Model>)
+                .map_err(|err| session_invalid(format!("network override failed: {err}"))),
+        }
+    }
+}
 
 pub(super) struct ProductionResources {
     pub(super) workspaces: Arc<WorkspaceBindings>,
-    pub(super) models: BTreeMap<minicore_host_protocol::ModelRef, Arc<dyn Model>>,
+    pub(super) models: BTreeMap<ModelRef, PreparedModel>,
+    pub(super) default_outbounds: BTreeMap<ModelRef, String>,
+    pub(super) outbounds: BTreeMap<String, Result<OutboundTransport, Fault>>,
+    pub(super) model_variants: Mutex<BTreeMap<(ModelRef, String), Arc<dyn Model>>>,
     pub(super) tools: Arc<ToolRegistry>,
     pub(super) enabled: std::collections::BTreeSet<String>,
     pub(super) framework: String,
 }
 impl ProductionResources {
+    fn resolve_model(&self, config: &SessionConfig) -> Result<Arc<dyn Model>, Fault> {
+        let base = self
+            .models
+            .get(&config.model)
+            .ok_or_else(|| missing(format!("model {} is not configured", config.model)))?;
+        let Some(network) = config.network.as_deref() else {
+            return Ok(base.as_model());
+        };
+        if self
+            .default_outbounds
+            .get(&config.model)
+            .is_some_and(|default| default == network)
+        {
+            return Ok(base.as_model());
+        }
+        let transport = match self.outbounds.get(network) {
+            Some(Ok(transport)) => transport.clone(),
+            Some(Err(fault)) => return Err(fault.clone()),
+            None => {
+                return Err(missing(format!(
+                    "network profile {network:?} is not configured"
+                )));
+            }
+        };
+        let key = (config.model.clone(), network.to_owned());
+        if let Some(cached) = self
+            .model_variants
+            .lock()
+            .expect("model variants mutex poisoned")
+            .get(&key)
+            .cloned()
+        {
+            return Ok(cached);
+        }
+        let built = base.with_outbound(transport)?;
+        let mut cache = self
+            .model_variants
+            .lock()
+            .expect("model variants mutex poisoned");
+        Ok(Arc::clone(cache.entry(key).or_insert(built)))
+    }
     async fn prepare_turn(
         &self,
         config: &SessionConfig,
@@ -100,8 +181,9 @@ impl ProductionResources {
                 source, models, capability, scopes,
             ));
         }
+        let model = self.resolve_model(config)?;
         let execution = ExecutionConfig::new(
-            self.models[&config.model].clone(),
+            model,
             reasoning(config.reasoning),
             selected,
             Some(Arc::new(approval::Policy::new(
@@ -168,8 +250,9 @@ impl ResourceResolver for ProductionResources {
                 .collect::<Result<Vec<_>, _>>()?;
             // Match ordinary ToolSet ordering without binding executable tools.
             tools.sort_by(|left, right| left.name().cmp(right.name()));
+            let model = self.resolve_model(&config)?;
             Ok(BoundCompactionResources {
-                model: self.models[&config.model].clone(),
+                model,
                 reasoning: reasoning(config.reasoning),
                 tools,
                 prompt: Arc::new(BoundPrompt::new(
@@ -232,6 +315,17 @@ impl ResourceResolver for ProductionResources {
         {
             return Err(session_invalid("workspace path must be absolute"));
         }
+        if let Some(network) = config.network.as_deref() {
+            match self.outbounds.get(network) {
+                Some(Ok(_)) => {}
+                Some(Err(fault)) => return Err(fault.clone()),
+                None => {
+                    return Err(missing(format!(
+                        "network profile {network:?} is not configured"
+                    )));
+                }
+            }
+        }
         Ok(())
     }
     fn resolve<'a>(&'a self, config: &'a SessionConfig) -> ResourceFuture<'a> {
@@ -268,6 +362,7 @@ fn missing(message: impl Into<String>) -> Fault {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use minicore_host_core::DIRECT_OUTBOUND;
     use minicore_host_protocol::{ToolBinding, WorkspaceRef};
     use minicore_host_provider::{OpenAiChatConfig, OpenAiChatModel, SecretApiKey};
     use minicore_host_runtime::model::{ModelDescriptor, ModelLimits, ModelMessage, ModelRequest};
@@ -299,7 +394,14 @@ mod tests {
         let sorted = ["apply_patch", "bash", "edit", "read", "write"];
         let resources = Arc::new(ProductionResources {
             workspaces: Arc::default(),
-            models: [(config.model.clone(), Arc::new(model) as Arc<dyn Model>)].into(),
+            models: [(config.model.clone(), PreparedModel::Chat(Arc::new(model)))].into(),
+            default_outbounds: [(config.model.clone(), DIRECT_OUTBOUND.to_owned())].into(),
+            outbounds: [(
+                DIRECT_OUTBOUND.to_owned(),
+                Ok(OutboundTransport::direct().unwrap()),
+            )]
+            .into(),
+            model_variants: Mutex::new(BTreeMap::new()),
             tools: Arc::new(registry),
             enabled: sorted.iter().map(|name| (*name).into()).collect(),
             framework: String::new(),
@@ -362,5 +464,93 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(error.kind(), Some(FaultKind::SessionResourceMissing));
+    }
+
+    #[tokio::test]
+    async fn production_resolver_switches_session_network_profile_and_rejects_unknown() {
+        let mut registry = ToolRegistry::new();
+        registry.register_local_tools().unwrap();
+        let mut config = SessionConfig::default();
+        let descriptor = ModelDescriptor::new(
+            config.model.as_str().parse().unwrap(),
+            128_000,
+            [RuntimeReasoning::Auto].into(),
+            true,
+        )
+        .unwrap();
+        let model = OpenAiChatModel::new(
+            OpenAiChatConfig::new("http://127.0.0.1:1", "fixture", descriptor),
+            SecretApiKey::new("fixture-only").unwrap(),
+        )
+        .unwrap();
+        let proxy_transport = OutboundTransport::new(minicore_host_provider::OutboundConfig {
+            proxy: Some("http://127.0.0.1:8080".into()),
+            no_proxy: None,
+            ca_pem: None,
+            connect_timeout: Duration::from_secs(5),
+            system_certs: true,
+        })
+        .unwrap();
+        let resources = Arc::new(ProductionResources {
+            workspaces: Arc::default(),
+            models: [(config.model.clone(), PreparedModel::Chat(Arc::new(model)))].into(),
+            default_outbounds: [(config.model.clone(), "proxy_a".to_owned())].into(),
+            outbounds: [
+                (
+                    DIRECT_OUTBOUND.to_owned(),
+                    Ok(OutboundTransport::direct().unwrap()),
+                ),
+                ("proxy_a".to_owned(), Ok(proxy_transport)),
+                (
+                    "broken_env".to_owned(),
+                    Err(Fault::new(
+                        FaultKind::HostConfigInvalid,
+                        "outbound broken_env proxy: environment variable BROKEN_PROXY is unavailable",
+                    )),
+                ),
+            ]
+            .into(),
+            model_variants: Mutex::new(BTreeMap::new()),
+            tools: Arc::new(registry),
+            enabled: Default::default(),
+            framework: String::new(),
+        });
+
+        // Default (None) resolves without creating a cached variant.
+        resources
+            .clone()
+            .resolve_for_compaction(config.clone())
+            .await
+            .unwrap();
+        assert!(resources.model_variants.lock().unwrap().is_empty());
+
+        // Switching to "direct" overrides the model's default "proxy_a" and caches the variant.
+        config.network = Some(DIRECT_OUTBOUND.to_owned());
+        resources
+            .clone()
+            .resolve_for_compaction(config.clone())
+            .await
+            .unwrap();
+        assert_eq!(resources.model_variants.lock().unwrap().len(), 1);
+
+        // Unknown network profile fails with SessionResourceMissing.
+        config.network = Some("does_not_exist".to_owned());
+        let err = resources
+            .clone()
+            .resolve_for_compaction(config.clone())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), Some(FaultKind::SessionResourceMissing));
+
+        // Optional profile with missing env var surfaces its preparation fault on selection.
+        config.network = Some("broken_env".to_owned());
+        let err = resources
+            .clone()
+            .resolve_for_compaction(config)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), Some(FaultKind::HostConfigInvalid));
     }
 }

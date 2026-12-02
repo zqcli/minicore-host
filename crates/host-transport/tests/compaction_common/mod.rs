@@ -164,6 +164,7 @@ pub async fn host(http: &HttpFixture) -> Arc<Host> {
             api_key_env: "TASK040_MODEL_KEY".into(),
             context_window: 4096,
             supported_reasoning: vec![ReasoningPreference::Auto],
+            default_effort: None,
             supports_tools: true,
             request_timeout_ms: None,
             stream: None,

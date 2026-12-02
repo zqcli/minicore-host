@@ -73,6 +73,7 @@ pub(crate) fn config(endpoint: &str) -> HostConfig {
             api_key_env: "TASK042_MODEL_KEY".into(),
             context_window: 128_000,
             supported_reasoning: vec![ReasoningPreference::Auto],
+            default_effort: None,
             supports_tools: true,
             request_timeout_ms: None,
             stream: None,

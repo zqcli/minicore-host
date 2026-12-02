@@ -136,6 +136,16 @@ fn patches_distinguish_omission_clear_and_replacement() {
     }
     assert!(serde_json::from_value::<SessionConfigPatch>(json!({"role":{"name":"new"}})).is_err());
     assert!(serde_json::from_value::<SessionConfigPatch>(json!({"mode":"memory"})).is_err());
+
+    // Network override supports Set, Clear (null), and omission while rejecting whitespace.
+    let set_net: SessionConfigPatch = serde_json::from_value(json!({"network":"hk"})).unwrap();
+    let with_net = original.apply_patch(&set_net).unwrap();
+    assert_eq!(with_net.network.as_deref(), Some("hk"));
+    let clear_net: SessionConfigPatch = serde_json::from_value(json!({"network":null})).unwrap();
+    assert_eq!(with_net.apply_patch(&clear_net).unwrap().network, None);
+    let bad_net: SessionConfigPatch =
+        serde_json::from_value(json!({"network":"bad name"})).unwrap();
+    assert!(original.apply_patch(&bad_net).is_err());
 }
 
 #[test]

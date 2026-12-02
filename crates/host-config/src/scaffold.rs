@@ -74,6 +74,7 @@ pub fn create_config_directory(
             model: "replace-with-provider-model".into(),
             context_window: 128_000,
             reasoning: vec![Default::default()],
+            default_effort: None,
             supports_tools: true,
             web_search: None,
             headers: None,
