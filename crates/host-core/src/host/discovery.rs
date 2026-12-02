@@ -61,8 +61,13 @@ impl Host {
             },
             crate::HostResourceSummary {
                 config_revision: current.revision,
+                providers: current.config.providers.len(),
                 models: current.config.models.len(),
+                networks: current.config.network.len(),
                 tools: current.tools.len(),
+                default_model: current.config.default_model.clone(),
+                default_network: current.config.effective_default_network().to_owned(),
+                active_network: configuration.global_network_override.clone(),
             },
             crate::HostFacilities {
                 storage_open,

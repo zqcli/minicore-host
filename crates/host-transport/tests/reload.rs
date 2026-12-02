@@ -209,7 +209,7 @@ async fn all_transports_retain_preparation_faults_and_whole_candidate_restart_re
         let peer = Connected::new(host, transport).await;
         let before = peer.client.config(options()).await.unwrap();
         let mut invalid = config();
-        invalid.network.access_key_env = Some(SOURCE_B.into());
+        invalid.remote.access_key_env = Some(SOURCE_B.into());
         invalid.tools = vec![ToolBinding {
             name: "missing_static_tool".into(),
         }];
@@ -233,8 +233,8 @@ async fn all_transports_retain_preparation_faults_and_whole_candidate_restart_re
         let mut restart = config();
         restart.name = "Must not publish this name".into();
         restart.logging.level = LogLevel::Debug;
-        restart.network.listen = Some("127.0.0.1:9999".parse().unwrap());
-        restart.network.access_key_env = Some(SOURCE_B.into());
+        restart.remote.listen = Some("127.0.0.1:9999".parse().unwrap());
+        restart.remote.access_key_env = Some(SOURCE_B.into());
         let accepted = peer
             .client
             .reload(preparer.request(restart, 0), options())

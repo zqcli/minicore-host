@@ -21,3 +21,27 @@ pub enum ToolListTarget {
     Agent(AgentRef),
     Session(SessionRef),
 }
+
+/// Select a runtime outbound network override for one provider (affecting all
+/// models under that provider) or Host-wide (`provider: None`), or clear the
+/// override (`network: None`) to restore configured defaults.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkSelectRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub network: Option<String>,
+}
+
+/// Effective runtime network state after `network.select`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkSelectResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_network: Option<String>,
+    pub default_network: String,
+    pub effective_network: String,
+}

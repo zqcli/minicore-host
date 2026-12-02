@@ -57,33 +57,53 @@ impl PreparedModel {
     }
 }
 
+#[derive(Default)]
+pub(super) struct RuntimeNetworkOverrides {
+    pub(super) global: Option<String>,
+    pub(super) providers: BTreeMap<String, String>,
+}
+
 pub(super) struct ProductionResources {
     pub(super) workspaces: Arc<WorkspaceBindings>,
     pub(super) models: BTreeMap<ModelRef, PreparedModel>,
+    pub(super) model_providers: BTreeMap<ModelRef, Option<String>>,
     pub(super) default_outbounds: BTreeMap<ModelRef, String>,
     pub(super) outbounds: BTreeMap<String, Result<OutboundTransport, Fault>>,
+    pub(super) network_overrides: Mutex<RuntimeNetworkOverrides>,
     pub(super) model_variants: Mutex<BTreeMap<(ModelRef, String), Arc<dyn Model>>>,
     pub(super) tools: Arc<ToolRegistry>,
     pub(super) enabled: std::collections::BTreeSet<String>,
     pub(super) framework: String,
 }
 impl ProductionResources {
+    fn active_override_for(&self, model: &ModelRef) -> Option<String> {
+        let provider = self.model_providers.get(model).and_then(Option::as_deref);
+        let overrides = self
+            .network_overrides
+            .lock()
+            .expect("network overrides mutex poisoned");
+        provider
+            .and_then(|name| overrides.providers.get(name))
+            .or(overrides.global.as_ref())
+            .cloned()
+    }
+
     fn resolve_model(&self, config: &SessionConfig) -> Result<Arc<dyn Model>, Fault> {
         let base = self
             .models
             .get(&config.model)
             .ok_or_else(|| missing(format!("model {} is not configured", config.model)))?;
-        let Some(network) = config.network.as_deref() else {
+        let Some(network) = self.active_override_for(&config.model) else {
             return Ok(base.as_model());
         };
         if self
             .default_outbounds
             .get(&config.model)
-            .is_some_and(|default| default == network)
+            .is_some_and(|default| default == &network)
         {
             return Ok(base.as_model());
         }
-        let transport = match self.outbounds.get(network) {
+        let transport = match self.outbounds.get(&network) {
             Some(Ok(transport)) => transport.clone(),
             Some(Err(fault)) => return Err(fault.clone()),
             None => {
@@ -92,7 +112,7 @@ impl ProductionResources {
                 )));
             }
         };
-        let key = (config.model.clone(), network.to_owned());
+        let key = (config.model.clone(), network);
         if let Some(cached) = self
             .model_variants
             .lock()
@@ -315,17 +335,35 @@ impl ResourceResolver for ProductionResources {
         {
             return Err(session_invalid("workspace path must be absolute"));
         }
-        if let Some(network) = config.network.as_deref() {
-            match self.outbounds.get(network) {
-                Some(Ok(_)) => {}
-                Some(Err(fault)) => return Err(fault.clone()),
-                None => {
-                    return Err(missing(format!(
-                        "network profile {network:?} is not configured"
-                    )));
-                }
-            }
+        Ok(())
+    }
+    fn check_network(&self, name: &str) -> Result<(), Fault> {
+        match self.outbounds.get(name) {
+            Some(Ok(_)) => Ok(()),
+            Some(Err(fault)) => Err(fault.clone()),
+            None => Err(Fault::new(
+                FaultKind::HostConfigInvalid,
+                format!("network profile {name:?} is not configured"),
+            )),
         }
+    }
+    fn set_network_overrides(
+        &self,
+        global: Option<String>,
+        providers: BTreeMap<String, String>,
+    ) -> Result<(), Fault> {
+        if let Some(name) = global.as_deref() {
+            self.check_network(name)?;
+        }
+        for name in providers.values() {
+            self.check_network(name)?;
+        }
+        let mut overrides = self
+            .network_overrides
+            .lock()
+            .expect("network overrides mutex poisoned");
+        overrides.global = global;
+        overrides.providers = providers;
         Ok(())
     }
     fn resolve<'a>(&'a self, config: &'a SessionConfig) -> ResourceFuture<'a> {
@@ -362,7 +400,7 @@ fn missing(message: impl Into<String>) -> Fault {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use minicore_host_core::DIRECT_OUTBOUND;
+    use minicore_host_core::DIRECT_NETWORK;
     use minicore_host_protocol::{ToolBinding, WorkspaceRef};
     use minicore_host_provider::{OpenAiChatConfig, OpenAiChatModel, SecretApiKey};
     use minicore_host_runtime::model::{ModelDescriptor, ModelLimits, ModelMessage, ModelRequest};
@@ -395,12 +433,14 @@ mod tests {
         let resources = Arc::new(ProductionResources {
             workspaces: Arc::default(),
             models: [(config.model.clone(), PreparedModel::Chat(Arc::new(model)))].into(),
-            default_outbounds: [(config.model.clone(), DIRECT_OUTBOUND.to_owned())].into(),
+            model_providers: [(config.model.clone(), Some("p".into()))].into(),
+            default_outbounds: [(config.model.clone(), DIRECT_NETWORK.to_owned())].into(),
             outbounds: [(
-                DIRECT_OUTBOUND.to_owned(),
+                DIRECT_NETWORK.to_owned(),
                 Ok(OutboundTransport::direct().unwrap()),
             )]
             .into(),
+            network_overrides: Mutex::new(RuntimeNetworkOverrides::default()),
             model_variants: Mutex::new(BTreeMap::new()),
             tools: Arc::new(registry),
             enabled: sorted.iter().map(|name| (*name).into()).collect(),
@@ -467,24 +507,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn production_resolver_switches_session_network_profile_and_rejects_unknown() {
+    async fn production_resolver_supports_multi_provider_concurrent_networks_and_runtime_overrides()
+    {
         let mut registry = ToolRegistry::new();
         registry.register_local_tools().unwrap();
-        let mut config = SessionConfig::default();
-        let descriptor = ModelDescriptor::new(
-            config.model.as_str().parse().unwrap(),
-            128_000,
-            [RuntimeReasoning::Auto].into(),
-            true,
-        )
-        .unwrap();
-        let model = OpenAiChatModel::new(
-            OpenAiChatConfig::new("http://127.0.0.1:1", "fixture", descriptor),
-            SecretApiKey::new("fixture-only").unwrap(),
-        )
-        .unwrap();
-        let proxy_transport = OutboundTransport::new(minicore_host_provider::OutboundConfig {
+        let model_a1: ModelRef = "provider_a/m1".parse().unwrap();
+        let model_a2: ModelRef = "provider_a/m2".parse().unwrap();
+        let model_b1: ModelRef = "provider_b/m1".parse().unwrap();
+
+        let make_model = |m: &ModelRef| {
+            let descriptor = ModelDescriptor::new(
+                m.as_str().parse().unwrap(),
+                128_000,
+                [RuntimeReasoning::Auto].into(),
+                true,
+            )
+            .unwrap();
+            PreparedModel::Chat(Arc::new(
+                OpenAiChatModel::new(
+                    OpenAiChatConfig::new("http://127.0.0.1:1", m.as_str(), descriptor),
+                    SecretApiKey::new("fixture-only").unwrap(),
+                )
+                .unwrap(),
+            ))
+        };
+        let proxy_a = OutboundTransport::new(minicore_host_provider::OutboundConfig {
             proxy: Some("http://127.0.0.1:8080".into()),
+            no_proxy: None,
+            ca_pem: None,
+            connect_timeout: Duration::from_secs(5),
+            system_certs: true,
+        })
+        .unwrap();
+        let proxy_b = OutboundTransport::new(minicore_host_provider::OutboundConfig {
+            proxy: Some("http://127.0.0.1:8081".into()),
             no_proxy: None,
             ca_pem: None,
             connect_timeout: Duration::from_secs(5),
@@ -493,64 +549,96 @@ mod tests {
         .unwrap();
         let resources = Arc::new(ProductionResources {
             workspaces: Arc::default(),
-            models: [(config.model.clone(), PreparedModel::Chat(Arc::new(model)))].into(),
-            default_outbounds: [(config.model.clone(), "proxy_a".to_owned())].into(),
+            models: [
+                (model_a1.clone(), make_model(&model_a1)),
+                (model_a2.clone(), make_model(&model_a2)),
+                (model_b1.clone(), make_model(&model_b1)),
+            ]
+            .into(),
+            model_providers: [
+                (model_a1.clone(), Some("provider_a".into())),
+                (model_a2.clone(), Some("provider_a".into())),
+                (model_b1.clone(), Some("provider_b".into())),
+            ]
+            .into(),
+            default_outbounds: [
+                (model_a1.clone(), "proxy_a".to_owned()),
+                (model_a2.clone(), "proxy_a".to_owned()),
+                (model_b1.clone(), "proxy_b".to_owned()),
+            ]
+            .into(),
             outbounds: [
                 (
-                    DIRECT_OUTBOUND.to_owned(),
+                    DIRECT_NETWORK.to_owned(),
                     Ok(OutboundTransport::direct().unwrap()),
                 ),
-                ("proxy_a".to_owned(), Ok(proxy_transport)),
+                ("proxy_a".to_owned(), Ok(proxy_a)),
+                ("proxy_b".to_owned(), Ok(proxy_b)),
                 (
                     "broken_env".to_owned(),
                     Err(Fault::new(
                         FaultKind::HostConfigInvalid,
-                        "outbound broken_env proxy: environment variable BROKEN_PROXY is unavailable",
+                        "network broken_env proxy: environment variable BROKEN_PROXY is unavailable",
                     )),
                 ),
             ]
             .into(),
+            network_overrides: Mutex::new(RuntimeNetworkOverrides::default()),
             model_variants: Mutex::new(BTreeMap::new()),
             tools: Arc::new(registry),
             enabled: Default::default(),
             framework: String::new(),
         });
 
-        // Default (None) resolves without creating a cached variant.
-        resources
-            .clone()
-            .resolve_for_compaction(config.clone())
-            .await
-            .unwrap();
+        let session_a1 = SessionConfig {
+            model: model_a1.clone(),
+            ..SessionConfig::default()
+        };
+        let session_a2 = SessionConfig {
+            model: model_a2.clone(),
+            ..SessionConfig::default()
+        };
+        let session_b1 = SessionConfig {
+            model: model_b1.clone(),
+            ..SessionConfig::default()
+        };
+
+        // 1. Default state: concurrent sessions across different providers use their own base transports.
+        let (res_a, res_b) = tokio::join!(
+            resources.clone().resolve_for_compaction(session_a1.clone()),
+            resources.clone().resolve_for_compaction(session_b1.clone()),
+        );
+        res_a.unwrap();
+        res_b.unwrap();
         assert!(resources.model_variants.lock().unwrap().is_empty());
 
-        // Switching to "direct" overrides the model's default "proxy_a" and caches the variant.
-        config.network = Some(DIRECT_OUTBOUND.to_owned());
+        // 2. Overriding provider_a to "direct" affects ALL models under provider_a (a1 & a2),
+        //    while provider_b continues using its own "proxy_b" concurrently with zero variant!
         resources
-            .clone()
-            .resolve_for_compaction(config.clone())
-            .await
+            .set_network_overrides(None, [("provider_a".into(), DIRECT_NETWORK.into())].into())
             .unwrap();
-        assert_eq!(resources.model_variants.lock().unwrap().len(), 1);
+        let (res_a1, res_a2, res_b1) = tokio::join!(
+            resources.clone().resolve_for_compaction(session_a1.clone()),
+            resources.clone().resolve_for_compaction(session_a2.clone()),
+            resources.clone().resolve_for_compaction(session_b1.clone()),
+        );
+        res_a1.unwrap();
+        res_a2.unwrap();
+        res_b1.unwrap();
+        let variants = resources.model_variants.lock().unwrap();
+        assert!(variants.contains_key(&(model_a1.clone(), DIRECT_NETWORK.to_owned())));
+        assert!(variants.contains_key(&(model_a2.clone(), DIRECT_NETWORK.to_owned())));
+        assert!(!variants.contains_key(&(model_b1.clone(), DIRECT_NETWORK.to_owned())));
+        drop(variants);
 
-        // Unknown network profile fails with SessionResourceMissing.
-        config.network = Some("does_not_exist".to_owned());
+        // 3. Unknown or broken profiles are rejected immediately when selecting overrides.
         let err = resources
-            .clone()
-            .resolve_for_compaction(config.clone())
-            .await
-            .err()
-            .unwrap();
-        assert_eq!(err.kind(), Some(FaultKind::SessionResourceMissing));
-
-        // Optional profile with missing env var surfaces its preparation fault on selection.
-        config.network = Some("broken_env".to_owned());
+            .set_network_overrides(Some("does_not_exist".into()), BTreeMap::new())
+            .unwrap_err();
+        assert_eq!(err.kind(), Some(FaultKind::HostConfigInvalid));
         let err = resources
-            .clone()
-            .resolve_for_compaction(config)
-            .await
-            .err()
-            .unwrap();
+            .set_network_overrides(None, [("provider_a".into(), "broken_env".into())].into())
+            .unwrap_err();
         assert_eq!(err.kind(), Some(FaultKind::HostConfigInvalid));
     }
 }

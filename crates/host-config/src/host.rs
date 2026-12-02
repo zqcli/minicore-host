@@ -12,9 +12,9 @@ use std::{
 
 use crate::invalid;
 
-/// Built-in reserved outbound profile name representing a direct connection
+/// Built-in reserved outbound network name representing a direct connection
 /// using the OS system root certificate store merged with `webpki-roots`.
-pub const DIRECT_OUTBOUND: &str = "direct";
+pub const DIRECT_NETWORK: &str = "direct";
 
 const FORBIDDEN_HEADER_NAMES: &[&str] = &[
     "accept",
@@ -41,6 +41,10 @@ pub struct HostConfig {
     pub instructions: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_model: Option<ModelRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_network: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub providers: BTreeMap<String, ProviderSettings>,
     pub models: Vec<OpenAiModelSettings>,
     /// Used solely when loading explicit inline values from `host.json`.
     #[doc(hidden)]
@@ -51,7 +55,10 @@ pub struct HostConfig {
     /// Explicit directory-picker roots. Empty exposes no directories.
     #[serde(default)]
     pub workspace_roots: Vec<String>,
-    pub network: NetworkSettings,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub network: BTreeMap<String, NetworkProfile>,
+    #[serde(default, skip_serializing_if = "RemoteSettings::is_default")]
+    pub remote: RemoteSettings,
     pub logging: LogSettings,
 }
 impl Default for HostConfig {
@@ -60,11 +67,14 @@ impl Default for HostConfig {
             name: "MiniCore".into(),
             instructions: String::new(),
             default_model: None,
+            default_network: None,
+            providers: BTreeMap::new(),
             models: Vec::new(),
             inline_model_keys: InlineModelKeys::default(),
             tools: Vec::new(),
             workspace_roots: Vec::new(),
-            network: NetworkSettings::default(),
+            network: BTreeMap::new(),
+            remote: RemoteSettings::default(),
             logging: LogSettings::default(),
         }
     }
@@ -224,8 +234,8 @@ impl HostConfig {
         {
             return Err(invalid("Host name and framework instructions are invalid"));
         }
-        for (name, outbound) in &self.network.network {
-            if name == DIRECT_OUTBOUND {
+        for (name, profile) in &self.network {
+            if name == DIRECT_NETWORK {
                 return Err(invalid("network profile name \"direct\" is reserved"));
             }
             if name.trim().is_empty()
@@ -233,15 +243,44 @@ impl HostConfig {
             {
                 return Err(invalid(format!("network profile name {name:?} is invalid")));
             }
-            outbound.validate(name)?;
+            profile.validate(name)?;
         }
-        if let Some(default_outbound) = &self.network.default_outbound
-            && default_outbound != DIRECT_OUTBOUND
-            && !self.network.network.contains_key(default_outbound)
+        if let Some(default_network) = &self.default_network
+            && default_network != DIRECT_NETWORK
+            && !self.network.contains_key(default_network)
         {
             return Err(invalid(format!(
-                "default_outbound {default_outbound:?} is not defined in network.network"
+                "default_network {default_network:?} is not defined in network"
             )));
+        }
+        for (name, provider) in &self.providers {
+            if name.is_empty() || name.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+                return Err(invalid(format!("provider name {name:?} is invalid")));
+            }
+            if provider.stream.is_some() && provider.api != OpenAiModelApi::Responses {
+                return Err(invalid(format!(
+                    "provider {name}: stream requires the Responses API"
+                )));
+            }
+            if provider.request_timeout_ms == Some(0) {
+                return Err(invalid(format!(
+                    "provider {name} has an invalid request timeout"
+                )));
+            }
+            if let Some(network) = &provider.network
+                && network != DIRECT_NETWORK
+                && !self.network.contains_key(network)
+            {
+                return Err(invalid(format!(
+                    "provider {name} references unknown network profile {network:?}"
+                )));
+            }
+            for header in &provider.headers {
+                header.validate(&self.inline_model_keys)?;
+            }
+            if !provider.api_key_env.is_empty() {
+                environment_name(&provider.api_key_env)?;
+            }
         }
         let mut models = BTreeSet::new();
         for model in &self.models {
@@ -253,11 +292,20 @@ impl HostConfig {
             {
                 return Err(invalid("model configuration is invalid or duplicated"));
             }
-            if let Some(default_effort) = model.default_effort
-                && !model.supported_reasoning.contains(&default_effort)
+            if let Some(provider) = &model.provider
+                && !self.providers.is_empty()
+                && !self.providers.contains_key(provider)
             {
                 return Err(invalid(format!(
-                    "model {} default_effort is not listed in supported reasoning",
+                    "model {} references unknown provider {provider:?}",
+                    model.model
+                )));
+            }
+            if let Some(default_reasoning) = model.default_reasoning
+                && !model.supported_reasoning.contains(&default_reasoning)
+            {
+                return Err(invalid(format!(
+                    "model {} default_reasoning is not listed in supported reasoning",
                     model.model
                 )));
             }
@@ -267,12 +315,12 @@ impl HostConfig {
             if model.stream.is_some() && model.api != OpenAiModelApi::Responses {
                 return Err(invalid("stream requires the Responses API"));
             }
-            if let Some(outbound) = &model.outbound
-                && outbound != DIRECT_OUTBOUND
-                && !self.network.network.contains_key(outbound)
+            if let Some(network) = &model.network
+                && network != DIRECT_NETWORK
+                && !self.network.contains_key(network)
             {
                 return Err(invalid(format!(
-                    "model {} references unknown network profile {outbound:?}",
+                    "model {} references unknown network profile {network:?}",
                     model.model
                 )));
             }
@@ -303,12 +351,12 @@ impl HostConfig {
                 return Err(invalid("workspace roots must be absolute directory paths"));
             }
         }
-        if let Some(source) = &self.network.access_key_env {
+        if let Some(source) = &self.remote.access_key_env {
             environment_name(source)?;
         }
-        if self.network.listen.is_some() && self.network.access_key_env.is_none() {
+        if self.remote.listen.is_some() && self.remote.access_key_env.is_none() {
             return Err(invalid(
-                "network listening requires a configured access key source",
+                "remote listening requires a configured access key source",
             ));
         }
         if let LogOutput::File { path } = &self.logging.output
@@ -321,7 +369,7 @@ impl HostConfig {
 
     pub fn restart_changes(&self, candidate: &Self) -> Vec<RestartField> {
         let mut changes = Vec::new();
-        if self.network.listen != candidate.network.listen {
+        if self.remote.listen != candidate.remote.listen {
             changes.push(RestartField::NetworkListen);
         }
         if self.logging != candidate.logging {
@@ -330,14 +378,64 @@ impl HostConfig {
         changes
     }
 
-    /// Resolves the effective outbound profile name for `model`:
-    /// `model.outbound` > `network.default_outbound` > `"direct"`.
-    pub fn effective_outbound<'a>(&'a self, model: &'a OpenAiModelSettings) -> &'a str {
-        model
-            .outbound
+    /// Resolves the Host-wide default outbound network name (`default_network` > `"direct"`).
+    pub fn effective_default_network(&self) -> &str {
+        self.default_network.as_deref().unwrap_or(DIRECT_NETWORK)
+    }
+
+    /// Resolves the configured default outbound network name for `provider`:
+    /// `provider.network` > `default_network` > `"direct"`.
+    pub fn effective_provider_network<'a>(&'a self, provider: &'a ProviderSettings) -> &'a str {
+        provider
+            .network
             .as_deref()
-            .or(self.network.default_outbound.as_deref())
-            .unwrap_or(DIRECT_OUTBOUND)
+            .unwrap_or_else(|| self.effective_default_network())
+    }
+
+    /// Resolves the configured default outbound network name for `model`:
+    /// `model.network` (inherited from its provider) > `provider.network` > `default_network` > `"direct"`.
+    pub fn effective_network<'a>(&'a self, model: &'a OpenAiModelSettings) -> &'a str {
+        model
+            .network
+            .as_deref()
+            .or_else(|| {
+                model
+                    .provider
+                    .as_deref()
+                    .and_then(|name| self.providers.get(name))
+                    .and_then(|provider| provider.network.as_deref())
+            })
+            .unwrap_or_else(|| self.effective_default_network())
+    }
+
+    /// Projects read-only provider summaries in lexical provider-name order,
+    /// incorporating any runtime network overrides.
+    pub fn provider_descriptions(
+        &self,
+        global_override: Option<&str>,
+        provider_overrides: &BTreeMap<String, String>,
+    ) -> Vec<ProviderDescription> {
+        self.providers
+            .iter()
+            .map(|(name, provider)| {
+                let default_network = self.effective_provider_network(provider).to_owned();
+                let active_network = provider_overrides
+                    .get(name)
+                    .map(String::as_str)
+                    .or(global_override)
+                    .unwrap_or(&default_network)
+                    .to_owned();
+                ProviderDescription {
+                    name: name.clone(),
+                    api: provider.api,
+                    stream: provider.stream,
+                    request_timeout_ms: provider.request_timeout_ms,
+                    default_network,
+                    active_network,
+                    custom_header_count: provider.headers.len(),
+                }
+            })
+            .collect()
     }
 
     /// Reconstructs list-form header strings for file fixture adapters.
@@ -367,36 +465,45 @@ impl HostConfig {
             .collect()
     }
 
-    /// Collects every environment variable name referenced by model keys,
-    /// network access keys, outbound blocks (`proxy`, `no_proxy`, `ca_cert_file`),
-    /// and model custom headers so child tool processes never inherit them.
+    /// Collects every environment variable name referenced by provider/model keys,
+    /// remote access keys, network profiles (`proxy`, `no_proxy`, `ca_cert_file`),
+    /// and provider custom headers so child tool processes never inherit them.
     pub fn credential_environment_names(&self) -> BTreeSet<String> {
         let mut names = BTreeSet::new();
+        let collect_headers = |headers: &[ModelHeaderEntry], out: &mut BTreeSet<String>| {
+            for header in headers {
+                match header {
+                    ModelHeaderEntry::Pair { name, value } => {
+                        if let HeaderStringSource::Env(env) = name {
+                            out.insert(env.clone());
+                        }
+                        if let HeaderValueSource::Env(env) = value {
+                            out.insert(env.clone());
+                        }
+                    }
+                    ModelHeaderEntry::EnvLine { env } => {
+                        out.insert(env.clone());
+                    }
+                }
+            }
+        };
+        for provider in self.providers.values() {
+            if !provider.api_key_env.is_empty() {
+                names.insert(provider.api_key_env.clone());
+            }
+            collect_headers(&provider.headers, &mut names);
+        }
         for model in &self.models {
             if !model.api_key_env.is_empty() {
                 names.insert(model.api_key_env.clone());
             }
-            for header in &model.headers {
-                match header {
-                    ModelHeaderEntry::Pair { name, value } => {
-                        if let HeaderStringSource::Env(env) = name {
-                            names.insert(env.clone());
-                        }
-                        if let HeaderValueSource::Env(env) = value {
-                            names.insert(env.clone());
-                        }
-                    }
-                    ModelHeaderEntry::EnvLine { env } => {
-                        names.insert(env.clone());
-                    }
-                }
-            }
+            collect_headers(&model.headers, &mut names);
         }
-        if let Some(access) = &self.network.access_key_env {
+        if let Some(access) = &self.remote.access_key_env {
             names.insert(access.clone());
         }
-        for outbound in self.network.network.values() {
-            for field in [&outbound.proxy, &outbound.no_proxy, &outbound.ca_cert_file] {
+        for profile in self.network.values() {
+            for field in [&profile.proxy, &profile.no_proxy, &profile.ca_cert_file] {
                 if let Some(raw) = field
                     && let Ok(DollarValue::Env(env)) = parse_dollar_value(raw.trim())
                 {
@@ -540,12 +647,47 @@ pub enum HeaderValueSource {
     Env(String),
 }
 
+/// Sanitized provider declaration stored on `HostConfig`. Never exposes literal secrets.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderSettings {
+    pub baseurl: String,
+    pub api: OpenAiModelApi,
+    pub api_key_env: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<ResponsesStream>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub headers: Vec<ModelHeaderEntry>,
+}
+
+/// Read-only provider summary exposed by `provider.list`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderDescription {
+    pub name: String,
+    pub api: OpenAiModelApi,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<ResponsesStream>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_timeout_ms: Option<u64>,
+    pub default_network: String,
+    pub active_network: String,
+    #[serde(default)]
+    pub custom_header_count: usize,
+}
+
 /// Explicit OpenAI-compatible configuration. Capability values are declarations
 /// from the user's model configuration, not discovered or guessed capabilities.
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OpenAiModelSettings {
     pub model: ModelRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
     pub api: OpenAiModelApi,
     pub endpoint: String,
     pub provider_model: String,
@@ -553,7 +695,7 @@ pub struct OpenAiModelSettings {
     pub context_window: u64,
     pub supported_reasoning: Vec<ReasoningPreference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_effort: Option<ReasoningPreference>,
+    pub default_reasoning: Option<ReasoningPreference>,
     pub supports_tools: bool,
     pub request_timeout_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -561,35 +703,36 @@ pub struct OpenAiModelSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_search: Option<OpenAiWebSearch>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub outbound: Option<String>,
+    pub network: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub headers: Vec<ModelHeaderEntry>,
 }
 impl OpenAiModelSettings {
-    /// Preferred reasoning effort when selecting this model: explicit
-    /// `default_effort`, otherwise `Auto` if supported, otherwise the first
+    /// Preferred reasoning level when selecting this model: explicit
+    /// `default_reasoning`, otherwise `Auto` if supported, otherwise the first
     /// supported reasoning level.
-    pub fn effective_default_effort(&self) -> ReasoningPreference {
-        resolve_default_effort(self.default_effort, &self.supported_reasoning)
+    pub fn effective_default_reasoning(&self) -> ReasoningPreference {
+        resolve_default_reasoning(self.default_reasoning, &self.supported_reasoning)
     }
 }
 impl fmt::Debug for OpenAiModelSettings {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OpenAiModelSettings")
             .field("model", &self.model)
+            .field("provider", &self.provider)
             .field("api", &self.api)
             .field("context_window", &self.context_window)
             .field("supported_reasoning", &self.supported_reasoning)
-            .field("default_effort", &self.default_effort)
+            .field("default_reasoning", &self.default_reasoning)
             .field("supports_tools", &self.supports_tools)
             .finish_non_exhaustive()
     }
 }
 
-/// Named outbound transport profile declared under `network.network`.
+/// Named outbound transport profile declared under top-level `network`.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct OutboundSettings {
+pub struct NetworkProfile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -602,7 +745,7 @@ pub struct OutboundSettings {
     pub connect_timeout_ms: Option<u64>,
 }
 
-impl OutboundSettings {
+impl NetworkProfile {
     fn validate(&self, name: &str) -> Result<(), Fault> {
         if let Some(description) = &self.description
             && description.chars().any(char::is_control)
@@ -656,24 +799,41 @@ impl OutboundSettings {
     }
 }
 
+/// Read-only outbound network profile summary exposed by `network.list`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkDescription {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub is_default: bool,
+    pub is_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_proxy: Option<String>,
+    pub has_ca_cert: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect_timeout_ms: Option<u64>,
+    pub available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<String>,
+}
+
+/// Inbound remote-access listener settings declared under top-level `remote`.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct NetworkSettings {
+pub struct RemoteSettings {
     /// Listener startup value. Reload does not start, replace, or stop listeners.
+    #[serde(default)]
     pub listen: Option<SocketAddr>,
+    #[serde(default)]
     pub access_key_env: Option<String>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        alias = "default_network"
-    )]
-    pub default_outbound: Option<String>,
-    #[serde(
-        default,
-        skip_serializing_if = "BTreeMap::is_empty",
-        alias = "outbounds"
-    )]
-    pub network: BTreeMap<String, OutboundSettings>,
+}
+impl RemoteSettings {
+    pub fn is_default(&self) -> bool {
+        self.listen.is_none() && self.access_key_env.is_none()
+    }
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -708,41 +868,44 @@ pub enum LogOutput {
 #[serde(deny_unknown_fields)]
 pub struct ModelDescription {
     pub model: ModelRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
     pub api: OpenAiModelApi,
     pub context_window: u64,
     pub supported_reasoning: Vec<ReasoningPreference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_effort: Option<ReasoningPreference>,
+    pub default_reasoning: Option<ReasoningPreference>,
     pub supports_tools: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_search: Option<OpenAiWebSearch>,
 }
 impl ModelDescription {
-    /// Preferred reasoning effort when selecting this model: explicit
-    /// `default_effort`, otherwise `Auto` if supported, otherwise the first
+    /// Preferred reasoning level when selecting this model: explicit
+    /// `default_reasoning`, otherwise `Auto` if supported, otherwise the first
     /// supported reasoning level.
-    pub fn effective_default_effort(&self) -> ReasoningPreference {
-        resolve_default_effort(self.default_effort, &self.supported_reasoning)
+    pub fn effective_default_reasoning(&self) -> ReasoningPreference {
+        resolve_default_reasoning(self.default_reasoning, &self.supported_reasoning)
     }
 }
 impl From<&OpenAiModelSettings> for ModelDescription {
     fn from(value: &OpenAiModelSettings) -> Self {
         Self {
             model: value.model.clone(),
+            provider: value.provider.clone(),
             api: value.api,
             context_window: value.context_window,
             supported_reasoning: value.supported_reasoning.clone(),
-            default_effort: value.default_effort,
+            default_reasoning: value.default_reasoning,
             supports_tools: value.supports_tools,
             web_search: value.web_search,
         }
     }
 }
-fn resolve_default_effort(
-    default_effort: Option<ReasoningPreference>,
+fn resolve_default_reasoning(
+    default_reasoning: Option<ReasoningPreference>,
     supported: &[ReasoningPreference],
 ) -> ReasoningPreference {
-    default_effort.unwrap_or_else(|| {
+    default_reasoning.unwrap_or_else(|| {
         if supported.contains(&ReasoningPreference::Auto) {
             ReasoningPreference::Auto
         } else {
@@ -773,18 +936,19 @@ mod tests {
     fn sample_model(name: &str) -> OpenAiModelSettings {
         OpenAiModelSettings {
             model: name.parse().unwrap(),
+            provider: Some("p".into()),
             api: OpenAiModelApi::Responses,
             endpoint: "https://provider.example/v1/responses".into(),
             provider_model: name.into(),
             api_key_env: "TEST_KEY".into(),
             context_window: 128_000,
             supported_reasoning: vec![ReasoningPreference::Auto, ReasoningPreference::High],
-            default_effort: None,
+            default_reasoning: None,
             supports_tools: true,
             request_timeout_ms: None,
             stream: None,
             web_search: None,
-            outbound: None,
+            network: None,
             headers: Vec::new(),
         }
     }
@@ -825,20 +989,19 @@ mod tests {
     }
 
     #[test]
-    fn outbound_validation_reserves_direct_and_collects_env_names() {
+    fn network_validation_reserves_direct_and_collects_env_names() {
         let mut cfg = HostConfig {
             models: vec![sample_model("p/first")],
             ..HostConfig::default()
         };
         cfg.network
-            .network
-            .insert("direct".into(), OutboundSettings::default());
+            .insert("direct".into(), NetworkProfile::default());
         assert!(cfg.validate().is_err());
 
-        cfg.network.network.clear();
-        cfg.network.network.insert(
+        cfg.network.clear();
+        cfg.network.insert(
             "corp".into(),
-            OutboundSettings {
+            NetworkProfile {
                 description: Some("Corporate HTTP proxy".into()),
                 proxy: Some("$CORP_PROXY_URL".into()),
                 no_proxy: Some("$CORP_NO_PROXY".into()),
@@ -846,31 +1009,49 @@ mod tests {
                 connect_timeout_ms: Some(5_000),
             },
         );
-        cfg.network.default_outbound = Some("missing".into());
+        cfg.default_network = Some("missing".into());
         assert!(cfg.validate().is_err());
 
-        cfg.network.default_outbound = Some("corp".into());
-        cfg.models[0].default_effort = Some(ReasoningPreference::Medium);
+        cfg.default_network = Some("corp".into());
+        cfg.models[0].default_reasoning = Some(ReasoningPreference::Medium);
         assert!(
             cfg.validate().is_err(),
-            "default_effort must belong to supported_reasoning"
+            "default_reasoning must belong to supported_reasoning"
         );
-        cfg.models[0].default_effort = Some(ReasoningPreference::High);
-        cfg.models[0].headers = vec![
-            ModelHeaderEntry::Pair {
-                name: HeaderStringSource::Env("DYN_HEADER_KEY".into()),
-                value: HeaderValueSource::Env("DYN_HEADER_VAL".into()),
+        cfg.models[0].default_reasoning = Some(ReasoningPreference::High);
+        cfg.providers.insert(
+            "p".into(),
+            ProviderSettings {
+                baseurl: "https://provider.example/v1".into(),
+                api: OpenAiModelApi::Responses,
+                api_key_env: "TEST_KEY".into(),
+                stream: Some(ResponsesStream::Wss),
+                request_timeout_ms: Some(90_000),
+                network: None,
+                headers: vec![
+                    ModelHeaderEntry::Pair {
+                        name: HeaderStringSource::Env("DYN_HEADER_KEY".into()),
+                        value: HeaderValueSource::Env("DYN_HEADER_VAL".into()),
+                    },
+                    ModelHeaderEntry::EnvLine {
+                        env: "RAW_HEADER_LINE".into(),
+                    },
+                ],
             },
-            ModelHeaderEntry::EnvLine {
-                env: "RAW_HEADER_LINE".into(),
-            },
-        ];
+        );
+        cfg.models[0].headers = cfg.providers["p"].headers.clone();
         assert!(cfg.validate().is_ok());
         assert_eq!(
-            cfg.models[0].effective_default_effort(),
+            cfg.models[0].effective_default_reasoning(),
             ReasoningPreference::High
         );
-        assert_eq!(cfg.effective_outbound(&cfg.models[0]), "corp");
+        assert_eq!(cfg.effective_network(&cfg.models[0]), "corp");
+        let providers = cfg.provider_descriptions(None, &BTreeMap::new());
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0].default_network, "corp");
+        assert_eq!(providers[0].active_network, "corp");
+        assert_eq!(providers[0].custom_header_count, 2);
+        assert_eq!(providers[0].stream, Some(ResponsesStream::Wss));
         assert_eq!(
             cfg.credential_environment_names(),
             BTreeSet::from([

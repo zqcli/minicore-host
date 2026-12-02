@@ -328,7 +328,7 @@ async fn canonical_reload_rejects_before_acceptance_and_never_rebinds_old_author
 async fn canonical_mixed_restart_rejects_every_change_but_unchanged_restart_fields_do_not_block() {
     let prep = preparer(None);
     let mut initial = config("old");
-    initial.network.listen = Some("127.0.0.1:4321".parse().unwrap());
+    initial.remote.listen = Some("127.0.0.1:4321".parse().unwrap());
     initial.logging.level = LogLevel::Debug;
     let host =
         Host::memory_configured(prepared(initial.clone(), "old-key").with_preparer(prep.clone()))
@@ -339,7 +339,7 @@ async fn canonical_mixed_restart_rejects_every_change_but_unchanged_restart_fiel
     let network = host.connect_network("old-key").unwrap();
     let mut mixed = initial.clone();
     mixed.name = "new".into();
-    mixed.network.listen = Some("127.0.0.1:4322".parse().unwrap());
+    mixed.remote.listen = Some("127.0.0.1:4322".parse().unwrap());
     mixed.logging.level = LogLevel::Trace;
     let accepted = host.reload(&caller, request(&host, mixed, 0)).unwrap();
     let receipt = settled_reload(&host, &caller, &accepted.operation_id).await;

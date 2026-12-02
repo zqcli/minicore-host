@@ -28,6 +28,8 @@ pub struct SessionContextData {
     /// The committed configuration for the next Turn, not the active binding.
     pub config_revision: ConfigRevision,
     pub model: ModelRef,
+    #[serde(default)]
+    pub reasoning: ReasoningPreference,
     pub compaction_settings: CompactionSettings,
     pub active_turn: Option<ContextTurnBinding>,
     /// Unbound queue entries only. Bound input is authored by the Session as
@@ -62,6 +64,8 @@ pub struct ContextTurnBinding {
     pub config_revision: ConfigRevision,
     /// Descriptor of that Turn's actual prepared model, not today's Host list.
     pub model: ContextBoundModel,
+    #[serde(default)]
+    pub reasoning: ReasoningPreference,
     /// Captured at Turn admission and unchanged through internal continuations.
     pub compaction_settings: CompactionSettings,
 }
@@ -77,12 +81,14 @@ pub struct ContextBoundModel {
 /// Value-only facts held by the existing active Turn; no extra resource owner.
 pub(crate) struct BoundContextConfiguration {
     pub(crate) compaction_settings: CompactionSettings,
+    pub(crate) reasoning: ReasoningPreference,
     pub(crate) model: ContextBoundModel,
 }
 impl BoundContextConfiguration {
     pub(crate) fn new(config: &SessionConfig, model: &ModelDescriptor) -> Self {
         Self {
             compaction_settings: config.execution.compaction.clone(),
+            reasoning: config.reasoning,
             model: ContextBoundModel {
                 model: model.model_ref.clone(),
                 context_window: model.context_window,

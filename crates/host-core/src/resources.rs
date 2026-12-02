@@ -7,7 +7,7 @@ use minicore_host_runtime::{
     prompt::PromptProvider,
     tools::ToolSpec,
 };
-use std::{future::Future, pin::Pin, sync::Arc};
+use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc};
 
 pub type ResourceFuture<'a> =
     Pin<Box<dyn Future<Output = Result<BoundResources, Fault>> + Send + 'a>>;
@@ -60,6 +60,21 @@ pub trait ResourceResolver: Send + Sync + 'static {
         _output: ToolOutputBinding,
     ) -> ExecutionConfig {
         execution.clone()
+    }
+    /// Reports whether a configured outbound network profile is currently ready
+    /// to serve requests. Resolvers that do not manage outbound transports treat
+    /// profiles as available.
+    fn check_network(&self, _name: &str) -> Result<(), Fault> {
+        Ok(())
+    }
+    /// Updates runtime outbound network overrides (Host-wide and per-provider).
+    /// Existing in-flight Turns keep their already-bound model transports.
+    fn set_network_overrides(
+        &self,
+        _global: Option<String>,
+        _providers: BTreeMap<String, String>,
+    ) -> Result<(), Fault> {
+        Ok(())
     }
 }
 #[derive(Clone)]

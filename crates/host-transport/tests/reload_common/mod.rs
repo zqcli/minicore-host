@@ -56,17 +56,16 @@ pub fn fault(error: CallError) -> Fault {
 }
 pub fn config() -> HostConfig {
     HostConfig {
-        network: NetworkSettings {
+        remote: RemoteSettings {
             listen: None,
             access_key_env: Some(SOURCE_A.into()),
-            ..NetworkSettings::default()
         },
         ..HostConfig::default()
     }
 }
 pub fn credentials(config: &HostConfig) -> HostCredentials {
     let key = config
-        .network
+        .remote
         .access_key_env
         .as_deref()
         .map(|source| match source {

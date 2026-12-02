@@ -1,5 +1,5 @@
 > - **Purpose**: Normative backend, object-ownership, execution, and protocol specification (single source of truth for Host semantics).
-> - **Baseline**: `0.14.7` (design `v4.11.16`) · **Updated**: `2026-12-02`
+> - **Baseline**: `0.14.10` (design `v4.11.16`) · **Updated**: `2026-12-02`
 > - **Update when**: Changing any protocol schema, ownership boundary, Turn/delegation/tree rule, persistence semantics, or acceptance invariant. Keep operational config details in `docs/guide.md`.
 
 **设计基线：v4.11.16｜2026-12-02。** Host 管理自身与直属对象，其他 Host 的连接与调用归工具。对象按直接归属标识，会话内操作复用已有 Session 调用上下文；普通消息正文仅为 text。异步委派采用 DSH 模式：启动工具返回受理事实后结束，子 Session 独立执行，最终结果作为新消息通知原直接父方。SessionController 通过可复用的 `InputLanes` 抽象分别持有独立的 User 队列（`next_step` / `next_turn`）与 Agent 队列（`agent_next_step` / `agent_next_turn`），由既有任务唯一驱动完整 Turn，并保持人工优先消费顺序；同 workspace 的内部 Runtime 提供模型调用和工具执行原语。`MessageSource::Agent` 由 Host 权威补齐 `member`、`agent_name`、`role`、`relation` 与 `message_kind`，Agent 来源的 `Input context` 额外附带 `mode` 与 `received_at`。`AgentSummary` 与 `SessionSummary` 暴露 `role` 与双通道排队计数。模型响应结束、Turn 结束和子执行结束分别表达。核心流程保留明确的状态、交接与竞争边界；辅助接口首版提供实际对接所需的基本功能。回执、事件、状态、读取、持久记录、执行交接、配置、错误与交互共用已有身份和类型定义，各自表达对应事实。
@@ -1547,11 +1547,14 @@ input.remove 用 SessionRef 与 MessageId 定位，按需携带 Controller 前�
 
 turn.cancel 先核对指定执行，仅成功认领取消时才执行附带的队列清除；已认领正常结束或其他终态时，不得清除等待下一轮的输入。默认仅清除该认领边界之前已排队的输入，keep_inbox=true 明确保留；指定 Turn 已在 cancelling、finalizing 或 finished 时，不再执行该次取消附带的队列清除。Agent.stop 等承诺保留队列的操作复用取消入口时，须明确使用保留选项。turn.wait 只等待该 Turn 的终态或结果引用，不表示整个独立委派范围完成，也不保证 memory 数据已接手。必要结果由范围所有者提前接收；模型侧 wait 等待下一步输入，与查询某个 Turn 结束分别表达。等待超时不自动取消执行。
 
-## 数据与运行交互 21 项
+## 数据与运行交互 24 项
 
 | 接口 | 类型 | 职责 |
 | --- | --- | --- |
+| provider.list | Q | 查询用户已配置的提供商只读描述（协议、流模式、超时、默认/当前出口网络与脱敏自定义 Header 数量） |
 | model.list | Q | 查询用户已配置、当前 Host 可提供的模型选项与必要描述 |
+| network.list | Q | 查询内置 `direct` 与用户已配置的命名出口网络配置及当前可用性（脱敏，不含凭据或宿主机绝对路径） |
+| network.select | C | 切换运行时出口网络覆盖（可指定提供商或 Host 级覆盖，传 `null` 恢复配置默认），不写入 Session 配置 |
 | tool.list | Q | 查询现有已注册工具，必要时按 Agent／Session 的配置查看启用集合 |
 | usage.query | Q | 查询跨会话及按根会话/单会话（`root_session`/`session`）筛选的 Token、消息、按工具统计、速率、模型、Key 环境变量配置与按天/按小时活跃用量统计（schema v2 增量索引 + 临时内存子任务账本，绝不暴露密钥明文） |
 | session.history.read | Q | 按范围读取活动或已保存历史 |

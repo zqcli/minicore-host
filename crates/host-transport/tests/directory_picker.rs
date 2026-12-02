@@ -3,7 +3,7 @@ mod common;
 mod os_pipe;
 mod wss_common;
 
-use minicore_host_core::{Host, HostConfig, NetworkSettings, PreparedHostConfiguration};
+use minicore_host_core::{Host, HostConfig, PreparedHostConfiguration, RemoteSettings};
 use minicore_host_protocol::*;
 use minicore_host_resources::{HostCredentials, HostResourceBuilder};
 use minicore_host_transport::HostClient;
@@ -22,10 +22,9 @@ async fn host(root: &Path) -> Arc<Host> {
         .prepare_with_credentials(
             HostConfig {
                 workspace_roots: vec![root.to_str().unwrap().into()],
-                network: NetworkSettings {
+                remote: RemoteSettings {
                     listen: None,
                     access_key_env: Some("DIRECTORY_PICKER_TEST_KEY".into()),
-                    ..NetworkSettings::default()
                 },
                 ..Default::default()
             },
@@ -188,10 +187,9 @@ async fn file_picker_uses_session_workspace_and_configured_roots_across_transpor
                     } else {
                         vec![]
                     },
-                    network: NetworkSettings {
+                    remote: RemoteSettings {
                         listen: None,
                         access_key_env: Some("DIRECTORY_PICKER_TEST_KEY".into()),
-                        ..NetworkSettings::default()
                     },
                     ..Default::default()
                 },

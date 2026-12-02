@@ -6,7 +6,7 @@ use crate::{
     workspaces::WorkspaceBindings,
 };
 use minicore_host_core::{
-    DIRECT_OUTBOUND, DollarValue, HeaderStringSource, HeaderValueSource, HostConfig,
+    DIRECT_NETWORK, DollarValue, HeaderStringSource, HeaderValueSource, HostConfig,
     HostConfigurationFuture, HostConfigurationPreparer, ModelHeaderEntry, OpenAiModelApi,
     OpenAiModelSettings, OpenAiWebSearch, PreparedHostConfiguration, parse_dollar_value,
 };
@@ -66,12 +66,12 @@ impl HostResourceBuilder {
             );
         }
         let network_access_key = config
-            .network
+            .remote
             .access_key_env
             .as_ref()
             .map(|name| {
                 std::env::var(name)
-                    .map_err(|_| invalid("configured network access key is unavailable"))
+                    .map_err(|_| invalid("configured remote access key is unavailable"))
             })
             .transpose()?;
         self.prepare_with_credentials(
@@ -109,10 +109,11 @@ impl HostResourceBuilder {
             }
             let mut outbounds: BTreeMap<String, Result<OutboundTransport, Fault>> = BTreeMap::new();
             outbounds.insert(
-                DIRECT_OUTBOUND.to_owned(),
-                Ok(prepare_outbound(&config, DIRECT_OUTBOUND)?),
+                DIRECT_NETWORK.to_owned(),
+                Ok(prepare_outbound(&config, DIRECT_NETWORK)?),
             );
             let mut models = BTreeMap::new();
+            let mut model_providers = BTreeMap::new();
             let mut default_outbounds = BTreeMap::new();
             for settings in &config.models {
                 let descriptor = ModelDescriptor::new(
@@ -137,7 +138,7 @@ impl HostResourceBuilder {
                     .ok_or_else(|| {
                         invalid(format!("model {} credential is missing", settings.model))
                     })?;
-                let outbound_name = config.effective_outbound(settings);
+                let outbound_name = config.effective_network(settings);
                 let outbound = match outbounds.get(outbound_name) {
                     Some(Ok(transport)) => transport.clone(),
                     Some(Err(fault)) => return Err(fault.clone()),
@@ -182,6 +183,7 @@ impl HostResourceBuilder {
                     }
                 }
                 .map_err(|error| invalid(format!("model {}: {error}", settings.model)))?;
+                model_providers.insert(settings.model.clone(), settings.provider.clone());
                 default_outbounds.insert(settings.model.clone(), outbound_name.to_owned());
                 models.insert(settings.model.clone(), model);
             }
@@ -190,14 +192,14 @@ impl HostResourceBuilder {
                     "credentials include an unconfigured model reference",
                 ));
             }
-            // Prepare any additional declared network profiles so Sessions can
-            // switch to them dynamically via SessionConfig.network without reload.
-            // Unreferenced profiles whose optional env vars are unset keep their
-            // preparation error until explicitly selected.
-            for name in config.network.network.keys() {
+            // Prepare all declared network profiles so runtime `network.select`
+            // can switch providers or Host traffic without reloading config.
+            // Unreferenced profiles with unset optional env vars retain their
+            // preparation error for `network.list` and reject selection cleanly.
+            for name in config.network.keys() {
                 if !outbounds.contains_key(name) {
                     let result = prepare_outbound(&config, name);
-                    if config.network.default_outbound.as_deref() == Some(name.as_str()) {
+                    if config.default_network.as_deref() == Some(name.as_str()) {
                         let transport = result?;
                         outbounds.insert(name.clone(), Ok(transport));
                     } else {
@@ -209,8 +211,10 @@ impl HostResourceBuilder {
             let resources = Arc::new(ProductionResources {
                 workspaces,
                 models,
+                model_providers,
                 default_outbounds,
                 outbounds,
+                network_overrides: std::sync::Mutex::new(Default::default()),
                 model_variants: std::sync::Mutex::new(BTreeMap::new()),
                 tools,
                 enabled: config.tools.iter().map(|tool| tool.name.clone()).collect(),
@@ -225,13 +229,13 @@ impl HostResourceBuilder {
 }
 
 fn prepare_outbound(config: &HostConfig, name: &str) -> Result<OutboundTransport, Fault> {
-    if name == DIRECT_OUTBOUND {
+    if name == DIRECT_NETWORK {
         return OutboundTransport::direct()
-            .map_err(|err| invalid(format!("outbound {DIRECT_OUTBOUND}: {err}")));
+            .map_err(|err| invalid(format!("network {DIRECT_NETWORK}: {err}")));
     }
-    let settings = config.network.network.get(name).ok_or_else(|| {
+    let settings = config.network.get(name).ok_or_else(|| {
         invalid(format!(
-            "network profile {name:?} is not defined in network.network"
+            "network profile {name:?} is not defined in network"
         ))
     })?;
 

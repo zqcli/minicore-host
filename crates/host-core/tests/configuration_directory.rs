@@ -94,7 +94,7 @@ impl HostConfigurationPreparer for FixturePreparer {
                 gate.release.acquire().await.unwrap().forget();
             }
             let key = config
-                .network
+                .remote
                 .access_key_env
                 .as_ref()
                 .map(|name| format!("fixture-key-{name}"));
@@ -696,10 +696,9 @@ async fn real_agent_save_failure_reports_partial_host_and_sibling_commits() {
 async fn key_rotation_does_not_cancel_new_configured_agent_creation() {
     let fixture = Fixture::new();
     fixture.host(&HostConfig {
-        network: NetworkSettings {
+        remote: RemoteSettings {
             access_key_env: Some("OLD".into()),
             listen: None,
-            ..NetworkSettings::default()
         },
         ..HostConfig::default()
     });
@@ -713,10 +712,9 @@ async fn key_rotation_does_not_cancel_new_configured_agent_creation() {
         "new instructions",
     );
     fixture.host(&HostConfig {
-        network: NetworkSettings {
+        remote: RemoteSettings {
             access_key_env: Some("NEW".into()),
             listen: None,
-            ..NetworkSettings::default()
         },
         ..HostConfig::default()
     });
@@ -1085,7 +1083,7 @@ async fn stale_session_model_falls_back_to_default_on_reopen_while_valid_and_clo
                 "models": model_entries,
                 "tools": [],
                 "workspace_roots": [],
-                "network": { "listen": null, "access_key_env": null },
+                "remote": { "listen": null, "access_key_env": null },
                 "logging": { "level": "info", "output": { "kind": "stderr" } }
             });
             if let Some(dm) = default_model {

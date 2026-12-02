@@ -24,31 +24,31 @@ fn config(models: &[&str], network: Option<&str>) -> HostConfig {
             .map(|(index, name)| OpenAiModelSettings {
                 api: OpenAiModelApi::ChatCompletions,
                 model: format!("custom/provider/model{index}").parse().unwrap(),
+                provider: None,
                 endpoint: "http://127.0.0.1:1/v1/chat/completions".into(),
                 provider_model: "test-model".into(),
                 api_key_env: (*name).into(),
                 context_window: 1_000,
                 supported_reasoning: vec![ReasoningPreference::Auto],
-                default_effort: None,
+                default_reasoning: None,
                 supports_tools: true,
                 request_timeout_ms: None,
                 stream: None,
                 web_search: None,
-                outbound: None,
+                network: None,
                 headers: Vec::new(),
             })
             .collect(),
-        network: NetworkSettings {
+        remote: RemoteSettings {
             listen: None,
             access_key_env: network.map(str::to_owned),
-            ..NetworkSettings::default()
         },
         ..HostConfig::default()
     }
 }
 fn prepared(config: HostConfig) -> PreparedHostConfiguration {
     let key = config
-        .network
+        .remote
         .access_key_env
         .as_ref()
         .map(|_| "synthetic-network-key".into());
@@ -98,7 +98,7 @@ async fn published_names_are_cumulative_deduplicated_and_host_local() {
         host.config_get(&connection.caller())
             .unwrap()
             .config
-            .network
+            .remote
             .access_key_env
             .is_none()
     );

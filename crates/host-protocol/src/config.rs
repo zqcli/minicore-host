@@ -195,8 +195,6 @@ validated_dto!(SessionDefaults, SessionDefaultsWire, "SessionDefaultsWire" {
     reasoning: ReasoningPreference,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     web_search: Option<WebSearchMode>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    network: Option<String>,
     tools: Vec<ToolBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     workspace: Option<WorkspaceRef>,
@@ -212,7 +210,6 @@ impl Default for SessionDefaults {
                 .expect("literal has valid Runtime grammar"),
             reasoning: ReasoningPreference::Auto,
             web_search: None,
-            network: None,
             tools: Vec::new(),
             workspace: None,
             execution: ExecutionSettings::default(),
@@ -221,19 +218,13 @@ impl Default for SessionDefaults {
 }
 impl SessionDefaults {
     pub fn validate(&self) -> Result<(), ValidationError> {
-        validate_session_fields(
-            &self.execution,
-            &self.tools,
-            self.workspace.as_ref(),
-            self.network.as_deref(),
-        )
+        validate_session_fields(&self.execution, &self.tools, self.workspace.as_ref())
     }
 }
 fn validate_session_fields(
     execution: &ExecutionSettings,
     tools: &[ToolBinding],
     workspace: Option<&WorkspaceRef>,
-    network: Option<&str>,
 ) -> Result<(), ValidationError> {
     execution.validate()?;
     let mut names = BTreeSet::new();
@@ -245,16 +236,6 @@ fn validate_session_fields(
     }
     if let Some(workspace) = workspace {
         workspace.validate()?;
-    }
-    if let Some(network) = network
-        && (network.trim().is_empty()
-            || network
-                .chars()
-                .any(|ch| ch.is_whitespace() || ch.is_control()))
-    {
-        return Err(invalid(
-            "network profile must be nonblank and contain no whitespace or control characters",
-        ));
     }
     Ok(())
 }
@@ -297,8 +278,6 @@ validated_dto!(SessionConfig, SessionConfigWire, "SessionConfigWire" {
     reasoning: ReasoningPreference,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     web_search: Option<WebSearchMode>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    network: Option<String>,
     tools: Vec<ToolBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     workspace: Option<WorkspaceRef>,
@@ -313,12 +292,7 @@ impl Default for SessionConfig {
 impl SessionConfig {
     pub fn validate(&self) -> Result<(), ValidationError> {
         self.role.validate()?;
-        validate_session_fields(
-            &self.execution,
-            &self.tools,
-            self.workspace.as_ref(),
-            self.network.as_deref(),
-        )
+        validate_session_fields(&self.execution, &self.tools, self.workspace.as_ref())
     }
     pub fn from_agent(
         agent: &AgentConfig,
@@ -332,7 +306,6 @@ impl SessionConfig {
             model: defaults.model.clone(),
             reasoning: defaults.reasoning,
             web_search: defaults.web_search,
-            network: defaults.network.clone(),
             tools: defaults.tools.clone(),
             workspace: defaults.workspace.clone(),
             execution: defaults.execution.clone(),
@@ -355,11 +328,6 @@ impl SessionConfig {
         }
         if let Some(value) = patch.web_search {
             candidate.web_search = Some(value);
-        }
-        match &patch.network {
-            NullablePatch::Unchanged => {}
-            NullablePatch::Set(value) => candidate.network = Some(value.clone()),
-            NullablePatch::Clear => candidate.network = None,
         }
         if let Some(value) = &patch.tools {
             candidate.tools = value.clone();
@@ -470,8 +438,6 @@ pub struct SessionConfigPatch {
         deserialize_with = "present"
     )]
     pub web_search: Option<WebSearchMode>,
-    #[serde(default, skip_serializing_if = "NullablePatch::is_unchanged")]
-    pub network: NullablePatch<String>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -494,7 +460,6 @@ impl SessionConfigPatch {
             && self.model.is_none()
             && self.reasoning.is_none()
             && self.web_search.is_none()
-            && self.network.is_unchanged()
             && self.tools.is_none()
             && self.workspace.is_unchanged()
             && self.execution.is_none()

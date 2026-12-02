@@ -75,26 +75,27 @@ fn config(endpoint: &str) -> HostConfig {
         models: vec![OpenAiModelSettings {
             api: minicore_host_core::OpenAiModelApi::ChatCompletions,
             model: "custom/provider/chat".parse().unwrap(),
+            provider: None,
             endpoint: endpoint.into(),
             provider_model: "provider-A".into(),
             api_key_env: "TASK023_MODEL_KEY".into(),
             context_window: 128_000,
             supported_reasoning: vec![ReasoningPreference::Auto],
-            default_effort: None,
+            default_reasoning: None,
             supports_tools: true,
             request_timeout_ms: None,
             stream: None,
             web_search: None,
-            outbound: None,
+            network: None,
             headers: Vec::new(),
         }],
         tools: vec![],
-        network: NetworkSettings {
+        remote: RemoteSettings {
             listen: None,
             access_key_env: Some("TASK023_HOST_KEY".into()),
-            ..NetworkSettings::default()
         },
         logging: LogSettings::default(),
+        ..HostConfig::default()
     }
 }
 fn keys(config: &HostConfig, key: &str) -> HostCredentials {
@@ -109,7 +110,7 @@ fn keys(config: &HostConfig, key: &str) -> HostCredentials {
                 )
             })
             .collect(),
-        network_access_key: config.network.access_key_env.as_ref().map(|_| key.into()),
+        network_access_key: config.remote.access_key_env.as_ref().map(|_| key.into()),
     }
 }
 async fn prepare(

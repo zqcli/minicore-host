@@ -86,7 +86,10 @@ methods! {
     TurnCancel, "turn.cancel", Command, Operate;
     TurnResult, "turn.result", Query, Read;
     TurnOutputRead, "turn.output.read", Query, Read;
+    ProviderList, "provider.list", Query, Read;
     ModelList, "model.list", Query, Read;
+    NetworkList, "network.list", Query, Read;
+    NetworkSelect, "network.select", Command, Operate;
     ToolList, "tool.list", Query, Read;
     UsageQuery, "usage.query", Query, Read;
     SessionHistoryRead, "session.history.read", Query, Read;

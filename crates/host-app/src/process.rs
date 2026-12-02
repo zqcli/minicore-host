@@ -31,7 +31,7 @@ pub async fn run(
                 .await
                 .map_err(|_| "diagnostic initialization worker failed")??,
             );
-            network = transport::prepare(&options, &config.network).await?;
+            network = transport::prepare(&options, &config.remote).await?;
             Ok::<_, &'static str>(())
         }
         .await;

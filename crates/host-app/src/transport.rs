@@ -1,5 +1,5 @@
 use crate::cli::Options;
-use minicore_host_core::NetworkSettings;
+use minicore_host_core::RemoteSettings;
 use minicore_host_transport::{load_tls_server_config, tls};
 use std::sync::Arc;
 use tokio::net::TcpListener;
@@ -8,14 +8,14 @@ pub type Network = (TcpListener, Arc<tls::ServerConfig>);
 
 pub async fn prepare(
     options: &Options,
-    network: &NetworkSettings,
+    remote: &RemoteSettings,
 ) -> Result<Option<Network>, &'static str> {
-    let Some(address) = network.listen else {
+    let Some(address) = remote.listen else {
         if options.tls.is_some() {
-            return Err("TLS files require a configured network listener");
+            return Err("TLS files require a configured remote listener");
         }
         if !options.stdio {
-            return Err("enable --stdio or configure a network listener");
+            return Err("enable --stdio or configure a remote listener");
         }
         return Ok(None);
     };

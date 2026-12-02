@@ -8,12 +8,15 @@ All notable changes to `minicore-host` are documented in this file.
 
 ## 0.14.10 — 2026-12-02
 
-- **Per-Model `default_effort` Configuration**:
-  - `host.json` `models[].default_effort`, `OpenAiModelSettings.default_effort`, and `ModelDescription.default_effort` allow each configured model to declare its preferred default `ReasoningPreference` (validated against `reasoning` / `supported_reasoning`), with `effective_default_effort()` resolving explicit `default_effort`, else `auto` when supported, else the first supported level.
-  - Automatic missing-model reconciliation respects `fallback.default_effort` when migrating open Sessions onto a fallback model.
-- **Named Outbound Profiles (`network.network` + `description`) & Per-Session Network Switching**:
-  - Renamed the outbound profile map key under `host.json` `network` from `outbounds` to `network` (accepting legacy `outbounds`, `default_network`, and `providers.<key>.network` aliases for backward compatibility) and added optional `description` on each profile for frontend display.
-  - Added `SessionDefaults.network`, `SessionConfig.network`, and `SessionConfigPatch.network` (`NullablePatch<String>`) with dynamic cached `OutboundTransport` switching (`OpenAiChatModel::with_outbound` / `OpenAiResponsesModel::with_outbound`) across Turns, context compaction, and delegated subagents, including explicit `"direct"` overrides without editing `host.json` or restarting Host.
+- **Per-Model `default_reasoning` Configuration**:
+  - Added `host.json` `models[].default_reasoning`, `OpenAiModelSettings.default_reasoning`, and `ModelDescription.default_reasoning` (validated against `reasoning` / `supported_reasoning`), with `effective_default_reasoning()` resolving explicit `default_reasoning`, else `auto` when supported, else the first supported level.
+  - Automatic missing-model reconciliation respects `fallback.default_reasoning` when migrating open Sessions onto a fallback model.
+- **Canonical Top-Level `network` / `default_network` / `remote` & Provider-Scoped `headers` / `network`**:
+  - Split `host.json` cleanly into top-level `network` (flat map of named `NetworkProfile` entries with optional `description`), `default_network`, and `remote` (`listen`, `access_key_env`), matching `/network` and `/remote`.
+  - Scoped custom `headers` and outbound `network` strictly to `providers.<key>` (removing `models[].headers` and Session-level `network`), preserving sanitized `HostConfig.providers` for multi-provider deployments where concurrent Sessions on different providers use independent outbound transports simultaneously.
+- **New Read-Only Catalog & Runtime Switching Interfaces (`provider.list`, `network.list`, `network.select`) & DTO Enrichments**:
+  - Added `provider.list` (`ProviderDescription`: `name`, `api`, `stream`, `request_timeout_ms`, `default_network`, `active_network`, `custom_header_count`), `network.list` (`NetworkDescription`: sanitized profile summary with live `available` / `unavailable_reason`), and `network.select` (runtime provider-scoped or Host-wide outbound override across Turns, compaction, and subagents, without mutating Session configs or restarting Host).
+  - Enriched `ModelDescription` with `provider`, `HostResourceSummary` with `providers` / `networks` / `default_model` / `default_network` / `active_network`, and `SessionContextData` / `ContextTurnBinding` with `reasoning` (keeping Session DTOs free of provider-specific `network` and adapter-specific `web_search`).
 
 ## 0.14.9 — 2026-12-02
 

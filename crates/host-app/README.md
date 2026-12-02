@@ -84,8 +84,8 @@ startup failure, help, panic and shutdown. `--help` writes only to stderr.
 
 ## WSS and client ownership
 
-Set `network.listen` to the desired socket address and
-`network.access_key_env` to the access key's environment variable name. Supply
+Set `remote.listen` to the desired socket address and
+`remote.access_key_env` to the access key's environment variable name. Supply
 both `--tls-cert /path/chain.pem` and `--tls-key /path/key.pem`. The certificate
 chain and matching private key are process inputs; there is no plaintext WS,
 anonymous fallback, self-signed certificate generation or disabled TLS validation.

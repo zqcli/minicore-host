@@ -68,26 +68,23 @@ pub(crate) fn config(endpoint: &str) -> HostConfig {
         models: vec![OpenAiModelSettings {
             api: minicore_host_core::OpenAiModelApi::ChatCompletions,
             model: "custom/provider/chat".parse().unwrap(),
+            provider: None,
             endpoint: endpoint.into(),
             provider_model: "provider-A".into(),
             api_key_env: "TASK042_MODEL_KEY".into(),
             context_window: 128_000,
             supported_reasoning: vec![ReasoningPreference::Auto],
-            default_effort: None,
+            default_reasoning: None,
             supports_tools: true,
             request_timeout_ms: None,
             stream: None,
             web_search: None,
-            outbound: None,
+            network: None,
             headers: Vec::new(),
         }],
         tools: selection(&["read", "write", "edit", "bash"]),
-        network: NetworkSettings {
-            listen: None,
-            access_key_env: None,
-            ..NetworkSettings::default()
-        },
         logging: LogSettings::default(),
+        ..HostConfig::default()
     }
 }
 pub(crate) fn keys(config: &HostConfig) -> HostCredentials {

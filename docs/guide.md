@@ -109,7 +109,8 @@ one provider while keeping unique MiniCore selection `name` aliases:
     }
   ],
   "tools": [],
-  "network": {"listen": null, "access_key_env": null},
+  "network": {},
+  "remote": {"listen": null, "access_key_env": null},
   "logging": {"level": "info", "output": {"kind": "stderr"}}
 }
 ```
@@ -117,18 +118,19 @@ one provider while keeping unique MiniCore selection `name` aliases:
 | Field | Use |
 | --- | --- |
 | `default_model` | Optional fallback model alias; must match a `models[].name` entry. |
+| `default_network` | Optional Host-wide default outbound network name (`"direct"` or a key in `network`); defaults to `"direct"`. |
 | `providers.<key>.baseurl` | Upstream API root including prefixes like `/v1` (no method suffix). HTTPS, or HTTP on numeric loopback only. |
 | `providers.<key>.api` | `chat_completions` or `responses`. Host appends `/chat/completions` or `/responses`. |
 | `providers.<key>.api_key` | Literal key or `$ENV_VAR` (preferred). `${VAR}` and shell interpolation are not supported. |
 | `providers.<key>.stream` | Optional Responses-only transport: `sse` (default) or `wss` (falls back to SSE only on pre-start rejection). |
 | `providers.<key>.request_timeout_ms` | Optional positive timeout in ms shared by models on this provider. |
-| `providers.<key>.outbound` | Optional outbound profile name (`"direct"` or a key in `network.network`; alias `network`); overrides `network.default_outbound`. |
-| `providers.<key>.headers` | Optional custom HTTP/WSS headers (object map or string list; supports `$ENV_VAR`). |
+| `providers.<key>.network` | Optional outbound network name (`"direct"` or a key in `network`); overrides `default_network` for all models of this provider. |
+| `providers.<key>.headers` | Optional provider-level custom HTTP/WSS headers (object map or string list; supports `$ENV_VAR`). |
 | `models[].name` / `provider` / `model` | Unique MiniCore alias, provider key, and upstream model ID. |
 | `models[].context_window` / `reasoning` / `supports_tools` | Declared context window, supported reasoning preferences and tool capability. |
-| `models[].default_effort` | Optional default `ReasoningPreference` applied when selecting this model (must appear in `reasoning`). |
+| `models[].default_reasoning` | Optional default `ReasoningPreference` applied when selecting this model (must appear in `reasoning`). |
 | `models[].web_search` | Optional Responses hosted search default: `live` or `cached` (omit for off). |
-| `models[].headers` | Optional per-model custom headers merged after `providers.<key>.headers` (same name overwrites case-insensitively; new name appends). |
+| `remote.listen` / `remote.access_key_env` | Optional inbound WSS listener socket address and access-key environment variable name. |
 
 Startup and reload fail if a configured model's credential is missing or
 invalid. Secret bytes are never returned by RPC or written to data records or
@@ -142,20 +144,21 @@ compaction, and hosted `web_search`) trusts the OS system root certificate store
 merged with bundled `webpki-roots`, and ignores ambient `HTTP_PROXY` /
 `HTTPS_PROXY` / `ALL_PROXY` environment variables unless explicitly referenced.
 
-Define named outbound blocks under `network.network` (legacy alias `network.outbounds`
-remains accepted on load) and select them globally via `network.default_outbound`
-(alias `default_network`), per provider via `providers.<key>.outbound` (alias `network`),
-or dynamically per Session via `SessionConfig.network` (`"direct"` is a built-in reserved
-profile that always connects directly):
+Define named outbound profiles under top-level `network` and select them globally
+via `default_network`, per provider via `providers.<key>.network`, or dynamically
+at runtime via `network.select` (`"direct"` is a built-in reserved profile that
+always connects directly; concurrent Sessions using different providers keep
+independent outbound networks simultaneously):
 
 ```json
 {
+  "default_network": "direct",
   "providers": {
     "openai": {
       "baseurl": "https://api.openai.com/v1",
       "api": "responses",
       "api_key": "$OPENAI_API_KEY",
-      "outbound": "edge_socks",
+      "network": "edge_socks",
       "headers": {
         "User-Agent": "MiniCore-Client/1.0",
         "CF-Access-Client-Id": "$CF_ACCESS_ID",
@@ -166,7 +169,7 @@ profile that always connects directly):
       "baseurl": "https://llm.corp.internal/v1",
       "api": "chat_completions",
       "api_key": "$CORP_LLM_KEY",
-      "outbound": "corp_proxy",
+      "network": "corp_proxy",
       "headers": [
         "X-Team: platform",
         "$CORP_DYNAMIC_HEADER_LINE"
@@ -174,23 +177,22 @@ profile that always connects directly):
     }
   },
   "network": {
-    "listen": null,
-    "access_key_env": null,
-    "default_outbound": "direct",
-    "network": {
-      "edge_socks": {
-        "description": "Edge SOCKS5 proxy",
-        "proxy": "$MINICORE_SOCKS_PROXY",
-        "no_proxy": "127.0.0.1,::1,localhost"
-      },
-      "corp_proxy": {
-        "description": "Corporate HTTP gateway",
-        "proxy": "http://127.0.0.1:8080",
-        "no_proxy": "$CORP_NO_PROXY",
-        "ca_cert_file": "$CORP_CA_BUNDLE",
-        "connect_timeout_ms": 10000
-      }
+    "edge_socks": {
+      "description": "Edge SOCKS5 proxy",
+      "proxy": "$MINICORE_SOCKS_PROXY",
+      "no_proxy": "127.0.0.1,::1,localhost"
+    },
+    "corp_proxy": {
+      "description": "Corporate HTTP gateway",
+      "proxy": "http://127.0.0.1:8080",
+      "no_proxy": "$CORP_NO_PROXY",
+      "ca_cert_file": "$CORP_CA_BUNDLE",
+      "connect_timeout_ms": 10000
     }
+  },
+  "remote": {
+    "listen": null,
+    "access_key_env": null
   }
 }
 ```
@@ -201,24 +203,23 @@ profile that always connects directly):
   DNS), with optional `user:pass@host:port` credentials. `proxy`, `no_proxy` and
   `ca_cert_file` accept literal strings or `$ENV_VAR` (`$$` escapes a leading
   literal `$`).
-- **Header forms & merge order**: `headers` accepts either `{ "Key": "Value" }`
-  (both key and value may use `$ENV_VAR`) or `[ "Key: Value", "$RAW_LINE_ENV" ]`
-  (where `$RAW_LINE_ENV` resolves to `"Name: Value"`). `models[].headers` merges
-  after `providers.<key>.headers`: matching header names overwrite
-  case-insensitively and distinct names append. Overriding `User-Agent` is
-  allowed; overriding framing/auth headers (`Authorization`, `Host`, `Accept`,
-  `Content-Type`, `Content-Length`, WebSocket handshake headers) is rejected.
+- **Provider-level `headers`**: `providers.<key>.headers` accepts either
+  `{ "Key": "Value" }` (both key and value may use `$ENV_VAR`) or
+  `[ "Key: Value", "$RAW_LINE_ENV" ]` (where `$RAW_LINE_ENV` resolves to
+  `"Name: Value"`). Overriding `User-Agent` is allowed; overriding framing/auth
+  headers (`Authorization`, `Host`, `Accept`, `Content-Type`, `Content-Length`,
+  WebSocket handshake headers) is rejected.
 - **Tool & subagent isolation**: Local tools (`bash`, `read`, `write`, `edit`)
-  never use `network.network`, and every `$ENV_VAR` referenced in `api_key`,
-  `network.network` and `headers` is stripped from `bash` child environments.
-  Delegated `agent` subagent Sessions inherit an explicit parent Session
-  `network` override (unless overridden) and otherwise follow their resolved
-  model provider's `outbound` and `headers` automatically.
-- **Live reload & runtime switch**: Updating `network.network`,
-  `default_outbound`, `outbound` or `headers` applies via `host.reload`
-  (`/reload`) without restarting Host; Sessions may also switch between
-  `"direct"` and declared `network.network` profiles at runtime via
-  `session.update` (`SessionConfigPatch.network`).
+  never use outbound `network` profiles, and every `$ENV_VAR` referenced in
+  `api_key`, `network` and `headers` is stripped from `bash` child environments.
+  Delegated `agent` subagent Sessions automatically follow their resolved
+  model provider's active network and headers.
+- **Live reload & runtime switch**: Updating `network`, `default_network`,
+  `providers.<key>.network` or `headers` applies via `host.reload` (`/reload`)
+  without restarting Host; operators may also switch a provider (or Host-wide
+  default) between `"direct"` and declared `network` profiles at runtime via
+  `network.select` (precedence: provider runtime override > Host runtime override
+  > `providers.<key>.network` > `default_network` > `"direct"`).
 
 ### Migrating from a flat model list (pre-0.12.18)
 

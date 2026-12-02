@@ -30,23 +30,24 @@ pub fn config(endpoint: Option<String>, network: bool) -> HostConfig {
         config.models.push(OpenAiModelSettings {
             api: minicore_host_core::OpenAiModelApi::ChatCompletions,
             model: MODEL.parse().unwrap(),
+            provider: None,
             endpoint,
             provider_model: "local-http-fixture".into(),
             api_key_env: "MINICORE_APP_MODEL_KEY".into(),
             context_window: 128_000,
             supported_reasoning: vec![ReasoningPreference::Auto],
-            default_effort: None,
+            default_reasoning: None,
             supports_tools: true,
             request_timeout_ms: Some(20_000),
             stream: None,
             web_search: None,
-            outbound: None,
+            network: None,
             headers: Vec::new(),
         });
     }
     if network {
-        config.network.listen = Some("127.0.0.1:0".parse().unwrap());
-        config.network.access_key_env = Some("MINICORE_APP_HOST_KEY".into());
+        config.remote.listen = Some("127.0.0.1:0".parse().unwrap());
+        config.remote.access_key_env = Some("MINICORE_APP_HOST_KEY".into());
     }
     config
 }

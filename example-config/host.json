@@ -23,7 +23,8 @@
   ],
   "tools": [],
   "workspace_roots": [],
-  "network": {
+  "network": {},
+  "remote": {
     "listen": null,
     "access_key_env": null
   },

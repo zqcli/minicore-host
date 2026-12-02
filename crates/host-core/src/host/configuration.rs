@@ -1,7 +1,8 @@
 //! Host-owned publication of completely prepared configuration candidates.
 use super::*;
 use crate::configuration::{
-    HostConfigSnapshot, HostReloadResult, ModelDescription, PublishedConfiguration,
+    DIRECT_NETWORK, HostConfigSnapshot, HostReloadResult, ModelDescription, NetworkDescription,
+    ProviderDescription, PublishedConfiguration,
 };
 use crate::persistence::disk;
 use minicore_host_runtime::tools::ToolSpec;
@@ -20,6 +21,20 @@ impl Host {
             })
         })
     }
+    /// Configured providers, in lexical order. No credentials or clients.
+    pub fn provider_list(&self, caller: &CallerContext) -> Result<Vec<ProviderDescription>, Fault> {
+        self.access.read(caller, || {
+            let state = self
+                .configuration
+                .state
+                .lock()
+                .expect("Host configuration mutex poisoned");
+            Ok(state.snapshot.config.provider_descriptions(
+                state.global_network_override.as_deref(),
+                &state.provider_network_overrides,
+            ))
+        })
+    }
     /// Complete references, in lexical order. No credentials or clients.
     pub fn model_list(&self, caller: &CallerContext) -> Result<Vec<ModelDescription>, Fault> {
         self.access.read(caller, || {
@@ -32,6 +47,147 @@ impl Host {
                 .collect();
             models.sort_by(|a, b| a.model.cmp(&b.model));
             Ok(models)
+        })
+    }
+    /// Built-in `"direct"` followed by configured outbound network profiles in
+    /// lexical order, reporting sanitized fields and live readiness.
+    pub fn network_list(&self, caller: &CallerContext) -> Result<Vec<NetworkDescription>, Fault> {
+        self.access.read(caller, || {
+            let state = self
+                .configuration
+                .state
+                .lock()
+                .expect("Host configuration mutex poisoned");
+            let current = &state.snapshot;
+            let default_net = current.config.effective_default_network();
+            let active = state.global_network_override.as_deref();
+            let check = |name: &str| match current.resources.as_ref() {
+                Some(resources) => match resources.check_network(name) {
+                    Ok(()) => (true, None),
+                    Err(fault) => (false, Some(fault.message().to_owned())),
+                },
+                None => (false, Some("Host execution resources were retired".into())),
+            };
+            let (direct_ok, direct_reason) = check(DIRECT_NETWORK);
+            let mut entries = Vec::with_capacity(1 + current.config.network.len());
+            entries.push(NetworkDescription {
+                name: DIRECT_NETWORK.to_owned(),
+                description: None,
+                is_default: default_net == DIRECT_NETWORK,
+                is_active: active == Some(DIRECT_NETWORK),
+                proxy: None,
+                no_proxy: None,
+                has_ca_cert: false,
+                connect_timeout_ms: None,
+                available: direct_ok,
+                unavailable_reason: direct_reason,
+            });
+            for (name, profile) in &current.config.network {
+                let (available, unavailable_reason) = check(name);
+                entries.push(NetworkDescription {
+                    name: name.clone(),
+                    description: profile.description.clone(),
+                    is_default: default_net == name,
+                    is_active: active == Some(name.as_str()),
+                    proxy: profile.proxy.clone(),
+                    no_proxy: profile.no_proxy.clone(),
+                    has_ca_cert: profile.ca_cert_file.is_some(),
+                    connect_timeout_ms: profile.connect_timeout_ms,
+                    available,
+                    unavailable_reason,
+                });
+            }
+            Ok(entries)
+        })
+    }
+    /// Set or clear a runtime outbound network override for one provider
+    /// (affecting all models under that provider) or Host-wide (`provider: None`).
+    pub fn network_select(
+        &self,
+        caller: &CallerContext,
+        request: NetworkSelectRequest,
+    ) -> Result<NetworkSelectResult, Fault> {
+        self.access.accept_business(caller, || {
+            let host = self.state.lock().expect("Host mutex poisoned");
+            if host.lifecycle != HostLifecycle::Running {
+                return Err(Fault::new(
+                    FaultKind::HostLifecycleUnavailable,
+                    "Host network cannot change during shutdown",
+                ));
+            }
+            let mut state = self
+                .configuration
+                .state
+                .lock()
+                .expect("Host configuration mutex poisoned");
+            let current = Arc::clone(&state.snapshot);
+            let resources = current.resources.as_ref().ok_or_else(|| {
+                Fault::new(
+                    FaultKind::HostLifecycleUnavailable,
+                    "Host execution resources were retired",
+                )
+            })?;
+            if let Some(provider) = &request.provider
+                && !current.config.providers.contains_key(provider)
+            {
+                return Err(Fault::new(
+                    FaultKind::HostConfigInvalid,
+                    format!("provider {provider:?} is not configured"),
+                ));
+            }
+            if let Some(network) = &request.network {
+                if network != DIRECT_NETWORK && !current.config.network.contains_key(network) {
+                    return Err(Fault::new(
+                        FaultKind::HostConfigInvalid,
+                        format!("network profile {network:?} is not configured"),
+                    ));
+                }
+                resources.check_network(network)?;
+            }
+            let mut next_global = state.global_network_override.clone();
+            let mut next_providers = state.provider_network_overrides.clone();
+            match (&request.provider, &request.network) {
+                (Some(provider), Some(network)) => {
+                    next_providers.insert(provider.clone(), network.clone());
+                }
+                (Some(provider), None) => {
+                    next_providers.remove(provider);
+                }
+                (None, Some(network)) => {
+                    next_global = Some(network.clone());
+                }
+                (None, None) => {
+                    next_global = None;
+                }
+            }
+            resources.set_network_overrides(next_global.clone(), next_providers.clone())?;
+            state.global_network_override = next_global;
+            state.provider_network_overrides = next_providers;
+            let (default_network, active_network, effective_network) =
+                if let Some(provider) = &request.provider {
+                    let default_net = current
+                        .config
+                        .effective_provider_network(&current.config.providers[provider])
+                        .to_owned();
+                    let active = state.provider_network_overrides.get(provider).cloned();
+                    let effective = active
+                        .as_deref()
+                        .or(state.global_network_override.as_deref())
+                        .unwrap_or(&default_net)
+                        .to_owned();
+                    (default_net, active, effective)
+                } else {
+                    let default_net = current.config.effective_default_network().to_owned();
+                    let active = state.global_network_override.clone();
+                    let effective = active.as_deref().unwrap_or(&default_net).to_owned();
+                    (default_net, active, effective)
+                };
+            Ok(NetworkSelectResult {
+                provider: request.provider,
+                active_network,
+                default_network,
+                effective_network,
+            })
         })
     }
     /// The actual available declarations, in lexical tool-name order.
@@ -427,6 +583,22 @@ impl Host {
                 .lock()
                 .expect("Host configuration mutex poisoned");
             debug_assert!(state.saving && state.snapshot.revision + 1 == revision);
+            let network_valid = |name: &str| {
+                (name == DIRECT_NETWORK || candidate.config.network.contains_key(name))
+                    && candidate.resources.check_network(name).is_ok()
+            };
+            if let Some(name) = state.global_network_override.as_deref()
+                && !network_valid(name)
+            {
+                state.global_network_override = None;
+            }
+            state.provider_network_overrides.retain(|provider, name| {
+                candidate.config.providers.contains_key(provider) && network_valid(name)
+            });
+            let _ = candidate.resources.set_network_overrides(
+                state.global_network_override.clone(),
+                state.provider_network_overrides.clone(),
+            );
             let published = Arc::new(PublishedConfiguration {
                 config: candidate.config,
                 revision,

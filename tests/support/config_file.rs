@@ -7,7 +7,10 @@ pub fn declaration(config: &HostConfig) -> Value {
     let mut providers = Map::new();
     let mut models = Vec::new();
     for (i, entry) in config.models.iter().enumerate() {
-        let provider = format!("fixture-{i}");
+        let provider = entry
+            .provider
+            .clone()
+            .unwrap_or_else(|| format!("fixture-{i}"));
         let suffix = match entry.api {
             OpenAiModelApi::ChatCompletions => "/chat/completions",
             OpenAiModelApi::Responses => "/responses",
@@ -23,8 +26,12 @@ pub fn declaration(config: &HostConfig) -> Value {
         if let Some(stream) = entry.stream {
             route["stream"] = json!(stream);
         }
-        if let Some(outbound) = &entry.outbound {
-            route["outbound"] = json!(outbound);
+        if let Some(network) = &entry.network {
+            route["network"] = json!(network);
+        }
+        let headers = config.header_declarations(entry);
+        if !headers.is_empty() {
+            route["headers"] = json!(headers);
         }
         providers.insert(provider.clone(), route);
         let mut model = json!({
@@ -32,12 +39,11 @@ pub fn declaration(config: &HostConfig) -> Value {
             "reasoning": entry.supported_reasoning, "context_window": entry.context_window,
             "supports_tools": entry.supports_tools,
         });
+        if let Some(default_reasoning) = entry.default_reasoning {
+            model["default_reasoning"] = json!(default_reasoning);
+        }
         if let Some(search) = entry.web_search {
             model["web_search"] = json!(search);
-        }
-        let headers = config.header_declarations(entry);
-        if !headers.is_empty() {
-            model["headers"] = json!(headers);
         }
         models.push(model);
     }

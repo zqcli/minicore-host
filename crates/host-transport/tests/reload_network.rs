@@ -142,22 +142,41 @@ async fn canonical_wss_rotation_keeps_an_accepted_http_turn_and_next_turn_binds_
     let mut provider_a =
         HttpFixture::start("A finished after rotation", Some(finish_a.clone())).await;
     let mut provider_b = HttpFixture::start("B finished", None).await;
+    let base_url = |endpoint: &str| {
+        endpoint
+            .strip_suffix("/chat/completions")
+            .unwrap()
+            .to_owned()
+    };
     let mut original = config();
     original.instructions = "FRAMEWORK A".into();
+    original.providers.insert(
+        "fixture-0".into(),
+        minicore_host_core::ProviderSettings {
+            baseurl: base_url(&provider_a.endpoint),
+            api: minicore_host_core::OpenAiModelApi::ChatCompletions,
+            api_key_env: "TASK035_MODEL".into(),
+            stream: None,
+            request_timeout_ms: None,
+            network: None,
+            headers: Vec::new(),
+        },
+    );
     original.models = vec![OpenAiModelSettings {
         api: minicore_host_core::OpenAiModelApi::ChatCompletions,
         model: "fixture/chat".parse().unwrap(),
+        provider: Some("fixture-0".into()),
         endpoint: provider_a.endpoint.clone(),
         provider_model: "provider-A".into(),
         api_key_env: "TASK035_MODEL".into(),
         context_window: 64_000,
         supported_reasoning: vec![ReasoningPreference::Auto],
-        default_effort: None,
+        default_reasoning: None,
         supports_tools: true,
         request_timeout_ms: None,
         stream: None,
         web_search: None,
-        outbound: None,
+        network: None,
         headers: Vec::new(),
     }];
     let (host, preparer) = CredentialFixture::host(original.clone(), false).await;
@@ -204,7 +223,7 @@ async fn canonical_wss_rotation_keeps_an_accepted_http_turn_and_next_turn_binds_
     let first_turn = turn_id(&session, 0).await;
     let mut same_key = original.clone();
     same_key.name = "Changed name, same actual key".into();
-    same_key.network.access_key_env = Some(SOURCE_ALIAS_A.into());
+    same_key.remote.access_key_env = Some(SOURCE_ALIAS_A.into());
     let unchanged = operator
         .reload(preparer.request(same_key.clone(), 0), options())
         .await
@@ -237,9 +256,10 @@ async fn canonical_wss_rotation_keeps_an_accepted_http_turn_and_next_turn_binds_
         .unwrap();
     let mut candidate = same_key;
     candidate.instructions = "FRAMEWORK B".into();
+    candidate.providers.get_mut("fixture-0").unwrap().baseurl = base_url(&provider_b.endpoint);
     candidate.models[0].endpoint = provider_b.endpoint.clone();
     candidate.models[0].provider_model = "provider-B".into();
-    candidate.network.access_key_env = Some(SOURCE_B.into());
+    candidate.remote.access_key_env = Some(SOURCE_B.into());
     let reload = preparer.request(candidate.clone(), 1);
     let operation = reload.operation_id.clone();
     // The accepted owner may invalidate this WSS connection before reply delivery.
@@ -371,7 +391,7 @@ async fn canonical_key_rotation_preserves_typed_and_stdio_operation_rights() {
             .unwrap();
         let before = operator.client.info(options()).await.unwrap().control;
         let mut candidate = config();
-        candidate.network.access_key_env = Some(SOURCE_B.into());
+        candidate.remote.access_key_env = Some(SOURCE_B.into());
         let receipt = operator
             .client
             .reload(preparer.request(candidate, 0), options())

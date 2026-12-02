@@ -198,7 +198,7 @@ fn catalog_exactly_matches_spec_methods_in_order() {
             .then_some(candidate)
         })
         .collect();
-    assert_eq!(from_spec.len(), 59);
+    assert_eq!(from_spec.len(), 62);
     assert_eq!(
         PUBLIC_METHODS
             .iter()
@@ -206,7 +206,7 @@ fn catalog_exactly_matches_spec_methods_in_order() {
             .collect::<Vec<_>>(),
         from_spec
     );
-    assert_eq!(PUBLIC_METHODS.iter().collect::<BTreeSet<_>>().len(), 59);
+    assert_eq!(PUBLIC_METHODS.iter().collect::<BTreeSet<_>>().len(), 62);
     for method in PUBLIC_METHODS {
         assert_eq!(method.as_str().parse::<Method>().unwrap(), *method);
         assert_eq!(

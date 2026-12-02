@@ -92,8 +92,8 @@ impl SessionController {
             {
                 return;
             }
-            let next_reasoning = if let Some(default_effort) = fallback.default_effort {
-                default_effort
+            let next_reasoning = if let Some(default_reasoning) = fallback.default_reasoning {
+                default_reasoning
             } else if fallback
                 .supported_reasoning
                 .contains(&state.info.config.reasoning)
@@ -105,7 +105,7 @@ impl SessionController {
             {
                 agent_defaults.reasoning
             } else {
-                fallback.effective_default_effort()
+                fallback.effective_default_reasoning()
             };
             let next_web_search = if fallback.api == crate::OpenAiModelApi::Responses {
                 state.info.config.web_search

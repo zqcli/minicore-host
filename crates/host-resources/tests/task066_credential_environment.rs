@@ -125,7 +125,7 @@ async fn publication_scenario() {
     let builder = HostResourceBuilder::builtins().unwrap();
     let mut original = config(&server.endpoint);
     original.models[0].api_key_env = NAMES[0].into();
-    original.network.access_key_env = Some(NAMES[1].into());
+    original.remote.access_key_env = Some(NAMES[1].into());
     let mut unused = original.models[0].clone();
     unused.model = "custom/provider/unused".parse().unwrap();
     unused.api_key_env = NAMES[4].into();
@@ -170,7 +170,7 @@ async fn publication_scenario() {
     let mut next = original.clone();
     next.models[0].api_key_env = NAMES[2].into();
     next.models[0].provider_model = "provider-B".into();
-    next.network.access_key_env = Some(NAMES[3].into());
+    next.remote.access_key_env = Some(NAMES[3].into());
     next.instructions = "FRAMEWORK B".into();
     let prepared = builder.prepare(next.clone()).await.unwrap();
     assert_eq!(
@@ -221,7 +221,7 @@ async fn publication_scenario() {
         expected(true)
     );
     next.models.pop();
-    next.network.access_key_env = None;
+    next.remote.access_key_env = None;
     assert_eq!(
         host.reload_configuration(&caller, 1, builder.prepare(next).await.unwrap())
             .await

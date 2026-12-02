@@ -9,11 +9,11 @@ Usage: minicore-host [--config-dir PATH] [--data-root PATH] [--stdio]
 --config-dir PATH JSON configuration directory (default: ~/.minicore/config).
 --data-root PATH  Exclusive persistent Host data directory (default: ~/.minicore/data).
 --stdio           Serve trusted newline-delimited JSON-RPC on stdin/stdout.
---tls-cert PATH   PEM certificate chain for the configured network.listen address.
+--tls-cert PATH   PEM certificate chain for the configured remote.listen address.
 --tls-key PATH    PEM private key for that certificate (required with --tls-cert).
 
-At least --stdio or a configured network listener is required. WSS requires
-network.access_key_env and both TLS files. Credential values are read only from
+At least --stdio or a configured remote listener is required. WSS requires
+remote.access_key_env and both TLS files. Credential values are read only from
 the configured environment sources. TLS paths are process inputs, not Host config.
 host.json is required. agents/*.json and roles/*.json declare Agents and Roles.
 Startup and host.reload read this directory; existing identities and history remain.

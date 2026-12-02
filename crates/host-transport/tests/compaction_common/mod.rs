@@ -159,23 +159,23 @@ pub async fn host(http: &HttpFixture) -> Arc<Host> {
         models: vec![OpenAiModelSettings {
             api: minicore_host_core::OpenAiModelApi::ChatCompletions,
             model: "custom/provider/chat".parse().unwrap(),
+            provider: None,
             endpoint: http.endpoint.clone(),
             provider_model: "loopback-fixture".into(),
             api_key_env: "TASK040_MODEL_KEY".into(),
             context_window: 4096,
             supported_reasoning: vec![ReasoningPreference::Auto],
-            default_effort: None,
+            default_reasoning: None,
             supports_tools: true,
             request_timeout_ms: None,
             stream: None,
             web_search: None,
-            outbound: None,
+            network: None,
             headers: Vec::new(),
         }],
-        network: NetworkSettings {
+        remote: RemoteSettings {
             listen: None,
             access_key_env: Some("TASK040_HOST_KEY".into()),
-            ..NetworkSettings::default()
         },
         ..HostConfig::default()
     };

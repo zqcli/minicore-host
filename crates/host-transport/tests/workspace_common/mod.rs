@@ -25,24 +25,24 @@ pub async fn candidate(http: &HttpFixture, tools: Vec<ToolBinding>) -> PreparedH
         models: vec![OpenAiModelSettings {
             api: minicore_host_core::OpenAiModelApi::ChatCompletions,
             model: "workspace/chat".parse().unwrap(),
+            provider: None,
             endpoint: http.endpoint.clone(),
             provider_model: "local-fixture".into(),
             api_key_env: "TASK044_MODEL_KEY".into(),
             context_window: 32_000,
             supported_reasoning: vec![ReasoningPreference::Auto],
-            default_effort: None,
+            default_reasoning: None,
             supports_tools: true,
             request_timeout_ms: None,
             stream: None,
             web_search: None,
-            outbound: None,
+            network: None,
             headers: Vec::new(),
         }],
         tools,
-        network: NetworkSettings {
+        remote: RemoteSettings {
             listen: None,
             access_key_env: Some("TASK044_HOST_KEY".into()),
-            ..NetworkSettings::default()
         },
         ..Default::default()
     };

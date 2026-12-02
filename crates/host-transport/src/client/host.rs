@@ -3,8 +3,8 @@ use super::{SessionClient, connection::Connection};
 use crate::{diagnostics::Correlation, operations::*};
 use minicore_host_core::{
     AgentDetails, AgentListPage, AgentListRequest, AgentSummary, HostConfigSnapshot, HostInfo,
-    ModelDescription, SessionListPage, SessionListRequest, SessionSummary, UsageQueryRequest,
-    UsageQueryResult,
+    ModelDescription, NetworkDescription, ProviderDescription, SessionListPage, SessionListRequest,
+    SessionSummary, UsageQueryRequest, UsageQueryResult,
 };
 use minicore_host_protocol::*;
 use minicore_host_runtime::tools::ToolSpec;
@@ -47,9 +47,34 @@ impl HostClient {
         })
         .await
     }
+    /// List configured providers in lexical order.
+    pub async fn providers(
+        &self,
+        options: CallOptions,
+    ) -> Result<Vec<ProviderDescription>, CallError> {
+        self.call(ListProviders(Empty {}), options, |_| Correlation::default())
+            .await
+    }
     /// List configured models by their full reference in lexical order.
     pub async fn models(&self, options: CallOptions) -> Result<Vec<ModelDescription>, CallError> {
         self.call(ListModels(Empty {}), options, |_| Correlation::default())
+            .await
+    }
+    /// List built-in `"direct"` followed by configured outbound network profiles.
+    pub async fn networks(
+        &self,
+        options: CallOptions,
+    ) -> Result<Vec<NetworkDescription>, CallError> {
+        self.call(ListNetworks(Empty {}), options, |_| Correlation::default())
+            .await
+    }
+    /// Set or clear a runtime outbound network override for a provider or Host-wide.
+    pub async fn select_network(
+        &self,
+        request: NetworkSelectRequest,
+        options: CallOptions,
+    ) -> Result<NetworkSelectResult, CallError> {
+        self.call(SelectNetwork(request), options, |_| Correlation::default())
             .await
     }
     /// Query cross-session token, rate, model, key-profile and daily usage facts.

@@ -24,10 +24,9 @@ impl ResourceResolver for UnusedResources {
 pub(super) fn config(name: &str) -> HostConfig {
     HostConfig {
         name: name.into(),
-        network: NetworkSettings {
+        remote: RemoteSettings {
             listen: None,
             access_key_env: Some("TASK023_PRIVATE_FIXTURE_KEY".into()),
-            ..NetworkSettings::default()
         },
         ..Default::default()
     }

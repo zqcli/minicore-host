@@ -11,11 +11,25 @@ pub struct HostCapabilities {
     pub configuration_reload: bool,
 }
 
+fn default_network_direct() -> String {
+    crate::DIRECT_NETWORK.to_owned()
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct HostResourceSummary {
     pub config_revision: ConfigRevision,
+    #[serde(default)]
+    pub providers: usize,
     pub models: usize,
+    #[serde(default)]
+    pub networks: usize,
     pub tools: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<ModelRef>,
+    #[serde(default = "default_network_direct")]
+    pub default_network: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_network: Option<String>,
 }
 
 /// Facts held by the embedding Host. Authentication being enabled does not

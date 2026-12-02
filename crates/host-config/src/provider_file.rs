@@ -1,8 +1,8 @@
 //! File declarations expand to the existing effective model catalog.
 use crate::{
     DollarValue, HeaderStringSource, HeaderValueSource, HeadersConfig, InlineModelKeys,
-    ModelHeaderEntry, NetworkSettings, OpenAiModelApi, OpenAiModelSettings, OpenAiWebSearch,
-    ResponsesStream, invalid, is_valid_env_identifier, parse_dollar_value,
+    ModelHeaderEntry, NetworkProfile, OpenAiModelApi, OpenAiModelSettings, OpenAiWebSearch,
+    ProviderSettings, ResponsesStream, invalid, is_valid_env_identifier, parse_dollar_value,
     validate_literal_header_name, validate_literal_header_value, validate_proxy_literal,
 };
 use minicore_host_protocol::{Fault, ModelRef, ReasoningPreference};
@@ -19,8 +19,8 @@ pub(crate) struct ProviderFile {
     pub(crate) stream: Option<ResponsesStream>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) request_timeout_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none", alias = "network")]
-    pub(crate) outbound: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) network: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) headers: Option<HeadersConfig>,
 }
@@ -34,27 +34,31 @@ pub(crate) struct ModelFile {
     pub(crate) context_window: u64,
     pub(crate) reasoning: Vec<ReasoningPreference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) default_effort: Option<ReasoningPreference>,
+    pub(crate) default_reasoning: Option<ReasoningPreference>,
     pub(crate) supports_tools: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) web_search: Option<OpenAiWebSearch>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) headers: Option<HeadersConfig>,
+}
+
+pub(crate) struct ExpandedProviders {
+    pub(crate) providers: BTreeMap<String, ProviderSettings>,
+    pub(crate) models: Vec<OpenAiModelSettings>,
+    pub(crate) inline_model_keys: InlineModelKeys,
 }
 
 pub(crate) fn expand(
     providers: &BTreeMap<String, ProviderFile>,
     models: Vec<ModelFile>,
-    network: &mut NetworkSettings,
-) -> Result<(Vec<OpenAiModelSettings>, InlineModelKeys), Fault> {
+    network: &mut BTreeMap<String, NetworkProfile>,
+) -> Result<ExpandedProviders, Fault> {
     let mut keys = InlineModelKeys::default();
 
-    for (name, outbound) in &mut network.network {
-        if let Some(raw_proxy) = outbound.proxy.as_deref() {
+    for (name, profile) in network.iter_mut() {
+        if let Some(raw_proxy) = profile.proxy.as_deref() {
             let trimmed = raw_proxy.trim();
             if let DollarValue::Literal(lit) = parse_dollar_value(trimmed)? {
                 let mut url = validate_proxy_literal(&lit)
-                    .map_err(|err| invalid(format!("outbound {name}: {err}")))?;
+                    .map_err(|err| invalid(format!("network {name}: {err}")))?;
                 if !url.username().is_empty() || url.password().is_some() {
                     keys.insert_outbound_proxy(name.clone(), Arc::<str>::from(lit.as_ref()));
                     let _ = url.set_password(None);
@@ -63,60 +67,76 @@ pub(crate) fn expand(
                     if !lit.ends_with('/') && redacted.ends_with('/') {
                         redacted.pop();
                     }
-                    outbound.proxy = Some(redacted);
+                    profile.proxy = Some(redacted);
                 }
             }
         }
     }
 
-    let providers = providers
-        .iter()
-        .map(|(name, provider)| {
-            if name.is_empty() || name.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
-                return Err(invalid("invalid provider name"));
-            }
-            let (env, literal) = match provider.api_key.strip_prefix('$') {
-                Some(env_name) if is_valid_env_identifier(env_name) => (env_name.to_owned(), None),
-                Some(_) => {
-                    return Err(invalid(format!(
-                        "provider {name} has an invalid API key environment reference"
-                    )));
-                }
-                None if !provider.api_key.is_empty()
-                    && provider.api_key.bytes().all(|b| (0x21..=0x7e).contains(&b)) =>
-                {
-                    (
-                        String::new(),
-                        Some(Arc::<str>::from(provider.api_key.as_str())),
-                    )
-                }
-                None => {
-                    return Err(invalid(format!(
-                        "provider {name} has an invalid API key literal"
-                    )));
-                }
-            };
-            if provider.stream.is_some() && provider.api != OpenAiModelApi::Responses {
+    let mut sanitized_providers = BTreeMap::new();
+    let mut expanded_providers = BTreeMap::new();
+    for (name, provider) in providers {
+        if name.is_empty() || name.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+            return Err(invalid("invalid provider name"));
+        }
+        let (env, literal) = match provider.api_key.strip_prefix('$') {
+            Some(env_name) if is_valid_env_identifier(env_name) => (env_name.to_owned(), None),
+            Some(_) => {
                 return Err(invalid(format!(
-                    "provider {name}: stream requires the Responses API"
+                    "provider {name} has an invalid API key environment reference"
                 )));
             }
-            if provider.request_timeout_ms == Some(0) {
+            None if !provider.api_key.is_empty()
+                && provider.api_key.bytes().all(|b| (0x21..=0x7e).contains(&b)) =>
+            {
+                (
+                    String::new(),
+                    Some(Arc::<str>::from(provider.api_key.as_str())),
+                )
+            }
+            None => {
                 return Err(invalid(format!(
-                    "provider {name} has an invalid request timeout"
+                    "provider {name} has an invalid API key literal"
                 )));
             }
-            let endpoint = endpoint(&provider.baseurl, provider.api)
-                .ok_or_else(|| invalid(format!("provider {name} has an invalid baseurl")))?;
-            Ok((name.as_str(), (provider, endpoint, env, literal)))
-        })
-        .collect::<Result<BTreeMap<_, _>, Fault>>()?;
+        };
+        if provider.stream.is_some() && provider.api != OpenAiModelApi::Responses {
+            return Err(invalid(format!(
+                "provider {name}: stream requires the Responses API"
+            )));
+        }
+        if provider.request_timeout_ms == Some(0) {
+            return Err(invalid(format!(
+                "provider {name} has an invalid request timeout"
+            )));
+        }
+        let endpoint = endpoint(&provider.baseurl, provider.api)
+            .ok_or_else(|| invalid(format!("provider {name} has an invalid baseurl")))?;
+        let mut headers = Vec::new();
+        if let Some(decl) = &provider.headers {
+            append_headers(&mut headers, &mut keys, decl, &format!("provider {name}"))?;
+        }
+        sanitized_providers.insert(
+            name.clone(),
+            ProviderSettings {
+                baseurl: provider.baseurl.clone(),
+                api: provider.api,
+                api_key_env: env.clone(),
+                stream: provider.stream,
+                request_timeout_ms: provider.request_timeout_ms,
+                network: provider.network.clone(),
+                headers: headers.clone(),
+            },
+        );
+        expanded_providers.insert(name.as_str(), (provider, endpoint, env, literal, headers));
+    }
 
     let models = models
         .into_iter()
         .map(|model| {
-            let (provider, endpoint, env, literal) =
-                providers.get(model.provider.as_str()).ok_or_else(|| {
+            let (provider, endpoint, env, literal, headers) = expanded_providers
+                .get(model.provider.as_str())
+                .ok_or_else(|| {
                     invalid(format!(
                         "model {} references an unknown provider",
                         model.name
@@ -125,42 +145,30 @@ pub(crate) fn expand(
             if let Some(secret) = literal {
                 keys.insert(model.name.clone(), Arc::clone(secret));
             }
-            let mut headers = Vec::new();
-            if let Some(decl) = &provider.headers {
-                append_headers(
-                    &mut headers,
-                    &mut keys,
-                    decl,
-                    &format!("provider {}", model.provider),
-                )?;
-            }
-            if let Some(decl) = &model.headers {
-                append_headers(
-                    &mut headers,
-                    &mut keys,
-                    decl,
-                    &format!("model {}", model.name),
-                )?;
-            }
             Ok(OpenAiModelSettings {
                 model: model.name,
+                provider: Some(model.provider),
                 api: provider.api,
                 endpoint: endpoint.clone(),
                 provider_model: model.model,
                 api_key_env: env.clone(),
                 context_window: model.context_window,
                 supported_reasoning: model.reasoning,
-                default_effort: model.default_effort,
+                default_reasoning: model.default_reasoning,
                 supports_tools: model.supports_tools,
                 request_timeout_ms: provider.request_timeout_ms,
                 stream: provider.stream,
                 web_search: model.web_search,
-                outbound: provider.outbound.clone(),
-                headers,
+                network: provider.network.clone(),
+                headers: headers.clone(),
             })
         })
         .collect::<Result<Vec<_>, Fault>>()?;
-    Ok((models, keys))
+    Ok(ExpandedProviders {
+        providers: sanitized_providers,
+        models,
+        inline_model_keys: keys,
+    })
 }
 
 fn append_headers(

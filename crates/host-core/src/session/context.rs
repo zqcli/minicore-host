@@ -26,12 +26,14 @@ impl SessionController {
                 history_loaded: state.history_loaded,
                 config_revision: state.info.config_revision,
                 model: state.info.config.model.clone(),
+                reasoning: state.info.config.reasoning,
                 compaction_settings: state.info.config.execution.compaction.clone(),
                 active_turn: state.active.as_ref().map(|active| ContextTurnBinding {
                     turn_id: active.info.id.clone(),
                     load_id: active.info.load_id.clone(),
                     config_revision: active.info.config_revision,
                     model: active.context_binding.model.clone(),
+                    reasoning: active.context_binding.reasoning,
                     compaction_settings: active.context_binding.compaction_settings.clone(),
                 }),
                 queued_inputs: ContextQueuedInputs {

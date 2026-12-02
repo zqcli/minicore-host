@@ -13,10 +13,11 @@ use std::{
 };
 
 pub use minicore_host_config::{
-    DIRECT_OUTBOUND, DollarValue, HeaderStringSource, HeaderValueSource, HeadersConfig, HostConfig,
+    DIRECT_NETWORK, DollarValue, HeaderStringSource, HeaderValueSource, HeadersConfig, HostConfig,
     HostConfigSnapshot, LogLevel, LogOutput, LogSettings, ModelDescription, ModelHeaderEntry,
-    NetworkSettings, OpenAiModelApi, OpenAiModelSettings, OpenAiWebSearch, OutboundSettings,
-    ResponsesStream, is_valid_env_identifier, parse_dollar_value,
+    NetworkDescription, NetworkProfile, OpenAiModelApi, OpenAiModelSettings, OpenAiWebSearch,
+    ProviderDescription, ProviderSettings, RemoteSettings, ResponsesStream,
+    is_valid_env_identifier, parse_dollar_value,
 };
 
 impl From<crate::HostSettings> for HostConfig {
@@ -67,10 +68,10 @@ impl PreparedHostConfiguration {
     ) -> Result<Self, Fault> {
         config.validate()?;
         if access_key.as_ref().is_some_and(|key| key.trim().is_empty())
-            || config.network.access_key_env.is_some() != access_key.is_some()
+            || config.remote.access_key_env.is_some() != access_key.is_some()
         {
             return Err(invalid(
-                "prepared network credential does not match its configured source",
+                "prepared remote credential does not match its configured source",
             ));
         }
         tools.sort_by(|a, b| a.name().cmp(b.name()));
@@ -142,6 +143,9 @@ pub(crate) struct ConfigurationOwner {
 pub(crate) struct ConfigurationState {
     pub(crate) preparer: Option<Arc<dyn HostConfigurationPreparer>>,
     pub(crate) snapshot: Arc<PublishedConfiguration>,
+    // Runtime outbound network overrides (Host-wide and per-provider).
+    pub(crate) global_network_override: Option<String>,
+    pub(crate) provider_network_overrides: BTreeMap<String, String>,
     // Accepted preparation, save, publication and actual resource cleanup.
     pub(crate) saving: bool,
     pub(crate) save_fault: Option<Fault>,
@@ -175,6 +179,8 @@ impl ConfigurationOwner {
                     directories: candidate.directories,
                     resources: Some(candidate.resources),
                 }),
+                global_network_override: None,
+                provider_network_overrides: BTreeMap::new(),
                 saving: false,
                 save_fault: None,
                 failed_candidate: None,

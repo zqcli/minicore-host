@@ -1,6 +1,6 @@
 //! Initial examples are native configuration values and never contain secrets.
 use crate::{
-    LogOutput, LogSettings, NetworkSettings, OpenAiModelApi,
+    LogOutput, LogSettings, OpenAiModelApi, RemoteSettings,
     directory::{AgentFile, HostFile, file_error},
     invalid,
     provider_file::{ModelFile, ProviderFile},
@@ -56,6 +56,7 @@ pub fn create_config_directory(
         instructions: None,
         instructions_file: None,
         default_model: None,
+        default_network: None,
         providers: BTreeMap::from([(
             "provider".into(),
             ProviderFile {
@@ -64,7 +65,7 @@ pub fn create_config_directory(
                 api_key: "$MINICORE_MODEL_KEY".into(),
                 stream: None,
                 request_timeout_ms: Some(120_000),
-                outbound: None,
+                network: None,
                 headers: None,
             },
         )]),
@@ -74,20 +75,20 @@ pub fn create_config_directory(
             model: "replace-with-provider-model".into(),
             context_window: 128_000,
             reasoning: vec![Default::default()],
-            default_effort: None,
+            default_reasoning: None,
             supports_tools: true,
             web_search: None,
-            headers: None,
         }],
         tools: tools.clone(),
         workspace_roots: vec![workspace.clone()],
+        network: BTreeMap::new(),
+        remote: RemoteSettings::default(),
         logging: LogSettings {
             output: LogOutput::File {
                 path: utf8_path(&log_dir.join("host.log"), "log file")?,
             },
             ..LogSettings::default()
         },
-        network: NetworkSettings::default(),
     };
     let role = Role {
         name: "Coding assistant".into(),

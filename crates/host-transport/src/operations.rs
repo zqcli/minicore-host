@@ -2,10 +2,11 @@
 use minicore_host_core::{
     AgentDetails, AgentListPage, AgentListRequest, CallerContext, Host, HostConfigSnapshot,
     HostInfo, InteractionAnswerData, MessageSnapshot, ModelDescription, ModelTextSnapshot,
-    SessionContextSnapshot, SessionForkSnapshot, SessionHistorySnapshot, SessionInfo,
-    SessionListPage, SessionListRequest, SessionSnapshot, SessionTreeSelectionSnapshot,
-    SessionTreeSnapshot, ToolCallSnapshot, ToolTextSnapshot, TurnDetailsSnapshot, TurnListSnapshot,
-    TurnResultSnapshot, UsageQueryRequest, UsageQueryResult, WorkspaceSnapshot,
+    NetworkDescription, ProviderDescription, SessionContextSnapshot, SessionForkSnapshot,
+    SessionHistorySnapshot, SessionInfo, SessionListPage, SessionListRequest, SessionSnapshot,
+    SessionTreeSelectionSnapshot, SessionTreeSnapshot, ToolCallSnapshot, ToolTextSnapshot,
+    TurnDetailsSnapshot, TurnListSnapshot, TurnResultSnapshot, UsageQueryRequest, UsageQueryResult,
+    WorkspaceSnapshot,
 };
 use minicore_host_protocol::*;
 use minicore_host_runtime::tools::ToolSpec;
@@ -228,7 +229,10 @@ operations! {
     Info, HostInfo, Empty => HostInfo, |h, c, _p| { h.info(&c) };
     GetConfig, HostConfigGet, Empty => HostConfigSnapshot, |h, c, _p| { h.config_get(&c) };
     Reload, HostReload, HostReloadRequest => HostReloadReceipt, |h, c, p| { h.reload(&c, p) };
+    ListProviders, ProviderList, Empty => Vec<ProviderDescription>, |h, c, _p| { h.provider_list(&c) };
     ListModels, ModelList, Empty => Vec<ModelDescription>, |h, c, _p| { h.model_list(&c) };
+    ListNetworks, NetworkList, Empty => Vec<NetworkDescription>, |h, c, _p| { h.network_list(&c) };
+    SelectNetwork, NetworkSelect, NetworkSelectRequest => NetworkSelectResult, |h, c, p| { h.network_select(&c, p) };
     QueryUsage, UsageQuery, UsageQueryRequest => UsageQueryResult, |h, c, p| { h.usage_query(&c, p).await };
     WorkspaceRoots, WorkspaceRoots, Empty => DirectoryRoots, |h, c, _p| { h.workspace_roots(&c) };
     WorkspaceList, WorkspaceList, DirectoryListRequest => DirectoryListResult, |h, c, p| { h.workspace_list(&c, p).await };

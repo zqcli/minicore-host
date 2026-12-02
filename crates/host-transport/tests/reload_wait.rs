@@ -206,7 +206,7 @@ async fn wss_disconnect_during_preparation_does_not_cancel_rotation_or_replay_re
     );
     let observer = HostClient::in_process(host).unwrap();
     let mut candidate = config();
-    candidate.network.access_key_env = Some(SOURCE_B.into());
+    candidate.remote.access_key_env = Some(SOURCE_B.into());
     let reload = preparer.request(candidate.clone(), 0);
     let operation = reload.operation_id.clone();
     original

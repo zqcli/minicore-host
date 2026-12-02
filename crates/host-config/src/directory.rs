@@ -1,6 +1,6 @@
 //! Read one complete declaration set; publication belongs to Host owners.
 use crate::{
-    HostConfig, LogSettings, NetworkSettings, invalid,
+    HostConfig, LogSettings, NetworkProfile, RemoteSettings, invalid,
     provider_file::{self, ModelFile, ProviderFile},
 };
 use minicore_host_protocol::{AgentConfig, Fault, ModelRef, Role, SessionDefaults, ToolBinding};
@@ -44,13 +44,18 @@ pub(crate) struct HostFile {
     pub(crate) instructions_file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) default_model: Option<ModelRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) default_network: Option<String>,
     #[serde(default)]
     pub(crate) providers: BTreeMap<String, ProviderFile>,
     pub(crate) models: Vec<ModelFile>,
     pub(crate) tools: Vec<ToolBinding>,
     #[serde(default)]
     pub(crate) workspace_roots: Vec<String>,
-    pub(crate) network: NetworkSettings,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) network: BTreeMap<String, NetworkProfile>,
+    #[serde(default, skip_serializing_if = "RemoteSettings::is_default")]
+    pub(crate) remote: RemoteSettings,
     pub(crate) logging: LogSettings,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -147,9 +152,8 @@ pub fn load_config_directory(root: impl AsRef<Path>) -> Result<LoadedConfigurati
     }
     let host_path = directory.join("host.json");
     let mut file: HostFile = read_json(&host_path)?;
-    let (models, inline_model_keys) =
-        provider_file::expand(&file.providers, file.models, &mut file.network)
-            .map_err(|error| file_error(&host_path, "validate model declarations", error))?;
+    let expanded = provider_file::expand(&file.providers, file.models, &mut file.network)
+        .map_err(|error| file_error(&host_path, "validate model declarations", error))?;
     let host = HostConfig {
         name: file.name,
         instructions: resolve_instructions(
@@ -159,11 +163,14 @@ pub fn load_config_directory(root: impl AsRef<Path>) -> Result<LoadedConfigurati
             file.instructions_file,
         )?,
         default_model: file.default_model,
-        models,
-        inline_model_keys,
+        default_network: file.default_network,
+        providers: expanded.providers,
+        models: expanded.models,
+        inline_model_keys: expanded.inline_model_keys,
         tools: file.tools,
         workspace_roots: file.workspace_roots,
         network: file.network,
+        remote: file.remote,
         logging: file.logging,
     };
     host.validate()
