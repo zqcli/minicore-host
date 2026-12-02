@@ -50,9 +50,15 @@ fn approval_follows_whole_execution_replacement_and_session_copy() {
     let updated = original.apply_patch(&patch).unwrap();
     assert_eq!(updated.execution.approval, ApprovalMode::Ask);
     assert_eq!(original.execution.approval, ApprovalMode::Auto);
-    assert!(
-        serde_json::from_value::<SessionConfigPatch>(json!({"execution":{"approval":"auto"}}))
-            .is_err()
+    let partial: SessionConfigPatch =
+        serde_json::from_value(json!({"execution":{"approval":"auto"}})).unwrap();
+    let auto_updated = updated.apply_patch(&partial).unwrap();
+    assert_eq!(
+        auto_updated.execution,
+        ExecutionSettings {
+            approval: ApprovalMode::Auto,
+            ..ExecutionSettings::default()
+        }
     );
     assert!(serde_json::from_value::<SessionConfigPatch>(json!({"execution":null})).is_err());
 }

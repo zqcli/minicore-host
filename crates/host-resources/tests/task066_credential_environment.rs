@@ -124,11 +124,14 @@ async fn publication_scenario() {
     let data = tempfile::tempdir().unwrap();
     let builder = HostResourceBuilder::builtins().unwrap();
     let mut original = config(&server.endpoint);
-    original.models[0].api_key_env = NAMES[0].into();
+    original.providers.get_mut("fixture").unwrap().api_key_env = NAMES[0].into();
     original.remote.access_key_env = Some(NAMES[1].into());
+    let mut unused_provider = original.providers["fixture"].clone();
+    unused_provider.api_key_env = NAMES[4].into();
+    original.providers.insert("unused".into(), unused_provider);
     let mut unused = original.models[0].clone();
     unused.model = "custom/provider/unused".parse().unwrap();
-    unused.api_key_env = NAMES[4].into();
+    unused.provider = "unused".into();
     original.models.push(unused);
     let host = Host::open_configured(data.path(), original.clone(), |value| async {
         builder.prepare(value).await
@@ -168,7 +171,7 @@ async fn publication_scenario() {
     let old_turn = host.turns(&caller, &target).unwrap().remove(0);
     assert_ne!(old_turn.state, TurnState::Finished);
     let mut next = original.clone();
-    next.models[0].api_key_env = NAMES[2].into();
+    next.providers.get_mut("fixture").unwrap().api_key_env = NAMES[2].into();
     next.models[0].provider_model = "provider-B".into();
     next.remote.access_key_env = Some(NAMES[3].into());
     next.instructions = "FRAMEWORK B".into();

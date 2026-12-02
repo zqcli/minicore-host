@@ -107,7 +107,7 @@ impl SessionController {
             } else {
                 fallback.effective_default_reasoning()
             };
-            let next_web_search = if fallback.api == crate::OpenAiModelApi::Responses {
+            let next_web_search = if host_config.model_supports_web_search(fallback) {
                 state.info.config.web_search
             } else {
                 None

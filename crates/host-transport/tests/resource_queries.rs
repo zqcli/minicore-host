@@ -164,31 +164,42 @@ struct Resources {
 impl Resources {
     async fn new() -> Self {
         let provider = HttpFixture::start().await;
+        let baseurl = provider
+            .endpoint
+            .strip_suffix("/chat/completions")
+            .unwrap()
+            .to_owned();
         let config = HostConfig {
             workspace_roots: Vec::new(),
-            inline_model_keys: Default::default(),
+            inline_secrets: Default::default(),
             name: "Real configured Host".into(),
             instructions: "Resource query acceptance framework".into(),
             // Deliberately reverse the two complete, same-leaf references.
             default_model: None,
+            providers: [(
+                "fixture".into(),
+                ProviderSettings {
+                    baseurl,
+                    api: minicore_host_core::ProviderApi::ChatCompletions,
+                    api_key_env: "TASK027_MODEL_KEY".into(),
+                    stream: None,
+                    request_timeout_ms: None,
+                    network: None,
+                    headers: Vec::new(),
+                },
+            )]
+            .into(),
             models: ["provider-b/chat", MODEL]
                 .into_iter()
-                .map(|name| OpenAiModelSettings {
-                    api: minicore_host_core::OpenAiModelApi::ChatCompletions,
+                .map(|name| ModelSettings {
                     model: name.parse().unwrap(),
-                    provider: None,
-                    endpoint: provider.endpoint.clone(),
+                    provider: "fixture".into(),
                     provider_model: "configured-chat".into(),
-                    api_key_env: "TASK027_MODEL_KEY".into(),
                     context_window: 64_000,
                     supported_reasoning: vec![ReasoningPreference::Auto, ReasoningPreference::High],
                     default_reasoning: None,
                     supports_tools: true,
-                    request_timeout_ms: None,
-                    stream: None,
                     web_search: None,
-                    network: None,
-                    headers: Vec::new(),
                 })
                 .collect(),
             tools: selection(),
@@ -211,12 +222,12 @@ impl Resources {
 }
 async fn prepare(builder: &HostResourceBuilder, config: HostConfig) -> PreparedHostConfiguration {
     let credentials = HostCredentials {
-        model_keys: config
-            .models
-            .iter()
-            .map(|model| (model.model.clone(), SecretApiKey::new(MODEL_KEY).unwrap()))
+        provider_keys: config
+            .providers
+            .keys()
+            .map(|name| (name.clone(), SecretApiKey::new(MODEL_KEY).unwrap()))
             .collect(),
-        network_access_key: Some(HOST_KEY.into()),
+        remote_access_key: Some(HOST_KEY.into()),
     };
     builder
         .prepare_with_credentials(config, credentials)
@@ -643,9 +654,17 @@ async fn resource_rpc_shape_and_validation_match_on_real_pipes_and_tls() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn provider_and_network_catalog_and_multi_provider_network_select() {
-    use minicore_host_core::{DIRECT_NETWORK, NetworkProfile, ProviderSettings};
+    use minicore_host_core::{
+        DIRECT_NETWORK, HeaderStringSource, HeaderValueSource, NetworkProfile, ProviderHeaderEntry,
+        ProviderSettings,
+    };
 
     let http = HttpFixture::start().await;
+    let baseurl = http
+        .endpoint
+        .strip_suffix("/chat/completions")
+        .unwrap()
+        .to_owned();
     let mut config = HostConfig {
         name: "Multi-provider Host".into(),
         default_model: Some("alpha/m1".parse().unwrap()),
@@ -654,22 +673,20 @@ async fn provider_and_network_catalog_and_multi_provider_network_select() {
             (
                 "alpha".into(),
                 ProviderSettings {
-                    baseurl: "https://alpha.example.invalid/v1".into(),
-                    api: minicore_host_core::OpenAiModelApi::ChatCompletions,
+                    baseurl: baseurl.clone(),
+                    api: minicore_host_core::ProviderApi::ChatCompletions,
                     api_key_env: "ALPHA_KEY".into(),
                     stream: None,
                     request_timeout_ms: Some(45_000),
                     network: Some("us_proxy".into()),
-                    headers: vec![minicore_host_core::ModelHeaderEntry::EnvLine {
-                        env: "ALPHA_HDR".into(),
-                    }],
+                    headers: Vec::new(),
                 },
             ),
             (
                 "beta".into(),
                 ProviderSettings {
-                    baseurl: "https://beta.example.invalid/v1".into(),
-                    api: minicore_host_core::OpenAiModelApi::ChatCompletions,
+                    baseurl,
+                    api: minicore_host_core::ProviderApi::ChatCompletions,
                     api_key_env: "BETA_KEY".into(),
                     stream: None,
                     request_timeout_ms: None,
@@ -680,39 +697,25 @@ async fn provider_and_network_catalog_and_multi_provider_network_select() {
         ]
         .into(),
         models: vec![
-            OpenAiModelSettings {
-                api: minicore_host_core::OpenAiModelApi::ChatCompletions,
+            ModelSettings {
                 model: "alpha/m1".parse().unwrap(),
-                provider: Some("alpha".into()),
-                endpoint: http.endpoint.clone(),
+                provider: "alpha".into(),
                 provider_model: "m1".into(),
-                api_key_env: "ALPHA_KEY".into(),
                 context_window: 64_000,
                 supported_reasoning: vec![ReasoningPreference::Low, ReasoningPreference::High],
                 default_reasoning: Some(ReasoningPreference::High),
                 supports_tools: true,
-                request_timeout_ms: Some(45_000),
-                stream: None,
                 web_search: None,
-                network: Some("us_proxy".into()),
-                headers: Vec::new(),
             },
-            OpenAiModelSettings {
-                api: minicore_host_core::OpenAiModelApi::ChatCompletions,
+            ModelSettings {
                 model: "beta/m1".parse().unwrap(),
-                provider: Some("beta".into()),
-                endpoint: http.endpoint.clone(),
+                provider: "beta".into(),
                 provider_model: "m1".into(),
-                api_key_env: "BETA_KEY".into(),
                 context_window: 64_000,
                 supported_reasoning: vec![ReasoningPreference::Auto],
                 default_reasoning: None,
                 supports_tools: true,
-                request_timeout_ms: None,
-                stream: None,
                 web_search: None,
-                network: Some(DIRECT_NETWORK.into()),
-                headers: Vec::new(),
             },
         ],
         network: [
@@ -748,7 +751,16 @@ async fn provider_and_network_catalog_and_multi_provider_network_select() {
         },
         ..HostConfig::default()
     };
-    // Avoid unused mut warning if not mutated later.
+    let hdr_idx = config.inline_secrets.push_header_literal("alpha-val");
+    config
+        .providers
+        .get_mut("alpha")
+        .unwrap()
+        .headers
+        .push(ProviderHeaderEntry::Pair {
+            name: HeaderStringSource::Literal("X-Alpha".into()),
+            value: HeaderValueSource::Inline(hdr_idx),
+        });
     config.tools = selection();
     let builder = HostResourceBuilder::builtins().unwrap();
     let candidate = prepare(&builder, config).await;
@@ -756,7 +768,7 @@ async fn provider_and_network_catalog_and_multi_provider_network_select() {
     let operator = HostClient::in_process(host.clone()).unwrap();
     let observer = HostClient::in_process(host).unwrap();
 
-    // 1. HostInfo.resources exposes providers, networks, default_model, default_network, active_network.
+    // 1. HostInfo.resources exposes providers, networks, default_model, default_network.
     let info = observer.info(options()).await.unwrap();
     assert_eq!(info.resources.providers, 2);
     assert_eq!(info.resources.networks, 3);
@@ -765,7 +777,6 @@ async fn provider_and_network_catalog_and_multi_provider_network_select() {
         Some("alpha/m1")
     );
     assert_eq!(info.resources.default_network, "corp");
-    assert_eq!(info.resources.active_network, None);
 
     // 2. provider.list exposes provider-owned network & custom_header_count; model.list links provider + default_reasoning.
     let providers = observer.providers(options()).await.unwrap();
@@ -780,8 +791,9 @@ async fn provider_and_network_catalog_and_multi_provider_network_select() {
     assert_eq!(providers[1].custom_header_count, 0);
 
     let models = observer.models(options()).await.unwrap();
-    assert_eq!(models[0].provider.as_deref(), Some("alpha"));
+    assert_eq!(models[0].provider, "alpha");
     assert_eq!(models[0].default_reasoning, Some(ReasoningPreference::High));
+    assert!(!models[0].supports_web_search);
 
     // 3. network.list lists built-in direct first, then lexical profiles, reporting availability.
     let networks = observer.networks(options()).await.unwrap();
@@ -826,7 +838,25 @@ async fn provider_and_network_catalog_and_multi_provider_network_select() {
     assert_eq!(providers[0].active_network, DIRECT_NETWORK);
     assert_eq!(providers[1].active_network, DIRECT_NETWORK);
 
-    // 6. Selecting an unavailable profile fails cleanly with HostConfigInvalid.
+    // 6. Selecting with provider: None applies across ALL configured providers in one atomic step.
+    let res = operator
+        .select_network(
+            NetworkSelectRequest {
+                provider: None,
+                network: Some("corp".into()),
+            },
+            options(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.provider, None);
+    assert_eq!(res.active_network.as_deref(), Some("corp"));
+    assert_eq!(res.effective_network, "corp");
+    let providers = observer.providers(options()).await.unwrap();
+    assert_eq!(providers[0].active_network, "corp");
+    assert_eq!(providers[1].active_network, "corp");
+
+    // 7. Selecting an unavailable profile fails cleanly with HostConfigInvalid.
     let err = operator
         .select_network(
             NetworkSelectRequest {
@@ -841,11 +871,11 @@ async fn provider_and_network_catalog_and_multi_provider_network_select() {
         matches!(err, CallError::Business(f) if f.kind() == Some(FaultKind::HostConfigInvalid))
     );
 
-    // 7. Clearing alpha's override restores its configured default "us_proxy".
+    // 8. Clearing with provider: None restores EVERY provider to its configured default.
     let res = operator
         .select_network(
             NetworkSelectRequest {
-                provider: Some("alpha".into()),
+                provider: None,
                 network: None,
             },
             options(),
@@ -853,5 +883,8 @@ async fn provider_and_network_catalog_and_multi_provider_network_select() {
         .await
         .unwrap();
     assert_eq!(res.active_network, None);
-    assert_eq!(res.effective_network, "us_proxy");
+    assert_eq!(res.effective_network, "corp");
+    let providers = observer.providers(options()).await.unwrap();
+    assert_eq!(providers[0].active_network, "us_proxy");
+    assert_eq!(providers[1].active_network, DIRECT_NETWORK);
 }

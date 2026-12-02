@@ -245,7 +245,7 @@ async fn all_transports_retain_preparation_faults_and_whole_candidate_restart_re
             receipt.result,
             HostReloadResult::RestartRequired {
                 config_revision: 0,
-                fields: vec![RestartField::NetworkListen, RestartField::Logging]
+                fields: vec![RestartField::RemoteListen, RestartField::Logging]
             }
         );
         assert_eq!(

@@ -10,7 +10,7 @@ fn parse_diagnostics_keep_constraints_without_echoing_argument_values_or_unknown
         json!({"action":"wait",(secret):"another private value"}),
         json!({"action":"control","operation":"close_scope",(secret):"another private value"}),
         json!({"action":"wait","timeout_ms":secret}),
-        json!({"action":"create","resource":"session","target":{"host_id":secret,"agent_id":id()}}),
+        json!({"action":"update","resource":"agent","target":{"host_id":secret,"agent_id":id()},"changes":{"name":"x"}}),
     ] {
         let error = AgentAction::parse(input).unwrap_err();
         assert!(!error.message().contains("private"));
@@ -45,9 +45,11 @@ fn parse_diagnostics_keep_constraints_without_echoing_argument_values_or_unknown
         "create without resource requires nonblank text"
     );
     assert_eq!(
-        AgentAction::parse(json!({"action":"send","target":{"kind":"agent_default","host_id":id(),"agent_id":id()},"text":"task","delegate":true}))
-            .unwrap_err()
-            .message(),
+        AgentAction::parse(
+            json!({"action":"send","target":{"kind":"parent"},"text":"task","delegate":true})
+        )
+        .unwrap_err()
+        .message(),
         "delegate:true requires an explicit Session target"
     );
 }
@@ -63,15 +65,13 @@ fn agent() -> Value {
 }
 fn valid_calls() -> Vec<Value> {
     vec![
-        json!({"action":"create","resource":"agent","target":{"host_id":id()},"name":"reviewer","mode":"memory"}),
-        json!({"action":"create","resource":"session","target":agent()}),
+        json!({"action":"create","resource":"agent","name":"reviewer","mode":"memory"}),
+        json!({"action":"create","resource":"session","agent":id()}),
         json!({"action":"send","target":{"kind":"session","agent_id":id(),"session_id":id()},"text":"work"}),
         json!({"action":"inspect","target":{"kind":"agent","host_id":id(),"agent_id":id()},"include_config":true}),
         json!({"action":"inspect","target":{"kind":"session","agent_id":id(),"session_id":id()},"include_output":true}),
         json!({"action":"inspect","target":{"kind":"turn","agent_id":id(),"session_id":id(),"turn_id":id()}}),
         json!({"action":"inspect","target":{"kind":"toolcall","agent_id":id(),"session_id":id(),"turn_id":id(),"tool_call_id":"upstream-call"}}),
-        json!({"action":"inspect","target":{"kind":"message","agent_id":id(),"session_id":id(),"message_id":id()}}),
-        json!({"action":"inspect","target":{"kind":"receipt","host_id":id(),"operation_id":id()}}),
         json!({"action":"wait"}),
         json!({"action":"control","operation":"cancel_turn","target":session(),"turn_id":id()}),
         json!({"action":"control","operation":"cancel_turn","target":{"member":"review"},"turn_id":id()}),
@@ -84,7 +84,7 @@ fn valid_calls() -> Vec<Value> {
         json!({"action":"update","resource":"session","target":session(),"changes":{"title":null,"workspace":null}}),
         json!({"action":"create","member":"review","text":"review changes"}),
         json!({"action":"create","agent":"reviewer","member":"review-1","text":"review changes"}),
-        json!({"action":"create","text":"review changes","member":"review","target":agent(),"mode":"persistent","settings":{"reasoning":"high"}}),
+        json!({"action":"create","text":"review changes","member":"review","agent":id(),"mode":"persistent","settings":{"reasoning":"high"}}),
         json!({"action":"create","member":"lead","text":"coordinate work","allow_delegation":true}),
         json!({"action":"create","resource":"agent","name":"lead","mode":"memory","text":"coordinate work","allow_delegation":true,"max_children":1}),
         json!({"action":"create","resource":"agent","name":"Code Reviewer","member":"sec-review","from_agent":"reviewer","mode":"memory","text":"audit"}),
@@ -141,19 +141,20 @@ fn branch_specific_fields_and_nullability_are_strict() {
         json!({"action":"wait","timeout_ms":null}),
         json!({"action":"control","operation":"close_scope","target":session()}),
         json!({"action":"control","operation":"close_session","target":session(),"keep_inbox":true}),
-        json!({"action":"create","resource":"session","target":agent(),"from_agent_id":id()}),
-        json!({"action":"create","resource":"session","agent":"reviewer","target":agent()}),
+        json!({"action":"create","resource":"session","agent":id(),"from_agent":id()}),
+        json!({"action":"create","resource":"session","target":agent()}),
         json!({"action":"create","resource":"session","member":"orphan"}),
         json!({"action":"create","text":"missing member"}),
         json!({"action":"create","member":"bad space","text":"review"}),
-        json!({"action":"create","resource":"agent","target":{"host_id":id()},"name":"reviewer"}),
+        json!({"action":"create","resource":"agent","target":{"host_id":id()},"name":"reviewer","mode":"memory"}),
+        json!({"action":"create","resource":"agent","name":"reviewer"}),
         json!({"action":"create","resource":"agent","name":"Bad Name With Spaces","mode":"memory","text":"needs explicit member"}),
         json!({"action":"create"}),
         json!({"action":"create","text":" \n\t"}),
         json!({"action":"create","text":null}),
         json!({"action":"create","text":123}),
         json!({"action":"create","resource":null,"text":"review"}),
-        json!({"action":"send","target":{"kind":"agent_default","host_id":id(),"agent_id":id()},"text":"work","delegate":true}),
+        json!({"action":"send","target":{"kind":"agent_default","host_id":id(),"agent_id":id()},"text":"work"}),
         json!({"action":"send","target":{"kind":"member","member":"auth-api"},"text":"work","delegate":true}),
         json!({"action":"send","target":{"kind":"children"},"text":"work","delegate":true}),
         json!({"action":"send","target":{"kind":"children"},"text":"work","in_reply_to":id()}),
@@ -167,7 +168,8 @@ fn branch_specific_fields_and_nullability_are_strict() {
         json!({"action":"update","resource":"session","target":session(),"changes":{"model":null}}),
         json!({"action":"update","resource":"session","target":session(),"changes":{"execution":{"tool_timeout_ms":0}}}),
         json!({"action":"inspect","target":{"kind":"turn","agent_id":id(),"session_id":id(),"turn_id":id()},"include_config":true}),
-        json!({"action":"inspect","target":{"kind":"receipt","host_id":id(),"operation_id":id()},"include_output":true}),
+        json!({"action":"inspect","target":{"kind":"message","agent_id":id(),"session_id":id(),"message_id":id()}}),
+        json!({"action":"inspect","target":{"kind":"receipt","host_id":id(),"operation_id":id()}}),
         json!({"action":"inspect","target":{"kind":"children"}}),
         json!({"action":"inspect","target":{"kind":"team"},"include_output":true}),
         json!({"action":"inspect","target":{"kind":"parent"},"history_page":{"limit":2}}),
@@ -198,7 +200,6 @@ fn branch_specific_fields_and_nullability_are_strict() {
 fn defaults_are_business_defaults_and_wait_has_no_implicit_timeout() {
     let AgentAction::Create(CreateAction::Session {
         agent,
-        target,
         member,
         mode,
         text,
@@ -209,7 +210,6 @@ fn defaults_are_business_defaults_and_wait_has_no_implicit_timeout() {
         panic!()
     };
     assert!(agent.is_none());
-    assert!(target.is_none());
     assert_eq!(member.as_deref(), Some("review"));
     assert!(mode.is_none());
     assert_eq!(text.as_deref(), Some("review changes"));
@@ -260,7 +260,7 @@ fn grant_fields_require_a_new_delegation_request_with_a_positive_enabled_limit()
         json!({"action":"create","resource":"session","allow_delegation":false}),
         json!({"action":"create","resource":"agent","name":"empty","mode":"memory","text":" ","allow_delegation":true}),
         json!({"action":"send","target":{"kind":"session","agent_id":id(),"session_id":id()},"text":"note","allow_delegation":false}),
-        json!({"action":"send","target":{"kind":"agent_default","host_id":id(),"agent_id":id()},"text":"work","delegate":true,"allow_delegation":true}),
+        json!({"action":"send","target":{"kind":"parent"},"text":"work","delegate":true,"allow_delegation":true}),
         json!({"action":"inspect","allow_delegation":true}),
     ] {
         assert!(

@@ -17,11 +17,10 @@ pub use collaboration::*;
 pub use configuration::{
     DIRECT_NETWORK, DollarValue, HeaderStringSource, HeaderValueSource, HeadersConfig, HostConfig,
     HostConfigSnapshot, HostConfigurationFuture, HostConfigurationPreparer, HostReloadResult,
-    LogLevel, LogOutput, LogSettings, ModelDescription, ModelHeaderEntry, NetworkDescription,
-    NetworkProfile, OpenAiModelApi, OpenAiModelSettings, OpenAiWebSearch,
-    PreparedHostConfiguration, ProviderDescription, ProviderSettings, RemoteSettings,
-    ResponsesStream, RestartField, ToolEnvironmentExclusions, is_valid_env_identifier,
-    parse_dollar_value,
+    LogLevel, LogOutput, LogSettings, ModelDescription, ModelSettings, NetworkDescription,
+    NetworkProfile, PreparedHostConfiguration, ProviderApi, ProviderDescription,
+    ProviderHeaderEntry, ProviderSettings, RemoteSettings, ResponsesStream, RestartField,
+    ToolEnvironmentExclusions, is_valid_env_identifier, parse_dollar_value, provider_endpoint,
 };
 pub use context::*;
 mod host;

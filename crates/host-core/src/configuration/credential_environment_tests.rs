@@ -16,29 +16,37 @@ impl ResourceResolver for NoResources {
 }
 
 fn config(models: &[&str], network: Option<&str>) -> HostConfig {
-    HostConfig {
-        default_model: None,
-        models: models
-            .iter()
-            .enumerate()
-            .map(|(index, name)| OpenAiModelSettings {
-                api: OpenAiModelApi::ChatCompletions,
-                model: format!("custom/provider/model{index}").parse().unwrap(),
-                provider: None,
-                endpoint: "http://127.0.0.1:1/v1/chat/completions".into(),
-                provider_model: "test-model".into(),
+    let mut providers = BTreeMap::new();
+    let mut entries = Vec::new();
+    for (index, name) in models.iter().enumerate() {
+        let provider_name = format!("provider{index}");
+        providers.insert(
+            provider_name.clone(),
+            ProviderSettings {
+                baseurl: "http://127.0.0.1:1/v1".into(),
+                api: ProviderApi::ChatCompletions,
                 api_key_env: (*name).into(),
-                context_window: 1_000,
-                supported_reasoning: vec![ReasoningPreference::Auto],
-                default_reasoning: None,
-                supports_tools: true,
-                request_timeout_ms: None,
                 stream: None,
-                web_search: None,
+                request_timeout_ms: None,
                 network: None,
                 headers: Vec::new(),
-            })
-            .collect(),
+            },
+        );
+        entries.push(ModelSettings {
+            model: format!("custom/provider/model{index}").parse().unwrap(),
+            provider: provider_name,
+            provider_model: "test-model".into(),
+            context_window: 1_000,
+            supported_reasoning: vec![ReasoningPreference::Auto],
+            default_reasoning: None,
+            supports_tools: true,
+            web_search: None,
+        });
+    }
+    HostConfig {
+        default_model: None,
+        providers,
+        models: entries,
         remote: RemoteSettings {
             listen: None,
             access_key_env: network.map(str::to_owned),

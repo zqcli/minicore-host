@@ -22,11 +22,14 @@ impl Host {
             .state
             .lock()
             .expect("Host configuration mutex poisoned");
-        cfg.snapshot
-            .config
+        let config = &cfg.snapshot.config;
+        config
             .models
             .iter()
-            .map(|m| (m.model.as_str().to_owned(), m.api_key_env.clone()))
+            .filter_map(|m| {
+                let provider = config.provider_for(m)?;
+                Some((m.model.as_str().to_owned(), provider.api_key_env.clone()))
+            })
             .collect()
     }
 

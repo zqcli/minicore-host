@@ -768,7 +768,7 @@ impl ScopeManager {
     ///   regardless of whether the member is currently active or already settled
     ///   (sending to a settled, still-retained member automatically continues it
     ///   as a new delegated run preserving conversation history).
-    /// - Delegated children cannot send via `kind:agent_default` or outside their scope.
+    /// - Delegated children cannot send outside their scope.
     pub(crate) fn resolve_send_target(
         &self,
         caller: &SessionRef,
@@ -858,10 +858,6 @@ impl ScopeManager {
                         session_id: parent.session_id,
                     }))
                 }
-                SendTarget::AgentDefault { .. } => Err(Fault::new(
-                    FaultKind::SessionOwnershipMismatch,
-                    "delegated sessions cannot send to agent_default; use kind:parent, kind:member, or an exact session within the delegation scope",
-                )),
                 SendTarget::Session {
                     agent_id,
                     session_id,
@@ -896,12 +892,6 @@ impl ScopeManager {
                 SendTarget::Parent => Err(invalid(
                     "kind:parent is only valid inside a delegated child session",
                 )),
-                SendTarget::AgentDefault { host_id, agent_id } => {
-                    Ok(ResolvedSendTarget::Message(MessageTarget::AgentDefault {
-                        host_id,
-                        agent_id,
-                    }))
-                }
                 SendTarget::Session {
                     agent_id,
                     session_id,

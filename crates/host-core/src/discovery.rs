@@ -28,8 +28,6 @@ pub struct HostResourceSummary {
     pub default_model: Option<ModelRef>,
     #[serde(default = "default_network_direct")]
     pub default_network: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_network: Option<String>,
 }
 
 /// Facts held by the embedding Host. Authentication being enabled does not
@@ -38,7 +36,7 @@ pub struct HostResourceSummary {
 pub struct HostFacilities {
     pub storage_open: bool,
     pub execution_resources: bool,
-    pub network_authentication: bool,
+    pub remote_authentication: bool,
 }
 
 /// Exclusive lexical Agent-ID cursor. No limit means all remaining entries.

@@ -67,13 +67,9 @@ pub trait ResourceResolver: Send + Sync + 'static {
     fn check_network(&self, _name: &str) -> Result<(), Fault> {
         Ok(())
     }
-    /// Updates runtime outbound network overrides (Host-wide and per-provider).
+    /// Updates runtime per-provider outbound network overrides.
     /// Existing in-flight Turns keep their already-bound model transports.
-    fn set_network_overrides(
-        &self,
-        _global: Option<String>,
-        _providers: BTreeMap<String, String>,
-    ) -> Result<(), Fault> {
+    fn set_network_overrides(&self, _providers: BTreeMap<String, String>) -> Result<(), Fault> {
         Ok(())
     }
 }

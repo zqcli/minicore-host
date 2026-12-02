@@ -101,17 +101,30 @@ impl WorkspaceRef {
     }
 }
 
+fn default_compaction_enabled() -> bool {
+    true
+}
+fn default_compaction_trigger_percent() -> u8 {
+    95
+}
+fn default_compaction_target_percent() -> u8 {
+    50
+}
+
 validated_dto!(CompactionSettings, CompactionSettingsWire, "CompactionSettingsWire" {
+    #[serde(default = "default_compaction_enabled")]
     enabled: bool,
+    #[serde(default = "default_compaction_trigger_percent")]
     trigger_percent: u8,
+    #[serde(default = "default_compaction_target_percent")]
     target_percent: u8,
 });
 impl Default for CompactionSettings {
     fn default() -> Self {
         Self {
-            enabled: true,
-            trigger_percent: 95,
-            target_percent: 50,
+            enabled: default_compaction_enabled(),
+            trigger_percent: default_compaction_trigger_percent(),
+            target_percent: default_compaction_target_percent(),
         }
     }
 }
@@ -130,18 +143,34 @@ impl CompactionSettings {
     }
 }
 
+fn default_model_timeout_ms() -> u64 {
+    600_000
+}
+fn default_tool_timeout_ms() -> u64 {
+    1_800_000
+}
+fn default_model_retry_attempts() -> u8 {
+    4
+}
+fn default_model_retry_base_delay_ms() -> u64 {
+    100
+}
+
 validated_dto!(
     /// Supported execution values only. No application capacities, counts,
     /// entity quotas, input-size caps, or mutable process-global directory.
     ExecutionSettings, ExecutionSettingsWire, "ExecutionSettingsWire" {
         #[serde(default)]
         approval: ApprovalMode,
-        prompt_timeout_ms: u64,
+        #[serde(default = "default_model_timeout_ms")]
         model_timeout_ms: u64,
-        policy_timeout_ms: u64,
+        #[serde(default = "default_tool_timeout_ms")]
         tool_timeout_ms: u64,
+        #[serde(default = "default_model_retry_attempts")]
         model_retry_attempts: u8,
+        #[serde(default = "default_model_retry_base_delay_ms")]
         model_retry_base_delay_ms: u64,
+        #[serde(default)]
         compaction: CompactionSettings,
     }
 );
@@ -149,23 +178,17 @@ impl Default for ExecutionSettings {
     fn default() -> Self {
         Self {
             approval: ApprovalMode::default(),
-            prompt_timeout_ms: 30_000,
-            model_timeout_ms: 600_000,
-            policy_timeout_ms: 30_000,
-            tool_timeout_ms: 1_800_000,
-            model_retry_attempts: 4,
-            model_retry_base_delay_ms: 100,
+            model_timeout_ms: default_model_timeout_ms(),
+            tool_timeout_ms: default_tool_timeout_ms(),
+            model_retry_attempts: default_model_retry_attempts(),
+            model_retry_base_delay_ms: default_model_retry_base_delay_ms(),
             compaction: CompactionSettings::default(),
         }
     }
 }
 impl ExecutionSettings {
     pub fn validate(&self) -> Result<(), ValidationError> {
-        if self.prompt_timeout_ms == 0
-            || self.model_timeout_ms == 0
-            || self.policy_timeout_ms == 0
-            || self.tool_timeout_ms == 0
-        {
+        if self.model_timeout_ms == 0 || self.tool_timeout_ms == 0 {
             return Err(invalid("execution timeouts must be positive milliseconds"));
         }
         // These are the existing Runtime driver's legal retry/deadline ranges.
@@ -181,7 +204,7 @@ impl ExecutionSettings {
     }
 }
 
-/// An explicit per-session override of the selected model's hosted search default.
+/// An explicit per-session or model default mode for provider-hosted web search.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WebSearchMode {
@@ -192,12 +215,15 @@ pub enum WebSearchMode {
 
 validated_dto!(SessionDefaults, SessionDefaultsWire, "SessionDefaultsWire" {
     model: ModelRef,
+    #[serde(default)]
     reasoning: ReasoningPreference,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     web_search: Option<WebSearchMode>,
+    #[serde(default)]
     tools: Vec<ToolBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     workspace: Option<WorkspaceRef>,
+    #[serde(default)]
     execution: ExecutionSettings,
 });
 impl Default for SessionDefaults {

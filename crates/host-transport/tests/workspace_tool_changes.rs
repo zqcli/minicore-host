@@ -309,13 +309,13 @@ async fn persistent(data: &std::path::Path, http: &HttpFixture) -> Arc<Host> {
     let config = prepared.config().clone();
     Host::open_configured(data, config, |config| async {
         let credentials = HostCredentials {
-            model_keys: [(
-                config.models[0].model.clone(),
+            provider_keys: [(
+                config.models[0].provider.clone(),
                 SecretApiKey::new("task044-fixture-only-key").unwrap(),
             )]
             .into_iter()
             .collect(),
-            network_access_key: Some(compaction_common::KEY.into()),
+            remote_access_key: Some(compaction_common::KEY.into()),
         };
         HostResourceBuilder::builtins()
             .unwrap()

@@ -117,22 +117,27 @@ async fn actual_host_facilities_and_query_values_do_not_retain_resources() {
     let config = HostConfig {
         name: "owner discovery".into(),
         default_model: None,
-        models: vec![OpenAiModelSettings {
-            api: minicore_host_core::OpenAiModelApi::ChatCompletions,
+        providers: std::collections::BTreeMap::from([(
+            "configured".into(),
+            ProviderSettings {
+                baseurl: "https://example.invalid/v1".into(),
+                api: minicore_host_core::ProviderApi::ChatCompletions,
+                api_key_env: "TASK071_TEST_SECRET".into(),
+                stream: None,
+                request_timeout_ms: None,
+                network: None,
+                headers: Vec::new(),
+            },
+        )]),
+        models: vec![ModelSettings {
             model: "configured/model".parse().unwrap(),
-            provider: None,
-            endpoint: "https://example.invalid/v1".into(),
+            provider: "configured".into(),
             provider_model: "provider-model".into(),
-            api_key_env: "TASK071_TEST_SECRET".into(),
             context_window: 4096,
             supported_reasoning: vec![ReasoningPreference::Auto],
             default_reasoning: None,
             supports_tools: true,
-            request_timeout_ms: None,
-            stream: None,
             web_search: None,
-            network: None,
-            headers: Vec::new(),
         }],
         tools: vec![ToolBinding {
             name: "fixture".into(),
@@ -154,15 +159,10 @@ async fn actual_host_facilities_and_query_values_do_not_retain_resources() {
     assert_eq!((info.resources.models, info.resources.tools), (1, 1));
     assert!(!info.facilities.storage_open);
     assert!(info.facilities.execution_resources);
-    assert!(!info.facilities.network_authentication);
+    assert!(!info.facilities.remote_authentication);
     host.configure_network_access(Some("fixture credential".into()))
         .unwrap();
-    assert!(
-        host.info(&caller)
-            .unwrap()
-            .facilities
-            .network_authentication
-    );
+    assert!(host.info(&caller).unwrap().facilities.remote_authentication);
     let held_list = host
         .list_agents(&caller, &AgentListRequest::default())
         .unwrap();

@@ -40,7 +40,11 @@ async fn malformed_arguments_return_failed_diagnostics_without_entering_an_owner
 async fn create_without_text_only_creates_and_never_registers_delegation() {
     let port = FixtureTurn::new();
     let tool = AgentTool::new(port.port(), ScopeManager::new());
-    let output=invoke(&tool,json!({"action":"create","resource":"agent","target":{"host_id":port.source.host_id},"name":"empty","mode":"memory"})).await;
+    let output = invoke(
+        &tool,
+        json!({"action":"create","resource":"agent","name":"empty","mode":"memory"}),
+    )
+    .await;
     assert_eq!(output["kind"], "agent.create");
     assert!(output.get("message_id").is_none());
     assert_eq!(*port.state.events.lock().unwrap(), vec!["create_agent"]);
@@ -93,7 +97,7 @@ async fn sessions_default_to_the_callers_agent_and_inherit_its_session_settings(
 async fn create_registers_receiver_before_acceptance_and_returns_real_facts() {
     let port = FixtureTurn::new();
     let tool = AgentTool::new(port.port(), ScopeManager::new());
-    let output=invoke(&tool,json!({"action":"create","resource":"session","target":{"host_id":port.source.host_id,"agent_id":port.source.session.agent_id},"member":"worker-1","text":"work"})).await;
+    let output=invoke(&tool,json!({"action":"create","resource":"session","agent":port.source.session.agent_id,"member":"worker-1","text":"work"})).await;
     assert_eq!(output["kind"], "session.create");
     assert_eq!(output["result"]["delivery"], "accepted");
     assert_eq!(output["result"]["steps"]["message"]["status"], "succeeded");
@@ -156,7 +160,7 @@ async fn failed_preparation_preserves_creation_and_does_not_accept_task() {
     let port = FixtureTurn::new();
     port.state.prepare_fails.store(true, Ordering::Release);
     let tool = AgentTool::new(port.port(), ScopeManager::new());
-    let output=invoke(&tool,json!({"action":"create","resource":"agent","target":{"host_id":port.source.host_id},"name":"reviewer","mode":"memory","text":"work"})).await;
+    let output=invoke(&tool,json!({"action":"create","resource":"agent","name":"reviewer","mode":"memory","text":"work"})).await;
     assert_eq!(output["result"]["steps"]["agent"]["status"], "succeeded");
     assert_eq!(output["result"]["steps"]["session"]["status"], "succeeded");
     assert_eq!(output["result"]["steps"]["message"]["status"], "failed");
@@ -205,7 +209,11 @@ async fn expired_turn_is_business_fault_and_cannot_use_owner_ports() {
     let port = FixtureTurn::new();
     port.active.store(false, Ordering::Release);
     let tool = AgentTool::new(port.port(), ScopeManager::new());
-    let output=invoke(&tool,json!({"action":"create","resource":"agent","target":{"host_id":port.source.host_id},"name":"empty","mode":"memory"})).await;
+    let output = invoke(
+        &tool,
+        json!({"action":"create","resource":"agent","name":"empty","mode":"memory"}),
+    )
+    .await;
     assert!(output.get("error").is_some());
     assert!(port.state.events.lock().unwrap().is_empty());
 }
@@ -368,7 +376,7 @@ async fn dropped_startup_wait_still_cleans_a_created_temporary_session() {
     let tool = Arc::new(AgentTool::new(port.port(), ScopeManager::new()));
     let context = context();
     let cancellation = context.cancellation.clone();
-    let args = json!({"action":"create","resource":"session","target":{"host_id":port.source.host_id,"agent_id":port.source.session.agent_id},"member":"dropped-worker","text":"work"});
+    let args = json!({"action":"create","resource":"session","agent":port.source.session.agent_id,"member":"dropped-worker","text":"work"});
     let caller = tokio::spawn({
         let tool = Arc::clone(&tool);
         async move {
@@ -436,7 +444,7 @@ async fn dropped_startup_wait_still_cleans_a_created_temporary_session() {
 }
 
 #[tokio::test]
-async fn f1_delegated_child_uses_parent_target_and_blocks_cross_scope_and_agent_default() {
+async fn f1_delegated_child_uses_parent_target_and_blocks_cross_scope() {
     let root = FixtureTurn::new();
     let scopes = ScopeManager::new();
     let root_tool = AgentTool::new(root.port(), Arc::clone(&scopes));
@@ -460,32 +468,6 @@ async fn f1_delegated_child_uses_parent_target_and_blocks_cross_scope_and_agent_
     .await;
     assert_eq!(sent["agent_id"], root.source.session.agent_id.as_str());
     assert_eq!(sent["session_id"], root.source.session.session_id.as_str());
-
-    // H7: delegated child is forbidden from sending to `agent_default`.
-    let failed_default = child_tool
-        .execute(
-            ToolInvocation::new(
-                "send-default".parse().unwrap(),
-                "agent".parse().unwrap(),
-                json!({
-                    "action":"send",
-                    "target":{"kind":"agent_default","host_id":root.source.host_id,"agent_id":root.source.session.agent_id},
-                    "text":"misrouted"
-                }),
-            )
-            .unwrap(),
-            context(),
-        )
-        .await
-        .unwrap();
-    let ToolExecutionOutcome::Failed(out) = failed_default else {
-        panic!("delegated child send to agent_default must be rejected");
-    };
-    assert!(
-        out.content().as_str().contains("agent_default"),
-        "{}",
-        out.content().as_str()
-    );
 
     // H7: delegated child cannot send to an unrelated session outside its scope.
     let outsider = session();

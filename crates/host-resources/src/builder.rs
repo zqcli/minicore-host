@@ -7,10 +7,10 @@ use crate::{
 };
 use minicore_host_core::{
     DIRECT_NETWORK, DollarValue, HeaderStringSource, HeaderValueSource, HostConfig,
-    HostConfigurationFuture, HostConfigurationPreparer, ModelHeaderEntry, OpenAiModelApi,
-    OpenAiModelSettings, OpenAiWebSearch, PreparedHostConfiguration, parse_dollar_value,
+    HostConfigurationFuture, HostConfigurationPreparer, PreparedHostConfiguration, ProviderApi,
+    ProviderHeaderEntry, ProviderSettings, parse_dollar_value,
 };
-use minicore_host_protocol::{Fault, FaultKind};
+use minicore_host_protocol::{Fault, FaultKind, WebSearchMode};
 use minicore_host_provider::{
     CustomHeaders, DEFAULT_CONNECT_TIMEOUT, OpenAiChatConfig, OpenAiChatModel,
     OpenAiResponsesConfig, OpenAiResponsesModel, OutboundConfig, OutboundTransport, SecretApiKey,
@@ -28,13 +28,24 @@ pub struct HostResourceBuilder {
 }
 /// Explicit private inputs, for embedding and isolated tests. Never serialized.
 pub struct HostCredentials {
-    pub model_keys: BTreeMap<minicore_host_protocol::ModelRef, SecretApiKey>,
-    pub network_access_key: Option<String>,
+    pub provider_keys: BTreeMap<String, SecretApiKey>,
+    pub remote_access_key: Option<String>,
 }
 impl std::fmt::Debug for HostCredentials {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("HostCredentials([REDACTED])")
     }
+}
+
+struct PreparedProvider {
+    api: ProviderApi,
+    endpoint: String,
+    key: SecretApiKey,
+    headers: CustomHeaders,
+    transport: OutboundTransport,
+    network_name: String,
+    request_timeout: Option<Duration>,
+    prefer_websocket: bool,
 }
 
 impl HostResourceBuilder {
@@ -54,18 +65,16 @@ impl HostResourceBuilder {
     /// Calling this method does not apply the result to any Host.
     pub async fn prepare(&self, config: HostConfig) -> Result<PreparedHostConfiguration, Fault> {
         config.validate()?;
-        let mut model_keys = BTreeMap::new();
-        for model in &config.models {
-            model_keys.insert(
-                model.model.clone(),
-                match config.inline_model_keys.get(&model.model) {
-                    Some(value) => SecretApiKey::new(value),
-                    None => SecretApiKey::from_env(&model.api_key_env),
-                }
-                .map_err(|error| invalid(format!("model {}: {error}", model.model)))?,
-            );
+        let mut provider_keys = BTreeMap::new();
+        for (name, provider) in &config.providers {
+            let key = match config.inline_secrets.provider_key(name) {
+                Some(value) => SecretApiKey::new(value),
+                None => SecretApiKey::from_env(&provider.api_key_env),
+            }
+            .map_err(|error| invalid(format!("provider {name}: {error}")))?;
+            provider_keys.insert(name.clone(), key);
         }
-        let network_access_key = config
+        let remote_access_key = config
             .remote
             .access_key_env
             .as_ref()
@@ -77,8 +86,8 @@ impl HostResourceBuilder {
         self.prepare_with_credentials(
             config,
             HostCredentials {
-                model_keys,
-                network_access_key,
+                provider_keys,
+                remote_access_key,
             },
         )
         .await
@@ -107,15 +116,62 @@ impl HostResourceBuilder {
                 })?;
                 selected_specs.push(spec.clone());
             }
-            let mut outbounds: BTreeMap<String, Result<OutboundTransport, Fault>> = BTreeMap::new();
-            outbounds.insert(
+            let mut networks: BTreeMap<String, Result<OutboundTransport, Fault>> = BTreeMap::new();
+            networks.insert(
                 DIRECT_NETWORK.to_owned(),
-                Ok(prepare_outbound(&config, DIRECT_NETWORK)?),
+                Ok(prepare_network(&config, DIRECT_NETWORK)?),
             );
+            let mut prepared_providers = BTreeMap::new();
+            for (name, provider) in &config.providers {
+                let key = credentials
+                    .provider_keys
+                    .remove(name)
+                    .ok_or_else(|| invalid(format!("provider {name} credential is missing")))?;
+                let endpoint = provider
+                    .endpoint()
+                    .ok_or_else(|| invalid(format!("provider {name} has an invalid baseurl")))?;
+                let network_name = config.effective_provider_network(provider).to_owned();
+                let transport = match networks.get(&network_name) {
+                    Some(Ok(transport)) => transport.clone(),
+                    Some(Err(fault)) => return Err(fault.clone()),
+                    None => {
+                        let built = prepare_network(&config, &network_name)?;
+                        networks.insert(network_name.clone(), Ok(built.clone()));
+                        built
+                    }
+                };
+                let headers = prepare_provider_headers(&config, name, provider)?;
+                prepared_providers.insert(
+                    name.as_str(),
+                    PreparedProvider {
+                        api: provider.api,
+                        endpoint,
+                        key,
+                        headers,
+                        transport,
+                        network_name,
+                        request_timeout: provider.request_timeout_ms.map(Duration::from_millis),
+                        prefer_websocket: provider
+                            .stream
+                            .is_some_and(|mode| mode == minicore_host_core::ResponsesStream::Wss),
+                    },
+                );
+            }
+            if !credentials.provider_keys.is_empty() {
+                return Err(invalid("credentials include an unconfigured provider name"));
+            }
             let mut models = BTreeMap::new();
             let mut model_providers = BTreeMap::new();
-            let mut default_outbounds = BTreeMap::new();
+            let mut default_networks = BTreeMap::new();
             for settings in &config.models {
+                let provider = prepared_providers
+                    .get(settings.provider.as_str())
+                    .ok_or_else(|| {
+                        invalid(format!(
+                            "model {} references unknown provider {:?}",
+                            settings.model, settings.provider
+                        ))
+                    })?;
                 let descriptor = ModelDescriptor::new(
                     settings
                         .model
@@ -132,89 +188,66 @@ impl HostResourceBuilder {
                     settings.supports_tools,
                 )
                 .map_err(|_| invalid("model capabilities are invalid"))?;
-                let key = credentials
-                    .model_keys
-                    .remove(&settings.model)
-                    .ok_or_else(|| {
-                        invalid(format!("model {} credential is missing", settings.model))
-                    })?;
-                let outbound_name = config.effective_network(settings);
-                let outbound = match outbounds.get(outbound_name) {
-                    Some(Ok(transport)) => transport.clone(),
-                    Some(Err(fault)) => return Err(fault.clone()),
-                    None => {
-                        let built = prepare_outbound(&config, outbound_name)?;
-                        outbounds.insert(outbound_name.to_owned(), Ok(built.clone()));
-                        built
-                    }
-                };
-                let headers = prepare_model_headers(&config, settings)?;
-                let timeout = settings.request_timeout_ms.map(Duration::from_millis);
-                let model = match settings.api {
-                    OpenAiModelApi::ChatCompletions => {
+                let model = match provider.api {
+                    ProviderApi::ChatCompletions => {
                         let mut connection = OpenAiChatConfig::new(
-                            settings.endpoint.clone(),
+                            provider.endpoint.clone(),
                             settings.provider_model.clone(),
                             descriptor,
                         );
-                        connection.request_timeout = timeout;
-                        connection.outbound = Some(outbound);
-                        connection.headers = headers;
-                        OpenAiChatModel::new(connection, key)
+                        connection.request_timeout = provider.request_timeout;
+                        connection.outbound = Some(provider.transport.clone());
+                        connection.headers = provider.headers.clone();
+                        OpenAiChatModel::new(connection, provider.key.clone())
                             .map(|model| PreparedModel::Chat(Arc::new(model)))
                     }
-                    OpenAiModelApi::Responses => {
+                    ProviderApi::Responses => {
                         let mut connection = OpenAiResponsesConfig::new(
-                            settings.endpoint.clone(),
+                            provider.endpoint.clone(),
                             settings.provider_model.clone(),
                             descriptor,
                         );
-                        connection.request_timeout = timeout;
-                        connection.prefer_websocket = settings
-                            .stream
-                            .is_some_and(|mode| mode == minicore_host_core::ResponsesStream::Wss);
-                        connection.web_search = settings
-                            .web_search
-                            .map(|mode| mode == OpenAiWebSearch::Live);
-                        connection.outbound = Some(outbound);
-                        connection.headers = headers;
-                        OpenAiResponsesModel::new(connection, key)
+                        connection.request_timeout = provider.request_timeout;
+                        connection.prefer_websocket = provider.prefer_websocket;
+                        connection.web_search = match settings.web_search {
+                            Some(WebSearchMode::Live) => Some(true),
+                            Some(WebSearchMode::Cached) => Some(false),
+                            Some(WebSearchMode::Off) | None => None,
+                        };
+                        connection.outbound = Some(provider.transport.clone());
+                        connection.headers = provider.headers.clone();
+                        OpenAiResponsesModel::new(connection, provider.key.clone())
                             .map(|model| PreparedModel::Responses(Arc::new(model)))
                     }
                 }
                 .map_err(|error| invalid(format!("model {}: {error}", settings.model)))?;
                 model_providers.insert(settings.model.clone(), settings.provider.clone());
-                default_outbounds.insert(settings.model.clone(), outbound_name.to_owned());
+                default_networks.insert(settings.model.clone(), provider.network_name.clone());
                 models.insert(settings.model.clone(), model);
             }
-            if !credentials.model_keys.is_empty() {
-                return Err(invalid(
-                    "credentials include an unconfigured model reference",
-                ));
-            }
             // Prepare all declared network profiles so runtime `network.select`
-            // can switch providers or Host traffic without reloading config.
-            // Unreferenced profiles with unset optional env vars retain their
-            // preparation error for `network.list` and reject selection cleanly.
+            // can switch providers without reloading config. Unreferenced
+            // profiles with unset optional env vars retain their preparation
+            // error for `network.list` and reject selection cleanly.
             for name in config.network.keys() {
-                if !outbounds.contains_key(name) {
-                    let result = prepare_outbound(&config, name);
+                if !networks.contains_key(name) {
+                    let result = prepare_network(&config, name);
                     if config.default_network.as_deref() == Some(name.as_str()) {
                         let transport = result?;
-                        outbounds.insert(name.clone(), Ok(transport));
+                        networks.insert(name.clone(), Ok(transport));
                     } else {
-                        outbounds.insert(name.clone(), result);
+                        networks.insert(name.clone(), result);
                     }
                 }
             }
-            let access_key = credentials.network_access_key;
+            let access_key = credentials.remote_access_key;
             let resources = Arc::new(ProductionResources {
                 workspaces,
                 models,
                 model_providers,
-                default_outbounds,
-                outbounds,
-                network_overrides: std::sync::Mutex::new(Default::default()),
+                default_networks,
+                networks,
+                network_overrides: std::sync::Mutex::new(BTreeMap::new()),
                 model_variants: std::sync::Mutex::new(BTreeMap::new()),
                 tools,
                 enabled: config.tools.iter().map(|tool| tool.name.clone()).collect(),
@@ -228,7 +261,7 @@ impl HostResourceBuilder {
     }
 }
 
-fn prepare_outbound(config: &HostConfig, name: &str) -> Result<OutboundTransport, Fault> {
+fn prepare_network(config: &HostConfig, name: &str) -> Result<OutboundTransport, Fault> {
     if name == DIRECT_NETWORK {
         return OutboundTransport::direct()
             .map_err(|err| invalid(format!("network {DIRECT_NETWORK}: {err}")));
@@ -240,16 +273,16 @@ fn prepare_outbound(config: &HostConfig, name: &str) -> Result<OutboundTransport
     })?;
 
     let proxy = match config
-        .inline_model_keys
-        .outbound_proxy(name)
+        .inline_secrets
+        .network_proxy(name)
         .or(settings.proxy.as_deref())
     {
         None => None,
         Some(raw) => {
-            let resolved = resolve_dollar_field(raw, &format!("outbound {name} proxy"))?;
+            let resolved = resolve_dollar_field(raw, &format!("network {name} proxy"))?;
             let trimmed = resolved.trim();
             if trimmed.is_empty() {
-                return Err(invalid(format!("outbound {name}: proxy value is empty")));
+                return Err(invalid(format!("network {name}: proxy value is empty")));
             }
             Some(trimmed.to_owned())
         }
@@ -258,10 +291,10 @@ fn prepare_outbound(config: &HostConfig, name: &str) -> Result<OutboundTransport
     let no_proxy = match settings.no_proxy.as_deref() {
         None => None,
         Some(raw) => {
-            let resolved = resolve_dollar_field(raw, &format!("outbound {name} no_proxy"))?;
+            let resolved = resolve_dollar_field(raw, &format!("network {name} no_proxy"))?;
             if resolved.chars().any(char::is_control) {
                 return Err(invalid(format!(
-                    "outbound {name}: no_proxy contains control characters"
+                    "network {name}: no_proxy contains control characters"
                 )));
             }
             let trimmed = resolved.trim();
@@ -272,16 +305,16 @@ fn prepare_outbound(config: &HostConfig, name: &str) -> Result<OutboundTransport
     let ca_pem = match settings.ca_cert_file.as_deref() {
         None => None,
         Some(raw) => {
-            let resolved = resolve_dollar_field(raw, &format!("outbound {name} ca_cert_file"))?;
+            let resolved = resolve_dollar_field(raw, &format!("network {name} ca_cert_file"))?;
             let trimmed = resolved.trim();
             if trimmed.is_empty() || trimmed.contains('\0') || !Path::new(trimmed).is_absolute() {
                 return Err(invalid(format!(
-                    "outbound {name}: ca_cert_file must resolve to an absolute file path"
+                    "network {name}: ca_cert_file must resolve to an absolute file path"
                 )));
             }
             let bytes = std::fs::read(trimmed).map_err(|err| {
                 invalid(format!(
-                    "outbound {name}: cannot read ca_cert_file {trimmed}: {err}"
+                    "network {name}: cannot read ca_cert_file {trimmed}: {err}"
                 ))
             })?;
             Some(bytes)
@@ -300,69 +333,64 @@ fn prepare_outbound(config: &HostConfig, name: &str) -> Result<OutboundTransport
         connect_timeout,
         system_certs: true,
     })
-    .map_err(|err| invalid(format!("outbound {name}: {err}")))
+    .map_err(|err| invalid(format!("network {name}: {err}")))
 }
 
-fn prepare_model_headers(
+fn prepare_provider_headers(
     config: &HostConfig,
-    settings: &OpenAiModelSettings,
+    provider_name: &str,
+    provider: &ProviderSettings,
 ) -> Result<CustomHeaders, Fault> {
     let mut headers = CustomHeaders::new();
-    for entry in &settings.headers {
+    for entry in &provider.headers {
         match entry {
-            ModelHeaderEntry::Pair { name, value } => {
+            ProviderHeaderEntry::Pair { name, value } => {
                 let resolved_name = match name {
                     HeaderStringSource::Literal(lit) => lit.clone(),
                     HeaderStringSource::Env(env) => std::env::var(env).map_err(|_| {
                         invalid(format!(
-                            "model {}: header key environment variable {env} is unavailable",
-                            settings.model
+                            "provider {provider_name}: header key environment variable {env} is unavailable"
                         ))
                     })?,
                 };
-                let (resolved_value, sensitive) =
-                    match value {
-                        HeaderValueSource::Inline(index) => {
-                            let lit = config.inline_model_keys.header_literal(*index).ok_or_else(
-                                || {
-                                    invalid(format!(
-                                        "model {}: inline header value is unavailable",
-                                        settings.model
-                                    ))
-                                },
-                            )?;
-                            (lit.to_owned(), false)
-                        }
-                        HeaderValueSource::Env(env) => {
-                            let val = std::env::var(env).map_err(|_| {
+                let (resolved_value, sensitive) = match value {
+                    HeaderValueSource::Inline(index) => {
+                        let lit = config.inline_secrets.header_literal(*index).ok_or_else(
+                            || {
                                 invalid(format!(
-                                    "model {}: header environment variable {env} is unavailable",
-                                    settings.model
+                                    "provider {provider_name}: inline header value is unavailable"
                                 ))
-                            })?;
-                            (val, true)
-                        }
-                    };
+                            },
+                        )?;
+                        (lit.to_owned(), false)
+                    }
+                    HeaderValueSource::Env(env) => {
+                        let val = std::env::var(env).map_err(|_| {
+                            invalid(format!(
+                                "provider {provider_name}: header environment variable {env} is unavailable"
+                            ))
+                        })?;
+                        (val, true)
+                    }
+                };
                 headers
                     .insert(&resolved_name, &resolved_value, sensitive)
-                    .map_err(|err| invalid(format!("model {}: {err}", settings.model)))?;
+                    .map_err(|err| invalid(format!("provider {provider_name}: {err}")))?;
             }
-            ModelHeaderEntry::EnvLine { env } => {
+            ProviderHeaderEntry::EnvLine { env } => {
                 let line = std::env::var(env).map_err(|_| {
                     invalid(format!(
-                        "model {}: header environment variable {env} is unavailable",
-                        settings.model
+                        "provider {provider_name}: header environment variable {env} is unavailable"
                     ))
                 })?;
                 let (raw_name, raw_val) = line.split_once(':').ok_or_else(|| {
                     invalid(format!(
-                        "model {}: header environment variable {env} must use \"Name: Value\" format",
-                        settings.model
+                        "provider {provider_name}: header environment variable {env} must use \"Name: Value\" format"
                     ))
                 })?;
                 headers
                     .insert(raw_name, raw_val, true)
-                    .map_err(|err| invalid(format!("model {}: {err}", settings.model)))?;
+                    .map_err(|err| invalid(format!("provider {provider_name}: {err}")))?;
             }
         }
     }

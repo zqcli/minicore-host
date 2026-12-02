@@ -166,7 +166,7 @@ pub fn load_config_directory(root: impl AsRef<Path>) -> Result<LoadedConfigurati
         default_network: file.default_network,
         providers: expanded.providers,
         models: expanded.models,
-        inline_model_keys: expanded.inline_model_keys,
+        inline_secrets: expanded.inline_secrets,
         tools: file.tools,
         workspace_roots: file.workspace_roots,
         network: file.network,

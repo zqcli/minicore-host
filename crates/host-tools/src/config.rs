@@ -59,19 +59,7 @@ pub struct ExecutionSettingsPatch {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "present"
     )]
-    pub prompt_timeout_ms: Option<u64>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "present"
-    )]
     pub model_timeout_ms: Option<u64>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "present"
-    )]
-    pub policy_timeout_ms: Option<u64>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -105,9 +93,7 @@ impl ExecutionSettingsPatch {
         };
         let candidate = ExecutionSettings {
             approval: self.approval.unwrap_or(base.approval),
-            prompt_timeout_ms: self.prompt_timeout_ms.unwrap_or(base.prompt_timeout_ms),
             model_timeout_ms: self.model_timeout_ms.unwrap_or(base.model_timeout_ms),
-            policy_timeout_ms: self.policy_timeout_ms.unwrap_or(base.policy_timeout_ms),
             tool_timeout_ms: self.tool_timeout_ms.unwrap_or(base.tool_timeout_ms),
             model_retry_attempts: self
                 .model_retry_attempts

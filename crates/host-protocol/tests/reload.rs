@@ -36,7 +36,7 @@ fn reload_receipt_preserves_canonical_kind_and_each_real_owner_phase() {
         json!({"status":"preparing","config_revision":3}),
         json!({"status":"applying","config_revision":3}),
         json!({"status":"applied","config_revision":4}),
-        json!({"status":"restart_required","config_revision":3,"fields":["network_listen","logging"]}),
+        json!({"status":"restart_required","config_revision":3,"fields":["remote_listen","logging"]}),
         json!({"status":"failed","config_revision":3,"error":Fault::new(FaultKind::HostConfigInvalid,"invalid candidate")}),
     ] {
         let wire = receipt(result);
@@ -55,6 +55,7 @@ fn reload_rejects_aliases_unrelated_targets_and_inconsistent_phase_fields() {
         json!({"status":"failed","config_revision":3}),
         json!({"status":"failed","config_revision":3,"error":null}),
         json!({"status":"restart_required","config_revision":3,"fields":[]}),
+        json!({"status":"restart_required","config_revision":3,"fields":["network_listen"]}),
         json!({"status":"restart_required","config_revision":3,"fields":["logging","logging"]}),
         json!({"status":"applied","config_revision":4,"fields":["logging"]}),
     ] {

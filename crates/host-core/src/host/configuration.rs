@@ -14,7 +14,7 @@ impl Host {
             let current = self.configuration.snapshot();
             Ok(HostConfigSnapshot {
                 config: HostConfig {
-                    inline_model_keys: Default::default(),
+                    inline_secrets: Default::default(),
                     ..current.config.clone()
                 },
                 config_revision: current.revision,
@@ -29,10 +29,10 @@ impl Host {
                 .state
                 .lock()
                 .expect("Host configuration mutex poisoned");
-            Ok(state.snapshot.config.provider_descriptions(
-                state.global_network_override.as_deref(),
-                &state.provider_network_overrides,
-            ))
+            Ok(state
+                .snapshot
+                .config
+                .provider_descriptions(&state.provider_network_overrides))
         })
     }
     /// Complete references, in lexical order. No credentials or clients.
@@ -43,7 +43,7 @@ impl Host {
                 .config
                 .models
                 .iter()
-                .map(ModelDescription::from)
+                .map(|model| current.config.model_description(model))
                 .collect();
             models.sort_by(|a, b| a.model.cmp(&b.model));
             Ok(models)
@@ -60,7 +60,6 @@ impl Host {
                 .expect("Host configuration mutex poisoned");
             let current = &state.snapshot;
             let default_net = current.config.effective_default_network();
-            let active = state.global_network_override.as_deref();
             let check = |name: &str| match current.resources.as_ref() {
                 Some(resources) => match resources.check_network(name) {
                     Ok(()) => (true, None),
@@ -74,7 +73,6 @@ impl Host {
                 name: DIRECT_NETWORK.to_owned(),
                 description: None,
                 is_default: default_net == DIRECT_NETWORK,
-                is_active: active == Some(DIRECT_NETWORK),
                 proxy: None,
                 no_proxy: None,
                 has_ca_cert: false,
@@ -88,7 +86,6 @@ impl Host {
                     name: name.clone(),
                     description: profile.description.clone(),
                     is_default: default_net == name,
-                    is_active: active == Some(name.as_str()),
                     proxy: profile.proxy.clone(),
                     no_proxy: profile.no_proxy.clone(),
                     has_ca_cert: profile.ca_cert_file.is_some(),
@@ -101,7 +98,8 @@ impl Host {
         })
     }
     /// Set or clear a runtime outbound network override for one provider
-    /// (affecting all models under that provider) or Host-wide (`provider: None`).
+    /// (affecting all models under that provider) or all configured providers
+    /// (`provider: None`).
     pub fn network_select(
         &self,
         caller: &CallerContext,
@@ -144,7 +142,6 @@ impl Host {
                 }
                 resources.check_network(network)?;
             }
-            let mut next_global = state.global_network_override.clone();
             let mut next_providers = state.provider_network_overrides.clone();
             match (&request.provider, &request.network) {
                 (Some(provider), Some(network)) => {
@@ -154,14 +151,15 @@ impl Host {
                     next_providers.remove(provider);
                 }
                 (None, Some(network)) => {
-                    next_global = Some(network.clone());
+                    for provider in current.config.providers.keys() {
+                        next_providers.insert(provider.clone(), network.clone());
+                    }
                 }
                 (None, None) => {
-                    next_global = None;
+                    next_providers.clear();
                 }
             }
-            resources.set_network_overrides(next_global.clone(), next_providers.clone())?;
-            state.global_network_override = next_global;
+            resources.set_network_overrides(next_providers.clone())?;
             state.provider_network_overrides = next_providers;
             let (default_network, active_network, effective_network) =
                 if let Some(provider) = &request.provider {
@@ -170,15 +168,11 @@ impl Host {
                         .effective_provider_network(&current.config.providers[provider])
                         .to_owned();
                     let active = state.provider_network_overrides.get(provider).cloned();
-                    let effective = active
-                        .as_deref()
-                        .or(state.global_network_override.as_deref())
-                        .unwrap_or(&default_net)
-                        .to_owned();
+                    let effective = active.as_deref().unwrap_or(&default_net).to_owned();
                     (default_net, active, effective)
                 } else {
                     let default_net = current.config.effective_default_network().to_owned();
-                    let active = state.global_network_override.clone();
+                    let active = request.network.clone();
                     let effective = active.as_deref().unwrap_or(&default_net).to_owned();
                     (default_net, active, effective)
                 };
@@ -587,18 +581,12 @@ impl Host {
                 (name == DIRECT_NETWORK || candidate.config.network.contains_key(name))
                     && candidate.resources.check_network(name).is_ok()
             };
-            if let Some(name) = state.global_network_override.as_deref()
-                && !network_valid(name)
-            {
-                state.global_network_override = None;
-            }
             state.provider_network_overrides.retain(|provider, name| {
                 candidate.config.providers.contains_key(provider) && network_valid(name)
             });
-            let _ = candidate.resources.set_network_overrides(
-                state.global_network_override.clone(),
-                state.provider_network_overrides.clone(),
-            );
+            let _ = candidate
+                .resources
+                .set_network_overrides(state.provider_network_overrides.clone());
             let published = Arc::new(PublishedConfiguration {
                 config: candidate.config,
                 revision,

@@ -83,11 +83,11 @@ pub(super) async fn prepared(
     config: HostConfig,
 ) -> PreparedHostConfiguration {
     let keys = config
-        .models
-        .iter()
-        .map(|m| {
+        .providers
+        .keys()
+        .map(|name| {
             (
-                m.model.clone(),
+                name.clone(),
                 SecretApiKey::new("named-fixture-secret").unwrap(),
             )
         })
@@ -96,8 +96,8 @@ pub(super) async fn prepared(
         .prepare_with_credentials(
             config,
             HostCredentials {
-                model_keys: keys,
-                network_access_key: None,
+                provider_keys: keys,
+                remote_access_key: None,
             },
         )
         .await

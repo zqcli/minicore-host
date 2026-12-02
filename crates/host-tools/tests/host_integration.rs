@@ -105,7 +105,7 @@ impl Model for FixtureModel {
             let child = self.child.lock().unwrap().clone();
             let arguments = match round {
                 0 => {
-                    json!({"action":"create","resource":"session","target":self.agent.lock().unwrap().clone().unwrap(),"mode":"memory"})
+                    json!({"action":"create","resource":"session","agent":self.agent.lock().unwrap().as_ref().unwrap().agent_id,"mode":"memory"})
                 }
                 1 => {
                     let child = child.unwrap();
@@ -145,9 +145,9 @@ impl Model for FixtureModel {
             let target = self.agent.lock().unwrap().clone().unwrap();
             let call = "upstream-delegate".parse().unwrap();
             let arguments = if self.create_agent {
-                json!({"action":"create","resource":"agent","target":{"host_id":target.host_id},"name":"delegated reviewer","member":"delegated-reviewer","from_agent_id":target.agent_id,"mode":self.child_mode,"text":"child work"})
+                json!({"action":"create","resource":"agent","name":"delegated reviewer","member":"delegated-reviewer","from_agent":target.agent_id,"mode":self.child_mode,"text":"child work"})
             } else {
-                json!({"action":"create","resource":"session","target":target,"member":"child-work","mode":self.child_mode,"text":"child work"})
+                json!({"action":"create","resource":"session","agent":target.agent_id,"member":"child-work","mode":self.child_mode,"text":"child work"})
             };
             vec![
                 ModelEvent::ToolCallStart {

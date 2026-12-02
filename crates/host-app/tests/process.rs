@@ -89,7 +89,7 @@ async fn stdio_message_executes_production_http_adapter_and_persists_real_output
     write_config(&path, &config(Some(http.endpoint.clone()), false));
     let declaration = path.join("host.json");
     let mut file: Value = serde_json::from_slice(&std::fs::read(&declaration).unwrap()).unwrap();
-    file["providers"]["fixture-0"]["api_key"] = json!(MODEL_KEY);
+    file["providers"]["fixture"]["api_key"] = json!(MODEL_KEY);
     let mut second_model = file["models"][0].clone();
     second_model["name"] = json!("fixture/other");
     second_model["model"] = json!("local-http-fixture-2");
@@ -452,7 +452,8 @@ async fn missing_credentials_bad_tls_and_unavailable_log_output_fail_without_sav
     let path = dir.path().join("config");
     let root = dir.path().join("root");
     let mut settings = config(Some("http://127.0.0.1:1/v1/chat/completions".into()), false);
-    settings.models[0].api_key_env = "MINICORE_APP_ABSENT_FIXTURE_KEY".into();
+    settings.providers.get_mut("fixture").unwrap().api_key_env =
+        "MINICORE_APP_ABSENT_FIXTURE_KEY".into();
     write_config(&path, &settings);
     let mut command = Command::new(env!("CARGO_BIN_EXE_minicore-host"));
     command

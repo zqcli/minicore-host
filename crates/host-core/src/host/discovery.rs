@@ -42,7 +42,7 @@ impl Host {
             .lock()
             .expect("Host store mutex poisoned")
             .is_some();
-        let network_authentication = self.access.require_network_enabled().is_ok();
+        let remote_authentication = self.access.require_network_enabled().is_ok();
         let configuration = self
             .configuration
             .state
@@ -67,12 +67,11 @@ impl Host {
                 tools: current.tools.len(),
                 default_model: current.config.default_model.clone(),
                 default_network: current.config.effective_default_network().to_owned(),
-                active_network: configuration.global_network_override.clone(),
             },
             crate::HostFacilities {
                 storage_open,
                 execution_resources: current.resources.is_some(),
-                network_authentication,
+                remote_authentication,
             },
         )
     }

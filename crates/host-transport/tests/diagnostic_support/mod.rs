@@ -4,7 +4,8 @@
 //! observer forwards to the real diagnostics subscriber; it does not confirm
 //! that the asynchronous writer has persisted a record.
 use minicore_host_core::{
-    Host, HostConfig, MessageBinding, OpenAiModelSettings, TurnResultSnapshot,
+    Host, HostConfig, MessageBinding, ModelSettings, ProviderApi, ProviderSettings,
+    TurnResultSnapshot,
 };
 use minicore_host_protocol::*;
 use minicore_host_provider::SecretApiKey;
@@ -166,26 +167,35 @@ pub fn target(receipt: &AgentCreateReceipt) -> SessionRef {
     }
 }
 pub fn configuration(endpoint: &str) -> HostConfig {
+    let baseurl = endpoint
+        .strip_suffix("/chat/completions")
+        .unwrap_or(endpoint)
+        .to_owned();
     let mut config = HostConfig {
         instructions: FRAMEWORK.into(),
         ..Default::default()
     };
-    config.models.push(OpenAiModelSettings {
-        api: minicore_host_core::OpenAiModelApi::ChatCompletions,
+    config.providers.insert(
+        "fixture".into(),
+        ProviderSettings {
+            baseurl,
+            api: ProviderApi::ChatCompletions,
+            api_key_env: "TASK053_EXPLICIT_FIXTURE_ONLY".into(),
+            stream: None,
+            request_timeout_ms: Some(5_000),
+            network: None,
+            headers: Vec::new(),
+        },
+    );
+    config.models.push(ModelSettings {
         model: MODEL.parse().unwrap(),
-        provider: None,
-        endpoint: endpoint.into(),
+        provider: "fixture".into(),
         provider_model: PROVIDER_MODEL.into(),
-        api_key_env: "TASK053_EXPLICIT_FIXTURE_ONLY".into(),
         context_window: 128_000,
         supported_reasoning: vec![ReasoningPreference::Auto],
         default_reasoning: None,
         supports_tools: true,
-        request_timeout_ms: Some(5_000),
-        stream: None,
         web_search: None,
-        network: None,
-        headers: Vec::new(),
     });
     config
 }
@@ -195,8 +205,8 @@ pub async fn prepare(config: HostConfig) -> minicore_host_core::PreparedHostConf
         .prepare_with_credentials(
             config,
             HostCredentials {
-                model_keys: [(MODEL.parse().unwrap(), SecretApiKey::new(KEY).unwrap())].into(),
-                network_access_key: None,
+                provider_keys: [("fixture".to_owned(), SecretApiKey::new(KEY).unwrap())].into(),
+                remote_access_key: None,
             },
         )
         .await

@@ -200,7 +200,7 @@ fn malformed_unknown_and_incomplete_native_json_never_fall_back() {
         },
         {
             let mut value = agent("stable", "code");
-            value["session_defaults"] = json!({"model":"default"});
+            value["session_defaults"] = json!({"reasoning":"auto"});
             value
         },
         {
@@ -348,29 +348,61 @@ fn two_model_names_share_a_provider_and_secrets_do_not_serialize() {
     let host_path = dir.path().join("host.json");
     write_json(&host_path, &host);
     let config = load_config_directory(dir.path()).unwrap().host;
+    let proxy = &config.providers["proxy"];
+    assert_eq!(
+        proxy.endpoint().as_deref(),
+        Some("https://gateway.example/private/v1/responses")
+    );
+    assert_eq!(proxy.stream, Some(ResponsesStream::Wss));
+    assert_eq!(
+        config.inline_secrets.provider_key("proxy"),
+        Some("fixture-secret-do-not-emit")
+    );
     for model in &config.models[..2] {
-        assert_eq!(
-            model.endpoint,
-            "https://gateway.example/private/v1/responses"
-        );
-        assert_eq!(model.stream, Some(ResponsesStream::Wss));
-        assert_eq!(
-            config.inline_model_keys.get(&model.model),
-            Some("fixture-secret-do-not-emit")
-        );
+        assert_eq!(model.provider, "proxy");
+        assert!(config.model_supports_web_search(model));
     }
     assert_eq!(config.models[0].provider_model, "remote/one");
     assert_eq!(config.models[1].provider_model, "remote/two");
+    let direct = &config.providers["direct"];
     assert_eq!(
-        config.models[2].endpoint,
-        "http://127.0.0.1:8080/internal/v1/chat/completions"
+        direct.endpoint().as_deref(),
+        Some("http://127.0.0.1:8080/internal/v1/chat/completions")
     );
-    assert_eq!(config.models[2].api_key_env, "GATEWAY_KEY");
+    assert_eq!(direct.api_key_env, "GATEWAY_KEY");
+    assert_eq!(config.models[2].provider, "direct");
+    assert!(!config.model_supports_web_search(&config.models[2]));
     assert!(!format!("{config:?}").contains("fixture-secret-do-not-emit"));
     assert!(
         !serde_json::to_string(&config)
             .unwrap()
             .contains("fixture-secret-do-not-emit")
+    );
+
+    // Minimal agent files may omit execution boilerplate and inherit protocol defaults.
+    write_json(
+        &dir.path().join("roles/code.json"),
+        &json!({"name":"Coder","description":""}),
+    );
+    write_json(
+        &dir.path().join("agents/minimal.json"),
+        &json!({
+            "key": "minimal",
+            "name": "Minimal",
+            "role": "code",
+            "session_defaults": {
+                "model": "primary",
+                "execution": {"approval": "auto"}
+            }
+        }),
+    );
+    let minimal_loaded = load_config_directory(dir.path()).unwrap();
+    assert_eq!(
+        minimal_loaded.agents[0].config.session_defaults.execution,
+        minicore_host_protocol::ExecutionSettings {
+            approval: minicore_host_protocol::ApprovalMode::Auto,
+            ..Default::default()
+        }
     );
 
     host["models"][0]["provider"] = json!("missing");

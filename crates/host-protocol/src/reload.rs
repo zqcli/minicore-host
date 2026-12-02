@@ -92,7 +92,7 @@ pub enum HostReloadKind {
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RestartField {
-    NetworkListen,
+    RemoteListen,
     Logging,
 }
 

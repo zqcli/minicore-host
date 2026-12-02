@@ -445,7 +445,11 @@ async fn binary_turns_keep_frozen_shared_roots_and_changes_reject_wrong_sources(
         Some(FaultKind::SessionChangeNotFound)
     );
 
-    app.config.models[0].endpoint = new_provider.endpoint.clone();
+    app.config.providers.get_mut("fixture").unwrap().baseurl = new_provider
+        .endpoint
+        .strip_suffix("/chat/completions")
+        .unwrap()
+        .to_owned();
     support::write_config(&app.config_dir, &app.config);
     let operation = OperationId::new().unwrap();
     app.process

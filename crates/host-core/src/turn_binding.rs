@@ -174,7 +174,7 @@ impl TurnCapability {
         let models = self.host()?.model_list(&self.caller()?)?;
         Ok(models
             .iter()
-            .any(|item| &item.model == model && item.api == crate::OpenAiModelApi::Responses))
+            .any(|item| &item.model == model && item.supports_web_search))
     }
     pub fn agent_summary(&self, target: &AgentRef) -> Result<crate::AgentSummary, Fault> {
         self.host()?.agent_summary(&self.caller()?, target)

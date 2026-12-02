@@ -57,19 +57,13 @@ impl PreparedModel {
     }
 }
 
-#[derive(Default)]
-pub(super) struct RuntimeNetworkOverrides {
-    pub(super) global: Option<String>,
-    pub(super) providers: BTreeMap<String, String>,
-}
-
 pub(super) struct ProductionResources {
     pub(super) workspaces: Arc<WorkspaceBindings>,
     pub(super) models: BTreeMap<ModelRef, PreparedModel>,
-    pub(super) model_providers: BTreeMap<ModelRef, Option<String>>,
-    pub(super) default_outbounds: BTreeMap<ModelRef, String>,
-    pub(super) outbounds: BTreeMap<String, Result<OutboundTransport, Fault>>,
-    pub(super) network_overrides: Mutex<RuntimeNetworkOverrides>,
+    pub(super) model_providers: BTreeMap<ModelRef, String>,
+    pub(super) default_networks: BTreeMap<ModelRef, String>,
+    pub(super) networks: BTreeMap<String, Result<OutboundTransport, Fault>>,
+    pub(super) network_overrides: Mutex<BTreeMap<String, String>>,
     pub(super) model_variants: Mutex<BTreeMap<(ModelRef, String), Arc<dyn Model>>>,
     pub(super) tools: Arc<ToolRegistry>,
     pub(super) enabled: std::collections::BTreeSet<String>,
@@ -77,14 +71,11 @@ pub(super) struct ProductionResources {
 }
 impl ProductionResources {
     fn active_override_for(&self, model: &ModelRef) -> Option<String> {
-        let provider = self.model_providers.get(model).and_then(Option::as_deref);
-        let overrides = self
-            .network_overrides
+        let provider = self.model_providers.get(model)?;
+        self.network_overrides
             .lock()
-            .expect("network overrides mutex poisoned");
-        provider
-            .and_then(|name| overrides.providers.get(name))
-            .or(overrides.global.as_ref())
+            .expect("network overrides mutex poisoned")
+            .get(provider)
             .cloned()
     }
 
@@ -97,13 +88,13 @@ impl ProductionResources {
             return Ok(base.as_model());
         };
         if self
-            .default_outbounds
+            .default_networks
             .get(&config.model)
             .is_some_and(|default| default == &network)
         {
             return Ok(base.as_model());
         }
-        let transport = match self.outbounds.get(&network) {
+        let transport = match self.networks.get(&network) {
             Some(Ok(transport)) => transport.clone(),
             Some(Err(fault)) => return Err(fault.clone()),
             None => {
@@ -226,13 +217,11 @@ impl ProductionResources {
         }));
         let settings = &config.execution;
         let options = ExecutionOptions {
-            deadline: None,
-            prompt_timeout: Duration::from_millis(settings.prompt_timeout_ms),
             model_timeout: Duration::from_millis(settings.model_timeout_ms),
-            policy_timeout: Duration::from_millis(settings.policy_timeout_ms),
             tool_timeout: Duration::from_millis(settings.tool_timeout_ms),
             model_retry_attempts: settings.model_retry_attempts,
             model_retry_base_delay: Duration::from_millis(settings.model_retry_base_delay_ms),
+            ..ExecutionOptions::default()
         };
         options
             .validate()
@@ -338,7 +327,7 @@ impl ResourceResolver for ProductionResources {
         Ok(())
     }
     fn check_network(&self, name: &str) -> Result<(), Fault> {
-        match self.outbounds.get(name) {
+        match self.networks.get(name) {
             Some(Ok(_)) => Ok(()),
             Some(Err(fault)) => Err(fault.clone()),
             None => Err(Fault::new(
@@ -347,14 +336,7 @@ impl ResourceResolver for ProductionResources {
             )),
         }
     }
-    fn set_network_overrides(
-        &self,
-        global: Option<String>,
-        providers: BTreeMap<String, String>,
-    ) -> Result<(), Fault> {
-        if let Some(name) = global.as_deref() {
-            self.check_network(name)?;
-        }
+    fn set_network_overrides(&self, providers: BTreeMap<String, String>) -> Result<(), Fault> {
         for name in providers.values() {
             self.check_network(name)?;
         }
@@ -362,8 +344,7 @@ impl ResourceResolver for ProductionResources {
             .network_overrides
             .lock()
             .expect("network overrides mutex poisoned");
-        overrides.global = global;
-        overrides.providers = providers;
+        *overrides = providers;
         Ok(())
     }
     fn resolve<'a>(&'a self, config: &'a SessionConfig) -> ResourceFuture<'a> {
@@ -433,14 +414,14 @@ mod tests {
         let resources = Arc::new(ProductionResources {
             workspaces: Arc::default(),
             models: [(config.model.clone(), PreparedModel::Chat(Arc::new(model)))].into(),
-            model_providers: [(config.model.clone(), Some("p".into()))].into(),
-            default_outbounds: [(config.model.clone(), DIRECT_NETWORK.to_owned())].into(),
-            outbounds: [(
+            model_providers: [(config.model.clone(), "p".into())].into(),
+            default_networks: [(config.model.clone(), DIRECT_NETWORK.to_owned())].into(),
+            networks: [(
                 DIRECT_NETWORK.to_owned(),
                 Ok(OutboundTransport::direct().unwrap()),
             )]
             .into(),
-            network_overrides: Mutex::new(RuntimeNetworkOverrides::default()),
+            network_overrides: Mutex::new(BTreeMap::new()),
             model_variants: Mutex::new(BTreeMap::new()),
             tools: Arc::new(registry),
             enabled: sorted.iter().map(|name| (*name).into()).collect(),
@@ -556,18 +537,18 @@ mod tests {
             ]
             .into(),
             model_providers: [
-                (model_a1.clone(), Some("provider_a".into())),
-                (model_a2.clone(), Some("provider_a".into())),
-                (model_b1.clone(), Some("provider_b".into())),
+                (model_a1.clone(), "provider_a".into()),
+                (model_a2.clone(), "provider_a".into()),
+                (model_b1.clone(), "provider_b".into()),
             ]
             .into(),
-            default_outbounds: [
+            default_networks: [
                 (model_a1.clone(), "proxy_a".to_owned()),
                 (model_a2.clone(), "proxy_a".to_owned()),
                 (model_b1.clone(), "proxy_b".to_owned()),
             ]
             .into(),
-            outbounds: [
+            networks: [
                 (
                     DIRECT_NETWORK.to_owned(),
                     Ok(OutboundTransport::direct().unwrap()),
@@ -583,7 +564,7 @@ mod tests {
                 ),
             ]
             .into(),
-            network_overrides: Mutex::new(RuntimeNetworkOverrides::default()),
+            network_overrides: Mutex::new(BTreeMap::new()),
             model_variants: Mutex::new(BTreeMap::new()),
             tools: Arc::new(registry),
             enabled: Default::default(),
@@ -615,7 +596,7 @@ mod tests {
         // 2. Overriding provider_a to "direct" affects ALL models under provider_a (a1 & a2),
         //    while provider_b continues using its own "proxy_b" concurrently with zero variant!
         resources
-            .set_network_overrides(None, [("provider_a".into(), DIRECT_NETWORK.into())].into())
+            .set_network_overrides([("provider_a".into(), DIRECT_NETWORK.into())].into())
             .unwrap();
         let (res_a1, res_a2, res_b1) = tokio::join!(
             resources.clone().resolve_for_compaction(session_a1.clone()),
@@ -633,11 +614,11 @@ mod tests {
 
         // 3. Unknown or broken profiles are rejected immediately when selecting overrides.
         let err = resources
-            .set_network_overrides(Some("does_not_exist".into()), BTreeMap::new())
+            .set_network_overrides([("provider_a".into(), "does_not_exist".into())].into())
             .unwrap_err();
         assert_eq!(err.kind(), Some(FaultKind::HostConfigInvalid));
         let err = resources
-            .set_network_overrides(None, [("provider_a".into(), "broken_env".into())].into())
+            .set_network_overrides([("provider_a".into(), "broken_env".into())].into())
             .unwrap_err();
         assert_eq!(err.kind(), Some(FaultKind::HostConfigInvalid));
     }

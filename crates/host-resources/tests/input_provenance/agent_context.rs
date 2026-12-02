@@ -39,7 +39,7 @@ fn first_delegation(body: &Value) -> Value {
     let current = current_context(body);
     json!({
         "action":"create", "resource":"session",
-        "target":{"host_id":current["host_id"],"agent_id":current["agent_id"]},
+        "agent":current["agent_id"],
         "member":"child-1",
         "mode":"memory",
         "settings":{

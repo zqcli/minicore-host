@@ -17,22 +17,9 @@ pub enum AgentAction {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HostTarget {
-    pub host_id: HostId,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "resource", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CreateAction {
     Agent {
-        /// Omitted: this Host.
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "present"
-        )]
-        target: Option<HostTarget>,
         name: String,
         /// Optional explicit scope handle when `text` starts delegated work;
         /// defaults to `name` when omitted on `resource:agent`.
@@ -43,18 +30,14 @@ pub enum CreateAction {
         )]
         member: Option<String>,
         mode: StorageMode,
+        /// Canonical source blueprint selector (`key` or 20-char `AgentId`).
+        /// Omitted: the calling Agent.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
             deserialize_with = "present"
         )]
         from_agent: Option<String>,
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "present"
-        )]
-        from_agent_id: Option<AgentId>,
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
@@ -81,21 +64,14 @@ pub enum CreateAction {
         max_children: Option<NonZeroUsize>,
     },
     Session {
-        /// Canonical blueprint selector (`key` or `agent_id` from `available_agents`).
-        /// Omitted (along with `target`): the calling Agent.
+        /// Canonical blueprint selector (`key` or 20-char `AgentId`).
+        /// Omitted: the calling Agent.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
             deserialize_with = "present"
         )]
         agent: Option<String>,
-        /// Explicit ID target (`{ host_id, agent_id }`), mutually exclusive with `agent`.
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "present"
-        )]
-        target: Option<AgentRef>,
         /// Required unique scope handle when `text` starts a delegated child Session.
         #[serde(
             default,
@@ -144,10 +120,6 @@ pub enum SendTarget {
         member: String,
     },
     Children,
-    AgentDefault {
-        host_id: HostId,
-        agent_id: AgentId,
-    },
     Session {
         agent_id: AgentId,
         session_id: SessionId,
@@ -243,15 +215,6 @@ pub enum InspectTarget {
         session_id: SessionId,
         turn_id: TurnId,
         tool_call_id: ToolCallId,
-    },
-    Message {
-        agent_id: AgentId,
-        session_id: SessionId,
-        message_id: MessageId,
-    },
-    Receipt {
-        host_id: HostId,
-        operation_id: OperationId,
     },
 }
 
@@ -441,18 +404,12 @@ impl AgentAction {
                 name,
                 member,
                 from_agent,
-                from_agent_id,
                 settings,
                 text,
                 allow_delegation,
                 max_children,
                 ..
             }) => {
-                if from_agent.is_some() && from_agent_id.is_some() {
-                    return Err(invalid(
-                        "specify either from_agent or from_agent_id on create, not both",
-                    ));
-                }
                 if let Some(from_agent) = from_agent {
                     validate_agent_selector(from_agent)?;
                 }
@@ -471,7 +428,6 @@ impl AgentAction {
             }
             Self::Create(CreateAction::Session {
                 agent,
-                target,
                 member,
                 settings,
                 text,
@@ -479,11 +435,6 @@ impl AgentAction {
                 max_children,
                 ..
             }) => {
-                if agent.is_some() && target.is_some() {
-                    return Err(invalid(
-                        "specify either agent or target on create, not both",
-                    ));
-                }
                 if let Some(agent) = agent {
                     validate_agent_selector(agent)?;
                 }
@@ -664,12 +615,11 @@ impl InspectAction {
                         | InspectTarget::Member { .. }
                         | InspectTarget::Turn { .. }
                         | InspectTarget::Toolcall { .. }
-                        | InspectTarget::Message { .. }
                 )
             )
         {
             return Err(invalid(
-                "include_output requires Session, Parent, Member, Turn, ToolCall or Message",
+                "include_output requires Session, Parent, Member, Turn or ToolCall",
             ));
         }
         if let Some(range) = &self.output_range {

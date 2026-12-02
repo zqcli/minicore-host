@@ -150,56 +150,16 @@ fn assert_public_binding(f: &Fixture, source: &TurnSource) {
 }
 
 #[tokio::test]
-async fn message_and_toolcall_inspect_preserve_body_selection_and_actual_result_shapes() {
+async fn toolcall_inspect_preserves_body_selection_and_actual_result_shapes() {
     let mut f = Fixture::new();
     let session = f.agent().await;
     let message_id = f.send(&session, "original message — 原文");
     let first = f.next(&session).await;
-    let message_request = json!({
-        "action": "inspect",
-        "target": {
-            "kind": "message", "agent_id": session.agent_id,
-            "session_id": session.session_id, "message_id": message_id,
-        },
-        "include_output": true,
-    });
-    first.tool("message-body", message_request.clone());
-    let next = f.next(&session).await;
-    let full = next.last_tool_result();
-    assert_eq!(full["message_id"], json!(message_id));
     let original = f
         .host
         .message(&f.connection.caller(), &session, &message_id)
         .unwrap();
-    assert_eq!(full["data"]["received_at"], json!(original.received_at));
-    assert_eq!(
-        full["data"]["history_position"],
-        json!(original.history_position)
-    );
     assert_eq!(original.history_position, Some(0));
-    assert_eq!(
-        full["data"]["input"],
-        json!({
-            "mode": "follow_up", "text": "original message — 原文",
-        })
-    );
-    assert_eq!(full["data"]["source"], json!({"kind": "user"}));
-    assert_eq!(
-        full["data"]["binding"],
-        json!({
-            "state": "bound", "turn_id": first.source.turn.turn_id,
-        })
-    );
-    let mut summary_request = message_request;
-    summary_request["include_output"] = json!(false);
-    next.tool("message-summary", summary_request);
-    let next = f.next(&session).await;
-    let mut expected = full;
-    expected["data"]["input"]
-        .as_object_mut()
-        .unwrap()
-        .remove("text");
-    assert_eq!(next.last_tool_result(), expected);
 
     let reply = MessageInput {
         message_id: MessageId::new().unwrap(),
@@ -213,30 +173,13 @@ async fn message_and_toolcall_inspect_preserve_body_selection_and_actual_result_
             SendMessage::new(reply.clone(), session.clone()),
         )
         .unwrap();
-    next.tool(
-        "reply-body",
-        json!({
-            "action": "inspect",
-            "target": {
-                "kind": "message", "agent_id": session.agent_id,
-                "session_id": session.session_id, "message_id": reply.message_id,
-            },
-            "include_output": true,
-        }),
-    );
+
+    first.tool("seed-call", json!({"action": "inspect"}));
     let next = f.next(&session).await;
-    let actual = next.last_tool_result();
-    assert_eq!(
-        actual["data"]["input"],
-        json!({
-            "mode": "follow_up", "text": reply.text, "in_reply_to": reply.in_reply_to,
-        })
-    );
-    assert_eq!(actual["data"]["binding"], json!({"state": "queued"}));
 
     let call = ToolCallRef {
         turn_id: first.source.turn.turn_id.clone(),
-        tool_call_id: ToolCallId("message-body".into()),
+        tool_call_id: ToolCallId("seed-call".into()),
     };
     let tool_request = json!({
         "action": "inspect",
@@ -657,9 +600,8 @@ async fn actual_child_input_and_completion_notification_keep_sources_after_resta
     start.tool(
         "delegate-persistent",
         json!({
-            "action":"create", "resource":"session", "target":{
-                "host_id":start.source.host_id, "agent_id":parent.agent_id,
-            }, "member":"persistent-child", "mode":"persistent", "text":"actual child input\n完整任务原文",
+            "action":"create", "resource":"session", "agent":parent.agent_id,
+            "member":"persistent-child", "mode":"persistent", "text":"actual child input\n完整任务原文",
         }),
     );
     let a = tokio::time::timeout(Duration::from_secs(5), f.calls.recv())

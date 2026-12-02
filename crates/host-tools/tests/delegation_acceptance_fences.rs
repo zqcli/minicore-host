@@ -299,7 +299,7 @@ async fn nested_child_accepts_scope_followup_after_temporary_parent_is_reclaimed
         "temporary-parent",
         json!({
             "action":"create", "resource":"session",
-            "target":{"host_id":started.source.host_id, "agent_id":root.agent_id},
+            "agent":root.agent_id,
             "member":"intermediate",
             "mode":"memory", "text":"delegate independent work", "allow_delegation":true
         }),

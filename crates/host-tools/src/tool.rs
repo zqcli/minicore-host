@@ -380,36 +380,22 @@ impl AgentTool {
         let dispatch = DispatchContext::new(origin, context);
         match action {
             CreateAction::Agent {
-                target,
                 name,
                 member,
                 mode,
                 from_agent,
-                from_agent_id,
                 settings,
                 text,
                 allow_delegation,
                 max_children,
             } => {
                 let host_id = self.port.source().host_id.clone();
-                if target.is_some_and(|target| target.host_id != host_id) {
-                    return Err(Fault::new(
-                        FaultKind::HostOwnershipMismatch,
-                        "target is not this Host",
-                    ));
-                }
                 // Without an explicit source the new Agent copies its creator,
                 // so it has a usable model instead of empty defaults.
                 let caller_agent = self.port.source().session.agent_id.clone();
-                let source_agent_id = match (from_agent, from_agent_id) {
-                    (Some(selector), None) => self.resolve_agent_selector(&selector)?,
-                    (None, Some(id)) => id,
-                    (None, None) => caller_agent.clone(),
-                    (Some(_), Some(_)) => {
-                        return Err(invalid(
-                            "specify either from_agent or from_agent_id on create, not both",
-                        ));
-                    }
+                let source_agent_id = match from_agent {
+                    Some(selector) => self.resolve_agent_selector(&selector)?,
+                    None => caller_agent.clone(),
                 };
                 let same_agent = source_agent_id == caller_agent;
                 let source = self
@@ -505,7 +491,6 @@ impl AgentTool {
             }
             CreateAction::Session {
                 agent,
-                target,
                 member,
                 mode,
                 settings,
@@ -518,18 +503,12 @@ impl AgentTool {
                     host_id: self.port.source().host_id.clone(),
                     agent_id: self.port.source().session.agent_id.clone(),
                 };
-                let target = match (agent, target) {
-                    (Some(selector), None) => AgentRef {
+                let target = match agent {
+                    Some(selector) => AgentRef {
                         host_id: self.port.source().host_id.clone(),
                         agent_id: self.resolve_agent_selector(&selector)?,
                     },
-                    (None, Some(explicit)) => explicit,
-                    (None, None) => own.clone(),
-                    (Some(_), Some(_)) => {
-                        return Err(invalid(
-                            "specify either agent or target on create, not both",
-                        ));
-                    }
+                    None => own.clone(),
                 };
                 let target_config = self.port.agent_snapshot(&target)?.config;
                 let base_instructions = if settings

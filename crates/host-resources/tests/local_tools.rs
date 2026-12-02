@@ -430,7 +430,7 @@ async fn current_local_tool_workspace_and_selection_stay_frozen_across_reload_an
     send(&host, &caller, &target, "old task");
     let first_request = old.request().await;
     let mut candidate = original;
-    candidate.models[0].endpoint = new.endpoint.clone();
+    candidate.providers.get_mut("fixture").unwrap().baseurl = baseurl(&new.endpoint);
     candidate.models[0].provider_model = "provider-B".into();
     candidate.instructions = "FRAMEWORK B".into();
     candidate.tools = selection(&["read"]);

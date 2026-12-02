@@ -66,28 +66,39 @@ fn tool_answer() -> String {
     )
 }
 fn config(endpoint: &str) -> HostConfig {
+    let baseurl = endpoint
+        .strip_suffix("/chat/completions")
+        .or_else(|| endpoint.strip_suffix("/responses"))
+        .unwrap_or(endpoint)
+        .to_owned();
     HostConfig {
         workspace_roots: Vec::new(),
-        inline_model_keys: Default::default(),
+        inline_secrets: Default::default(),
         name: "Configured Host".into(),
         instructions: "FRAMEWORK A".into(),
         default_model: None,
-        models: vec![OpenAiModelSettings {
-            api: minicore_host_core::OpenAiModelApi::ChatCompletions,
+        providers: [(
+            "fixture".into(),
+            ProviderSettings {
+                baseurl,
+                api: minicore_host_core::ProviderApi::ChatCompletions,
+                api_key_env: "TASK023_MODEL_KEY".into(),
+                stream: None,
+                request_timeout_ms: None,
+                network: None,
+                headers: Vec::new(),
+            },
+        )]
+        .into(),
+        models: vec![ModelSettings {
             model: "custom/provider/chat".parse().unwrap(),
-            provider: None,
-            endpoint: endpoint.into(),
+            provider: "fixture".into(),
             provider_model: "provider-A".into(),
-            api_key_env: "TASK023_MODEL_KEY".into(),
             context_window: 128_000,
             supported_reasoning: vec![ReasoningPreference::Auto],
             default_reasoning: None,
             supports_tools: true,
-            request_timeout_ms: None,
-            stream: None,
             web_search: None,
-            network: None,
-            headers: Vec::new(),
         }],
         tools: vec![],
         remote: RemoteSettings {
@@ -100,17 +111,17 @@ fn config(endpoint: &str) -> HostConfig {
 }
 fn keys(config: &HostConfig, key: &str) -> HostCredentials {
     HostCredentials {
-        model_keys: config
-            .models
-            .iter()
-            .map(|m| {
+        provider_keys: config
+            .providers
+            .keys()
+            .map(|name| {
                 (
-                    m.model.clone(),
+                    name.clone(),
                     SecretApiKey::new("fixture-model-secret").unwrap(),
                 )
             })
             .collect(),
-        network_access_key: config.remote.access_key_env.as_ref().map(|_| key.into()),
+        remote_access_key: config.remote.access_key_env.as_ref().map(|_| key.into()),
     }
 }
 async fn prepare(
@@ -307,7 +318,11 @@ async fn old_turn_resources_after_reload(network_operator: bool) {
     let first = server_a.request().await;
     let mut candidate = original.clone();
     candidate.instructions = "FRAMEWORK B".into();
-    candidate.models[0].endpoint = server_b.endpoint.clone();
+    candidate.providers.get_mut("fixture").unwrap().baseurl = server_b
+        .endpoint
+        .strip_suffix("/chat/completions")
+        .unwrap()
+        .to_owned();
     candidate.models[0].provider_model = "provider-B".into();
     candidate.tools.clear();
     assert_eq!(
@@ -582,7 +597,8 @@ async fn reload_rejects_restart_invalid_stale_and_readonly_without_rotating_keys
     assert!(host.info(&old.caller()).is_ok());
     assert!(host.connect_network("new-key").is_err());
     let mut invalid = initial.clone();
-    invalid.models[0].endpoint = "https://example.com/?key=private-secret".into();
+    invalid.providers.get_mut("fixture").unwrap().baseurl =
+        "https://example.com/?key=private-secret".into();
     assert!(
         builder
             .prepare_with_credentials(invalid.clone(), keys(&invalid, "new-key"))

@@ -1,7 +1,7 @@
 # Host Configuration & Tool Approval Guide
 
 > - **Purpose**: Operator and user reference for the Host JSON configuration directory, `default_model` fallback, instruction layers, explicit reload, and built-in tool approval.
-> - **Baseline**: `0.14.10` · **Updated**: `2026-12-02`
+> - **Baseline**: `0.14.11` · **Updated**: `2026-12-02`
 > - **Update when**: Changing `host.json`/`agents/*.json`/`roles/*.json` schemas, CLI startup flags, fallback rules, or tool approval policies. Keep protocol semantics in `SPEC.md`.
 
 ## Table of Contents
@@ -129,7 +129,7 @@ one provider while keeping unique MiniCore selection `name` aliases:
 | `models[].name` / `provider` / `model` | Unique MiniCore alias, provider key, and upstream model ID. |
 | `models[].context_window` / `reasoning` / `supports_tools` | Declared context window, supported reasoning preferences and tool capability. |
 | `models[].default_reasoning` | Optional default `ReasoningPreference` applied when selecting this model (must appear in `reasoning`). |
-| `models[].web_search` | Optional Responses hosted search default: `live` or `cached` (omit for off). |
+| `models[].web_search` | Optional hosted search default on supporting provider protocols: `live`, `cached` or `off` (omit for off). |
 | `remote.listen` / `remote.access_key_env` | Optional inbound WSS listener socket address and access-key environment variable name. |
 
 Startup and reload fail if a configured model's credential is missing or
@@ -216,10 +216,10 @@ independent outbound networks simultaneously):
   model provider's active network and headers.
 - **Live reload & runtime switch**: Updating `network`, `default_network`,
   `providers.<key>.network` or `headers` applies via `host.reload` (`/reload`)
-  without restarting Host; operators may also switch a provider (or Host-wide
-  default) between `"direct"` and declared `network` profiles at runtime via
-  `network.select` (precedence: provider runtime override > Host runtime override
-  > `providers.<key>.network` > `default_network` > `"direct"`).
+  without restarting Host; operators may also switch one provider or all
+  providers (`provider: null`) between `"direct"` and declared `network`
+  profiles at runtime via `network.select` (precedence: provider runtime
+  override > `providers.<key>.network` > `default_network` > `"direct"`).
 
 ### Migrating from a flat model list (pre-0.12.18)
 
@@ -237,6 +237,9 @@ resolving without changing the data root.
 
 See [example-config/agents/assistant.json](../example-config/agents/assistant.json)
 and [example-config/roles/coding.json](../example-config/roles/coding.json).
+`session_defaults.reasoning`, `session_defaults.tools`, and `session_defaults.execution`
+(including individual timeout, retry, and `compaction` fields) all carry built-in defaults,
+so Agent files only need to declare `model` plus any settings they override.
 
 - `key` is the stable declaration identity within one Host; `name` is the
   display name. First application creates one persistent Agent and its default

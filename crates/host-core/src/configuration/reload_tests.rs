@@ -347,7 +347,7 @@ async fn canonical_mixed_restart_rejects_every_change_but_unchanged_restart_fiel
         receipt.result,
         HostReloadResult::RestartRequired {
             config_revision: 0,
-            fields: vec![RestartField::NetworkListen, RestartField::Logging]
+            fields: vec![RestartField::RemoteListen, RestartField::Logging]
         }
     );
     assert_eq!(progress(&host, &caller, &receipt.operation_id), receipt);

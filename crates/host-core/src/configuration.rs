@@ -14,10 +14,10 @@ use std::{
 
 pub use minicore_host_config::{
     DIRECT_NETWORK, DollarValue, HeaderStringSource, HeaderValueSource, HeadersConfig, HostConfig,
-    HostConfigSnapshot, LogLevel, LogOutput, LogSettings, ModelDescription, ModelHeaderEntry,
-    NetworkDescription, NetworkProfile, OpenAiModelApi, OpenAiModelSettings, OpenAiWebSearch,
-    ProviderDescription, ProviderSettings, RemoteSettings, ResponsesStream,
-    is_valid_env_identifier, parse_dollar_value,
+    HostConfigSnapshot, LogLevel, LogOutput, LogSettings, ModelDescription, ModelSettings,
+    NetworkDescription, NetworkProfile, ProviderApi, ProviderDescription, ProviderHeaderEntry,
+    ProviderSettings, RemoteSettings, ResponsesStream, is_valid_env_identifier, parse_dollar_value,
+    provider_endpoint,
 };
 
 impl From<crate::HostSettings> for HostConfig {
@@ -143,8 +143,7 @@ pub(crate) struct ConfigurationOwner {
 pub(crate) struct ConfigurationState {
     pub(crate) preparer: Option<Arc<dyn HostConfigurationPreparer>>,
     pub(crate) snapshot: Arc<PublishedConfiguration>,
-    // Runtime outbound network overrides (Host-wide and per-provider).
-    pub(crate) global_network_override: Option<String>,
+    // Runtime per-provider outbound network overrides.
     pub(crate) provider_network_overrides: BTreeMap<String, String>,
     // Accepted preparation, save, publication and actual resource cleanup.
     pub(crate) saving: bool,
@@ -179,7 +178,6 @@ impl ConfigurationOwner {
                     directories: candidate.directories,
                     resources: Some(candidate.resources),
                 }),
-                global_network_override: None,
                 provider_network_overrides: BTreeMap::new(),
                 saving: false,
                 save_fault: None,

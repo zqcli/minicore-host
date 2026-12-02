@@ -58,29 +58,42 @@ pub(crate) fn selection(names: &[&str]) -> Vec<ToolBinding> {
         })
         .collect()
 }
+pub(crate) fn baseurl(endpoint: &str) -> String {
+    endpoint
+        .strip_suffix("/chat/completions")
+        .or_else(|| endpoint.strip_suffix("/responses"))
+        .unwrap_or(endpoint)
+        .to_owned()
+}
 pub(crate) fn config(endpoint: &str) -> HostConfig {
     HostConfig {
         workspace_roots: Vec::new(),
-        inline_model_keys: Default::default(),
+        inline_secrets: Default::default(),
         name: "Production local tools fixture".into(),
         instructions: "FRAMEWORK A".into(),
         default_model: None,
-        models: vec![OpenAiModelSettings {
-            api: minicore_host_core::OpenAiModelApi::ChatCompletions,
+        providers: [(
+            "fixture".into(),
+            ProviderSettings {
+                baseurl: baseurl(endpoint),
+                api: minicore_host_core::ProviderApi::ChatCompletions,
+                api_key_env: "TASK042_MODEL_KEY".into(),
+                stream: None,
+                request_timeout_ms: None,
+                network: None,
+                headers: Vec::new(),
+            },
+        )]
+        .into(),
+        models: vec![ModelSettings {
             model: "custom/provider/chat".parse().unwrap(),
-            provider: None,
-            endpoint: endpoint.into(),
+            provider: "fixture".into(),
             provider_model: "provider-A".into(),
-            api_key_env: "TASK042_MODEL_KEY".into(),
             context_window: 128_000,
             supported_reasoning: vec![ReasoningPreference::Auto],
             default_reasoning: None,
             supports_tools: true,
-            request_timeout_ms: None,
-            stream: None,
             web_search: None,
-            network: None,
-            headers: Vec::new(),
         }],
         tools: selection(&["read", "write", "edit", "bash"]),
         logging: LogSettings::default(),
@@ -89,17 +102,17 @@ pub(crate) fn config(endpoint: &str) -> HostConfig {
 }
 pub(crate) fn keys(config: &HostConfig) -> HostCredentials {
     HostCredentials {
-        model_keys: config
-            .models
-            .iter()
-            .map(|model| {
+        provider_keys: config
+            .providers
+            .keys()
+            .map(|name| {
                 (
-                    model.model.clone(),
+                    name.clone(),
                     SecretApiKey::new("explicit-fixture-secret").unwrap(),
                 )
             })
             .collect(),
-        network_access_key: None,
+        remote_access_key: None,
     }
 }
 pub(crate) async fn prepare(

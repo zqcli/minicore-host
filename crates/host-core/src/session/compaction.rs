@@ -11,6 +11,8 @@ use prompt::RequestHistory;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
+const DEFAULT_PROMPT_TIMEOUT: Duration = Duration::from_secs(30);
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum CompactionBinding {
     Manual {
@@ -353,7 +355,7 @@ impl SessionController {
         }
         let prepared = tokio::select! {
             _ = cancellation.cancelled() => Err(PromptError::Cancelled),
-            result = tokio::time::timeout(Duration::from_millis(config.execution.prompt_timeout_ms), preparation) => match result {
+            result = tokio::time::timeout(DEFAULT_PROMPT_TIMEOUT, preparation) => match result {
                 Ok(Ok(resources)) => Ok(resources),
                 Ok(Err(fault)) => { self.fail_compaction(binding, fault); return; }
                 Err(_) => Err(PromptError::Cancelled),
@@ -376,8 +378,7 @@ impl SessionController {
                 return;
             }
         };
-        let prompt_deadline =
-            tokio::time::Instant::now() + Duration::from_millis(config.execution.prompt_timeout_ms);
+        let prompt_deadline = tokio::time::Instant::now() + DEFAULT_PROMPT_TIMEOUT;
         let plan = history
             .prepare_manual(
                 source,

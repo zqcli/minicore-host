@@ -386,7 +386,6 @@ async fn binary_ask_does_not_allow_agent_mutations_to_bypass_approval() {
     let target = create(&mut app, workspace.path(), &["agent"], None).await;
     let victim = create(&mut app, workspace.path(), &["agent"], None).await;
     let mut events = interactions(&app, &target).await;
-    let host = app.initial["host_id"].clone();
     app.process
         .rpc("message.send", message(&target, "agent policy checks"))
         .await;
@@ -395,7 +394,7 @@ async fn binary_ask_does_not_allow_agent_mutations_to_bypass_approval() {
     for (id, arguments) in [
         (
             "create",
-            json!({"action":"create","resource":"agent","target":{"host_id":host},"name":"blocked","mode":"memory","text":"blocked task"}),
+            json!({"action":"create","resource":"agent","name":"blocked","mode":"memory","text":"blocked task"}),
         ),
         (
             "send",

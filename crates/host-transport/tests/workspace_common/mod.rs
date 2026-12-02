@@ -19,25 +19,36 @@ pub fn selection(names: &[&str]) -> Vec<ToolBinding> {
         .collect()
 }
 pub async fn candidate(http: &HttpFixture, tools: Vec<ToolBinding>) -> PreparedHostConfiguration {
+    let baseurl = http
+        .endpoint
+        .strip_suffix("/chat/completions")
+        .unwrap_or(&http.endpoint)
+        .to_owned();
     let config = HostConfig {
         instructions: "Workspace query fixture".into(),
         default_model: None,
-        models: vec![OpenAiModelSettings {
-            api: minicore_host_core::OpenAiModelApi::ChatCompletions,
+        providers: [(
+            "fixture".into(),
+            ProviderSettings {
+                baseurl,
+                api: minicore_host_core::ProviderApi::ChatCompletions,
+                api_key_env: "TASK044_MODEL_KEY".into(),
+                stream: None,
+                request_timeout_ms: None,
+                network: None,
+                headers: Vec::new(),
+            },
+        )]
+        .into(),
+        models: vec![ModelSettings {
             model: "workspace/chat".parse().unwrap(),
-            provider: None,
-            endpoint: http.endpoint.clone(),
+            provider: "fixture".into(),
             provider_model: "local-fixture".into(),
-            api_key_env: "TASK044_MODEL_KEY".into(),
             context_window: 32_000,
             supported_reasoning: vec![ReasoningPreference::Auto],
             default_reasoning: None,
             supports_tools: true,
-            request_timeout_ms: None,
-            stream: None,
             web_search: None,
-            network: None,
-            headers: Vec::new(),
         }],
         tools,
         remote: RemoteSettings {
@@ -47,13 +58,13 @@ pub async fn candidate(http: &HttpFixture, tools: Vec<ToolBinding>) -> PreparedH
         ..Default::default()
     };
     let credentials = HostCredentials {
-        model_keys: [(
-            config.models[0].model.clone(),
+        provider_keys: [(
+            "fixture".to_owned(),
             SecretApiKey::new("task044-fixture-only-key").unwrap(),
         )]
         .into_iter()
         .collect(),
-        network_access_key: Some(compaction_common::KEY.into()),
+        remote_access_key: Some(compaction_common::KEY.into()),
     };
     HostResourceBuilder::builtins()
         .unwrap()

@@ -23,8 +23,8 @@ pub enum ToolListTarget {
 }
 
 /// Select a runtime outbound network override for one provider (affecting all
-/// models under that provider) or Host-wide (`provider: None`), or clear the
-/// override (`network: None`) to restore configured defaults.
+/// models under that provider) or all configured providers (`provider: None`),
+/// or clear overrides (`network: None`) to restore configured defaults.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkSelectRequest {

@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 #[path = "../../../../tests/support/http.rs"]
 pub(crate) mod http;
-use minicore_host_core::{HostConfig, OpenAiModelApi, OpenAiModelSettings};
+use minicore_host_core::{HostConfig, ModelSettings, ProviderApi, ProviderSettings};
 use minicore_host_protocol::*;
 use minicore_host_transport::tls;
 use serde_json::{Value, json};
@@ -27,22 +27,31 @@ pub fn config(endpoint: Option<String>, network: bool) -> HostConfig {
         ..Default::default()
     };
     if let Some(endpoint) = endpoint {
-        config.models.push(OpenAiModelSettings {
-            api: minicore_host_core::OpenAiModelApi::ChatCompletions,
+        let baseurl = endpoint
+            .strip_suffix("/chat/completions")
+            .unwrap_or(&endpoint)
+            .to_owned();
+        config.providers.insert(
+            "fixture".into(),
+            ProviderSettings {
+                baseurl,
+                api: ProviderApi::ChatCompletions,
+                api_key_env: "MINICORE_APP_MODEL_KEY".into(),
+                stream: None,
+                request_timeout_ms: Some(20_000),
+                network: None,
+                headers: Vec::new(),
+            },
+        );
+        config.models.push(ModelSettings {
             model: MODEL.parse().unwrap(),
-            provider: None,
-            endpoint,
+            provider: "fixture".into(),
             provider_model: "local-http-fixture".into(),
-            api_key_env: "MINICORE_APP_MODEL_KEY".into(),
             context_window: 128_000,
             supported_reasoning: vec![ReasoningPreference::Auto],
             default_reasoning: None,
             supports_tools: true,
-            request_timeout_ms: Some(20_000),
-            stream: None,
             web_search: None,
-            network: None,
-            headers: Vec::new(),
         });
     }
     if network {

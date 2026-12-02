@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use minicore_host_config::{
-    HeaderStringSource, HeaderValueSource, ModelHeaderEntry, load_config_directory,
+    HeaderStringSource, HeaderValueSource, ProviderHeaderEntry, load_config_directory,
 };
 use serde_json::json;
 
@@ -116,7 +116,7 @@ fn directory_expands_networks_providers_headers_redacts_secrets_and_collects_env
     assert_eq!(cfg.effective_network(&cfg.models[0]), "hk_socks");
     assert_eq!(cfg.effective_network(&cfg.models[1]), "direct");
     assert_eq!(cfg.effective_network(&cfg.models[2]), "corp_http");
-    assert_eq!(cfg.models[0].provider.as_deref(), Some("openai_proxy"));
+    assert_eq!(cfg.models[0].provider, "openai_proxy");
     assert_eq!(
         cfg.models[0].default_reasoning,
         Some(minicore_host_protocol::ReasoningPreference::High)
@@ -139,7 +139,7 @@ fn directory_expands_networks_providers_headers_redacts_secrets_and_collects_env
     );
 
     // 2. Provider descriptions expose sanitized custom_header_count and default/active network.
-    let providers = cfg.provider_descriptions(None, &BTreeMap::new());
+    let providers = cfg.provider_descriptions(&BTreeMap::new());
     assert_eq!(providers.len(), 3);
     let openai_provider = providers.iter().find(|p| p.name == "openai_proxy").unwrap();
     assert_eq!(openai_provider.default_network, "hk_socks");
@@ -160,26 +160,26 @@ fn directory_expands_networks_providers_headers_redacts_secrets_and_collects_env
         Some("http://REDACTED@127.0.0.1:8080")
     );
     assert_eq!(
-        cfg.inline_model_keys.outbound_proxy("corp_http"),
+        cfg.inline_secrets.network_proxy("corp_http"),
         Some("http://alice:top-secret-pass@127.0.0.1:8080")
     );
 
-    // 4. Provider headers expand cleanly onto models.
-    let m0_headers = &cfg.models[0].headers;
-    assert_eq!(m0_headers.len(), 3);
-    assert!(m0_headers.iter().any(|h| matches!(
+    // 4. Provider headers stay exclusively on the provider (never duplicated onto models).
+    let p_headers = &cfg.providers["openai_proxy"].headers;
+    assert_eq!(p_headers.len(), 3);
+    assert!(p_headers.iter().any(|h| matches!(
         h,
-        ModelHeaderEntry::Pair {
+        ProviderHeaderEntry::Pair {
             name: HeaderStringSource::Literal(n),
             value: HeaderValueSource::Inline(idx),
-        } if n == "X-Route" && cfg.inline_model_keys.header_literal(*idx) == Some("provider-level")
+        } if n == "X-Route" && cfg.inline_secrets.header_literal(*idx) == Some("provider-level")
     )));
-    assert!(m0_headers.iter().any(|h| matches!(
+    assert!(p_headers.iter().any(|h| matches!(
         h,
-        ModelHeaderEntry::Pair {
+        ProviderHeaderEntry::Pair {
             name: HeaderStringSource::Env(e),
             value: HeaderValueSource::Inline(idx),
-        } if e == "DYNAMIC_KEY_ENV" && cfg.inline_model_keys.header_literal(*idx) == Some("$literal-dollar")
+        } if e == "DYNAMIC_KEY_ENV" && cfg.inline_secrets.header_literal(*idx) == Some("$literal-dollar")
     )));
 
     // 5. Every $ENV_VAR across providers, networks, and headers is excluded from tool subprocesses!

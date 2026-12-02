@@ -1,10 +1,28 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.14.10` · **Updated**: `2026-12-02`
+> - **Baseline**: `0.14.11` · **Updated**: `2026-12-02`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
+
+## 0.14.11 — 2026-12-02
+
+- **Normative Architectural Simplification Rules (`SPEC.md` Rules 22–25)**:
+  - Codified single-layer ownership, canonical end-to-end naming, minimal orthogonal primitives, and clean canonical schemas directly into `SPEC.md` `# 1. 范围与规则`.
+- **Single-Source Provider Ownership & Provider-Neutral Config Types**:
+  - Renamed `OpenAiModelApi` -> `ProviderApi`, `OpenAiModelSettings` -> `ModelSettings`, `ModelHeaderEntry` -> `ProviderHeaderEntry`, and `InlineModelKeys` -> `InlineSecrets` (keyed per provider instead of duplicated per model).
+  - Removed all 7 duplicated provider fields (`api`, `endpoint`, `api_key_env`, `request_timeout_ms`, `stream`, `network`, `headers`) from `ModelSettings`; `HostConfig.providers` is now the single source of truth validated and prepared once per provider in `HostResourceBuilder` (`HostCredentials.provider_keys`).
+  - Removed redundant `api` from `ModelDescription` (authoritatively exposed by `ProviderDescription.api`, linked via non-optional `ModelDescription.provider: String`).
+- **Capability-Driven `web_search` Consolidation**:
+  - Removed duplicate `OpenAiWebSearch` in favor of unified `WebSearchMode`, added `ProviderApi::supports_web_search()` / `supports_stream_transport()` and `ModelDescription.supports_web_search`, eliminating hardcoded `Responses` protocol checks across `host-config`, `host-core`, and frontends.
+- **Canonical `remote` & `network` Naming Completion**:
+  - Renamed `RestartField::NetworkListen` -> `RestartField::RemoteListen`, `HostFacilities.network_authentication` -> `HostFacilities.remote_authentication`, `HostCredentials.network_access_key` -> `HostCredentials.remote_access_key`, and internal `outbound` network helpers/fields in `host-config` and `host-resources` to `network`.
+- **Single-Layer Provider `network.select` Overrides**:
+  - Removed the redundant Host-level `global_network_override` layer (`HostResourceSummary.active_network`, `NetworkDescription.is_active`, and `RuntimeNetworkOverrides.global`); `network.select` now manages per-provider overrides directly (`provider: None` atomically applies or clears all configured providers), yielding a clean 3-level precedence (`provider runtime override > provider.network > default_network > "direct"`).
+- **Lean `ExecutionSettings` & Streamlined `agent` Tool Schema**:
+  - Added serde defaults across `ExecutionSettings`, `CompactionSettings`, and `SessionDefaults`, and removed internal `prompt_timeout_ms` / `policy_timeout_ms` knobs from `ExecutionSettings`, `ExecutionSettingsPatch`, and `example-config/agents/assistant.json`.
+  - Tightened `host-tools` (`agent` tool): removed redundant `HostTarget` / `CreateAction::Agent.target`, `from_agent_id`, `CreateAction::Session.target`, `SendTarget::AgentDefault`, `InspectTarget::Message`, and `InspectTarget::Receipt` (`agent` / `from_agent` accept both config keys and 20-char `AgentId`s).
 
 ## 0.14.10 — 2026-12-02
 

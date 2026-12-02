@@ -1,6 +1,6 @@
 //! Initial examples are native configuration values and never contain secrets.
 use crate::{
-    LogOutput, LogSettings, OpenAiModelApi, RemoteSettings,
+    LogOutput, LogSettings, ProviderApi, RemoteSettings,
     directory::{AgentFile, HostFile, file_error},
     invalid,
     provider_file::{ModelFile, ProviderFile},
@@ -61,7 +61,7 @@ pub fn create_config_directory(
             "provider".into(),
             ProviderFile {
                 baseurl: "https://provider.example.invalid/v1".into(),
-                api: OpenAiModelApi::ChatCompletions,
+                api: ProviderApi::ChatCompletions,
                 api_key: "$MINICORE_MODEL_KEY".into(),
                 stream: None,
                 request_timeout_ms: Some(120_000),

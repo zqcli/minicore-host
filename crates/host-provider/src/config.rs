@@ -273,6 +273,7 @@ impl OpenAiChatConfig {
 
 /// A credential that cannot be serialized or exposed by Debug. It is consumed
 /// into a sensitive HTTP header; it never belongs in resource descriptors.
+#[derive(Clone)]
 pub struct SecretApiKey(String);
 
 impl SecretApiKey {

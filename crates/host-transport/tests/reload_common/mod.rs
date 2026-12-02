@@ -74,12 +74,12 @@ pub fn credentials(config: &HostConfig) -> HostCredentials {
             _ => panic!("unknown fixture credential source"),
         });
     HostCredentials {
-        model_keys: config
-            .models
-            .iter()
-            .map(|model| (model.model.clone(), SecretApiKey::new(MODEL_KEY).unwrap()))
+        provider_keys: config
+            .providers
+            .keys()
+            .map(|name| (name.clone(), SecretApiKey::new(MODEL_KEY).unwrap()))
             .collect(),
-        network_access_key: key.map(str::to_owned),
+        remote_access_key: key.map(str::to_owned),
     }
 }
 /// An explicit test credential source instead of mutating process environment.

@@ -150,7 +150,6 @@ impl ResourceResolver for UtilityResources {
                 )
                 .unwrap(),
                 options: ExecutionOptions {
-                    prompt_timeout: Duration::from_millis(config.execution.prompt_timeout_ms),
                     model_timeout: Duration::from_millis(config.execution.model_timeout_ms),
                     ..ExecutionOptions::default()
                 },
@@ -1597,7 +1596,6 @@ async fn automatic_and_manual_summary_use_independent_budget_and_one_operation_d
         seed(&fixture, automatic).await;
         {
             let mut state = fixture.session.state.lock().unwrap();
-            state.info.config.execution.prompt_timeout_ms = 50;
             state.info.config.execution.model_timeout_ms = 2_000;
         }
         if automatic {

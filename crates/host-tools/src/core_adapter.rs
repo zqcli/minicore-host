@@ -133,31 +133,6 @@ impl CoreTurnPort {
                     .transpose()?;
                 inspect::toolcall(&snapshot, request.include_output, output.as_ref())
             }
-            InspectTarget::Message {
-                agent_id,
-                session_id,
-                message_id,
-            } => {
-                let target = SessionRef {
-                    agent_id,
-                    session_id,
-                };
-                let record = self.capability.message(&target, &message_id)?;
-                inspect::message(
-                    &self.source,
-                    &target,
-                    &message_id,
-                    &record,
-                    request.include_output,
-                )
-            }
-            InspectTarget::Receipt {
-                host_id,
-                operation_id,
-            } => {
-                self.check_host(&host_id)?;
-                encoded(self.capability.receipt(&operation_id)?)
-            }
             InspectTarget::Team | InspectTarget::Parent | InspectTarget::Member { .. } => {
                 Err(Fault::new(
                     FaultKind::SessionInputInvalid,

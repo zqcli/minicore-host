@@ -1,5 +1,5 @@
 use super::*;
-use minicore_host_protocol::{AgentId, HostId, OperationId, SessionId, TurnId};
+use minicore_host_protocol::{AgentId, HostId, SessionId, TurnId};
 use minicore_host_runtime::{
     ToolCallId,
     tools::{ToolInvocation, ToolSpec},
@@ -85,19 +85,19 @@ async fn all_valid_agent_branches_are_classified_from_the_dispatch_parser() {
     let session_ref = json!({"agent_id":agent,"session_id":session});
     let mut actions = vec![
         (
-            json!({"action":"create","resource":"agent","target":{"host_id":host},"name":"Child","mode":"memory"}),
+            json!({"action":"create","resource":"agent","name":"Child","mode":"memory"}),
             false,
         ),
         (
-            json!({"action":"create","resource":"agent","target":{"host_id":host},"name":"Child","mode":"memory","text":"delegate child"}),
+            json!({"action":"create","resource":"agent","name":"Child","mode":"memory","text":"delegate child"}),
             false,
         ),
         (
-            json!({"action":"create","resource":"session","target":agent_ref}),
+            json!({"action":"create","resource":"session","agent":agent}),
             false,
         ),
         (
-            json!({"action":"create","resource":"session","target":agent_ref,"member":"child-1","text":"delegate child"}),
+            json!({"action":"create","resource":"session","agent":agent,"member":"child-1","text":"delegate child"}),
             false,
         ),
         (
@@ -114,10 +114,6 @@ async fn all_valid_agent_branches_are_classified_from_the_dispatch_parser() {
         ),
         (
             json!({"action":"send","target":{"kind":"children"},"text":"broadcast"}),
-            false,
-        ),
-        (
-            json!({"action":"send","target":{"kind":"agent_default","host_id":host,"agent_id":agent},"text":"message"}),
             false,
         ),
         (
@@ -173,8 +169,6 @@ async fn all_valid_agent_branches_are_classified_from_the_dispatch_parser() {
         json!({"kind":"session","agent_id":agent,"session_id":session}),
         json!({"kind":"turn","agent_id":agent,"session_id":session,"turn_id":turn}),
         json!({"kind":"toolcall","agent_id":agent,"session_id":session,"turn_id":turn,"tool_call_id":"call"}),
-        json!({"kind":"message","agent_id":agent,"session_id":session,"message_id":minicore_host_protocol::MessageId::new().unwrap()}),
-        json!({"kind":"receipt","host_id":host,"operation_id":OperationId::new().unwrap()}),
     ] {
         actions.push((json!({"action":"inspect","target":target}), true));
     }

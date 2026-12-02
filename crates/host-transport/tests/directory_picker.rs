@@ -29,8 +29,8 @@ async fn host(root: &Path) -> Arc<Host> {
                 ..Default::default()
             },
             HostCredentials {
-                model_keys: Default::default(),
-                network_access_key: Some(FIRST.into()),
+                provider_keys: Default::default(),
+                remote_access_key: Some(FIRST.into()),
             },
         )
         .await

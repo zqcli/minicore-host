@@ -154,7 +154,7 @@ async fn canonical_wss_rotation_keeps_an_accepted_http_turn_and_next_turn_binds_
         "fixture-0".into(),
         minicore_host_core::ProviderSettings {
             baseurl: base_url(&provider_a.endpoint),
-            api: minicore_host_core::OpenAiModelApi::ChatCompletions,
+            api: minicore_host_core::ProviderApi::ChatCompletions,
             api_key_env: "TASK035_MODEL".into(),
             stream: None,
             request_timeout_ms: None,
@@ -162,22 +162,15 @@ async fn canonical_wss_rotation_keeps_an_accepted_http_turn_and_next_turn_binds_
             headers: Vec::new(),
         },
     );
-    original.models = vec![OpenAiModelSettings {
-        api: minicore_host_core::OpenAiModelApi::ChatCompletions,
+    original.models = vec![ModelSettings {
         model: "fixture/chat".parse().unwrap(),
-        provider: Some("fixture-0".into()),
-        endpoint: provider_a.endpoint.clone(),
+        provider: "fixture-0".into(),
         provider_model: "provider-A".into(),
-        api_key_env: "TASK035_MODEL".into(),
         context_window: 64_000,
         supported_reasoning: vec![ReasoningPreference::Auto],
         default_reasoning: None,
         supports_tools: true,
-        request_timeout_ms: None,
-        stream: None,
         web_search: None,
-        network: None,
-        headers: Vec::new(),
     }];
     let (host, preparer) = CredentialFixture::host(original.clone(), false).await;
     let server = tls_server(host.clone()).await;
@@ -257,7 +250,6 @@ async fn canonical_wss_rotation_keeps_an_accepted_http_turn_and_next_turn_binds_
     let mut candidate = same_key;
     candidate.instructions = "FRAMEWORK B".into();
     candidate.providers.get_mut("fixture-0").unwrap().baseurl = base_url(&provider_b.endpoint);
-    candidate.models[0].endpoint = provider_b.endpoint.clone();
     candidate.models[0].provider_model = "provider-B".into();
     candidate.remote.access_key_env = Some(SOURCE_B.into());
     let reload = preparer.request(candidate.clone(), 1);

@@ -99,7 +99,7 @@ fn tool_calls_response(id: &str, calls: &[(&str, &str, Value)]) -> String {
 
 fn responses_config(endpoint: &str) -> HostConfig {
     let mut config = config(endpoint);
-    config.models[0].api = OpenAiModelApi::Responses;
+    config.providers.get_mut("fixture").unwrap().api = ProviderApi::Responses;
     config.tools.clear();
     config
 }
@@ -342,10 +342,21 @@ async fn subagent_inherits_web_search_on_responses_overrides_and_omits_on_chat()
 
     let builder = HostResourceBuilder::builtins().unwrap();
     let mut host_config = responses_config(&responses_server.endpoint);
+    host_config.providers.insert(
+        "chat-fixture".into(),
+        ProviderSettings {
+            baseurl: baseurl(&chat_server.endpoint),
+            api: ProviderApi::ChatCompletions,
+            api_key_env: "TASK042_CHAT_KEY".into(),
+            stream: None,
+            request_timeout_ms: None,
+            network: None,
+            headers: Vec::new(),
+        },
+    );
     let mut chat_model = host_config.models[0].clone();
     chat_model.model = "chat-model".parse().unwrap();
-    chat_model.api = OpenAiModelApi::ChatCompletions;
-    chat_model.endpoint = chat_server.endpoint.clone();
+    chat_model.provider = "chat-fixture".into();
     host_config.models.push(chat_model);
     host_config.tools = selection(&["agent"]);
 

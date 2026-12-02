@@ -153,25 +153,36 @@ impl Drop for HttpFixture {
     }
 }
 pub async fn host(http: &HttpFixture) -> Arc<Host> {
+    let baseurl = http
+        .endpoint
+        .strip_suffix("/chat/completions")
+        .unwrap_or(&http.endpoint)
+        .to_owned();
     let config = HostConfig {
         instructions: "Transport framework".into(),
         default_model: None,
-        models: vec![OpenAiModelSettings {
-            api: minicore_host_core::OpenAiModelApi::ChatCompletions,
+        providers: [(
+            "fixture".into(),
+            ProviderSettings {
+                baseurl,
+                api: minicore_host_core::ProviderApi::ChatCompletions,
+                api_key_env: "TASK040_MODEL_KEY".into(),
+                stream: None,
+                request_timeout_ms: None,
+                network: None,
+                headers: Vec::new(),
+            },
+        )]
+        .into(),
+        models: vec![ModelSettings {
             model: "custom/provider/chat".parse().unwrap(),
-            provider: None,
-            endpoint: http.endpoint.clone(),
+            provider: "fixture".into(),
             provider_model: "loopback-fixture".into(),
-            api_key_env: "TASK040_MODEL_KEY".into(),
             context_window: 4096,
             supported_reasoning: vec![ReasoningPreference::Auto],
             default_reasoning: None,
             supports_tools: true,
-            request_timeout_ms: None,
-            stream: None,
             web_search: None,
-            network: None,
-            headers: Vec::new(),
         }],
         remote: RemoteSettings {
             listen: None,
@@ -180,13 +191,13 @@ pub async fn host(http: &HttpFixture) -> Arc<Host> {
         ..HostConfig::default()
     };
     let credentials = HostCredentials {
-        model_keys: vec![(
-            config.models[0].model.clone(),
+        provider_keys: vec![(
+            "fixture".to_owned(),
             SecretApiKey::new("task040-fixture-model-key").unwrap(),
         )]
         .into_iter()
         .collect(),
-        network_access_key: Some(KEY.into()),
+        remote_access_key: Some(KEY.into()),
     };
     Host::memory_configured(
         HostResourceBuilder::builtins()
