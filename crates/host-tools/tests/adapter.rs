@@ -986,3 +986,206 @@ async fn v01311_agent_selector_member_uniqueness_symmetry_and_cross_root_isolati
     assert_eq!(reused["result"]["delivery"], "accepted");
     assert_eq!(reused["member"], "auth-api");
 }
+
+#[tokio::test]
+async fn member_inspect_reports_state_and_send_continues_settled_member_seamlessly() {
+    let root = FixtureTurn::new();
+    let scopes = ScopeManager::with_retained_temporary_limit(1);
+    let root_tool = Arc::new(AgentTool::new(root.port(), Arc::clone(&scopes)));
+
+    // 1. Create and inspect active member.
+    let created = invoke(
+        root_tool.as_ref(),
+        json!({"action":"create","member":"reviewer","text":"first review"}),
+    )
+    .await;
+    let reviewer_ref = SessionRef {
+        agent_id: created["agent_id"].as_str().unwrap().parse().unwrap(),
+        session_id: created["session_id"].as_str().unwrap().parse().unwrap(),
+    };
+    let active_inspect = invoke(
+        root_tool.as_ref(),
+        json!({"action":"inspect","target":{"kind":"member","member":"reviewer"}}),
+    )
+    .await;
+    assert_eq!(active_inspect["member"], "reviewer");
+    assert_eq!(active_inspect["member_state"], "running");
+
+    // 2. Settle reviewer; inspect(member) & inspect(team) both report completed + retained.
+    let rel1 = root
+        .state
+        .relations
+        .lock()
+        .unwrap()
+        .get(&reviewer_ref)
+        .cloned()
+        .unwrap();
+    rel1.sink
+        .handoff(completion(&rel1.registration, TurnOutcome::Completed))
+        .unwrap();
+    released(&root.state, 1).await;
+
+    let settled_inspect = invoke(
+        root_tool.as_ref(),
+        json!({"action":"inspect","target":{"kind":"member","member":"reviewer"}}),
+    )
+    .await;
+    assert_eq!(settled_inspect["member"], "reviewer");
+    assert_eq!(settled_inspect["member_state"], "completed");
+
+    let settled_team = invoke(
+        root_tool.as_ref(),
+        json!({"action":"inspect","target":{"kind":"team"}}),
+    )
+    .await;
+    assert_eq!(settled_team["active_count"], 0);
+    assert_eq!(settled_team["settled_count"], 1);
+    assert_eq!(settled_team["settled"][0]["member"], "reviewer");
+    assert_eq!(settled_team["settled"][0]["member_state"], "completed");
+    assert_eq!(settled_team["settled"][0]["session_retained"], true);
+
+    // 3. Direct send(member) without session_id or delegate:true continues the same Session!
+    let continued = invoke(
+        root_tool.as_ref(),
+        json!({
+            "action":"send",
+            "target":{"kind":"member","member":"reviewer"},
+            "text":"follow-up review"
+        }),
+    )
+    .await;
+    assert_eq!(continued["result"]["delivery"], "accepted");
+    assert_eq!(continued["session_id"], reviewer_ref.session_id.as_str());
+
+    // Team snapshot shows reviewer solely in active (no duplicate settled row).
+    let resumed_team = invoke(
+        root_tool.as_ref(),
+        json!({"action":"inspect","target":{"kind":"team"}}),
+    )
+    .await;
+    assert_eq!(resumed_team["active_count"], 1);
+    assert_eq!(resumed_team["settled_count"], 0);
+    assert_eq!(resumed_team["active"][0]["member"], "reviewer");
+    assert_eq!(resumed_team["active"][0]["member_state"], "running");
+
+    let resumed_inspect = invoke(
+        root_tool.as_ref(),
+        json!({"action":"inspect","target":{"kind":"member","member":"reviewer"}}),
+    )
+    .await;
+    assert_eq!(resumed_inspect["member_state"], "running");
+
+    // 4. Wait(members:["reviewer"], mode:any) wakes cleanly when the continued
+    //    run settles a second time.
+    let wait_task = tokio::spawn({
+        let tool = Arc::clone(&root_tool);
+        async move {
+            invoke(
+                tool.as_ref(),
+                json!({"action":"wait","members":["reviewer"],"mode":"any","timeout_ms":5000}),
+            )
+            .await
+        }
+    });
+    tokio::task::yield_now().await;
+    let rel2 = root
+        .state
+        .relations
+        .lock()
+        .unwrap()
+        .get(&reviewer_ref)
+        .cloned()
+        .unwrap();
+    assert_ne!(
+        rel1.registration.task_message_id, rel2.registration.task_message_id,
+        "continued delegation gets a fresh task_message_id"
+    );
+    rel2.sink
+        .handoff(completion(&rel2.registration, TurnOutcome::Completed))
+        .unwrap();
+    released(&root.state, 2).await;
+
+    let waited = tokio::time::timeout(Duration::from_secs(1), wait_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(
+            waited["status"].as_str(),
+            Some("child_settled" | "all_settled")
+        ),
+        "unexpected wait status: {waited}"
+    );
+    assert_eq!(waited["children"]["active_count"], 0);
+    assert_eq!(waited["children"]["settled_count"], 1);
+
+    // 5. Evict reviewer via retained_temporary_limit=1 by creating & settling another child.
+    let created2 = invoke(
+        root_tool.as_ref(),
+        json!({"action":"create","member":"other","text":"evict reviewer"}),
+    )
+    .await;
+    let other_ref = SessionRef {
+        agent_id: created2["agent_id"].as_str().unwrap().parse().unwrap(),
+        session_id: created2["session_id"].as_str().unwrap().parse().unwrap(),
+    };
+    let other_rel = root
+        .state
+        .relations
+        .lock()
+        .unwrap()
+        .get(&other_ref)
+        .cloned()
+        .unwrap();
+    other_rel
+        .sink
+        .handoff(completion(&other_rel.registration, TurnOutcome::Completed))
+        .unwrap();
+    released(&root.state, 3).await;
+
+    // Released member reports member_state:"released" and refuses send cleanly.
+    let released_team = invoke(
+        root_tool.as_ref(),
+        json!({"action":"inspect","target":{"kind":"team"}}),
+    )
+    .await;
+    let released_entry = released_team["settled"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["member"] == "reviewer")
+        .expect("reviewer in settled list");
+    assert_eq!(released_entry["member_state"], "released");
+    assert_eq!(released_entry["session_retained"], false);
+
+    let send_released = invoke(
+        root_tool.as_ref(),
+        json!({
+            "action":"send",
+            "target":{"kind":"member","member":"reviewer"},
+            "text":"too late"
+        }),
+    )
+    .await;
+    assert!(
+        send_released["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("released or closed"),
+        "expected released error, got: {send_released}"
+    );
+
+    // 6. Unknown member lists known members.
+    let send_unknown = invoke(
+        root_tool.as_ref(),
+        json!({
+            "action":"send",
+            "target":{"kind":"member","member":"ghost"},
+            "text":"hello"
+        }),
+    )
+    .await;
+    let msg = send_unknown["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("does not exist"), "{msg}");
+    assert!(msg.contains("reviewer"), "{msg}");
+}

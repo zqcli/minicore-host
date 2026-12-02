@@ -1,7 +1,7 @@
 # Backend Requirements & Bug Tracker
 
 > - **Purpose**: Active feature roadmap and verified backend bugs owned by `minicore-host` (keep items version-free).
-> - **Baseline**: `0.14.7` · **Updated**: `2026-12-02`
+> - **Baseline**: `0.14.9` · **Updated**: `2026-12-02`
 > - **Update when**: Adding a new Host requirement or verified bug, moving status (`[ ]` / `[-]` / `[x]`), or closing completed work.
 > - **Cross-repo**: Terminal frontend → `../minicore-tui/docs/requirements.md` · Web frontend → `../minicore-web/AGENTS.md`
 > - **Status legend**: `[ ]` Planned · `[-]` In progress · `[x]` Completed
@@ -24,6 +24,11 @@
   - **Problem**: After `memory` L1/L2 children retire, Root archives retain only direct L1 entries (losing L2 tree visibility on reconnect), and `host.log` omits `delegation_name` and `delegated_by`.
   - **Plan**: Carry compact `descendants` metadata (`session_id`, `parent_session_id`, `name`, `outcome`, timestamps) in L1 handoffs/Root archives and log `delegation_name` + `delegated_by` in `host.log`.
 
+- [ ] **`H11` [P2] Per-request message processing receipts (`first_request_index`, `responded`) & `wait(message)`**
+  - **Location**: `crates/host-core/src/types.rs`, `crates/host-core/src/session/{input,execution}.rs`, `crates/host-tools/src/core_adapter/inspect.rs`
+  - **Problem**: `MessageBinding` currently stops at `Bound { turn_id }`, so in long multi-step Turns a caller cannot determine which `request_index` first incorporated a steered message, whether that model response has returned, or whether currently executing tools predate the message.
+  - **Plan**: Track optional `first_request_index` and response completion state on `MessageRecord`, expose `request_index` on active tool snapshots, and add optional `wait` support for message incorporation/response completion without polling.
+
 ### Session Metadata
 
 - [ ] **`H6` [P2] Optional automatic initial Session title from first user prompt**
@@ -35,6 +40,7 @@
 
 ## Completed Milestones
 
+- [x] **Unified member status inspection & seamless post-settlement `send(member)` continuation** — `inspect(team)` and `inspect(member)` report factual `member_state` (`running`, `paused`, `waiting_input`, `finishing`, `completed`, `failed`, `cancelled`, `released`) and `session_retained` across all members; `send({ target: { kind: "member", member } })` works regardless of member state, automatically continuing retained completed members with preserved history and automatic result handoff while tracking completions with monotonic `settled_seq`.
 - [x] **Structured iterative compaction & long-running subagent reliability** — Explicitly disabled `web_search` on compaction utility requests, upgraded summarizer prompt to an iterative structured handoff where newer turns/steering supersede earlier goals, and added turn-scoped source-aware `ContinuationHint` (preserving continuation framing across 2nd+ mid-turn compactions and filtering out `[delegation result]` / peer messages with a 4 KiB verbatim cap).
 - [x] **Cascade `/pause` & `/continue` across delegated subtrees (`PauseReason::ParentPaused`)** — `Host::session_pause` halts active Turns at safe step boundaries and cascades `ParentPaused` to open delegated descendants (including newly registered children under a paused parent); `Host::session_resume` clears `ParentPaused` while preserving any individually paused (`Explicit`) child or subtree, and explicitly resuming a `ParentPaused` child unpauses it directly.
 - [x] **Scoped delegation usage attribution (`usage/index.json` v2 & `root_session`/`session` filters)** — Retained `delegated_by`, `delegation_root`, `member_name`, `messages`, and per-tool `by_tool` counts in both `usage/index.json` and `usage/ephemeral.jsonl`, with optional `root_session` and `session` filters on `UsageQueryRequest`.

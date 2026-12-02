@@ -1,5 +1,5 @@
 use crate::{
-    scope::{CreateReservation, DelegationStart, MemberInspectTarget},
+    scope::{CreateReservation, DelegationStart, MemberInspectTarget, ResolvedSendTarget},
     *,
 };
 use minicore_host_protocol::*;
@@ -233,10 +233,10 @@ impl AgentTool {
             in_reply_to: request.in_reply_to,
         };
         let accepted = match resolved_target {
-            MessageTarget::Session {
+            ResolvedSendTarget::Message(MessageTarget::Session {
                 agent_id,
                 session_id,
-            } => {
+            }) => {
                 send_to_session(
                     SessionRef {
                         agent_id,
@@ -254,7 +254,25 @@ impl AgentTool {
                 )
                 .await?
             }
-            target => self.port.send(SendMessage::new(input, target)).await?,
+            ResolvedSendTarget::ContinueMember {
+                target,
+                member,
+                temporary,
+            } => {
+                send_to_session(
+                    target,
+                    input,
+                    Some(DelegationStart {
+                        temporary,
+                        name: Some(member),
+                        ..DelegationStart::default()
+                    }),
+                )
+                .await?
+            }
+            ResolvedSendTarget::Message(target) => {
+                self.port.send(SendMessage::new(input, target)).await?
+            }
         };
         Ok(encoded(accepted)?)
     }
@@ -306,10 +324,14 @@ impl AgentTool {
             }),
             _ => None,
         };
+        let mut member_state: Option<String> = None;
         let mut value = match self.port.inspect(request).await {
             Ok(value) => {
                 if let Some(target) = session_target {
                     self.scopes.touch_retained(&target);
+                    member_state = self
+                        .scopes
+                        .member_state(&caller, &target, self.port.as_ref());
                 }
                 value
             }
@@ -328,6 +350,7 @@ impl AgentTool {
                     return Err(fault.into());
                 };
                 member_name = member_name.or_else(|| settled.member.clone());
+                member_state = Some(crate::scope::settled_member_state(&settled).to_owned());
                 json!({
                     "host_id": self.port.source().host_id,
                     "host_incarnation": self.port.source().host_incarnation,
@@ -338,10 +361,13 @@ impl AgentTool {
             }
             Err(fault) => return Err(fault.into()),
         };
-        if let Some(member) = member_name
-            && let Some(object) = value.as_object_mut()
-        {
-            object.insert("member".into(), Value::String(member));
+        if let Some(object) = value.as_object_mut() {
+            if let Some(member) = member_name {
+                object.insert("member".into(), Value::String(member));
+            }
+            if let Some(state) = member_state {
+                object.insert("member_state".into(), Value::String(state));
+            }
         }
         Ok(value)
     }

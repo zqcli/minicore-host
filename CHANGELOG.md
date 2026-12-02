@@ -1,10 +1,17 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.14.7` · **Updated**: `2026-12-02`
+> - **Baseline**: `0.14.9` · **Updated**: `2026-12-02`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
+
+## 0.14.9 — 2026-12-02
+
+- **Unified Member Inspection & Seamless Post-Settlement `send(member)` Continuation**:
+  - `agent(inspect, target:{kind:"member", ...})` and `agent(inspect, target:{kind:"team"})` now report factual `member_state` (`running`, `paused`, `waiting_input`, `finishing`, `completed`, `failed`, `cancelled`, `released`) and `session_retained` across all active and settled scope members.
+  - `agent(send, target:{kind:"member", member:"..."})` now works regardless of whether the target member is currently active or already completed: sending to a completed member whose Session is still retained automatically re-delegates that exact Session with its full conversation history, original member handle, and automatic final-reply handoff, while released/closed sessions report a clear refusal instead of creating an empty session.
+  - Reactivating a settled member removes its stale settled entry from `team.inspect` and uses a monotonic `settled_seq` counter for `wait(mode:"any")` so multi-round continuations wake reliably on each completion.
 
 ## 0.14.7 — 2026-12-02
 

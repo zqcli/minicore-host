@@ -8,7 +8,7 @@ use std::{
     num::NonZeroUsize,
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
 use tokio::sync::{Notify, OnceCell};
@@ -72,6 +72,17 @@ pub(crate) enum MemberInspectTarget {
     Settled(SettledMember),
 }
 
+/// Resolution result for `send`: either a direct `MessageTarget` or an
+/// automatic continuation of a settled, still-retained scope member.
+pub(crate) enum ResolvedSendTarget {
+    Message(MessageTarget),
+    ContinueMember {
+        target: SessionRef,
+        member: String,
+        temporary: bool,
+    },
+}
+
 /// One adapter instance belongs to one Host incarnation. Only active scope
 /// membership, bounded retained temporary children, and pending handoffs live
 /// here, not a Host task/result table.
@@ -118,6 +129,7 @@ struct Scope {
     permit: OnceCell<Arc<dyn ScopePort>>,
     members: Mutex<HashMap<SessionRef, Arc<Member>>>,
     settled: Mutex<VecDeque<SettledMember>>,
+    settled_seq: AtomicU64,
     state_changed: Notify,
     cleanup_gate: tokio::sync::Mutex<()>,
     cleanup_done: AtomicBool,
@@ -390,6 +402,7 @@ impl ScopeManager {
                     permit: OnceCell::new(),
                     members: Mutex::new(HashMap::new()),
                     settled: Mutex::new(VecDeque::new()),
+                    settled_seq: AtomicU64::new(0),
                     state_changed: Notify::new(),
                     cleanup_gate: tokio::sync::Mutex::new(()),
                     cleanup_done: AtomicBool::new(false),
@@ -654,6 +667,17 @@ impl ScopeManager {
         .await;
         if result.is_ok() {
             member.accepted.store(true, Ordering::Release);
+            // If this Session was previously settled in this scope, clear its
+            // old settled receipt now that the new delegated run is accepted so
+            // team inspection reports it solely in its active state.
+            scope
+                .settled
+                .lock()
+                .expect("scope settled poisoned")
+                .retain(|item| {
+                    !(item.agent_id == member.registration.child.agent_id
+                        && item.session_id == member.registration.child.session_id)
+                });
             // Projection follows the real acceptance and must never turn an
             // accepted message into an error implying non-execution.
             if let Some(association) = permit.association() {
@@ -740,14 +764,17 @@ impl ScopeManager {
 
     /// Resolves and enforces delegation-scope send routing (`H7`):
     /// - Delegated children may use `kind:parent` to target their exact direct parent.
-    /// - Both parents and delegated members may use `kind:member` within their scope.
+    /// - Both parents and delegated members may use `kind:member` within their scope,
+    ///   regardless of whether the member is currently active or already settled
+    ///   (sending to a settled, still-retained member automatically continues it
+    ///   as a new delegated run preserving conversation history).
     /// - Delegated children cannot send via `kind:agent_default` or outside their scope.
     pub(crate) fn resolve_send_target(
         &self,
         caller: &SessionRef,
         target: SendTarget,
         delegate: bool,
-    ) -> Result<MessageTarget, Fault> {
+    ) -> Result<ResolvedSendTarget, Fault> {
         let registry = self.state.lock().expect("scope registry poisoned");
         let caller_scope = registry.member_scope(caller);
         let scope_for_member = caller_scope
@@ -761,21 +788,52 @@ impl ScopeManager {
             };
             scope.ensure_open()?;
             let members = scope.members.lock().expect("scope members poisoned");
-            if let Some(found) = members.values().find(|entry| {
-                !entry.finishing.load(Ordering::Acquire)
-                    && !entry.settled.load(Ordering::Acquire)
-                    && entry.registration.name.as_deref() == Some(member.as_str())
-            }) {
+            if let Some(found) = members
+                .values()
+                .find(|entry| entry.registration.name.as_deref() == Some(member.as_str()))
+            {
                 if found.registration.child == *caller {
                     return Err(invalid("cannot send a message to yourself"));
                 }
-                return Ok(MessageTarget::Session {
+                if found.finishing.load(Ordering::Acquire) || found.settled.load(Ordering::Acquire)
+                {
+                    return Err(Fault::new(
+                        FaultKind::SessionBusy,
+                        format!(
+                            "target member '{member}' is finishing its current handoff; retry momentarily"
+                        ),
+                    ));
+                }
+                return Ok(ResolvedSendTarget::Message(MessageTarget::Session {
                     agent_id: found.registration.child.agent_id.clone(),
                     session_id: found.registration.child.session_id.clone(),
+                }));
+            }
+            let settled = scope.settled.lock().expect("scope settled poisoned");
+            if let Some(found) = settled
+                .iter()
+                .rev()
+                .find(|entry| entry.member.as_deref() == Some(member.as_str()))
+            {
+                if found.agent_id == caller.agent_id && found.session_id == caller.session_id {
+                    return Err(invalid("cannot send a message to yourself"));
+                }
+                if found.ephemeral_released || found.lifecycle != "open" {
+                    return Err(invalid(format!(
+                        "target member '{member}' session was already released or closed and cannot continue; create a new member instead"
+                    )));
+                }
+                return Ok(ResolvedSendTarget::ContinueMember {
+                    target: SessionRef {
+                        agent_id: found.agent_id.clone(),
+                        session_id: found.session_id.clone(),
+                    },
+                    member: found.member.clone().unwrap_or(member),
+                    temporary: found.temporary,
                 });
             }
-            let active = active_other_member_names(&members, caller);
-            return Err(unknown_active_member_fault(&active));
+            let known = known_member_names(&members, &settled);
+            return Err(unknown_scope_member_fault(&known));
         }
         if matches!(target, SendTarget::Children) {
             return Err(invalid(
@@ -795,10 +853,10 @@ impl ScopeManager {
                                 "caller no longer belongs to this delegation scope",
                             )
                         })?;
-                    Ok(MessageTarget::Session {
+                    Ok(ResolvedSendTarget::Message(MessageTarget::Session {
                         agent_id: parent.agent_id,
                         session_id: parent.session_id,
-                    })
+                    }))
                 }
                 SendTarget::AgentDefault { .. } => Err(Fault::new(
                     FaultKind::SessionOwnershipMismatch,
@@ -826,10 +884,10 @@ impl ScopeManager {
                             ));
                         }
                     }
-                    Ok(MessageTarget::Session {
+                    Ok(ResolvedSendTarget::Message(MessageTarget::Session {
                         agent_id,
                         session_id,
-                    })
+                    }))
                 }
                 SendTarget::Member { .. } | SendTarget::Children => unreachable!(),
             }
@@ -839,15 +897,18 @@ impl ScopeManager {
                     "kind:parent is only valid inside a delegated child session",
                 )),
                 SendTarget::AgentDefault { host_id, agent_id } => {
-                    Ok(MessageTarget::AgentDefault { host_id, agent_id })
+                    Ok(ResolvedSendTarget::Message(MessageTarget::AgentDefault {
+                        host_id,
+                        agent_id,
+                    }))
                 }
                 SendTarget::Session {
                     agent_id,
                     session_id,
-                } => Ok(MessageTarget::Session {
+                } => Ok(ResolvedSendTarget::Message(MessageTarget::Session {
                     agent_id,
                     session_id,
-                }),
+                })),
                 SendTarget::Member { .. } | SendTarget::Children => unreachable!(),
             }
         }
@@ -1051,6 +1112,45 @@ impl ScopeManager {
             .cloned()
     }
 
+    /// Reports the factual collaboration state of `target` within `caller`'s
+    /// delegation scope at inspection time (`running`, `paused`, `waiting_input`,
+    /// `finishing`, `completed`, `failed`, `cancelled`, or `released`).
+    pub(crate) fn member_state(
+        &self,
+        caller: &SessionRef,
+        target: &SessionRef,
+        port: &dyn TurnPort,
+    ) -> Option<String> {
+        let scope = {
+            let registry = self.state.lock().expect("scope registry poisoned");
+            registry
+                .member_scope(caller)
+                .or_else(|| registry.roots.get(caller).cloned())?
+        };
+        let active = {
+            let members = scope.members.lock().expect("scope members poisoned");
+            members.get(target).cloned()
+        };
+        if let Some(member) = active {
+            let state = if member.finishing.load(Ordering::Acquire) {
+                "finishing"
+            } else if !member.accepted.load(Ordering::Acquire) {
+                "starting"
+            } else if let Some(rt) = port.session_runtime_status(target).ok().flatten() {
+                rt.state
+            } else {
+                "running"
+            };
+            return Some(state.to_owned());
+        }
+        let settled = scope.settled.lock().expect("scope settled poisoned");
+        settled
+            .iter()
+            .rev()
+            .find(|item| item.agent_id == target.agent_id && item.session_id == target.session_id)
+            .map(|item| settled_member_state(item).to_owned())
+    }
+
     /// Compact batch overview of all active and recently settled delegated children
     /// in the caller's scope (`H3`), without reading any session history bodies.
     pub(crate) fn children_summary(
@@ -1084,11 +1184,23 @@ impl ScopeManager {
             list.sort_by_key(|m| (m.depth, m.started_at_ms));
             list
         };
+        let active_refs: HashSet<(AgentId, SessionId)> = active_members
+            .iter()
+            .map(|m| {
+                (
+                    m.registration.child.agent_id.clone(),
+                    m.registration.child.session_id.clone(),
+                )
+            })
+            .collect();
         let settled_members: Vec<SettledMember> = scope
             .settled
             .lock()
             .expect("scope settled poisoned")
             .iter()
+            .filter(|entry| {
+                !active_refs.contains(&(entry.agent_id.clone(), entry.session_id.clone()))
+            })
             .cloned()
             .collect();
         let (active, settled) =
@@ -1156,11 +1268,23 @@ impl ScopeManager {
             list.sort_by_key(|m| (m.depth, m.started_at_ms));
             list
         };
+        let active_refs: HashSet<(AgentId, SessionId)> = active_members
+            .iter()
+            .map(|m| {
+                (
+                    m.registration.child.agent_id.clone(),
+                    m.registration.child.session_id.clone(),
+                )
+            })
+            .collect();
         let settled_members: Vec<SettledMember> = scope
             .settled
             .lock()
             .expect("scope settled poisoned")
             .iter()
+            .filter(|entry| {
+                !active_refs.contains(&(entry.agent_id.clone(), entry.session_id.clone()))
+            })
             .cloned()
             .collect();
         let names = scope_member_name_map(&scope.root, &active_members, &settled_members);
@@ -1268,9 +1392,10 @@ impl ScopeManager {
         let Some(scope) = scope else {
             return "all_settled";
         };
-        // Snapshot the initial settled count so WaitMode::Any wakes on the next transition
-        // (or immediately if explicit targets are already settled).
-        let initial_settled_count = scope.settled.lock().expect("scope settled poisoned").len();
+        // Snapshot the monotonic settled sequence so WaitMode::Any wakes on the
+        // next completion even when an already-settled member is continued and
+        // settles again.
+        let initial_settled_seq = scope.settled_seq.load(Ordering::Acquire);
         loop {
             let notified = scope.state_changed.notified();
             tokio::pin!(notified);
@@ -1278,7 +1403,6 @@ impl ScopeManager {
 
             let done_status = {
                 let members = scope.members.lock().expect("scope members poisoned");
-                let settled = scope.settled.lock().expect("scope settled poisoned");
                 match targets {
                     Some(list) => {
                         let any_settled = list.iter().any(|t| !members.contains_key(t));
@@ -1291,7 +1415,9 @@ impl ScopeManager {
                     }
                     None => match mode {
                         WaitMode::All if members.is_empty() => Some("all_settled"),
-                        WaitMode::Any if settled.len() > initial_settled_count => {
+                        WaitMode::Any
+                            if scope.settled_seq.load(Ordering::Acquire) > initial_settled_seq =>
+                        {
                             Some("child_settled")
                         }
                         WaitMode::Any if members.is_empty() => Some("all_settled"),
@@ -1387,6 +1513,7 @@ impl Scope {
             settled.pop_front();
         }
         settled.push_back(receipt);
+        self.settled_seq.fetch_add(1, Ordering::Release);
         self.state_changed.notify_waiters();
     }
     fn mark_settled_released(&self, target: &SessionRef) {
@@ -1758,23 +1885,6 @@ fn active_member_names_from_map(members: &HashMap<SessionRef, Arc<Member>>) -> V
     names.dedup();
     names
 }
-fn active_other_member_names(
-    members: &HashMap<SessionRef, Arc<Member>>,
-    caller: &SessionRef,
-) -> Vec<String> {
-    let mut names: Vec<String> = members
-        .values()
-        .filter(|entry| {
-            entry.registration.child != *caller
-                && !entry.finishing.load(Ordering::Acquire)
-                && !entry.settled.load(Ordering::Acquire)
-        })
-        .filter_map(|entry| entry.registration.name.clone())
-        .collect();
-    names.sort();
-    names.dedup();
-    names
-}
 fn known_member_names(
     members: &HashMap<SessionRef, Arc<Member>>,
     settled: &VecDeque<SettledMember>,
@@ -1796,18 +1906,6 @@ fn duplicate_member_fault(active: &[String]) -> Fault {
     } else {
         invalid(format!(
             "member name is already active in this delegation scope (active members: {}); choose a unique member name",
-            active.join(", ")
-        ))
-    }
-}
-fn unknown_active_member_fault(active: &[String]) -> Fault {
-    if active.is_empty() {
-        invalid(
-            "target member is not active in this delegation scope (no other active members in scope)",
-        )
-    } else {
-        invalid(format!(
-            "target member is not active in this delegation scope (active members: {})",
             active.join(", ")
         ))
     }
@@ -1880,6 +1978,14 @@ fn scope_member_name_map(
     names
 }
 
+pub(crate) fn settled_member_state(entry: &SettledMember) -> &str {
+    if entry.ephemeral_released || entry.lifecycle != "open" {
+        "released"
+    } else {
+        entry.outcome.as_str()
+    }
+}
+
 fn project_scope_members(
     root: &SessionRef,
     active_members: &[Arc<Member>],
@@ -1931,6 +2037,7 @@ fn project_scope_members(
                 "depth": member.depth,
                 "temporary": member.registration.temporary,
                 "state": state,
+                "member_state": state,
                 "pending_inbox": {
                     "steer": pending_steer,
                     "follow_up": pending_follow_up,
@@ -1947,9 +2054,19 @@ fn project_scope_members(
                 .get(&entry.parent_session_id)
                 .cloned()
                 .unwrap_or_else(|| entry.parent_session_id.as_str().to_owned());
+            let session_retained = !entry.ephemeral_released && entry.lifecycle == "open";
+            let member_state = settled_member_state(entry);
             let mut value = serde_json::to_value(entry).unwrap_or_else(|_| serde_json::json!({}));
             if let Some(obj) = value.as_object_mut() {
                 obj.insert("state".into(), serde_json::Value::String("settled".into()));
+                obj.insert(
+                    "member_state".into(),
+                    serde_json::Value::String(member_state.into()),
+                );
+                obj.insert(
+                    "session_retained".into(),
+                    serde_json::Value::Bool(session_retained),
+                );
                 obj.insert("agent".into(), serde_json::Value::String(agent));
                 obj.insert("role".into(), serde_json::Value::String(role));
                 obj.insert(
