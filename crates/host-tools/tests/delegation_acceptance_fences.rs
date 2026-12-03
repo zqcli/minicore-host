@@ -756,8 +756,6 @@ async fn shared_range_with_real_tools(end: End) {
             // EOF without Finish is a real Runtime model failure, not a
             // manufactured owner result. Cancellation uses the actual handle.
             drop(continuation);
-            if matches!(end, End::Fail) {
-            }
             f.finished(&old.source).await;
             let result = f
                 .host
