@@ -406,20 +406,20 @@ async fn custom_ca_proxies_no_proxy_and_headers_work_across_sse_and_wss() {
         "test-ws",
         descriptor(),
     );
-    untrusted_ws_cfg.prefer_websocket = true;
+    untrusted_ws_cfg.use_websocket = true;
     let untrusted_ws = OpenAiResponsesModel::new(
         untrusted_ws_cfg,
         SecretApiKey::new("fixture-api-key").unwrap(),
     )
     .unwrap();
+    let untrusted_failure = run_once(&untrusted_ws).await.outcome.unwrap_err();
     assert_eq!(
-        run_once(&untrusted_ws)
-            .await
-            .outcome
-            .unwrap_err()
-            .error()
-            .kind(),
+        untrusted_failure.error().kind(),
         ModelErrorKind::TransportUnavailable
+    );
+    assert_eq!(
+        untrusted_failure.error().retry_hint(),
+        &minicore_host_runtime::model::RetryHint::Never
     );
 
     // Build custom headers with User-Agent override + sensitive secret header.
@@ -465,7 +465,7 @@ async fn custom_ca_proxies_no_proxy_and_headers_work_across_sse_and_wss() {
         "test-ws",
         descriptor(),
     );
-    ws_cfg.prefer_websocket = true;
+    ws_cfg.use_websocket = true;
     ws_cfg.outbound = Some(http_outbound.clone());
     ws_cfg.headers = custom_headers.clone();
     let ws_model =
@@ -514,7 +514,7 @@ async fn custom_ca_proxies_no_proxy_and_headers_work_across_sse_and_wss() {
         "test-ws",
         descriptor(),
     );
-    socks_ws_cfg.prefer_websocket = true;
+    socks_ws_cfg.use_websocket = true;
     socks_ws_cfg.outbound = Some(socks_outbound);
     socks_ws_cfg.headers = custom_headers.clone();
     let socks_ws =

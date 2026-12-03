@@ -43,10 +43,10 @@ impl OpenAiResponsesModel {
     ) -> Result<Self, ProviderConfigError> {
         let request_timeout = config.request_timeout;
         let web_search = config.web_search;
-        let try_websocket = config.prefer_websocket;
+        let use_websocket = config.use_websocket;
         let mut connection = OpenAiChatModel::build(config.into_connection(), key, true)?;
         let websocket_endpoint = match connection.endpoint.scheme() {
-            "https" | "http" => try_websocket.then(|| {
+            "https" | "http" => use_websocket.then(|| {
                 let scheme = if connection.endpoint.scheme() == "https" {
                     "wss"
                 } else {
@@ -62,7 +62,7 @@ impl OpenAiResponsesModel {
                     "http"
                 };
                 connection.endpoint = with_scheme(&endpoint, sse_scheme);
-                try_websocket.then_some(endpoint)
+                use_websocket.then_some(endpoint)
             }
             _ => unreachable!("validated Responses endpoint"),
         };
@@ -130,8 +130,8 @@ impl OpenAiResponsesModel {
                 search,
             )
         };
-        if let Some(endpoint) = &self.websocket_endpoint
-            && let Some((socket, error_context)) = websocket::start(
+        if let Some(endpoint) = &self.websocket_endpoint {
+            let (socket, error_context) = websocket::start(
                 &self.connection,
                 endpoint,
                 encode(true)?,
@@ -139,8 +139,7 @@ impl OpenAiResponsesModel {
                 deadline,
                 diagnostic,
             )
-            .await?
-        {
+            .await?;
             let state = stream::State::new(
                 stream::Source::websocket(socket),
                 error_context,
@@ -148,10 +147,7 @@ impl OpenAiResponsesModel {
                 deadline,
                 self.connection.provider_model.clone(),
             );
-            match first_stream(state).await {
-                Err(error) if ws_route_rejected(&error) => {}
-                result => return result,
-            }
+            return first_stream(state).await;
         }
         let context = ModelCallContext {
             deadline: deadline.into_std(),
@@ -180,17 +176,6 @@ fn with_scheme(endpoint: &reqwest::Url, scheme: &str) -> reqwest::Url {
         .set_scheme(scheme)
         .expect("supported transport schemes");
     endpoint
-}
-
-fn ws_route_rejected(error: &ModelError) -> bool {
-    use minicore_host_runtime::model::DeliveryState;
-    error.delivery() == DeliveryState::NotStarted
-        && error.upstream().is_some_and(|upstream| {
-            matches!(
-                upstream.provider_code.as_deref(),
-                Some("model_not_found" | "unsupported_transport")
-            )
-        })
 }
 
 async fn first_stream(state: stream::State) -> Result<ModelStream, ModelError> {
@@ -254,7 +239,7 @@ mod tests {
                 "fixture",
                 descriptor.clone(),
             );
-            config.prefer_websocket = true;
+            config.use_websocket = true;
             let model =
                 OpenAiResponsesModel::new(config, SecretApiKey::new("fixture-key").unwrap())
                     .unwrap();

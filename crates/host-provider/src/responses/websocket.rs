@@ -24,7 +24,7 @@ pub(super) async fn start(
     context: &ModelCallContext,
     deadline: Instant,
     diagnostic: &mut diagnostics::Request,
-) -> Result<Option<(Socket, error::ResponseContext)>, ModelError> {
+) -> Result<(Socket, error::ResponseContext), ModelError> {
     let mut request = endpoint
         .as_str()
         .into_client_request()
@@ -48,10 +48,10 @@ pub(super) async fn start(
         biased;
         _ = context.cancellation.cancelled() => return Err(error::local(ModelErrorKind::Cancelled)),
         _ = tokio::time::sleep_until(connect_deadline) => {
-            if Instant::now() < deadline {
-                return Ok(None);
-            }
-            return Err(error::local(ModelErrorKind::Timeout));
+            let timeout = error::local(ModelErrorKind::Timeout);
+            return Err(ModelError::not_started(
+                ModelErrorKind::Timeout, None, timeout.diagnostic().clone(),
+            ));
         }
         opened = connection.outbound.connect_websocket(endpoint, request) => opened,
     };
@@ -63,18 +63,15 @@ pub(super) async fn start(
         Err(WsDialError::Http(response)) => {
             let status = response.status().as_u16();
             diagnostic.response(status);
-            if matches!(status, 200 | 400 | 404 | 405 | 426 | 501) {
-                return Ok(None);
-            }
             return Err(error::http_rejection(
                 response_context(status, response.headers()),
                 response.body().as_deref().unwrap_or_default(),
             ));
         }
-        // No response.create was sent. Only upgrade/connection failures are safe
-        // here; certificate errors must remain visible rather than be bypassed.
-        Err(WsDialError::Transport) => return Ok(None),
-        Err(WsDialError::Tls) => return Err(error::connect_unavailable()),
+        // No response.create was sent. Connection failures can be retried by
+        // Runtime; TLS configuration/certificate failures are not transient.
+        Err(WsDialError::Transport) => return Err(error::connect_unavailable()),
+        Err(WsDialError::Tls) => return Err(error::local(ModelErrorKind::TransportUnavailable)),
     };
     let status = response.status().as_u16();
     diagnostic.response(status);
@@ -87,7 +84,7 @@ pub(super) async fn start(
             sent.map_err(|_| error::unknown(ModelErrorKind::RequestOutcomeUnknown))?;
         }
     }
-    Ok(Some((socket, error_context)))
+    Ok((socket, error_context))
 }
 
 pub(super) async fn frame(socket: &mut Socket) -> Result<Bytes, ModelErrorKind> {

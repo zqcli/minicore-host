@@ -45,7 +45,7 @@ struct PreparedProvider {
     transport: OutboundTransport,
     network_name: String,
     request_timeout: Option<Duration>,
-    prefer_websocket: bool,
+    use_websocket: bool,
 }
 
 impl HostResourceBuilder {
@@ -151,7 +151,7 @@ impl HostResourceBuilder {
                         transport,
                         network_name,
                         request_timeout: provider.request_timeout_ms.map(Duration::from_millis),
-                        prefer_websocket: provider
+                        use_websocket: provider
                             .stream
                             .is_some_and(|mode| mode == minicore_host_core::ResponsesStream::Wss),
                     },
@@ -208,7 +208,7 @@ impl HostResourceBuilder {
                             descriptor,
                         );
                         connection.request_timeout = provider.request_timeout;
-                        connection.prefer_websocket = provider.prefer_websocket;
+                        connection.use_websocket = provider.use_websocket;
                         connection.web_search = match settings.web_search {
                             Some(WebSearchMode::Live) => Some(true),
                             Some(WebSearchMode::Cached) => Some(false),

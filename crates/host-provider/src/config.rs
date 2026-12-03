@@ -155,8 +155,8 @@ pub struct OpenAiResponsesConfig {
     pub provider_model: String,
     pub descriptor: ModelDescriptor,
     pub request_timeout: Option<Duration>,
-    /// Opt in to WebSocket before trying SSE. SSE is the default.
-    pub prefer_websocket: bool,
+    /// Select WebSocket exclusively. False selects SSE; neither mode falls back.
+    pub use_websocket: bool,
     /// None disables hosted search; Some selects external web access.
     pub web_search: Option<bool>,
     /// Optional pre-validated outbound profile (system/custom CA + proxy).
@@ -177,7 +177,7 @@ impl OpenAiResponsesConfig {
             provider_model: provider_model.into(),
             descriptor,
             request_timeout: None,
-            prefer_websocket: false,
+            use_websocket: false,
             web_search: None,
             outbound: None,
             headers: CustomHeaders::default(),
