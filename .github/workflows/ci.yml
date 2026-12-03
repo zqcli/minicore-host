@@ -11,17 +11,36 @@ permissions:
   contents: read
 
 env:
-  RUSTUP_TOOLCHAIN: "1.90.0"
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
+  toolchain:
+    name: Resolve Rust stable
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.stable.outputs.version }}
+    steps:
+      - name: Select the stable release for this workflow
+        id: stable
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          release=$(rustc +stable --version)
+          read -r _ version _ <<< "$release"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+
   quality:
-    name: Quality gate (Linux, Rust 1.90.0)
+    name: Quality gate (Linux)
+    needs: toolchain
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: ${{ needs.toolchain.outputs.version }}
     defaults:
       run:
         shell: bash
@@ -31,19 +50,22 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Install pinned Rust toolchain
-        run: rustup toolchain install 1.90.0 --profile minimal --component rustfmt --component clippy
+      - name: Install the resolved stable toolchain
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt --component clippy --no-self-update
       - name: Run the full foundation quality gate
         run: ./scripts/check.sh
 
   platform-tests:
-    name: Clippy and tests (${{ matrix.os }}, Rust 1.90.0)
+    name: Clippy and tests (${{ matrix.os }})
+    needs: toolchain
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
+    env:
+      RUSTUP_TOOLCHAIN: ${{ needs.toolchain.outputs.version }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15, macos-15-intel, windows-2025]
+        os: [macos-15, macos-15-intel, windows-2025]
     defaults:
       run:
         shell: bash
@@ -52,26 +74,43 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - name: Install pinned Rust toolchain
-        run: rustup toolchain install 1.90.0 --profile minimal --component clippy
+      - name: Install the resolved stable toolchain
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy --no-self-update
       - name: Lint native platform code
         run: cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
       - name: Test native platform contracts
         run: cargo test --workspace --all-targets --locked --no-fail-fast
       - name: Test documentation examples
         run: cargo test --workspace --doc --locked
-      - name: List unique native test cases
-        run: cargo test --workspace --all-targets --locked -- --list
       - name: Test storage and Host as a standard Windows user
         if: runner.os == 'Windows'
         shell: pwsh
         run: .\scripts\windows-user-tests.ps1
 
+  msrv:
+    name: Compile on minimum Rust (1.90.0)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      RUSTUP_TOOLCHAIN: "1.90.0"
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Check the declared minimum compiler
+        shell: bash
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          cargo check --workspace --all-targets --locked
+
   package:
     name: Package (${{ matrix.target }})
-    needs: [quality, platform-tests]
+    needs: [toolchain, quality, platform-tests, msrv]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
+    env:
+      RUSTUP_TOOLCHAIN: ${{ needs.toolchain.outputs.version }}
     strategy:
       fail-fast: false
       matrix:
@@ -92,10 +131,10 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - name: Install pinned Rust toolchain and target
+      - name: Install the resolved stable toolchain and target
         env:
           TARGET: ${{ matrix.target }}
-        run: rustup toolchain install 1.90.0 --profile minimal --target "$TARGET"
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "$TARGET" --no-self-update
       - name: Build Host with its internal Runtime package
         env:
           TARGET: ${{ matrix.target }}

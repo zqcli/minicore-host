@@ -159,8 +159,9 @@ $cleanupErrors = [Collections.Generic.List[string]]::new()
 $exitCode = 1
 try {
     $cargo = (Get-Command cargo -CommandType Application).Source
-    $info = New-StartInfo $cargo @('test', '--locked', '--no-run', '--message-format=json',
-        '--package', 'minicore-host-storage', '--package', 'minicore-host', '--tests') $Workspace
+    # Match the preceding workspace test build so Cargo can reuse its artifacts.
+    $info = New-StartInfo $cargo @('test', '--workspace', '--all-targets', '--locked',
+        '--no-run', '--message-format=json') $Workspace
     $build = Invoke-CapturedProcess $info 300
     [Console]::Error.Write($build.Stderr)
     if ($build.ExitCode -ne 0) {
