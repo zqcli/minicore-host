@@ -126,20 +126,15 @@ metadata; failed requests never authorize unfinished tools.
 
 ## Responses
 
-`OpenAiResponsesModel` uses HTTP SSE by default. To prefer a fresh WebSocket
-per request, set `OpenAiResponsesConfig::prefer_websocket` in Rust or the
+`OpenAiResponsesModel` uses HTTP SSE by default. To use a fresh WebSocket
+per request, set `OpenAiResponsesConfig::use_websocket` in Rust or the
 [provider's `stream`](../../docs/guide.md#providers--models) to `wss`
 in `host.json`. Plain HTTP/WS is limited to numeric loopback. This is the
 outbound model stream, not the inbound Host/TUI/Web transport.
 
-The same endpoint can fall back from WS to SSE on an unsupported upgrade,
-eligible connection failures, or the 10-second connect budget expiring before
-the request deadline, all before sending `response.create`. Once sent, only a
-confirmed pre-start `model_not_found` or `unsupported_transport` rejection
-allows fallback. Authentication and certificate failures are not bypassed, and
-an ambiguous or started generation is never replayed on the other transport.
-There is no persistent transport preference learned from failures. Both paths
-share the decoder, cancellation and one absolute deadline.
+The configured transport is strict. WS failures never send an SSE request;
+Runtime may retry an eligible ordinary failure on the same transport only.
+Both paths share the decoder, cancellation and one absolute deadline.
 
 SSE sends `stream: true`; WS sends `type: "response.create"` on a socket
 scoped to one invocation. Both send full `input`, `store: false`,

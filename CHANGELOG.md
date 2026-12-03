@@ -1,10 +1,17 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.15.3` · **Updated**: `2026-12-03`
+> - **Baseline**: `0.15.4` · **Updated**: `2026-12-03`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
+
+## 0.15.4 — 2026-12-03
+
+- Configure ordinary model retries once with top-level `host.json` `model_retries` (default one retry); remove per-Agent and per-Session retry counts. Retry only eligible failures before any output and run each compaction summary chunk once.
+- Use the configured Responses SSE or WSS transport exclusively, without fallback.
+- Reuse the fixed prompt prefix for every Step of a bound Turn and avoid full prompt estimation when the usage anchor is below the compaction threshold.
+- Clarify Lead handoffs, early wakes from `agent wait`, and direct replies to peer messages.
 
 ## 0.15.3 — 2026-12-03
 

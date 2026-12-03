@@ -1,7 +1,7 @@
 # Host Configuration & Tool Approval Guide
 
 > - **Purpose**: Operator and user reference for the Host JSON configuration directory, `default_model` fallback, instruction layers, explicit reload, and built-in tool approval.
-> - **Baseline**: `0.15.3` · **Updated**: `2026-12-03`
+> - **Baseline**: `0.15.4` · **Updated**: `2026-12-03`
 > - **Update when**: Changing `host.json`/`agents/*.json`/`roles/*.json` schemas, CLI startup flags, fallback rules, or tool approval policies. Keep protocol semantics in `SPEC.md`.
 
 ## Table of Contents
@@ -76,6 +76,15 @@ not accepted.
 
 ## Providers & models
 
+**Upgrading to 0.15.4:** Remove `model_retry_attempts` from the execution settings
+in Agent files or API requests. To preserve an old limit, set top-level
+`model_retries` in `host.json` to the old count minus one. There is one
+Host-wide limit; choose a value if Agents used different limits. Existing
+saved Session and inline Agent records still load; their retired retry count
+is ignored and history does not need migration. A provider
+configured with `stream: "wss"` no longer falls back. Use `"sse"` for a
+channel that cannot serve Responses over WebSocket.
+
 Declare each upstream connection once in `providers`. Multiple models can share
 one provider while keeping unique MiniCore selection `name` aliases:
 
@@ -84,6 +93,7 @@ one provider while keeping unique MiniCore selection `name` aliases:
   "name": "Local Host",
   "default_model": "provider/chat",
   "max_active_team_members": 12,
+  "model_retries": 1,
   "providers": {
     "gateway": {
       "baseurl": "https://gateway.example.invalid/v1",
@@ -124,7 +134,8 @@ one provider while keeping unique MiniCore selection `name` aliases:
 | `providers.<key>.baseurl` | Upstream API root including prefixes like `/v1` (no method suffix). HTTPS, or HTTP on numeric loopback only. |
 | `providers.<key>.api` | `chat_completions` or `responses`. Host appends `/chat/completions` or `/responses`. |
 | `providers.<key>.api_key` | Literal key or `$ENV_VAR` (preferred). `${VAR}` and shell interpolation are not supported. |
-| `providers.<key>.stream` | Optional Responses-only transport: `sse` (default) or `wss` (falls back to SSE only on pre-start rejection). |
+| `providers.<key>.stream` | Optional Responses-only transport: `sse` (default) or `wss`. The configured transport is used exclusively, including on retries. |
+| `model_retries` | Host-wide ordinary model retry count after the initial attempt (0–3, defaults to 1). Compaction never retries. |
 | `providers.<key>.request_timeout_ms` | Optional positive timeout in ms shared by models on this provider. |
 | `providers.<key>.network` | Optional outbound network name (`"direct"` or a key in `network`); overrides `default_network` for all models of this provider. |
 | `providers.<key>.headers` | Optional provider-level custom HTTP/WSS headers (object map or string list; supports `$ENV_VAR`). |

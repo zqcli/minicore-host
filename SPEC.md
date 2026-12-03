@@ -1,8 +1,8 @@
 > - **Purpose**: Normative backend, object-ownership, execution, and protocol specification (single source of truth for Host semantics).
-> - **Baseline**: `0.15.3` (design `v4.11.21`) · **Updated**: `2026-12-03`
+> - **Baseline**: `0.15.4` (design `v4.11.22`) · **Updated**: `2026-12-03`
 > - **Update when**: Changing any protocol schema, ownership boundary, Turn/delegation/tree rule, persistence semantics, or acceptance invariant. Keep operational config details in `docs/guide.md`.
 
-**设计基线：v4.11.21｜2026-12-03。** Host 管理自身与直属对象，其他 Host 的连接与调用归工具。对象按直接归属标识，会话内操作复用已有 Session 调用上下文；普通消息正文仅为 text。异步委派采用 DSH 模式：启动工具返回受理事实后结束，子 Session 独立执行，最终结果作为新消息通知原直接父方。主会话与委派子会话遵循统一的权威运行生命周期状态 `SessionStatus`（`idle`／`running`／`waiting_input`／`paused`／`compacting`／`blocked`／`closing`／`closed`）与正交的 `last_outcome`（`completed`／`failed`／`cancelled`）：每轮 Turn 结束后会话回到 `idle` 并保留完整上下文，随时可接受后续消息；仅显式关闭（`closed`）或内存 LRU 回收（`released`）后不可再投递。SessionController 通过可复用的 `InputLanes` 抽象分别持有独立的 User 队列（`next_step` / `next_turn`）与 Agent 队列（`agent_next_step` / `agent_next_turn`），由既有任务唯一驱动完整 Turn，并保持人工优先消费顺序；同 workspace 的内部 Runtime 提供模型调用和工具执行原语。`MessageSource::Agent` 由 Host 权威补齐 `member`、`agent_name`、`role`、`relation` 与 `message_kind`，Agent 来源的 `Input context` 额外附带 `mode` 与 `received_at`。`AgentSummary` 与 `SessionSummary` 暴露 `role`、`status`、`last_outcome` 与双通道排队计数。模型响应结束、Turn 结束和子执行结束分别表达。核心流程保留明确的状态、交接与竞争边界；辅助接口首版提供实际对接所需的基本功能。回执、事件、状态、读取、持久记录、执行交接、配置、错误与交互共用已有身份和类型定义，各自表达对应事实。
+**设计基线：v4.11.22｜2026-12-03。** Host 管理自身与直属对象，其他 Host 的连接与调用归工具。对象按直接归属标识，会话内操作复用已有 Session 调用上下文；普通消息正文仅为 text。异步委派采用 DSH 模式：启动工具返回受理事实后结束，子 Session 独立执行，最终结果作为新消息通知原直接父方。主会话与委派子会话遵循统一的权威运行生命周期状态 `SessionStatus`（`idle`／`running`／`waiting_input`／`paused`／`compacting`／`blocked`／`closing`／`closed`）与正交的 `last_outcome`（`completed`／`failed`／`cancelled`）：每轮 Turn 结束后会话回到 `idle` 并保留完整上下文，随时可接受后续消息；仅显式关闭（`closed`）或内存 LRU 回收（`released`）后不可再投递。SessionController 通过可复用的 `InputLanes` 抽象分别持有独立的 User 队列（`next_step` / `next_turn`）与 Agent 队列（`agent_next_step` / `agent_next_turn`），由既有任务唯一驱动完整 Turn，并保持人工优先消费顺序；同 workspace 的内部 Runtime 提供模型调用和工具执行原语。`MessageSource::Agent` 由 Host 权威补齐 `member`、`agent_name`、`role`、`relation` 与 `message_kind`，Agent 来源的 `Input context` 额外附带 `mode` 与 `received_at`。`AgentSummary` 与 `SessionSummary` 暴露 `role`、`status`、`last_outcome` 与双通道排队计数。模型响应结束、Turn 结束和子执行结束分别表达。核心流程保留明确的状态、交接与竞争边界；辅助接口首版提供实际对接所需的基本功能。回执、事件、状态、读取、持久记录、执行交接、配置、错误与交互共用已有身份和类型定义，各自表达对应事实。
 
 阅读主线：先确定对象和直接所有者，再看创建、输入、执行、工具结果交接与关闭，最后核对接口、观察、错误和验收。每类规则在对应章节集中定义，接口目录只维护一份；验收章节保留用于验证这些规则的场景。
 
@@ -232,7 +232,7 @@ Agent owner 的运行查询以可空 `configuration_source: {key}` 表达文件�
 
 可热更时，Host 自身配置字段按原规则整份提交，然后逐层更新声明 Agent。不引入跨所有 Agent 的原子事务或补偿回滚：运行期保存失败必须保留已完成事实，回执报告各 key 的创建、更新、未变化或失败，不再有解绑结果；新建 Agent 复用原 AgentCreateReceipt 的分阶段结果。全部完成返回 Applied，真实部分完成返回 PartiallyApplied，准备阶段失败及需重启仍使用原结果。收到部分结果后客户端只刷新实际状态，不自动重试。密钥发布导致调用连接断开时，已接受的后续 owner 工作仍继续。
 
-Role 或 Agent 指令更新只改变相关 Agent 以后创建的 Session；已有 Session 显式更新，当前 Turn 保持原绑定。Host 的 `prompts` 更新通过 `/reload` 热生效，可供已有 Session 的后续 Turn 与后续压缩使用（当前 Turn 保持冻结绑定）。Role/Agent 的 `instructions` 省略使用空串，显式空串清空，`null` 拒绝；Session patch 省略保持已有值。每个 Turn 绑定冻结文本，不逐轮回读文件或 Agent 默认配置。初始化后的文件不自动监控，业务重载与 UI 设置保存相互独立。
+Role 或 Agent 指令更新只改变相关 Agent 以后创建的 Session；已有 Session 显式更新，当前 Turn 保持原绑定。Host 的 `prompts` 更新通过 `/reload` 热生效，可供已有 Session 的后续 Turn 与后续压缩使用（当前 Turn 保持冻结绑定）。Role/Agent 的 `instructions` 省略使用空串，显式空串清空，`null` 拒绝；Session patch 省略保持已有值。每个 Turn 绑定并组装固定提示词前缀，同一 Turn 的后续 Step 复用该前缀，实时历史及新输入继续按请求组装。不逐步回读文件或 Agent 默认配置。初始化后的文件不自动监控，业务重载与 UI 设置保存相互独立。
 
 ## 资源装配与 Host 重载
 
@@ -593,7 +593,7 @@ Provider 在协议结束条件成立后，先交出实际结束原因和用量�
 
 ### Responses 提供方
 
-Responses 适配使用显式完整输入、`store=false` 与必要的原生推理重放数据，不依赖 `previous_response_id` 或提供方持有的隐式会话。渠道省略 `stream` 或使用 `"stream":"sse"` 时直接使用 HTTP/SSE（`stream=true`）；只有 `"stream":"wss"` 才为每次请求尝试新 WebSocket 并发送 `response.create`。发出请求前允许在连接或升级失败等明确安全的场景回落；发出后只在上游明确拒绝 WS 路由且证实未开始时回落到同地址 SSE。认证错误、请求是否已执行未知、或已开始响应时不得切换传输重发。明文只允许字面回环地址。两种传输共享 Responses 解码、终态和错误规则，不影响 Host 接入层的 JSON-RPC WSS。
+Responses 适配使用显式完整输入、`store=false` 与必要的原生推理重放数据，不依赖 `previous_response_id` 或提供方持有的隐式会话。渠道省略 `stream` 或使用 `"stream":"sse"` 时直接使用 HTTP/SSE（`stream=true`）；只有 `"stream":"wss"` 才为每次请求尝试新 WebSocket 并发送 `response.create`。失败不切换传输；如果普通模型请求符合重试条件，在同一配置的传输上重试。明文只允许字面回环地址。两种传输共享 Responses 解码、终态和错误规则，不影响 Host 接入层的 JSON-RPC WSS。
 
 `web_search` 是 Responses 模型的可选设置：省略关闭，`live` 允许上游实时联网，`cached` 禁止上游外部访问。Session 配置可以用 `off`、`live` 或 `cached` 覆盖选定模型的默认值；省略时继承模型默认值，已绑定的 Turn 不受后续配置变更影响。内部摘要压缩不启用搜索。上游在原模型请求内执行搜索，Provider 保留其返回的搜索项、来源及 URL 引用，不生成本地 ToolCall 或独立搜索接口。
 
@@ -1210,7 +1210,7 @@ Host 运行环境的装配代码登记可用工具模块，复用同一声明供
 
 省略 resource 的 create 必须携带有效首条 text 与当前会话协作域活跃期唯一的短句柄 `member`（`^[A-Za-z0-9][A-Za-z0-9._-]{0,59}$`），不把缺少任务的简写解释为空对象创建；可通过 `agent` 模板选择器（文件 `key` 或 20 位 `AgentId`）指定目标 Agent。`member` 同时写入 `DelegationAssociation.name` 与子会话标题；不同主会话的协作域完全隔离，允许使用相同的 `member`，同一主会话内前序 `member` 结算后也可复用。`send` 与 `inspect` 均对称支持协作域目标 `kind=parent`（向上单发/单查）、`kind=member`（按 `member` 单发/单查与同伴互发/互查）；`send` 另有 `kind=children`（父方对活跃直属子成员群发广播）与显式 `session` 目标；`inspect` 的协作域群查统一使用 `kind=team`（按需查询完整实时协作域花名册、成员运行态与待处理队列，而 `[System 4]` 保持 Turn 内静态不变以保护上游 Prefix Prompt Cache），并保留 `agent`／`session`／`turn`／`toolcall` 精确 ID 目标。`wait` 支持 `members` 列表（以及 `targets` 与 `mode:all`），`control` 的 `cancel_turn`/`cancel_session`/`close_session` 同时支持 `{member}` 与 `{agent_id,session_id}`。启动新委派时可用的顶层参数 `allow_delegation` 见下文。
 
-settings 是创建时的配置输入；changes 是更新时的明确字段赋值，两者复用相同业务字段的值类型。配置字段包括 role、model、reasoning、web_search、tools、workspace、execution：role 复用完整 Role，model 等复用当前资源引用与参数类型，web_search 可取 `live`/`cached`/`off`（委派省略时若目标模型所属提供商协议支持托管联网则继承调用方配置，否则自动省略继承项），execution 仅开放现有执行和压缩配置中允许修改的字段（含 approval、model_timeout_ms、tool_timeout_ms、model_retry_attempts、model_retry_base_delay_ms、compaction），不接受任意内部配置。Agent 分支将 role 放入 AgentConfig.role，其余配置放入 session_defaults；Session 分支映射为本 Session 的创建覆盖或有效配置更新。name／title 是元数据，分别由所属对象处理。
+settings 是创建时的配置输入；changes 是更新时的明确字段赋值，两者复用相同业务字段的值类型。配置字段包括 role、model、reasoning、web_search、tools、workspace、execution：role 复用完整 Role，model 等复用当前资源引用与参数类型，web_search 可取 `live`/`cached`/`off`（委派省略时若目标模型所属提供商协议支持托管联网则继承调用方配置，否则自动省略继承项），execution 仅开放现有执行和压缩配置中允许修改的字段（含 approval、model_timeout_ms、tool_timeout_ms、model_retry_base_delay_ms、compaction），不接受任意内部配置。Agent 分支将 role 放入 AgentConfig.role，其余配置放入 session_defaults；Session 分支映射为本 Session 的创建覆盖或有效配置更新。name／title 是元数据，分别由所属对象处理。
 
 | inspect.target.kind | 定位字段 | 对应读取 |
 | --- | --- | --- |
@@ -2322,7 +2322,7 @@ block_reason 至少包含可理解的原因和解除条件。resume 可以核对
 
 模型适配复用现有 ModelError，保留 kind、delivery、retry_hint 与诊断；同时依据 HTTP 状态及提供方 type/code 等已识别信息分类，不能只按 429 或 message 文本决定恢复。HTTP 429 无论响应体如何都是拒绝而非处理，归为速率限制。临时速率限制、服务过载、408／425／5xx 网关类状态、传输中断与请求结果未知属于暂时故障，仍须满足剩余尝试及时间条件。余额、消费上限、硬配额、认证、请求无效、上下文超限与没有暂时性 HTTP 状态的未分类原因停止自动重试。Session 将结构化原因映射到统一 Fault，Fault.retry_after_ms 仅为等待建议，不是上层重试授权。
 
-Runtime 共享模型调用原语中的 ModelDriver 是模型自动重试的唯一负责人；首版关闭底层 SDK 的额外自动重试，Host、Agent、Session、压缩和提供方适配不在其外再重试。模型请求除计费外没有外部副作用，安全判定以“重发是否可见”为界：尚未向观察方转发任何文字或思考增量、尚未观察到用量，且为 Retryable（NotStarted）或上述暂时故障，并且仍有剩余尝试与期限，才重新调用当前请求；delivery 为 Started 或 Unknown 本身不再阻止重试。已转发文字或思考、或已出现用量后不自动从头重发，以免重复展示或丢失计费事实。有状态请求及上游工具必须由适配器提供可安全重复的依据。重试保持原 Turn、当前请求及其上下文，不重新运行已经完成的业务工具；流中断保留真实 partial，不拼接新的生成。
+Runtime 共享模型调用原语中的 ModelDriver 是模型自动重试的唯一负责人；首版关闭底层 SDK 的额外自动重试，Host、Agent、Session、压缩和提供方适配不在其外再重试。模型请求除计费外没有外部副作用，安全判定以“重发是否可见”为界：尚未收到任何文字、思考、工具输出或用量，且属于明确可重试的暂时故障，并且仍有剩余尝试与期限，才重新调用当前请求；delivery 为 Started 或 Unknown 本身不再阻止重试。已收到文字、思考、工具输出或用量后不自动从头重发，以免重复展示或丢失计费事实。有状态请求及上游工具必须由适配器提供可安全重复的依据。重试保持原 Turn、当前请求及其上下文，不重新运行已经完成的业务工具；流中断保留真实 partial，不拼接新的生成。
 
 总尝试次数包含首次请求。整次模型调用的期限在首次尝试前确定，取本轮绝对 deadline 与 model_timeout 的更早者；每次尝试和退避等待共同使用该期限，重试不重置它。等待与请求都响应原执行取消。沿用指数退避及当前 30 秒单次重试等待上限；有效 Retry-After 是等待下限，超过该上限或剩余时间不足时停止自动重试，不向下截断后提前请求。次数耗尽或不能继续时保留实际结构化原因，补充实际尝试事实与停止原因，不统一改成 RETRY_FAILED；期限和取消仍按既有真实结果收尾。等待属于原 Turn 的 model 阶段，不新增 retrying 生命周期。
 
@@ -2330,12 +2330,12 @@ Runtime 共享模型调用原语中的 ModelDriver 是模型自动重试的唯�
 
 | Turn 绑定的模型调用配置 | 沿用的默认值与含义 |
 | --- | --- |
-| model_retry_attempts | 2，包含首次，即默认最多重试一次；设为 1 时不自动重试 |
+| host.json 顶层 model_retries | 0–3，首次以外允许的重试次数；省略为 1，设为 0 不自动重试 |
 | model_retry_base_delay | 100 ms，作为既有指数退避的基础等待 |
 | model_timeout | 10 分钟，覆盖一次逻辑模型调用的全部尝试与等待 |
 | deadline | 沿用本轮已有可选绝对期限；存在更早期限时优先，不因重试或同轮后续请求延长 |
 
-这些值在原执行配置绑定边界确定，当前 Turn 继续使用原配置。共享模型调用原语直接返回真实尝试数和停止原因；requests 仍表示普通逻辑模型请求数，不能代替内部尝试次数，waiting.attempt 也不是已发送计数。压缩复用相同的流组装、错误、取消和期限机制，但每次 utility 请求初期固定总尝试数为 1；其调用期限显式受原压缩操作和适用 Turn 截止点约束，不混入提示词准备超时。请求进度由内部接收口更新，不从文本增量或尽力提供的观察事件倒推。
+这些值在原执行配置绑定边界确定。model_retries 仅由 Host 配置，不可由 Agent 或 Session 覆盖；成功 reload 在下一 Turn 生效，当前 Turn 继续使用原配置。共享模型调用原语直接返回真实尝试数和停止原因；requests 仍表示普通逻辑模型请求数，不能代替内部尝试次数，waiting.attempt 也不是已发送计数。压缩复用相同的流组装、错误、取消和期限机制，但每个 utility 摘要块固定只尝试一次，不读取 Host 的重试次数；其调用期限显式受原压缩操作和适用 Turn 截止点约束，不混入提示词准备超时。请求进度由内部接收口更新，不从文本增量或尽力提供的观察事件倒推。
 
 最终失败由 Session 从模型调用返回值取得原结构化错误，映射为现有 Fault，连同 failed 结果及可读错误摘要通过正常状态、turn.finished 和结果查询表达。公共完成仍受既定真实收尾与适用保存边界约束；诊断细节按现有查询与日志规则获取。ModelError 保留的 Retryable 提示不授权上层重新开启原 Turn，推送失败也不触发重做。
 
