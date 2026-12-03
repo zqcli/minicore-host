@@ -2096,7 +2096,7 @@ fn legacy_retry_setting_is_retired_only_when_reading_metadata() {
         serde_json::json!({
             "session_defaults": {"execution": {"model_retry_attempts": 0}}
         }),
-        1,
+        2,
     );
     f.host.save_host(&host).unwrap();
     assert_eq!(f.host.load_host::<serde_json::Value>().unwrap(), host);
