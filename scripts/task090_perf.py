@@ -112,7 +112,7 @@ class Process:
     def __init__(self, binary, directory, endpoint, trace):
         self.trace = trace
         config = {
-            "name": "task058 actual Host", "instructions": "",
+            "name": "task058 actual Host", "instructions": "", "model_retries": 0,
             "providers": {"local": {"baseurl": endpoint.removesuffix("/chat/completions"),
                                      "api": "chat_completions", "api_key": "$TASK058_MODEL_KEY",
                                      "request_timeout_ms": 20000}},
@@ -373,7 +373,7 @@ def request_config(workspace):
             "workspace": {"path": str(workspace)},
             "execution": {"approval": "auto", "model_timeout_ms": 600000,
                 "tool_timeout_ms": 1800000,
-                "model_retry_attempts": 1, "model_retry_base_delay_ms": 100,
+                "model_retry_base_delay_ms": 100,
                 "compaction": {"enabled": False, "trigger_percent": 95, "target_percent": 50}}},
     }
 

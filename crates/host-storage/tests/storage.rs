@@ -2090,4 +2090,14 @@ fn legacy_retry_setting_is_retired_only_when_reading_metadata() {
         }
         fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
     }
+    // HostStore's generic config is opaque, not an Agent configuration.
+    let host = HostRecord::new(
+        f.host.id().clone(),
+        serde_json::json!({
+            "session_defaults": {"execution": {"model_retry_attempts": 0}}
+        }),
+        1,
+    );
+    f.host.save_host(&host).unwrap();
+    assert_eq!(f.host.load_host::<serde_json::Value>().unwrap(), host);
 }
