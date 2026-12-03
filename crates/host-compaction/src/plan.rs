@@ -197,16 +197,8 @@ pub fn prepare_with_anchor(
     anchor: Option<UsageAnchor>,
 ) -> Result<Option<CompactionPlan>, CompactionError> {
     let source_len = source.items.len();
-    let (estimate, original_estimated_tokens) =
-        estimate_context_inner(descriptor, settings, &request, source_len, anchor)?;
-    prepare_estimated(
-        source,
-        preserve_from,
-        descriptor,
-        request,
-        estimate,
-        original_estimated_tokens,
-    )
+    let estimate = estimate_context_inner(descriptor, settings, &request, source_len, anchor)?;
+    prepare_estimated(source, preserve_from, descriptor, request, estimate)
 }
 
 /// Estimate and plan the same automatic request once. The snapshot is only
@@ -220,19 +212,11 @@ pub fn prepare_automatic(
     settings: &CompactionSettings,
     request: ModelRequest,
 ) -> Result<Option<CompactionPlan>, CompactionError> {
-    let (estimate, original_estimated_tokens) =
-        estimate_context_inner(descriptor, settings, &request, 0, None)?;
+    let estimate = estimate_context_inner(descriptor, settings, &request, 0, None)?;
     if !estimate.automatic_due {
         return Ok(None);
     }
-    prepare_estimated(
-        source(),
-        preserve_from,
-        descriptor,
-        request,
-        estimate,
-        original_estimated_tokens,
-    )
+    prepare_estimated(source(), preserve_from, descriptor, request, estimate)
 }
 
 /// Like [`prepare_automatic`], using an optional upstream [`UsageAnchor`] to
@@ -246,19 +230,11 @@ pub fn prepare_automatic_with_anchor(
     request: ModelRequest,
     anchor: Option<UsageAnchor>,
 ) -> Result<Option<CompactionPlan>, CompactionError> {
-    let (estimate, original_estimated_tokens) =
-        estimate_context_inner(descriptor, settings, &request, source_len, anchor)?;
+    let estimate = estimate_context_inner(descriptor, settings, &request, source_len, anchor)?;
     if !estimate.automatic_due {
         return Ok(None);
     }
-    prepare_estimated(
-        source(),
-        preserve_from,
-        descriptor,
-        request,
-        estimate,
-        original_estimated_tokens,
-    )
+    prepare_estimated(source(), preserve_from, descriptor, request, estimate)
 }
 
 fn prepare_estimated(
@@ -267,7 +243,6 @@ fn prepare_estimated(
     descriptor: &ModelDescriptor,
     request: ModelRequest,
     estimate: ContextEstimate,
-    original_estimated_tokens: u64,
 ) -> Result<Option<CompactionPlan>, CompactionError> {
     let length = source.items.len();
     if preserve_from > length || request.messages().len() < length {
@@ -278,6 +253,12 @@ fn prepare_estimated(
     if groups.len() < 2 {
         return Ok(None);
     }
+    // Hybrid trigger checks need only the new suffix. Full semantic estimation
+    // is needed for proportional prefix selection, not for every model Step.
+    let original_estimated_tokens = match estimate.basis {
+        EstimateBasis::Estimated => estimate.input_tokens,
+        EstimateBasis::Hybrid { .. } => estimate_request_tokens(&request)?,
+    };
     let scale = |tokens: u64| {
         scale_by_estimate(
             tokens,
@@ -341,7 +322,7 @@ pub fn estimate_context(
     settings: &CompactionSettings,
     request: &ModelRequest,
 ) -> Result<ContextEstimate, CompactionError> {
-    Ok(estimate_context_inner(descriptor, settings, request, 0, None)?.0)
+    estimate_context_inner(descriptor, settings, request, 0, None)
 }
 
 /// Like [`estimate_context`], incorporating an optional upstream [`UsageAnchor`]
@@ -354,7 +335,7 @@ pub fn estimate_context_with_anchor(
     source_len: usize,
     anchor: Option<UsageAnchor>,
 ) -> Result<ContextEstimate, CompactionError> {
-    Ok(estimate_context_inner(descriptor, settings, request, source_len, anchor)?.0)
+    estimate_context_inner(descriptor, settings, request, source_len, anchor)
 }
 
 fn estimate_context_inner(
@@ -363,7 +344,7 @@ fn estimate_context_inner(
     request: &ModelRequest,
     source_len: usize,
     anchor: Option<UsageAnchor>,
-) -> Result<(ContextEstimate, u64), CompactionError> {
+) -> Result<ContextEstimate, CompactionError> {
     settings
         .validate()
         .map_err(|_| CompactionError::InvalidConfiguration)?;
@@ -382,7 +363,6 @@ fn estimate_context_inner(
             descriptor.context_window.min(u64::from(value))
         });
     let percent = |value: u8| ((u128::from(context_window) * u128::from(value)) / 100) as u64;
-    let estimated_tokens = estimate_request_tokens(request)?;
     let (input_tokens, basis) = match anchor {
         Some(anchor)
             if anchor.input_tokens > 0
@@ -407,19 +387,16 @@ fn estimate_context_inner(
                 },
             )
         }
-        _ => (estimated_tokens, EstimateBasis::Estimated),
+        _ => (estimate_request_tokens(request)?, EstimateBasis::Estimated),
     };
-    Ok((
-        ContextEstimate {
-            input_tokens,
-            context_window,
-            trigger_tokens: percent(settings.trigger_percent),
-            target_tokens: percent(settings.target_percent),
-            automatic_due: settings.enabled && input_tokens >= percent(settings.trigger_percent),
-            basis,
-        },
-        estimated_tokens,
-    ))
+    Ok(ContextEstimate {
+        input_tokens,
+        context_window,
+        trigger_tokens: percent(settings.trigger_percent),
+        target_tokens: percent(settings.target_percent),
+        automatic_due: settings.enabled && input_tokens >= percent(settings.trigger_percent),
+        basis,
+    })
 }
 
 fn scale_by_estimate(

@@ -1027,6 +1027,19 @@ async fn hybrid_usage_anchor_locks_known_prefix_and_estimates_only_post_anchor_d
     ));
     assert!(estimate.input_tokens > 2030 && estimate.input_tokens < 2100);
     assert!(!estimate.automatic_due);
+    assert!(
+        prepare_automatic_with_anchor(
+            || panic!("a below-trigger anchor must not request the full history snapshot"),
+            items.len(),
+            items.len() - 1,
+            model.descriptor(),
+            &auto_settings,
+            req.clone(),
+            Some(anchor),
+        )
+        .unwrap()
+        .is_none()
+    );
 
     // If upstream usage reports 9100 input tokens (>= 85% of 10_000), automatic_due triggers
     // even if raw text looks smaller.
@@ -1044,4 +1057,48 @@ async fn hybrid_usage_anchor_locks_known_prefix_and_estimates_only_post_anchor_d
     )
     .unwrap();
     assert!(high.automatic_due);
+    let source = snapshot(items);
+    let automatic = prepare_automatic_with_anchor(
+        || source.clone(),
+        source.items.len(),
+        source.items.len() - 1,
+        model.descriptor(),
+        &auto_settings,
+        req.clone(),
+        Some(high_anchor),
+    )
+    .unwrap()
+    .unwrap();
+    let manual = prepare_with_anchor(
+        source.clone(),
+        source.items.len() - 1,
+        model.descriptor(),
+        &auto_settings,
+        req.clone(),
+        Some(high_anchor),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(automatic.estimate(), high);
+    assert_eq!(automatic.covered(), manual.covered());
+    let auto_result = generate(&automatic, &model, context()).await.unwrap();
+    let manual_result = generate(&manual, &model, context()).await.unwrap();
+    assert_eq!(auto_result.request, manual_result.request);
+    assert_eq!(auto_result.after_tokens, manual_result.after_tokens);
+
+    let invalid_anchor = UsageAnchor {
+        effective_item_index: source.items.len(),
+        ..anchor
+    };
+    assert_eq!(
+        estimate_context_with_anchor(
+            model.descriptor(),
+            &auto_settings,
+            &req,
+            source.items.len(),
+            Some(invalid_anchor),
+        )
+        .unwrap(),
+        estimate_context(model.descriptor(), &auto_settings, &req).unwrap()
+    );
 }

@@ -4,7 +4,6 @@
 use minicore_host_core::{AgentInfo, TurnCapability, TurnSource};
 use minicore_host_protocol::AgentId;
 use minicore_host_runtime::{
-    Text,
     model::ModelMessage,
     prompt::{PromptFuture, PromptProvider, PromptRequest},
 };
@@ -89,16 +88,11 @@ impl AgentPromptContext {
     }
 }
 
-/// Frozen Host/Role/Agent/Workspace context plus live per-step agent/delegation context.
-/// Workspace owns its canonical root and is never a process cwd; the model receives it
-/// as explicit context. In a Turn, ordinary filesystem tools share this binding and its
-/// mutation ordering capability.
+/// Fixed instruction/workspace messages are assembled once at Turn binding.
+/// Delegation context retains its existing lazy, Turn-frozen snapshot; history
+/// is projected afresh for each Step. New bindings after reload rebuild both.
 pub(super) struct BoundPrompt {
-    framework: Text,
-    role: Text,
-    instructions: Text,
-    workspace: Option<Arc<Workspace>>,
-    workspace_agents_md: Option<Arc<str>>,
+    prefix: Vec<ModelMessage>,
     agent_context: Option<AgentPromptContext>,
 }
 
@@ -109,18 +103,34 @@ impl BoundPrompt {
         instructions: &str,
         workspace: Option<Arc<Workspace>>,
     ) -> Self {
+        let mut prefix = Vec::new();
+        if !framework.is_empty() {
+            prefix.push(ModelMessage::System(Arc::from(framework)));
+        }
+        match (role.is_empty(), instructions.is_empty()) {
+            (true, true) => {}
+            (false, true) => prefix.push(ModelMessage::System(Arc::from(role))),
+            (true, false) => prefix.push(ModelMessage::System(Arc::from(instructions))),
+            (false, false) => prefix.push(ModelMessage::System(Arc::from(format!(
+                "{role}\n\n{instructions}"
+            )))),
+        }
+        if let Some(workspace) = workspace {
+            prefix.push(ModelMessage::System(Arc::from(format!(
+                "Workspace directory: {}",
+                workspace.root().display()
+            ))));
+        }
         Self {
-            framework: Text::new(framework),
-            role: Text::new(role),
-            instructions: Text::new(instructions),
-            workspace,
-            workspace_agents_md: None,
+            prefix,
             agent_context: None,
         }
     }
 
     pub(super) fn with_workspace_agents_md(mut self, content: Option<String>) -> Self {
-        self.workspace_agents_md = content.map(Arc::from);
+        if let Some(content) = content {
+            self.prefix.push(ModelMessage::System(Arc::from(content)));
+        }
         self
     }
 
@@ -271,34 +281,14 @@ impl PromptProvider for BoundPrompt {
     fn prepare<'a>(&'a self, request: PromptRequest<'a>) -> PromptFuture<'a> {
         Box::pin(async move {
             let mut prompt = minicore_host_core::prepare_prompt_history(request).await?;
-            let mut prefix = Vec::new();
-            if !self.framework.is_empty() {
-                prefix.push(ModelMessage::System(Arc::from(self.framework.as_str())));
-            }
-            match (self.role.is_empty(), self.instructions.is_empty()) {
-                (true, true) => {}
-                (false, true) => prefix.push(ModelMessage::System(Arc::from(self.role.as_str()))),
-                (true, false) => {
-                    prefix.push(ModelMessage::System(Arc::from(self.instructions.as_str())))
-                }
-                (false, false) => prefix.push(ModelMessage::System(Arc::from(format!(
-                    "{}\n\n{}",
-                    self.role.as_str(),
-                    self.instructions.as_str()
-                )))),
-            }
-            if let Some(workspace) = &self.workspace {
-                prefix.push(ModelMessage::System(Arc::from(format!(
-                    "Workspace directory: {}",
-                    workspace.root().display()
-                ))));
-            }
-            if let Some(agents_md) = &self.workspace_agents_md {
-                prefix.push(ModelMessage::System(Arc::clone(agents_md)));
-            }
-            if let Some(context) = &self.agent_context {
-                prefix.extend(context.messages().iter().cloned());
-            }
+            let context = self
+                .agent_context
+                .as_ref()
+                .map_or(&[][..], |context| context.messages());
+            let mut prefix =
+                Vec::with_capacity(self.prefix.len() + context.len() + prompt.messages.len());
+            prefix.extend_from_slice(&self.prefix);
+            prefix.extend_from_slice(context);
             prefix.append(&mut prompt.messages);
             prompt.messages = prefix;
             Ok(prompt)
