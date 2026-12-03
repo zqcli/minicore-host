@@ -9,7 +9,7 @@ pub use minicore_host_core::{
 use minicore_host_protocol::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{future::Future, pin::Pin, sync::Arc};
+use std::{future::Future, num::NonZeroUsize, pin::Pin, sync::Arc};
 use tokio_util::sync::CancellationToken;
 
 pub type PortFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, Fault>> + Send + 'a>>;
@@ -45,6 +45,11 @@ pub struct SessionRuntimeStatus {
 /// implementation. Nothing here exposes Host shutdown, secrets, or deletion.
 pub trait TurnPort: Send + Sync + 'static {
     fn source(&self) -> &ToolSource;
+    /// Current Host limit for new team admissions; sample outside scope locks.
+    fn max_active_team_members(&self) -> Result<NonZeroUsize, Fault> {
+        self.check_active()?;
+        Ok(minicore_host_core::DEFAULT_MAX_ACTIVE_TEAM_MEMBERS)
+    }
     fn check_active(&self) -> Result<(), Fault>;
     fn available_agents(&self) -> Result<Vec<AvailableAgentEntry>, Fault> {
         Ok(Vec::new())

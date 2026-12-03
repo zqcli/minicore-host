@@ -149,14 +149,16 @@ async fn model_trait_start_future_and_stream_are_send_and_shareable() {
 #[test]
 fn descriptor_has_exact_host_neutral_fields_and_checked_invariants() {
     let descriptor = descriptor();
-    assert_eq!(descriptor.model_ref.as_str(), "host:model-v1");
-    assert_eq!(descriptor.context_window, 128_000);
-    assert!(
-        descriptor
-            .supported_reasoning
-            .contains(&ReasoningPreference::High)
-    );
-    assert!(descriptor.supports_tools);
+    let ModelDescriptor {
+        model_ref,
+        context_window,
+        supported_reasoning,
+        supports_tools,
+    } = &descriptor;
+    assert_eq!(model_ref.as_str(), "host:model-v1");
+    assert_eq!(*context_window, 128_000);
+    assert!(supported_reasoning.contains(&ReasoningPreference::High));
+    assert!(*supports_tools);
     assert!(
         ModelDescriptor::new(
             "host:model-v1".parse().unwrap(),
@@ -176,31 +178,6 @@ fn descriptor_has_exact_host_neutral_fields_and_checked_invariants() {
     for forbidden in ["credential", "endpoint", "api-key", "https://"] {
         assert!(!debug.contains(forbidden));
     }
-
-    let source = include_str!("../src/model/port.rs");
-    let descriptor_source = source
-        .split_once("pub struct ModelDescriptor")
-        .and_then(|(_, tail)| tail.split_once('}'))
-        .map(|(body, _)| body)
-        .unwrap();
-    assert_eq!(
-        descriptor_source
-            .lines()
-            .filter(|line| line.trim_start().starts_with("pub "))
-            .count(),
-        4
-    );
-    for required in [
-        "pub model_ref: ModelRef",
-        "pub context_window: u64",
-        "pub supported_reasoning: BTreeSet<ReasoningPreference>",
-        "pub supports_tools: bool",
-    ] {
-        assert!(source.contains(required));
-    }
-    for forbidden in ["Credential", "Endpoint", "ProviderId", "ModelSelection"] {
-        assert!(!source.contains(forbidden));
-    }
 }
 
 #[test]
@@ -208,30 +185,19 @@ fn call_context_is_zero_based_exact_and_owner_neutral() {
     let cancellation = CancellationToken::new();
     let deadline = Instant::now() + Duration::from_secs(9);
     let context = context(cancellation.clone(), deadline);
-    assert_eq!(context.loop_id, loop_id());
-    assert_eq!(context.request_index, 0);
-    assert_eq!(context.deadline, deadline);
+    let ModelCallContext {
+        loop_id: actual_loop,
+        request_index,
+        cancellation: token,
+        deadline: actual_deadline,
+    } = &context;
+    assert_eq!(*actual_loop, loop_id());
+    assert_eq!(*request_index, 0);
+    assert_eq!(*actual_deadline, deadline);
     cancellation.cancel();
-    assert!(context.cancellation.is_cancelled());
+    assert!(token.is_cancelled());
     let debug = format!("{context:?}");
     assert!(debug.contains("request_index: 0"));
-
-    let source = include_str!("../src/model/port.rs");
-    let context_source = source
-        .split_once("pub struct ModelCallContext")
-        .and_then(|(_, tail)| tail.split_once('}'))
-        .map(|(body, _)| body)
-        .unwrap();
-    assert_eq!(
-        context_source
-            .lines()
-            .filter(|line| line.trim_start().starts_with("pub "))
-            .count(),
-        4
-    );
-    for forbidden in ["SessionHandle", "Workspace", "Store", "ToolSet", "Runtime"] {
-        assert!(!source.contains(forbidden));
-    }
 }
 
 #[test]
@@ -325,33 +291,5 @@ fn model_request_is_checked_host_neutral_and_redacted() {
     let debug = format!("{request:?}");
     for secret in ["private request text", "private tool description", "schema"] {
         assert!(!debug.contains(secret));
-    }
-
-    let request_source = include_str!("../src/model/request.rs");
-    for forbidden in ["ProviderId", "ModelSelection", "endpoint", "credential"] {
-        assert!(!request_source.contains(forbidden));
-    }
-}
-
-#[test]
-fn model_module_has_no_legacy_or_concrete_adapter_exports() {
-    let module = include_str!("../src/model/mod.rs");
-    assert!(module.contains("mod port;"));
-    assert!(module.contains("mod driver;"));
-    assert!(module.contains("pub(crate) use driver::{"));
-    assert!(!module.contains("pub mod driver;"));
-    assert!(module.contains("pub use port::{Model, ModelCallContext, ModelDescriptor"));
-    assert!(!module.contains("legacy_"));
-    for forbidden in [
-        "pub use legacy_",
-        "pub use provider",
-        "pub use registry",
-        "pub use gateway",
-        "Credential",
-        "Endpoint",
-        "OpenAi",
-        "Anthropic",
-    ] {
-        assert!(!module.contains(forbidden));
     }
 }

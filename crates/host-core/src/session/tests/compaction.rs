@@ -222,11 +222,14 @@ fn seed_entries(pairs: usize) -> Vec<HistoryEntry> {
     entries
 }
 async fn seed(fixture: &Fixture, automatic: bool) {
+    seed_history(fixture, automatic, seed_entries(3)).await;
+}
+async fn seed_history(fixture: &Fixture, automatic: bool, entries: Vec<HistoryEntry>) {
     fixture
         .session
         .backend
         .append(
-            seed_entries(3)
+            entries
                 .into_iter()
                 .enumerate()
                 .map(|(position, entry)| {
@@ -347,6 +350,7 @@ async fn compaction_repeated_durable_coverage_reloads_without_touching_raw_histo
         .projection
         .as_ref()
         .unwrap()
+        .marker
         .covered_items;
     send(&fixture, &"new task ".repeat(250));
     until(&fixture, |state| {
@@ -360,15 +364,15 @@ async fn compaction_repeated_durable_coverage_reloads_without_touching_raw_histo
     start(&fixture);
     compacted(&fixture).await;
     assert_eq!(markers(&fixture), 2);
-    let expected = {
-        let state = fixture.session.state.lock().unwrap();
-        state
-            .projection
-            .as_ref()
-            .unwrap()
-            .project(&state.history)
-            .unwrap()
-    };
+    let expected_projection = fixture
+        .session
+        .state
+        .lock()
+        .unwrap()
+        .projection
+        .clone()
+        .unwrap();
+    let expected = expected_projection.marker.project(&raw).unwrap();
     assert!(
         fixture
             .session
@@ -378,6 +382,7 @@ async fn compaction_repeated_durable_coverage_reloads_without_touching_raw_histo
             .projection
             .as_ref()
             .unwrap()
+            .marker
             .covered_items
             > coverage
     );
@@ -404,15 +409,7 @@ async fn compaction_repeated_durable_coverage_reloads_without_touching_raw_histo
     until(&fixture, |state| state.history_loaded && !state.preparing).await;
     let state = fixture.session.state.lock().unwrap();
     assert_eq!(*state.history, raw);
-    assert_eq!(
-        state
-            .projection
-            .as_ref()
-            .unwrap()
-            .project(&state.history)
-            .unwrap(),
-        expected
-    );
+    assert_eq!(state.projection.as_ref(), Some(&expected_projection));
     assert_eq!(
         expected
             .iter()
@@ -1121,6 +1118,97 @@ fn verbose_tool_response(index: usize) -> Vec<ModelEvent> {
     ]
 }
 #[tokio::test]
+async fn automatic_compaction_only_anchors_to_usage_from_the_current_projection() {
+    for fresh_usage in [false, true] {
+        let mut response = verbose_tool_response(0);
+        if fresh_usage {
+            response.insert(
+                0,
+                ModelEvent::Usage {
+                    usage: Usage::new(3_200, 20, 0),
+                },
+            );
+        }
+        let model = UtilityModel::new(vec![response, final_events("finished with steer")], true);
+        let mut tools = ToolSet::builder();
+        let calls = Arc::new(AtomicUsize::new(0));
+        tools.register(CountTool {
+            spec: ToolSpec::new(
+                "count".parse().unwrap(),
+                "count once",
+                serde_json::json!({}),
+            )
+            .unwrap(),
+            calls: calls.clone(),
+        });
+        let fixture = setup(
+            UtilityResources::new(model.clone(), tools.build().unwrap()),
+            |inner| inner,
+        );
+        // The small last response will be retained, but its usage describes
+        // the longer prefix that is about to be replaced.
+        let mut entries = seed_entries(3);
+        let HistoryEntry::Runtime {
+            item: HistoryItem::Assistant(recent),
+            ..
+        } = &mut entries[7]
+        else {
+            panic!("expected the most recent historical response");
+        };
+        recent.content = vec![AssistantPart::Text("old recent answer".into())];
+        recent.usage = Usage::new(3_200, 8, 0);
+        seed_history(&fixture, true, entries).await;
+        send(&fixture, "original task");
+        model.entered().await;
+        fixture
+            .session
+            .send_with_source(
+                &fixture.connection.caller(),
+                MessageInput {
+                    message_id: MessageId::new().unwrap(),
+                    mode: MessageMode::Steer,
+                    text: format!("team directive {}", "new details ".repeat(300)),
+                    in_reply_to: None,
+                },
+                MessageSource::agent(SessionRef {
+                    agent_id: AgentId::new().unwrap(),
+                    session_id: SessionId::new().unwrap(),
+                }),
+            )
+            .unwrap();
+        model.utility_gate.as_ref().unwrap().add_permits(16);
+        until(&fixture, |state| state.completed.len() == 1).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let checkpoints = records(&fixture)
+            .into_iter()
+            .filter_map(|record| match record.entry {
+                HistoryEntry::Compaction {
+                    source_position,
+                    covered_items,
+                    ..
+                } => Some((source_position, covered_items)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            checkpoints.len(),
+            if fresh_usage { 2 } else { 1 },
+            "{checkpoints:?}"
+        );
+        let requests = model.requests.lock().unwrap();
+        let normal = requests
+            .iter()
+            .filter(|(utility, _, _)| !*utility)
+            .collect::<Vec<_>>();
+        assert_eq!(normal.len(), 2, "both ordinary requests must run");
+        let first = serde_json::to_string(&normal[0].1).unwrap();
+        assert!(first.contains("Conversation summary:"));
+        assert!(first.contains("team directive"));
+        assert!(first.contains("old recent answer"));
+    }
+}
+
+#[tokio::test]
 async fn compaction_long_public_turn_covers_its_own_saved_tool_batches_without_reslicing_result() {
     let model = UtilityModel::new(
         vec![
@@ -1187,7 +1275,7 @@ async fn compaction_long_public_turn_covers_its_own_saved_tool_batches_without_r
     assert_eq!(result.history.len(), 8);
     assert_eq!(*state.history, result.history);
     assert!(
-        state.projection.as_ref().unwrap().covered_items >= 3,
+        state.projection.as_ref().unwrap().marker.covered_items >= 3,
         "first same-Turn tool batch must be covered"
     );
     let responses = result
@@ -1966,6 +2054,7 @@ async fn selecting_before_compaction_excludes_future_summary_from_actual_model_r
             result: CompactionOutcome::Compacted { .. }
         }
     ));
+    let original_projection = fixture.session.state.lock().unwrap().projection.clone();
     fixture
         .session
         .tree_select(
@@ -2016,7 +2105,7 @@ async fn selecting_before_compaction_excludes_future_summary_from_actual_model_r
     );
     let original = fixture
         .session
-        .export_for_fork(&caller, Some(original_tip))
+        .export_for_fork(&caller, Some(original_tip.clone()))
         .await
         .unwrap();
     let marker = original
@@ -2025,5 +2114,20 @@ async fn selecting_before_compaction_excludes_future_summary_from_actual_model_r
         .unwrap();
     assert!(
         matches!(&marker.entry, HistoryEntry::Compaction { source_position, .. } if *source_position == marker.position)
+    );
+    fixture
+        .session
+        .tree_select(
+            &caller,
+            SessionTreeSelectRequest {
+                turn_id: Some(original_tip),
+                edit_prompt: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture.session.state.lock().unwrap().projection,
+        original_projection
     );
 }

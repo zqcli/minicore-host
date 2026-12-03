@@ -137,7 +137,6 @@ impl SessionController {
         {
             state.paused = false;
             state.parent_paused = false;
-            state.failure_paused = false;
             state.unloaded_with_input = false;
         }
     }
@@ -216,7 +215,6 @@ impl SessionController {
                             }
                             state.paused = false;
                             state.parent_paused = false;
-                            state.failure_paused = false;
                             state.unloaded_with_input = false;
                             self.publish(&mut state);
                         }
@@ -369,7 +367,7 @@ impl SessionState {
 type RouteContext = (
     Vec<HistoryItem>,
     input_provenance::InputProvenance,
-    Option<minicore_host_storage::CompactionProjection>,
+    Option<compaction::ProjectionAtSource>,
 );
 fn route_context(
     entries: &[HistoryRecord],
@@ -377,7 +375,7 @@ fn route_context(
 ) -> Result<RouteContext, Fault> {
     let mut raw = Vec::new();
     let mut provenance = input_provenance::InputProvenance::default();
-    let mut projection: Option<minicore_host_storage::CompactionProjection> = None;
+    let mut projection: Option<compaction::ProjectionAtSource> = None;
     for &index in tree.route() {
         let record = &entries[index];
         if let HistoryEntry::Compaction {
@@ -395,12 +393,15 @@ fn route_context(
                 .validate(
                     &raw,
                     record.position,
-                    projection.as_ref().map_or(0, |p| p.covered_items),
+                    projection.as_ref().map_or(0, |p| p.marker.covered_items),
                 )
                 .map_err(|error| {
                     Fault::new(FaultKind::SessionHistoryLoadFailed, error.to_string())
                 })?;
-            projection = Some(candidate);
+            projection = Some(compaction::ProjectionAtSource {
+                marker: candidate,
+                source_items: raw.len(),
+            });
         } else if let Some(item) = record.entry.runtime_item() {
             provenance.record(raw.len(), &record.entry);
             raw.push(item);

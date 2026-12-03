@@ -1,7 +1,6 @@
 use crate::{AgentChanges, AgentSettingsPatch, SessionChanges};
 use minicore_host_protocol::*;
 use serde::{Deserialize, Deserializer, Serialize};
-use std::num::NonZeroUsize;
 
 /// Six actions, with distinct create/update/control branches. No generic RPC
 /// forwarding, caller identity, operation ID, or model-supplied revision.
@@ -56,12 +55,6 @@ pub enum CreateAction {
             deserialize_with = "present"
         )]
         allow_delegation: Option<bool>,
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "present"
-        )]
-        max_children: Option<NonZeroUsize>,
     },
     Session {
         /// Canonical blueprint selector (`key` or 20-char `AgentId`).
@@ -103,12 +96,6 @@ pub enum CreateAction {
             deserialize_with = "present"
         )]
         allow_delegation: Option<bool>,
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "present"
-        )]
-        max_children: Option<NonZeroUsize>,
     },
 }
 
@@ -153,40 +140,10 @@ pub struct SendAction {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "present"
     )]
-    pub max_children: Option<NonZeroUsize>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "present"
-    )]
     pub in_reply_to: Option<MessageId>,
 }
 fn steer() -> MessageMode {
     MessageMode::Steer
-}
-
-pub(crate) const DEFAULT_MAX_CHILDREN: NonZeroUsize = NonZeroUsize::new(2).unwrap();
-
-/// `None` means the caller did not specify a grant. An explicit `false` still
-/// cannot modify a registered relationship on an append.
-#[derive(Clone, Copy)]
-pub(crate) enum DelegationGrant {
-    Disabled,
-    Allowed(NonZeroUsize),
-}
-impl DelegationGrant {
-    pub(crate) fn requested(
-        allow_delegation: Option<bool>,
-        max_children: Option<NonZeroUsize>,
-    ) -> Option<Self> {
-        allow_delegation.map(|allow| {
-            if allow {
-                Self::Allowed(max_children.unwrap_or(DEFAULT_MAX_CHILDREN))
-            } else {
-                Self::Disabled
-            }
-        })
-    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -407,13 +364,12 @@ impl AgentAction {
                 settings,
                 text,
                 allow_delegation,
-                max_children,
                 ..
             }) => {
                 if let Some(from_agent) = from_agent {
                     validate_agent_selector(from_agent)?;
                 }
-                validate_create_grant(text.as_deref(), *allow_delegation, *max_children)?;
+                validate_create_grant(text.as_deref(), *allow_delegation)?;
                 validate_name(name)?;
                 if let Some(task) = text.as_deref() {
                     if task.trim().is_empty() {
@@ -432,13 +388,12 @@ impl AgentAction {
                 settings,
                 text,
                 allow_delegation,
-                max_children,
                 ..
             }) => {
                 if let Some(agent) = agent {
                     validate_agent_selector(agent)?;
                 }
-                validate_create_grant(text.as_deref(), *allow_delegation, *max_children)?;
+                validate_create_grant(text.as_deref(), *allow_delegation)?;
                 if let Some(task) = text.as_deref() {
                     if task.trim().is_empty() {
                         return Err(invalid("create task text must be nonblank when provided"));
@@ -475,7 +430,7 @@ impl AgentAction {
                 if request.allow_delegation.is_some() && !request.delegate {
                     return Err(invalid("allow_delegation on send requires delegate:true"));
                 }
-                validate_child_limit(request.allow_delegation, request.max_children)
+                Ok(())
             }
             Self::Inspect(request) => request.validate(),
             Self::Wait(request) => {
@@ -506,22 +461,9 @@ impl AgentAction {
         }
     }
 }
-fn validate_create_grant(
-    text: Option<&str>,
-    allow_delegation: Option<bool>,
-    max_children: Option<NonZeroUsize>,
-) -> Result<(), Fault> {
+fn validate_create_grant(text: Option<&str>, allow_delegation: Option<bool>) -> Result<(), Fault> {
     if allow_delegation.is_some() && text.is_none_or(|text| text.trim().is_empty()) {
         return Err(invalid("allow_delegation on create requires nonblank text"));
-    }
-    validate_child_limit(allow_delegation, max_children)
-}
-fn validate_child_limit(
-    allow_delegation: Option<bool>,
-    max_children: Option<NonZeroUsize>,
-) -> Result<(), Fault> {
-    if max_children.is_some() && allow_delegation != Some(true) {
-        return Err(invalid("max_children requires allow_delegation:true"));
     }
     Ok(())
 }

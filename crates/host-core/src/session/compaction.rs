@@ -13,6 +13,13 @@ use tokio_util::sync::CancellationToken;
 
 const DEFAULT_PROMPT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The marker and the source route's native history length at compaction.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct ProjectionAtSource {
+    pub(super) marker: CompactionProjection,
+    pub(super) source_items: usize,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum CompactionBinding {
     Manual {
@@ -42,7 +49,7 @@ pub(super) struct CompactionWork {
     source: HistorySnapshot,
     previous_coverage: u64,
     cancellation: CancellationToken,
-    candidate: Option<CompactionProjection>,
+    candidate: Option<ProjectionAtSource>,
     accepted_record: Option<HistoryRecord>,
     completion: watch::Sender<Option<Result<(), Fault>>>,
     started: Instant,
@@ -544,7 +551,11 @@ impl SessionController {
         if state.history_work.is_some()
             || state.history_position != candidate.source().revision
             || !candidate.matches(&work.source)
-            || state.projection.as_ref().map_or(0, |p| p.covered_items) != work.previous_coverage
+            || state
+                .projection
+                .as_ref()
+                .map_or(0, |p| p.marker.covered_items)
+                != work.previous_coverage
         {
             return Err(stale());
         }
@@ -598,8 +609,12 @@ impl SessionController {
             projection.clone().into_entry(),
         );
         state.info.last_activity_at = state.info.last_activity_at.max(recorded_at);
+        let saved_native_end = state.history.len();
         let work = state.compaction.as_mut().expect("checked work");
-        work.candidate = Some(projection);
+        work.candidate = Some(ProjectionAtSource {
+            marker: projection,
+            source_items: saved_native_end,
+        });
         work.accepted_record = Some(entry.clone());
         work.activity.state = CompactionState::Committing {
             change,
@@ -607,7 +622,6 @@ impl SessionController {
             fault: None,
         };
         records.push(entry);
-        let saved_native_end = state.history.len();
         if let Some(active) = state.active.as_mut() {
             active.save_cursor = saved_native_end;
         }

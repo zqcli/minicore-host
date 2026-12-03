@@ -7,6 +7,7 @@ use minicore_host_protocol::{AgentConfig, Fault, ModelRef, Role, SessionDefaults
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    num::NonZeroUsize,
     path::{Component, Path, PathBuf},
 };
 
@@ -61,6 +62,8 @@ pub(crate) struct HostFile {
     pub(crate) providers: BTreeMap<String, ProviderFile>,
     pub(crate) models: Vec<ModelFile>,
     pub(crate) tools: Vec<ToolBinding>,
+    #[serde(default = "crate::host::default_max_active_team_members")]
+    pub(crate) max_active_team_members: NonZeroUsize,
     #[serde(default)]
     pub(crate) workspace_roots: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -214,6 +217,7 @@ pub fn load_config_directory(root: impl AsRef<Path>) -> Result<LoadedConfigurati
         models: expanded.models,
         inline_secrets: expanded.inline_secrets,
         tools: file.tools,
+        max_active_team_members: file.max_active_team_members,
         workspace_roots: file.workspace_roots,
         network: file.network,
         remote: file.remote,

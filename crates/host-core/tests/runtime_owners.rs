@@ -1128,14 +1128,14 @@ fn review_memory_default_close_race_preserves_actual_acceptance_order() {
             close.join().unwrap().unwrap();
             result
         });
-        let expected = if set_result.is_ok() {
-            None
-        } else {
+        let expected = if let Err(error) = set_result {
             assert!(matches!(
-                set_result.unwrap_err().kind(),
+                error.kind(),
                 Some(FaultKind::AgentDefaultSessionUnavailable | FaultKind::AgentSessionNotFound)
             ));
             Some(first.session_id)
+        } else {
+            None
         };
         assert_eq!(
             host.agent_info(&caller, &agent).unwrap().default_session_id,

@@ -242,7 +242,7 @@ fn build_agent_context_messages(
 
     let mut messages = Vec::with_capacity(2);
     if let Some(snapshot) = delegation {
-        let mut delegation_obj = json!({
+        let delegation_obj = json!({
             "self": {
                 "member": snapshot.self_member,
                 "agent": self_agent,
@@ -250,9 +250,6 @@ fn build_agent_context_messages(
             "parent": { "kind": "parent" },
             "allow_delegation": snapshot.allow_delegation,
         });
-        if let Some(limit) = snapshot.max_children {
-            delegation_obj["max_children"] = json!(limit);
-        }
         payload.insert("delegation".into(), delegation_obj);
         messages.push(ModelMessage::System(Arc::from(format!(
             "{CONTEXT_PREFIX}{}",

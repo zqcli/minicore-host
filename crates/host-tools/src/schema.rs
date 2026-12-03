@@ -12,9 +12,9 @@ pub fn agent_tool_spec() -> ToolSpec {
             "Select an expert blueprint via agent (key or 20-char agent_id from available_agents; omit to clone your own Agent). ",
             "Every delegated create with text MUST assign a unique short member handle ([A-Za-z0-9._-], e.g. \"reviewer\", \"auth-api\", \"auth-ui\") within this session's active delegation scope; use that member handle across send, inspect, wait and control. ",
             "Explicit resource:session without text creates an empty non-delegated Session (omit member). resource:agent requires name and mode, copying your Agent unless from_agent (key or agent_id) selects another. ",
-            "Only a root Session can set allow_delegation:true on a new delegation (shares max_children active direct slots, default 2). ",
+            "Only a root Session can set allow_delegation:true on a new delegation; it defaults to false. Authorized members cannot grant it again. Root and authorized members share one active-member limit; inspect team to see delegation_capacity.used and delegation_capacity.limit. ",
             "Same-Agent children inherit your model, reasoning, web_search (when supported), approval policy and workspace; overrides go in settings (model, reasoning, web_search, instructions, role, tools, workspace, execution). On create, settings.instructions appends session-specific guidance after the target Agent's Role and Agent instructions rather than overwriting them. ",
-            "send supports symmetrical scope routing plus explicit sessions: target:{kind:\"parent\"} messages your direct parent; target:{kind:\"member\",member:\"<member>\"} messages any child or teammate in your scope whether it is running or idle (sending to an idle open member automatically continues that Session with its existing history and hands off the new final reply when done; closed or released members cannot continue); target:{kind:\"children\"} broadcasts to all your currently active direct children; target:{kind:\"session\",agent_id,session_id} addresses an explicit Session (enrolling a new Session with delegate:true requires member). ",
+            "send supports symmetrical scope routing plus explicit sessions: target:{kind:\"parent\"} messages your direct parent; target:{kind:\"member\",member:\"<member>\"} messages any child or teammate in your scope whether it is running or idle (the original direct parent continues an idle open member as a new delegated task with its existing history and a final handoff; peers send ordinary messages without a new delegation or automatic final reply, and the recipient can reply using the sender Session IDs; closed or released members cannot continue); target:{kind:\"children\"} broadcasts to all your currently active direct children; target:{kind:\"session\",agent_id,session_id} addresses an explicit Session (enrolling a new Session with delegate:true requires member). ",
             "send defaults to mode:steer (next step when busy, new Turn when idle); mode:follow_up queues for the next Turn and cannot wake a current-Turn wait, so use steer for active coordination. ",
             "Creation with text and delegated sends return acceptance, not completion. When a delegated Turn finishes with an empty queue, the member returns to state:idle (retaining full history) and Host automatically hands off ONLY your final Assistant reply text to your direct parent; put your complete final deliverable in that final Assistant reply and do NOT duplicate it via send. ",
             "inspect without target shows your current Session. target:{kind:\"team\"} returns a unified live snapshot of all members in the collaboration scope including root (each with unified lifecycle state: starting/running/waiting_input/paused/compacting/blocked/finishing/idle/closing/closed/released, last_outcome, can_send, role, inbox counts, and result preview); target:{kind:\"parent\"} inspects your direct parent; target:{kind:\"member\",member:\"<member>\"} inspects a specific member (falling back to its receipt after temporary release). Explicit ID targets (agent, session, turn, toolcall) remain available; Session/Parent/Member include_output:true reads a bounded latest history tail unless history_page is set. ",
@@ -42,15 +42,8 @@ fn delegation_fields(mut branch: Value, startup: Value) -> Value {
     branch["properties"]["allow_delegation"] = json!({
         "type":"boolean", "description":"Only a root can set true on a new delegation. Defaults to false."
     });
-    branch["properties"]["max_children"] = json!({
-        "type":"integer", "minimum":1, "description":format!(
-            "Active direct child limit when allow_delegation is true; defaults to {}.",
-            crate::action::DEFAULT_MAX_CHILDREN,
-        )
-    });
     branch["allOf"] = json!([
-        {"if":{"anyOf":[{"required":["allow_delegation"]},{"required":["max_children"]}]},"then":startup},
-        {"if":{"required":["max_children"]},"then":{"required":["allow_delegation"],"properties":{"allow_delegation":{"const":true}}}}
+        {"if":{"required":["allow_delegation"]},"then":startup}
     ]);
     branch
 }

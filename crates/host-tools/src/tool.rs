@@ -1,5 +1,5 @@
 use crate::{
-    scope::{CreateReservation, DelegationStart, MemberInspectTarget, ResolvedSendTarget},
+    scope::{DelegationStart, MemberInspectTarget, ResolvedSendTarget},
     *,
 };
 use minicore_host_protocol::*;
@@ -244,10 +244,7 @@ impl AgentTool {
                     },
                     input,
                     request.delegate.then_some(DelegationStart {
-                        grant: DelegationGrant::requested(
-                            request.allow_delegation,
-                            request.max_children,
-                        ),
+                        allow_delegation: request.allow_delegation,
                         name: request.member,
                         ..DelegationStart::default()
                     }),
@@ -280,7 +277,7 @@ impl AgentTool {
         let caller = self.port.source().session.clone();
         let (mut member_name, settled_fallback) = match &request.target {
             Some(InspectTarget::Team) => {
-                return Ok(self.scopes.team_summary(&caller, self.port.as_ref()));
+                return Ok(self.scopes.team_summary(&caller, self.port.as_ref())?);
             }
             Some(InspectTarget::Member { member }) => {
                 let member_name = member.clone();
@@ -391,7 +388,6 @@ impl AgentTool {
                 settings,
                 text,
                 allow_delegation,
-                max_children,
             } => {
                 let host_id = self.port.source().host_id.clone();
                 // Without an explicit source the new Agent copies its creator,
@@ -416,12 +412,19 @@ impl AgentTool {
                     &source.session_defaults.model,
                 )?;
                 let config = agent_config_from_settings(&source, &settings)?;
-                let grant = DelegationGrant::requested(allow_delegation, max_children);
                 let task_member = text
                     .as_ref()
                     .map(|_| member.unwrap_or_else(|| name.clone()));
-                let initial =
-                    self.reserve_initial(text, grant, task_member.as_deref(), &dispatch)?;
+                let initial = self.reserve_initial(
+                    text,
+                    DelegationStart {
+                        allow_delegation,
+                        temporary: mode == StorageMode::Memory,
+                        name: task_member.clone(),
+                        ..DelegationStart::default()
+                    },
+                    &dispatch,
+                )?;
                 let request = AgentCreate {
                     operation_id: OperationId::new().map_err(id_fault)?,
                     name,
@@ -441,7 +444,7 @@ impl AgentTool {
                         cleanup: None,
                     }
                 };
-                if let Some((input, reservation)) = initial {
+                if let Some((input, start)) = initial {
                     receipt.message_id = Some(input.message_id.clone());
                     let mut steps = receipt.result.steps.clone();
                     if steps.session.succeeded() {
@@ -461,12 +464,7 @@ impl AgentTool {
                                 dispatch,
                                 child,
                                 input,
-                                Some(DelegationStart {
-                                    grant,
-                                    temporary: mode == StorageMode::Memory,
-                                    name: task_member.clone(),
-                                    reservation: Some(reservation),
-                                }),
+                                Some(start),
                             )
                             .await
                         {
@@ -500,9 +498,7 @@ impl AgentTool {
                 settings,
                 text,
                 allow_delegation,
-                max_children,
             } => {
-                let grant = DelegationGrant::requested(allow_delegation, max_children);
                 let own = AgentRef {
                     host_id: self.port.source().host_id.clone(),
                     agent_id: self.port.source().session.agent_id.clone(),
@@ -530,7 +526,15 @@ impl AgentTool {
                     base_instructions,
                     &target_config.session_defaults.model,
                 )?;
-                let initial = self.reserve_initial(text, grant, member.as_deref(), &dispatch)?;
+                let initial = self.reserve_initial(
+                    text,
+                    DelegationStart {
+                        allow_delegation,
+                        name: member.clone(),
+                        ..DelegationStart::default()
+                    },
+                    &dispatch,
+                )?;
                 // Delegated child Sessions default to memory unless explicitly persistent.
                 let mode = if initial.is_some() {
                     mode.or(Some(StorageMode::Memory))
@@ -555,7 +559,7 @@ impl AgentTool {
                         cleanup: None,
                     }
                 };
-                if let Some((input, reservation)) = initial {
+                if let Some((input, mut start)) = initial {
                     receipt.message_id = Some(input.message_id.clone());
                     let mut steps = receipt.result.steps.clone();
                     if steps.session.succeeded() {
@@ -566,7 +570,7 @@ impl AgentTool {
                                 .clone()
                                 .ok_or_else(missing_created_id)?,
                         };
-                        let temporary = cleanup.is_some();
+                        start.temporary = cleanup.is_some();
                         self.title_child(&child, member.as_deref().unwrap_or(&input.text))
                             .await;
                         match self
@@ -576,12 +580,7 @@ impl AgentTool {
                                 dispatch,
                                 child,
                                 input,
-                                Some(DelegationStart {
-                                    grant,
-                                    temporary,
-                                    name: member.clone(),
-                                    reservation: Some(reservation),
-                                }),
+                                Some(start),
                             )
                             .await
                         {
@@ -613,22 +612,23 @@ impl AgentTool {
     fn reserve_initial(
         &self,
         text: Option<String>,
-        grant: Option<DelegationGrant>,
-        member: Option<&str>,
+        mut start: DelegationStart,
         dispatch: &DispatchContext,
-    ) -> Result<Option<(MessageInput, CreateReservation)>, Fault> {
+    ) -> Result<Option<(MessageInput, DelegationStart)>, Fault> {
         text.map(|text| {
             dispatch.check()?;
-            let reservation =
-                self.scopes
-                    .reserve_create(&self.port.source().session, grant, member)?;
+            start.reservation = Some(self.scopes.reserve_create(
+                self.port.as_ref(),
+                start.name.as_deref().expect("validated task member"),
+                start.allow_delegation,
+            )?);
             let input = MessageInput {
                 message_id: MessageId::new().map_err(id_fault)?,
                 mode: MessageMode::FollowUp,
                 text,
                 in_reply_to: None,
             };
-            Ok((input, reservation))
+            Ok((input, start))
         })
         .transpose()
     }

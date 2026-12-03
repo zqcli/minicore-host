@@ -16,6 +16,7 @@ pub(super) struct RequestHistory {
     input_provenance: input_provenance::InputProvenance,
     revision: u64,
     covered: usize,
+    usage_from: usize,
     preserve_from: usize,
     active_turn_start: Option<usize>,
     delegated_by: Option<SessionRef>,
@@ -26,7 +27,7 @@ impl RequestHistory {
         let covered = state
             .projection
             .as_ref()
-            .map_or(0, |value| value.covered_items);
+            .map_or(0, |value| value.marker.covered_items);
         let covered_index = usize::try_from(covered).map_err(|_| stale())?;
         if covered_index > state.history.len() {
             return Err(stale());
@@ -34,7 +35,7 @@ impl RequestHistory {
         let summary = state
             .projection
             .as_ref()
-            .map(|value| HistoryItem::Summary(value.summary.clone()));
+            .map(|value| HistoryItem::Summary(value.marker.summary.clone()));
         let prefix = usize::from(summary.is_some());
         let mut input_provenance = input_provenance::InputProvenance::default();
         input_provenance.append_range(
@@ -59,6 +60,7 @@ impl RequestHistory {
             input_provenance,
             revision: state.history_position,
             covered: covered_index,
+            usage_from: state.projection.as_ref().map_or(0, |p| p.source_items),
             preserve_from: prefix + preserve.saturating_sub(covered_index),
             active_turn_start,
             delegated_by: state.info.delegated_by.clone(),
@@ -105,7 +107,9 @@ impl RequestHistory {
     }
     pub(super) fn usage_anchor(&self, current_model: &str) -> Option<engine::UsageAnchor> {
         let len = self.view().len();
-        self.view()
+        // Retained responses may have measured the prefix the summary replaced.
+        // Only a response produced after this marker can calibrate this prompt.
+        self.raw[self.usage_from..]
             .iter()
             .rev()
             .enumerate()
@@ -135,7 +139,11 @@ impl RequestHistory {
     pub(super) fn matches(&self, state: &SessionState) -> bool {
         self.revision == state.history_position
             && Arc::ptr_eq(&self.raw, &state.history)
-            && self.previous_coverage == state.projection.as_ref().map_or(0, |p| p.covered_items)
+            && self.previous_coverage
+                == state
+                    .projection
+                    .as_ref()
+                    .map_or(0, |p| p.marker.covered_items)
     }
     async fn project(
         &self,

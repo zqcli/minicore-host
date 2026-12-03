@@ -227,7 +227,7 @@ impl<'a> ModelDriver<'a> {
                             observer(ModelCallEvent::RetryWaiting(ModelRetryProgress {
                                 attempt: attempt + 2,
                                 max_attempts: self.retry_policy.max_attempts,
-                                error: failure.error.clone(),
+                                error: failure.error.as_ref().clone(),
                                 retry_at: SystemTime::now() + delay,
                                 retry_deadline,
                             }));
@@ -237,7 +237,7 @@ impl<'a> ModelDriver<'a> {
                                 deadline.tokio(),
                                 deadline.source(),
                                 retry_deadline,
-                                failure.error,
+                                *failure.error,
                             )
                             .await;
                             *retry_wait_elapsed += wait_started.elapsed();

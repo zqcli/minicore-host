@@ -332,6 +332,8 @@ async fn custom_ca_proxies_no_proxy_and_headers_work_across_sse_and_wss() {
                     return;
                 };
                 let mut captured = BTreeMap::new();
+                // The WebSocket handshake API fixes the callback error type.
+                #[allow(clippy::result_large_err)]
                 let Ok(mut ws) = accept_hdr_async(tls, |req: &WsRequest, resp: WsResponse| {
                     for (k, v) in req.headers() {
                         if let Ok(s) = v.to_str() {

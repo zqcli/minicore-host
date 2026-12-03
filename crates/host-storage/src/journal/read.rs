@@ -4,8 +4,8 @@ use super::{
     validation::{Validation, Validator, invalid, validate_envelope},
 };
 use crate::{
-    CompactionProjection, FilePosition, HISTORY_SCHEMA_VERSION, HistoryEntry, HistoryProblem,
-    HistoryRecord, SessionStore, StorageError, file_handle::FileHandle, strict_json,
+    FilePosition, HISTORY_SCHEMA_VERSION, HistoryProblem, HistoryRecord, SessionStore,
+    StorageError, file_handle::FileHandle, strict_json,
 };
 use minicore_host_protocol::SessionId;
 use minicore_host_runtime::history::HistoryItem;
@@ -23,47 +23,6 @@ impl LoadedHistory {
             .iter()
             .filter_map(|record| record.entry.runtime_item())
             .collect()
-    }
-
-    pub fn compaction_projection(&self) -> Option<CompactionProjection> {
-        let tree = crate::HistoryTree::from_records(&self.records).ok()?;
-        tree.route()
-            .iter()
-            .rev()
-            .find_map(|&index| projection(&self.records[index].entry))
-    }
-
-    pub fn model_history(&self) -> Result<Vec<HistoryItem>, HistoryProblem> {
-        let tree = crate::HistoryTree::from_records(&self.records)?;
-        let raw = tree
-            .route()
-            .iter()
-            .filter_map(|&index| self.records[index].entry.runtime_item())
-            .collect::<Vec<_>>();
-        match tree
-            .route()
-            .iter()
-            .rev()
-            .find_map(|&index| projection(&self.records[index].entry))
-        {
-            Some(projection) => projection.project(&raw),
-            None => Ok(raw),
-        }
-    }
-}
-
-fn projection(entry: &HistoryEntry) -> Option<CompactionProjection> {
-    match entry {
-        HistoryEntry::Compaction {
-            source_position,
-            covered_items,
-            summary,
-        } => Some(CompactionProjection::new(
-            *source_position,
-            *covered_items,
-            summary.clone(),
-        )),
-        _ => None,
     }
 }
 

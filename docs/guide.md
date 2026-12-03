@@ -1,7 +1,7 @@
 # Host Configuration & Tool Approval Guide
 
 > - **Purpose**: Operator and user reference for the Host JSON configuration directory, `default_model` fallback, instruction layers, explicit reload, and built-in tool approval.
-> - **Baseline**: `0.14.12` · **Updated**: `2026-12-03`
+> - **Baseline**: `0.15.3` · **Updated**: `2026-12-03`
 > - **Update when**: Changing `host.json`/`agents/*.json`/`roles/*.json` schemas, CLI startup flags, fallback rules, or tool approval policies. Keep protocol semantics in `SPEC.md`.
 
 ## Table of Contents
@@ -26,7 +26,7 @@ separate data root.
 
 | Path | Meaning | Reader and owner |
 | --- | --- | --- |
-| `host.json` | Host name, shared instructions, providers, models, `default_model`, tools, workspace roots, network and logging | Shared `host-config` loader; Host applies values |
+| `host.json` | Host name, shared instructions, providers, models, `default_model`, team limit, tools, workspace roots, network and logging | Shared `host-config` loader; Host applies values |
 | `agents/*.json` | One declared Agent per file | Loader resolves references; Host and Agent owners apply values |
 | `roles/*.json` | One reusable Role per file | Loader expands the selected Role into each native Agent configuration |
 | `tui.json` | TUI editor, display and terminal preferences | TUI reads, parses and saves locally |
@@ -83,6 +83,7 @@ one provider while keeping unique MiniCore selection `name` aliases:
 {
   "name": "Local Host",
   "default_model": "provider/chat",
+  "max_active_team_members": 12,
   "providers": {
     "gateway": {
       "baseurl": "https://gateway.example.invalid/v1",
@@ -118,6 +119,7 @@ one provider while keeping unique MiniCore selection `name` aliases:
 | Field | Use |
 | --- | --- |
 | `default_model` | Optional fallback model alias; must match a `models[].name` entry. |
+| `max_active_team_members` | Positive cap per root delegation scope (default `12`), shared by the root and authorized Leads. Pending admissions and active members count, excluding the root; ordinary messages and settled retained Sessions do not. New admissions use the currently published value, and lower limits do not evict members or invalidate existing reservations. |
 | `default_network` | Optional Host-wide default outbound network name (`"direct"` or a key in `network`); defaults to `"direct"`. |
 | `providers.<key>.baseurl` | Upstream API root including prefixes like `/v1` (no method suffix). HTTPS, or HTTP on numeric loopback only. |
 | `providers.<key>.api` | `chat_completions` or `responses`. Host appends `/chat/completions` or `/responses`. |
@@ -303,7 +305,7 @@ Prompt assembly builds System messages in order:
      (`agent` selector = file `key` or dynamic `agent_id`, plus `role`,
      `description`, `default_model`, `tools`, `self`).
    - Delegated subagents receive Turn-frozen `delegation` identity (`self`,
-     `parent`, `allow_delegation`, optional `max_children`) plus
+     `parent`, `allow_delegation`) plus
      `prompts.subagent` (omitted if configured to an empty `.md` file);
      sub-leaders (`allow_delegation: true`) also receive `available_models` and
      `available_agents`.

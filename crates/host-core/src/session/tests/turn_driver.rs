@@ -72,7 +72,15 @@ async fn upstream_reason_and_source_survive_turn_result_state_and_saved_terminal
     assert_eq!(result.info.persistence, PersistenceState::Persisted);
     // Any model error retries 3 times (4 total attempts), then stops without failure-pausing.
     assert_eq!(model.calls.load(Ordering::SeqCst), 4);
-    assert!(!fixture.session.state.lock().unwrap().failure_paused);
+    assert!(
+        fixture
+            .session
+            .snapshot(&fixture.connection.caller())
+            .unwrap()
+            .data
+            .pause_reasons
+            .is_empty()
+    );
 }
 
 struct GatedPrompt {
@@ -180,11 +188,23 @@ fn input(fixture: &Fixture, mode: MessageMode) -> MessageId {
 }
 
 #[tokio::test]
-async fn steering_during_preparation_rebuilds_request_with_distinct_identity_and_same_deadline() {
+async fn steering_during_preparation_preserves_duplicate_ids_order_and_deadline() {
     let (fixture, model, prompt) = fixture();
     let first = input(&fixture, MessageMode::FollowUp);
     entered(&prompt).await;
     let second = input(&fixture, MessageMode::Steer);
+    fixture
+        .session
+        .send(
+            &fixture.connection.caller(),
+            MessageInput {
+                message_id: second.clone(),
+                mode: MessageMode::Steer,
+                text: "same text".into(),
+                in_reply_to: None,
+            },
+        )
+        .unwrap();
     prompt.release.add_permits(1);
     until(&fixture, |state| state.completed.len() == 1).await;
     let boundaries = prompt.boundaries.lock().unwrap();
@@ -200,9 +220,10 @@ async fn steering_during_preparation_rebuilds_request_with_distinct_identity_and
             _ => None,
         })
         .collect::<Vec<_>>();
-    assert_eq!(messages.len(), 2);
+    assert_eq!(messages.len(), 3);
     assert!(messages[0].contains(first.as_str()));
     assert!(messages[1].contains(second.as_str()));
+    assert!(messages[2].contains(second.as_str()));
     assert!(
         messages
             .iter()
@@ -216,7 +237,7 @@ async fn steering_during_preparation_rebuilds_request_with_distinct_identity_and
             _ => None,
         })
         .collect::<Vec<_>>();
-    assert_eq!(ids, vec![&first, &second]);
+    assert_eq!(ids, vec![&first, &second, &second]);
 }
 
 #[tokio::test]

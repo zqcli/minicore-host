@@ -1,7 +1,7 @@
 # Development, Testing & Release Guide
 
 > - **Purpose**: Team engineering standards, quality gates, testing rules, native CI setup, and paired Host-TUI release packaging workflow.
-> - **Baseline**: `0.14.12` · **Updated**: `2026-12-03`
+> - **Baseline**: `0.15.3` · **Updated**: `2026-12-03`
 > - **Update when**: Team workflow conventions, CI gates, test environment caveats, or release/packaging steps change.
 
 ## Table of Contents
@@ -52,7 +52,8 @@ stay predictable across sessions and repositories:
 
 ## Quality gates & testing rules
 
-Rust `1.90.0` is pinned in `rust-toolchain.toml`. Run the full local gate:
+Rust stable is selected in `rust-toolchain.toml`. Run `rustup update stable`
+to update an existing installation, then run the full local gate:
 
 ```sh
 ./scripts/check.sh
@@ -88,14 +89,19 @@ RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked
 ## Native CI & platform prerequisites
 
 The [CI workflow](../.github/workflows/ci.yml) runs on branch pushes, `v*` tag
-pushes, pull requests and manual dispatch using the pinned toolchain and
+pushes, pull requests and manual dispatch. It resolves Rust stable once per
+workflow. Quality, native tests and packaging use that exact release with the
 committed `Cargo.lock`:
 
 - **Quality job (`ubuntu-24.04`)**: runs full `scripts/check.sh` with full Git
   history (`fetch-depth: 0`) for committed whitespace checks.
-- **Native test matrix**: `ubuntu-24.04`, `macos-15` (ARM64), `macos-15-intel`
-  (x64), and `windows-2025` (x64, including standard non-admin user storage and
-  Host process contract checks).
+- **Other native test jobs**: `macos-15` (ARM64), `macos-15-intel` (x64), and
+  `windows-2025` (x64). Windows also runs storage and Host process contracts as
+  a standard non-admin user, reusing the workspace test executables.
+- **Minimum Rust**: a separate, compile-only Linux job checks the workspace
+  and test targets on Rust `1.90.0`, matching the declared `rust-version`.
+- **Packaging**: all four native packages depend on the quality, platform
+  test, and minimum-compiler checks.
 - **CI resource control**: CI disables incremental compilation and debug symbols
   in dev/test profiles to keep disk and linker memory bounded on clean runners.
 

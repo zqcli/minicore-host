@@ -1,8 +1,8 @@
 > - **Purpose**: Normative backend, object-ownership, execution, and protocol specification (single source of truth for Host semantics).
-> - **Baseline**: `0.15.0` (design `v4.11.19`) · **Updated**: `2026-12-03`
+> - **Baseline**: `0.15.3` (design `v4.11.21`) · **Updated**: `2026-12-03`
 > - **Update when**: Changing any protocol schema, ownership boundary, Turn/delegation/tree rule, persistence semantics, or acceptance invariant. Keep operational config details in `docs/guide.md`.
 
-**设计基线：v4.11.19｜2026-12-03。** Host 管理自身与直属对象，其他 Host 的连接与调用归工具。对象按直接归属标识，会话内操作复用已有 Session 调用上下文；普通消息正文仅为 text。异步委派采用 DSH 模式：启动工具返回受理事实后结束，子 Session 独立执行，最终结果作为新消息通知原直接父方。主会话与委派子会话遵循统一的权威运行生命周期状态 `SessionStatus`（`idle`／`running`／`waiting_input`／`paused`／`compacting`／`blocked`／`closing`／`closed`）与正交的 `last_outcome`（`completed`／`failed`／`cancelled`）：每轮 Turn 结束后会话回到 `idle` 并保留完整上下文，随时可接受后续消息；仅显式关闭（`closed`）或内存 LRU 回收（`released`）后不可再投递。SessionController 通过可复用的 `InputLanes` 抽象分别持有独立的 User 队列（`next_step` / `next_turn`）与 Agent 队列（`agent_next_step` / `agent_next_turn`），由既有任务唯一驱动完整 Turn，并保持人工优先消费顺序；同 workspace 的内部 Runtime 提供模型调用和工具执行原语。`MessageSource::Agent` 由 Host 权威补齐 `member`、`agent_name`、`role`、`relation` 与 `message_kind`，Agent 来源的 `Input context` 额外附带 `mode` 与 `received_at`。`AgentSummary` 与 `SessionSummary` 暴露 `role`、`status`、`last_outcome` 与双通道排队计数。模型响应结束、Turn 结束和子执行结束分别表达。核心流程保留明确的状态、交接与竞争边界；辅助接口首版提供实际对接所需的基本功能。回执、事件、状态、读取、持久记录、执行交接、配置、错误与交互共用已有身份和类型定义，各自表达对应事实。
+**设计基线：v4.11.21｜2026-12-03。** Host 管理自身与直属对象，其他 Host 的连接与调用归工具。对象按直接归属标识，会话内操作复用已有 Session 调用上下文；普通消息正文仅为 text。异步委派采用 DSH 模式：启动工具返回受理事实后结束，子 Session 独立执行，最终结果作为新消息通知原直接父方。主会话与委派子会话遵循统一的权威运行生命周期状态 `SessionStatus`（`idle`／`running`／`waiting_input`／`paused`／`compacting`／`blocked`／`closing`／`closed`）与正交的 `last_outcome`（`completed`／`failed`／`cancelled`）：每轮 Turn 结束后会话回到 `idle` 并保留完整上下文，随时可接受后续消息；仅显式关闭（`closed`）或内存 LRU 回收（`released`）后不可再投递。SessionController 通过可复用的 `InputLanes` 抽象分别持有独立的 User 队列（`next_step` / `next_turn`）与 Agent 队列（`agent_next_step` / `agent_next_turn`），由既有任务唯一驱动完整 Turn，并保持人工优先消费顺序；同 workspace 的内部 Runtime 提供模型调用和工具执行原语。`MessageSource::Agent` 由 Host 权威补齐 `member`、`agent_name`、`role`、`relation` 与 `message_kind`，Agent 来源的 `Input context` 额外附带 `mode` 与 `received_at`。`AgentSummary` 与 `SessionSummary` 暴露 `role`、`status`、`last_outcome` 与双通道排队计数。模型响应结束、Turn 结束和子执行结束分别表达。核心流程保留明确的状态、交接与竞争边界；辅助接口首版提供实际对接所需的基本功能。回执、事件、状态、读取、持久记录、执行交接、配置、错误与交互共用已有身份和类型定义，各自表达对应事实。
 
 阅读主线：先确定对象和直接所有者，再看创建、输入、执行、工具结果交接与关闭，最后核对接口、观察、错误和验收。每类规则在对应章节集中定义，接口目录只维护一份；验收章节保留用于验证这些规则的场景。
 
@@ -53,9 +53,9 @@ Host 管 Agent，Agent 管自己的 Session，Agent 内部的 SessionController 
 
 ### C. 多 Agent 协作与提示词契约
 
-9. **平等同构委派，薄封装通用能力。** 内部按直接归属分工，对外按使用意图组合标准能力：`agent` 工具薄封装创建、配置更新、投递、查询、等待、观察与控制，一次 `create` 可带首条文本消息；工具适配层的运行期委派范围复用 Session／Message／ToolCall 引用，不新增公开 Task 实体、Host 子任务调度表或专属传输协议。所有委派节点平等同构，仅由直接委派边定义协作关系（默认最大委派深度 2 防无限递归）；协作域内统一采用父指定的会话内唯一 `member` 与稳定 `ID` 寻址，支持 `parent`／`children`／`member` 正交单发、群发与互发。
+9. **平等同构委派，薄封装通用能力。** 内部按直接归属分工，对外按使用意图组合标准能力：`agent` 工具薄封装创建、配置更新、投递、查询、等待、观察与控制，一次 `create` 可带首条文本消息；工具适配层的运行期委派范围复用 Session／Message／ToolCall 引用，不新增公开 Task 实体、Host 子任务调度表或专属传输协议。所有委派节点平等同构，仅由直接委派边定义协作关系；活动成员须由根方明确授予直属派发权限，不得向下转授；协作域内统一采用父指定的会话内唯一 `member` 与稳定 `ID` 寻址，支持 `parent`／`children`／`member` 正交单发、群发与互发。
 
-10. **提示词前缀缓存友好，职责正交分层。** System prompt 前缀须跨轮保持稳定以命中 KV 缓存：动态运行时状态（如变化的团队成员与状态）不得反复注入系统提示词，统一通过按需只读工具（`inspect`）获取。`Role`（与模型无关的角色定义）与 `Agent`（面向具体模型能力差异的指令）提示词正交拼接、互不覆盖；子代理按职责瘦身（不注入工作区 `AGENTS.md`）。协作礼仪与汇报约束靠提示词引导，身份、执行与生命周期由实际所有者落实，不在内核硬编码拦截。
+10. **提示词前缀缓存友好，职责正交分层。** System prompt 前缀须跨轮保持稳定以命中 KV 缓存：动态运行时状态（如变化的团队成员与状态）通过按需只读工具（`agent inspect`）获取，不写入系统提示词。若每 Step 都更新系统前缀中的状态，上游可复用的 Token 前缀可能在变化处截断，增加重复计算。`Role`（与模型无关的角色定义）与 `Agent`（面向具体模型能力差异的指令）提示词正交拼接、互不覆盖；子代理按职责瘦身（不注入工作区 `AGENTS.md`）。协作礼仪与汇报约束靠提示词引导，身份、执行与生命周期由实际所有者落实，不在内核硬编码拦截。
 
 11. **临时执行传出结果，观察不参与结算。** `memory` 子方不保存自身 JSONL，Host 不代存结果正文；启动 ToolResult 只记录启动事实，最终结果由委派范围整理为新文本消息按实际接收顺序通知主方，不补写旧 ToolResult，必要数据交出后子方不等待主方落盘、模型阅读或 UI 确认。共享事件设施分发真实状态与流式输出，父模型不逐片接收子流正文；订阅、展示与断线均不决定业务结算或回收，读取只指向实际仍存在的数据。
 
@@ -63,7 +63,7 @@ Host 管 Agent，Agent 管自己的 Session，Agent 内部的 SessionController 
 
 12. **扁平归属存储，持久与诊断解耦，不恢复运行现场。** Host 根目录保持扁平布局（`host.json`、`agents/<AgentId>.json`、`sessions/<SessionId>/`），业务归属以记录为准，单运行实例独占数据目录；停止、关闭与回收不隐式删除 `persistent` 历史，显式删除逐层执行且不扩大到他人结果或工作区产物。`persistent` 历史按实际消费与产生顺序在里程碑（完整模型响应、普通工具批次结束、Turn 收尾）追加并完成同步后才声明 `persisted`，不逐 token 同步。重启沿用稳定身份、更新运行编号并读取通过校验的 JSONL，不重建旧 Turn、运行态队列、工具、交互、委派范围或未完成通知。日志统一结构、只存安全诊断元信息，不保存正文且故障不阻断业务或 `memory` 回收。
 
-13. **不设业务资源配额，仅保留防泄漏回收与安全护栏。** 不设执行名额、模型或工具调用额度、速率限流及消息／历史／正文／连接的字节或保留时长预算，不做容量预留或容量准入以阻断正常执行。仅允许对**已结束的瞬态内存残留**做有界防泄漏回收（如已完成 `memory` 子会话的全局 64 条 LRU 淘汰，绝不影响运行中任务），以及防失控安全护栏（如默认委派深度 2 与 `agent` 工具显式授予成员的直属子委派上限）。
+13. **不设业务资源配额，仅保留防泄漏回收与安全护栏。** 不设执行名额、模型或工具调用额度、速率限流及消息／历史／正文／连接的字节或保留时长预算，不做容量预留或容量准入以阻断正常执行。仅允许对**已结束的瞬态内存残留**做有界防泄漏回收（如已完成 `memory` 子会话的全局 64 条 LRU 淘汰，绝不影响运行中任务），以及防失控安全护栏（如每个委派范围共用的活跃成员上限，仅在启动新委派时预留）。
 
 14. **配置按确定边界生效，运行期覆盖不写盘。** Agent 默认值只影响新建 Session（支持缺失模型回退与切换模型时应用目标 `default_reasoning`），已有 Session 显式更新，当前 Turn 保持配置与资源绑定；配置保持最小合理默认值，部分更新、显式清空与数组整体替换经整次校验和配置版本确认后提交，Host 实际变更含需重启项时整次不应用，密钥按成功发布边界生效。运行期动态覆盖（如 `remote` 监听地址覆盖、按 Provider 粒度的 `network.select`）即时生效且不改写磁盘配置。
 
@@ -85,6 +85,7 @@ Host 管 Agent，Agent 管自己的 Session，Agent 内部的 SessionController 
 | Turn | Session 管理并完整驱动的一轮执行；按本轮固定绑定串行推进模型请求和工具批次，持有本轮未完成 ToolCalls | id、session_id、本轮输入、配置与资源绑定、工具执行及结果 |
 | ToolCall | 一次标准工具调用，执行与收尾归所属 Turn；启动子代理的调用只负责启动并返回 | id、turn_id、工具名、参数、状态、输出与结果；启动回执可引用子 Session 和任务 MessageId |
 | SessionRunner | 当前驱动 Session 的驻留对象；卸载后必要的会话数据仍由 SessionController 管理 | id（LoadId）、session_id、执行任务、取消信号与瞬时资源 |
+| HostConfig.max_active_team_members | 每个根委派范围的活跃委派上限，含准备中的名额、不含根 Session；正整数，默认 12。新派发读取当前已成功发布的值，已预留或在途委派继续，不驱逐已有成员 |
 | Role | 职责与工作方式的配置值，无运行生命周期 | name、description、instructions |
 | Message 与 Input | Message 表示投递内容；Input 是 Session 已接收的队列条目 | MessageId、可信来源、目标、text、所属队列与队内顺序；Input 保留 session_id，对外沿用 MessageId |
 
@@ -148,7 +149,7 @@ Role 不承载模型、工具、工作目录、Host 地址、运行历史或权�
 
 普通模型请求依次组装 `HostConfig.prompts.host`、当前 Turn 已绑定的 Session `role.instructions` 与 `Session instructions`（两者均非空时以 `\n\n` 接续合并为同一条 System 消息，不互相覆盖）、Workspace 目录上下文（仅顶层非委派会话自动附带工作区根目录有界 `AGENTS.md`，上限 32 KiB 并拒绝越界符号链接；委派子会话只注入目录路径）、静态协作上下文与 `HostConfig.prompts.effective_subagent()`（仅启用 `agent` 工具的委派子会话注入，空文件视为显式禁用）、历史和本次允许取入的输入。前三层均可省略或为空字符串，空层不产生占位消息，也不建立新的权限等级。指令不反复写入历史；用户任务、同伴消息和工具结果保留各自来源、关联及顺序，临时分工作为任务输入。通过 `agent(create)` 传入 `settings.instructions` 时，在目标 Agent 原有 `instructions` 之后以 `\n\n` 接续追加而不覆盖；`Role.name` 与 `Role.description` 用于 `available_agents` 能力说明，不拼入指令正文；工具声明仍由 tools 字段传递。上下文压缩使用 `HostConfig.prompts.effective_compaction()` 与 `effective_compaction_continuation()`。提供方适配只改变编码形式。
 
-普通请求实际选择内置 agent 工具时，在上述指令和 Workspace 之后、历史之前加入当前执行与协作上下文：顶层非委派会话包含 `host_id`、`agent_id`、`session_id`、`available_models` 与 `available_agents`（以 `agent` 为唯一模板选择器，文件声明 Agent 为 `key`、动态 Agent 为 `agent_id`，不按 UI 显示名匹配）；普通委派子会话（`allow_delegation:false`）不注入 `available_models` / `available_agents`，仅在每步模型请求前实时注入 `delegation`（`self`、`parent`、`allow_delegation` 及动态刷新的活跃 `team` 名单）与精简子代理协作/终态交接协议；获授二级委派权限的子会话（`allow_delegation:true`）同时注入实时 `delegation` 与 `available_models` / `available_agents`。这些均是后端生成的只读定位事实，不写入历史，不创建新的授权层；未选择内置 agent 的请求和仅做摘要的压缩请求不添加此块。
+普通请求实际选择内置 agent 工具时，在上述指令和 Workspace 之后、历史之前加入当前执行与协作上下文：顶层非委派会话包含 `host_id`、`agent_id`、`session_id`、`available_models` 与 `available_agents`（以 `agent` 为唯一模板选择器，文件声明 Agent 为 `key`、动态 Agent 为 `agent_id`，不按 UI 显示名匹配）；普通委派子会话（`allow_delegation:false`）不注入 `available_models` / `available_agents`，仅注入 `delegation`（`self`、`parent`、`allow_delegation`）与精简子代理协作/终态交接协议；获授直属派发权限的子会话（`allow_delegation:true`）还包含 `available_models` / `available_agents`。协作上下文在当前 Turn 首次准备模型请求时生成，同一 Turn 的后续 Step 原样复用；实时成员和状态由 `agent inspect`（`target.kind=team`）按需获取。这些均是后端生成的只读定位事实，不写入历史，不创建新的授权层；未选择内置 agent 的请求和仅做摘要的压缩请求不添加此块。
 
 mode 只规定数据是否持久化，不等同于“Turn 结束即销毁”。SessionRecord.parent 仅保留创建来源或历史关联，不承担恢复执行的作用。活动委派关联由工具适配层的根协作范围持有，包含原直接父 Session、实际子执行、任务消息和发起调用的引用；启动 ToolCall 返回后该关联可以继续存在，重启不从 parent 或历史重建它。
 
@@ -1207,13 +1208,13 @@ Host 运行环境的装配代码登记可用工具模块，复用同一声明供
 | update，resource=agent | target:AgentRef、changes | changes 允许 name 及下述业务配置字段；不接受 mode、归属或默认 Session 指针 |
 | update，resource=session | target:SessionRef、changes | changes 允许 title 及下述业务配置字段；不接受 mode、归属或 Agent 默认值修改 |
 
-省略 resource 的 create 必须携带有效首条 text 与当前会话协作域活跃期唯一的短句柄 `member`（`^[A-Za-z0-9][A-Za-z0-9._-]{0,59}$`），不把缺少任务的简写解释为空对象创建；可通过 `agent` 模板选择器（文件 `key` 或 20 位 `AgentId`）指定目标 Agent。`member` 同时写入 `DelegationAssociation.name` 与子会话标题；不同主会话的协作域完全隔离，允许使用相同的 `member`，同一主会话内前序 `member` 结算后也可复用。`send` 与 `inspect` 均对称支持协作域目标 `kind=parent`（向上单发/单查）、`kind=member`（按 `member` 单发/单查与同伴互发/互查）；`send` 另有 `kind=children`（父方对活跃直属子成员群发广播）与显式 `session` 目标；`inspect` 的协作域群查统一使用 `kind=team`（按需查询完整实时协作域花名册、成员运行态与待处理队列，而 `[System 4]` 保持 Turn 内静态不变以保护上游 Prefix Prompt Cache），并保留 `agent`／`session`／`turn`／`toolcall` 精确 ID 目标。`wait` 支持 `members` 列表（以及 `targets` 与 `mode:all`），`control` 的 `cancel_turn`/`cancel_session`/`close_session` 同时支持 `{member}` 与 `{agent_id,session_id}`。启动新委派时可用的顶层参数 allow_delegation、max_children 见下文。
+省略 resource 的 create 必须携带有效首条 text 与当前会话协作域活跃期唯一的短句柄 `member`（`^[A-Za-z0-9][A-Za-z0-9._-]{0,59}$`），不把缺少任务的简写解释为空对象创建；可通过 `agent` 模板选择器（文件 `key` 或 20 位 `AgentId`）指定目标 Agent。`member` 同时写入 `DelegationAssociation.name` 与子会话标题；不同主会话的协作域完全隔离，允许使用相同的 `member`，同一主会话内前序 `member` 结算后也可复用。`send` 与 `inspect` 均对称支持协作域目标 `kind=parent`（向上单发/单查）、`kind=member`（按 `member` 单发/单查与同伴互发/互查）；`send` 另有 `kind=children`（父方对活跃直属子成员群发广播）与显式 `session` 目标；`inspect` 的协作域群查统一使用 `kind=team`（按需查询完整实时协作域花名册、成员运行态与待处理队列，而 `[System 4]` 保持 Turn 内静态不变以保护上游 Prefix Prompt Cache），并保留 `agent`／`session`／`turn`／`toolcall` 精确 ID 目标。`wait` 支持 `members` 列表（以及 `targets` 与 `mode:all`），`control` 的 `cancel_turn`/`cancel_session`/`close_session` 同时支持 `{member}` 与 `{agent_id,session_id}`。启动新委派时可用的顶层参数 `allow_delegation` 见下文。
 
 settings 是创建时的配置输入；changes 是更新时的明确字段赋值，两者复用相同业务字段的值类型。配置字段包括 role、model、reasoning、web_search、tools、workspace、execution：role 复用完整 Role，model 等复用当前资源引用与参数类型，web_search 可取 `live`/`cached`/`off`（委派省略时若目标模型所属提供商协议支持托管联网则继承调用方配置，否则自动省略继承项），execution 仅开放现有执行和压缩配置中允许修改的字段（含 approval、model_timeout_ms、tool_timeout_ms、model_retry_attempts、model_retry_base_delay_ms、compaction），不接受任意内部配置。Agent 分支将 role 放入 AgentConfig.role，其余配置放入 session_defaults；Session 分支映射为本 Session 的创建覆盖或有效配置更新。name／title 是元数据，分别由所属对象处理。
 
 | inspect.target.kind | 定位字段 | 对应读取 |
 | --- | --- | --- |
-| team | 无 | 当前协作域活跃与已结算成员实时花名册 |
+| team | 无 | 当前协作域活跃与已结算成员花名册及 `delegation_capacity: {used,limit}` |
 | parent | 无 | 直接父 Session 状态与按需配置／正文 |
 | member | member | 指定协作域成员状态与按需配置／正文（临时回收后回退到已结算摘要） |
 | agent | host_id、agent_id | agent.get 与必要 Session 摘要 |
@@ -1246,17 +1247,17 @@ update.changes 至少包含一个允许修改的业务字段或元数据。省�
 
 更新 Agent 的 Role／SessionDefaults 只影响之后认领创建的新 Session，已经存在的默认 Session 同样保持原值。修改已有 Session 必须明确以 resource=session 调用 update，从下一 Turn 生效；当前 Turn 的后续模型请求、工具、重试和压缩保持原绑定。名称／标题按元数据规则处理。默认收件入口继续使用 agent.set_default_session，不混入 changes，也不新增 Host 公共方法。
 
-## 新委派的权限与直属子委派上限
+## 新委派的权限与团队上限
 
 不处于活动成员关系的 Session 可作为根方启动新委派；活动成员默认不能启动，包括带 text 的 create（新 Agent 或 Session）和首次 send(delegate:true) 纳入已有 Session。资格按当前关系判断，不看历史 delegated_by，不设固定深度门槛。显式创建空对象和普通消息不受这项限制。
 
-根方可在带 text 的 create，或首次 send(delegate:true) 纳入 Session 时，以 allow_delegation:true 授权收件方派发直属子任务。allow_delegation 省略或 false 均不授权；仅 true 可搭配正整数 max_children，省略 max_children 时默认 2。两字段均不接受 null，只用于启动新委派，在普通 send、空对象创建或对已有委派的追加中均须省略。活动成员不能向下转授，因此获授权 Lead 创建或纳入的子成员不能继续派发。
+根方可在带 text 的 create，或首次 send(delegate:true) 纳入 Session 时，以 allow_delegation:true 授权收件方派发直属子任务。allow_delegation 省略或 false 均不授权，不接受 null，只用于启动新委派，在普通 send、空对象创建或对已有委派的追加中均须省略。活动成员不能向下转授，因此获授权 Lead 创建或纳入的子成员不能继续派发。
 
-授权只属于当前委派，不写入 Agent、Role 或 Session 配置，不继承、不跨委派沿用。max_children 限制该成员同时占用的直属子委派：带 text 的 create 与首次 send(delegate:true) 共用上限，从启动认领到子委派收尾并释放期间计入，启动失败清理后归还。达到上限时明确拒绝新的派发，不排队；普通消息和仅追加输入的调用不多占名额。根方不受这个成员上限影响，运行、通知与关闭仍按原契约处理。
+授权只属于当前委派，不写入 Agent、Role 或 Session 配置，不继承、不跨委派沿用。根方与所有获授权成员共用本协作范围的 `max_active_team_members`，没有直属额度。带 text 的 create、首次 send(delegate:true) 与原直接父方重新派发已结算成员，统一先核对权限并预留名额，再创建对象或纳入 Session；预留在登记时转为活跃成员，启动失败、取消未受理的派发或完成交接并注销后归还。普通消息、同一委派追加、已结算的保留 Session 或回执不占名额。满额直接拒绝新派发，既不排队也不先创建对象；下调上限不影响正在准备或运行的成员。
 
 ## 已有 Session 的首次委派
 
-显式指定 resource 的 create 不带 text 时只创建空对象。普通 send 只承诺消息投递；向本次已有委派追加输入时保留原直接父方、范围和通知责任，delegate:false 不撤销已有关系。要把普通或空 Session 首次纳入本次委派，明确使用 delegate:true，且 target 必须是 kind=session 的实际 Session，不能使用 agent_default 猜测接收方。
+显式指定 resource 的 create 不带 text 时只创建空对象。普通 send 只承诺消息投递；向本次已有委派追加输入时保留原直接父方、范围和通知责任，delegate:false 不撤销已有关系。对已结算但仍打开的成员，普通 `send(member)` 若来自原直接父方，则沿用同一 Session 续接新任务并向该父方交接结果；队友发送则仅为普通消息，不新建委派、不改父方、不自动交接。已进入另一协作范围的 Session 不可按旧成员回执投递。要把普通或空 Session 首次纳入本次委派，明确使用 delegate:true，且 target 必须是 kind=session 的实际 Session，不能使用 agent_default 猜测接收方。
 
 delegate:true 首次纳入 Session 时先核对委派权限，由工具完成范围登记与必要结果接收，再调用标准 message.send；准备失败不得先投递任务。与本次已有委派一致时沿原关系追加，不重复建立通知责任；已有其他父方或范围关系时不得覆盖。此标记不改变 SessionRecord.parent 的创建来源含义，也不改变对象所有者。
 
@@ -1349,11 +1350,11 @@ inspect 默认返回当前 Session 的必要身份、当前状态、当前执行
 根方或有权且未达到上限的委派成员可用简写启动同 Agent 的临时并行工作，创建工具在受理后返回，不等待子任务完成；独立检查自身状态不需要搬运自己的 ID：
 
 ```javascript
-agent({ action: "create", text: "Review /repo/app 的本次改动" })
+agent({ action: "create", member: "review", text: "Review /repo/app 的本次改动" })
 agent({ action: "inspect" })
 ```
 
-根方需要 Lead 带队时可调用 `agent({action:"create", name:"lead", text:"协调两项复核", allow_delegation:true})`。Lead 默认可同时派发 2 个直属子任务；同组沟通仍用普通 send，不必为发消息开启委派。
+根方需要 Lead 带队时可调用 `agent({action:"create", member:"lead", text:"协调两项复核", allow_delegation:true})`。Lead 使用团队的剩余名额；同组沟通仍用普通 send，不必为发消息开启委派。
 
 下面示例在当前 Host 内参考 A1 的配置值，一次创建 memory Agent A2 与其默认 memory Session S2，并附带首条 review 文本。from_agent 是可选的配置来源（支持配置 key 或 AgentId），本例不复制 A1 的身份或历史；不提供来源时可直接通过 settings 自定义。启动调用不等待 review 结果，返回后主模型可继续工作或结束当前 Turn：
 
@@ -2791,10 +2792,10 @@ interface LoggingStatus {
 | 场景 | 必须观察到的事实 |
 | --- | --- |
 | 新 Agent 直接自定义，或显式／省略 from_agent 加覆盖 | 必需配置完整并校验后创建；复制仅限配置快照，不带身份、mode、历史或运行关系；无来源时以调用方 Agent 为来源并应用委派继承，来源后续变化不传播 |
-| create 仅提供 action 与 text | 在调用方 Agent 下创建 memory Session，继承当前设置，先准备委派再接受任务；启动调用不等待最终结果；省略或空白 text 时拒绝，显式 resource 的空对象创建保留 |
+| create 提供 action、member 与 text，不指定 resource | 在调用方 Agent 下创建 memory Session，继承当前设置，先准备委派再接受任务；启动调用不等待最终结果；省略或空白 text 时拒绝，显式 resource 的空对象创建保留 |
 | 未获授权的活动成员尝试带 text 的 create 或首次 send(delegate:true) | 拒绝新委派，不发送任务；显式空对象创建、普通消息与不含授权字段的既有关系追加仍可使用；仅有历史 delegated_by 不限制后续根方派发 |
-| 根方对新建或首次纳入的 Session 授权 | 仅 allow_delegation:true 启用，默认直属上限 2，可指定正整数；成员不能转授，既有关系不能追加授权，旧授权不随 Session 复用 |
-| 获授权成员混用带 text 的 create 和首次 send(delegate:true) | 新直属委派共用并发上限，启动中也计入；超额拒绝；委派收尾或启动失败释放名额，不额外计算沟通或已有委派的追加输入 |
+| 根方对新建或首次纳入的 Session 授权 | 仅 allow_delegation:true 启用；成员不能转授，不另分配直属名额，既有关系不能追加授权，旧授权不随 Session 复用 |
+| 根方和获授权成员混用带 text 的 create 和首次 send(delegate:true) | 共用团队上限，创建准备中也计入；满额不先创建对象；委派收尾或启动失败释放名额，不额外计算沟通或已有委派的追加输入 |
 | inspect 省略 target，或显式提供不完整 target | 省略时查询调用方当前 Session，默认不带配置与正文；显式无效目标仍拒绝，不自动补成当前 Session |
 | 模型工具 update 指向 Agent 或已有 Session | 分别调用 agent.update／session.update；Agent 默认值只影响新会话，已有默认 Session 不变；Session 下一 Turn 生效，当前绑定保持；版本冲突或校验失败不部分提交 |
 | 先创建空 Session，再 send(delegate:true) | 首次任务接受前完成委派登记与接收准备；普通 send 不自动承诺通知，已有委派追加不改父方或重复登记，其他范围关系不能覆盖 |

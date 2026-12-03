@@ -87,7 +87,14 @@ fn compaction_zero_write_continues_only_original_marker_and_confirms_once() {
     let loaded = session.read_history().unwrap();
     assert_eq!(loaded.records.len(), 3);
     assert_eq!(loaded.runtime_history().len(), 2);
-    assert_eq!(loaded.model_history().unwrap().len(), 2);
+    assert!(matches!(
+        &loaded.records[2].entry,
+        HistoryEntry::Compaction {
+            source_position: 2,
+            covered_items: 1,
+            summary,
+        } if summary.content.as_str() == "actual summary fixture"
+    ));
 }
 
 fn full_write_sync_failure(failure: TestFailure) {
@@ -97,7 +104,13 @@ fn full_write_sync_failure(failure: TestFailure) {
     let written = read_owned(&journal);
     assert!(written.starts_with(&prefix));
     let readable = decode_history(&written, session.id()).unwrap().0;
-    assert_eq!(readable.compaction_projection().unwrap().covered_items, 1);
+    assert!(matches!(
+        readable.records[2].entry,
+        HistoryEntry::Compaction {
+            covered_items: 1,
+            ..
+        }
+    ));
     assert_eq!(journal.positions().persisted, Some(2));
     assert_eq!(journal.pending_range(), Some(range));
     assert!(matches!(

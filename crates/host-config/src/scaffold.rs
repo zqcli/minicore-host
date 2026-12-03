@@ -1,7 +1,8 @@
 //! Initial examples are native configuration values and never contain secrets.
 use crate::{
-    LogOutput, LogSettings, ProviderApi, RemoteSettings, default_coding_role_prompt,
-    default_compaction_continuation_prompt, default_compaction_prompt, default_subagent_prompt,
+    DEFAULT_MAX_ACTIVE_TEAM_MEMBERS, LogOutput, LogSettings, ProviderApi, RemoteSettings,
+    default_coding_role_prompt, default_compaction_continuation_prompt, default_compaction_prompt,
+    default_subagent_prompt,
     directory::{AgentFile, HostFile, HostPromptsFile, RoleFile, file_error},
     invalid,
     provider_file::{ModelFile, ProviderFile},
@@ -85,6 +86,7 @@ pub fn create_config_directory(
             web_search: None,
         }],
         tools: tools.clone(),
+        max_active_team_members: DEFAULT_MAX_ACTIVE_TEAM_MEMBERS,
         workspace_roots: vec![workspace.clone()],
         network: BTreeMap::new(),
         remote: RemoteSettings::default(),

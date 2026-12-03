@@ -1,110 +1,14 @@
 //! Real temporary files, production owners and real Runtime. The model is an
 //! explicitly scripted in-process fixture, not a live provider or TUI test.
-use futures_util::stream;
+#[path = "support/persistent.rs"]
+mod model_fixture;
 use minicore_host_core::*;
 use minicore_host_protocol::*;
-use minicore_host_runtime::{
-    ExecutionConfig, ExecutionOptions,
-    model::{
-        Model, ModelCallContext, ModelDescriptor, ModelEvent, ModelFinishReason, ModelRequest,
-        ModelStartFuture, ModelStream, ReasoningPreference as RuntimeReasoning,
-    },
-    prompt::DefaultPromptProvider,
-    tools::ToolSet,
-};
 use minicore_host_storage::testing::read_history_bytes;
 use minicore_host_storage::*;
-use std::{
-    collections::BTreeSet,
-    sync::{Arc, Mutex},
-};
+use model_fixture::{config, input, resources, settings};
+use std::sync::Arc;
 
-struct ScriptedModel {
-    descriptor: ModelDescriptor,
-    seen: Arc<Mutex<Vec<ModelRequest>>>,
-}
-impl Model for ScriptedModel {
-    fn descriptor(&self) -> &ModelDescriptor {
-        &self.descriptor
-    }
-    fn start<'a>(&'a self, request: ModelRequest, _: ModelCallContext) -> ModelStartFuture<'a> {
-        self.seen.lock().unwrap().push(request);
-        Box::pin(async {
-            Ok(Box::pin(stream::iter([
-                Ok(ModelEvent::text_delta("fixture response")),
-                Ok(ModelEvent::Finish {
-                    reason: ModelFinishReason::Stop,
-                }),
-            ])) as ModelStream)
-        })
-    }
-}
-struct Resources {
-    model: Arc<dyn Model>,
-}
-impl ResourceResolver for Resources {
-    fn validate(&self, config: &SessionConfig) -> Result<(), Fault> {
-        if config.model.as_str() == "test/model" {
-            Ok(())
-        } else {
-            Err(Fault::new(
-                FaultKind::SessionResourceMissing,
-                "fixture model missing",
-            ))
-        }
-    }
-    fn resolve<'a>(&'a self, config: &'a SessionConfig) -> ResourceFuture<'a> {
-        Box::pin(async move {
-            self.validate(config)?;
-            Ok(BoundResources {
-                execution: ExecutionConfig::new(
-                    Arc::clone(&self.model),
-                    RuntimeReasoning::Auto,
-                    ToolSet::default(),
-                    None,
-                    Arc::new(DefaultPromptProvider::new(None)),
-                )
-                .unwrap(),
-                options: ExecutionOptions::default(),
-            })
-        })
-    }
-}
-fn resources() -> (Arc<dyn ResourceResolver>, Arc<Mutex<Vec<ModelRequest>>>) {
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let model = ScriptedModel {
-        descriptor: ModelDescriptor::new(
-            "test/model".parse().unwrap(),
-            128_000,
-            BTreeSet::from([RuntimeReasoning::Auto]),
-            true,
-        )
-        .unwrap(),
-        seen: Arc::clone(&seen),
-    };
-    (
-        Arc::new(Resources {
-            model: Arc::new(model),
-        }),
-        seen,
-    )
-}
-fn settings(name: &str) -> HostSettings {
-    HostSettings { name: name.into() }
-}
-fn config() -> AgentConfig {
-    let mut value = AgentConfig::default();
-    value.session_defaults.model = "test/model".parse().unwrap();
-    value
-}
-fn input(text: &str) -> MessageInput {
-    MessageInput {
-        message_id: MessageId::new().unwrap(),
-        mode: MessageMode::FollowUp,
-        text: text.into(),
-        in_reply_to: None,
-    }
-}
 async fn fixture() -> (tempfile::TempDir, Arc<Host>, ConnectionHandle) {
     let dir = tempfile::tempdir().unwrap();
     let (resources, _) = resources();

@@ -125,7 +125,7 @@ async fn all_valid_agent_branches_are_classified_from_the_dispatch_parser() {
             false,
         ),
         (
-            json!({"action":"send","target":{"kind":"session","agent_id":agent,"session_id":session},"text":"message","delegate":true,"allow_delegation":true,"max_children":1}),
+            json!({"action":"send","target":{"kind":"session","agent_id":agent,"session_id":session},"text":"message","delegate":true,"allow_delegation":true}),
             false,
         ),
         (
@@ -199,7 +199,7 @@ async fn malformed_agent_arguments_fail_before_policy_approval_or_execution() {
             incomplete_inspect.clone(),
             json!({"action":"wait","command":"unrecognized"}),
             json!({"action":"wait","timeout_ms":-1}),
-            json!({"action":"create","text":"delegate child","max_children":1}),
+            json!({"action":"create","member":"lead","text":"delegate child","allow_delegation":null}),
             json!({"action":"inspect","target":{"kind":"session","agent_id":"invalid","session_id":"invalid"}}),
         ] {
             assert!(matches!(

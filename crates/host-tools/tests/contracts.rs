@@ -86,9 +86,9 @@ fn valid_calls() -> Vec<Value> {
         json!({"action":"create","agent":"reviewer","member":"review-1","text":"review changes"}),
         json!({"action":"create","text":"review changes","member":"review","agent":id(),"mode":"persistent","settings":{"reasoning":"high"}}),
         json!({"action":"create","member":"lead","text":"coordinate work","allow_delegation":true}),
-        json!({"action":"create","resource":"agent","name":"lead","mode":"memory","text":"coordinate work","allow_delegation":true,"max_children":1}),
+        json!({"action":"create","resource":"agent","name":"lead","mode":"memory","text":"coordinate work","allow_delegation":true}),
         json!({"action":"create","resource":"agent","name":"Code Reviewer","member":"sec-review","from_agent":"reviewer","mode":"memory","text":"audit"}),
-        json!({"action":"send","target":{"kind":"session","agent_id":id(),"session_id":id()},"text":"lead","delegate":true,"member":"lead","allow_delegation":true,"max_children":6}),
+        json!({"action":"send","target":{"kind":"session","agent_id":id(),"session_id":id()},"text":"lead","delegate":true,"member":"lead","allow_delegation":true}),
         json!({"action":"send","target":{"kind":"session","agent_id":id(),"session_id":id()},"text":"work","delegate":true,"allow_delegation":false}),
         json!({"action":"inspect"}),
         json!({"action":"inspect","include_config":true,"include_output":true,"history_page":{"limit":2}}),
@@ -226,7 +226,6 @@ fn defaults_are_business_defaults_and_wait_has_no_implicit_timeout() {
     assert_eq!(send.mode, MessageMode::Steer);
     assert!(!send.delegate);
     assert!(send.allow_delegation.is_none());
-    assert!(send.max_children.is_none());
     let AgentAction::Wait(wait) = AgentAction::parse(json!({"action":"wait"})).unwrap() else {
         panic!()
     };
@@ -234,16 +233,16 @@ fn defaults_are_business_defaults_and_wait_has_no_implicit_timeout() {
 }
 
 #[test]
-fn grant_fields_require_a_new_delegation_request_with_a_positive_enabled_limit() {
+fn delegation_permission_is_startup_only_and_rejects_the_old_numeric_limit() {
     let delegated_send = json!({"action":"send","target":{"kind":"session","agent_id":id(),"session_id":id()},"text":"work","delegate":true});
-    for original in [json!({"action":"create","text":"work"}), delegated_send] {
+    for original in [
+        json!({"action":"create","member":"worker","text":"work"}),
+        json!({"action":"create","resource":"agent","name":"worker","mode":"memory","text":"work"}),
+        delegated_send,
+    ] {
         for invalid_fields in [
             json!({"allow_delegation":null}),
-            json!({"allow_delegation":true,"max_children":null}),
-            json!({"allow_delegation":true,"max_children":0}),
-            json!({"allow_delegation":true,"max_children":-1}),
-            json!({"allow_delegation":false,"max_children":1}),
-            json!({"max_children":1}),
+            json!({"allow_delegation":true,"max_children":1}),
         ] {
             let mut input = original.clone();
             input

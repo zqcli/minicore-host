@@ -1,5 +1,6 @@
 {
   "name": "Local Host",
+  "max_active_team_members": 12,
   "prompts": {
     "host": "prompts/host.md",
     "subagent": "prompts/subagent.md",

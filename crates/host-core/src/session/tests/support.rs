@@ -207,6 +207,14 @@ pub(super) fn setup(
         session,
     }
 }
+pub(super) fn install_metadata_owner(fixture: &Fixture) {
+    let record = fixture.store.load().unwrap();
+    *fixture.session.store.lock().unwrap() = Some(fixture.store.clone());
+    let mut state = fixture.session.state.lock().unwrap();
+    state.info.created_at = record.data.created_at;
+    state.info.last_activity_at = record.data.last_activity_at;
+    state.record_base = Some(record);
+}
 pub(super) fn send(fixture: &Fixture, text: &str) -> MessageAccepted {
     fixture
         .session

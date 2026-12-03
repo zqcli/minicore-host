@@ -10,6 +10,17 @@ use std::{
 };
 use support::*;
 
+fn limited_turn(limit: usize) -> Arc<FixtureTurn> {
+    let mut turn = FixtureTurn::new();
+    Arc::get_mut(&mut turn).unwrap().max_active_team_members = limit.try_into().unwrap();
+    turn
+}
+
+async fn capacity(tool: &AgentTool) -> serde_json::Value {
+    invoke(tool, json!({"action":"inspect","target":{"kind":"team"}})).await["delegation_capacity"]
+        .clone()
+}
+
 #[tokio::test]
 async fn malformed_arguments_return_failed_diagnostics_without_entering_an_owner() {
     let port = FixtureTurn::new();
@@ -306,13 +317,14 @@ async fn next_step_wait_registers_before_checking_and_has_no_lost_wake_in_fixtur
 }
 
 #[tokio::test]
-async fn pending_creation_reserves_shared_quota_until_failed_preparation_releases_it() {
-    let root = FixtureTurn::new();
+async fn pending_creation_reserves_the_shared_team_pool_until_failure_releases_it() {
+    let root = limited_turn(2);
     let scopes = ScopeManager::new();
+    let root_tool = AgentTool::new(root.port(), Arc::clone(&scopes));
     let lead_ref = session();
     let accepted = invoke(
-        &AgentTool::new(root.port(), Arc::clone(&scopes)),
-        json!({"action":"send","target":{"kind":"session","agent_id":lead_ref.agent_id,"session_id":lead_ref.session_id},"text":"lead","delegate":true,"allow_delegation":true,"max_children":1}),
+        &root_tool,
+        json!({"action":"send","target":{"kind":"session","agent_id":lead_ref.agent_id,"session_id":lead_ref.session_id},"text":"lead","delegate":true,"allow_delegation":true}),
     ).await;
     assert_eq!(accepted["result"]["delivery"], "accepted");
 
@@ -336,23 +348,25 @@ async fn pending_creation_reserves_shared_quota_until_failed_preparation_release
     })
     .await
     .unwrap();
+    assert_eq!(capacity(&root_tool).await, json!({"used":2,"limit":2}));
+    assert_eq!(capacity(&lead).await, json!({"used":2,"limit":2}));
     let spare = session();
-    let send = json!({"action":"send","target":{"kind":"session","agent_id":spare.agent_id,"session_id":spare.session_id},"text":"another task","delegate":true});
+    let send = json!({"action":"send","target":{"kind":"session","agent_id":spare.agent_id,"session_id":spare.session_id},"member":"pending-worker","text":"another task","delegate":true});
     let (create, delegated_send) = tokio::time::timeout(Duration::from_secs(1), async {
         tokio::join!(
             invoke(
-                lead.as_ref(),
+                &root_tool,
                 json!({"action":"create","member":"extra-worker","mode":"persistent","text":"extra work"})
             ),
             invoke(lead.as_ref(), send.clone()),
         )
     })
     .await
-    .expect("over-quota starts must not enter creation or wait on its I/O");
+    .expect("a full team must reject before entering owner creation I/O");
     for result in [create, delegated_send] {
         assert_eq!(
             result["error"]["message"],
-            "active direct child limit (1) reached"
+            "active team member limit (2) reached"
         );
     }
     assert_eq!(root.state.session_creates.lock().unwrap().len(), 1);
@@ -362,6 +376,7 @@ async fn pending_creation_reserves_shared_quota_until_failed_preparation_release
     let failed = pending.await.unwrap();
     assert_eq!(failed["result"]["steps"]["message"]["status"], "failed");
     root.state.prepare_fails.store(false, Ordering::Release);
+    assert_eq!(capacity(&root_tool).await, json!({"used":1,"limit":2}));
     assert_eq!(
         invoke(lead.as_ref(), send).await["result"]["delivery"],
         "accepted"
@@ -370,7 +385,7 @@ async fn pending_creation_reserves_shared_quota_until_failed_preparation_release
 
 #[tokio::test]
 async fn dropped_startup_wait_still_cleans_a_created_temporary_session() {
-    let port = FixtureTurn::new();
+    let port = limited_turn(1);
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
     *port.state.creation_gate.lock().unwrap() = Some(Arc::clone(&gate));
     let tool = Arc::new(AgentTool::new(port.port(), ScopeManager::new()));
@@ -409,6 +424,17 @@ async fn dropped_startup_wait_still_cleans_a_created_temporary_session() {
     })
     .await
     .unwrap();
+    assert_eq!(capacity(&tool).await, json!({"used":1,"limit":1}));
+    let rejected = invoke(
+        tool.as_ref(),
+        json!({"action":"create","member":"other-worker","text":"no slot"}),
+    )
+    .await;
+    assert_eq!(
+        rejected["error"]["message"],
+        "active team member limit (1) reached"
+    );
+    assert_eq!(port.state.session_creates.lock().unwrap().len(), 1);
     cancellation.cancel();
     caller.abort();
     gate.add_permits(1);
@@ -441,6 +467,7 @@ async fn dropped_startup_wait_still_cleans_a_created_temporary_session() {
             .iter()
             .any(|event| event == "accept_task")
     );
+    assert_eq!(capacity(&tool).await, json!({"used":0,"limit":1}));
 }
 
 #[tokio::test]
@@ -501,7 +528,7 @@ async fn f1_delegated_child_uses_parent_target_and_blocks_cross_scope() {
 
 #[tokio::test]
 async fn inspect_team_and_released_memory_terminal_receipt() {
-    let root = FixtureTurn::new();
+    let root = limited_turn(1);
     let scopes = ScopeManager::new();
     let root_tool = AgentTool::new(root.port(), Arc::clone(&scopes));
 
@@ -522,6 +549,10 @@ async fn inspect_team_and_released_memory_terminal_receipt() {
     )
     .await;
     assert_eq!(active_summary["running_count"], 2);
+    assert_eq!(
+        active_summary["delegation_capacity"],
+        json!({"used":1,"limit":1})
+    );
     assert_eq!(active_summary["idle_count"], 0);
     assert_eq!(active_summary["closed_count"], 0);
     let active_members = active_summary["members"].as_array().unwrap();
@@ -542,11 +573,16 @@ async fn inspect_team_and_released_memory_terminal_receipt() {
         .get(&child_ref)
         .cloned()
         .unwrap();
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    *root.state.release_gate.lock().unwrap() = Some(release.clone());
     relation
         .sink
         .handoff(completion(&relation.registration, TurnOutcome::Completed))
         .unwrap();
+    assert_eq!(capacity(&root_tool).await, json!({"used":1,"limit":1}));
+    release.add_permits(1);
     released(&root.state, 1).await;
+    *root.state.release_gate.lock().unwrap() = None;
 
     // The same team snapshot reports the settled member as `idle` with `last_outcome: "completed"`.
     let settled_summary = invoke(
@@ -555,6 +591,10 @@ async fn inspect_team_and_released_memory_terminal_receipt() {
     )
     .await;
     assert_eq!(settled_summary["running_count"], 1);
+    assert_eq!(
+        settled_summary["delegation_capacity"],
+        json!({"used":0,"limit":1})
+    );
     assert_eq!(settled_summary["idle_count"], 1);
     assert_eq!(settled_summary["closed_count"], 0);
     let worker_entry = settled_summary["members"]
@@ -995,6 +1035,47 @@ async fn v01311_agent_selector_member_uniqueness_symmetry_and_cross_root_isolati
     .await;
     assert_eq!(reused["result"]["delivery"], "accepted");
     assert_eq!(reused["member"], "auth-api");
+}
+
+#[tokio::test]
+async fn stale_retained_member_cannot_route_into_another_root_scope() {
+    let root = FixtureTurn::new();
+    let scopes = ScopeManager::new();
+    let root_tool = AgentTool::new(root.port(), Arc::clone(&scopes));
+    let a = session();
+    let b = session();
+    for (target, name) in [(&a, "a"), (&b, "old-b")] {
+        let reply = invoke(
+            &root_tool,
+            json!({"action":"send","target":{"kind":"session","agent_id":target.agent_id,"session_id":target.session_id},"member":name,"text":"work","delegate":true}),
+        )
+        .await;
+        assert_eq!(reply["result"]["delivery"], "accepted");
+    }
+    let relation = root.state.relations.lock().unwrap()[&b].clone();
+    relation
+        .sink
+        .handoff(completion(&relation.registration, TurnOutcome::Completed))
+        .unwrap();
+    released(&root.state, 1).await;
+    let another = AgentTool::new(root.for_session(session()).port(), Arc::clone(&scopes));
+    let entered = invoke(
+        &another,
+        json!({"action":"send","target":{"kind":"session","agent_id":b.agent_id,"session_id":b.session_id},"member":"new-b","text":"other scope","delegate":true}),
+    ).await;
+    assert_eq!(entered["result"]["delivery"], "accepted");
+    let a_tool = AgentTool::new(root.for_session(a).port(), scopes);
+    let before = root.state.sent_messages.lock().unwrap().len();
+    let reply = invoke(
+        &a_tool,
+        json!({"action":"send","target":{"kind":"member","member":"old-b"},"text":"stale"}),
+    )
+    .await;
+    assert_eq!(
+        reply["error"]["message"],
+        "target member now belongs to another delegation scope"
+    );
+    assert_eq!(root.state.sent_messages.lock().unwrap().len(), before);
 }
 
 #[tokio::test]

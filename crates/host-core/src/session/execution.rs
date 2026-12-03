@@ -289,7 +289,6 @@ impl SessionController {
                     },
                     loop_id,
                     cancellation: CancellationToken::new(),
-                    consumed_inputs: Vec::new(),
                     bound_inputs: batch
                         .iter()
                         .map(|input| input.message.message_id.clone())
@@ -939,16 +938,11 @@ impl SessionController {
         if let Some(outcome) = result.info.outcome {
             state.last_outcome = Some(outcome);
         }
-        let mut inputs = active.consumed_inputs;
-        for id in active.bound_inputs {
-            if !inputs.contains(&id) {
-                inputs.push(id);
-            }
-        }
-        Self::record_delegated_result(&mut state, &result, inputs);
+        Self::record_delegated_result(&mut state, &result, active.bound_inputs);
         state
             .completed
             .insert(turn_id.clone(), RetainedTurnResult { result });
+        self.checkpoint_activity_locked(&mut state);
         let previous = state.lifecycle;
         Self::finish_memory_close(&mut state);
         self.publish(&mut state);

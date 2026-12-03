@@ -394,7 +394,6 @@ impl SessionController {
         }
         for (index, input) in batch.into_iter().enumerate() {
             let channel = input.source.channel();
-            let message_id = input.message.message_id.clone();
             let user = minicore_host_runtime::UserHistory {
                 loop_id,
                 kind: if first && index == 0 {
@@ -407,7 +406,7 @@ impl SessionController {
             let entry = HistoryEntry::Input {
                 received_at: input.received_at,
                 turn_id: turn_id.clone(),
-                message_id: message_id.clone(),
+                message_id: input.message.message_id,
                 source: input.source,
                 mode: input.message.mode,
                 in_reply_to: input.message.in_reply_to,
@@ -437,13 +436,6 @@ impl SessionController {
             }) {
                 message.history_position = Some(position);
             }
-            state
-                .active
-                .as_mut()
-                .expect("owned Turn")
-                .consumed_inputs
-                .push(message_id.clone());
-            Self::record_delegated_input(state, &turn_id, &message_id);
         }
         let active = state.active.as_ref().expect("owned Turn");
         bindings

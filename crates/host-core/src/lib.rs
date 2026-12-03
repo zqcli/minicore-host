@@ -15,12 +15,12 @@ mod control;
 mod diagnostics;
 pub use collaboration::*;
 pub use configuration::{
-    DIRECT_NETWORK, DollarValue, HeaderStringSource, HeaderValueSource, HeadersConfig, HostConfig,
-    HostConfigSnapshot, HostConfigurationFuture, HostConfigurationPreparer, HostPrompts,
-    HostReloadResult, LogLevel, LogOutput, LogSettings, ModelDescription, ModelSettings,
-    NetworkDescription, NetworkProfile, PreparedHostConfiguration, ProviderApi,
-    ProviderDescription, ProviderHeaderEntry, ProviderSettings, RemoteSettings, ResponsesStream,
-    RestartField, ToolEnvironmentExclusions, default_coding_role_prompt,
+    DEFAULT_MAX_ACTIVE_TEAM_MEMBERS, DIRECT_NETWORK, DollarValue, HeaderStringSource,
+    HeaderValueSource, HeadersConfig, HostConfig, HostConfigSnapshot, HostConfigurationFuture,
+    HostConfigurationPreparer, HostPrompts, HostReloadResult, LogLevel, LogOutput, LogSettings,
+    ModelDescription, ModelSettings, NetworkDescription, NetworkProfile, PreparedHostConfiguration,
+    ProviderApi, ProviderDescription, ProviderHeaderEntry, ProviderSettings, RemoteSettings,
+    ResponsesStream, RestartField, ToolEnvironmentExclusions, default_coding_role_prompt,
     default_compaction_continuation_prompt, default_compaction_prompt, default_subagent_prompt,
     is_valid_env_identifier, parse_dollar_value, provider_endpoint,
 };

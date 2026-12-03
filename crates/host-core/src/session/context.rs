@@ -46,7 +46,7 @@ impl SessionController {
                     context_history(
                         state.history_position,
                         &state.history,
-                        state.projection.as_ref(),
+                        state.projection.as_ref().map(|p| &p.marker),
                     )
                 }),
                 compaction: state

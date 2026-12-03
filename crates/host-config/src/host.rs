@@ -6,6 +6,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     net::SocketAddr,
+    num::NonZeroUsize,
     path::Path,
     sync::Arc,
 };
@@ -15,6 +16,13 @@ use crate::{HostPrompts, invalid};
 /// Built-in reserved outbound network name representing a direct connection
 /// using the OS system root certificate store merged with `webpki-roots`.
 pub const DIRECT_NETWORK: &str = "direct";
+
+/// Default active delegation limit per root team, excluding the root.
+pub const DEFAULT_MAX_ACTIVE_TEAM_MEMBERS: NonZeroUsize = NonZeroUsize::new(12).unwrap();
+
+pub(crate) const fn default_max_active_team_members() -> NonZeroUsize {
+    DEFAULT_MAX_ACTIVE_TEAM_MEMBERS
+}
 
 const FORBIDDEN_HEADER_NAMES: &[&str] = &[
     "accept",
@@ -54,6 +62,9 @@ pub struct HostConfig {
     pub inline_secrets: InlineSecrets,
     /// Available selections from the statically compiled tool registry.
     pub tools: Vec<ToolBinding>,
+    /// Maximum active delegated members in each root team (not its root).
+    #[serde(default = "default_max_active_team_members")]
+    pub max_active_team_members: NonZeroUsize,
     /// Explicit directory-picker roots. Empty exposes no directories.
     #[serde(default)]
     pub workspace_roots: Vec<String>,
@@ -74,6 +85,7 @@ impl Default for HostConfig {
             models: Vec::new(),
             inline_secrets: InlineSecrets::default(),
             tools: Vec::new(),
+            max_active_team_members: DEFAULT_MAX_ACTIVE_TEAM_MEMBERS,
             workspace_roots: Vec::new(),
             network: BTreeMap::new(),
             remote: RemoteSettings::default(),

@@ -1,7 +1,7 @@
 # Architecture
 
 > - **Purpose**: Workspace module overview, direct ownership hierarchy, crate layering, concurrency boundaries, and core execution invariants.
-> - **Baseline**: `0.14.7` · **Updated**: `2026-12-02`
+> - **Baseline**: `0.15.3` · **Updated**: `2026-12-03`
 > - **Update when**: Adding/splitting crates or major modules, changing lock/ownership boundaries, storage schema, or execution/compaction/usage architecture.
 
 ## Table of Contents
@@ -118,8 +118,10 @@ Consult each crate's `crates/<crate>/README.md` for module-level contracts and
     (`lifecycle: "closed"`, `ephemeral_released: true`).
   - `wait(mode: "any" | "all", targets)` blocks cleanly while preserving
     immediate wake-up priority for user `Steer` inputs.
-  - Root scopes enforce `MAX_SCOPE_ACTIVE_CHILDREN = 12` and per-member spawn
-    grants (`allow_spawn` / delegation depth).
+  - Each root scope enforces a single Host `max_active_team_members` ceiling
+    (default 12). Authorized Leads share that pool with the root; the scope
+    reserves capacity before creation or admission and reports it in team
+    inspection. `allow_delegation` grants permission, not a separate quota.
   - `Host::session_pause` halts active Turns at their next safe step boundary
     and cascades `PauseReason::ParentPaused` recursively to open delegated
     descendants (with newly registered delegations under a paused parent

@@ -363,7 +363,6 @@ async fn workspace_agents_md_scoping_prompt_concat_and_live_team_collaboration()
             "agent": reviewer_agent_id,
             "member": "sec-review",
             "allow_delegation": true,
-            "max_children": 3,
             "text": "coordinate with auth-api"
         }),
     ));
@@ -383,7 +382,7 @@ async fn workspace_agents_md_scoping_prompt_concat_and_live_team_collaboration()
 
     // 3. Sub-leader sec-review:
     //    - NO AGENTS.md
-    //    - has static delegation identity (allow_delegation:true, max_children:3, NO dynamic team)
+    //    - has static delegation identity (allow_delegation:true, NO dynamic team)
     //      AND available_agents + available_models!
     assert!(
         !review_step1
@@ -397,7 +396,7 @@ async fn workspace_agents_md_scoping_prompt_concat_and_live_team_collaboration()
     assert!(review_ctx["available_models"].as_array().unwrap().len() == 1);
     assert_eq!(review_ctx["delegation"]["self"]["member"], "sec-review");
     assert_eq!(review_ctx["delegation"]["allow_delegation"], true);
-    assert_eq!(review_ctx["delegation"]["max_children"], 3);
+    assert!(review_ctx["delegation"].get("max_children").is_none());
     assert!(review_ctx["delegation"].get("team").is_none());
 
     // Root finishes its launch Turn.

@@ -1,7 +1,7 @@
 # minicore-host
 
 > - **Purpose**: Human landing page, quickstart, and top-level documentation index for `minicore-host`.
-> - **Baseline**: `0.14.7` · **Updated**: `2026-12-02`
+> - **Baseline**: `0.15.3` · **Updated**: `2026-12-03`
 > - **Update when**: Quickstart commands, core capabilities, or top-level doc links change. Keep detailed config/approval rules in `docs/guide.md`.
 
 Multi-agent, multi-session Host backend workspace for MiniCore. The workspace
@@ -13,7 +13,7 @@ delegation tool.
 
 ## Quick start
 
-Rust `1.90.0` is pinned in `rust-toolchain.toml`.
+Build with Rust stable, selected by `rust-toolchain.toml`.
 
 ```sh
 cargo build --package minicore-host --release --locked

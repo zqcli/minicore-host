@@ -6,6 +6,7 @@ use crate::{
     *,
 };
 use minicore_host_protocol::*;
+use std::num::NonZeroUsize;
 use std::sync::{
     Arc, Mutex, Weak,
     atomic::{AtomicBool, Ordering},
@@ -163,6 +164,13 @@ impl TurnCapability {
     }
     pub fn check_active(&self) -> Result<(), Fault> {
         self.access()?.read(&self.caller()?, || Ok(()))
+    }
+    /// Read published admission policy rather than the Turn's fixed resources.
+    pub fn max_active_team_members(&self) -> Result<NonZeroUsize, Fault> {
+        let host = self.host()?;
+        self.access()?.read(&self.caller()?, || {
+            Ok(host.configuration.snapshot().config.max_active_team_members)
+        })
     }
     pub fn agent_snapshot(&self, target: &AgentRef) -> Result<AgentInfo, Fault> {
         self.host()?.agent_info(&self.caller()?, target)

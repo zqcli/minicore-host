@@ -57,6 +57,7 @@ pub struct FixtureState {
     pub draining: AtomicBool,
     pub root_close_gate: Mutex<Option<Arc<Semaphore>>>,
     pub creation_gate: Mutex<Option<Arc<Semaphore>>>,
+    pub release_gate: Mutex<Option<Arc<Semaphore>>>,
     pub finish_inline: AtomicBool,
     pub prepare_fails: AtomicBool,
     pub notify_fails: AtomicBool,
@@ -75,6 +76,7 @@ pub struct FixtureState {
 pub struct FixtureTurn {
     pub source: ToolSource,
     pub active: AtomicBool,
+    pub max_active_team_members: std::num::NonZeroUsize,
     pub state: Arc<FixtureState>,
 }
 impl FixtureTurn {
@@ -91,6 +93,7 @@ impl FixtureTurn {
                 session,
             },
             active: AtomicBool::new(true),
+            max_active_team_members: minicore_host_core::DEFAULT_MAX_ACTIVE_TEAM_MEMBERS,
             state: Arc::new(FixtureState::default()),
         })
     }
@@ -105,6 +108,7 @@ impl FixtureTurn {
                 ..self.source.clone()
             },
             active: AtomicBool::new(true),
+            max_active_team_members: self.max_active_team_members,
             state: Arc::clone(&self.state),
         })
     }
@@ -125,6 +129,10 @@ impl FixtureTurn {
     }
 }
 impl TurnPort for FixtureTurn {
+    fn max_active_team_members(&self) -> Result<std::num::NonZeroUsize, Fault> {
+        self.check_active()?;
+        Ok(self.max_active_team_members)
+    }
     fn source(&self) -> &ToolSource {
         &self.source
     }
@@ -501,6 +509,10 @@ impl DelegationPort for FixtureDelegation {
     }
     fn release(&self, disposition: DelegationDisposition) -> PortFuture<'_, ()> {
         Box::pin(async move {
+            let gate = self.state.release_gate.lock().unwrap().clone();
+            if let Some(gate) = gate {
+                gate.acquire().await.unwrap().forget();
+            }
             self.state.releases.lock().unwrap().push(disposition);
             self.state.changed.notify_waiters();
             Ok(())

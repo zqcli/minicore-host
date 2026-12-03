@@ -1,10 +1,19 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.15.0` · **Updated**: `2026-12-03`
+> - **Baseline**: `0.15.3` · **Updated**: `2026-12-03`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
+
+## 0.15.3 — 2026-12-03
+
+- Track the stable Rust toolchain for development and CI; retain a separate check of the declared minimum version.
+- Share one delegation capacity pool per root team. Only explicitly authorized members may delegate further, without granting that permission to their children.
+- Keep ordinary messages to idle peers on the same Session, and keep tracked continuation with the original direct parent.
+- Publish the recent Turn outcome only after confirmed settlement.
+- Do not use token usage recorded before the current compaction marker to estimate the compacted prompt.
+- Remove unreachable failure-pause handling and redundant input, storage, provider validation and fixture logic.
 
 ## 0.15.0 — 2026-12-03
 

@@ -68,7 +68,6 @@ crate::control_receipt!(SessionCloseReceipt, SessionCloseKind, SessionClose, "se
 pub enum PauseReason {
     Explicit,
     ParentPaused,
-    ExecutionFailure,
     UnloadedWithInput,
 }
 crate::validated_dto!(BlockReason, BlockReasonWire, "BlockReasonWire" {

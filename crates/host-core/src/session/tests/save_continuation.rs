@@ -174,6 +174,79 @@ async fn terminal_save_continuation_preserves_completed_claim_despite_force() {
     );
 }
 #[tokio::test]
+async fn last_outcome_keeps_previous_settled_turn_until_terminal_save_is_confirmed() {
+    use crate::backend::TestAppendFault::{FullWrite, NoWrite};
+    for failure in [NoWrite, FullWrite] {
+        let model = model(vec![
+            vec![
+                ModelEvent::text_delta("first turn fails"),
+                ModelEvent::Finish {
+                    reason: ModelFinishReason::Unknown,
+                },
+            ],
+            final_events("second turn completes"),
+        ]);
+        let (fixture, backend, _) = failure_setup(
+            model.clone(),
+            ToolSet::default(),
+            vec![None, None, None, Some(failure)],
+            None,
+        );
+        install_metadata_owner(&fixture);
+        send(&fixture, "first");
+        until(&fixture, |state| {
+            state.completed.len() == 1 && !state.driver_running && state.record_work.is_none()
+        })
+        .await;
+        assert_eq!(
+            fixture.store.load().unwrap().data.last_outcome,
+            Some(TurnOutcome::Failed)
+        );
+        send(&fixture, "second");
+        let pending = blocked(&fixture).await;
+        assert_eq!(pending.outcome, Some(TurnOutcome::Completed));
+        until(&fixture, |state| state.record_work.is_none()).await;
+        assert_eq!(
+            fixture
+                .session
+                .snapshot(&fixture.connection.caller())
+                .unwrap()
+                .data
+                .last_outcome,
+            Some(TurnOutcome::Failed),
+        );
+        assert_eq!(
+            fixture.store.load().unwrap().data.last_outcome,
+            Some(TurnOutcome::Failed)
+        );
+        fixture
+            .session
+            .resume(&fixture.connection.caller())
+            .unwrap();
+        until(&fixture, |state| {
+            state.completed.len() == 2 && state.record_work.is_none()
+        })
+        .await;
+        assert_eq!(
+            fixture
+                .session
+                .snapshot(&fixture.connection.caller())
+                .unwrap()
+                .data
+                .last_outcome,
+            Some(TurnOutcome::Completed),
+        );
+        assert_eq!(
+            fixture.store.load().unwrap().data.last_outcome,
+            Some(TurnOutcome::Completed)
+        );
+        assert_eq!(model.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(backend.appends.load(Ordering::SeqCst), 4);
+        assert_eq!(backend.reconciles.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
 async fn abandoned_waiter_revoked_connection_and_force_do_not_drop_original_continuation() {
     use crate::backend::TestAppendFault::FullWrite;
     let model = model(vec![final_events("already complete")]);

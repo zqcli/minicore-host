@@ -5,7 +5,6 @@ use super::*;
 pub(in crate::session) struct Schedule {
     paused: bool,
     parent_paused: bool,
-    failure_paused: bool,
     unloaded_with_input: bool,
     residency: Residency,
     blocked: bool,
@@ -15,7 +14,6 @@ impl Schedule {
         Self {
             paused: state.paused,
             parent_paused: state.parent_paused,
-            failure_paused: state.failure_paused,
             unloaded_with_input: state.unloaded_with_input,
             residency: state.residency,
             blocked: state.block_reason.is_some(),
@@ -46,7 +44,6 @@ impl SessionController {
                     "controller_revision",
                     "paused",
                     "parent_paused",
-                    "execution_failure",
                     "unloaded_with_input",
                     "residency",
                     "blocked",
@@ -65,7 +62,6 @@ impl SessionController {
                 .attribute("controller_revision", state.controller_revision)
                 .attribute("paused", current.paused)
                 .attribute("parent_paused", current.parent_paused)
-                .attribute("execution_failure", current.failure_paused)
                 .attribute("unloaded_with_input", current.unloaded_with_input)
                 .attribute("blocked", current.blocked)
                 .attribute(

@@ -279,8 +279,6 @@ fn invocation_serde_is_strict_bounded_and_redacted() {
         "items": vec![serde_json::Value::Null; 16_385]
     });
     assert!(serde_json::from_value::<ToolInvocation>(node_heavy).is_ok());
-
-    assert!(!include_str!("../src/tools/tool.rs").contains("continuation"));
 }
 
 #[test]
@@ -506,29 +504,4 @@ async fn one_shared_tool_can_execute_concurrently_without_global_state() {
     assert!(matches!(second, Ok(ToolExecutionOutcome::Completed(_))));
     assert_eq!(active.load(Ordering::SeqCst), 0);
     assert_eq!(max_active.load(Ordering::SeqCst), 2);
-}
-
-#[test]
-fn final_tool_surface_has_no_legacy_context_or_owner_dependencies() {
-    let tools = include_str!("../src/tools/mod.rs");
-    let context = include_str!("../src/tools/context.rs");
-    let tool = include_str!("../src/tools/tool.rs");
-    assert!(!tools.contains("pub use registry"));
-    assert!(!tools.contains("ToolRegistry"));
-    for source in [context, tool] {
-        for forbidden in [
-            "pub use legacy_context",
-            "Workspace",
-            "InteractionClient",
-            "SessionHandle",
-            "Runtime",
-            "Any",
-            "continuation",
-        ] {
-            assert!(
-                !source.contains(forbidden),
-                "found legacy/public owner token {forbidden}"
-            );
-        }
-    }
 }

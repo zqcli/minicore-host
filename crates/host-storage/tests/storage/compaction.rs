@@ -87,30 +87,29 @@ fn assert_invalid_file(f: &Fixture, bytes: &[u8]) {
 }
 
 #[test]
-fn repeated_compaction_reload_keeps_raw_bytes_and_projects_only_latest_summary() {
+fn repeated_compaction_reload_keeps_raw_bytes_and_both_markers() {
     let f = Fixture::new();
     let mut original = tool_exchange();
     original.extend(complete_turn());
     let mut journal = f.session.open_journal().unwrap();
     append(&mut journal, original.clone());
     let first_prefix = read_history_bytes(f.history_path()).unwrap();
-    let first = projection(6, 3, "first actual summary fixture");
-    append(&mut journal, vec![first.clone().into_entry()]);
+    let first = projection(6, 3, "first actual summary fixture").into_entry();
+    append(&mut journal, vec![first.clone()]);
     let first_compacted = read_history_bytes(f.history_path()).unwrap();
     assert!(first_compacted.starts_with(&first_prefix));
     drop(journal);
 
     let first_loaded = f.session.read_history().unwrap();
     assert_eq!(first_loaded.runtime_history(), raw(&original));
-    assert_eq!(first_loaded.compaction_projection(), Some(first));
-    assert_eq!(first_loaded.model_history().unwrap().len(), 3);
+    assert_eq!(first_loaded.records[6].entry, first);
     let mut journal = f.session.open_journal().unwrap();
     let next = complete_turn();
     original.extend(next.clone());
     append(&mut journal, next);
     let second_prefix = read_history_bytes(f.history_path()).unwrap();
-    let second = projection(10, 5, "second summary includes the earlier summary");
-    let range = append(&mut journal, vec![second.clone().into_entry()]);
+    let second = projection(10, 5, "second summary includes the earlier summary").into_entry();
+    let range = append(&mut journal, vec![second.clone()]);
     assert_eq!(range, SaveRange { start: 10, end: 11 });
     let second_compacted = read_history_bytes(f.history_path()).unwrap();
     assert!(second_compacted.starts_with(&second_prefix));
@@ -129,10 +128,8 @@ fn repeated_compaction_reload_keeps_raw_bytes_and_projects_only_latest_summary()
     let loaded = f.session.read_history().unwrap();
     assert_eq!(loaded.records.len(), 11);
     assert_eq!(loaded.runtime_history(), raw(&original));
-    assert_eq!(loaded.compaction_projection(), Some(second.clone()));
-    let mut expected = vec![HistoryItem::Summary(second.summary)];
-    expected.extend_from_slice(&raw(&original)[5..]);
-    assert_eq!(loaded.model_history().unwrap(), expected);
+    assert_eq!(loaded.records[6].entry, first);
+    assert_eq!(loaded.records[10].entry, second);
     assert_eq!(
         loaded
             .records
@@ -171,13 +168,15 @@ fn current_envelopes_and_literal_summary_remain_exact_when_compaction_is_appende
     fs::write(f.history_path(), &bytes).unwrap();
     let loaded = f.session.read_history().unwrap();
     assert_eq!(loaded.runtime_history(), raw(&entries));
-    assert!(loaded.compaction_projection().is_none());
-    assert_eq!(loaded.model_history().unwrap(), raw(&entries));
-    let mut journal = f.session.open_journal().unwrap();
-    append(
-        &mut journal,
-        vec![projection(10, 5, "replacement with explicit cumulative coverage").into_entry()],
+    assert!(
+        loaded
+            .records
+            .iter()
+            .all(|record| !matches!(record.entry, HistoryEntry::Compaction { .. }))
     );
+    let marker = projection(10, 5, "replacement with explicit cumulative coverage").into_entry();
+    let mut journal = f.session.open_journal().unwrap();
+    append(&mut journal, vec![marker.clone()]);
     drop(journal);
     let written = read_history_bytes(f.history_path()).unwrap();
     assert!(written.starts_with(&bytes));
@@ -189,7 +188,7 @@ fn current_envelopes_and_literal_summary_remain_exact_when_compaction_is_appende
     );
     assert_eq!(loaded.records[10].schema_version, HISTORY_SCHEMA_VERSION);
     assert_eq!(loaded.runtime_history(), raw(&entries));
-    assert_eq!(loaded.model_history().unwrap().len(), 3);
+    assert_eq!(loaded.records[10].entry, marker);
     assert_eq!(f.session.load().unwrap().schema_version, SCHEMA_VERSION);
 }
 
@@ -286,20 +285,10 @@ fn invalid_source_empty_out_of_range_and_nonadvancing_markers_preserve_prior_sta
         assert!(journal.accept(vec![candidate.into_entry()]).is_err());
         assert_eq!(read_history_bytes(f.history_path()).unwrap(), first);
     }
-    append(
-        &mut journal,
-        vec![projection(4, 2, "advancing").into_entry()],
-    );
+    let marker = projection(4, 2, "advancing").into_entry();
+    append(&mut journal, vec![marker.clone()]);
     drop(journal);
-    assert_eq!(
-        f.session
-            .read_history()
-            .unwrap()
-            .compaction_projection()
-            .unwrap()
-            .covered_items,
-        2
-    );
+    assert_eq!(f.session.read_history().unwrap().records[4].entry, marker);
 
     for candidate in [
         projection(2, 1, "stale"),
@@ -400,7 +389,8 @@ fn historical_missing_and_mixed_results_remain_raw_without_fabricated_outcomes()
             .unwrap()
             .starts_with(&bytes)
     );
-    let projected = loaded.model_history().unwrap();
+    assert_eq!(loaded.records[7].entry, candidate.clone().into_entry());
+    let projected = candidate.project(&loaded.runtime_history()).unwrap();
     assert_eq!(&projected[1..], &original[3..]);
     assert_eq!(
         projected
@@ -445,16 +435,14 @@ fn partial_finish_and_markers_never_count_as_native_coverage() {
             ])
             .is_err()
     );
-    append(
-        &mut journal,
-        vec![projection(7, 2, "second summary").into_entry()],
-    );
+    let marker = projection(7, 2, "second summary").into_entry();
+    append(&mut journal, vec![marker.clone()]);
     drop(journal);
     let loaded = f.session.read_history().unwrap();
     assert_eq!(loaded.runtime_history(), raw(&entries));
     assert_eq!(loaded.runtime_history().len(), 3);
     assert_eq!(loaded.records[1].entry, partial);
-    assert_eq!(loaded.model_history().unwrap().len(), 2);
+    assert_eq!(loaded.records[7].entry, marker);
 }
 
 #[test]
@@ -583,11 +571,12 @@ fn coverage_cannot_stop_between_results_in_one_multi_tool_batch() {
     }
     let valid = projection(4, 4, "whole exchange");
     valid.validate(&native, 4, 0).unwrap();
-    append(&mut journal, vec![valid.into_entry()]);
+    let marker = valid.into_entry();
+    append(&mut journal, vec![marker.clone()]);
     drop(journal);
     let loaded = f.session.read_history().unwrap();
     assert_eq!(loaded.runtime_history(), native);
-    assert_eq!(loaded.model_history().unwrap().len(), 1);
+    assert_eq!(loaded.records[4].entry, marker);
 }
 
 #[test]

@@ -30,6 +30,45 @@ fn minimal(root: &Path) {
 }
 
 #[test]
+fn active_team_member_limit_defaults_and_requires_a_positive_integer() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("host.json");
+    let mut host = default_host_file();
+    host.as_object_mut()
+        .unwrap()
+        .remove("max_active_team_members");
+    write_json(&path, &host);
+    assert_eq!(
+        load_config_directory(root.path())
+            .unwrap()
+            .host
+            .max_active_team_members
+            .get(),
+        12
+    );
+    assert_eq!(HostConfig::default().max_active_team_members.get(), 12);
+
+    host["max_active_team_members"] = json!(24);
+    write_json(&path, &host);
+    assert_eq!(
+        load_config_directory(root.path())
+            .unwrap()
+            .host
+            .max_active_team_members
+            .get(),
+        24
+    );
+
+    for invalid in [json!(0), json!(-1), json!(1.5), Value::Null] {
+        host["max_active_team_members"] = invalid;
+        write_json(&path, &host);
+        let error = load_config_directory(root.path()).unwrap_err();
+        assert_eq!(error.kind(), Some(FaultKind::HostConfigInvalid));
+        assert!(error.to_string().contains("parse JSON configuration"));
+    }
+}
+
+#[test]
 fn load_resolves_native_roles_stable_keys_and_ignores_frontend_files() {
     let root = tempfile::tempdir().unwrap();
     minimal(root.path());
@@ -394,7 +433,7 @@ fn scaffold_is_native_explicit_and_does_not_replace_existing_files() {
         vec![workspace.to_str().unwrap()]
     );
     assert!(
-        matches!(loaded.host.logging.output, LogOutput::File { ref path } if PathBuf::from(path) == std::env::home_dir().unwrap().join(".minicore/logs").canonicalize().unwrap().join("host.log"))
+        matches!(loaded.host.logging.output, LogOutput::File { ref path } if Path::new(path) == std::env::home_dir().unwrap().join(".minicore/logs").canonicalize().unwrap().join("host.log"))
     );
     assert!(!root.path().join("tui.json").exists());
     assert!(!root.path().join("data").exists());
@@ -454,6 +493,52 @@ fn host_prompts_omission_and_roundtrip_preserve_defaults() {
     assert_eq!(wire["prompts"]["compaction"], "Compact rules");
     assert_eq!(wire["prompts"]["compaction_continuation"], "Continue rules");
     assert_eq!(serde_json::from_value::<HostConfig>(wire).unwrap(), custom);
+}
+
+#[test]
+fn unreferenced_provider_files_still_use_canonical_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("host.json");
+    let mut host = default_host_file();
+    for (name, field, value, expected) in [
+        (
+            "invalid\nname",
+            "baseurl",
+            json!("https://provider.example.invalid/v1"),
+            r#"provider name "invalid\nname" is invalid"#,
+        ),
+        ("unused", "baseurl", json!("not a URL"), "invalid baseurl"),
+        (
+            "unused",
+            "request_timeout_ms",
+            json!(0),
+            "invalid request timeout",
+        ),
+        (
+            "unused",
+            "stream",
+            json!("wss"),
+            "stream requires a provider protocol",
+        ),
+        (
+            "invalid\nname",
+            "api_key",
+            json!("$failed reference"),
+            r#"provider "invalid\nname" has an invalid API key environment reference"#,
+        ),
+    ] {
+        let mut provider = json!({
+            "baseurl": "https://provider.example.invalid/v1",
+            "api": "chat_completions",
+            "api_key": "$MODEL_KEY"
+        });
+        provider[field] = value;
+        host["providers"] = json!({(name): provider});
+        write_json(&path, &host);
+        let error = load_config_directory(dir.path()).unwrap_err();
+        assert_eq!(error.kind(), Some(FaultKind::HostConfigInvalid));
+        assert!(error.to_string().contains(expected), "{error}");
+    }
 }
 
 #[test]

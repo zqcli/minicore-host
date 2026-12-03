@@ -97,9 +97,6 @@ impl SessionController {
             state.paused.then_some(PauseReason::Explicit),
             state.parent_paused.then_some(PauseReason::ParentPaused),
             state
-                .failure_paused
-                .then_some(PauseReason::ExecutionFailure),
-            state
                 .unloaded_with_input
                 .then_some(PauseReason::UnloadedWithInput),
         ]

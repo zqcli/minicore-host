@@ -342,10 +342,13 @@ fn tree_routes_restore_branch_local_compaction_and_preserve_all_bytes() {
     drop(journal);
     let loaded = store.read_history().unwrap();
     assert_eq!(loaded.runtime_history().len(), 3); // all actual records remain
-    let model = loaded.model_history().unwrap();
-    assert!(
-        matches!(&model[..], [minicore_host_runtime::HistoryItem::Summary(s)] if s.content.as_str()=="summary AC")
-    );
+    let tree = crate::HistoryTree::from_records(&loaded.records).unwrap();
+    assert_eq!(tree.route(), &[0, 1, 6, 7, 8]);
+    assert!(matches!(
+        &loaded.records[8].entry,
+        HistoryEntry::Compaction { source_position: 8, covered_items: 2, summary }
+            if summary.content.as_str() == "summary AC"
+    ));
     let mut journal = store.open_journal().unwrap();
     journal
         .accept(vec![HistoryEntry::TreeSelected {
@@ -354,10 +357,14 @@ fn tree_routes_restore_branch_local_compaction_and_preserve_all_bytes() {
         .unwrap();
     journal.persist_pending().unwrap();
     drop(journal);
-    let model = store.read_history().unwrap().model_history().unwrap();
-    assert!(
-        matches!(&model[..], [minicore_host_runtime::HistoryItem::Summary(s)] if s.content.as_str()=="summary AB")
-    );
+    let loaded = store.read_history().unwrap();
+    let tree = crate::HistoryTree::from_records(&loaded.records).unwrap();
+    assert_eq!(tree.route(), &[0, 1, 2, 3, 4]);
+    assert!(matches!(
+        &loaded.records[4].entry,
+        HistoryEntry::Compaction { source_position: 4, covered_items: 2, summary }
+            if summary.content.as_str() == "summary AB"
+    ));
     let mut journal = store.open_journal().unwrap();
     journal
         .accept(vec![HistoryEntry::TreeSelected {
@@ -367,9 +374,10 @@ fn tree_routes_restore_branch_local_compaction_and_preserve_all_bytes() {
     journal.persist_pending().unwrap();
     drop(journal);
     let loaded = store.read_history().unwrap();
-    assert!(loaded.compaction_projection().is_none());
-    let model = loaded.model_history().unwrap();
-    assert!(
-        matches!(&model[..], [minicore_host_runtime::HistoryItem::User(u)] if u.input.as_text()=="A")
-    );
+    let tree = crate::HistoryTree::from_records(&loaded.records).unwrap();
+    assert_eq!(tree.route(), &[0, 1]);
+    assert!(matches!(
+        &loaded.records[0].entry,
+        HistoryEntry::Input { user, .. } if user.input.as_text() == "A"
+    ));
 }

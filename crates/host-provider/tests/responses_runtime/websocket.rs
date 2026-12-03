@@ -25,6 +25,8 @@ async fn responses_websocket_uses_the_same_runtime_event_and_replay_path() {
     let server = tokio::spawn(async move {
         for second in [false, true] {
             let (tcp, _) = listener.accept().await.unwrap();
+            // The WebSocket handshake API fixes the callback error type.
+            #[allow(clippy::result_large_err)]
             let mut ws = accept_hdr_async(tcp, |req: &Request, response: Response| {
                 assert_eq!(req.uri().path(), "/v1/responses");
                 assert_eq!(

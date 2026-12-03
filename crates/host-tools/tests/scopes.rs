@@ -386,16 +386,36 @@ async fn member_cannot_close_root_scope_and_intermediate_completion_does_not_clo
     assert_eq!(grand.registration.root, root.source.session);
 }
 #[tokio::test]
-async fn root_has_no_direct_child_quota() {
+async fn the_default_team_limit_is_twelve_per_root() {
     let root = FixtureTurn::new();
     let scopes = ScopeManager::new();
-    for _ in 0..3 {
+    for _ in 0..12 {
         scopes
             .send(root.port(), origin(&root), session(), input(), true, false)
             .await
             .unwrap();
     }
-    assert_eq!(root.state.relations.lock().unwrap().len(), 3);
+    assert_eq!(
+        scopes
+            .send(root.port(), origin(&root), session(), input(), true, false)
+            .await
+            .unwrap_err()
+            .kind(),
+        Some(FaultKind::SessionBusy),
+    );
+    let independent = root.for_session(session());
+    scopes
+        .send(
+            independent.port(),
+            origin(&independent),
+            session(),
+            input(),
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(root.state.relations.lock().unwrap().len(), 13);
 }
 #[tokio::test]
 async fn draining_rejects_new_delegation_to_an_existing_session() {

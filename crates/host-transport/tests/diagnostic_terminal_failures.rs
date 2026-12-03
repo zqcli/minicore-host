@@ -220,11 +220,6 @@ async fn primary_failure_is_recorded_before_save_repair_and_finished_only_after_
                 && row["session_id"] == target.session_id.as_str()
         })
         .collect();
-    assert!(
-        scheduling
-            .iter()
-            .all(|row| row["attributes"]["execution_failure"] == false)
-    );
     for blocked in [true, false] {
         assert_eq!(
             scheduling
@@ -245,7 +240,6 @@ async fn primary_failure_is_recorded_before_save_repair_and_finished_only_after_
         })
         .collect();
     assert_eq!(unblocked.len(), 1);
-    assert_eq!(unblocked[0]["attributes"]["execution_failure"], false);
     assert_eq!(unblocked[0]["attributes"]["blocked"], false);
     assert_eq!(unblocked[0]["attributes"]["paused"], false);
     assert!(scheduling.iter().all(|row| row["level"] == "DEBUG" && row["attributes"]["controller_revision"].is_u64()));

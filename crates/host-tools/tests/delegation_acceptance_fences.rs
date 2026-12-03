@@ -4,7 +4,7 @@ mod gated_host;
 #[path = "../../../tests/support/input_context.rs"]
 mod input_context;
 use gated_host::{Fixture, ModelCall};
-use minicore_host_core::MessageBinding;
+use minicore_host_core::{HostConfig, MessageBinding, PreparedHostConfiguration};
 use minicore_host_protocol::*;
 use minicore_host_runtime::{
     HistoryItem,
@@ -192,17 +192,112 @@ async fn ungranted_member_cannot_start_new_delegations_but_can_send() {
 }
 
 #[tokio::test]
-async fn granted_member_shares_two_active_slots_across_create_and_send() {
+async fn retained_peer_send_keeps_the_exact_session_and_sender_without_new_delegation() {
     let mut f = Fixture::new();
+    let caller = f.connection.caller();
+    let root = f.agent().await;
+    f.send(&root, "coordinate");
+    f.next(&root).await.tool(
+        "create-a",
+        json!({"action":"create","member":"a","text":"coordinate with b"}),
+    );
+    let (root_call, a_call) = f.delegated_calls(&root).await;
+    let a = a_call.source.session.clone();
+    root_call.tool(
+        "create-b",
+        json!({"action":"create","member":"b","text":"first owned task"}),
+    );
+    let (root_call, b_call) = f.delegated_calls(&root).await;
+    let b = b_call.source.session.clone();
+    root_call.complete("waiting for results");
+    f.finished(&root_call.source).await;
+
+    b_call.complete("first result");
+    let notified = f.next(&root).await;
+    notified.complete("first result received");
+    f.finished(&notified.source).await;
+    let mut states = f.host.session_states(&caller, &b).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while states.snapshot().unwrap().data.delegation.is_some() {
+            states.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+
+    a_call.tool(
+        "idle-peer-question",
+        json!({"action":"send","target":{"kind":"member","member":"b"},"text":"idle question"}),
+    );
+    let (a_call, b_call) = f.delegated_calls(&a).await;
+    assert_eq!(b_call.source.session, b);
+    assert_eq!(a_call.last_tool_result()["result"]["delivery"], "accepted");
+    assert!(b_call.request.messages().iter().any(|m| {
+        let ModelMessage::User(text) = m else {
+            return false;
+        };
+        let (context, text) = input_context::decode(text);
+        text == "idle question"
+            && matches!(context.source, MessageSource::Agent {
+            source, relation: Some(AgentMessageRelation::Peer),
+            message_kind: Some(AgentMessageKind::Message), ..
+        } if source == a)
+    }));
+    assert!(states.snapshot().unwrap().data.delegation.is_none());
+    assert_eq!(
+        f.host.session_info(&caller, &b).unwrap().delegated_by,
+        Some(root.clone())
+    );
+
+    b_call.tool(
+        "peer-reply",
+        json!({"action":"send","target":target(&a),"text":"peer answer"}),
+    );
+    let b_call = f.next(&b).await;
+    assert_eq!(b_call.last_tool_result()["result"]["delivery"], "accepted");
+    b_call.complete("peer exchange finished");
+    f.finished(&b_call.source).await;
+    assert!(
+        f.calls.try_recv().is_err(),
+        "peer chat must not auto-notify root"
+    );
+    a_call.complete("consume reply");
+    let a_call = f.next(&a).await;
+    assert!(a_call.request.messages().iter().any(|m| {
+        let ModelMessage::User(text) = m else {
+            return false;
+        };
+        let (context, text) = input_context::decode(text);
+        text == "peer answer"
+            && matches!(context.source, MessageSource::Agent {
+            source, message_kind: Some(AgentMessageKind::Message), ..
+        } if source == b)
+    }));
+    a_call.complete("A completed");
+    let notified = f.next(&root).await;
+    notified.complete("A result received");
+    f.finished(&notified.source).await;
+}
+
+#[tokio::test]
+async fn root_and_lead_share_the_live_team_limit_without_a_direct_child_limit() {
+    let config = |limit: usize| HostConfig {
+        max_active_team_members: limit.try_into().unwrap(),
+        ..HostConfig::default()
+    };
+    let (mut f, resources) = Fixture::with_configuration(config(4));
+    let prepared = |limit| {
+        PreparedHostConfiguration::new(config(limit), resources.clone(), Vec::new(), None).unwrap()
+    };
+    let caller = f.connection.caller();
     let root = f.agent().await;
     let lead = f.agent().await;
     let worker = f.agent().await;
     let reserve = f.agent().await;
     f.send(&root, "hand off coordination");
     f.next(&root).await.tool("enroll-lead", json!({"action":"send","target":target(&lead),"text":"coordinate two workers","delegate":true,"allow_delegation":true}));
-    let (accepted, coordinating) = f.delegated_calls(&root).await;
-    accepted.complete("lead accepted");
-    f.finished(&accepted.source).await;
+    let (root_call, coordinating) = f.delegated_calls(&root).await;
+    let original_turn = root_call.source.turn.turn_id.clone();
 
     coordinating.tool("blocked-subgrant", json!({"action":"send","target":target(&worker),"text":"work","delegate":true,"allow_delegation":true}));
     let coordinating = f.next(&lead).await;
@@ -217,32 +312,64 @@ async fn granted_member_shares_two_active_slots_across_create_and_send() {
         "create-worker",
         json!({"action":"create","member":"worker-2","text":"independent work"}),
     );
-    let (mut coordinating, created_worker) = f.delegated_calls(&lead).await;
+    let (coordinating, created_worker) = f.delegated_calls(&lead).await;
     assert_eq!(created_worker.source.session.agent_id, lead.agent_id);
     assert_eq!(
         coordinating.last_tool_result()["result"]["delivery"],
         "accepted"
     );
 
-    for (id, args) in [
-        (
-            "over-quota-create",
-            json!({"action":"create","resource":"agent","name":"extra","mode":"persistent","text":"another task"}),
-        ),
-        (
-            "over-quota-send",
-            json!({"action":"send","target":target(&reserve),"text":"another task","delegate":true}),
-        ),
-    ] {
-        coordinating.tool(id, args);
-        coordinating = f.next(&lead).await;
+    coordinating.tool(
+        "create-third-worker",
+        json!({"action":"create","member":"worker-3","text":"third direct worker"}),
+    );
+    let (coordinating, third_worker) = f.delegated_calls(&lead).await;
+    assert_eq!(
+        coordinating.last_tool_result()["result"]["delivery"],
+        "accepted"
+    );
+
+    f.host
+        .reload_configuration(&caller, 0, prepared(3))
+        .await
+        .unwrap();
+    assert_eq!(
+        f.host
+            .reload_configuration(&caller, 0, prepared(5))
+            .await
+            .unwrap_err()
+            .kind(),
+        Some(FaultKind::HostConfigConflict),
+    );
+    let inspect = json!({"action":"inspect","target":{"kind":"team"}});
+    root_call.tool("root-capacity", inspect.clone());
+    let root_call = f.next(&root).await;
+    coordinating.tool("lead-capacity", inspect);
+    let coordinating = f.next(&lead).await;
+    assert_eq!(root_call.source.turn.turn_id, original_turn);
+    for call in [&root_call, &coordinating] {
         assert_eq!(
-            coordinating.last_tool_result()["error"]["message"],
-            "active direct child limit (2) reached"
+            call.last_tool_result()["delegation_capacity"],
+            json!({"used":4,"limit":3}),
         );
     }
+    root_call.tool("over-capacity-create", json!({"action":"create","resource":"agent","name":"extra","mode":"persistent","text":"another task"}));
+    let root_call = f.next(&root).await;
+    coordinating.tool(
+        "over-capacity-send",
+        json!({"action":"send","target":target(&reserve),"text":"another task","delegate":true}),
+    );
+    let coordinating = f.next(&lead).await;
+    for call in [&root_call, &coordinating] {
+        assert_eq!(
+            call.last_tool_result()["error"]["message"],
+            "active team member limit (3) reached"
+        );
+    }
+    root_call.complete("lead accepted");
+    f.finished(&root_call.source).await;
     assert_eq!(f.host.agents(&f.connection.caller()).unwrap().len(), 4);
-    coordinating.tool("append-at-quota", json!({"action":"send","target":target(&worker),"text":"supplemental steer","delegate":true}));
+    coordinating.tool("append-at-capacity", json!({"action":"send","target":target(&worker),"text":"supplemental steer","delegate":true}));
     let coordinating = f.next(&lead).await;
     assert_eq!(
         coordinating.last_tool_result()["result"]["delivery"],
@@ -273,6 +400,10 @@ async fn granted_member_shares_two_active_slots_across_create_and_send() {
     .await
     .unwrap();
 
+    f.host
+        .reload_configuration(&caller, 1, prepared(4))
+        .await
+        .unwrap();
     coordinating.tool(
         "fill-released-slot",
         json!({"action":"send","target":target(&reserve),"text":"now admitted","delegate":true}),
@@ -284,6 +415,7 @@ async fn granted_member_shares_two_active_slots_across_create_and_send() {
         "accepted"
     );
     created_worker.complete("created worker done");
+    third_worker.complete("third worker done");
     reserve_call.complete("reserve worker done");
     coordinating.complete("coordination done");
 }

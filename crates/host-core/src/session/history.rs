@@ -479,7 +479,6 @@ impl SessionController {
         {
             state.paused = false;
             state.parent_paused = false;
-            state.failure_paused = false;
             state.unloaded_with_input = false;
             true
         } else {
@@ -657,10 +656,8 @@ impl SessionController {
                     .push(entry.clone());
                 state.tree.push(&entry.entry).expect("accepted terminal");
                 state.info.last_activity_at = state.info.last_activity_at.max(recorded_at);
-                state.last_outcome = Some(outcome);
                 Some((binding, vec![entry]))
             };
-            self.checkpoint_activity_locked(&mut state);
             self.publish(&mut state);
             save
         };

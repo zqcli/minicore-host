@@ -46,14 +46,7 @@ async fn real_files_confirm_response_tool_and_turn_boundaries_before_continuatio
     });
     // Install the real metadata owner, then finish the paused-input checkpoint
     // before binding/model acceptance so it cannot mask a missing history one.
-    let record = fixture.store.load().unwrap();
-    *fixture.session.store.lock().unwrap() = Some(fixture.store.clone());
-    {
-        let mut state = fixture.session.state.lock().unwrap();
-        state.info.created_at = record.data.created_at;
-        state.info.last_activity_at = record.data.last_activity_at;
-        state.record_base = Some(record);
-    }
+    install_metadata_owner(&fixture);
     fixture.session.pause(&fixture.connection.caller()).unwrap();
     send(&fixture, "run tool");
     until(&fixture, |state| state.record_work.is_none()).await;
@@ -124,13 +117,23 @@ async fn real_files_confirm_response_tool_and_turn_boundaries_before_continuatio
     {
         let state = fixture.session.state.lock().unwrap();
         assert!(state.completed.is_empty());
+        assert_eq!(state.last_outcome, None);
         assert_eq!(
             state.active.as_ref().unwrap().info.state,
             TurnState::Finalizing
         );
     }
+    until(&fixture, |state| state.record_work.is_none()).await;
+    assert_eq!(fixture.store.load().unwrap().data.last_outcome, None);
     gates[3].add_permits(1);
-    until(&fixture, |state| state.completed.len() == 1).await;
+    until(&fixture, |state| {
+        state.completed.len() == 1 && state.record_work.is_none()
+    })
+    .await;
+    assert_eq!(
+        fixture.store.load().unwrap().data.last_outcome,
+        Some(TurnOutcome::Completed)
+    );
     let saved = records(&fixture);
     assert_eq!(saved.len(), 5);
     assert_eq!(
@@ -178,7 +181,12 @@ async fn real_partial_is_saved_as_partial_without_fabricated_assistant() {
     let result = state.completed.values().next().unwrap();
     assert_eq!(result.partials.len(), 1);
     assert_eq!(result.info.persistence, PersistenceState::Persisted);
-    assert!(!state.failure_paused);
+    assert_eq!(state.last_outcome, Some(TurnOutcome::Failed));
+    assert!(
+        SessionController::control_facts(&state)
+            .pause_reasons
+            .is_empty()
+    );
 }
 
 #[tokio::test]

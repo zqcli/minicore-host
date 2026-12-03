@@ -112,7 +112,7 @@ impl ModelDriverFailure {
 }
 
 pub(super) struct AttemptFailure {
-    pub(super) error: ModelError,
+    pub(super) error: Box<ModelError>,
     pub(super) deadline_source: Option<DeadlineSource>,
     partial: Option<Box<ModelPartial>>,
     usage: Option<crate::model::Usage>,
@@ -121,7 +121,7 @@ pub(super) struct AttemptFailure {
 impl AttemptFailure {
     pub(super) fn new(error: ModelError) -> Self {
         Self {
-            error,
+            error: Box::new(error),
             deadline_source: None,
             partial: None,
             usage: None,
@@ -130,7 +130,7 @@ impl AttemptFailure {
 
     pub(super) fn deadline(error: ModelError, source: DeadlineSource) -> Self {
         Self {
-            error,
+            error: Box::new(error),
             deadline_source: Some(source),
             partial: None,
             usage: None,
@@ -139,7 +139,7 @@ impl AttemptFailure {
 
     pub(super) fn into_driver_failure(self) -> ModelDriverFailure {
         ModelDriverFailure {
-            error: Box::new(self.error),
+            error: self.error,
             deadline_source: self.deadline_source,
             partial: self.partial,
             usage: self.usage,

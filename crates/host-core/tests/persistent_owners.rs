@@ -1,21 +1,22 @@
 //! Real temporary files, production owners and real Runtime. The model is an
 //! explicitly scripted in-process fixture, not a live provider or TUI test.
+#[path = "support/persistent.rs"]
+mod model_fixture;
 #[path = "../../../tests/support/session_update.rs"]
 mod session_update;
 use futures_util::stream;
 use minicore_host_core::*;
 use minicore_host_protocol::*;
 use minicore_host_runtime::{
-    ExecutionConfig, ExecutionOptions, HistoryItem,
+    HistoryItem,
     model::{
         Model, ModelCallContext, ModelDescriptor, ModelEvent, ModelFinishReason, ModelRequest,
         ModelStartFuture, ModelStream, ReasoningPreference as RuntimeReasoning,
     },
-    prompt::DefaultPromptProvider,
-    tools::ToolSet,
 };
 use minicore_host_storage::testing::read_history_text;
 use minicore_host_storage::*;
+use model_fixture::{Resources, config, input, resources, settings};
 use session_update::commit_session_config;
 use std::{
     collections::BTreeSet,
@@ -23,92 +24,6 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-struct ScriptedModel {
-    descriptor: ModelDescriptor,
-    seen: Arc<Mutex<Vec<ModelRequest>>>,
-}
-impl Model for ScriptedModel {
-    fn descriptor(&self) -> &ModelDescriptor {
-        &self.descriptor
-    }
-    fn start<'a>(&'a self, request: ModelRequest, _: ModelCallContext) -> ModelStartFuture<'a> {
-        self.seen.lock().unwrap().push(request);
-        Box::pin(async {
-            Ok(Box::pin(stream::iter([
-                Ok(ModelEvent::text_delta("fixture response")),
-                Ok(ModelEvent::Finish {
-                    reason: ModelFinishReason::Stop,
-                }),
-            ])) as ModelStream)
-        })
-    }
-}
-struct Resources {
-    model: Arc<dyn Model>,
-}
-impl ResourceResolver for Resources {
-    fn validate(&self, config: &SessionConfig) -> Result<(), Fault> {
-        if config.model.as_str() == "test/model" {
-            Ok(())
-        } else {
-            Err(Fault::new(
-                FaultKind::SessionResourceMissing,
-                "fixture model missing",
-            ))
-        }
-    }
-    fn resolve<'a>(&'a self, config: &'a SessionConfig) -> ResourceFuture<'a> {
-        Box::pin(async move {
-            self.validate(config)?;
-            Ok(BoundResources {
-                execution: ExecutionConfig::new(
-                    Arc::clone(&self.model),
-                    RuntimeReasoning::Auto,
-                    ToolSet::default(),
-                    None,
-                    Arc::new(DefaultPromptProvider::new(None)),
-                )
-                .unwrap(),
-                options: ExecutionOptions::default(),
-            })
-        })
-    }
-}
-fn resources() -> (Arc<dyn ResourceResolver>, Arc<Mutex<Vec<ModelRequest>>>) {
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let model = ScriptedModel {
-        descriptor: ModelDescriptor::new(
-            "test/model".parse().unwrap(),
-            128_000,
-            BTreeSet::from([RuntimeReasoning::Auto]),
-            true,
-        )
-        .unwrap(),
-        seen: Arc::clone(&seen),
-    };
-    (
-        Arc::new(Resources {
-            model: Arc::new(model),
-        }),
-        seen,
-    )
-}
-fn settings(name: &str) -> HostSettings {
-    HostSettings { name: name.into() }
-}
-fn config() -> AgentConfig {
-    let mut value = AgentConfig::default();
-    value.session_defaults.model = "test/model".parse().unwrap();
-    value
-}
-fn input(text: &str) -> MessageInput {
-    MessageInput {
-        message_id: MessageId::new().unwrap(),
-        mode: MessageMode::FollowUp,
-        text: text.into(),
-        in_reply_to: None,
-    }
-}
 fn seed(path: &Path) -> (HostId, AgentId, Vec<SessionId>) {
     let root = DataRoot::acquire(path).unwrap();
     let host_id = HostId::new().unwrap();
@@ -3622,7 +3537,10 @@ async fn main_session_unified_status_and_last_outcome_persist_across_reopen() {
     assert_eq!(turn.info.outcome, Some(TurnOutcome::Completed));
 
     let after_turn = wait_state(&host, &caller, &target, |state| {
-        state.status == SessionStatus::Idle && state.last_outcome == Some(TurnOutcome::Completed)
+        state.status == SessionStatus::Idle
+            && state.last_outcome == Some(TurnOutcome::Completed)
+            && !state.metadata_saving
+            && state.metadata_fault.is_none()
     })
     .await;
     assert_eq!(after_turn.status, SessionStatus::Idle);

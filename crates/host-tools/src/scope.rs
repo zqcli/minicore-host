@@ -1,4 +1,4 @@
-use crate::{action::DelegationGrant, *};
+use crate::*;
 use minicore_host_protocol::*;
 use serde::Serialize;
 use std::collections::{HashSet, VecDeque};
@@ -8,14 +8,12 @@ use std::{
     num::NonZeroUsize,
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 use tokio::sync::{Notify, OnceCell};
 use tokio_util::sync::CancellationToken;
 
-/// Root-scope active delegation ceiling preventing runaway multi-level fan-out.
-pub const MAX_SCOPE_ACTIVE_CHILDREN: usize = 12;
 /// Global LRU cap on completed temporary (memory) child Sessions kept open for
 /// inspection across the Host. Active/running children are never counted here
 /// and are never evicted.
@@ -33,7 +31,6 @@ pub struct MemberPromptSnapshot {
     pub parent: SessionRef,
     pub root: SessionRef,
     pub allow_delegation: bool,
-    pub max_children: Option<usize>,
 }
 
 fn now_unix_ms() -> i64 {
@@ -92,8 +89,8 @@ pub(crate) enum MemberInspectTarget {
     Settled(SettledMember),
 }
 
-/// Resolution result for `send`: either a direct `MessageTarget` or an
-/// automatic continuation of a settled, still-retained scope member.
+/// Resolution result for `send`: either a direct `MessageTarget` or a
+/// direct-parent continuation of a settled, still-retained scope member.
 pub(crate) enum ResolvedSendTarget {
     Message(MessageTarget),
     ContinueMember {
@@ -122,8 +119,8 @@ impl Default for ScopeManager {
 struct Registry {
     host: Option<(HostId, HostIncarnation)>,
     roots: HashMap<SessionRef, Arc<Scope>>,
-    members: HashMap<SessionRef, RegisteredMember>,
-    reserved_names: HashSet<(SessionRef, String)>,
+    members: HashMap<SessionRef, Weak<Scope>>,
+    pending_creates: HashMap<SessionRef, HashSet<String>>,
     retained_temporary: VecDeque<RetainedTemporary>,
 }
 struct RetainedTemporary {
@@ -132,14 +129,42 @@ struct RetainedTemporary {
     scope: Weak<Scope>,
     permit: Arc<dyn DelegationPort>,
 }
-struct RegisteredMember {
-    scope: Weak<Scope>,
-    // Release at unregistration, even if another operation still holds Member.
-    _parent_slot: Option<ChildSlot>,
-}
 impl Registry {
     fn member_scope(&self, session: &SessionRef) -> Option<Arc<Scope>> {
-        self.members.get(session)?.scope.upgrade()
+        self.members.get(session)?.upgrade()
+    }
+    fn pending_count(&self, root: &SessionRef) -> usize {
+        self.pending_creates.get(root).map_or(0, HashSet::len)
+    }
+    fn check_admission(
+        &self,
+        root: &SessionRef,
+        members: Option<&HashMap<SessionRef, Arc<Member>>>,
+        name: Option<&str>,
+        limit: NonZeroUsize,
+    ) -> Result<(), Fault> {
+        if self.pending_count(root) + members.map_or(0, HashMap::len) >= limit.get() {
+            return Err(Fault::new(
+                FaultKind::SessionBusy,
+                format!("active team member limit ({limit}) reached"),
+            ));
+        }
+        if let Some(name) = name
+            && (self
+                .pending_creates
+                .get(root)
+                .is_some_and(|pending| pending.contains(name))
+                || members.is_some_and(|members| {
+                    members
+                        .values()
+                        .any(|m| m.registration.name.as_deref() == Some(name))
+                }))
+        {
+            return Err(duplicate_member_fault(
+                &members.map(registered_member_names).unwrap_or_default(),
+            ));
+        }
+        Ok(())
     }
 }
 struct Scope {
@@ -160,7 +185,7 @@ struct Member {
     depth: usize,
     started_at: Instant,
     started_at_ms: i64,
-    child_quota: Option<Arc<ChildQuota>>,
+    allow_delegation: bool,
     scope: Weak<Scope>,
     permit: OnceCell<Arc<dyn DelegationPort>>,
     dispatch: tokio::sync::Mutex<()>,
@@ -174,83 +199,42 @@ struct Sink(Weak<Member>);
 
 #[derive(Default)]
 pub(crate) struct DelegationStart {
-    pub grant: Option<DelegationGrant>,
+    // Explicit false is a startup-only field just like true.
+    pub allow_delegation: Option<bool>,
     pub temporary: bool,
     pub name: Option<String>,
     pub reservation: Option<CreateReservation>,
 }
 
-/// Reserve before owner creation I/O. Carry the same slot and member-name
-/// reservation into registration, or release both on drop without touching
-/// the active relationship tables.
+/// The reserved name also represents one team slot until registration.
 pub(crate) struct CreateReservation {
-    slot: Option<ChildSlot>,
-    name: Option<NameReservation>,
-}
-struct NameReservation {
     manager: Weak<ScopeManager>,
-    key: (SessionRef, String),
-    released: bool,
+    root: SessionRef,
+    name: Option<String>,
 }
-impl NameReservation {
-    fn take_key(&mut self) -> (SessionRef, String) {
-        self.released = true;
-        self.key.clone()
+impl CreateReservation {
+    fn release(&mut self, registry: &mut Registry) {
+        let Some(name) = self.name.take() else {
+            return;
+        };
+        let pending = registry
+            .pending_creates
+            .get_mut(&self.root)
+            .expect("an outstanding reservation has a pending create");
+        pending.remove(&name);
+        if pending.is_empty() {
+            registry.pending_creates.remove(&self.root);
+        }
     }
 }
-impl Drop for NameReservation {
+impl Drop for CreateReservation {
     fn drop(&mut self) {
-        if !self.released
+        if self.name.is_some()
             && let Some(manager) = self.manager.upgrade()
             && let Ok(mut registry) = manager.state.lock()
         {
-            registry.reserved_names.remove(&self.key);
+            self.release(&mut registry);
         }
-    }
-}
-impl CreateReservation {
-    fn into_slot(
-        mut self,
-        quota: Option<&Arc<ChildQuota>>,
-        registry: &mut Registry,
-    ) -> Result<Option<ChildSlot>, Fault> {
-        if let Some(mut reserved) = self.name.take() {
-            let key = reserved.take_key();
-            registry.reserved_names.remove(&key);
-        }
-        match (&self.slot, quota) {
-            (None, None) => Ok(None),
-            (Some(slot), Some(quota)) if Arc::ptr_eq(&slot.0, quota) => Ok(self.slot.take()),
-            _ => Err(Fault::new(
-                FaultKind::SessionOwnershipMismatch,
-                "caller delegation changed before task acceptance",
-            )),
-        }
-    }
-}
-struct ChildQuota {
-    limit: NonZeroUsize,
-    used: AtomicUsize,
-}
-struct ChildSlot(Arc<ChildQuota>);
-impl ChildQuota {
-    fn reserve(self: &Arc<Self>) -> Result<ChildSlot, Fault> {
-        self.used
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                (used < self.limit.get()).then(|| used + 1)
-            })
-            .map_err(|_| {
-                Fault::new(
-                    FaultKind::SessionBusy,
-                    format!("active direct child limit ({}) reached", self.limit),
-                )
-            })?;
-        Ok(ChildSlot(Arc::clone(self)))
-    }
-}
-impl Drop for ChildSlot {
-    fn drop(&mut self) {
-        self.0.used.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -348,56 +332,47 @@ impl ScopeManager {
 
     pub(crate) fn reserve_create(
         self: &Arc<Self>,
-        source: &SessionRef,
-        grant: Option<DelegationGrant>,
-        member: Option<&str>,
+        port: &dyn TurnPort,
+        name: &str,
+        allow_delegation: Option<bool>,
     ) -> Result<CreateReservation, Fault> {
+        let limit = port.max_active_team_members()?;
+        let source = &port.source().session;
         let mut registry = self.state.lock().expect("scope registry poisoned");
-        let member_scope = registry.member_scope(source);
-        let root = member_scope
-            .as_ref()
-            .map(|scope| scope.root.clone())
-            .unwrap_or_else(|| source.clone());
-        let existing_scope = member_scope
-            .as_ref()
-            .cloned()
-            .or_else(|| registry.roots.get(&root).cloned());
-        if let Some(scope) = &existing_scope {
+        let scope = registry
+            .member_scope(source)
+            .or_else(|| registry.roots.get(source).cloned());
+        let root = scope.as_ref().map_or(source, |scope| &scope.root);
+        if let Some(scope) = &scope {
             scope.ensure_open()?;
         }
-        if let Some(member_name) = member {
-            let active_members = existing_scope
-                .as_ref()
-                .map(|scope| active_member_names(scope))
-                .unwrap_or_default();
-            let key = (root.clone(), member_name.to_owned());
-            if registry.reserved_names.contains(&key)
-                || active_members
-                    .iter()
-                    .any(|existing| existing == member_name)
-            {
-                return Err(duplicate_member_fault(&active_members));
-            }
-        }
-        let slot = if let Some(scope) = &member_scope {
-            let members = scope.members.lock().expect("scope members poisoned");
-            Some(members[source].quota_for_delegation(grant)?.reserve()?)
-        } else {
-            None
-        };
-        let name = member.map(|member_name| {
-            let key = (root, member_name.to_owned());
-            registry.reserved_names.insert(key.clone());
-            NameReservation {
-                manager: Arc::downgrade(self),
-                key,
-                released: false,
-            }
-        });
-        Ok(CreateReservation { slot, name })
+        let members = scope
+            .as_ref()
+            .map(|scope| scope.members.lock().expect("scope members poisoned"));
+        delegation_depth(
+            root,
+            source,
+            members.as_ref().and_then(|members| members.get(source)),
+            allow_delegation,
+        )?;
+        registry.check_admission(root, members.as_deref(), Some(name), limit)?;
+        registry
+            .pending_creates
+            .entry(root.clone())
+            .or_default()
+            .insert(name.to_owned());
+        Ok(CreateReservation {
+            manager: Arc::downgrade(self),
+            root: root.clone(),
+            name: Some(name.to_owned()),
+        })
     }
 
-    async fn scope(self: &Arc<Self>, port: &Arc<dyn TurnPort>) -> Result<Arc<Scope>, Fault> {
+    async fn scope(
+        self: &Arc<Self>,
+        port: &Arc<dyn TurnPort>,
+        reserved_root: Option<&SessionRef>,
+    ) -> Result<Arc<Scope>, Fault> {
         port.check_active()?;
         let source = port.source();
         let scope = {
@@ -410,10 +385,20 @@ impl ScopeManager {
                 ));
             }
             registry.host.get_or_insert(identity);
-            if let Some(scope) = registry.member_scope(&source.session) {
+            let existing = registry
+                .member_scope(&source.session)
+                .or_else(|| registry.roots.get(&source.session).cloned());
+            let root = existing
+                .as_ref()
+                .map_or(&source.session, |scope| &scope.root);
+            if reserved_root.is_some_and(|reserved| reserved != root) {
+                return Err(Fault::new(
+                    FaultKind::SessionOwnershipMismatch,
+                    "caller delegation changed before task acceptance",
+                ));
+            }
+            if let Some(scope) = existing {
                 scope
-            } else if let Some(scope) = registry.roots.get(&source.session) {
-                Arc::clone(scope)
             } else {
                 let scope = Arc::new(Scope {
                     root: source.session.clone(),
@@ -540,8 +525,15 @@ impl ScopeManager {
                 return port.send(SendMessage::new(input, target)).await;
             }
             (None, Some(mut start)) => {
-                let scope = self.scope(&port).await?;
+                let scope = self
+                    .scope(&port, start.reservation.as_ref().map(|r| &r.root))
+                    .await?;
                 let source = port.source();
+                let limit = start
+                    .reservation
+                    .is_none()
+                    .then(|| port.max_active_team_members())
+                    .transpose()?;
                 let mut registry = self.state.lock().expect("scope registry poisoned");
                 scope.ensure_open()?;
                 if registry.roots.contains_key(&target) {
@@ -562,42 +554,27 @@ impl ScopeManager {
                     check_append(Some(&start), &registered)?;
                     registered
                 } else {
+                    let mut members = scope.members.lock().expect("scope members poisoned");
+                    let depth = delegation_depth(
+                        &scope.root,
+                        &source.session,
+                        members.get(&source.session),
+                        start.allow_delegation,
+                    )?;
+                    if let Some(mut reservation) = start.reservation.take() {
+                        // Convert the held slot under the same registry lock.
+                        reservation.release(&mut registry);
+                    } else {
+                        registry.check_admission(
+                            &scope.root,
+                            Some(&members),
+                            start.name.as_deref(),
+                            limit.expect("unreserved start has a sampled limit"),
+                        )?;
+                    }
                     registry
                         .retained_temporary
                         .retain(|entry| entry.session != target);
-                    let mut members = scope.members.lock().expect("scope members poisoned");
-                    if members.len() >= MAX_SCOPE_ACTIVE_CHILDREN {
-                        return Err(Fault::new(
-                            FaultKind::SessionBusy,
-                            format!(
-                                "root delegation scope active child limit ({MAX_SCOPE_ACTIVE_CHILDREN}) reached"
-                            ),
-                        ));
-                    }
-                    let parent = members.get(&source.session);
-                    if parent.is_none() && source.session != scope.root {
-                        return Err(Fault::new(
-                            FaultKind::SessionOwnershipMismatch,
-                            "caller no longer belongs to this delegation scope",
-                        ));
-                    }
-                    let quota = parent
-                        .map(|parent| parent.quota_for_delegation(start.grant))
-                        .transpose()?;
-                    let slot = match start.reservation.take() {
-                        None => quota.map(ChildQuota::reserve).transpose()?,
-                        Some(reservation) => reservation.into_slot(quota, &mut registry)?,
-                    };
-                    if let Some(member_name) = start.name.as_deref() {
-                        let active_names = active_member_names_from_map(&members);
-                        if registry
-                            .reserved_names
-                            .contains(&(scope.root.clone(), member_name.to_owned()))
-                            || active_names.iter().any(|existing| existing == member_name)
-                        {
-                            return Err(duplicate_member_fault(&active_names));
-                        }
-                    }
                     let member = Arc::new(Member {
                         registration: DelegationRegistration {
                             host_id: source.host_id.clone(),
@@ -610,16 +587,10 @@ impl ScopeManager {
                             temporary: start.temporary,
                             name: start.name,
                         },
-                        depth: parent.map_or(1, |parent| parent.depth + 1),
+                        depth,
                         started_at: Instant::now(),
                         started_at_ms: now_unix_ms(),
-                        child_quota: match start.grant {
-                            Some(DelegationGrant::Allowed(limit)) => Some(Arc::new(ChildQuota {
-                                limit,
-                                used: AtomicUsize::new(0),
-                            })),
-                            _ => None,
-                        },
+                        allow_delegation: start.allow_delegation == Some(true),
                         scope: Arc::downgrade(&scope),
                         permit: OnceCell::new(),
                         dispatch: tokio::sync::Mutex::new(()),
@@ -630,13 +601,7 @@ impl ScopeManager {
                         done: Notify::new(),
                     });
                     members.insert(target.clone(), Arc::clone(&member));
-                    registry.members.insert(
-                        target,
-                        RegisteredMember {
-                            scope: Arc::downgrade(&scope),
-                            _parent_slot: slot,
-                        },
-                    );
+                    registry.members.insert(target, Arc::downgrade(&scope));
                     scope.state_changed.notify_waiters();
                     member
                 }
@@ -768,17 +733,11 @@ impl ScopeManager {
             .name
             .clone()
             .unwrap_or_else(|| caller.session_id.as_str().to_owned());
-        let allow_delegation = self_member.child_quota.is_some();
-        let max_children = self_member
-            .child_quota
-            .as_ref()
-            .map(|quota| quota.limit.get());
         Some(MemberPromptSnapshot {
             self_member: self_name,
             parent: self_member.registration.parent.clone(),
             root: scope.root.clone(),
-            allow_delegation,
-            max_children,
+            allow_delegation: self_member.allow_delegation,
         })
     }
 
@@ -786,8 +745,8 @@ impl ScopeManager {
     /// - Delegated children may use `kind:parent` to target their exact direct parent.
     /// - Both parents and delegated members may use `kind:member` within their scope,
     ///   regardless of whether the member is currently active or already settled
-    ///   (sending to a settled, still-retained member automatically continues it
-    ///   as a new delegated run preserving conversation history).
+    ///   (only its original direct parent continues a settled member as a new
+    ///   delegated run; peers send ordinary messages without changing ownership).
     /// - Delegated children cannot send outside their scope.
     pub(crate) fn resolve_send_target(
         &self,
@@ -843,14 +802,29 @@ impl ScopeManager {
                         "target member '{member}' session was already released or closed and cannot continue; create a new member instead"
                     )));
                 }
-                return Ok(ResolvedSendTarget::ContinueMember {
-                    target: SessionRef {
-                        agent_id: found.agent_id.clone(),
-                        session_id: found.session_id.clone(),
-                    },
-                    member: found.member.clone().unwrap_or(member),
-                    temporary: found.temporary,
-                });
+                let target = SessionRef {
+                    agent_id: found.agent_id.clone(),
+                    session_id: found.session_id.clone(),
+                };
+                if registry.roots.contains_key(&target)
+                    || registry
+                        .member_scope(&target)
+                        .is_some_and(|current| !Arc::ptr_eq(&current, &scope))
+                {
+                    return Err(Fault::new(
+                        FaultKind::SessionOwnershipMismatch,
+                        "target member now belongs to another delegation scope",
+                    ));
+                }
+                return if found.parent_session_id == caller.session_id {
+                    Ok(ResolvedSendTarget::ContinueMember {
+                        target,
+                        member: found.member.clone().unwrap_or(member),
+                        temporary: found.temporary,
+                    })
+                } else {
+                    Ok(ResolvedSendTarget::Message(target.into()))
+                };
             }
             let known = known_member_names(&members, &settled);
             return Err(unknown_scope_member_fault(&known));
@@ -1279,7 +1253,7 @@ impl ScopeManager {
         &self,
         caller: &SessionRef,
         port: &dyn TurnPort,
-    ) -> serde_json::Value {
+    ) -> Result<serde_json::Value, Fault> {
         let agents = available_agent_lookup(port);
         let agent_meta = |agent_id: &AgentId| -> (String, String) {
             agents
@@ -1287,12 +1261,29 @@ impl ScopeManager {
                 .cloned()
                 .unwrap_or_else(|| (agent_id.as_str().to_owned(), String::new()))
         };
-        let scope = {
+        let limit = port.max_active_team_members()?;
+        let (scope, mut active_members, used) = {
             let registry = self.state.lock().expect("scope registry poisoned");
-            registry
+            let scope = registry
                 .member_scope(caller)
-                .or_else(|| registry.roots.get(caller).cloned())
+                .or_else(|| registry.roots.get(caller).cloned());
+            let active_members: Vec<_> = scope
+                .as_ref()
+                .map(|scope| {
+                    scope
+                        .members
+                        .lock()
+                        .expect("scope members poisoned")
+                        .values()
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            let root = scope.as_ref().map_or(caller, |scope| &scope.root);
+            let used = registry.pending_count(root) + active_members.len();
+            (scope, active_members, used)
         };
+        let capacity = serde_json::json!({"used": used, "limit": limit.get()});
         let Some(scope) = scope else {
             let root_entry =
                 project_root_member(caller, caller, &agent_meta(&caller.agent_id), port);
@@ -1308,29 +1299,20 @@ impl ScopeManager {
                 "agent_id": caller.agent_id,
                 "session_id": caller.session_id,
             });
-            return serde_json::json!({
+            return Ok(serde_json::json!({
                 "kind": "team.inspect",
                 "host_id": port.source().host_id,
                 "scope_root": caller,
+                "delegation_capacity": capacity,
                 "self": self_obj,
                 "parent": serde_json::Value::Null,
                 "running_count": counts.running,
                 "idle_count": counts.idle,
                 "closed_count": counts.closed,
                 "members": [root_entry],
-            });
+            }));
         };
-        let active_members: Vec<Arc<Member>> = {
-            let mut list: Vec<_> = scope
-                .members
-                .lock()
-                .expect("scope members poisoned")
-                .values()
-                .cloned()
-                .collect();
-            list.sort_by_key(|m| (m.depth, m.started_at_ms));
-            list
-        };
+        active_members.sort_by_key(|m| (m.depth, m.started_at_ms));
         let active_refs: HashSet<(AgentId, SessionId)> = active_members
             .iter()
             .map(|m| {
@@ -1414,17 +1396,18 @@ impl ScopeManager {
             port,
             true,
         );
-        serde_json::json!({
+        Ok(serde_json::json!({
             "kind": "team.inspect",
             "host_id": port.source().host_id,
             "scope_root": scope.root,
+            "delegation_capacity": capacity,
             "self": self_obj,
             "parent": parent_obj,
             "running_count": counts.running,
             "idle_count": counts.idle,
             "closed_count": counts.closed,
             "members": members,
-        })
+        }))
     }
 
     /// Validate before polling input so a pending steer cannot hide a self-wait.
@@ -1695,18 +1678,6 @@ impl ScopeHooks for Scope {
     }
 }
 impl Member {
-    fn quota_for_delegation(
-        &self,
-        grant: Option<DelegationGrant>,
-    ) -> Result<&Arc<ChildQuota>, Fault> {
-        if matches!(grant, Some(DelegationGrant::Allowed(_))) {
-            return Err(invalid("only a root Session can grant delegation"));
-        }
-        self.child_quota.as_ref().ok_or_else(|| {
-            invalid("this delegated Session is not allowed to start new delegated work")
-        })
-    }
-
     async fn wait_done(&self) -> Result<(), Fault> {
         loop {
             let changed = self.done.notified();
@@ -1947,16 +1918,9 @@ impl DelegationSink for Sink {
         Ok(())
     }
 }
-fn active_member_names(scope: &Scope) -> Vec<String> {
-    let members = scope.members.lock().expect("scope members poisoned");
-    active_member_names_from_map(&members)
-}
-fn active_member_names_from_map(members: &HashMap<SessionRef, Arc<Member>>) -> Vec<String> {
+fn registered_member_names(members: &HashMap<SessionRef, Arc<Member>>) -> Vec<String> {
     let mut names: Vec<String> = members
         .values()
-        .filter(|entry| {
-            !entry.finishing.load(Ordering::Acquire) && !entry.settled.load(Ordering::Acquire)
-        })
         .filter_map(|entry| entry.registration.name.clone())
         .collect();
     names.sort();
@@ -1999,7 +1963,7 @@ fn unknown_scope_member_fault(known: &[String]) -> Fault {
     }
 }
 fn check_append(start: Option<&DelegationStart>, existing: &Member) -> Result<(), Fault> {
-    if start.is_some_and(|start| start.grant.is_some()) {
+    if start.is_some_and(|start| start.allow_delegation.is_some()) {
         return Err(invalid(
             "delegation grant fields cannot change an existing relationship",
         ));
@@ -2012,6 +1976,31 @@ fn check_append(start: Option<&DelegationStart>, existing: &Member) -> Result<()
         ));
     }
     Ok(())
+}
+fn delegation_depth(
+    root: &SessionRef,
+    caller: &SessionRef,
+    parent: Option<&Arc<Member>>,
+    grant: Option<bool>,
+) -> Result<usize, Fault> {
+    if let Some(parent) = parent {
+        if grant == Some(true) {
+            return Err(invalid("only a root Session can grant delegation"));
+        }
+        if !parent.allow_delegation {
+            return Err(invalid(
+                "this delegated Session is not allowed to start new delegated work",
+            ));
+        }
+        Ok(parent.depth + 1)
+    } else if caller == root {
+        Ok(1)
+    } else {
+        Err(Fault::new(
+            FaultKind::SessionOwnershipMismatch,
+            "caller no longer belongs to this delegation scope",
+        ))
+    }
 }
 fn closed() -> Fault {
     Fault::new(

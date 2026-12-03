@@ -1,8 +1,8 @@
 //! Real Host/Runtime owner fixture with an explicit gated model test double.
 use futures_util::stream;
 use minicore_host_core::{
-    BoundResources, ConnectionHandle, Host, PreparedTurnBinding, ResourceFuture, ResourceResolver,
-    TurnSource,
+    BoundResources, ConnectionHandle, Host, HostConfig, PreparedHostConfiguration,
+    PreparedTurnBinding, ResourceFuture, ResourceResolver, TurnSource,
 };
 use minicore_host_protocol::*;
 use minicore_host_runtime::{
@@ -157,18 +157,27 @@ pub(crate) struct Fixture {
 }
 impl Fixture {
     pub(crate) fn new() -> Self {
+        Self::with_configuration(HostConfig::default()).0
+    }
+    pub(crate) fn with_configuration(config: HostConfig) -> (Self, Arc<Resources>) {
         let (calls, called) = mpsc::unbounded_channel();
         let mut tools = ToolRegistry::new();
         tools
             .register(Arc::new(AgentToolFactory::new(ScopeManager::new())))
             .unwrap();
-        let host = Host::memory(Arc::new(Resources { calls, tools })).unwrap();
+        let resources = Arc::new(Resources { calls, tools });
+        let candidate =
+            PreparedHostConfiguration::new(config, resources.clone(), Vec::new(), None).unwrap();
+        let host = Host::memory_configured(candidate).unwrap();
         let connection = host.connect().unwrap();
-        Self {
-            host,
-            connection,
-            calls: called,
-        }
+        (
+            Self {
+                host,
+                connection,
+                calls: called,
+            },
+            resources,
+        )
     }
     pub(crate) fn send(&self, target: &SessionRef, text: &str) -> MessageId {
         let message = MessageInput {

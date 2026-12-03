@@ -4,7 +4,10 @@ use minicore_host_core as core;
 use minicore_host_protocol::*;
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::sync::{Arc, Weak};
+use std::{
+    num::NonZeroUsize,
+    sync::{Arc, Weak},
+};
 
 mod inspect;
 
@@ -143,6 +146,9 @@ impl CoreTurnPort {
     }
 }
 impl TurnPort for CoreTurnPort {
+    fn max_active_team_members(&self) -> Result<NonZeroUsize, Fault> {
+        self.capability.max_active_team_members()
+    }
     fn source(&self) -> &ToolSource {
         &self.source
     }

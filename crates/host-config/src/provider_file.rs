@@ -2,7 +2,7 @@
 use crate::{
     DollarValue, HeaderStringSource, HeaderValueSource, HeadersConfig, InlineSecrets,
     ModelSettings, NetworkProfile, ProviderApi, ProviderHeaderEntry, ProviderSettings,
-    ResponsesStream, invalid, is_valid_env_identifier, parse_dollar_value, provider_endpoint,
+    ResponsesStream, invalid, is_valid_env_identifier, parse_dollar_value,
     validate_literal_header_name, validate_literal_header_value, validate_proxy_literal,
 };
 use minicore_host_protocol::{Fault, ModelRef, ReasoningPreference, WebSearchMode};
@@ -75,14 +75,11 @@ pub(crate) fn expand(
 
     let mut sanitized_providers = BTreeMap::new();
     for (name, provider) in providers {
-        if name.is_empty() || name.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
-            return Err(invalid("invalid provider name"));
-        }
         let env = match provider.api_key.strip_prefix('$') {
             Some(env_name) if is_valid_env_identifier(env_name) => env_name.to_owned(),
             Some(_) => {
                 return Err(invalid(format!(
-                    "provider {name} has an invalid API key environment reference"
+                    "provider {name:?} has an invalid API key environment reference"
                 )));
             }
             None if !provider.api_key.is_empty()
@@ -94,30 +91,17 @@ pub(crate) fn expand(
             }
             None => {
                 return Err(invalid(format!(
-                    "provider {name} has an invalid API key literal"
+                    "provider {name:?} has an invalid API key literal"
                 )));
             }
         };
-        if provider.stream.is_some() && !provider.api.supports_stream_transport() {
-            return Err(invalid(format!(
-                "provider {name}: stream requires a provider protocol that supports selectable stream transport"
-            )));
-        }
-        if provider.request_timeout_ms == Some(0) {
-            return Err(invalid(format!(
-                "provider {name} has an invalid request timeout"
-            )));
-        }
-        if provider_endpoint(&provider.baseurl, provider.api).is_none() {
-            return Err(invalid(format!("provider {name} has an invalid baseurl")));
-        }
         let mut headers = Vec::new();
         if let Some(decl) = &provider.headers {
             append_headers(
                 &mut headers,
                 &mut secrets,
                 decl,
-                &format!("provider {name}"),
+                &format!("provider {name:?}"),
             )?;
         }
         sanitized_providers.insert(
@@ -136,25 +120,17 @@ pub(crate) fn expand(
 
     let models = models
         .into_iter()
-        .map(|model| {
-            if !sanitized_providers.contains_key(model.provider.as_str()) {
-                return Err(invalid(format!(
-                    "model {} references an unknown provider",
-                    model.name
-                )));
-            }
-            Ok(ModelSettings {
-                model: model.name,
-                provider: model.provider,
-                provider_model: model.model,
-                context_window: model.context_window,
-                supported_reasoning: model.reasoning,
-                default_reasoning: model.default_reasoning,
-                supports_tools: model.supports_tools,
-                web_search: model.web_search,
-            })
+        .map(|model| ModelSettings {
+            model: model.name,
+            provider: model.provider,
+            provider_model: model.model,
+            context_window: model.context_window,
+            supported_reasoning: model.reasoning,
+            default_reasoning: model.default_reasoning,
+            supports_tools: model.supports_tools,
+            web_search: model.web_search,
         })
-        .collect::<Result<Vec<_>, Fault>>()?;
+        .collect();
     Ok(ExpandedProviders {
         providers: sanitized_providers,
         models,

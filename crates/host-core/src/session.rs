@@ -71,7 +71,6 @@ struct ActiveTurn {
     info: TurnInfo,
     loop_id: LoopId,
     cancellation: CancellationToken,
-    consumed_inputs: Vec<MessageId>,
     bound_inputs: Vec<MessageId>,
     start_history: usize,
     // Native position already handed to the original save owner, not a
@@ -125,7 +124,6 @@ struct SessionState {
     paused: bool,
     parent_paused: bool,
     pause_generation: u64,
-    failure_paused: bool,
     unloaded_with_input: bool,
     agent_enabled: Arc<AtomicBool>,
     residency: Residency,
@@ -145,7 +143,7 @@ struct SessionState {
     input_provenance: input_provenance::InputProvenance,
     history_position: u64,
     inherited_history_len: u64,
-    projection: Option<minicore_host_storage::CompactionProjection>,
+    projection: Option<compaction::ProjectionAtSource>,
     compaction: Option<compaction::CompactionWork>,
     compaction_task: Option<tokio::task::JoinHandle<()>>,
     last_compaction: Option<CompactionActivity>,
@@ -291,7 +289,6 @@ impl SessionController {
             paused: false,
             parent_paused: false,
             pause_generation: 0,
-            failure_paused: false,
             unloaded_with_input: false,
             agent_enabled,
             residency: Residency::Unloaded,
@@ -437,7 +434,6 @@ impl SessionController {
             && !state.paused
             && !state.parent_paused
             && state.compaction.is_none()
-            && !state.failure_paused
             && !state.unloaded_with_input
             && state.agent_enabled.load(Ordering::SeqCst)
             && state.block_reason.is_none()

@@ -324,19 +324,10 @@ impl SessionController {
         self.publish(&mut state);
         Ok(())
     }
-    pub(super) fn record_delegated_input(
-        state: &mut SessionState,
-        turn: &TurnId,
-        message: &MessageId,
-    ) {
-        if let Some(slot) = state.delegation.as_mut() {
-            slot.record_bound(message, turn);
-        }
-    }
     pub(super) fn record_delegated_result(
         state: &mut SessionState,
         result: &TurnResult,
-        consumed_inputs: Vec<MessageId>,
+        bound_inputs: Vec<MessageId>,
     ) {
         if let Some(slot) = state.delegation.as_mut()
             && slot.first_bound_turn.is_some()
@@ -347,12 +338,12 @@ impl SessionController {
                     session_id: state.info.id.clone(),
                     turn_id: result.info.id.clone(),
                 },
-                delegated_message_ids: consumed_inputs
+                delegated_message_ids: bound_inputs
                     .iter()
                     .filter(|id| slot.accepted.contains(*id))
                     .cloned()
                     .collect(),
-                message_ids: consumed_inputs,
+                message_ids: bound_inputs,
             });
             slot.results.push(result.clone());
         }
