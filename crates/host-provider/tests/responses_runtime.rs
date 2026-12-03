@@ -785,8 +785,9 @@ async fn responses_acknowledged_delivery_is_not_retried_without_visible_text() {
         "output":[{"type":"unsupported-output"}]
     }});
     for (rejection, response_id) in [
-        (created.body(), "resp_fixture"),
-        (format!("data: {failed}\n\n"), "resp_failed"),
+        (created.body(), Some("resp_fixture")),
+        // The error-only decode records evidence of output, not malformed metadata.
+        (format!("data: {failed}\n\n"), None),
     ] {
         let fixture = Fixture::start(vec![
             Reply::sse(rejection),
@@ -802,7 +803,7 @@ async fn responses_acknowledged_delivery_is_not_retried_without_visible_text() {
         let partial = failure.partial.unwrap();
         assert!(partial.content.is_empty());
         assert_eq!(
-            partial.provider_replay.unwrap().payload()["response_id"],
+            partial.provider_replay.unwrap().payload()["response_id"].as_str(),
             response_id,
         );
         assert_eq!(fixture.finish().await.len(), 1);
