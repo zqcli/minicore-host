@@ -16,7 +16,9 @@ pub use plan::{
     estimate_request_tokens, prepare, prepare_automatic, prepare_automatic_with_anchor,
     prepare_with_anchor,
 };
-pub use utility::{GenerationFailure, UtilityUsage, generate};
+pub use utility::{
+    CompactionPrompts, GenerationFailure, UtilityUsage, generate, generate_with_prompts,
+};
 
 use minicore_host_runtime::model::ModelError;
 use thiserror::Error;

@@ -1,6 +1,6 @@
 //! Read one complete declaration set; publication belongs to Host owners.
 use crate::{
-    HostConfig, LogSettings, NetworkProfile, RemoteSettings, invalid,
+    HostConfig, HostPrompts, LogSettings, NetworkProfile, RemoteSettings, invalid,
     provider_file::{self, ModelFile, ProviderFile},
 };
 use minicore_host_protocol::{AgentConfig, Fault, ModelRef, Role, SessionDefaults, ToolBinding};
@@ -26,22 +26,33 @@ pub struct LoadedConfiguration {
 }
 
 // Prompt paths exist only in file declarations; owners receive plain text.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct HostPromptsFile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) subagent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) compaction: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) compaction_continuation: Option<String>,
+}
+impl HostPromptsFile {
+    fn is_empty(&self) -> bool {
+        self.host.is_none()
+            && self.subagent.is_none()
+            && self.compaction.is_none()
+            && self.compaction_continuation.is_none()
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct HostFile {
     pub(crate) name: String,
-    #[serde(
-        default,
-        deserialize_with = "present_string",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub(crate) instructions: Option<String>,
-    #[serde(
-        default,
-        deserialize_with = "present_string",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub(crate) instructions_file: Option<String>,
+    #[serde(default, skip_serializing_if = "HostPromptsFile::is_empty")]
+    pub(crate) prompts: HostPromptsFile,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) default_model: Option<ModelRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -79,19 +90,53 @@ pub(crate) struct AgentFile {
     pub(crate) session_defaults: SessionDefaults,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RoleFile {
-    name: String,
-    description: String,
-    #[serde(default, deserialize_with = "present_string")]
-    instructions: Option<String>,
-    #[serde(default, deserialize_with = "present_string")]
-    instructions_file: Option<String>,
+pub(crate) struct RoleFile {
+    pub(crate) name: String,
+    pub(crate) description: String,
+    #[serde(
+        default,
+        deserialize_with = "present_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) instructions: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "present_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) instructions_file: Option<String>,
 }
 
 fn present_string<'de, D: Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
     String::deserialize(input).map(Some)
+}
+
+fn read_prompt_file(root: &Path, declaration: &Path, file: &str) -> Result<String, Fault> {
+    let relative = Path::new(file);
+    if relative.has_root()
+        || file.contains(['\\', ':', '\0'])
+        || relative.extension().and_then(|ext| ext.to_str()) != Some("md")
+    {
+        return Err(file_error(
+            declaration,
+            "load prompt",
+            "use a relative .md path with / separators",
+        ));
+    }
+    let path = root.join(relative);
+    let resolved = path
+        .canonicalize()
+        .map_err(|error| file_error(&path, "resolve prompt file", error))?;
+    if !resolved.starts_with(root) || !resolved.is_file() {
+        return Err(file_error(
+            &path,
+            "load prompt",
+            "expected a regular file inside the configuration directory",
+        ));
+    }
+    std::fs::read_to_string(&resolved).map_err(|error| file_error(&path, "read prompt file", error))
 }
 
 fn resolve_instructions(
@@ -110,30 +155,36 @@ fn resolve_instructions(
             "use inline instructions or an instructions file, not both",
         ));
     }
-    let relative = Path::new(&file);
-    if relative.has_root()
-        || file.contains(['\\', ':', '\0'])
-        || relative.extension().and_then(|ext| ext.to_str()) != Some("md")
-    {
-        return Err(file_error(
-            declaration,
-            "load instructions",
-            "use a relative .md path with / separators",
-        ));
-    }
-    let path = declaration.with_file_name(relative);
-    let resolved = path
-        .canonicalize()
-        .map_err(|error| file_error(&path, "resolve instructions file", error))?;
-    if !resolved.starts_with(root) || !resolved.is_file() {
-        return Err(file_error(
-            &path,
-            "load instructions",
-            "expected a regular file inside the configuration directory",
-        ));
-    }
-    std::fs::read_to_string(&resolved)
-        .map_err(|error| file_error(&path, "read instructions file", error))
+    read_prompt_file(root, declaration, &file)
+}
+
+fn resolve_host_prompts(
+    root: &Path,
+    host_path: &Path,
+    prompts: HostPromptsFile,
+) -> Result<HostPrompts, Fault> {
+    let host = match prompts.host {
+        Some(path) => read_prompt_file(root, host_path, &path)?,
+        None => String::new(),
+    };
+    let subagent = prompts
+        .subagent
+        .map(|path| read_prompt_file(root, host_path, &path))
+        .transpose()?;
+    let compaction = prompts
+        .compaction
+        .map(|path| read_prompt_file(root, host_path, &path))
+        .transpose()?;
+    let compaction_continuation = prompts
+        .compaction_continuation
+        .map(|path| read_prompt_file(root, host_path, &path))
+        .transpose()?;
+    Ok(HostPrompts {
+        host,
+        subagent,
+        compaction,
+        compaction_continuation,
+    })
 }
 
 /// Load Host, Agent and Role declarations. Frontend files are never read. Missing
@@ -156,12 +207,7 @@ pub fn load_config_directory(root: impl AsRef<Path>) -> Result<LoadedConfigurati
         .map_err(|error| file_error(&host_path, "validate model declarations", error))?;
     let host = HostConfig {
         name: file.name,
-        instructions: resolve_instructions(
-            &directory,
-            &host_path,
-            file.instructions,
-            file.instructions_file,
-        )?,
+        prompts: resolve_host_prompts(&directory, &host_path, file.prompts)?,
         default_model: file.default_model,
         default_network: file.default_network,
         providers: expanded.providers,

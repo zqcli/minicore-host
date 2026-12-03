@@ -117,3 +117,13 @@ fn stream_prefers_only_the_configured_responses_transport() {
     invalid["stream"] = json!(true);
     assert!(serde_json::from_value::<ProviderSettings>(invalid).is_err());
 }
+
+#[test]
+fn built_in_compaction_prompt_defaults_match_between_config_and_engine() {
+    let engine = minicore_host_compaction::CompactionPrompts::default();
+    assert_eq!(default_compaction_prompt(), engine.system);
+    assert_eq!(
+        default_compaction_continuation_prompt(),
+        engine.continuation
+    );
+}

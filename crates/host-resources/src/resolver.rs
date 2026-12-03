@@ -7,8 +7,8 @@ use crate::{
     workspaces::WorkspaceBindings,
 };
 use minicore_host_core::{
-    BoundCompactionResources, BoundResources, CompactionResourceFuture, PreparedTurnBinding,
-    ResourceFuture, ResourceResolver, ToolOutputBinding,
+    BoundCompactionResources, BoundResources, CompactionPrompts, CompactionResourceFuture,
+    HostPrompts, PreparedTurnBinding, ResourceFuture, ResourceResolver, ToolOutputBinding,
 };
 use minicore_host_protocol::{Fault, FaultKind, ModelRef, ReasoningPreference, SessionConfig};
 use minicore_host_provider::{OpenAiChatModel, OpenAiResponsesModel, OutboundTransport};
@@ -67,7 +67,7 @@ pub(super) struct ProductionResources {
     pub(super) model_variants: Mutex<BTreeMap<(ModelRef, String), Arc<dyn Model>>>,
     pub(super) tools: Arc<ToolRegistry>,
     pub(super) enabled: std::collections::BTreeSet<String>,
-    pub(super) framework: String,
+    pub(super) prompts: HostPrompts,
 }
 impl ProductionResources {
     fn active_override_for(&self, model: &ModelRef) -> Option<String> {
@@ -176,7 +176,7 @@ impl ProductionResources {
             None
         };
         let mut prompt = BoundPrompt::new(
-            &self.framework,
+            &self.prompts.host,
             &config.role.instructions,
             &config.instructions,
             workspace,
@@ -189,7 +189,11 @@ impl ProductionResources {
                 .map(|model| model.as_str().to_owned())
                 .collect();
             prompt = prompt.with_agent_context(crate::prompt::AgentPromptContext::new(
-                source, models, capability, scopes,
+                source,
+                models,
+                capability,
+                scopes,
+                Arc::from(self.prompts.effective_subagent()),
             ));
         }
         let model = self.resolve_model(config)?;
@@ -265,7 +269,7 @@ impl ResourceResolver for ProductionResources {
                 reasoning: reasoning(config.reasoning),
                 tools,
                 prompt: Arc::new(BoundPrompt::new(
-                    &self.framework,
+                    &self.prompts.host,
                     &config.role.instructions,
                     &config.instructions,
                     workspace.map(Arc::new),
@@ -347,6 +351,12 @@ impl ResourceResolver for ProductionResources {
         *overrides = providers;
         Ok(())
     }
+    fn compaction_prompts(&self) -> CompactionPrompts {
+        CompactionPrompts::new(
+            self.prompts.effective_compaction(),
+            self.prompts.effective_compaction_continuation(),
+        )
+    }
     fn resolve<'a>(&'a self, config: &'a SessionConfig) -> ResourceFuture<'a> {
         Box::pin(self.prepare_turn(config, None))
     }
@@ -425,7 +435,7 @@ mod tests {
             model_variants: Mutex::new(BTreeMap::new()),
             tools: Arc::new(registry),
             enabled: sorted.iter().map(|name| (*name).into()).collect(),
-            framework: String::new(),
+            prompts: HostPrompts::default(),
         });
         let mut expected = None;
         for names in [
@@ -568,7 +578,7 @@ mod tests {
             model_variants: Mutex::new(BTreeMap::new()),
             tools: Arc::new(registry),
             enabled: Default::default(),
-            framework: String::new(),
+            prompts: HostPrompts::default(),
         });
 
         let session_a1 = SessionConfig {

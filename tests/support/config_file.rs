@@ -4,6 +4,7 @@ use serde_json::{Map, Value, json};
 
 pub fn declaration(config: &HostConfig) -> Value {
     let mut file = serde_json::to_value(config).unwrap();
+    file.as_object_mut().unwrap().remove("prompts");
     let mut providers = Map::new();
     for (name, provider) in &config.providers {
         let mut route = json!({
@@ -47,4 +48,51 @@ pub fn declaration(config: &HostConfig) -> Value {
     file["providers"] = Value::Object(providers);
     file["models"] = Value::Array(models);
     file
+}
+
+pub fn write_host(directory: &std::path::Path, config: &HostConfig) {
+    std::fs::create_dir_all(directory).unwrap();
+    let mut file = declaration(config);
+    let mut prompts = Map::new();
+    let write_prompt = |prompts: &mut Map<String, Value>, key: &str, rel: &str, text: &str| {
+        let path = directory.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+        prompts.insert(key.into(), json!(rel));
+    };
+    if !config.prompts.host.is_empty() {
+        write_prompt(
+            &mut prompts,
+            "host",
+            "prompts/host.md",
+            &config.prompts.host,
+        );
+    }
+    if let Some(subagent) = &config.prompts.subagent {
+        write_prompt(&mut prompts, "subagent", "prompts/subagent.md", subagent);
+    }
+    if let Some(compaction) = &config.prompts.compaction {
+        write_prompt(
+            &mut prompts,
+            "compaction",
+            "prompts/compaction.md",
+            compaction,
+        );
+    }
+    if let Some(continuation) = &config.prompts.compaction_continuation {
+        write_prompt(
+            &mut prompts,
+            "compaction_continuation",
+            "prompts/compaction-continuation.md",
+            continuation,
+        );
+    }
+    if !prompts.is_empty() {
+        file["prompts"] = Value::Object(prompts);
+    }
+    std::fs::write(
+        directory.join("host.json"),
+        serde_json::to_vec(&file).unwrap(),
+    )
+    .unwrap();
 }

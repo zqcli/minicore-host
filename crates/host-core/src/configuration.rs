@@ -14,10 +14,11 @@ use std::{
 
 pub use minicore_host_config::{
     DIRECT_NETWORK, DollarValue, HeaderStringSource, HeaderValueSource, HeadersConfig, HostConfig,
-    HostConfigSnapshot, LogLevel, LogOutput, LogSettings, ModelDescription, ModelSettings,
-    NetworkDescription, NetworkProfile, ProviderApi, ProviderDescription, ProviderHeaderEntry,
-    ProviderSettings, RemoteSettings, ResponsesStream, is_valid_env_identifier, parse_dollar_value,
-    provider_endpoint,
+    HostConfigSnapshot, HostPrompts, LogLevel, LogOutput, LogSettings, ModelDescription,
+    ModelSettings, NetworkDescription, NetworkProfile, ProviderApi, ProviderDescription,
+    ProviderHeaderEntry, ProviderSettings, RemoteSettings, ResponsesStream,
+    default_coding_role_prompt, default_compaction_continuation_prompt, default_compaction_prompt,
+    default_subagent_prompt, is_valid_env_identifier, parse_dollar_value, provider_endpoint,
 };
 
 impl From<crate::HostSettings> for HostConfig {
@@ -289,6 +290,12 @@ impl ResourceResolver for ConfigurationOwner {
         match Self::resources(&self.snapshot()) {
             Ok(resources) => resources.bind_tool_output(execution, output),
             Err(_) => execution.clone(),
+        }
+    }
+    fn compaction_prompts(&self) -> minicore_host_compaction::CompactionPrompts {
+        match Self::resources(&self.snapshot()) {
+            Ok(resources) => resources.compaction_prompts(),
+            Err(_) => minicore_host_compaction::CompactionPrompts::default(),
         }
     }
     fn validate(&self, config: &SessionConfig) -> Result<(), Fault> {

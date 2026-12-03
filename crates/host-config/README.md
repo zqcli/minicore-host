@@ -14,9 +14,11 @@ home information fails instead of falling back to the executable or cwd.
 
 `load_config_directory(root)` reads `host.json`, `roles/*.json` and
 `agents/*.json`. The Host file is required. Missing Agent/Role directories are
-empty declaration sets. Host, Agent and Role declarations can reference UTF-8 Markdown within the
-configuration directory instead of inline instructions. Frontend files,
-including `tui.json`, are ignored.
+empty declaration sets. Host prompts (`host.json` `"prompts"`: `host`,
+`subagent`, `compaction`, `compaction_continuation`) and Role/Agent
+`instructions_file` paths all resolve relative to the configuration directory
+and must stay within its canonical root. Frontend files, including `tui.json`,
+are ignored.
 Every parsed object rejects unknown fields. A bad file, missing Role reference
 or duplicate Agent key fails the whole read with its source path.
 
@@ -35,19 +37,25 @@ remain separate from copyable Agent configuration. Loading does not prepare
 resources, allocate identities, read durable records or publish configuration.
 Those operations belong to Host and its direct owners, outside owner locks.
 
-`create_config_directory(root, workspace)` creates example Host, Role and Agent
-files with `create_new`, returning only the paths actually created. It never
-overwrites existing files. The examples contain a placeholder provider endpoint
-and environment-variable name, no actual credentials. The Agent explicitly
-selects the canonical supplied workspace or initialization working directory;
-the same directory is an explicit picker root in the generated Host file.
-Logging goes to the absolute native-home `.minicore/logs/host.log` path; the
-initializer creates its parent. Host config remains the owner of custom log paths.
+`create_config_directory(root, workspace)` creates example Host, prompt
+(`prompts/{host,subagent,compaction,compaction-continuation}.md`,
+`prompts/roles/coding.md`), Role and Agent files with `create_new`, returning
+only the paths actually created. It never overwrites existing files. The
+examples contain a placeholder provider endpoint and environment-variable name,
+no actual credentials. The Agent explicitly selects the canonical supplied
+workspace or initialization working directory; the same directory is an explicit
+picker root in the generated Host file. Logging goes to the absolute
+native-home `.minicore/logs/host.log` path; the initializer creates its parent.
+Host config remains the owner of custom log paths.
 
-Host, Role and Agent instructions each default to an
-empty string when omitted. Native serialization retains explicit empty strings
-so strict durable-record reads never discard an existing instruction field.
-Session creation copies Role and Agent instructions
-from one Agent version. Existing Sessions retain their independent values;
-explicit Session updates apply to the next Turn. Nonempty prompt layers remain
-separate and ordered Host, Role, Agent, Workspace, then history.
+Host `prompts.host`, Role instructions and Agent instructions each default to an
+empty string when omitted; Host `subagent`, `compaction` and
+`compaction_continuation` fall back to built-in Markdown defaults when omitted
+or `null` (an empty `subagent` file disables subagent protocol injection).
+Native serialization retains `prompts.host` and Role/Agent `instructions`
+(including empty strings) so strict durable-record reads never discard an
+existing prompt field.
+Session creation copies Role and Agent instructions from one Agent version.
+Existing Sessions retain their independent values; explicit Session updates
+apply to the next Turn. Nonempty prompt layers remain separate and ordered
+Host, Role, Agent, Workspace, then history.

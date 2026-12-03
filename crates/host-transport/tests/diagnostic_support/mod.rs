@@ -172,7 +172,10 @@ pub fn configuration(endpoint: &str) -> HostConfig {
         .unwrap_or(endpoint)
         .to_owned();
     let mut config = HostConfig {
-        instructions: FRAMEWORK.into(),
+        prompts: minicore_host_core::HostPrompts {
+            host: FRAMEWORK.into(),
+            ..Default::default()
+        },
         ..Default::default()
     };
     config.providers.insert(

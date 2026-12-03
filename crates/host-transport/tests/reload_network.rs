@@ -149,7 +149,7 @@ async fn canonical_wss_rotation_keeps_an_accepted_http_turn_and_next_turn_binds_
             .to_owned()
     };
     let mut original = config();
-    original.instructions = "FRAMEWORK A".into();
+    original.prompts.host = "FRAMEWORK A".into();
     original.providers.insert(
         "fixture-0".into(),
         minicore_host_core::ProviderSettings {
@@ -248,7 +248,7 @@ async fn canonical_wss_rotation_keeps_an_accepted_http_turn_and_next_turn_binds_
         .await
         .unwrap();
     let mut candidate = same_key;
-    candidate.instructions = "FRAMEWORK B".into();
+    candidate.prompts.host = "FRAMEWORK B".into();
     candidate.providers.get_mut("fixture-0").unwrap().baseurl = base_url(&provider_b.endpoint);
     candidate.models[0].provider_model = "provider-B".into();
     candidate.remote.access_key_env = Some(SOURCE_B.into());

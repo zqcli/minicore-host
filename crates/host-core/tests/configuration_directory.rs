@@ -153,9 +153,11 @@ impl Fixture {
         fixture
     }
     fn host(&self, config: &HostConfig) {
+        let mut value = serde_json::to_value(config).unwrap();
+        value.as_object_mut().unwrap().remove("prompts");
         std::fs::write(
             self.config.join("host.json"),
-            serde_json::to_vec(config).unwrap(),
+            serde_json::to_vec(&value).unwrap(),
         )
         .unwrap();
     }
@@ -894,7 +896,7 @@ async fn reference_only_restart_ignores_json_formatting_and_role_changes_only_ne
     let mut role: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&role_path).unwrap()).unwrap();
     role.as_object_mut().unwrap().remove("instructions");
-    role["instructions_file"] = serde_json::json!("../prompt/writer.md");
+    role["instructions_file"] = serde_json::json!("prompt/writer.md");
     std::fs::write(role_path, serde_json::to_vec(&role).unwrap()).unwrap();
     let host = fixture.open().await;
     let connection = host.connect().unwrap();

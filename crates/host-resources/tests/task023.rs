@@ -75,7 +75,10 @@ fn config(endpoint: &str) -> HostConfig {
         workspace_roots: Vec::new(),
         inline_secrets: Default::default(),
         name: "Configured Host".into(),
-        instructions: "FRAMEWORK A".into(),
+        prompts: minicore_host_core::HostPrompts {
+            host: "FRAMEWORK A".into(),
+            ..Default::default()
+        },
         default_model: None,
         providers: [(
             "fixture".into(),
@@ -317,7 +320,7 @@ async fn old_turn_resources_after_reload(network_operator: bool) {
     send(&host, &caller, &target, "first task");
     let first = server_a.request().await;
     let mut candidate = original.clone();
-    candidate.instructions = "FRAMEWORK B".into();
+    candidate.prompts.host = "FRAMEWORK B".into();
     candidate.providers.get_mut("fixture").unwrap().baseurl = server_b
         .endpoint
         .strip_suffix("/chat/completions")
@@ -462,7 +465,7 @@ async fn empty_instruction_layers_and_role_metadata_add_no_system_messages() {
     let mut server = Server::start(vec![(answer("done"), None)]).await;
     let builder = HostResourceBuilder::builtins().unwrap();
     let mut configured = config(&server.endpoint);
-    configured.instructions.clear();
+    configured.prompts.host.clear();
     let host = Host::memory_configured(prepare(&builder, configured, "key").await).unwrap();
     let connection = host.connect().unwrap();
     let caller = connection.caller();
@@ -616,7 +619,7 @@ async fn reload_rejects_restart_invalid_stale_and_readonly_without_rotating_keys
         .unwrap_err();
     assert_eq!(err.kind(), Some(FaultKind::HostAccessReadOnly));
     let mut hot = initial.clone();
-    hot.instructions = "NEW FRAMEWORK".into();
+    hot.prompts.host = "NEW FRAMEWORK".into();
     host.reload_configuration(&caller, 0, prepare(&builder, hot.clone(), "old-key").await)
         .await
         .unwrap();

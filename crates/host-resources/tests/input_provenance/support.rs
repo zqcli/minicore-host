@@ -74,7 +74,7 @@ impl Fixture {
 }
 pub(super) fn config(endpoint: &str) -> HostConfig {
     let mut config = base::config(endpoint);
-    config.instructions = "FRAMEWORK".into();
+    config.prompts.host = "FRAMEWORK".into();
     config.tools = selection(&["agent"]);
     config
 }

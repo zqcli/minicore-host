@@ -349,3 +349,78 @@ async fn automatic_utility_uses_peer_projection_and_protects_actual_fresh_input(
     );
     stop(&host).await;
 }
+
+#[tokio::test]
+async fn custom_host_compaction_and_subagent_prompts_apply_to_real_requests() {
+    let mut fixture = Fixture::start().await;
+    let builder = HostResourceBuilder::builtins().unwrap();
+    let mut cfg = config(&fixture.endpoint);
+    cfg.models[0].context_window = 4096;
+    cfg.prompts.compaction = Some("CUSTOM COMPACTION SYSTEM PROMPT".into());
+    cfg.prompts.compaction_continuation = Some("CUSTOM CONTINUATION DIRECTIVE".into());
+    cfg.prompts.subagent = Some("CUSTOM SUBAGENT PROTOCOL".into());
+    let host = Host::memory_configured(prepared(&builder, cfg).await).unwrap();
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+
+    // 1. Custom compaction system prompt reaches the utility model call.
+    let sess = target(&host, &caller, false, true).await;
+    let (_peer_source, _original, peer_id, _peer_text, _peer_http) =
+        peer_history(&mut fixture, &host, &caller, &sess).await;
+    let _fresh = send(
+        &host,
+        &caller,
+        &sess,
+        MessageMode::FollowUp,
+        "trigger custom compaction",
+        Some(peer_id),
+    );
+    let utility = fixture.next().await;
+    assert_eq!(
+        utility.body["messages"][0],
+        json!({"role": "system", "content": "CUSTOM COMPACTION SYSTEM PROMPT"})
+    );
+    utility.finish(answer("Custom summary."));
+    fixture
+        .next()
+        .await
+        .finish(answer("done after custom compaction"));
+    settled(&host, &caller, &sess, 3).await;
+
+    // 2. Custom subagent protocol reaches delegated child turns.
+    let parent = create(&host, &caller, "PARENT", false, true).await;
+    send(
+        &host,
+        &caller,
+        &parent,
+        MessageMode::FollowUp,
+        "spawn child",
+        None,
+    );
+    let parent_first = fixture.next().await;
+    parent_first.finish(tool_answer(
+        "spawn-custom",
+        "agent",
+        json!({"action": "create", "member": "helper", "text": "do work"}),
+    ));
+    let mut saw_custom_subagent = false;
+    for _ in 0..2 {
+        let req = fixture.next().await;
+        let system_texts: Vec<&str> = req.body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "system")
+            .filter_map(|m| m["content"].as_str())
+            .collect();
+        if system_texts.contains(&"CUSTOM SUBAGENT PROTOCOL") {
+            saw_custom_subagent = true;
+            req.finish(answer("child finished"));
+        } else {
+            req.finish(answer("parent accepted"));
+        }
+    }
+    assert!(saw_custom_subagent);
+    fixture.next().await.finish(answer("parent received child"));
+    stop(&host).await;
+}

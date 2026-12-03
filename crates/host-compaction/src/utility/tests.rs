@@ -83,9 +83,11 @@ fn full_request(
          Historical data follows as JSON:\n{data}",
         plan.summary_target.max(1)
     );
+    let defaults = CompactionPrompts::default();
     ModelRequest::new(
         vec![
-            ModelMessage::system(SYSTEM).map_err(|_| CompactionError::InvalidResponse)?,
+            ModelMessage::system(defaults.system.as_str())
+                .map_err(|_| CompactionError::InvalidResponse)?,
             ModelMessage::user(user).map_err(|_| CompactionError::Serialization)?,
         ],
         vec![],
@@ -122,11 +124,13 @@ fn incremental_size_matches_serialized_requests_with_escaping_and_runtime_option
             ModelLimits::new(Some(4096), Some(97)).unwrap(),
         ] {
             let plan = plan(reasoning, limits);
+            let default_system = CompactionPrompts::default().system;
             for previous in [None, Some(&previous)] {
                 let mut encoded_records = String::new();
-                let mut bytes =
-                    serialized_request_bytes(&utility_request(&plan, previous, "").unwrap())
-                        .unwrap();
+                let mut bytes = serialized_request_bytes(
+                    &utility_request(&plan, &default_system, previous, "").unwrap(),
+                )
+                .unwrap();
                 for (index, record) in records.iter().enumerate() {
                     let encoded = EncodedGroup::new(record.clone()).unwrap();
                     bytes = bytes
@@ -136,7 +140,9 @@ fn incremental_size_matches_serialized_requests_with_escaping_and_runtime_option
                         encoded_records.push(',');
                     }
                     encoded_records.push_str(&encoded.text);
-                    let request = utility_request(&plan, previous, &encoded_records).unwrap();
+                    let request =
+                        utility_request(&plan, &default_system, previous, &encoded_records)
+                            .unwrap();
                     assert_eq!(
                         request,
                         full_request(&plan, previous, &records[..=index]).unwrap()
@@ -354,12 +360,21 @@ fn utility_request_always_disables_hosted_web_search() {
     plan.original = plan
         .original
         .with_web_search(Some(minicore_host_runtime::model::WebSearchMode::Live));
-    let request = utility_request(&plan, None, "").unwrap();
+    let default_system = CompactionPrompts::default().system;
+    let request = utility_request(&plan, &default_system, None, "").unwrap();
     assert_eq!(
         request.web_search(),
         Some(minicore_host_runtime::model::WebSearchMode::Off)
     );
     assert!(request.tools().is_empty());
+
+    let custom_request = utility_request(&plan, "Custom compaction system", None, "").unwrap();
+    assert!(matches!(
+        custom_request.messages().first(),
+        Some(ModelMessage::System(text)) if text.as_ref() == "Custom compaction system"
+    ));
+    assert!(CompactionPrompts::new("   ", "ok").validate().is_err());
+    assert!(CompactionPrompts::new("ok", "").validate().is_err());
 }
 
 #[test]

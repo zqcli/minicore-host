@@ -159,7 +159,10 @@ pub async fn host(http: &HttpFixture) -> Arc<Host> {
         .unwrap_or(&http.endpoint)
         .to_owned();
     let config = HostConfig {
-        instructions: "Transport framework".into(),
+        prompts: minicore_host_core::HostPrompts {
+            host: "Transport framework".into(),
+            ..Default::default()
+        },
         default_model: None,
         providers: [(
             "fixture".into(),

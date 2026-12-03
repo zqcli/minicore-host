@@ -1,7 +1,7 @@
 # Development, Testing & Release Guide
 
 > - **Purpose**: Team engineering standards, quality gates, testing rules, native CI setup, and paired Host-TUI release packaging workflow.
-> - **Baseline**: `0.13.9` · **Updated**: `2026-11-29`
+> - **Baseline**: `0.14.12` · **Updated**: `2026-12-03`
 > - **Update when**: Team workflow conventions, CI gates, test environment caveats, or release/packaging steps change.
 
 ## Table of Contents
@@ -26,23 +26,29 @@ stay predictable across sessions and repositories:
    `minicore-host`. Frontends must never fabricate Host state or add local
    workarounds. Leave unrelated sibling repositories untouched unless explicitly
    in scope.
-3. **Preserve data safety & backward compatibility**: Configuration and
-   persistence upgrades must only repair invalid entries (e.g. missing-model
-   fallback on open Sessions) and never rewrite valid open Sessions or closed
-   historical Sessions.
-4. **Hard verification gate**: Every change must pass formatting, strict Clippy,
-   workspace tests and strict rustdoc using `--locked` before handoff or push.
-   Document any check that could not run (e.g. root-user permission tests).
-5. **Controlled Git & publication discipline**: Keep changes in the local
+3. **Protect persisted data without legacy schema shims**: Never corrupt or
+   silently rewrite valid persisted Sessions, while avoiding legacy config
+   aliases, deprecated wire variants or migration layers — reject unsupported
+   formats explicitly (see [SPEC.md](../SPEC.md) Rule 4).
+4. **Hard verification gate & clean builders**: Every change must pass
+   formatting, strict Clippy, workspace tests and strict rustdoc using
+   `--locked` before handoff or push. Document any check that could not run
+   (e.g. root-user permission tests) and clean temporary remote `target/`
+   artifacts after verification.
+5. **Controlled Git, paired releases & green CI**: Keep changes in the local
    working tree until explicitly asked to commit, push or tag. Before pushing,
    run `git fetch` to verify upstream has no newer commits. Commit subjects use
    `type(scope): summary` (English, lowercase, imperative, no trailing period,
    no co-author trailers); stage explicit paths and never force-push or commit
-   build outputs, temporary files or credentials.
-6. **Keep docs & requirements in sync**: Update [SPEC.md](../SPEC.md),
-   [docs/guide.md](guide.md), [docs/architecture.md](architecture.md),
-   [docs/requirements.md](requirements.md) and [CHANGELOG.md](../CHANGELOG.md)
-   in the same logical change.
+   build outputs, temporary files or credentials. For cross-repo changes, land
+   and push `minicore-host` first, pin the exact commit SHA in `minicore-tui`,
+   and confirm all CI jobs pass across both repositories.
+6. **Progressive-disclosure docs kept in sync**: Keep `AGENTS.md` concise as
+   the navigation map, give every doc a `Purpose` / `Baseline` / `Updated` /
+   `Update when` header, omit version numbers from filenames, remove obsolete
+   archive/task docs, and update [SPEC.md](../SPEC.md), [docs/guide.md](guide.md),
+   [docs/architecture.md](architecture.md), [docs/requirements.md](requirements.md)
+   and [CHANGELOG.md](../CHANGELOG.md) in the same logical change.
 
 ## Quality gates & testing rules
 

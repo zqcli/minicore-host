@@ -6,8 +6,9 @@ impl SessionController {
         &self,
         config: &SessionConfig,
         binding: crate::PreparedTurnBinding,
-    ) -> Result<BoundResources, Fault> {
+    ) -> Result<(BoundResources, minicore_host_compaction::CompactionPrompts), Fault> {
         let resources = self.resources_owned()?;
+        let compaction_prompts = resources.compaction_prompts();
         let preparation = resources.resolve_for_turn(config, binding);
         tokio::pin!(preparation);
         loop {
@@ -30,7 +31,7 @@ impl SessionController {
                 }
             }
             tokio::select! {
-                result = &mut preparation => return result,
+                result = &mut preparation => return result.map(|bound| (bound, compaction_prompts)),
                 _ = changed => {}
             }
         }
@@ -188,7 +189,7 @@ impl SessionController {
                             "resource preparation panicked; accepted inputs remain queued",
                         ))
                     });
-            let resources = match resources {
+            let (resources, compaction_prompts) = match resources {
                 Ok(resources) => resources,
                 Err(fault) => {
                     let mut state = self.state.lock().expect("Session mutex poisoned");
@@ -314,7 +315,7 @@ impl SessionController {
             };
             diagnostic::emit(records);
             let outcome = self
-                .run_turn(turn_id, batch, resources)
+                .run_turn(turn_id, batch, resources, compaction_prompts)
                 .instrument(context.span())
                 .await;
             if outcome == TurnOutcome::Failed {
@@ -368,6 +369,7 @@ impl SessionController {
         turn_id: TurnId,
         batch: Vec<QueuedInput>,
         resources: BoundResources,
+        compaction_prompts: minicore_host_compaction::CompactionPrompts,
     ) -> TurnOutcome {
         let records = {
             let mut state = self.state.lock().expect("Session mutex poisoned");
@@ -383,7 +385,7 @@ impl SessionController {
                 .collect::<Vec<_>>()
         };
         diagnostic::emit(records);
-        let result = AssertUnwindSafe(self.run_steps(&turn_id, resources))
+        let result = AssertUnwindSafe(self.run_steps(&turn_id, resources, compaction_prompts))
             .catch_unwind()
             .await;
         let (outcome, fault) = result.unwrap_or_else(|_| {
@@ -403,6 +405,7 @@ impl SessionController {
         self: &Arc<Self>,
         turn_id: &TurnId,
         resources: BoundResources,
+        compaction_prompts: minicore_host_compaction::CompactionPrompts,
     ) -> (TurnOutcome, Option<Fault>) {
         use minicore_host_runtime::model::{
             AssistantPart, ModelCallParams, ModelDriver, ModelDriverConfig, ModelFinishReason,
@@ -482,6 +485,7 @@ impl SessionController {
                         turn_id,
                         request_index,
                         &execution,
+                        &compaction_prompts,
                         &cancellation,
                         &mut prompt_deadline,
                         options,

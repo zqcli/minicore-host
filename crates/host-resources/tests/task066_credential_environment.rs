@@ -174,7 +174,7 @@ async fn publication_scenario() {
     next.providers.get_mut("fixture").unwrap().api_key_env = NAMES[2].into();
     next.models[0].provider_model = "provider-B".into();
     next.remote.access_key_env = Some(NAMES[3].into());
-    next.instructions = "FRAMEWORK B".into();
+    next.prompts.host = "FRAMEWORK B".into();
     let prepared = builder.prepare(next.clone()).await.unwrap();
     assert_eq!(
         host.reload_configuration(&caller, 0, prepared)

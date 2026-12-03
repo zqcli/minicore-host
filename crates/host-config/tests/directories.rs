@@ -15,8 +15,14 @@ fn agent(key: &str, role: &str) -> Value {
     })
 }
 
+fn default_host_file() -> Value {
+    let mut host = serde_json::to_value(HostConfig::default()).unwrap();
+    host.as_object_mut().unwrap().remove("prompts");
+    host
+}
+
 fn minimal(root: &Path) {
-    write_json(&root.join("host.json"), &HostConfig::default());
+    write_json(&root.join("host.json"), &default_host_file());
     write_json(
         &root.join("roles/code.json"),
         &json!({"name":"Different display name","description":"Role description"}),
@@ -46,7 +52,8 @@ fn load_resolves_native_roles_stable_keys_and_ignores_frontend_files() {
     assert_eq!(loaded.agents[1].config.instructions, "Agent instructions");
     assert_eq!(loaded.agents[1].config.role.name, "Different display name");
     assert!(loaded.agents[1].config.role.instructions.is_empty());
-    assert!(loaded.host.instructions.is_empty());
+    assert!(loaded.host.prompts.is_default());
+    assert!(loaded.host.prompts.host.is_empty());
     let native = serde_json::to_value(&loaded.agents[1].config).unwrap();
     assert!(native.get("key").is_none());
     assert!(native["role"].is_object());
@@ -59,42 +66,86 @@ fn load_resolves_native_roles_stable_keys_and_ignores_frontend_files() {
 }
 
 #[test]
-fn resolves_all_three_prompt_layers_relative_to_their_declarations() {
+fn resolves_all_prompt_layers_relative_to_configuration_root() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
     let prompt = "# Lead\r\n\r\n协调任务。\r\n";
-    std::fs::create_dir(root.join("prompt")).unwrap();
-    for (name, text) in [
-        ("host", "Host rules"),
-        ("lead", prompt),
-        ("agent", "Agent rules"),
+    std::fs::create_dir_all(root.join("prompts/roles")).unwrap();
+    for (rel, text) in [
+        ("prompts/host.md", "Host rules"),
+        ("prompts/subagent.md", "Custom subagent protocol"),
+        ("prompts/compaction.md", "Custom compaction prompt"),
+        (
+            "prompts/compaction-continuation.md",
+            "Custom continuation directive",
+        ),
+        ("prompts/roles/lead.md", prompt),
+        ("prompts/agent.md", "Agent rules"),
     ] {
-        std::fs::write(root.join(format!("prompt/{name}.md")), text).unwrap();
+        std::fs::write(root.join(rel), text).unwrap();
     }
 
-    let mut host = serde_json::to_value(HostConfig::default()).unwrap();
-    host.as_object_mut().unwrap().remove("instructions");
-    host["instructions_file"] = json!("prompt/host.md");
+    let mut host = default_host_file();
+    host["prompts"] = json!({
+        "host": "prompts/host.md",
+        "subagent": "prompts/subagent.md",
+        "compaction": "prompts/compaction.md",
+        "compaction_continuation": "prompts/compaction-continuation.md"
+    });
     write_json(&root.join("host.json"), &host);
     write_json(
         &root.join("roles/code.json"),
-        &json!({"name":"Lead","description":"","instructions_file":"../prompt/lead.md"}),
+        &json!({"name":"Lead","description":"","instructions_file":"prompts/roles/lead.md"}),
     );
     let mut definition = agent("stable", "code");
-    definition["instructions_file"] = json!("../prompt/agent.md");
+    definition["instructions_file"] = json!("prompts/agent.md");
     write_json(&root.join("agents/a.json"), &definition);
 
     let loaded = load_config_directory(root).unwrap();
-    assert_eq!(loaded.host.instructions, "Host rules");
+    assert_eq!(loaded.host.prompts.host, "Host rules");
+    assert_eq!(
+        loaded.host.prompts.subagent.as_deref(),
+        Some("Custom subagent protocol")
+    );
+    assert_eq!(
+        loaded.host.prompts.compaction.as_deref(),
+        Some("Custom compaction prompt")
+    );
+    assert_eq!(
+        loaded.host.prompts.compaction_continuation.as_deref(),
+        Some("Custom continuation directive")
+    );
     assert_eq!(loaded.agents[0].config.role.instructions, prompt);
     assert_eq!(loaded.agents[0].config.instructions, "Agent rules");
 
+    // Empty subagent.md explicitly disables subagent protocol injection; null falls back to defaults.
+    std::fs::write(root.join("prompts/subagent.md"), "").unwrap();
+    host["prompts"] = json!({
+        "host": null,
+        "subagent": "prompts/subagent.md",
+        "compaction": null,
+        "compaction_continuation": null
+    });
+    write_json(&root.join("host.json"), &host);
     std::fs::write(root.join("roles/local.md"), "Updated").unwrap();
     write_json(
         &root.join("roles/code.json"),
-        &json!({"name":"Lead","description":"","instructions_file":"local.md"}),
+        &json!({"name":"Lead","description":"","instructions_file":"roles/local.md"}),
     );
     let reloaded = load_config_directory(root).unwrap();
+    assert!(reloaded.host.prompts.host.is_empty());
+    assert_eq!(reloaded.host.prompts.subagent.as_deref(), Some(""));
+    assert_eq!(reloaded.host.prompts.effective_subagent(), "");
+    assert_eq!(reloaded.host.prompts.compaction, None);
+    assert_eq!(
+        reloaded.host.prompts.effective_compaction(),
+        default_compaction_prompt()
+    );
+    assert_eq!(reloaded.host.prompts.compaction_continuation, None);
+    assert_eq!(
+        reloaded.host.prompts.effective_compaction_continuation(),
+        default_compaction_continuation_prompt()
+    );
     assert_eq!(reloaded.agents[0].config.role.instructions, "Updated");
 }
 
@@ -111,7 +162,7 @@ fn invalid_prompt_sources_fail_configuration_loading() {
             "not both",
         ),
         (
-            json!({"instructions_file":"../../outside.md"}),
+            json!({"instructions_file":"../outside.md"}),
             "inside the configuration directory",
         ),
         (json!({"instructions_file":"/lead.md"}), "relative .md path"),
@@ -134,13 +185,31 @@ fn invalid_prompt_sources_fail_configuration_loading() {
         assert_eq!(fault.kind(), Some(FaultKind::HostConfigInvalid));
         assert!(fault.to_string().contains(expected), "{fault}");
     }
+    write_json(&path, &json!({"name":"Lead","description":""}));
+
+    // Blank compaction or compaction_continuation files are rejected.
+    std::fs::create_dir_all(root.join("prompts")).unwrap();
+    std::fs::write(root.join("prompts/blank.md"), "   \n\t ").unwrap();
+    for field in ["compaction", "compaction_continuation"] {
+        let mut host = default_host_file();
+        host["prompts"] = json!({ field: "prompts/blank.md" });
+        write_json(&root.join("host.json"), &host);
+        let fault = load_config_directory(&root).unwrap_err();
+        assert_eq!(fault.kind(), Some(FaultKind::HostConfigInvalid));
+        assert!(fault.to_string().contains("nonblank"), "{fault}");
+    }
 }
 
 #[test]
 fn host_does_not_accept_the_retired_instruction_keys() {
     let root = tempfile::tempdir().unwrap();
-    for field in ["framework_instructions", "framework_instructions_file"] {
-        let mut host = serde_json::to_value(HostConfig::default()).unwrap();
+    for field in [
+        "instructions",
+        "instructions_file",
+        "framework_instructions",
+        "framework_instructions_file",
+    ] {
+        let mut host = default_host_file();
         host[field] = json!("old");
         write_json(&root.path().join("host.json"), &host);
         let fault = load_config_directory(root.path()).unwrap_err();
@@ -154,7 +223,7 @@ fn required_host_and_missing_optional_directories_have_distinct_meaning() {
     let fault = load_config_directory(root.path()).unwrap_err();
     assert_eq!(fault.kind(), Some(FaultKind::HostConfigInvalid));
     assert!(fault.to_string().contains("host.json"));
-    write_json(&root.path().join("host.json"), &HostConfig::default());
+    write_json(&root.path().join("host.json"), &default_host_file());
     let loaded = load_config_directory(root.path()).unwrap();
     assert!(loaded.agents.is_empty());
 }
@@ -228,7 +297,7 @@ fn malformed_unknown_and_incomplete_native_json_never_fall_back() {
             .contains("unused.json")
     );
     std::fs::remove_file(root.path().join("roles/unused.json")).unwrap();
-    let mut host = serde_json::to_value(HostConfig::default()).unwrap();
+    let mut host = default_host_file();
     host["ui"] = json!({});
     write_json(&root.path().join("host.json"), &host);
     assert!(
@@ -269,9 +338,42 @@ fn scaffold_is_native_explicit_and_does_not_replace_existing_files() {
     let root = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
     let created = create_config_directory(root.path(), Some(workspace.path())).unwrap();
-    assert_eq!(created.len(), 3);
+    assert_eq!(created.len(), 8);
     assert!(created.iter().all(|path| path.is_absolute()));
+    for rel in [
+        "host.json",
+        "prompts/host.md",
+        "prompts/subagent.md",
+        "prompts/compaction.md",
+        "prompts/compaction-continuation.md",
+        "prompts/roles/coding.md",
+        "roles/coding.json",
+        "agents/assistant.json",
+    ] {
+        assert!(root.path().join(rel).is_file(), "missing {rel}");
+    }
     let loaded = load_config_directory(root.path()).unwrap();
+    assert!(loaded.host.prompts.host.is_empty());
+    assert_eq!(
+        loaded.host.prompts.effective_subagent().trim(),
+        default_subagent_prompt()
+    );
+    assert_eq!(
+        loaded.host.prompts.effective_compaction().trim(),
+        default_compaction_prompt()
+    );
+    assert_eq!(
+        loaded
+            .host
+            .prompts
+            .effective_compaction_continuation()
+            .trim(),
+        default_compaction_continuation_prompt()
+    );
+    assert_eq!(
+        loaded.agents[0].config.role.instructions.trim(),
+        default_coding_role_prompt()
+    );
     let workspace = workspace.path().canonicalize().unwrap();
     assert_eq!(loaded.agents.len(), 1);
     assert_eq!(loaded.agents[0].key, "assistant");
@@ -306,30 +408,53 @@ fn scaffold_is_native_explicit_and_does_not_replace_existing_files() {
         std::fs::read_to_string(root.path().join("host.json")).unwrap(),
         "keep this user edit"
     );
+
+    // The repository's example-config directory must also load cleanly.
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example-config");
+    let loaded_example = load_config_directory(&example).unwrap();
+    assert_eq!(loaded_example.agents.len(), 1);
+    assert_eq!(
+        loaded_example.agents[0].config.role.instructions.trim(),
+        default_coding_role_prompt()
+    );
 }
 
 #[test]
-fn host_instruction_omission_empty_and_null_remain_distinct() {
+fn host_prompts_omission_and_roundtrip_preserve_defaults() {
     let original = HostConfig::default();
     let mut wire = serde_json::to_value(&original).unwrap();
-    assert_eq!(wire["instructions"], "");
+    assert_eq!(wire["prompts"], json!({"host": ""}));
+    assert!(wire.get("instructions").is_none());
     assert_eq!(
         serde_json::from_value::<HostConfig>(wire.clone()).unwrap(),
         original
     );
-    wire.as_object_mut().unwrap().remove("instructions");
+    wire.as_object_mut().unwrap().remove("prompts");
     assert_eq!(
-        serde_json::from_value::<HostConfig>(wire.clone()).unwrap(),
+        serde_json::from_value::<HostConfig>(wire).unwrap(),
         original
     );
-    wire["instructions"] = Value::Null;
-    assert!(serde_json::from_value::<HostConfig>(wire).is_err());
+    let custom = HostConfig {
+        prompts: HostPrompts {
+            host: "Host rules".into(),
+            subagent: Some("Subagent rules".into()),
+            compaction: Some("Compact rules".into()),
+            compaction_continuation: Some("Continue rules".into()),
+        },
+        ..HostConfig::default()
+    };
+    let wire = serde_json::to_value(&custom).unwrap();
+    assert_eq!(wire["prompts"]["host"], "Host rules");
+    assert_eq!(wire["prompts"]["subagent"], "Subagent rules");
+    assert_eq!(wire["prompts"]["compaction"], "Compact rules");
+    assert_eq!(wire["prompts"]["compaction_continuation"], "Continue rules");
+    assert_eq!(serde_json::from_value::<HostConfig>(wire).unwrap(), custom);
 }
 
 #[test]
 fn two_model_names_share_a_provider_and_secrets_do_not_serialize() {
     let dir = tempfile::tempdir().unwrap();
-    let mut host = serde_json::to_value(HostConfig::default()).unwrap();
+    let mut host = default_host_file();
     host["providers"] = json!({
         "proxy": {"baseurl":"https://gateway.example/private/v1/", "api":"responses",
                   "stream":"wss", "api_key":"fixture-secret-do-not-emit"},

@@ -251,7 +251,7 @@ impl HostResourceBuilder {
                 model_variants: std::sync::Mutex::new(BTreeMap::new()),
                 tools,
                 enabled: config.tools.iter().map(|tool| tool.name.clone()).collect(),
-                framework: config.instructions.clone(),
+                prompts: config.prompts.clone(),
             });
             PreparedHostConfiguration::new(config, resources, selected_specs, access_key)
                 .map(|candidate| candidate.with_preparer(preparer))

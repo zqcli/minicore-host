@@ -10,7 +10,7 @@ use std::{
     sync::Arc,
 };
 
-use crate::invalid;
+use crate::{HostPrompts, invalid};
 
 /// Built-in reserved outbound network name representing a direct connection
 /// using the OS system root certificate store merged with `webpki-roots`.
@@ -37,8 +37,10 @@ const FORBIDDEN_HEADER_NAMES: &[&str] = &[
 #[serde(deny_unknown_fields)]
 pub struct HostConfig {
     pub name: String,
+    /// Resolved Host prompt texts. Native serialization retains this field so
+    /// strict durable-record reads never discard an explicit empty `prompts`.
     #[serde(default)]
-    pub instructions: String,
+    pub prompts: HostPrompts,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_model: Option<ModelRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -65,7 +67,7 @@ impl Default for HostConfig {
     fn default() -> Self {
         Self {
             name: "MiniCore".into(),
-            instructions: String::new(),
+            prompts: HostPrompts::default(),
             default_model: None,
             default_network: None,
             providers: BTreeMap::new(),
@@ -228,12 +230,10 @@ pub(crate) fn validate_literal_header_value(value: &str) -> Result<(), Fault> {
 
 impl HostConfig {
     pub fn validate(&self) -> Result<(), Fault> {
-        if self.name.trim().is_empty()
-            || self.name.contains('\0')
-            || self.instructions.contains('\0')
-        {
-            return Err(invalid("Host name and framework instructions are invalid"));
+        if self.name.trim().is_empty() || self.name.contains('\0') {
+            return Err(invalid("Host name is invalid"));
         }
+        self.prompts.validate()?;
         for (name, profile) in &self.network {
             if name == DIRECT_NETWORK {
                 return Err(invalid("network profile name \"direct\" is reserved"));

@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 #[path = "../../../../tests/support/http.rs"]
 pub(crate) mod http;
-use minicore_host_core::{HostConfig, ModelSettings, ProviderApi, ProviderSettings};
+use minicore_host_core::{HostConfig, HostPrompts, ModelSettings, ProviderApi, ProviderSettings};
 use minicore_host_protocol::*;
 use minicore_host_transport::tls;
 use serde_json::{Value, json};
@@ -23,7 +23,10 @@ pub const WAIT: Duration = Duration::from_secs(8);
 
 pub fn config(endpoint: Option<String>, network: bool) -> HostConfig {
     let mut config = HostConfig {
-        instructions: PRIVATE_PROMPT.into(),
+        prompts: HostPrompts {
+            host: PRIVATE_PROMPT.into(),
+            ..HostPrompts::default()
+        },
         ..Default::default()
     };
     if let Some(endpoint) = endpoint {
@@ -63,12 +66,7 @@ pub fn config(endpoint: Option<String>, network: bool) -> HostConfig {
 #[path = "../../../../tests/support/config_file.rs"]
 mod config_file;
 pub fn write_config(path: &Path, config: &HostConfig) {
-    std::fs::create_dir_all(path).unwrap();
-    std::fs::write(
-        path.join("host.json"),
-        serde_json::to_vec(&config_file::declaration(config)).unwrap(),
-    )
-    .unwrap();
+    config_file::write_host(path, config);
 }
 pub fn agent_request() -> Value {
     let mut config = AgentConfig::default();

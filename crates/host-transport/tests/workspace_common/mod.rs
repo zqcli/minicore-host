@@ -25,7 +25,10 @@ pub async fn candidate(http: &HttpFixture, tools: Vec<ToolBinding>) -> PreparedH
         .unwrap_or(&http.endpoint)
         .to_owned();
     let config = HostConfig {
-        instructions: "Workspace query fixture".into(),
+        prompts: minicore_host_core::HostPrompts {
+            host: "Workspace query fixture".into(),
+            ..Default::default()
+        },
         default_model: None,
         providers: [(
             "fixture".into(),

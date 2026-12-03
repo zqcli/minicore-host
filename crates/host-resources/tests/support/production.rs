@@ -70,7 +70,10 @@ pub(crate) fn config(endpoint: &str) -> HostConfig {
         workspace_roots: Vec::new(),
         inline_secrets: Default::default(),
         name: "Production local tools fixture".into(),
-        instructions: "FRAMEWORK A".into(),
+        prompts: minicore_host_core::HostPrompts {
+            host: "FRAMEWORK A".into(),
+            ..Default::default()
+        },
         default_model: None,
         providers: [(
             "fixture".into(),

@@ -1,11 +1,12 @@
 //! Initial examples are native configuration values and never contain secrets.
 use crate::{
-    LogOutput, LogSettings, ProviderApi, RemoteSettings,
-    directory::{AgentFile, HostFile, file_error},
+    LogOutput, LogSettings, ProviderApi, RemoteSettings, default_coding_role_prompt,
+    default_compaction_continuation_prompt, default_compaction_prompt, default_subagent_prompt,
+    directory::{AgentFile, HostFile, HostPromptsFile, RoleFile, file_error},
     invalid,
     provider_file::{ModelFile, ProviderFile},
 };
-use minicore_host_protocol::{Fault, Role, SessionDefaults, ToolBinding, WorkspaceRef};
+use minicore_host_protocol::{Fault, SessionDefaults, ToolBinding, WorkspaceRef};
 use std::{
     collections::BTreeMap,
     io::Write,
@@ -53,8 +54,12 @@ pub fn create_config_directory(
         .map_err(|error| file_error(&log_dir, "resolve log directory", error))?;
     let host = HostFile {
         name: "MiniCore Host".into(),
-        instructions: None,
-        instructions_file: None,
+        prompts: HostPromptsFile {
+            host: Some("prompts/host.md".into()),
+            subagent: Some("prompts/subagent.md".into()),
+            compaction: Some("prompts/compaction.md".into()),
+            compaction_continuation: Some("prompts/compaction-continuation.md".into()),
+        },
         default_model: None,
         default_network: None,
         providers: BTreeMap::from([(
@@ -90,10 +95,11 @@ pub fn create_config_directory(
             ..LogSettings::default()
         },
     };
-    let role = Role {
+    let role = RoleFile {
         name: "Coding assistant".into(),
         description: "Works in the selected workspace".into(),
-        instructions: "Inspect the code before changing it. Make focused changes, run relevant checks, and explain the result clearly.".into(),
+        instructions: None,
+        instructions_file: Some("prompts/roles/coding.md".into()),
     };
     let agent = AgentFile {
         key: "assistant".into(),
@@ -111,6 +117,23 @@ pub fn create_config_directory(
     let mut created = Vec::new();
     for (path, text) in [
         (root.join("host.json"), json(&host)?),
+        (root.join("prompts/host.md"), String::new()),
+        (
+            root.join("prompts/subagent.md"),
+            format!("{}\n", default_subagent_prompt()),
+        ),
+        (
+            root.join("prompts/compaction.md"),
+            format!("{}\n", default_compaction_prompt()),
+        ),
+        (
+            root.join("prompts/compaction-continuation.md"),
+            format!("{}\n", default_compaction_continuation_prompt()),
+        ),
+        (
+            root.join("prompts/roles/coding.md"),
+            format!("{}\n", default_coding_role_prompt()),
+        ),
         (root.join("roles/coding.json"), json(&role)?),
         (root.join("agents/assistant.json"), json(&agent)?),
     ] {

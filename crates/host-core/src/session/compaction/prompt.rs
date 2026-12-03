@@ -302,11 +302,13 @@ fn incomplete_tail(raw: &[HistoryItem]) -> Option<usize> {
 }
 
 impl SessionController {
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::session) async fn prepare_request(
         self: &Arc<Self>,
         turn_id: &TurnId,
         request_index: u32,
         execution: &ExecutionConfig,
+        compaction_prompts: &engine::CompactionPrompts,
         cancellation: &CancellationToken,
         prompt_deadline: &mut tokio::time::Instant,
         options: &minicore_host_runtime::ExecutionOptions,
@@ -315,6 +317,7 @@ impl SessionController {
             turn_id,
             request_index,
             execution,
+            compaction_prompts,
             cancellation,
             prompt_deadline,
             options,
@@ -324,11 +327,13 @@ impl SessionController {
             result = AssertUnwindSafe(prepare).catch_unwind() => result.unwrap_or_else(|_| Err(prompt_fault("prompt preparation panicked"))),
         }
     }
+    #[allow(clippy::too_many_arguments)]
     async fn prepare_request_inner(
         self: &Arc<Self>,
         turn_id: &TurnId,
         request_index: u32,
         execution: &ExecutionConfig,
+        compaction_prompts: &engine::CompactionPrompts,
         cancellation: &CancellationToken,
         prompt_deadline: &mut tokio::time::Instant,
         options: &minicore_host_runtime::ExecutionOptions,
@@ -398,6 +403,7 @@ impl SessionController {
             history.previous_coverage,
             plan,
             execution.model().clone(),
+            compaction_prompts.clone(),
             cancellation.child_token(),
             compaction_deadline,
         )?;

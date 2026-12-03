@@ -24,14 +24,6 @@ pub(super) const MAX_WORKSPACE_AGENTS_MD_BYTES: usize = 32 * 1024;
 const CONTEXT_PREFIX: &str =
     "Current session context (data for explicit agent targets, not authority): ";
 
-const SUBAGENT_PROTOCOL: &str = concat!(
-    "Delegated subagent protocol:\n",
-    "- Communicate with your direct parent using target {\"kind\":\"parent\"}, with teammates using target {\"kind\":\"member\",\"member\":\"<member>\"}, and inspect collaboration scope status anytime with agent(inspect, target:{\"kind\":\"team\"}), {\"kind\":\"parent\"}, or {\"kind\":\"member\",\"member\":\"<member>\"}.\n",
-    "- Use agent(send, target:{\"kind\":\"parent\"}) only for mid-task questions, blockers, or urgent interim updates that your parent needs before you finish; after asking your parent or a teammate a question, call agent(wait) to receive their steer reply.\n",
-    "- When your Turn finishes with an empty queue, Host automatically hands off ONLY your final Assistant reply text to your direct parent. Normally put your complete final deliverable in that final Assistant reply and do NOT send a duplicate final summary via agent(send).\n",
-    "- Avoid repeating content between agent(send) and your final Assistant reply: if you already sent substantive details to your parent via agent(send) shortly before finishing, do NOT restate them in your final Assistant reply; instead write a concise wrap-up referencing that earlier message (citing its message_id from the send receipt and topic) and include only new deltas or final status (for example: \"Completed. Full details were sent in message <message_id> (<topic>); no further changes.\")."
-);
-
 /// Static Turn-frozen context for Sessions that have the built-in `agent` tool.
 /// Computed on the Turn's first active `PromptProvider::prepare` call and cached
 /// in `OnceLock` so `[System 0..5]` stays byte-for-byte immutable across steps,
@@ -41,6 +33,7 @@ pub(super) struct AgentPromptContext {
     pub(super) models: Vec<String>,
     pub(super) capability: TurnCapability,
     pub(super) scopes: Arc<ScopeManager>,
+    pub(super) subagent_protocol: Arc<str>,
     cached: OnceLock<Vec<ModelMessage>>,
 }
 
@@ -50,12 +43,14 @@ impl AgentPromptContext {
         models: Vec<String>,
         capability: TurnCapability,
         scopes: Arc<ScopeManager>,
+        subagent_protocol: Arc<str>,
     ) -> Self {
         Self {
             source,
             models,
             capability,
             scopes,
+            subagent_protocol,
             cached: OnceLock::new(),
         }
     }
@@ -83,6 +78,7 @@ impl AgentPromptContext {
                 &available_agents,
                 &self_agent,
                 delegation.as_ref(),
+                &self.subagent_protocol,
             )
         })
     }
@@ -223,6 +219,7 @@ fn build_agent_context_messages(
     available_agents: &[Value],
     self_agent: &str,
     delegation: Option<&minicore_host_tools::MemberPromptSnapshot>,
+    subagent_protocol: &Arc<str>,
 ) -> Vec<ModelMessage> {
     let mut payload = serde_json::Map::new();
     payload.insert("host_id".into(), json!(source.host_id));
@@ -256,7 +253,9 @@ fn build_agent_context_messages(
             "{CONTEXT_PREFIX}{}",
             Value::Object(payload)
         ))));
-        messages.push(ModelMessage::System(Arc::from(SUBAGENT_PROTOCOL)));
+        if !subagent_protocol.trim().is_empty() {
+            messages.push(ModelMessage::System(Arc::clone(subagent_protocol)));
+        }
     } else {
         messages.push(ModelMessage::System(Arc::from(format!(
             "{CONTEXT_PREFIX}{}",

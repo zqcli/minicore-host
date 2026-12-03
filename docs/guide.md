@@ -1,7 +1,7 @@
 # Host Configuration & Tool Approval Guide
 
 > - **Purpose**: Operator and user reference for the Host JSON configuration directory, `default_model` fallback, instruction layers, explicit reload, and built-in tool approval.
-> - **Baseline**: `0.14.11` · **Updated**: `2026-12-02`
+> - **Baseline**: `0.14.12` · **Updated**: `2026-12-03`
 > - **Update when**: Changing `host.json`/`agents/*.json`/`roles/*.json` schemas, CLI startup flags, fallback rules, or tool approval policies. Keep protocol semantics in `SPEC.md`.
 
 ## Table of Contents
@@ -256,14 +256,40 @@ so Agent files only need to declare `model` plus any settings they override.
   `95`, `target_percent` default `50`; requires `0 < target_percent < trigger_percent <= 100`)
   and can also be overridden per delegated child via `agent(create/update, settings.execution.compaction)`.
 
-## Three instruction layers & prompt assembly
+## External prompt files & prompt assembly
 
-Instruction fields live on `host.json`, Role JSON and Agent JSON using either
-inline `instructions` or `instructions_file` (relative UTF-8 `.md` inside the
-config directory, never both; JSON `null` is invalid).
+Host-level prompts are declared in `host.json` under top-level `prompts` using
+UTF-8 `.md` paths relative to `<config-dir>`:
+
+```json
+"prompts": {
+  "host": "prompts/host.md",
+  "subagent": "prompts/subagent.md",
+  "compaction": "prompts/compaction.md",
+  "compaction_continuation": "prompts/compaction-continuation.md"
+}
+```
+
+- Every key in `prompts` is optional (omitting a key or setting it to `null`
+  falls back to Host's built-in default: empty for `host`, built-in Markdown
+  templates for `subagent`, `compaction`, and `compaction_continuation`).
+- Pointing `subagent` at an empty `.md` file explicitly disables subagent
+  protocol injection; `compaction` and `compaction_continuation` must be
+  nonblank.
+- Role (`roles/*.json`) and Agent (`agents/*.json`) files accept either inline
+  `instructions` or `instructions_file` (never both; JSON `null` is invalid).
+  All prompt file paths across `host.json`, `roles/*.json`, and `agents/*.json`
+  resolve relative to `<config-dir>` (e.g. `"prompts/roles/coding.md"`) and
+  must stay inside `<config-dir>` after canonicalization.
+- Initial scaffolding (`create_config_directory`) writes starter Markdown files
+  under `<config-dir>/prompts/` (`host.md`, `subagent.md`, `compaction.md`,
+  `compaction-continuation.md`, and `roles/coding.md`) and references them from
+  `host.json` and `roles/coding.json`. Editing any `.md` file and running
+  `/reload` hot-reloads the new text for subsequent Turns and compactions
+  without restarting Host.
 
 Prompt assembly builds System messages in order:
-1. **Host** (`host.json` instructions, omitted when empty).
+1. **Host** (`prompts.host`, omitted when empty).
 2. **Role + Agent** (`Role.instructions` and `Agent.instructions` concatenated
    with `\n\n` into a single System message; when `agent(create)` supplies
    `settings.instructions`, it appends after the target Agent's instructions
@@ -271,26 +297,25 @@ Prompt assembly builds System messages in order:
 3. **Workspace** (`Workspace directory: <path>`, plus bounded workspace root
    `AGENTS.md` up to `32 KiB` with canonical containment check on **top-level
    non-delegated Sessions only**; delegated subagents omit `AGENTS.md`).
-4. **Live session & collaboration context** (only when the built-in `agent` tool
-   is selected; omitted for compaction):
+4. **Turn-static session & collaboration context** (only when the built-in
+   `agent` tool is selected; omitted for compaction):
    - Top-level Sessions receive `available_models` and `available_agents`
      (`agent` selector = file `key` or dynamic `agent_id`, plus `role`,
      `description`, `default_model`, `tools`, `self`).
-   - Ordinary subagents (`allow_delegation: false`) omit `available_models` /
-     `available_agents` and receive per-request live `delegation` context
-     (`self`, `parent`, `team` with read-only `agent_id`/`session_id`) plus
-     concise subagent collaboration & final-handoff rules.
-   - Sub-leaders (`allow_delegation: true`) receive both live `delegation` and
-     `available_models` / `available_agents`.
+   - Delegated subagents receive Turn-frozen `delegation` identity (`self`,
+     `parent`, `allow_delegation`, optional `max_children`) plus
+     `prompts.subagent` (omitted if configured to an empty `.md` file);
+     sub-leaders (`allow_delegation: true`) also receive `available_models` and
+     `available_agents`.
 
 Session creation copies Role and Agent instructions once; active Turns freeze
-the instruction snapshot (including `[System 4]` collaboration metadata) while
-`agent(inspect, target: { kind: "team" })` queries live team state on demand.
-Delegated `create` calls assign a scope-unique `member` handle (isolated per
-root Session and reusable after settlement), which is used directly across
-`send` (`parent` / `member` / `children`), `inspect` (`parent` / `member` /
-`team`), `wait(members)`, and `control({ member })` alongside explicit
-ID-based targets.
+the instruction snapshot (including `[System 4]` collaboration metadata and
+compaction prompts) while `agent(inspect, target: { kind: "team" })` queries
+live team state on demand. Delegated `create` calls assign a scope-unique
+`member` handle (isolated per root Session and reusable after settlement),
+which is used directly across `send` (`parent` / `member` / `children`),
+`inspect` (`parent` / `member` / `team`), `wait(members)`, and
+`control({ member })` alongside explicit ID-based targets.
 
 ## Explicit reload
 

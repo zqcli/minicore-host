@@ -96,9 +96,9 @@ impl SessionController {
     ) -> Result<CompactReceipt, Fault> {
         self.ensure_executor()?;
         let info = self.info(caller)?;
-        let preparation = self
-            .resources_owned()?
-            .resolve_for_compaction(info.config.clone());
+        let resolver = self.resources_owned()?;
+        let compaction_prompts = resolver.compaction_prompts();
+        let preparation = resolver.resolve_for_compaction(info.config.clone());
         let snapshot = {
             let state = self.state.lock().expect("Session mutex poisoned");
             RequestHistory::new(&state)?
@@ -186,6 +186,7 @@ impl SessionController {
                         &info.config,
                         snapshot,
                         preparation,
+                        compaction_prompts,
                     ))
                     .catch_unwind()
                     .await;
@@ -330,6 +331,7 @@ impl SessionController {
         config: &SessionConfig,
         history: RequestHistory,
         preparation: CompactionResourceFuture,
+        prompts: engine::CompactionPrompts,
     ) {
         let cancellation = {
             let state = self.state.lock().expect("Session mutex poisoned");
@@ -398,6 +400,7 @@ impl SessionController {
                     plan,
                     resources.model,
                     ModelCallContext::new(loop_id, 0, cancellation, deadline.into_std()),
+                    &prompts,
                 )
                 .await
             }
@@ -419,6 +422,7 @@ impl SessionController {
         plan: engine::CompactionPlan,
         model: Arc<dyn Model>,
         context: ModelCallContext,
+        prompts: &engine::CompactionPrompts,
     ) {
         {
             let mut state = self.state.lock().expect("Session mutex poisoned");
@@ -437,7 +441,9 @@ impl SessionController {
             self.publish_compaction(&mut state);
         }
         let utility_loop = context.loop_id;
-        let candidate = match engine::generate(&plan, model.as_ref(), context).await {
+        let candidate = match engine::generate_with_prompts(&plan, model.as_ref(), context, prompts)
+            .await
+        {
             Ok(candidate) => candidate,
             Err(error) => {
                 self.record_utility(binding, utility_loop, &error.utility_usage);
@@ -817,6 +823,7 @@ impl SessionController {
         previous_coverage: u64,
         plan: engine::CompactionPlan,
         model: Arc<dyn Model>,
+        prompts: engine::CompactionPrompts,
         cancellation: CancellationToken,
         deadline: tokio::time::Instant,
     ) -> Result<watch::Receiver<Option<Result<(), Fault>>>, Fault> {
@@ -894,10 +901,12 @@ impl SessionController {
                     if let Some(previous) = previous {
                         let _ = previous.await;
                     }
-                    if AssertUnwindSafe(owner.generate_and_commit(&binding, plan, model, context))
-                        .catch_unwind()
-                        .await
-                        .is_err()
+                    if AssertUnwindSafe(
+                        owner.generate_and_commit(&binding, plan, model, context, &prompts),
+                    )
+                    .catch_unwind()
+                    .await
+                    .is_err()
                     {
                         owner.fail_compaction(
                             &binding,

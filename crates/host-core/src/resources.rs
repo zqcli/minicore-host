@@ -72,6 +72,10 @@ pub trait ResourceResolver: Send + Sync + 'static {
     fn set_network_overrides(&self, _providers: BTreeMap<String, String>) -> Result<(), Fault> {
         Ok(())
     }
+    /// Resolved compaction prompts frozen on this resource publication.
+    fn compaction_prompts(&self) -> minicore_host_compaction::CompactionPrompts {
+        minicore_host_compaction::CompactionPrompts::default()
+    }
 }
 #[derive(Clone)]
 pub struct BoundResources {

@@ -173,7 +173,10 @@ impl Resources {
             workspace_roots: Vec::new(),
             inline_secrets: Default::default(),
             name: "Real configured Host".into(),
-            instructions: "Resource query acceptance framework".into(),
+            prompts: minicore_host_core::HostPrompts {
+                host: "Resource query acceptance framework".into(),
+                ..Default::default()
+            },
             // Deliberately reverse the two complete, same-leaf references.
             default_model: None,
             providers: [(

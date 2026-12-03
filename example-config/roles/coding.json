@@ -1,5 +1,5 @@
 {
   "name": "Coding assistant",
   "description": "Shared coding role",
-  "instructions": ""
+  "instructions_file": "prompts/roles/coding.md"
 }

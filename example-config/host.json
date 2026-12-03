@@ -1,6 +1,11 @@
 {
   "name": "Local Host",
-  "instructions": "",
+  "prompts": {
+    "host": "prompts/host.md",
+    "subagent": "prompts/subagent.md",
+    "compaction": "prompts/compaction.md",
+    "compaction_continuation": "prompts/compaction-continuation.md"
+  },
   "providers": {
     "provider": {
       "baseurl": "https://provider.example.invalid/v1",

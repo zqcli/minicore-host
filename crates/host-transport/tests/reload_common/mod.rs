@@ -41,12 +41,7 @@ pub fn request(expected_revision: u64) -> HostReloadRequest {
 #[path = "../../../../tests/support/config_file.rs"]
 mod config_file;
 pub fn write_config(directory: &std::path::Path, config: &HostConfig) {
-    std::fs::create_dir_all(directory).unwrap();
-    std::fs::write(
-        directory.join("host.json"),
-        serde_json::to_vec(&config_file::declaration(config)).unwrap(),
-    )
-    .unwrap();
+    config_file::write_host(directory, config);
 }
 pub fn fault(error: CallError) -> Fault {
     match error {

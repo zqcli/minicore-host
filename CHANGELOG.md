@@ -1,10 +1,20 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.14.11` · **Updated**: `2026-12-02`
+> - **Baseline**: `0.14.12` · **Updated**: `2026-12-03`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
+
+## 0.14.12 — 2026-12-03
+
+- **External Prompt Files & Top-Level `host.json` `prompts` Block**:
+  - Replaced top-level `host.json` `instructions` / `instructions_file` with a unified `prompts` object (`host`, `subagent`, `compaction`, `compaction_continuation`) referencing UTF-8 `.md` files relative to `<config-dir>`, backed by resolved plain-text `HostConfig.prompts: HostPrompts` (`None` falls back to built-in Markdown defaults; an empty `subagent` file explicitly disables protocol injection; blank compaction prompts are rejected).
+  - Unified all prompt file path resolution across `host.json`, `roles/*.json`, and `agents/*.json` to be relative to `<config-dir>` (e.g. `"prompts/roles/coding.md"`) with canonical directory-containment validation.
+  - Merged the two mid-turn compaction continuation notes into a single configurable `compaction_continuation` prompt, added `CompactionPrompts` / `generate_with_prompts` in `host-compaction`, and threaded Turn-frozen / hot-reloadable compaction prompts via `ResourceResolver::compaction_prompts`.
+  - Updated `create_config_directory` scaffolding and `example-config/` to emit ready-to-edit Markdown files under `prompts/` (`host.md`, `subagent.md`, `compaction.md`, `compaction-continuation.md`, `roles/coding.md`) and hot-reload prompt changes via `/reload` without restarting Host.
+- **Consolidated `SPEC.md` Rules (25 → 16) & Engineering Standards**:
+  - Reorganized `SPEC.md` `# 1. 范围与规则` into 4 themed groups (16 non-overlapping normative rules) incorporating KV prompt-cache stability, bounded fast-fail retries, upstream-anchored factual metrics, credential/network isolation, `InputLanes` dual-lane scheduling, and bounded finished-`memory` 64-LRU eviction, and aligned `docs/development.md`.
 
 ## 0.14.11 — 2026-12-02
 

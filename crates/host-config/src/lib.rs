@@ -8,12 +8,14 @@
 mod directory;
 mod host;
 mod paths;
+mod prompts;
 mod provider_file;
 mod scaffold;
 
 pub use directory::{AgentDefinition, LoadedConfiguration, load_config_directory};
 pub use host::*;
 pub use paths::{ConfigPaths, resolve_config_paths};
+pub use prompts::*;
 pub use scaffold::create_config_directory;
 
 pub(crate) fn invalid(message: impl Into<String>) -> minicore_host_protocol::Fault {

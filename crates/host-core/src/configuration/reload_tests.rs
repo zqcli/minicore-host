@@ -59,11 +59,7 @@ pub(super) fn write_candidate(host: &Host, candidate: &HostConfig) {
         .configuration_directory
         .get()
         .expect("test directory bound");
-    std::fs::write(
-        directory.join("host.json"),
-        serde_json::to_vec(&config_file::declaration(candidate)).unwrap(),
-    )
-    .unwrap();
+    config_file::write_host(directory, candidate);
 }
 fn request(
     host: &Host,
@@ -110,9 +106,11 @@ async fn canonical_reload_owns_preparation_save_and_force_cleanup_after_waiter_d
     let prepare_gate = preparation_gate();
     let prep = preparer(Some(prepare_gate.clone()));
     let configuration_directory = tempfile::tempdir().unwrap();
+    let mut host_json = serde_json::to_value(config("old")).unwrap();
+    host_json.as_object_mut().unwrap().remove("prompts");
     std::fs::write(
         configuration_directory.path().join("host.json"),
-        serde_json::to_vec(&config("old")).unwrap(),
+        serde_json::to_vec(&host_json).unwrap(),
     )
     .unwrap();
     let host = Host::open_directory_configured(
@@ -376,9 +374,11 @@ async fn canonical_actual_save_failure_retains_failed_facts_and_original_live_ke
     let directory = tempfile::tempdir().unwrap();
     let prep = preparer(None);
     let configuration_directory = tempfile::tempdir().unwrap();
+    let mut host_json = serde_json::to_value(config("old")).unwrap();
+    host_json.as_object_mut().unwrap().remove("prompts");
     std::fs::write(
         configuration_directory.path().join("host.json"),
-        serde_json::to_vec(&config("old")).unwrap(),
+        serde_json::to_vec(&host_json).unwrap(),
     )
     .unwrap();
     let host = Host::open_directory_configured(
