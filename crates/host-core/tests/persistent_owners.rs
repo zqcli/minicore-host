@@ -153,6 +153,7 @@ fn seed(path: &Path) -> (HostId, AgentId, Vec<SessionId>) {
                     last_activity_at: minicore_host_protocol::Timestamp::now(),
                     title: None,
                     first_user_preview: None,
+                    last_outcome: None,
                     mode: StorageMode::Persistent,
                     agent_config_revision: 7,
                     config_revision: 4,
@@ -3579,4 +3580,129 @@ fn canonical_resume_during_automatic_history_validation_returns_loading_then_con
             Receipt::SessionControl(resume)
         );
     });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn main_session_unified_status_and_last_outcome_persist_across_reopen() {
+    let directory = tempfile::tempdir().unwrap();
+    let (host_id, agent_id, ids) = seed(directory.path());
+    let agent_ref = AgentRef {
+        host_id,
+        agent_id: agent_id.clone(),
+    };
+    let target = SessionRef {
+        agent_id,
+        session_id: ids[0].clone(),
+    };
+
+    // 1. Open Host, verify fresh main Session is `idle` with no `last_outcome`.
+    let (res1, _) = resources();
+    let host = Host::open_persistent(directory.path(), settings("unified status"), res1)
+        .await
+        .unwrap();
+    let operator = host.connect().unwrap();
+    let caller = operator.caller();
+
+    let initial = host
+        .session_states(&caller, &target)
+        .unwrap()
+        .snapshot()
+        .unwrap()
+        .data;
+    assert_eq!(initial.status, SessionStatus::Idle);
+    assert_eq!(initial.last_outcome, None);
+
+    // 2. Run a real Turn on the main Session; verify `idle` + `last_outcome: Some(Completed)`.
+    host.send(
+        &caller,
+        SendMessage::new(input("hello unified lifecycle"), target.clone()),
+    )
+    .unwrap();
+    let turn = completed(&host, &caller, &target).await;
+    assert_eq!(turn.info.outcome, Some(TurnOutcome::Completed));
+
+    let after_turn = wait_state(&host, &caller, &target, |state| {
+        state.status == SessionStatus::Idle && state.last_outcome == Some(TurnOutcome::Completed)
+    })
+    .await;
+    assert_eq!(after_turn.status, SessionStatus::Idle);
+    assert_eq!(after_turn.last_outcome, Some(TurnOutcome::Completed));
+
+    let listed = host
+        .sessions(&caller, &agent_ref)
+        .unwrap()
+        .into_iter()
+        .find(|s| s.id == target.session_id)
+        .expect("session in catalog");
+    assert_eq!(listed.status, SessionStatus::Idle);
+    assert_eq!(listed.last_outcome, Some(TurnOutcome::Completed));
+
+    // Pause / resume reflects authoritative `Paused` -> `Idle` while retaining `last_outcome`.
+    host.pause(&caller, &target).unwrap();
+    let paused = wait_state(&host, &caller, &target, |state| {
+        state.status == SessionStatus::Paused
+    })
+    .await;
+    assert_eq!(paused.last_outcome, Some(TurnOutcome::Completed));
+
+    host.resume(&caller, &target).unwrap();
+    let resumed = wait_state(&host, &caller, &target, |state| {
+        state.status == SessionStatus::Idle
+    })
+    .await;
+    assert_eq!(resumed.last_outcome, Some(TurnOutcome::Completed));
+
+    // Verify durable `session.json` recorded `last_outcome`.
+    let saved = read_session(&session_path(directory.path(), &target));
+    assert_eq!(saved.data.last_outcome, Some(TurnOutcome::Completed));
+
+    drop(operator);
+    drop(host);
+    wait_for_root_release(directory.path()).await;
+
+    // 3. Reopen Host from disk and verify both catalog & state restore `idle` + `Completed`.
+    let (res2, _) = resources();
+    let host2 = Host::open_persistent(directory.path(), settings("reopen"), res2)
+        .await
+        .unwrap();
+    let operator2 = host2.connect().unwrap();
+    let caller2 = operator2.caller();
+
+    let catalog = host2
+        .sessions(&caller2, &agent_ref)
+        .unwrap()
+        .into_iter()
+        .find(|s| s.id == target.session_id)
+        .expect("reopened session in catalog");
+    assert_eq!(catalog.status, SessionStatus::Idle);
+    assert_eq!(catalog.last_outcome, Some(TurnOutcome::Completed));
+
+    let reopened = host2
+        .session_states(&caller2, &target)
+        .unwrap()
+        .snapshot()
+        .unwrap()
+        .data;
+    assert_eq!(reopened.status, SessionStatus::Idle);
+    assert_eq!(reopened.last_outcome, Some(TurnOutcome::Completed));
+
+    // 4. Close the main Session and verify authoritative `Closed` status.
+    host2
+        .session_close(
+            &caller2,
+            &target,
+            SessionCloseRequest {
+                operation_id: OperationId::new().unwrap(),
+            },
+        )
+        .unwrap();
+    let closed = wait_state(&host2, &caller2, &target, |state| {
+        state.status == SessionStatus::Closed
+    })
+    .await;
+    assert_eq!(closed.lifecycle, SessionLifecycle::Closed);
+    assert_eq!(closed.last_outcome, Some(TurnOutcome::Completed));
+
+    drop(operator2);
+    drop(host2);
 }

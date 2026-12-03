@@ -936,6 +936,9 @@ impl SessionController {
         );
         state.completion_order.push(turn_id.clone());
         state.last_visible_result = Some(turn_id.clone());
+        if let Some(outcome) = result.info.outcome {
+            state.last_outcome = Some(outcome);
+        }
         let mut inputs = active.consumed_inputs;
         for id in active.bound_inputs {
             if !inputs.contains(&id) {

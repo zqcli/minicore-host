@@ -204,6 +204,20 @@ impl SessionController {
                 .expect("loaded history")
                 .push(record.clone());
             state.last_visible_result = None;
+            state.last_outcome = selected.as_ref().and_then(|target_turn| {
+                state
+                    .readable_history
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .rev()
+                    .find_map(|entry| match &entry.entry {
+                        HistoryEntry::TurnFinished {
+                            turn_id, outcome, ..
+                        } if turn_id == target_turn => Some(*outcome),
+                        _ => None,
+                    })
+            });
             state.rebuild_context()?;
             state.history_position += 1;
             state.history_loaded = true;
@@ -267,9 +281,11 @@ impl SessionController {
             let mut state = self.state.lock().expect("Session mutex poisoned");
             let count = records.len() as u64;
             let preview = Self::history_preview(&records);
+            let outcome = Self::history_last_outcome(&records);
             state.replace_history(records)?;
             state.inherited_history_len = count;
             state.info.first_user_preview = preview;
+            state.last_outcome = outcome;
             state.history_loaded = true;
         }
         Ok(self)
@@ -281,6 +297,12 @@ impl SessionController {
                 user,
                 ..
             } => Some(input::first_user_preview(user.input.as_text())),
+            _ => None,
+        })
+    }
+    pub(crate) fn history_last_outcome(records: &[HistoryRecord]) -> Option<TurnOutcome> {
+        records.iter().rev().find_map(|record| match &record.entry {
+            HistoryEntry::TurnFinished { outcome, .. } => Some(*outcome),
             _ => None,
         })
     }

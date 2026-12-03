@@ -515,17 +515,25 @@ async fn inspect_team_and_released_memory_terminal_receipt() {
         session_id: created["session_id"].as_str().unwrap().parse().unwrap(),
     };
 
-    // Team inspection shows the active child in one call.
+    // Team inspection shows root and the active child in one unified `members` array.
     let active_summary = invoke(
         &root_tool,
         json!({"action":"inspect","target":{"kind":"team"}}),
     )
     .await;
-    assert_eq!(active_summary["active_count"], 1);
-    assert_eq!(active_summary["active"][0]["name"], "fast-worker");
-    assert_eq!(active_summary["active"][0]["state"], "running");
+    assert_eq!(active_summary["running_count"], 2);
+    assert_eq!(active_summary["idle_count"], 0);
+    assert_eq!(active_summary["closed_count"], 0);
+    let active_members = active_summary["members"].as_array().unwrap();
+    assert_eq!(active_members.len(), 2);
+    assert_eq!(active_members[0]["member"], "root");
+    assert_eq!(active_members[0]["depth"], 0);
+    assert_eq!(active_members[0]["state"], "running");
+    assert_eq!(active_members[1]["name"], "fast-worker");
+    assert_eq!(active_members[1]["state"], "running");
+    assert_eq!(active_members[1]["can_send"], true);
 
-    // Settle the memory child; it stays open in memory until Host exits or explicit close.
+    // Settle the memory child; it transitions to `idle` and stays open for follow-up sends.
     let relation = root
         .state
         .relations
@@ -540,16 +548,26 @@ async fn inspect_team_and_released_memory_terminal_receipt() {
         .unwrap();
     released(&root.state, 1).await;
 
-    // The same team snapshot includes settled members still open in memory.
+    // The same team snapshot reports the settled member as `idle` with `last_outcome: "completed"`.
     let settled_summary = invoke(
         &root_tool,
         json!({"action":"inspect","target":{"kind":"team"}}),
     )
     .await;
-    assert_eq!(settled_summary["active_count"], 0);
-    assert_eq!(settled_summary["settled_count"], 1);
-    assert_eq!(settled_summary["settled"][0]["ephemeral_released"], false);
-    assert_eq!(settled_summary["settled"][0]["lifecycle"], "open");
+    assert_eq!(settled_summary["running_count"], 1);
+    assert_eq!(settled_summary["idle_count"], 1);
+    assert_eq!(settled_summary["closed_count"], 0);
+    let worker_entry = settled_summary["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["member"] == "fast-worker")
+        .expect("fast-worker in unified team members");
+    assert_eq!(worker_entry["state"], "idle");
+    assert_eq!(worker_entry["last_outcome"], "completed");
+    assert_eq!(worker_entry["can_send"], true);
+    assert_eq!(worker_entry["ephemeral_released"], false);
+    assert_eq!(worker_entry["lifecycle"], "open");
 
     // H2: if Host later removes the session (e.g. explicit close/delete), inspect falls back to
     // the semantic settled receipt instead of failing with 2202 AGENT_SESSION_NOT_FOUND.
@@ -631,7 +649,9 @@ async fn f1_wait_mode_all_settles_with_summary_and_wakes_immediately_on_user_ste
         .unwrap()
         .unwrap();
     assert_eq!(steer_wake["status"], "input_available");
-    assert_eq!(steer_wake["children"]["active_count"], 2);
+    assert_eq!(steer_wake["children"]["running_count"], 2);
+    assert_eq!(steer_wake["children"]["idle_count"], 0);
+    assert_eq!(steer_wake["children"]["closed_count"], 0);
 
     // Clear steer and test `wait(mode: "all")` settling once both children finish.
     root.state.ready.store(false, Ordering::Release);
@@ -665,8 +685,9 @@ async fn f1_wait_mode_all_settles_with_summary_and_wakes_immediately_on_user_ste
         .unwrap()
         .unwrap();
     assert_eq!(all_done["status"], "all_settled");
-    assert_eq!(all_done["children"]["active_count"], 0);
-    assert_eq!(all_done["children"]["settled_count"], 2);
+    assert_eq!(all_done["children"]["running_count"], 0);
+    assert_eq!(all_done["children"]["idle_count"], 2);
+    assert_eq!(all_done["children"]["closed_count"], 0);
 }
 
 #[tokio::test]
@@ -945,7 +966,14 @@ async fn v01311_agent_selector_member_uniqueness_symmetry_and_cross_root_isolati
         .unwrap()
         .unwrap();
     assert_eq!(waited["status"], "all_settled");
-    assert_eq!(waited["children"]["settled"][0]["member"], "auth-api");
+    let api_member = waited["children"]["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["member"] == "auth-api")
+        .expect("auth-api in unified children members");
+    assert_eq!(api_member["state"], "idle");
+    assert_eq!(api_member["last_outcome"], "completed");
 
     *root.state.inspect_fault.lock().unwrap() = Some(Fault::new(
         FaultKind::AgentSessionNotFound,
@@ -991,9 +1019,11 @@ async fn member_inspect_reports_state_and_send_continues_settled_member_seamless
     )
     .await;
     assert_eq!(active_inspect["member"], "reviewer");
-    assert_eq!(active_inspect["member_state"], "running");
+    assert_eq!(active_inspect["state"], "running");
+    assert_eq!(active_inspect["can_send"], true);
 
-    // 2. Settle reviewer; inspect(member) & inspect(team) both report completed + retained.
+    // 2. Settle reviewer; inspect(member) & inspect(team) both report state:"idle"
+    //    with last_outcome:"completed" and can_send:true.
     let rel1 = root
         .state
         .relations
@@ -1013,18 +1043,27 @@ async fn member_inspect_reports_state_and_send_continues_settled_member_seamless
     )
     .await;
     assert_eq!(settled_inspect["member"], "reviewer");
-    assert_eq!(settled_inspect["member_state"], "completed");
+    assert_eq!(settled_inspect["state"], "idle");
+    assert_eq!(settled_inspect["last_outcome"], "completed");
+    assert_eq!(settled_inspect["can_send"], true);
 
     let settled_team = invoke(
         root_tool.as_ref(),
         json!({"action":"inspect","target":{"kind":"team"}}),
     )
     .await;
-    assert_eq!(settled_team["active_count"], 0);
-    assert_eq!(settled_team["settled_count"], 1);
-    assert_eq!(settled_team["settled"][0]["member"], "reviewer");
-    assert_eq!(settled_team["settled"][0]["member_state"], "completed");
-    assert_eq!(settled_team["settled"][0]["session_retained"], true);
+    assert_eq!(settled_team["running_count"], 1);
+    assert_eq!(settled_team["idle_count"], 1);
+    assert_eq!(settled_team["closed_count"], 0);
+    let reviewer_entry = settled_team["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["member"] == "reviewer")
+        .expect("reviewer in unified team members");
+    assert_eq!(reviewer_entry["state"], "idle");
+    assert_eq!(reviewer_entry["last_outcome"], "completed");
+    assert_eq!(reviewer_entry["can_send"], true);
 
     // 3. Direct send(member) without session_id or delegate:true continues the same Session!
     let continued = invoke(
@@ -1039,23 +1078,31 @@ async fn member_inspect_reports_state_and_send_continues_settled_member_seamless
     assert_eq!(continued["result"]["delivery"], "accepted");
     assert_eq!(continued["session_id"], reviewer_ref.session_id.as_str());
 
-    // Team snapshot shows reviewer solely in active (no duplicate settled row).
+    // Team snapshot shows reviewer running again (no duplicate member row).
     let resumed_team = invoke(
         root_tool.as_ref(),
         json!({"action":"inspect","target":{"kind":"team"}}),
     )
     .await;
-    assert_eq!(resumed_team["active_count"], 1);
-    assert_eq!(resumed_team["settled_count"], 0);
-    assert_eq!(resumed_team["active"][0]["member"], "reviewer");
-    assert_eq!(resumed_team["active"][0]["member_state"], "running");
+    assert_eq!(resumed_team["running_count"], 2);
+    assert_eq!(resumed_team["idle_count"], 0);
+    assert_eq!(resumed_team["closed_count"], 0);
+    let resumed_members = resumed_team["members"].as_array().unwrap();
+    assert_eq!(resumed_members.len(), 2);
+    let resumed_reviewer = resumed_members
+        .iter()
+        .find(|entry| entry["member"] == "reviewer")
+        .expect("reviewer running in team members");
+    assert_eq!(resumed_reviewer["state"], "running");
+    assert_eq!(resumed_reviewer["can_send"], true);
 
     let resumed_inspect = invoke(
         root_tool.as_ref(),
         json!({"action":"inspect","target":{"kind":"member","member":"reviewer"}}),
     )
     .await;
-    assert_eq!(resumed_inspect["member_state"], "running");
+    assert_eq!(resumed_inspect["state"], "running");
+    assert_eq!(resumed_inspect["can_send"], true);
 
     // 4. Wait(members:["reviewer"], mode:any) wakes cleanly when the continued
     //    run settles a second time.
@@ -1098,8 +1145,9 @@ async fn member_inspect_reports_state_and_send_continues_settled_member_seamless
         ),
         "unexpected wait status: {waited}"
     );
-    assert_eq!(waited["children"]["active_count"], 0);
-    assert_eq!(waited["children"]["settled_count"], 1);
+    assert_eq!(waited["children"]["running_count"], 0);
+    assert_eq!(waited["children"]["idle_count"], 1);
+    assert_eq!(waited["children"]["closed_count"], 0);
 
     // 5. Evict reviewer via retained_temporary_limit=1 by creating & settling another child.
     let created2 = invoke(
@@ -1125,20 +1173,20 @@ async fn member_inspect_reports_state_and_send_continues_settled_member_seamless
         .unwrap();
     released(&root.state, 3).await;
 
-    // Released member reports member_state:"released" and refuses send cleanly.
+    // Released member reports state:"released" and can_send:false, refusing send cleanly.
     let released_team = invoke(
         root_tool.as_ref(),
         json!({"action":"inspect","target":{"kind":"team"}}),
     )
     .await;
-    let released_entry = released_team["settled"]
+    let released_entry = released_team["members"]
         .as_array()
         .unwrap()
         .iter()
         .find(|entry| entry["member"] == "reviewer")
-        .expect("reviewer in settled list");
-    assert_eq!(released_entry["member_state"], "released");
-    assert_eq!(released_entry["session_retained"], false);
+        .expect("reviewer in unified team members");
+    assert_eq!(released_entry["state"], "released");
+    assert_eq!(released_entry["can_send"], false);
 
     let send_released = invoke(
         root_tool.as_ref(),
@@ -1157,7 +1205,51 @@ async fn member_inspect_reports_state_and_send_continues_settled_member_seamless
         "expected released error, got: {send_released}"
     );
 
-    // 6. Unknown member lists known members.
+    // 6. Explicit close_session marks an idle member state:"closed" and can_send:false.
+    let closed_resp = invoke(
+        root_tool.as_ref(),
+        json!({"action":"control","operation":"close_session","target":{"member":"other"}}),
+    )
+    .await;
+    assert!(
+        closed_resp.get("error").is_none(),
+        "close_session failed: {closed_resp}"
+    );
+    let closed_team = invoke(
+        root_tool.as_ref(),
+        json!({"action":"inspect","target":{"kind":"team"}}),
+    )
+    .await;
+    assert_eq!(closed_team["running_count"], 1);
+    assert_eq!(closed_team["idle_count"], 0);
+    assert_eq!(closed_team["closed_count"], 2);
+    let closed_entry = closed_team["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["member"] == "other")
+        .expect("other in unified team members");
+    assert_eq!(closed_entry["state"], "closed");
+    assert_eq!(closed_entry["can_send"], false);
+
+    let send_closed = invoke(
+        root_tool.as_ref(),
+        json!({
+            "action":"send",
+            "target":{"kind":"member","member":"other"},
+            "text":"after close"
+        }),
+    )
+    .await;
+    assert!(
+        send_closed["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("released or closed"),
+        "expected closed error, got: {send_closed}"
+    );
+
+    // 7. Unknown member lists known members.
     let send_unknown = invoke(
         root_tool.as_ref(),
         json!({

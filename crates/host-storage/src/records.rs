@@ -237,6 +237,9 @@ pub struct SessionData {
     /// Bounded first user-origin input, independent of an explicit title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_user_preview: Option<String>,
+    /// Outcome of the most recently finished Turn on the active branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_outcome: Option<TurnOutcome>,
     /// Conversation ancestry, independent of execution delegation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree_parent: Option<SessionRef>,

@@ -102,6 +102,10 @@ pub struct SessionStateData {
     pub mode: StorageMode,
     pub controller_revision: ControllerRevision,
     pub lifecycle: SessionLifecycle,
+    #[serde(default)]
+    pub status: SessionStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_outcome: Option<TurnOutcome>,
     pub scheduling: Scheduling,
     pub pause_reasons: Vec<PauseReason>,
     pub residency: Residency,

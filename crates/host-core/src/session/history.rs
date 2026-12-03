@@ -657,6 +657,7 @@ impl SessionController {
                     .push(entry.clone());
                 state.tree.push(&entry.entry).expect("accepted terminal");
                 state.info.last_activity_at = state.info.last_activity_at.max(recorded_at);
+                state.last_outcome = Some(outcome);
                 Some((binding, vec![entry]))
             };
             self.checkpoint_activity_locked(&mut state);

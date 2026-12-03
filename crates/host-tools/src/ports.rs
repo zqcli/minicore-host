@@ -33,7 +33,8 @@ pub struct AvailableAgentEntry {
 /// `agent(inspect, target: {"kind": "team"})` and `wait` summaries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SessionRuntimeStatus {
-    pub state: &'static str,
+    pub status: SessionStatus,
+    pub last_outcome: Option<TurnOutcome>,
     pub pending_steer: usize,
     pub pending_follow_up: usize,
 }

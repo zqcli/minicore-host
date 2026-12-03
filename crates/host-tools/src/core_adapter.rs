@@ -194,17 +194,9 @@ impl TurnPort for CoreTurnPort {
             return Ok(None);
         };
         let data = &snapshot.data;
-        let state = if !data.pending_interactions.is_empty() {
-            "waiting_input"
-        } else if data.scheduling == Scheduling::Paused {
-            "paused"
-        } else if data.active_turn_id.is_some() || data.owned_work.preparing {
-            "running"
-        } else {
-            "idle"
-        };
         Ok(Some(SessionRuntimeStatus {
-            state,
+            status: data.status,
+            last_outcome: data.last_outcome,
             pending_steer: data.next_step.len() + data.agent_next_step.len(),
             pending_follow_up: data.next_turn.len() + data.agent_next_turn.len(),
         }))

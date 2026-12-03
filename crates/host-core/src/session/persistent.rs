@@ -44,6 +44,7 @@ impl SessionController {
         state.info.last_activity_at = record.data.last_activity_at;
         state.info.title = record.data.title.clone();
         state.info.first_user_preview = record.data.first_user_preview.clone();
+        state.last_outcome = record.data.last_outcome;
         state.info.tree_parent = record.data.tree_parent.clone();
         state.info.forked_from = record.data.forked_from.clone();
         state.inherited_history_len = record.data.inherited_history_len;

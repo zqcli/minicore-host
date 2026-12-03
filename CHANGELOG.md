@@ -1,10 +1,21 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.14.12` · **Updated**: `2026-12-03`
+> - **Baseline**: `0.15.0` · **Updated**: `2026-12-03`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
+
+## 0.15.0 — 2026-12-03
+
+- **Unified Main + Subagent Execution Lifecycle (`SessionStatus` + `last_outcome`)**:
+  - Added authoritative 8-state `SessionStatus` (`idle`, `running`, `waiting_input`, `paused`, `compacting`, `blocked`, `closing`, `closed`) with `as_str()`, `can_send()`, `is_active()`, and `derive(...)` in `minicore-host-protocol`, applied identically to BOTH Main/Root Sessions and Delegated Child Sessions.
+  - Added orthogonal `last_outcome: Option<TurnOutcome>` (`completed`, `failed`, `cancelled`) to `SessionStateData`, `SessionSummary`, and durable `SessionData` (`session.json`, backward-compatible with `schema v3`), updated on Turn settlement, branch switch, and history reload.
+  - Replaced open retained subagent `"completed"` / `"settled"` lifecycle labels with `"idle"` (`can_send: true`, keeping full conversation history ready for follow-ups), reserving `"closed"` (explicit `control(close_session)`) and `"released"` (memory LRU eviction) as terminal non-sendable states (`can_send: false`).
+- **Unified `team.inspect` & `wait.children` (`members` Array)**:
+  - Replaced split `active` / `settled` arrays and `active_count` / `settled_count` / `member_state` / `session_retained` fields with a single unified `members` array plus `running_count`, `idle_count`, and `closed_count` (`running_count + idle_count + closed_count == members.len()`).
+  - `team.inspect` now includes `root` at `depth: 0` alongside all delegated members using the exact same `state`, `last_outcome`, `can_send`, and `pending_inbox` schema; `inspect(member)` attaches top-level `state`, `last_outcome`, and `can_send`.
+  - Updated built-in `subagent.md` protocol prompt and `agent` tool schema to describe the unified `idle` / `closed` / `released` lifecycle and unified `team.inspect` payload.
 
 ## 0.14.12 — 2026-12-03
 

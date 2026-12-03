@@ -16,6 +16,7 @@ impl SessionRecordWork {
         let mut baseline = self.baseline.clone();
         baseline.data.last_activity_at = self.candidate.data.last_activity_at;
         baseline.data.first_user_preview = self.candidate.data.first_user_preview.clone();
+        baseline.data.last_outcome = self.candidate.data.last_outcome;
         baseline == self.candidate
     }
 }
@@ -39,6 +40,7 @@ impl SessionController {
             || state.record_base.as_ref().is_none_or(|base| {
                 base.data.last_activity_at >= state.info.last_activity_at
                     && base.data.first_user_preview == state.info.first_user_preview
+                    && base.data.last_outcome == state.last_outcome
             })
         {
             return;
@@ -160,6 +162,7 @@ impl SessionController {
         record.data.last_activity_at = state.info.last_activity_at;
         record.data.title = state.info.title.clone();
         record.data.first_user_preview = state.info.first_user_preview.clone();
+        record.data.last_outcome = state.last_outcome;
         record.data.config_revision = state.info.config_revision;
         record.data.effective_config = state.info.config.clone();
         record
@@ -688,6 +691,7 @@ mod activity_tests {
                 last_activity_at: created_at,
                 title: None,
                 first_user_preview: None,
+                last_outcome: None,
                 mode: StorageMode::Persistent,
                 agent_config_revision: 0,
                 config_revision: 0,

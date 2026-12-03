@@ -1,8 +1,8 @@
 > - **Purpose**: Normative backend, object-ownership, execution, and protocol specification (single source of truth for Host semantics).
-> - **Baseline**: `0.14.12` (design `v4.11.18`) · **Updated**: `2026-12-03`
+> - **Baseline**: `0.15.0` (design `v4.11.19`) · **Updated**: `2026-12-03`
 > - **Update when**: Changing any protocol schema, ownership boundary, Turn/delegation/tree rule, persistence semantics, or acceptance invariant. Keep operational config details in `docs/guide.md`.
 
-**设计基线：v4.11.18｜2026-12-03。** Host 管理自身与直属对象，其他 Host 的连接与调用归工具。对象按直接归属标识，会话内操作复用已有 Session 调用上下文；普通消息正文仅为 text。异步委派采用 DSH 模式：启动工具返回受理事实后结束，子 Session 独立执行，最终结果作为新消息通知原直接父方。SessionController 通过可复用的 `InputLanes` 抽象分别持有独立的 User 队列（`next_step` / `next_turn`）与 Agent 队列（`agent_next_step` / `agent_next_turn`），由既有任务唯一驱动完整 Turn，并保持人工优先消费顺序；同 workspace 的内部 Runtime 提供模型调用和工具执行原语。`MessageSource::Agent` 由 Host 权威补齐 `member`、`agent_name`、`role`、`relation` 与 `message_kind`，Agent 来源的 `Input context` 额外附带 `mode` 与 `received_at`。`AgentSummary` 与 `SessionSummary` 暴露 `role` 与双通道排队计数。模型响应结束、Turn 结束和子执行结束分别表达。核心流程保留明确的状态、交接与竞争边界；辅助接口首版提供实际对接所需的基本功能。回执、事件、状态、读取、持久记录、执行交接、配置、错误与交互共用已有身份和类型定义，各自表达对应事实。
+**设计基线：v4.11.19｜2026-12-03。** Host 管理自身与直属对象，其他 Host 的连接与调用归工具。对象按直接归属标识，会话内操作复用已有 Session 调用上下文；普通消息正文仅为 text。异步委派采用 DSH 模式：启动工具返回受理事实后结束，子 Session 独立执行，最终结果作为新消息通知原直接父方。主会话与委派子会话遵循统一的权威运行生命周期状态 `SessionStatus`（`idle`／`running`／`waiting_input`／`paused`／`compacting`／`blocked`／`closing`／`closed`）与正交的 `last_outcome`（`completed`／`failed`／`cancelled`）：每轮 Turn 结束后会话回到 `idle` 并保留完整上下文，随时可接受后续消息；仅显式关闭（`closed`）或内存 LRU 回收（`released`）后不可再投递。SessionController 通过可复用的 `InputLanes` 抽象分别持有独立的 User 队列（`next_step` / `next_turn`）与 Agent 队列（`agent_next_step` / `agent_next_turn`），由既有任务唯一驱动完整 Turn，并保持人工优先消费顺序；同 workspace 的内部 Runtime 提供模型调用和工具执行原语。`MessageSource::Agent` 由 Host 权威补齐 `member`、`agent_name`、`role`、`relation` 与 `message_kind`，Agent 来源的 `Input context` 额外附带 `mode` 与 `received_at`。`AgentSummary` 与 `SessionSummary` 暴露 `role`、`status`、`last_outcome` 与双通道排队计数。模型响应结束、Turn 结束和子执行结束分别表达。核心流程保留明确的状态、交接与竞争边界；辅助接口首版提供实际对接所需的基本功能。回执、事件、状态、读取、持久记录、执行交接、配置、错误与交互共用已有身份和类型定义，各自表达对应事实。
 
 阅读主线：先确定对象和直接所有者，再看创建、输入、执行、工具结果交接与关闭，最后核对接口、观察、错误和验收。每类规则在对应章节集中定义，接口目录只维护一份；验收章节保留用于验证这些规则的场景。
 
@@ -1712,6 +1712,7 @@ type SessionStateEvent = SessionSnapshot & { kind: "session.state" };
 | --- | --- |
 | 公共身份 | 外层 host_id、host_incarnation、agent_id、session_id，各出现一次 |
 | mode、controller_revision | 持久化模式与 SessionController 状态版本 |
+| status、last_outcome | Host 权威派生的统一运行生命周期状态（`idle`／`running`／`waiting_input`／`paused`／`compacting`／`blocked`／`closing`／`closed`）与最近一次已结算 Turn 的正交结果（`completed`／`failed`／`cancelled`；尚未执行过 Turn 时为 `null`）；`last_outcome` 随持久会话写入 `session.json` 并在重启后恢复，主会话与委派子会话完全一致 |
 | lifecycle、scheduling、pause_reasons | open／closing／closed，auto／paused 及真实暂停原因 |
 | residency、适用的 load_id 与 runner_revision | 驻留状态和当前 Runner 身份 |
 | active_turn_id | 当前活动 Turn；子 Session 运行不等于父方有活动 Turn |
@@ -1722,7 +1723,7 @@ type SessionStateEvent = SessionSnapshot & { kind: "session.state" };
 
 先核对当前入口对应的 Host 身份与权威运行编号。Controller 所属字段只在同一 Host、incarnation、SessionRef 内比较 controller_revision，该版本跨 Runner 重载连续；Runner 所属字段只在原 LoadId 内比较 runner_revision。两组字段分别判断，不能用一个较新版本覆盖全部状态，也不能因一组未变化而丢弃另一组有效更新；不同运行或驻留重新取得权威基线。完整状态允许合并中间版本，revision 跳号本身不表示数据缺口，也不因此补读或重新订阅。Session 已进入 T2 不使 T1 的真实终态失效，终态仍按原对象关联接收。正文位置属于各自输出来源，不能用状态 revision 代替；依赖当前驻留的读取另核对 LoadId，最终结果绑定实际所有者与原 ToolCall 或输入身份。
 
-running、queued、waiting、idle 可由客户端从上述事实形成展示视图，不增加 Session 的子任务状态机。Host／Agent 汇总只引用必要摘要，不复制整份状态，也不以一个 busy 标志代替任务事实。实例回收后，仅在原元信息仍存在时可查询真实终态；Session 关闭事实与 Agent 退役事实分别表达，不新增含义不明的 Session retired 状态。
+`SessionStateData` 与 `SessionSummary` 共同暴露 Host 权威的 `status: SessionStatus` 与 `last_outcome: Option<TurnOutcome>`；协作范围快照 `agent(inspect, target:{kind:"team"})` 与 `wait.children` 统一使用单一 `members` 数组及 `running_count`／`idle_count`／`closed_count`（其中 `team.inspect` 同时包含 `depth: 0` 的 `root` 与全部委派成员，每个条目均携带 `state`、`last_outcome`、`can_send` 与 `pending_inbox`）。客户端直接消费该权威状态，不各自拼装互不一致的状态机。Host／Agent 汇总只引用必要摘要，不复制整份状态，也不以一个 busy 标志代替任务事实。实例回收后，仅在原元信息仍存在时可查询真实终态；Session 关闭事实与 Agent 退役事实分别表达，不新增含义不明的 Session retired 状态。
 
 ### 模型重试进度
 

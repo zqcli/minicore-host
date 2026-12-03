@@ -488,6 +488,10 @@ impl AgentOwner {
                         .fork
                         .as_ref()
                         .and_then(|seed| SessionController::history_preview(&seed.records)),
+                    last_outcome: prepared
+                        .fork
+                        .as_ref()
+                        .and_then(|seed| SessionController::history_last_outcome(&seed.records)),
                     mode: prepared.mode,
                     agent_config_revision: prepared.agent_revision,
                     config_revision: 0,

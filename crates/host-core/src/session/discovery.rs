@@ -47,6 +47,7 @@ impl SessionController {
                 return Ok(None);
             }
             let control = Self::control_facts(&state);
+            let status = Self::session_status(&state, &control);
             Ok(Some(SessionSummary {
                 created_at: state.info.created_at,
                 last_activity_at: state.info.last_activity_at,
@@ -63,6 +64,8 @@ impl SessionController {
                 mode: state.info.mode,
                 config_revision: state.info.config_revision,
                 lifecycle: state.lifecycle,
+                status,
+                last_outcome: state.last_outcome,
                 scheduling: control.scheduling,
                 pause_reasons: control.pause_reasons,
                 residency: state.residency,

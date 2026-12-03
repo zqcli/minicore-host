@@ -429,17 +429,29 @@ async fn workspace_agents_md_scoping_prompt_concat_and_live_team_collaboration()
         serde_json::from_str(review_team_tool["content"].as_str().unwrap()).unwrap();
     assert_eq!(review_team_json["kind"], "team.inspect");
     assert_eq!(review_team_json["self"]["member"], "sec-review");
+    assert_eq!(review_team_json["self"]["state"], "running");
     assert_eq!(review_team_json["parent"]["member"], "root");
     assert_eq!(review_team_json["parent"]["state"], "idle");
-    let review_active = review_team_json["active"].as_array().unwrap();
-    assert_eq!(review_active.len(), 2);
-    let api_entry = review_active
+    assert_eq!(review_team_json["parent"]["last_outcome"], "completed");
+    assert_eq!(review_team_json["parent"]["can_send"], true);
+    assert_eq!(review_team_json["running_count"], 2);
+    assert_eq!(review_team_json["idle_count"], 1);
+    assert_eq!(review_team_json["closed_count"], 0);
+    let review_members = review_team_json["members"].as_array().unwrap();
+    assert_eq!(review_members.len(), 3);
+    assert_eq!(review_members[0]["member"], "root");
+    assert_eq!(review_members[0]["depth"], 0);
+    assert_eq!(review_members[0]["state"], "idle");
+    assert_eq!(review_members[0]["last_outcome"], "completed");
+    assert_eq!(review_members[0]["can_send"], true);
+    let api_entry = review_members
         .iter()
         .find(|entry| entry["member"] == "auth-api")
         .expect("auth-api visible in team.inspect");
     assert_eq!(api_entry["role"], "Engineer");
     assert_eq!(api_entry["parent_member"], "root");
     assert_eq!(api_entry["state"], "running");
+    assert_eq!(api_entry["can_send"], true);
 
     // 5. sec-review sends a steer message to auth-api via kind:"member", waking auth-api's wait!
     review_step2.finish(tool_answer(
@@ -497,7 +509,7 @@ async fn workspace_agents_md_scoping_prompt_concat_and_live_team_collaboration()
         .expect("api team inspect tool result");
     let api_team_json: Value =
         serde_json::from_str(api_team_tool["content"].as_str().unwrap()).unwrap();
-    let sec_entry = api_team_json["active"]
+    let sec_entry = api_team_json["members"]
         .as_array()
         .unwrap()
         .iter()
@@ -506,6 +518,7 @@ async fn workspace_agents_md_scoping_prompt_concat_and_live_team_collaboration()
     assert_eq!(sec_entry["role"], "Code Reviewer");
     assert_eq!(sec_entry["parent_member"], "root");
     assert_eq!(sec_entry["state"], "running");
+    assert_eq!(sec_entry["can_send"], true);
 
     // Finish both children and confirm parent receives compact member-tagged completion notifications.
     api_step3.finish(answer("auth-api completed"));

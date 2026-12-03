@@ -838,6 +838,7 @@ impl SessionController {
         id: &SessionId,
     ) -> SessionSnapshot {
         let control = Self::control_facts(state);
+        let status = Self::session_status(state, &control);
         SessionSnapshot {
             host_id: host_id.clone(),
             host_incarnation: incarnation.clone(),
@@ -854,6 +855,8 @@ impl SessionController {
                 mode: state.info.mode,
                 controller_revision: state.controller_revision,
                 lifecycle: state.lifecycle,
+                status,
+                last_outcome: state.last_outcome,
                 scheduling: control.scheduling,
                 pause_reasons: control.pause_reasons,
                 residency: state.residency,

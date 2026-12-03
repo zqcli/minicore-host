@@ -131,19 +131,19 @@ impl AgentTool {
                 )?)
             }
             AgentAction::Control(ControlAction::CloseSession { target }) => {
-                let target = self
-                    .scopes
-                    .resolve_session_selector(&self.port.source().session, target)?;
-                Ok(encoded(
-                    self.port
-                        .close_session(
-                            target,
-                            SessionCloseRequest {
-                                operation_id: OperationId::new().map_err(id_fault)?,
-                            },
-                        )
-                        .await?,
-                )?)
+                let caller = self.port.source().session.clone();
+                let target = self.scopes.resolve_session_selector(&caller, target)?;
+                let receipt = self
+                    .port
+                    .close_session(
+                        target.clone(),
+                        SessionCloseRequest {
+                            operation_id: OperationId::new().map_err(id_fault)?,
+                        },
+                    )
+                    .await?;
+                self.scopes.mark_session_closed(&caller, &target);
+                Ok(encoded(receipt)?)
             }
             AgentAction::Control(ControlAction::CloseScope {}) => {
                 Ok(encoded(self.scopes.close_scope(self.port.as_ref())?)?)
@@ -324,14 +324,14 @@ impl AgentTool {
             }),
             _ => None,
         };
-        let mut member_state: Option<String> = None;
+        let mut member_status: Option<crate::scope::MemberStatusSummary> = None;
         let mut value = match self.port.inspect(request).await {
             Ok(value) => {
                 if let Some(target) = session_target {
                     self.scopes.touch_retained(&target);
-                    member_state = self
+                    member_status = self
                         .scopes
-                        .member_state(&caller, &target, self.port.as_ref());
+                        .member_status(&caller, &target, self.port.as_ref());
                 }
                 value
             }
@@ -350,7 +350,7 @@ impl AgentTool {
                     return Err(fault.into());
                 };
                 member_name = member_name.or_else(|| settled.member.clone());
-                member_state = Some(crate::scope::settled_member_state(&settled).to_owned());
+                member_status = Some(crate::scope::settled_member_status(&settled, None));
                 json!({
                     "host_id": self.port.source().host_id,
                     "host_incarnation": self.port.source().host_incarnation,
@@ -365,8 +365,12 @@ impl AgentTool {
             if let Some(member) = member_name {
                 object.insert("member".into(), Value::String(member));
             }
-            if let Some(state) = member_state {
-                object.insert("member_state".into(), Value::String(state));
+            if let Some(status) = member_status {
+                object.insert("state".into(), Value::String(status.state.into()));
+                if let Some(outcome) = status.last_outcome {
+                    object.insert("last_outcome".into(), Value::String(outcome));
+                }
+                object.insert("can_send".into(), Value::Bool(status.can_send));
             }
         }
         Ok(value)

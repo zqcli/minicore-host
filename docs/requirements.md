@@ -1,7 +1,7 @@
 # Backend Requirements & Bug Tracker
 
 > - **Purpose**: Active feature roadmap and verified backend bugs owned by `minicore-host` (keep items version-free).
-> - **Baseline**: `0.14.9` · **Updated**: `2026-12-02`
+> - **Baseline**: `0.15.0` · **Updated**: `2026-12-03`
 > - **Update when**: Adding a new Host requirement or verified bug, moving status (`[ ]` / `[-]` / `[x]`), or closing completed work.
 > - **Cross-repo**: Terminal frontend → `../minicore-tui/docs/requirements.md` · Web frontend → `../minicore-web/AGENTS.md`
 > - **Status legend**: `[ ]` Planned · `[-]` In progress · `[x]` Completed
@@ -9,6 +9,13 @@
 ---
 
 ## Active Bugs & Improvements
+
+### Provider & Tool Observability
+
+- [ ] **`H12` [P2] Hosted `web_search` execution & URL citation visibility (`ModelEvent` / `AssistantPart`)**
+  - **Location**: `crates/host-runtime/src/model.rs`, `crates/host-provider/src/openai/responses.rs`, `crates/host-core/src/session/execution.rs`, `crates/host-storage`
+  - **Problem**: Responses API hosted `web_search_call` streaming events (`in_progress` / `searching` / `completed`, query/domains/sources) and `url_citation` output annotations are currently ignored by the provider adapter, so frontends cannot display live search progress or clickable sources/citations, nor persist search facts in session history.
+  - **Plan**: Add provider-neutral hosted search events (`ModelEvent::WebSearchUpdate` / `UrlCitation`) and `AssistantPart::WebSearch` / `AssistantPart::Citation` variants, map OpenAI Responses `response.web_search_call.*`, `output_item.done (web_search_call)`, and `output_text.annotation.added (url_citation)` into those canonical primitives, and surface them through Turn events and durable history (coordinated with `../minicore-tui/docs/requirements.md`).
 
 ### Security & Transport
 
@@ -40,7 +47,9 @@
 
 ## Completed Milestones
 
-- [x] **Unified member status inspection & seamless post-settlement `send(member)` continuation** — `inspect(team)` and `inspect(member)` report factual `member_state` (`running`, `paused`, `waiting_input`, `finishing`, `completed`, `failed`, `cancelled`, `released`) and `session_retained` across all members; `send({ target: { kind: "member", member } })` works regardless of member state, automatically continuing retained completed members with preserved history and automatic result handoff while tracking completions with monotonic `settled_seq`.
+- [x] **Unified Main + Subagent Session Execution Lifecycle (`SessionStatus` + `last_outcome` & unified `team.inspect`)** — Introduced authoritative 8-state `SessionStatus` (`idle`, `running`, `waiting_input`, `paused`, `compacting`, `blocked`, `closing`, `closed`) paired with orthogonal `last_outcome: Option<TurnOutcome>` (`completed`, `failed`, `cancelled`, persisted in `SessionData` / `session.json`) on both `SessionStateData` and `SessionSummary`; unified `agent(inspect, target:{kind:"team"})` and `wait.children` onto a single `members` array (including `root` at depth 0 in `team.inspect`) with `running_count`/`idle_count`/`closed_count` and per-member `state`/`last_outcome`/`can_send`/`pending_inbox`, replacing misleading `completed`/`settled` lifecycle labels for open retained members with `idle` (`can_send: true`) while reserving `closed` and `released` as terminal states (`can_send: false`).
+- [x] **External Prompt Files & Top-Level `host.json` `prompts` Block** — Replaced `instructions`/`instructions_file` with unified `<config-dir>`-relative `prompts` (`host`, `subagent`, `compaction`, `compaction_continuation`), hot-reloaded via `/reload`.
+- [x] **Unified member status inspection & seamless post-settlement `send(member)` continuation** — `inspect(team)` and `inspect(member)` report factual `state` and `can_send` across all members; `send({ target: { kind: "member", member } })` works regardless of member state, automatically continuing retained `idle` members with preserved history and automatic result handoff while tracking completions with monotonic `settled_seq`.
 - [x] **Structured iterative compaction & long-running subagent reliability** — Explicitly disabled `web_search` on compaction utility requests, upgraded summarizer prompt to an iterative structured handoff where newer turns/steering supersede earlier goals, and added turn-scoped source-aware `ContinuationHint` (preserving continuation framing across 2nd+ mid-turn compactions and filtering out `[delegation result]` / peer messages with a 4 KiB verbatim cap).
 - [x] **Cascade `/pause` & `/continue` across delegated subtrees (`PauseReason::ParentPaused`)** — `Host::session_pause` halts active Turns at safe step boundaries and cascades `ParentPaused` to open delegated descendants (including newly registered children under a paused parent); `Host::session_resume` clears `ParentPaused` while preserving any individually paused (`Explicit`) child or subtree, and explicitly resuming a `ParentPaused` child unpauses it directly.
 - [x] **Scoped delegation usage attribution (`usage/index.json` v2 & `root_session`/`session` filters)** — Retained `delegated_by`, `delegation_root`, `member_name`, `messages`, and per-tool `by_tool` counts in both `usage/index.json` and `usage/ephemeral.jsonl`, with optional `root_session` and `session` filters on `UsageQueryRequest`.

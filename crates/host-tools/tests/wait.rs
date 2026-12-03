@@ -103,7 +103,8 @@ async fn lead_waits_for_named_peers_without_waiting_for_itself() {
         .await
         .unwrap();
     assert_eq!(settled["status"], "all_settled");
-    assert_eq!(settled["children"]["active_count"], 1);
+    assert_eq!(settled["children"]["running_count"], 1);
+    assert_eq!(settled["children"]["idle_count"], 2);
 
     // Explicit SessionRefs use the same wait path, including already-settled peers.
     let settled_targets = invoke(
@@ -134,5 +135,6 @@ async fn lead_waits_for_named_peers_without_waiting_for_itself() {
         .await
         .unwrap();
     assert_eq!(settled["status"], "all_settled");
-    assert_eq!(settled["children"]["active_count"], 0);
+    assert_eq!(settled["children"]["running_count"], 0);
+    assert_eq!(settled["children"]["idle_count"], 3);
 }

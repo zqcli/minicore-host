@@ -71,6 +71,87 @@ state!(SessionLifecycle {
     Closing,
     Closed
 });
+/// Authoritative unified runtime lifecycle status for every Session (both main/root
+/// Sessions and delegated child Sessions), orthogonally paired with `last_outcome`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionStatus {
+    /// Open and ready to accept follow-up messages while retaining full history.
+    #[default]
+    Idle,
+    /// Preparing or executing a Turn.
+    Running,
+    /// Waiting for user approval or tool input.
+    WaitingInput,
+    /// Scheduling is paused (explicitly or via parent pause cascade).
+    Paused,
+    /// Context compaction is running.
+    Compacting,
+    /// Execution is blocked on persistence or resource recovery.
+    Blocked,
+    /// Session is closing and draining accepted work.
+    Closing,
+    /// Session is explicitly closed and cannot accept new messages.
+    Closed,
+}
+impl SessionStatus {
+    /// Canonical lowercase snake_case wire label.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Running => "running",
+            Self::WaitingInput => "waiting_input",
+            Self::Paused => "paused",
+            Self::Compacting => "compacting",
+            Self::Blocked => "blocked",
+            Self::Closing => "closing",
+            Self::Closed => "closed",
+        }
+    }
+
+    /// True when the Session is still open and can receive follow-up messages.
+    pub const fn can_send(self) -> bool {
+        !matches!(self, Self::Closing | Self::Closed)
+    }
+
+    /// True when the Session currently has active, blocked, paused, or waiting work.
+    pub const fn is_active(self) -> bool {
+        matches!(
+            self,
+            Self::Running | Self::WaitingInput | Self::Paused | Self::Compacting | Self::Blocked
+        )
+    }
+
+    /// Derives the authoritative SessionStatus from the orthogonal Session owner facts.
+    pub const fn derive(
+        lifecycle: SessionLifecycle,
+        blocked: bool,
+        waiting_input: bool,
+        scheduling: Scheduling,
+        compacting: bool,
+        active: bool,
+    ) -> Self {
+        match lifecycle {
+            SessionLifecycle::Closed => Self::Closed,
+            SessionLifecycle::Closing => Self::Closing,
+            SessionLifecycle::Open => {
+                if blocked {
+                    Self::Blocked
+                } else if waiting_input {
+                    Self::WaitingInput
+                } else if matches!(scheduling, Scheduling::Paused) {
+                    Self::Paused
+                } else if compacting {
+                    Self::Compacting
+                } else if active {
+                    Self::Running
+                } else {
+                    Self::Idle
+                }
+            }
+        }
+    }
+}
 state!(Scheduling { Auto, Paused });
 state!(Residency {
     Unloaded,
@@ -96,3 +177,113 @@ state!(PersistenceState {
     Failed,
     NotApplicable
 });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_status_derivation_and_predicates() {
+        assert_eq!(
+            SessionStatus::derive(
+                SessionLifecycle::Open,
+                false,
+                false,
+                Scheduling::Auto,
+                false,
+                false
+            ),
+            SessionStatus::Idle
+        );
+        assert_eq!(
+            SessionStatus::derive(
+                SessionLifecycle::Open,
+                false,
+                false,
+                Scheduling::Auto,
+                false,
+                true
+            ),
+            SessionStatus::Running
+        );
+        assert_eq!(
+            SessionStatus::derive(
+                SessionLifecycle::Open,
+                false,
+                false,
+                Scheduling::Auto,
+                true,
+                true
+            ),
+            SessionStatus::Compacting
+        );
+        assert_eq!(
+            SessionStatus::derive(
+                SessionLifecycle::Open,
+                false,
+                false,
+                Scheduling::Paused,
+                true,
+                true
+            ),
+            SessionStatus::Paused
+        );
+        assert_eq!(
+            SessionStatus::derive(
+                SessionLifecycle::Open,
+                false,
+                true,
+                Scheduling::Paused,
+                true,
+                true
+            ),
+            SessionStatus::WaitingInput
+        );
+        assert_eq!(
+            SessionStatus::derive(
+                SessionLifecycle::Open,
+                true,
+                true,
+                Scheduling::Paused,
+                true,
+                true
+            ),
+            SessionStatus::Blocked
+        );
+        assert_eq!(
+            SessionStatus::derive(
+                SessionLifecycle::Closing,
+                true,
+                true,
+                Scheduling::Paused,
+                true,
+                true
+            ),
+            SessionStatus::Closing
+        );
+        assert_eq!(
+            SessionStatus::derive(
+                SessionLifecycle::Closed,
+                false,
+                false,
+                Scheduling::Auto,
+                false,
+                false
+            ),
+            SessionStatus::Closed
+        );
+
+        assert!(SessionStatus::Idle.can_send());
+        assert!(!SessionStatus::Idle.is_active());
+        assert!(SessionStatus::Running.can_send());
+        assert!(SessionStatus::Running.is_active());
+        assert!(!SessionStatus::Closing.can_send());
+        assert!(!SessionStatus::Closed.can_send());
+        assert!(!SessionStatus::Closed.is_active());
+
+        let json = serde_json::to_string(&SessionStatus::WaitingInput).unwrap();
+        assert_eq!(json, "\"waiting_input\"");
+        let parsed: SessionStatus = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, SessionStatus::WaitingInput);
+    }
+}

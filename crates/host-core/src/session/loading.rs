@@ -344,6 +344,9 @@ impl SessionState {
                 self.info.last_activity_at = self.info.last_activity_at.max(*received_at);
             }
         }
+        if self.last_outcome.is_none() {
+            self.last_outcome = SessionController::history_last_outcome(&entries);
+        }
         self.readable_history = Some(entries);
         self.history = Arc::new(raw);
         self.input_provenance = provenance;

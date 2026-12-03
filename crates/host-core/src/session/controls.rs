@@ -135,6 +135,25 @@ impl SessionController {
             controller_revision: state.controller_revision,
         }
     }
+    pub(super) fn session_status(
+        state: &SessionState,
+        control: &SessionControlFacts,
+    ) -> SessionStatus {
+        SessionStatus::derive(
+            state.lifecycle,
+            control.block_reason.is_some(),
+            state
+                .active
+                .as_ref()
+                .is_some_and(|active| active.pending_interaction.is_some()),
+            control.scheduling,
+            state
+                .compaction
+                .as_ref()
+                .is_some_and(|work| !work.activity.state.finished()),
+            state.active.is_some() || state.preparing,
+        )
+    }
     pub(super) fn retain_control(state: &mut SessionState, receipt: Receipt) {
         state
             .controls

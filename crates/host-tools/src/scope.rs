@@ -66,6 +66,26 @@ pub struct SettledMember {
     pub result_preview: Option<String>,
 }
 
+/// Unified lifecycle summary for any member (root or delegated) within a scope.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MemberStatusSummary {
+    pub state: &'static str,
+    pub last_outcome: Option<String>,
+    pub can_send: bool,
+}
+
+fn turn_outcome_str(outcome: TurnOutcome) -> &'static str {
+    match outcome {
+        TurnOutcome::Completed => "completed",
+        TurnOutcome::Failed => "failed",
+        TurnOutcome::Cancelled => "cancelled",
+    }
+}
+
+fn can_send_for_state(state: &str) -> bool {
+    !matches!(state, "closing" | "closed" | "released")
+}
+
 /// Resolution result for `inspect({ target: { kind: "member", member } })`.
 pub(crate) enum MemberInspectTarget {
     Active(SessionRef),
@@ -1102,47 +1122,88 @@ impl ScopeManager {
             .cloned()
     }
 
-    /// Reports the factual collaboration state of `target` within `caller`'s
-    /// delegation scope at inspection time (`running`, `paused`, `waiting_input`,
-    /// `finishing`, `completed`, `failed`, `cancelled`, or `released`).
-    pub(crate) fn member_state(
+    /// Marks a retained settled member as explicitly closed after `control(close_session)`.
+    pub(crate) fn mark_session_closed(&self, caller: &SessionRef, target: &SessionRef) {
+        let scope = {
+            let registry = self.state.lock().expect("scope registry poisoned");
+            registry
+                .member_scope(caller)
+                .or_else(|| registry.roots.get(caller).cloned())
+        };
+        if let Some(scope) = scope {
+            let mut settled = scope.settled.lock().expect("scope settled poisoned");
+            for item in settled.iter_mut() {
+                if item.agent_id == target.agent_id && item.session_id == target.session_id {
+                    item.lifecycle = "closed";
+                    item.ephemeral_released = false;
+                }
+            }
+        }
+    }
+
+    /// Reports the unified lifecycle status (`state`, `last_outcome`, `can_send`)
+    /// of `target` (root or delegated member) within `caller`'s collaboration scope.
+    pub(crate) fn member_status(
         &self,
         caller: &SessionRef,
         target: &SessionRef,
         port: &dyn TurnPort,
-    ) -> Option<String> {
+    ) -> Option<MemberStatusSummary> {
         let scope = {
             let registry = self.state.lock().expect("scope registry poisoned");
             registry
                 .member_scope(caller)
                 .or_else(|| registry.roots.get(caller).cloned())?
         };
+        if target == &scope.root {
+            let rt = port.session_runtime_status(target).ok().flatten();
+            let state = rt.map_or("idle", |rt| rt.status.as_str());
+            return Some(MemberStatusSummary {
+                state,
+                last_outcome: rt
+                    .and_then(|rt| rt.last_outcome)
+                    .map(|o| turn_outcome_str(o).to_owned()),
+                can_send: can_send_for_state(state),
+            });
+        }
         let active = {
             let members = scope.members.lock().expect("scope members poisoned");
             members.get(target).cloned()
         };
         if let Some(member) = active {
+            let rt = port.session_runtime_status(target).ok().flatten();
             let state = if member.finishing.load(Ordering::Acquire) {
                 "finishing"
             } else if !member.accepted.load(Ordering::Acquire) {
                 "starting"
-            } else if let Some(rt) = port.session_runtime_status(target).ok().flatten() {
-                rt.state
+            } else if let Some(rt) = rt {
+                rt.status.as_str()
             } else {
                 "running"
             };
-            return Some(state.to_owned());
+            return Some(MemberStatusSummary {
+                state,
+                last_outcome: rt
+                    .and_then(|rt| rt.last_outcome)
+                    .map(|o| turn_outcome_str(o).to_owned()),
+                can_send: can_send_for_state(state),
+            });
         }
         let settled = scope.settled.lock().expect("scope settled poisoned");
         settled
             .iter()
             .rev()
             .find(|item| item.agent_id == target.agent_id && item.session_id == target.session_id)
-            .map(|item| settled_member_state(item).to_owned())
+            .map(|item| {
+                let rt = (!item.ephemeral_released && item.lifecycle == "open")
+                    .then(|| port.session_runtime_status(target).ok().flatten())
+                    .flatten();
+                settled_member_status(item, rt)
+            })
     }
 
-    /// Compact batch overview of all active and recently settled delegated children
-    /// in the caller's scope (`H3`), without reading any session history bodies.
+    /// Compact batch overview of all delegated children in the caller's scope (`H3`),
+    /// without reading any session history bodies.
     pub(crate) fn children_summary(
         &self,
         caller: &SessionRef,
@@ -1157,10 +1218,10 @@ impl ScopeManager {
         let Some(scope) = scope else {
             return serde_json::json!({
                 "scope_root": caller,
-                "active_count": 0,
-                "settled_count": 0,
-                "active": [],
-                "settled": [],
+                "running_count": 0,
+                "idle_count": 0,
+                "closed_count": 0,
+                "members": [],
             });
         };
         let active_members: Vec<Arc<Member>> = {
@@ -1193,20 +1254,26 @@ impl ScopeManager {
             })
             .cloned()
             .collect();
-        let (active, settled) =
-            project_scope_members(&scope.root, &active_members, &settled_members, port);
+        let (members, counts) = project_scope_members(
+            &scope.root,
+            caller,
+            &active_members,
+            &settled_members,
+            port,
+            false,
+        );
         serde_json::json!({
             "scope_root": scope.root,
-            "active_count": active.len(),
-            "settled_count": settled.len(),
-            "active": active,
-            "settled": settled,
+            "running_count": counts.running,
+            "idle_count": counts.idle,
+            "closed_count": counts.closed,
+            "members": members,
         })
     }
 
     /// Complete live collaboration-scope snapshot for `inspect({ target: { kind: "team" } })`,
-    /// combining authoritative Host runtime state (`waiting_input`, `paused`, `running`,
-    /// `idle`, `pending_inbox`) with settled receipts. Calling this appends a normal
+    /// unifying root and all delegated members under the same lifecycle (`state`,
+    /// `last_outcome`, `can_send`, `pending_inbox`). Calling this appends a normal
     /// `ToolResult` at the tail and never perturbs the static System prompt prefix.
     pub(crate) fn team_summary(
         &self,
@@ -1227,24 +1294,30 @@ impl ScopeManager {
                 .or_else(|| registry.roots.get(caller).cloned())
         };
         let Some(scope) = scope else {
-            let (self_agent, self_role) = agent_meta(&caller.agent_id);
+            let root_entry =
+                project_root_member(caller, caller, &agent_meta(&caller.agent_id), port);
+            let counts = ScopeCounts::from_members(std::slice::from_ref(&root_entry));
+            let self_obj = serde_json::json!({
+                "member": "root",
+                "agent": root_entry["agent"],
+                "role": root_entry["role"],
+                "depth": 0,
+                "state": root_entry["state"],
+                "last_outcome": root_entry["last_outcome"],
+                "can_send": root_entry["can_send"],
+                "agent_id": caller.agent_id,
+                "session_id": caller.session_id,
+            });
             return serde_json::json!({
                 "kind": "team.inspect",
                 "host_id": port.source().host_id,
                 "scope_root": caller,
-                "self": {
-                    "member": "root",
-                    "agent": self_agent,
-                    "role": self_role,
-                    "depth": 0,
-                    "agent_id": caller.agent_id,
-                    "session_id": caller.session_id,
-                },
+                "self": self_obj,
                 "parent": serde_json::Value::Null,
-                "active_count": 0,
-                "settled_count": 0,
-                "active": [],
-                "settled": [],
+                "running_count": counts.running,
+                "idle_count": counts.idle,
+                "closed_count": counts.closed,
+                "members": [root_entry],
             });
         };
         let active_members: Vec<Arc<Member>> = {
@@ -1282,12 +1355,18 @@ impl ScopeManager {
             .iter()
             .find(|m| &m.registration.child == caller);
         let (self_agent, self_role) = agent_meta(&caller.agent_id);
+        let self_rt = port.session_runtime_status(caller).ok().flatten();
+        let self_state = self_rt.map_or("running", |rt| rt.status.as_str());
+        let self_outcome = self_rt.and_then(|rt| rt.last_outcome).map(turn_outcome_str);
         let self_obj = if let Some(m) = caller_member {
             serde_json::json!({
                 "member": m.registration.name.as_deref().unwrap_or(caller.session_id.as_str()),
                 "agent": self_agent,
                 "role": self_role,
                 "depth": m.depth,
+                "state": self_state,
+                "last_outcome": self_outcome,
+                "can_send": can_send_for_state(self_state),
                 "agent_id": caller.agent_id,
                 "session_id": caller.session_id,
             })
@@ -1297,6 +1376,9 @@ impl ScopeManager {
                 "agent": self_agent,
                 "role": self_role,
                 "depth": 0,
+                "state": self_state,
+                "last_outcome": self_outcome,
+                "can_send": can_send_for_state(self_state),
                 "agent_id": caller.agent_id,
                 "session_id": caller.session_id,
             })
@@ -1308,34 +1390,40 @@ impl ScopeManager {
                 .get(&parent.session_id)
                 .cloned()
                 .unwrap_or_else(|| parent.session_id.as_str().to_owned());
-            let p_state = port
-                .session_runtime_status(parent)
-                .ok()
-                .flatten()
-                .map_or("unknown", |s| s.state);
+            let p_rt = port.session_runtime_status(parent).ok().flatten();
+            let p_state = p_rt.map_or("idle", |s| s.status.as_str());
+            let p_outcome = p_rt.and_then(|s| s.last_outcome).map(turn_outcome_str);
             serde_json::json!({
                 "member": p_member,
                 "agent": p_agent,
                 "role": p_role,
                 "state": p_state,
+                "last_outcome": p_outcome,
+                "can_send": can_send_for_state(p_state),
                 "agent_id": parent.agent_id,
                 "session_id": parent.session_id,
             })
         } else {
             serde_json::Value::Null
         };
-        let (active, settled) =
-            project_scope_members(&scope.root, &active_members, &settled_members, port);
+        let (members, counts) = project_scope_members(
+            &scope.root,
+            caller,
+            &active_members,
+            &settled_members,
+            port,
+            true,
+        );
         serde_json::json!({
             "kind": "team.inspect",
             "host_id": port.source().host_id,
             "scope_root": scope.root,
             "self": self_obj,
             "parent": parent_obj,
-            "active_count": active.len(),
-            "settled_count": settled.len(),
-            "active": active,
-            "settled": settled,
+            "running_count": counts.running,
+            "idle_count": counts.idle,
+            "closed_count": counts.closed,
+            "members": members,
         })
     }
 
@@ -1791,7 +1879,7 @@ impl Member {
             name: self.registration.name.clone(),
             depth: self.depth,
             temporary: self.registration.temporary,
-            ephemeral_released: scope_closed && self.registration.temporary,
+            ephemeral_released: false,
             lifecycle: if scope_closed { "closed" } else { "open" },
             outcome,
             started_at_ms: self.started_at_ms,
@@ -1968,20 +2056,92 @@ fn scope_member_name_map(
     names
 }
 
-pub(crate) fn settled_member_state(entry: &SettledMember) -> &str {
-    if entry.ephemeral_released || entry.lifecycle != "open" {
-        "released"
-    } else {
-        entry.outcome.as_str()
+#[derive(Clone, Copy, Default)]
+struct ScopeCounts {
+    running: usize,
+    idle: usize,
+    closed: usize,
+}
+
+impl ScopeCounts {
+    fn from_members(members: &[serde_json::Value]) -> Self {
+        let mut counts = Self::default();
+        for entry in members {
+            match entry.get("state").and_then(|v| v.as_str()) {
+                Some("idle") => counts.idle += 1,
+                Some("closing" | "closed" | "released") => counts.closed += 1,
+                _ => counts.running += 1,
+            }
+        }
+        counts
     }
+}
+
+pub(crate) fn settled_member_status(
+    entry: &SettledMember,
+    runtime: Option<SessionRuntimeStatus>,
+) -> MemberStatusSummary {
+    let state = if entry.ephemeral_released {
+        "released"
+    } else if entry.lifecycle != "open" {
+        "closed"
+    } else if let Some(rt) = runtime {
+        rt.status.as_str()
+    } else {
+        "idle"
+    };
+    let last_outcome = runtime
+        .and_then(|rt| rt.last_outcome)
+        .map(|o| turn_outcome_str(o).to_owned())
+        .or_else(|| Some(entry.outcome.clone()));
+    MemberStatusSummary {
+        state,
+        last_outcome,
+        can_send: can_send_for_state(state),
+    }
+}
+
+fn project_root_member(
+    root: &SessionRef,
+    caller: &SessionRef,
+    agent_meta: &(String, String),
+    port: &dyn TurnPort,
+) -> serde_json::Value {
+    let rt = port.session_runtime_status(root).ok().flatten();
+    let default_state = if root == caller { "running" } else { "idle" };
+    let state = rt.map_or(default_state, |s| s.status.as_str());
+    let last_outcome = rt.and_then(|s| s.last_outcome).map(turn_outcome_str);
+    let (pending_steer, pending_follow_up) =
+        rt.map_or((0, 0), |s| (s.pending_steer, s.pending_follow_up));
+    let title = port.session_snapshot(root).ok().and_then(|snap| snap.title);
+    serde_json::json!({
+        "member": "root",
+        "agent": agent_meta.0,
+        "role": agent_meta.1,
+        "agent_id": root.agent_id,
+        "session_id": root.session_id,
+        "parent_member": serde_json::Value::Null,
+        "parent_session_id": serde_json::Value::Null,
+        "name": title.as_deref().unwrap_or("root"),
+        "depth": 0,
+        "state": state,
+        "last_outcome": last_outcome,
+        "can_send": can_send_for_state(state),
+        "pending_inbox": {
+            "steer": pending_steer,
+            "follow_up": pending_follow_up,
+        },
+    })
 }
 
 fn project_scope_members(
     root: &SessionRef,
+    caller: &SessionRef,
     active_members: &[Arc<Member>],
     settled_members: &[SettledMember],
     port: &dyn TurnPort,
-) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+    include_root: bool,
+) -> (Vec<serde_json::Value>, ScopeCounts) {
     let agents = available_agent_lookup(port);
     let names = scope_member_name_map(root, active_members, settled_members);
     let agent_meta = |agent_id: &AgentId| -> (String, String) {
@@ -1990,84 +2150,106 @@ fn project_scope_members(
             .cloned()
             .unwrap_or_else(|| (agent_id.as_str().to_owned(), String::new()))
     };
-    let active = active_members
-        .iter()
-        .map(|member| {
-            let child = &member.registration.child;
-            let title = port
-                .session_snapshot(child)
-                .ok()
-                .and_then(|snap| snap.title);
-            let runtime = port.session_runtime_status(child).ok().flatten();
-            let state = if member.finishing.load(Ordering::Acquire) {
-                "finishing"
-            } else if !member.accepted.load(Ordering::Acquire) {
-                "starting"
-            } else if let Some(rt) = runtime {
-                rt.state
-            } else {
-                "running"
-            };
-            let (pending_steer, pending_follow_up) =
-                runtime.map_or((0, 0), |rt| (rt.pending_steer, rt.pending_follow_up));
-            let (agent, role) = agent_meta(&child.agent_id);
-            let parent_member = names
-                .get(&member.registration.parent.session_id)
-                .cloned()
-                .unwrap_or_else(|| member.registration.parent.session_id.as_str().to_owned());
-            serde_json::json!({
-                "member": member.registration.name,
-                "agent": agent,
-                "role": role,
-                "agent_id": child.agent_id,
-                "session_id": child.session_id,
-                "parent_member": parent_member,
-                "parent_session_id": member.registration.parent.session_id,
-                "name": member.registration.name.as_deref().or(title.as_deref()),
-                "depth": member.depth,
-                "temporary": member.registration.temporary,
-                "state": state,
-                "member_state": state,
-                "pending_inbox": {
+    let mut members = Vec::with_capacity(
+        usize::from(include_root) + active_members.len() + settled_members.len(),
+    );
+    if include_root {
+        let meta = agent_meta(&root.agent_id);
+        members.push(project_root_member(root, caller, &meta, port));
+    }
+    for member in active_members {
+        let child = &member.registration.child;
+        let title = port
+            .session_snapshot(child)
+            .ok()
+            .and_then(|snap| snap.title);
+        let runtime = port.session_runtime_status(child).ok().flatten();
+        let state = if member.finishing.load(Ordering::Acquire) {
+            "finishing"
+        } else if !member.accepted.load(Ordering::Acquire) {
+            "starting"
+        } else if let Some(rt) = runtime {
+            rt.status.as_str()
+        } else {
+            "running"
+        };
+        let last_outcome = runtime.and_then(|rt| rt.last_outcome).map(turn_outcome_str);
+        let (pending_steer, pending_follow_up) =
+            runtime.map_or((0, 0), |rt| (rt.pending_steer, rt.pending_follow_up));
+        let (agent, role) = agent_meta(&child.agent_id);
+        let parent_member = names
+            .get(&member.registration.parent.session_id)
+            .cloned()
+            .unwrap_or_else(|| member.registration.parent.session_id.as_str().to_owned());
+        members.push(serde_json::json!({
+            "member": member.registration.name,
+            "agent": agent,
+            "role": role,
+            "agent_id": child.agent_id,
+            "session_id": child.session_id,
+            "parent_member": parent_member,
+            "parent_session_id": member.registration.parent.session_id,
+            "name": member.registration.name.as_deref().or(title.as_deref()),
+            "depth": member.depth,
+            "temporary": member.registration.temporary,
+            "state": state,
+            "last_outcome": last_outcome,
+            "can_send": can_send_for_state(state),
+            "pending_inbox": {
+                "steer": pending_steer,
+                "follow_up": pending_follow_up,
+            },
+            "elapsed_ms": member.started_at.elapsed().as_millis() as u64,
+        }));
+    }
+    for entry in settled_members {
+        let (agent, role) = agent_meta(&entry.agent_id);
+        let parent_member = names
+            .get(&entry.parent_session_id)
+            .cloned()
+            .unwrap_or_else(|| entry.parent_session_id.as_str().to_owned());
+        let child_ref = SessionRef {
+            agent_id: entry.agent_id.clone(),
+            session_id: entry.session_id.clone(),
+        };
+        let runtime = (!entry.ephemeral_released && entry.lifecycle == "open")
+            .then(|| port.session_runtime_status(&child_ref).ok().flatten())
+            .flatten();
+        let status = settled_member_status(entry, runtime);
+        let (pending_steer, pending_follow_up) =
+            runtime.map_or((0, 0), |rt| (rt.pending_steer, rt.pending_follow_up));
+        let mut value = serde_json::to_value(entry).unwrap_or_else(|_| serde_json::json!({}));
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert(
+                "state".into(),
+                serde_json::Value::String(status.state.into()),
+            );
+            obj.insert(
+                "last_outcome".into(),
+                status
+                    .last_outcome
+                    .map(serde_json::Value::String)
+                    .unwrap_or(serde_json::Value::Null),
+            );
+            obj.insert("can_send".into(), serde_json::Value::Bool(status.can_send));
+            obj.insert("agent".into(), serde_json::Value::String(agent));
+            obj.insert("role".into(), serde_json::Value::String(role));
+            obj.insert(
+                "parent_member".into(),
+                serde_json::Value::String(parent_member),
+            );
+            obj.insert(
+                "pending_inbox".into(),
+                serde_json::json!({
                     "steer": pending_steer,
                     "follow_up": pending_follow_up,
-                },
-                "elapsed_ms": member.started_at.elapsed().as_millis() as u64,
-            })
-        })
-        .collect();
-    let settled = settled_members
-        .iter()
-        .map(|entry| {
-            let (agent, role) = agent_meta(&entry.agent_id);
-            let parent_member = names
-                .get(&entry.parent_session_id)
-                .cloned()
-                .unwrap_or_else(|| entry.parent_session_id.as_str().to_owned());
-            let session_retained = !entry.ephemeral_released && entry.lifecycle == "open";
-            let member_state = settled_member_state(entry);
-            let mut value = serde_json::to_value(entry).unwrap_or_else(|_| serde_json::json!({}));
-            if let Some(obj) = value.as_object_mut() {
-                obj.insert("state".into(), serde_json::Value::String("settled".into()));
-                obj.insert(
-                    "member_state".into(),
-                    serde_json::Value::String(member_state.into()),
-                );
-                obj.insert(
-                    "session_retained".into(),
-                    serde_json::Value::Bool(session_retained),
-                );
-                obj.insert("agent".into(), serde_json::Value::String(agent));
-                obj.insert("role".into(), serde_json::Value::String(role));
-                obj.insert(
-                    "parent_member".into(),
-                    serde_json::Value::String(parent_member),
-                );
-            }
-            value
-        })
-        .collect();
-    (active, settled)
+                }),
+            );
+        }
+        members.push(value);
+    }
+    let counts = ScopeCounts::from_members(&members);
+    (members, counts)
 }
 
 fn notification_text(
