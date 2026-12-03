@@ -74,6 +74,11 @@ Removed legacy entry points (`--config`, `--home`, `--host-config`,
 `MINICORE_HOME`, `config.toml`, `agent-defaults.json`, `/agent-defaults`) are
 not accepted.
 
+The [example subagent prompt](../example-config/prompts/subagent.md) contains
+editable Lead coordination, wait, and peer-reply guidance. Copy or merge it
+into the file selected by `host.json` → `prompts.subagent`, then reload.
+Existing files and the embedded fallback are not changed.
+
 ## Providers & models
 
 **Upgrading to 0.15.4:** Remove `model_retry_attempts` from the execution settings
