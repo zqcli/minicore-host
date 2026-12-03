@@ -775,37 +775,38 @@ async fn responses_incomplete_reason_is_readable_with_request_id_and_partial() {
 }
 
 #[tokio::test]
-async fn responses_created_then_rejection_retries_while_nothing_was_shown() {
-    let mut script = Script::new();
-    script
+async fn responses_acknowledged_delivery_is_not_retried_without_visible_text() {
+    let mut created = Script::new();
+    created
         .events
         .push(json!({"type":"error","code":"rate_limit_exceeded"}));
-    let fixture = Fixture::start((0..3).map(|_| Reply::sse(script.body())).collect()).await;
-    let report = call_retrying(provider(&fixture.endpoint).as_ref(), request(false)).await;
-    // Every configured attempt is used, then the last rejection is reported.
-    assert_eq!(report.attempts, 3);
-    assert_eq!(
-        report.outcome.unwrap_err().error().delivery(),
-        DeliveryState::Started
-    );
-    assert_eq!(fixture.finish().await.len(), 3);
-}
-
-#[tokio::test]
-async fn responses_failure_envelope_without_shown_output_is_retried() {
-    let reply = json!({"type":"response.failed","response":{"id":"resp_failed","status":"failed","error":{"code":"rate_limit_exceeded"},"output":[{"type":"unsupported-output"}]}});
-    let fixture = Fixture::start(
-        (0..3)
-            .map(|_| Reply::sse(format!("data: {reply}\n\n")))
-            .collect(),
-    )
-    .await;
-    let report = call_retrying(provider(&fixture.endpoint).as_ref(), request(false)).await;
-    assert_eq!(report.attempts, 3);
-    let failure = report.outcome.unwrap_err();
-    assert_eq!(failure.error().kind(), ModelErrorKind::RateLimited);
-    assert_eq!(failure.error().delivery(), DeliveryState::Started);
-    assert_eq!(fixture.finish().await.len(), 3);
+    let failed = json!({"type":"response.failed","response":{
+        "id":"resp_failed","status":"failed","error":{"code":"rate_limit_exceeded"},
+        "output":[{"type":"unsupported-output"}]
+    }});
+    for (rejection, response_id) in [
+        (created.body(), "resp_fixture"),
+        (format!("data: {failed}\n\n"), "resp_failed"),
+    ] {
+        let fixture = Fixture::start(vec![
+            Reply::sse(rejection),
+            Reply::sse(final_text("must not retry")),
+        ])
+        .await;
+        let report = call_retrying(provider(&fixture.endpoint).as_ref(), request(false)).await;
+        assert_eq!(report.attempts, 1);
+        let failure = report.outcome.unwrap_err();
+        assert_eq!(failure.error().kind(), ModelErrorKind::RateLimited);
+        assert_eq!(failure.error().delivery(), DeliveryState::Started);
+        assert_eq!(failure.error().retry_hint(), &RetryHint::Never);
+        let partial = failure.partial.unwrap();
+        assert!(partial.content.is_empty());
+        assert_eq!(
+            partial.provider_replay.unwrap().payload()["response_id"],
+            response_id,
+        );
+        assert_eq!(fixture.finish().await.len(), 1);
+    }
 }
 
 #[tokio::test]

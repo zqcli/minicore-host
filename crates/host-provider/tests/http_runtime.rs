@@ -674,16 +674,20 @@ async fn a_model_start_alone_never_retries() {
 }
 
 #[tokio::test]
-async fn sse_error_retry_requires_that_no_text_was_shown() {
+async fn sse_rejection_retries_only_before_delivery_starts() {
     let error_frame = format!(
         "data: {}\n\n",
         json!({"error":{"code":"rate_limit_exceeded"}})
     );
-    for (prefix, expected) in [
-        (String::new(), 2),
-        // A role-only chunk shows nothing, so replaying the request is invisible.
-        (frame(json!({"role":"assistant"}), None), 2),
-        (frame(json!({"content":"partial"}), None), 1),
+    for (prefix, attempts, partial_text) in [
+        (String::new(), 2, None),
+        // The role-only choice confirms delivery even without visible output.
+        (frame(json!({"role":"assistant"}), None), 1, None),
+        (
+            frame(json!({"content":"partial"}), None),
+            1,
+            Some("partial"),
+        ),
     ] {
         let fixture = Fixture::start(vec![
             Reply::sse(prefix + &error_frame),
@@ -696,12 +700,23 @@ async fn sse_error_retry_requires_that_no_text_was_shown() {
         };
         let report =
             call_with_options(provider(&fixture.endpoint), ToolSet::default(), options).await;
-        if expected == 2 {
+        assert_eq!(report.attempts, attempts);
+        if attempts == 2 {
             assert!(report.outcome.is_ok());
         } else {
-            assert_eq!(failure(&report).delivery(), DeliveryState::Started);
+            let error = failure(&report);
+            assert_eq!(error.kind(), ModelErrorKind::RateLimited);
+            assert_eq!(error.delivery(), DeliveryState::Started);
+            assert_eq!(error.retry_hint(), &RetryHint::Never);
+            assert_eq!(
+                model_partial(&report).and_then(|partial| match partial.content.as_slice() {
+                    [AssistantPart::Text(text)] => Some(text.as_str()),
+                    _ => None,
+                }),
+                partial_text,
+            );
         }
-        assert_eq!(fixture.finish().await.len(), expected);
+        assert_eq!(fixture.finish().await.len(), usize::from(attempts));
     }
 }
 
