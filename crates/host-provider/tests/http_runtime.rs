@@ -710,7 +710,7 @@ async fn sse_rejection_retries_only_before_delivery_starts() {
             assert_eq!(error.retry_hint(), &RetryHint::Never);
             assert_eq!(
                 model_partial(&report).and_then(|partial| match partial.content.as_slice() {
-                    [AssistantPart::Text(text)] => Some(text.as_str()),
+                    [AssistantPart::Text(text)] => Some(text.as_ref()),
                     _ => None,
                 }),
                 partial_text,
