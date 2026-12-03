@@ -93,6 +93,8 @@ impl AgentPromptContext {
 /// is projected afresh for each Step. New bindings after reload rebuild both.
 pub(super) struct BoundPrompt {
     prefix: Vec<ModelMessage>,
+    // The workspace cache is weak. Keep the shared mutation binding alive for this Turn.
+    _workspace: Option<Arc<Workspace>>,
     agent_context: Option<AgentPromptContext>,
 }
 
@@ -115,7 +117,7 @@ impl BoundPrompt {
                 "{role}\n\n{instructions}"
             )))),
         }
-        if let Some(workspace) = workspace {
+        if let Some(workspace) = &workspace {
             prefix.push(ModelMessage::System(Arc::from(format!(
                 "Workspace directory: {}",
                 workspace.root().display()
@@ -123,6 +125,7 @@ impl BoundPrompt {
         }
         Self {
             prefix,
+            _workspace: workspace,
             agent_context: None,
         }
     }
