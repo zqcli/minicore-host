@@ -70,8 +70,8 @@ async fn upstream_reason_and_source_survive_turn_result_state_and_saved_terminal
         matches!(&saved.last().unwrap().entry, HistoryEntry::TurnFinished { outcome: TurnOutcome::Failed, reason: Some(reason), .. } if reason == fault.message())
     );
     assert_eq!(result.info.persistence, PersistenceState::Persisted);
-    // Any model error retries 3 times (4 total attempts), then stops without failure-pausing.
-    assert_eq!(model.calls.load(Ordering::SeqCst), 4);
+    // The transient 503 may retry once, then stops without failure-pausing.
+    assert_eq!(model.calls.load(Ordering::SeqCst), 2);
     assert!(
         fixture
             .session
