@@ -149,9 +149,6 @@ fn default_model_timeout_ms() -> u64 {
 fn default_tool_timeout_ms() -> u64 {
     1_800_000
 }
-fn default_model_retry_attempts() -> u8 {
-    4
-}
 fn default_model_retry_base_delay_ms() -> u64 {
     100
 }
@@ -166,8 +163,6 @@ validated_dto!(
         model_timeout_ms: u64,
         #[serde(default = "default_tool_timeout_ms")]
         tool_timeout_ms: u64,
-        #[serde(default = "default_model_retry_attempts")]
-        model_retry_attempts: u8,
         #[serde(default = "default_model_retry_base_delay_ms")]
         model_retry_base_delay_ms: u64,
         #[serde(default)]
@@ -180,7 +175,6 @@ impl Default for ExecutionSettings {
             approval: ApprovalMode::default(),
             model_timeout_ms: default_model_timeout_ms(),
             tool_timeout_ms: default_tool_timeout_ms(),
-            model_retry_attempts: default_model_retry_attempts(),
             model_retry_base_delay_ms: default_model_retry_base_delay_ms(),
             compaction: CompactionSettings::default(),
         }
@@ -193,7 +187,6 @@ impl ExecutionSettings {
         }
         // These are the existing Runtime driver's legal retry/deadline ranges.
         if self.model_timeout_ms > 86_400_000
-            || !(1..=4).contains(&self.model_retry_attempts)
             || !(1..=30_000).contains(&self.model_retry_base_delay_ms)
         {
             return Err(invalid(

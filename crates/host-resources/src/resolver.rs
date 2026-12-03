@@ -68,6 +68,7 @@ pub(super) struct ProductionResources {
     pub(super) tools: Arc<ToolRegistry>,
     pub(super) enabled: std::collections::BTreeSet<String>,
     pub(super) prompts: HostPrompts,
+    pub(super) model_retries: u8,
 }
 impl ProductionResources {
     fn active_override_for(&self, model: &ModelRef) -> Option<String> {
@@ -223,7 +224,7 @@ impl ProductionResources {
         let options = ExecutionOptions {
             model_timeout: Duration::from_millis(settings.model_timeout_ms),
             tool_timeout: Duration::from_millis(settings.tool_timeout_ms),
-            model_retry_attempts: settings.model_retry_attempts,
+            model_retry_attempts: self.model_retries + 1,
             model_retry_base_delay: Duration::from_millis(settings.model_retry_base_delay_ms),
             ..ExecutionOptions::default()
         };
@@ -436,6 +437,7 @@ mod tests {
             tools: Arc::new(registry),
             enabled: sorted.iter().map(|name| (*name).into()).collect(),
             prompts: HostPrompts::default(),
+            model_retries: 1,
         });
         let mut expected = None;
         for names in [
@@ -579,6 +581,7 @@ mod tests {
             tools: Arc::new(registry),
             enabled: Default::default(),
             prompts: HostPrompts::default(),
+            model_retries: 1,
         });
 
         let session_a1 = SessionConfig {

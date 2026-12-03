@@ -55,12 +55,37 @@ impl RetryPolicySnapshot {
                 ModelErrorKind::Cancelled | ModelErrorKind::Panicked
             )
             || failure.deadline_source.is_some()
+            || failure.partial.is_some()
+            || failure.usage.is_some()
+            || failure.error.delivery() == DeliveryState::Started
         {
             return None;
         }
         let retry_after = match failure.error.retry_hint() {
-            RetryHint::Retryable { retry_after } => *retry_after,
-            RetryHint::Never => None,
+            RetryHint::Retryable { retry_after }
+                if matches!(
+                    failure.error.kind(),
+                    ModelErrorKind::RateLimited
+                        | ModelErrorKind::ProviderUnavailable
+                        | ModelErrorKind::Timeout
+                        | ModelErrorKind::TransportUnavailable
+                ) =>
+            {
+                *retry_after
+            }
+            RetryHint::Never
+                if matches!(
+                    failure.error.kind(),
+                    ModelErrorKind::Timeout
+                        | ModelErrorKind::ProviderUnavailable
+                        | ModelErrorKind::UpstreamUnclassified
+                ) && failure.error.upstream().is_some_and(|details| {
+                    matches!(details.http_status, Some(408 | 500 | 502 | 503 | 504 | 529))
+                }) =>
+            {
+                None
+            }
+            _ => return None,
         };
         let delay = self.delay_for_retry(attempt, retry_after)?;
         if retry_fits(deadline, delay) {

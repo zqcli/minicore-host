@@ -102,7 +102,7 @@ impl ResourceResolver for Resources {
                 )
                 .unwrap(),
                 options: ExecutionOptions {
-                    model_retry_attempts: config.execution.model_retry_attempts,
+                    model_retry_attempts: 1,
                     ..ExecutionOptions::default()
                 },
             })
@@ -136,7 +136,6 @@ async fn setup(
     let connection = host.connect().unwrap();
     let mut config = AgentConfig::default();
     config.session_defaults.model = "test/model".parse().unwrap();
-    config.session_defaults.execution.model_retry_attempts = 1;
     config.role.instructions = "old role".into();
     let receipt = host
         .create_agent_async(
@@ -745,7 +744,6 @@ async fn review_close_during_preparation_must_finish_after_resolution() {
     let caller = connection.caller();
     let mut config = AgentConfig::default();
     config.session_defaults.model = "test/model".parse().unwrap();
-    config.session_defaults.execution.model_retry_attempts = 1;
     let created = host
         .create_agent_async(
             &caller,
@@ -882,7 +880,6 @@ async fn setup_with_resources(
     let connection = host.connect().unwrap();
     let mut config = AgentConfig::default();
     config.session_defaults.model = "test/model".parse().unwrap();
-    config.session_defaults.execution.model_retry_attempts = 1;
     let receipt = host
         .create_agent_async(
             &connection.caller(),

@@ -38,7 +38,7 @@ async fn not_started_errors_retry_with_exact_attempts_and_delays() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn excessive_retry_after_stops_and_ordinary_errors_retry_up_to_limit() {
+async fn excessive_retry_after_and_permanent_or_unknown_errors_do_not_retry() {
     let diag = DiagnosticSummary::new(
         DiagnosticCode::ModelUnavailable,
         DiagnosticCategory::Model,
@@ -72,7 +72,7 @@ async fn excessive_retry_after_stops_and_ordinary_errors_retry_up_to_limit() {
     assert_eq!(actual.kind(), ModelErrorKind::ProviderUnavailable);
     assert_eq!(model.starts(), 1);
 
-    // Every other model error retries up to max_attempts (4 = 1 initial + 3 retries) and stops.
+    // Permanent and unknown failures must not be retried just because budget remains.
     let cases = vec![
         ModelError::permanent(
             ModelErrorKind::AuthRejected,
@@ -85,18 +85,25 @@ async fn excessive_retry_after_stops_and_ordinary_errors_retry_up_to_limit() {
                 ..Default::default()
             },
         ),
-        ModelError::unknown(ModelErrorKind::UpstreamUnclassified, diag),
+        ModelError::unknown(ModelErrorKind::UpstreamUnclassified, diag.clone()),
+        ModelError::permanent(
+            ModelErrorKind::InvalidRequest,
+            DeliveryState::NotStarted,
+            diag.clone(),
+        ),
+        ModelError::permanent(
+            ModelErrorKind::QuotaExceeded,
+            DeliveryState::NotStarted,
+            diag,
+        ),
     ];
     for error in cases {
         let expected = error.kind();
         let model = ScriptModel::new(
             descriptor(),
             vec![
-                Behavior::StartError(error.clone()),
-                Behavior::StartError(error.clone()),
-                Behavior::StartError(error.clone()),
                 Behavior::StartError(error),
-                Behavior::Events(text_success("must not run 5th attempt")),
+                Behavior::Events(text_success("must not retry")),
             ],
         );
         let driver = model.driver(&with_retry(RetryPolicySnapshot::new(4, Duration::ZERO)));
@@ -110,68 +117,57 @@ async fn excessive_retry_after_stops_and_ordinary_errors_retry_up_to_limit() {
             .await
             .unwrap_err();
         assert_eq!(actual.kind(), expected);
-        assert_eq!(model.starts(), 4);
+        assert_eq!(model.starts(), 1);
     }
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn stream_error_after_partial_output_retries_and_normalizes_when_exhausted() {
+async fn stream_error_after_observed_output_preserves_partial_without_retry() {
     let source = crate::model::ModelUpstreamDetails {
         http_status: Some(200),
         provider_type: Some("overloaded_error".into()),
         provider_code: Some("server_overloaded".into()),
         request_id: Some("req_observed".into()),
     };
-    let model = ScriptModel::new(
-        descriptor(),
-        vec![
-            Behavior::Events(vec![
-                Ok(ModelEvent::text_delta("partial")),
-                Err(retryable_error(None).with_upstream(source.clone())),
-            ]),
-            Behavior::Events(text_success("recovered")),
-        ],
-    );
-    let driver = model.driver(&with_retry(RetryPolicySnapshot::new(4, Duration::ZERO)));
-    let (progress, _progress_rx) = progress_channel();
-    let response = driver
-        .run(
-            request(),
-            context(CancellationToken::new(), Duration::from_secs(30)),
-            &progress,
-        )
-        .await
-        .unwrap();
-    assert_text(&response, "recovered");
-    assert_eq!(model.starts(), 2);
-
-    // Exhausting attempts still normalizes the final observed error.
-    let model = ScriptModel::new(
-        descriptor(),
-        vec![Behavior::Events(vec![
-            Ok(ModelEvent::text_delta("partial")),
-            Err(retryable_error(None).with_upstream(source.clone())),
-        ])],
-    );
-    let driver = model.driver(&with_retry(RetryPolicySnapshot::new(1, Duration::ZERO)));
-    let (progress, mut progress_rx) = progress_channel();
-    let error = driver
-        .run(
-            request(),
-            context(CancellationToken::new(), Duration::from_secs(30)),
-            &progress,
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        progress_rx.try_recv(),
-        Ok(ModelDriverProgress::TextDelta(delta)) if delta.as_str() == "partial"
-    ));
-    assert_eq!(error.kind(), ModelErrorKind::ProviderUnavailable);
-    assert_eq!(error.delivery(), DeliveryState::Started);
-    assert_eq!(error.retry_hint(), &RetryHint::Never);
-    assert_eq!(error.upstream(), Some(&source));
-    assert_eq!(model.starts(), 1);
+    for event in [
+        ModelEvent::text_delta("partial"),
+        ModelEvent::reasoning_delta("partial reason"),
+        ModelEvent::ToolCallStart {
+            tool_call_id: "partial-call".parse().unwrap(),
+            tool_name: "search".parse().unwrap(),
+        },
+        ModelEvent::Usage {
+            usage: Usage::new(12, 8, 0),
+        },
+    ] {
+        let model = ScriptModel::new(
+            descriptor(),
+            vec![
+                Behavior::Events(vec![
+                    Ok(event),
+                    Err(retryable_error(None).with_upstream(source.clone())),
+                ]),
+                Behavior::Events(text_success("must not replay")),
+            ],
+        );
+        let driver = model.driver(&with_retry(RetryPolicySnapshot::new(4, Duration::ZERO)));
+        let (progress, _progress_rx) = progress_channel();
+        let error = driver
+            .run_detailed(
+                tool_request(),
+                context(CancellationToken::new(), Duration::from_secs(30)),
+                &progress,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.partial.is_some() || error.usage.is_some());
+        let error = error.error();
+        assert_eq!(error.kind(), ModelErrorKind::ProviderUnavailable);
+        assert_eq!(error.delivery(), DeliveryState::Started);
+        assert_eq!(error.retry_hint(), &RetryHint::Never);
+        assert_eq!(error.upstream(), Some(&source));
+        assert_eq!(model.starts(), 1);
+    }
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -363,40 +359,27 @@ async fn one_driver_allows_true_concurrent_model_calls() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn transient_failures_without_shown_output_retry_whatever_their_delivery() {
+async fn explicit_temporary_http_failures_without_output_can_retry() {
     let diag = DiagnosticSummary::new(
         DiagnosticCode::ModelUnavailable,
         DiagnosticCategory::Model,
-        Text::new("test model error"),
+        Text::new("temporary upstream rejection"),
         false,
     )
-    .expect("valid diagnostic text");
-    let bad_gateway = crate::model::ModelUpstreamDetails {
-        http_status: Some(502),
-        ..Default::default()
-    };
-    let cases = vec![
-        Behavior::StartError(ModelError::started(
-            ModelErrorKind::ProviderUnavailable,
-            diag.clone(),
-        )),
-        Behavior::StartError(ModelError::unknown(
-            ModelErrorKind::RequestOutcomeUnknown,
-            diag.clone(),
-        )),
-        Behavior::StartError(
-            ModelError::unknown(ModelErrorKind::UpstreamUnclassified, diag.clone())
-                .with_upstream(bad_gateway),
-        ),
-        Behavior::Events(vec![Err(ModelError::unknown(
-            ModelErrorKind::StreamInterrupted,
-            diag,
-        ))]),
-    ];
-    for failure in cases {
+    .unwrap();
+    for status in [408, 500, 502, 503, 504, 529] {
         let model = ScriptModel::new(
             descriptor(),
-            vec![failure, Behavior::Events(text_success("retried"))],
+            vec![
+                Behavior::StartError(
+                    ModelError::unknown(ModelErrorKind::UpstreamUnclassified, diag.clone())
+                        .with_upstream(crate::model::ModelUpstreamDetails {
+                            http_status: Some(status),
+                            ..Default::default()
+                        }),
+                ),
+                Behavior::Events(text_success("retried")),
+            ],
         );
         let driver = model.driver(&with_retry(RetryPolicySnapshot::new(2, Duration::ZERO)));
         let (progress, _receiver) = progress_channel();

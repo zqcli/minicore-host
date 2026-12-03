@@ -138,7 +138,7 @@ async fn generate_inner(
     }
     let driver = ModelDriver::new(
         model,
-        ModelDriverConfig::new(remaining, 4, Duration::from_millis(250)),
+        ModelDriverConfig::new(remaining, 1, Duration::from_millis(250)),
     )?;
     if driver.descriptor() != &plan.descriptor {
         return Err(CompactionError::ModelChanged);

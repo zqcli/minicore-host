@@ -87,7 +87,7 @@ fn schema() -> Value {
     );
     let positive = json!({"type":"integer","minimum":1});
     let execution = object(
-        json!({"approval":{"enum":["auto","ask"],"default":"ask"},"model_timeout_ms":{"type":"integer","minimum":1,"maximum":86400000},"tool_timeout_ms":positive,"model_retry_attempts":{"type":"integer","minimum":1,"maximum":4},"model_retry_base_delay_ms":{"type":"integer","minimum":1,"maximum":30000},"compaction":compaction}),
+        json!({"approval":{"enum":["auto","ask"],"default":"ask"},"model_timeout_ms":{"type":"integer","minimum":1,"maximum":86400000},"tool_timeout_ms":positive,"model_retry_base_delay_ms":{"type":"integer","minimum":1,"maximum":30000},"compaction":compaction}),
         &[],
     );
     let settings_properties = json!({

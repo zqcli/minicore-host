@@ -486,7 +486,7 @@ async fn runtime_is_the_only_retry_owner_and_retries_transient_rejections_only()
         ])
         .await;
         let options = ExecutionOptions {
-            model_retry_attempts: expected as u8,
+            model_retry_attempts: 4,
             ..call_options()
         };
         let report =
@@ -691,7 +691,7 @@ async fn sse_error_retry_requires_that_no_text_was_shown() {
         ])
         .await;
         let options = ExecutionOptions {
-            model_retry_attempts: expected as u8,
+            model_retry_attempts: 4,
             ..call_options()
         };
         let report =

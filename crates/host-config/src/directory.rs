@@ -61,6 +61,8 @@ pub(crate) struct HostFile {
     #[serde(default)]
     pub(crate) providers: BTreeMap<String, ProviderFile>,
     pub(crate) models: Vec<ModelFile>,
+    #[serde(default = "crate::host::default_model_retries")]
+    pub(crate) model_retries: u8,
     pub(crate) tools: Vec<ToolBinding>,
     #[serde(default = "crate::host::default_max_active_team_members")]
     pub(crate) max_active_team_members: NonZeroUsize,
@@ -215,6 +217,7 @@ pub fn load_config_directory(root: impl AsRef<Path>) -> Result<LoadedConfigurati
         default_network: file.default_network,
         providers: expanded.providers,
         models: expanded.models,
+        model_retries: file.model_retries,
         inline_secrets: expanded.inline_secrets,
         tools: file.tools,
         max_active_team_members: file.max_active_team_members,

@@ -635,3 +635,47 @@ fn two_model_names_share_a_provider_and_secrets_do_not_serialize() {
     assert!(error.contains("invalid API key environment reference"));
     assert!(!error.contains("INVALID ENV"));
 }
+
+#[test]
+fn host_model_retries_are_bounded_extra_attempts_and_cannot_be_overridden() {
+    let root = tempfile::tempdir().unwrap();
+    minimal(root.path());
+    let path = root.path().join("host.json");
+    let mut host = default_host_file();
+    host.as_object_mut().unwrap().remove("model_retries");
+    write_json(&path, &host);
+    assert_eq!(
+        load_config_directory(root.path())
+            .unwrap()
+            .host
+            .model_retries,
+        1
+    );
+    for retries in 0..=3 {
+        host["model_retries"] = json!(retries);
+        write_json(&path, &host);
+        assert_eq!(
+            load_config_directory(root.path())
+                .unwrap()
+                .host
+                .model_retries,
+            retries
+        );
+    }
+    for invalid in [json!(4), json!(-1), json!(1.5), Value::Null] {
+        host["model_retries"] = invalid;
+        write_json(&path, &host);
+        assert!(load_config_directory(root.path()).is_err());
+    }
+    host["model_retries"] = json!(1);
+    write_json(&path, &host);
+    let mut declaration = agent("worker", "code");
+    declaration["session_defaults"]["execution"]["model_retry_attempts"] = json!(4);
+    write_json(&root.path().join("agents/worker.json"), &declaration);
+    assert!(
+        load_config_directory(root.path())
+            .unwrap_err()
+            .to_string()
+            .contains("model_retry_attempts")
+    );
+}

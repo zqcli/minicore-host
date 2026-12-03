@@ -252,6 +252,7 @@ impl HostResourceBuilder {
                 tools,
                 enabled: config.tools.iter().map(|tool| tool.name.clone()).collect(),
                 prompts: config.prompts.clone(),
+                model_retries: config.model_retries,
             });
             PreparedHostConfiguration::new(config, resources, selected_specs, access_key)
                 .map(|candidate| candidate.with_preparer(preparer))

@@ -71,12 +71,6 @@ pub struct ExecutionSettingsPatch {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "present"
     )]
-    pub model_retry_attempts: Option<u8>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "present"
-    )]
     pub model_retry_base_delay_ms: Option<u64>,
     #[serde(
         default,
@@ -95,9 +89,6 @@ impl ExecutionSettingsPatch {
             approval: self.approval.unwrap_or(base.approval),
             model_timeout_ms: self.model_timeout_ms.unwrap_or(base.model_timeout_ms),
             tool_timeout_ms: self.tool_timeout_ms.unwrap_or(base.tool_timeout_ms),
-            model_retry_attempts: self
-                .model_retry_attempts
-                .unwrap_or(base.model_retry_attempts),
             model_retry_base_delay_ms: self
                 .model_retry_base_delay_ms
                 .unwrap_or(base.model_retry_base_delay_ms),

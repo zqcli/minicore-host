@@ -194,8 +194,6 @@ fn supported_execution_settings_exclude_application_quotas() {
         );
     }
     for (key, value) in [
-        ("model_retry_attempts", 0),
-        ("model_retry_attempts", 5),
         ("model_timeout_ms", 0),
         ("model_timeout_ms", 86_400_001),
         ("model_retry_base_delay_ms", 30_001),
@@ -378,4 +376,17 @@ fn real_owner_resource_validation_does_not_substitute_or_mutate_config() {
     });
     assert!(invalid.validate_resources(&TestResources).is_err());
     assert_eq!(configured.tools.len(), 1);
+}
+
+#[test]
+fn session_retry_override_is_no_longer_a_wire_setting() {
+    let execution = json!({"model_retry_attempts": 1});
+    assert!(serde_json::from_value::<ExecutionSettings>(execution.clone()).is_err());
+    assert!(serde_json::from_value::<SessionConfigPatch>(json!({"execution": execution})).is_err());
+    assert!(
+        serde_json::to_value(ExecutionSettings::default())
+            .unwrap()
+            .get("model_retry_attempts")
+            .is_none()
+    );
 }

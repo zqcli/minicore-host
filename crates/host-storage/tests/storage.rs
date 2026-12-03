@@ -2045,3 +2045,49 @@ fn inherited_history_is_committed_before_copied_session_metadata() {
     assert!(target.load().is_err());
     assert!(fixture.session.load().is_ok(), "source is untouched");
 }
+
+#[test]
+fn legacy_retry_setting_is_retired_only_when_reading_metadata() {
+    let f = Fixture::new();
+    let agent = f.agent.load().unwrap();
+    let session = f.session.load().unwrap();
+    for (path, original, pointer) in [
+        (
+            f.host
+                .canonical_path()
+                .join("agents")
+                .join(format!("{}.json", f.agent.id())),
+            serde_json::to_value(&agent).unwrap(),
+            "/data/configuration/config/session_defaults/execution",
+        ),
+        (
+            f.session.canonical_path().join("session.json"),
+            serde_json::to_value(&session).unwrap(),
+            "/data/effective_config/execution",
+        ),
+    ] {
+        let mut value = original.clone();
+        value.pointer_mut(pointer).unwrap()["model_retry_attempts"] = serde_json::json!(4);
+        let old_bytes = serde_json::to_vec(&value).unwrap();
+        fs::write(&path, &old_bytes).unwrap();
+        assert_eq!(f.agent.load().unwrap(), agent);
+        assert_eq!(f.session.load().unwrap(), session);
+        assert_eq!(fs::read(&path).unwrap(), old_bytes);
+
+        // Malformed or unrelated old metadata is not silently accepted.
+        for invalid in [
+            serde_json::json!(0),
+            serde_json::json!(5),
+            serde_json::json!("4"),
+        ] {
+            value.pointer_mut(pointer).unwrap()["model_retry_attempts"] = invalid;
+            fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+            if pointer.contains("configuration") {
+                assert!(f.agent.load().is_err());
+            } else {
+                assert!(f.session.load().is_err());
+            }
+        }
+        fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
+    }
+}

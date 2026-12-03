@@ -912,3 +912,60 @@ fn assert_single_input(request: &Value, id: &MessageId, original: &str) {
     );
     assert_eq!(text, original);
 }
+
+#[tokio::test]
+async fn host_retry_budget_is_frozen_per_turn_and_reloaded_for_the_next_turn() {
+    let gate = Arc::new(Semaphore::new(0));
+    let temporary = format!(
+        "data: {}\n\n",
+        json!({"error":{"code":"rate_limit_exceeded"}})
+    );
+    let mut server = Server::start(vec![
+        (temporary.clone(), Some(gate.clone())),
+        (temporary, None),
+        (answer("retried once"), None),
+    ])
+    .await;
+    let builder = HostResourceBuilder::builtins().unwrap();
+    let mut config = config(&server.endpoint);
+    config.model_retries = 0;
+    let host = Host::memory_configured(prepare(&builder, config.clone(), "key").await).unwrap();
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+    let target = create(&host, &caller, vec![], None).await;
+    send(&host, &caller, &target, "before reload");
+    server.request().await;
+    config.model_retries = 1;
+    host.reload_configuration(&caller, 0, prepare(&builder, config, "key").await)
+        .await
+        .unwrap();
+    gate.add_permits(1);
+    for expected in [1, 2] {
+        let mut states = host.session_states(&caller, &target).unwrap();
+        let turns = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let turns = host.turns(&caller, &target).unwrap();
+                if turns.len() == expected
+                    && turns.iter().all(|turn| turn.state == TurnState::Finished)
+                {
+                    break turns;
+                }
+                states.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(turns[0].model_attempts, vec![1]);
+        assert_eq!(turns[0].outcome, Some(TurnOutcome::Failed));
+        if expected == 1 {
+            assert!(server.requests.try_recv().is_err());
+            send(&host, &caller, &target, "after reload");
+        } else {
+            assert_eq!(turns[1].model_attempts, vec![2]);
+            assert_eq!(turns[1].outcome, Some(TurnOutcome::Completed));
+        }
+    }
+    server.request().await;
+    server.request().await;
+    assert!(server.requests.try_recv().is_err());
+}

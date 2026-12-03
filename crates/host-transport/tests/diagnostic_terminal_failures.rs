@@ -47,11 +47,6 @@ async fn primary_failure_is_recorded_before_save_repair_and_finished_only_after_
     let client = HostClient::in_process(host.clone()).unwrap();
     let mut request = create(None);
     request.mode = StorageMode::Persistent;
-    request
-        .config
-        .session_defaults
-        .execution
-        .model_retry_attempts = 1;
     let created = client.create_agent(request, options()).await.unwrap();
     let target = target(&created);
     let session = client.session(target.clone());

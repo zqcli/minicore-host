@@ -42,15 +42,12 @@ async fn actual_model_attempts_usage_and_source_measured_wait_are_turn_bound() {
             _ => vec![limited(), limited(), limited()],
         })
         .await;
-        let host = host(&http.endpoint).await;
+        let mut config = configuration(&http.endpoint);
+        config.model_retries = 2;
+        let host = minicore_host_core::Host::memory_configured(prepare(config).await).unwrap();
         let client = HostClient::in_process(host.clone()).unwrap();
         let message = input();
         let mut creation = create(Some(message.clone()));
-        creation
-            .config
-            .session_defaults
-            .execution
-            .model_retry_attempts = 3;
         creation
             .config
             .session_defaults

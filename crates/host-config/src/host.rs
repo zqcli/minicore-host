@@ -24,6 +24,10 @@ pub(crate) const fn default_max_active_team_members() -> NonZeroUsize {
     DEFAULT_MAX_ACTIVE_TEAM_MEMBERS
 }
 
+pub(crate) const fn default_model_retries() -> u8 {
+    1
+}
+
 const FORBIDDEN_HEADER_NAMES: &[&str] = &[
     "accept",
     "authorization",
@@ -56,6 +60,9 @@ pub struct HostConfig {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub providers: BTreeMap<String, ProviderSettings>,
     pub models: Vec<ModelSettings>,
+    /// Extra ordinary model attempts after a transient, unobserved failure.
+    #[serde(default = "default_model_retries")]
+    pub model_retries: u8,
     /// Used solely when loading explicit inline values from `host.json`.
     #[doc(hidden)]
     #[serde(skip)]
@@ -83,6 +90,7 @@ impl Default for HostConfig {
             default_network: None,
             providers: BTreeMap::new(),
             models: Vec::new(),
+            model_retries: default_model_retries(),
             inline_secrets: InlineSecrets::default(),
             tools: Vec::new(),
             max_active_team_members: DEFAULT_MAX_ACTIVE_TEAM_MEMBERS,
@@ -246,6 +254,9 @@ impl HostConfig {
             return Err(invalid("Host name is invalid"));
         }
         self.prompts.validate()?;
+        if self.model_retries > 3 {
+            return Err(invalid("model_retries must be between 0 and 3"));
+        }
         for (name, profile) in &self.network {
             if name == DIRECT_NETWORK {
                 return Err(invalid("network profile name \"direct\" is reserved"));
