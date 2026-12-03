@@ -757,9 +757,6 @@ async fn shared_range_with_real_tools(end: End) {
             // manufactured owner result. Cancellation uses the actual handle.
             drop(continuation);
             if matches!(end, End::Fail) {
-                for _ in 1..4 {
-                    drop(f.next(&child).await);
-                }
             }
             f.finished(&old.source).await;
             let result = f

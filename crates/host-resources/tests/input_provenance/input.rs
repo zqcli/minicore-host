@@ -534,12 +534,10 @@ async fn stored_partial_is_not_fabricated_into_later_complete_model_context() {
         "before partial",
         None,
     );
-    for _ in 0..4 {
-        fixture.next().await.finish(format!(
-            "data: {}\n\n",
-            json!({"choices":[{"index":0,"delta":{"content":"partial-only-marker"},"finish_reason":null}]})
-        ));
-    }
+    fixture.next().await.finish(format!(
+        "data: {}\n\n",
+        json!({"choices":[{"index":0,"delta":{"content":"partial-only-marker"},"finish_reason":null}]})
+    ));
     let first = settled(&host, &caller, &target, 1).await.remove(0);
     assert_eq!(first.outcome, Some(TurnOutcome::Failed));
     let result = host.turn_result(&caller, &target, &first.id).unwrap();
