@@ -414,7 +414,12 @@ fn scaffold_is_native_explicit_and_does_not_replace_existing_files() {
     let loaded_example = load_config_directory(&example).unwrap();
     assert_eq!(loaded_example.agents.len(), 1);
     assert_eq!(
-        loaded_example.agents[0].config.role.instructions.trim(),
+        loaded_example.agents[0]
+            .config
+            .role
+            .instructions
+            .replace("\r\n", "\n")
+            .trim(),
         default_coding_role_prompt()
     );
 }

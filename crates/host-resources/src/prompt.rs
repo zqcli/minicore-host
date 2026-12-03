@@ -45,6 +45,11 @@ impl AgentPromptContext {
         scopes: Arc<ScopeManager>,
         subagent_protocol: Arc<str>,
     ) -> Self {
+        let subagent_protocol = if subagent_protocol.contains('\r') {
+            Arc::from(subagent_protocol.replace("\r\n", "\n").replace('\r', "\n"))
+        } else {
+            subagent_protocol
+        };
         Self {
             source,
             models,

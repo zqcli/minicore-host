@@ -19,6 +19,19 @@ use std::{
 const RAW_DEFAULT_SYSTEM: &str = include_str!("../prompts/compaction.md");
 const RAW_DEFAULT_CONTINUATION: &str = include_str!("../prompts/compaction-continuation.md");
 
+fn normalize_line_endings(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains('\r') {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    std::borrow::Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
+}
+
+fn normalize_default_template(raw: &str) -> String {
+    normalize_line_endings(raw)
+        .trim_end_matches('\n')
+        .to_owned()
+}
+
 /// Prompt templates used when generating a compaction summary and optional
 /// mid-turn continuation note.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -50,10 +63,8 @@ impl CompactionPrompts {
 impl Default for CompactionPrompts {
     fn default() -> Self {
         Self {
-            system: RAW_DEFAULT_SYSTEM.trim_end_matches(['\r', '\n']).to_owned(),
-            continuation: RAW_DEFAULT_CONTINUATION
-                .trim_end_matches(['\r', '\n'])
-                .to_owned(),
+            system: normalize_default_template(RAW_DEFAULT_SYSTEM),
+            continuation: normalize_default_template(RAW_DEFAULT_CONTINUATION),
         }
     }
 }
@@ -371,9 +382,10 @@ fn utility_request(
          {{\"historical_exchanges\":[{records}],\"previous_summary\":{previous}}}",
         plan.summary_target.max(1)
     );
+    let system = normalize_line_endings(system_prompt);
     ModelRequest::new(
         vec![
-            ModelMessage::system(system_prompt).map_err(|_| CompactionError::InvalidResponse)?,
+            ModelMessage::system(system.as_ref()).map_err(|_| CompactionError::InvalidResponse)?,
             ModelMessage::user(user).map_err(|_| CompactionError::Serialization)?,
         ],
         vec![],

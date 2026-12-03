@@ -1,0 +1,5 @@
+# Keep built-in prompt Markdown templates LF-normalized across platforms so
+# include_str!() never embeds CRLF line endings on Windows checkouts.
+crates/host-config/prompts/*.md text eol=lf
+crates/host-compaction/prompts/*.md text eol=lf
+example-config/prompts/**/*.md text eol=lf

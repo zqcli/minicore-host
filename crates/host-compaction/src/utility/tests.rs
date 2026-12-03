@@ -373,6 +373,11 @@ fn utility_request_always_disables_hosted_web_search() {
         custom_request.messages().first(),
         Some(ModelMessage::System(text)) if text.as_ref() == "Custom compaction system"
     ));
+    let crlf_request = utility_request(&plan, "Line 1\r\nLine 2\r\n", None, "").unwrap();
+    assert!(matches!(
+        crlf_request.messages().first(),
+        Some(ModelMessage::System(text)) if text.as_ref() == "Line 1\nLine 2\n"
+    ));
     assert!(CompactionPrompts::new("   ", "ok").validate().is_err());
     assert!(CompactionPrompts::new("ok", "").validate().is_err());
 }

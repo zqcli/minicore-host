@@ -1,6 +1,7 @@
 //! Built-in default prompt templates and resolved Host prompt configuration.
 use minicore_host_protocol::Fault;
 use serde::{Deserialize, Serialize};
+use std::sync::OnceLock;
 
 use crate::invalid;
 
@@ -10,28 +11,37 @@ const RAW_COMPACTION_CONTINUATION_PROMPT: &str =
     include_str!("../prompts/compaction-continuation.md");
 const RAW_CODING_ROLE_PROMPT: &str = include_str!("../prompts/role-coding.md");
 
-fn trim_trailing_newlines(text: &'static str) -> &'static str {
-    text.trim_end_matches(['\r', '\n'])
+fn normalize_default_template(slot: &'static OnceLock<String>, raw: &'static str) -> &'static str {
+    slot.get_or_init(|| {
+        raw.replace("\r\n", "\n")
+            .trim_end_matches(['\r', '\n'])
+            .to_owned()
+    })
+    .as_str()
 }
 
 /// Built-in default delegated subagent collaboration protocol prompt.
 pub fn default_subagent_prompt() -> &'static str {
-    trim_trailing_newlines(RAW_SUBAGENT_PROMPT)
+    static TEXT: OnceLock<String> = OnceLock::new();
+    normalize_default_template(&TEXT, RAW_SUBAGENT_PROMPT)
 }
 
 /// Built-in default context compaction system prompt.
 pub fn default_compaction_prompt() -> &'static str {
-    trim_trailing_newlines(RAW_COMPACTION_PROMPT)
+    static TEXT: OnceLock<String> = OnceLock::new();
+    normalize_default_template(&TEXT, RAW_COMPACTION_PROMPT)
 }
 
 /// Built-in default mid-turn compaction continuation directive.
 pub fn default_compaction_continuation_prompt() -> &'static str {
-    trim_trailing_newlines(RAW_COMPACTION_CONTINUATION_PROMPT)
+    static TEXT: OnceLock<String> = OnceLock::new();
+    normalize_default_template(&TEXT, RAW_COMPACTION_CONTINUATION_PROMPT)
 }
 
 /// Built-in default coding role instructions written by configuration scaffolding.
 pub fn default_coding_role_prompt() -> &'static str {
-    trim_trailing_newlines(RAW_CODING_ROLE_PROMPT)
+    static TEXT: OnceLock<String> = OnceLock::new();
+    normalize_default_template(&TEXT, RAW_CODING_ROLE_PROMPT)
 }
 
 /// Resolved plain-text Host prompts.
