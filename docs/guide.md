@@ -1,7 +1,7 @@
 # Host Configuration & Tool Approval Guide
 
 > - **Purpose**: Operator and user reference for the Host JSON configuration directory, `default_model` fallback, instruction layers, explicit reload, and built-in tool approval.
-> - **Baseline**: `0.15.5` · **Updated**: `2026-12-04`
+> - **Baseline**: `0.15.8` · **Updated**: `2026-12-04`
 > - **Update when**: Changing `host.json`/`agents/*.json`/`roles/*.json` schemas, CLI startup flags, fallback rules, or tool approval policies. Keep protocol semantics in `SPEC.md`.
 
 ## Table of Contents
@@ -59,11 +59,9 @@ an absolute file path whose parent directory exists (starter default:
 
 Optional `default_model` in `host.json` names a configured model in `models`.
 When an open persisted Session references a model that was removed or renamed
-out of `host.json`, Host falls back on startup or reload using the 3-level
-chain:
-1. Owning Agent's `session_defaults.model`
-2. `host.json.default_model`
-3. First configured model in `host.json.models`
+out of `host.json`, Host falls back on startup or reload to
+`host.json.default_model`, or the first configured model if no default is set.
+The Agent's default still applies when creating a new Session.
 
 Incompatible `reasoning` levels are adjusted to a supported level and
 `web_search` is cleared when falling back to a non-Responses model. Sessions
@@ -339,8 +337,10 @@ which is used directly across `send` (`parent` / `member` / `children`),
 `host.reload` accepts only `operation_id` and `expected_revision` and rereads
 the startup-bound directory. Restart-only changes (logging, network listener)
 return `restart_required` without partial writes. Otherwise Host publishes its
-configuration, then each direct Agent owner applies its own change (`applied`
-or `partially_applied`). Accepted reload work survives caller disconnect and
+configuration, then applies Agent and Session changes. A Session fallback
+failure after publication returns `partially_applied` with the applied
+revision, Agent results, and `session_error`; it does not roll back the
+Host configuration. Accepted reload work survives caller disconnect and
 participates in the Host shutdown barrier.
 
 ## Persistent storage format (v3)

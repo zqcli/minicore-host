@@ -1,5 +1,5 @@
 > - **Purpose**: Normative backend, object-ownership, execution, and protocol specification (single source of truth for Host semantics).
-> - **Baseline**: `0.15.7` (design `v4.11.22`) · **Updated**: `2026-12-04`
+> - **Baseline**: `0.15.8` (design `v4.11.22`) · **Updated**: `2026-12-04`
 > - **Update when**: Changing any protocol schema, ownership boundary, Turn/delegation/tree rule, persistence semantics, or acceptance invariant. Keep operational config details in `docs/guide.md`.
 
 **设计基线：v4.11.22｜2026-12-03。** Host 管理自身与直属对象，其他 Host 的连接与调用归工具。对象按直接归属标识，会话内操作复用已有 Session 调用上下文；普通消息正文仅为 text。异步委派采用 DSH 模式：启动工具返回受理事实后结束，子 Session 独立执行，最终结果作为新消息通知原直接父方。主会话与委派子会话遵循统一的权威运行生命周期状态 `SessionStatus`（`idle`／`running`／`waiting_input`／`paused`／`compacting`／`blocked`／`closing`／`closed`）与正交的 `last_outcome`（`completed`／`failed`／`cancelled`）：每轮 Turn 结束后会话回到 `idle` 并保留完整上下文，随时可接受后续消息；仅显式关闭（`closed`）或内存 LRU 回收（`released`）后不可再投递。SessionController 通过可复用的 `InputLanes` 抽象分别持有独立的 User 队列（`next_step` / `next_turn`）与 Agent 队列（`agent_next_step` / `agent_next_turn`），由既有任务唯一驱动完整 Turn，并保持人工优先消费顺序；同 workspace 的内部 Runtime 提供模型调用和工具执行原语。`MessageSource::Agent` 由 Host 权威补齐 `member`、`agent_name`、`role`、`relation` 与 `message_kind`，Agent 来源的 `Input context` 额外附带 `mode` 与 `received_at`。`AgentSummary` 与 `SessionSummary` 暴露 `role`、`status`、`last_outcome` 与双通道排队计数。模型响应结束、Turn 结束和子执行结束分别表达。核心流程保留明确的状态、交接与竞争边界；辅助接口首版提供实际对接所需的基本功能。回执、事件、状态、读取、持久记录、执行交接、配置、错误与交互共用已有身份和类型定义，各自表达对应事实。
@@ -230,21 +230,21 @@ Agent owner 的运行查询以可空 `configuration_source: {key}` 表达文件�
 
 外部 `host.reload` 请求为 `{operation_id, expected_revision}`，重读已绑定目录，不携带 candidate 或任意文件路径；无绑定目录时明确拒绝。文件读取、候选准备在锁外完成；配置操作权、版本核对、已接受工作和退出屏障沿用现有规则。先完整校验文件、引用及资源，再比较 Host 需重启项；任一需重启项变化时，本次 Host 与 Agent 变更都不应用。
 
-可热更时，Host 自身配置字段按原规则整份提交，然后逐层更新声明 Agent。不引入跨所有 Agent 的原子事务或补偿回滚：运行期保存失败必须保留已完成事实，回执报告各 key 的创建、更新、未变化或失败，不再有解绑结果；新建 Agent 复用原 AgentCreateReceipt 的分阶段结果。全部完成返回 Applied，真实部分完成返回 PartiallyApplied，准备阶段失败及需重启仍使用原结果。收到部分结果后客户端只刷新实际状态，不自动重试。密钥发布导致调用连接断开时，已接受的后续 owner 工作仍继续。 发布后的 Session 元数据写入失败必须保留待确认候选与原错误；既有重载失败出口报告实际已发布的 Host 修订，不假称回滚。
+可热更时，Host 自身配置字段按原规则整份提交，然后逐层更新声明 Agent。不引入跨所有 Agent 的原子事务或补偿回滚：运行期保存失败必须保留已完成事实，回执报告各 key 的创建、更新、未变化或失败，不再有解绑结果；新建 Agent 复用原 AgentCreateReceipt 的分阶段结果。全部完成返回 Applied，真实部分完成返回 PartiallyApplied，准备阶段失败及需重启仍使用原结果。收到部分结果后客户端只刷新实际状态，不自动重试。密钥发布导致调用连接断开时，已接受的后续 owner 工作仍继续。发布后，仍打开且原模型已移除的 Session 统一迁到 Host 默认模型（未声明则选配置中的首个模型），不按 Agent 默认模型选择。Session 元数据写入失败保留待确认候选与原错误；重载返回 PartiallyApplied，携带已生效的 Host 修订、Agent 结果及可选的首个 Session 迁移错误 `session_error`，不假称回滚。
 
 Role 或 Agent 指令更新只改变相关 Agent 以后创建的 Session；已有 Session 显式更新，当前 Turn 保持原绑定。Host 的 `prompts` 更新通过 `/reload` 热生效，可供已有 Session 的后续 Turn 与后续压缩使用（当前 Turn 保持冻结绑定）。Role/Agent 的 `instructions` 省略使用空串，显式空串清空，`null` 拒绝；Session patch 省略保持已有值。每个 Turn 绑定并组装固定提示词前缀，同一 Turn 的后续 Step 复用该前缀，实时历史及新输入继续按请求组装。不逐步回读文件或 Agent 默认配置。初始化后的文件不自动监控，业务重载与 UI 设置保存相互独立。
 
 ## 资源装配与 Host 重载
 
-ModelRef、ToolBinding、WorkspaceRef 是当前 Host 能解析的选择或绑定，不是模型客户端、工具进程或进程全局工作目录。Host 装配实际能力，Agent 与 Session 决定自己的选择；资源未配置、工具不存在、参数不支持或目录绑定无效时明确失败，不自动替换资源。校验不额外运行模型请求或业务工具来证明外部服务持续可用，执行故障仍走既定错误出口。
+ModelRef、ToolBinding、WorkspaceRef 是当前 Host 能解析的选择或绑定，不是模型客户端、工具进程或进程全局工作目录。Host 装配实际能力，Agent 与 Session 决定自己的选择；资源未配置、工具不存在、参数不支持或目录绑定无效时明确失败；仅在启动／重载时按已定规则迁移引用已移除模型的打开会话。校验不额外运行模型请求或业务工具来证明外部服务持续可用，执行故障仍走既定错误出口。
 
-新 Turn 绑定前，由 SessionController 通过执行适配解析本轮所需资源。引用的模型或工具已被移除时，明确报告缺失项，不启动本轮；已经接受的输入保持 queued，启动错误按接收回执与后续状态的时间边界报告。会话原配置与历史保留，修正配置后再继续处理原输入，无需重新发送。配置引用失效不等于历史损坏，也不自动改选模型或删减工具。
+新 Turn 绑定前，由 SessionController 通过执行适配解析本轮所需资源。引用的模型或工具已被移除时，明确报告缺失项，不启动本轮；已经接受的输入保持 queued，启动错误按接收回执与后续状态的时间边界报告。会话原配置与历史保留，修正配置后再继续处理原输入，无需重新发送。配置引用失效不等于历史损坏；Turn 绑定时不自动改选模型或删减工具。
 
 当前 Turn 持有确认后的配置与实际资源绑定。热更不能原地改写旧 Turn 正在使用的共享客户端或工具集合，也不能提前释放仍被使用的旧资源。工作目录按执行参数传入，不改变进程全局目录；配置更新不改历史、不移动产物、不迁移已启动工具。
 
 host.reload 比较实际变更后分类：Host 自身配置全部可热更，且候选准备、完整校验与配置版本核对成功，才整份发布；有任一实际变更需要重启，则本次 Host 与声明 Agent 全部不应用，并指出对应项目。目录组合操作的逐对象结果遵守前节的部分结果规则。未变化的重启项不阻止其他合法重载。日志后端等只初始化一次的设施不因 reload 重新安装。密钥更新的认证失效行为在客户端章节集中定义。
 
-对支持热更的模型和工具定义，允许从 Host 的可用资源列表移除，即使已有 Agent 或 Session 仍引用它。Host 校验自身候选配置，不以所有存量会话都已改用其他资源作为发布条件，也不遍历代改下层配置。已经开始的 Turn 继续持有原绑定，旧资源在实际使用结束后释放；后续使用由所属 Session 按前述资源检查处理。需要重启的配置仍遵守整次不应用的规则。
+对支持热更的模型和工具定义，允许从 Host 的可用资源列表移除，即使已有 Agent 或 Session 仍引用它。Host 校验自身候选配置，不以所有存量会话都已改用其他资源作为发布条件，发布后按前节规则经 Session 所有者迁移缺失模型的会话，不替换缺失工具。已经开始的 Turn 继续持有原绑定，旧资源在实际使用结束后释放；后续使用由所属 Session 按前述资源检查处理。需要重启的配置仍遵守整次不应用的规则。
 
 persistent 只保存配置值、版本和资源引用；重启重新解析资源，不恢复旧客户端句柄、工具进程或 Turn 绑定。首版不引入配置深度合并、多层继承、SchedulingConfig 或模型、工具及 Session 并发额度。
 

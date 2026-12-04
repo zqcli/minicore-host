@@ -1,7 +1,7 @@
 # Backend Requirements & Bug Tracker
 
 > - **Purpose**: Active feature roadmap and verified backend bugs owned by `minicore-host` (keep items version-free).
-> - **Baseline**: `0.15.7` · **Updated**: `2026-12-04`
+> - **Baseline**: `0.15.8` · **Updated**: `2026-12-04`
 > - **Update when**: Adding a new Host requirement or verified bug, moving status (`[ ]` / `[-]` / `[x]`), or closing completed work.
 > - **Cross-repo**: Terminal frontend → `../minicore-tui/docs/requirements.md` · Web frontend → `../minicore-web/AGENTS.md`
 > - **Status legend**: `[ ]` Planned · `[-]` In progress · `[x]` Completed
@@ -9,6 +9,13 @@
 ---
 
 ## Active Bugs & Improvements
+
+### Usage Accounting
+
+- [ ] **`H15` [P2] Isolate retained usage write failures from unrelated queries**
+  - **Location**: `crates/host-core/src/host/usage.rs`, `crates/host-core/src/usage.rs`
+  - **Problem**: A failed write while retaining a memory Session's usage can cause every later usage query on that Host to fail, including exact queries for unaffected Sessions.
+  - **Plan**: Keep unaffected queries usable, preserve confirmed retained entries, and define how failed appends and missing rows are reported before changing retry behavior. Do not infer a zero from a missing record.
 
 ### Provider & Tool Observability
 
@@ -65,7 +72,7 @@
 - [x] **Structured iterative compaction & long-running subagent reliability** — Explicitly disabled `web_search` on compaction utility requests, upgraded summarizer prompt to an iterative structured handoff where newer turns/steering supersede earlier goals, and added turn-scoped source-aware `ContinuationHint` (preserving continuation framing across 2nd+ mid-turn compactions and filtering out `[delegation result]` / peer messages with a 4 KiB verbatim cap).
 - [x] **Cascade `/pause` & `/continue` across delegated subtrees (`PauseReason::ParentPaused`)** — `Host::session_pause` halts active Turns at safe step boundaries and cascades `ParentPaused` to open delegated descendants (including newly registered children under a paused parent); `Host::session_resume` clears `ParentPaused` while preserving any individually paused (`Explicit`) child or subtree, and explicitly resuming a `ParentPaused` child unpauses it directly.
 - [x] **Scoped delegation usage attribution (`usage/index.json` v2 & `root_session`/`session` filters)** — Retained `delegated_by`, `delegation_root`, `member_name`, `messages`, and per-tool `by_tool` counts in both `usage/index.json` and `usage/ephemeral.jsonl`, with optional `root_session` and `session` filters on `UsageQueryRequest`.
-- [x] **Default model & automatic stale-session fallback** — Added optional `default_model` in `host.json` and 3-level fallback (Agent default → Host `default_model` → first configured model) on startup/reload for open persisted Sessions whose saved model was removed or renamed, leaving valid and closed Sessions untouched.
+- [x] **Default model & automatic stale-session fallback** — Use Host `default_model`, or the first configured model if omitted, on startup/reload for open persisted Sessions whose saved model was removed or renamed, leaving valid and closed Sessions untouched.
 - [x] **`F1` [P1] `agent` delegation tool orchestration overhaul (`H2`, `H3`, `H4`, `H7`, `H8`, `H9`, `H10`)**:
   - `create` guides `resource: "session"` (default `memory`) + inline initial `text` (`H8`, `H10`).
   - `send` adds `target: { kind: "parent" }` and blocks `agent_default` / cross-scope sends inside delegated scopes (`H7`).
