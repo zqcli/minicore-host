@@ -1,7 +1,7 @@
 # Backend Requirements & Bug Tracker
 
 > - **Purpose**: Active feature roadmap and verified backend bugs owned by `minicore-host` (keep items version-free).
-> - **Baseline**: `0.15.5` · **Updated**: `2026-12-04`
+> - **Baseline**: `0.15.7` · **Updated**: `2026-12-04`
 > - **Update when**: Adding a new Host requirement or verified bug, moving status (`[ ]` / `[-]` / `[x]`), or closing completed work.
 > - **Cross-repo**: Terminal frontend → `../minicore-tui/docs/requirements.md` · Web frontend → `../minicore-web/AGENTS.md`
 > - **Status legend**: `[ ]` Planned · `[-]` In progress · `[x]` Completed
@@ -42,6 +42,18 @@
   - **Location**: `crates/host-core` Session metadata / first-user input path
   - **Problem**: New Sessions without manual `/rename` keep an empty `title`, producing repetitive `Untitled session` rows in clients that rely on `title` (coordinated with `../minicore-web` `W6`; TUI already uses `first_user_preview`).
   - **Plan**: Evaluate deriving a bounded initial default title (~36 chars) or keeping explicit `title` separate from `first_user_preview` consistently across clients while preserving `/rename` overrides.
+
+### Discovery & Workspace Instructions
+
+- [ ] **`H13` [P2] Seek past the cursor before building Session summaries**
+  - **Location**: `crates/host-core/src/agent/discovery.rs` and `crates/host-core/src/agent.rs`
+  - **Problem**: Each `session.list` page clones every child handle and projects Sessions before the cursor.
+  - **Plan**: Start in the existing ordered map after the exclusive cursor and query bounded candidates outside the Agent lock. Preserve filtering, lookahead, and deleted-cursor semantics; measure the same workload with a large catalog before and after.
+
+- [ ] **`H14` [P2] Report unreadable workspace instructions**
+  - **Location**: `crates/host-resources/src/{prompt,resolver}.rs`
+  - **Problem**: When a top-level Session's workspace `AGENTS.md` exists but cannot be read, the Turn continues as if instructions were absent.
+  - **Plan**: Distinguish missing or empty instructions from read or validation failure using the existing Fault mechanism. Keep containment, the 32 KiB limit, and the current behavior for delegated Sessions.
 
 ---
 

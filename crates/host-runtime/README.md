@@ -1,7 +1,7 @@
 # Internal Host execution
 
 > - **Purpose**: Internal model and tool execution boundaries.
-> - **Baseline**: `0.15.6` · **Updated**: `2026-12-04`
+> - **Baseline**: `0.15.7` · **Updated**: `2026-12-04`
 > - **Update when**: Execution outcomes, model facts or owner handoff contracts change.
 
 This workspace library is derived from minicore-runtime 0.10.0 at

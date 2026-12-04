@@ -1,10 +1,17 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.15.6` · **Updated**: `2026-12-04`
+> - **Baseline**: `0.15.7` · **Updated**: `2026-12-04`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
+
+## 0.15.7 — 2026-12-04
+
+- Keep default Agent inspect history in chronological order and retain the newest records when its byte budget truncates the page.
+- Report the effective Session role in team inspection and reuse lightweight owner data instead of reading full configurations and inboxes repeatedly.
+- Preserve registered faults through usage reads, metadata saves, tool/policy execution, model requests, CLI startup, and client transports. Do not report failed or partial usage as complete.
+- Respect upstream `Retry-After` for already eligible model retries; keep ordinary tool failures and genuine refusals distinct from internal faults.
 
 ## 0.15.6 — 2026-12-04
 
