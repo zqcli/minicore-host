@@ -160,7 +160,7 @@ async fn manual_utility_and_uncovered_inputs_keep_provenance_and_persistent_mark
         "the retained suffix is outside coverage"
     );
     utility.finish(answer("Fixture summary of prior conversation."));
-    compacted(&host, &caller, &target).await;
+    let change = compacted(&host, &caller, &target).await;
     assert_eq!(
         serde_json::to_vec(&host.history(&caller, &target).unwrap()).unwrap(),
         native_bytes
@@ -172,17 +172,18 @@ async fn manual_utility_and_uncovered_inputs_keep_provenance_and_persistent_mark
     );
     let marker: Value = serde_json::from_slice(&stored_after[stored_before.len()..]).unwrap();
     assert_eq!(marker["entry"]["kind"], "compaction");
-    assert_eq!(marker["entry"]["data"]["covered_items"], 4);
     let marker_position = std::str::from_utf8(&stored_before).unwrap().lines().count() as u64;
-    assert_eq!(marker["entry"]["data"]["source_position"], marker_position);
     assert_eq!(
-        marker["entry"]["data"]["summary"],
-        json!({"content": "Fixture summary of prior conversation."})
-    );
-    assert_eq!(
-        marker["entry"]["data"].as_object().unwrap().len(),
-        3,
-        "no new durable marker fields"
+        marker["entry"]["data"],
+        json!({
+            "covered_items": 4,
+            "source_position": marker_position,
+            "summary": {"content": "Fixture summary of prior conversation."},
+            "context_tokens": {
+                "before_tokens": change.before_tokens,
+                "after_tokens": change.after_tokens,
+            },
+        })
     );
     let fresh = send(
         &host,

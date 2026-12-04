@@ -289,7 +289,11 @@ pub(super) fn utility_input(data: &Value, id: &MessageId) -> Value {
         .find(|message| input_data(message).0["message_id"] == id.as_str())
         .expect("original input selected for utility")
 }
-pub(super) async fn compacted(host: &Host, caller: &CallerContext, target: &SessionRef) {
+pub(super) async fn compacted(
+    host: &Host,
+    caller: &CallerContext,
+    target: &SessionRef,
+) -> CompactionChange {
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             if let Some(activity) = host
@@ -300,15 +304,14 @@ pub(super) async fn compacted(host: &Host, caller: &CallerContext, target: &Sess
                 .compaction
                 && let CompactionState::Finished { result } = activity.state
             {
-                assert!(
-                    matches!(result, CompactionOutcome::Compacted { .. }),
-                    "{result:?}"
-                );
-                return;
+                let CompactionOutcome::Compacted { change, .. } = result else {
+                    panic!("expected a compacted outcome: {result:?}");
+                };
+                return change;
             }
             tokio::task::yield_now().await;
         }
     })
     .await
-    .unwrap();
+    .unwrap()
 }
