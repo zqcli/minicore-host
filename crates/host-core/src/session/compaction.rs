@@ -606,7 +606,12 @@ impl SessionController {
             self.id.clone(),
             source_position,
             recorded_at,
-            projection.clone().into_entry(),
+            projection.clone().into_entry_with_tokens(Some(
+                minicore_host_protocol::CompactionContextTokens {
+                    before_tokens: change.before_tokens,
+                    after_tokens: change.after_tokens,
+                },
+            )),
         );
         state.info.last_activity_at = state.info.last_activity_at.max(recorded_at);
         let saved_native_end = state.history.len();

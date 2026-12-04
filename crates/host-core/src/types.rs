@@ -265,6 +265,8 @@ pub enum HistoryItemData {
         text: String,
         source_position: u64,
         covered_items: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context_tokens: Option<CompactionContextTokens>,
     },
     TurnFinished {
         #[serde(flatten)]

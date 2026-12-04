@@ -93,6 +93,7 @@ fn compaction_zero_write_continues_only_original_marker_and_confirms_once() {
             source_position: 2,
             covered_items: 1,
             summary,
+            ..
         } if summary.content.as_str() == "actual summary fixture"
     ));
 }

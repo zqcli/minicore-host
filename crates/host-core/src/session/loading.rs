@@ -382,6 +382,7 @@ fn route_context(
             source_position,
             covered_items,
             summary,
+            ..
         } = &record.entry
         {
             let candidate = minicore_host_storage::CompactionProjection::new(

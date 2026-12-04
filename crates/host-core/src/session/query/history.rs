@@ -50,10 +50,12 @@ impl HistoryItemData {
                 source_position,
                 covered_items,
                 summary,
+                context_tokens,
             } => Some(Self::Compaction {
                 text: summary.content.as_str().to_owned(),
                 source_position: *source_position,
                 covered_items: *covered_items,
+                context_tokens: *context_tokens,
             }),
             HistoryEntry::TurnFinished {
                 finished_at,

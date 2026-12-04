@@ -26,10 +26,18 @@ impl CompactionProjection {
     /// Construct the one append-only record. The journal validates it against
     /// actual prior records; construction alone does not confirm a commit.
     pub fn into_entry(self) -> HistoryEntry {
+        self.into_entry_with_tokens(None)
+    }
+
+    pub fn into_entry_with_tokens(
+        self,
+        context_tokens: Option<minicore_host_protocol::CompactionContextTokens>,
+    ) -> HistoryEntry {
         HistoryEntry::Compaction {
             source_position: self.source_position,
             covered_items: self.covered_items,
             summary: self.summary,
+            context_tokens,
         }
     }
 

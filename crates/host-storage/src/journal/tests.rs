@@ -313,6 +313,7 @@ fn tree_routes_restore_branch_local_compaction_and_preserve_all_bytes() {
         .accept(vec![HistoryEntry::Compaction {
             source_position: 4,
             covered_items: 2,
+            context_tokens: None,
             summary: minicore_host_runtime::SummaryHistory {
                 content: Text::new("summary AB"),
             },
@@ -332,6 +333,7 @@ fn tree_routes_restore_branch_local_compaction_and_preserve_all_bytes() {
         .accept(vec![HistoryEntry::Compaction {
             source_position: 8,
             covered_items: 2,
+            context_tokens: None,
             summary: minicore_host_runtime::SummaryHistory {
                 content: Text::new("summary AC"),
             },
@@ -346,7 +348,7 @@ fn tree_routes_restore_branch_local_compaction_and_preserve_all_bytes() {
     assert_eq!(tree.route(), &[0, 1, 6, 7, 8]);
     assert!(matches!(
         &loaded.records[8].entry,
-        HistoryEntry::Compaction { source_position: 8, covered_items: 2, summary }
+        HistoryEntry::Compaction { source_position: 8, covered_items: 2, summary, .. }
             if summary.content.as_str() == "summary AC"
     ));
     let mut journal = store.open_journal().unwrap();
@@ -362,7 +364,7 @@ fn tree_routes_restore_branch_local_compaction_and_preserve_all_bytes() {
     assert_eq!(tree.route(), &[0, 1, 2, 3, 4]);
     assert!(matches!(
         &loaded.records[4].entry,
-        HistoryEntry::Compaction { source_position: 4, covered_items: 2, summary }
+        HistoryEntry::Compaction { source_position: 4, covered_items: 2, summary, .. }
             if summary.content.as_str() == "summary AB"
     ));
     let mut journal = store.open_journal().unwrap();

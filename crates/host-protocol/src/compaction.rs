@@ -44,6 +44,14 @@ pub enum CompactionOutcome {
         fault: Fault,
     },
 }
+/// Estimated model-context sizes, not the summarization request's usage.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompactionContextTokens {
+    pub before_tokens: u64,
+    pub after_tokens: u64,
+}
+
 // Serde's internally tagged unit variants ignore extra fields. Empty struct
 // variants in this private wire shape keep those outcomes strict while the
 // public Rust enum retains its ordinary unit constructors.

@@ -325,15 +325,16 @@ async fn compaction_repeated_durable_coverage_reloads_without_touching_raw_histo
         .unwrap();
     start(&fixture);
     let first = compacted(&fixture).await;
-    assert!(matches!(
-        first.state,
-        CompactionState::Finished {
-            result: CompactionOutcome::Compacted {
+    let CompactionState::Finished {
+        result:
+            CompactionOutcome::Compacted {
                 persistence: PersistenceState::Persisted,
-                ..
-            }
-        }
-    ));
+                change,
+            },
+    } = first.state
+    else {
+        panic!("expected a persisted compaction");
+    };
     assert!(read_history_bytes(&path).unwrap().starts_with(&original));
     assert_eq!(
         fixture
@@ -407,6 +408,27 @@ async fn compaction_repeated_durable_coverage_reloads_without_touching_raw_histo
         )
         .unwrap();
     until(&fixture, |state| state.history_loaded && !state.preparing).await;
+    let rows = fixture
+        .session
+        .history_read(
+            &fixture.connection.caller(),
+            &HistoryReadRequest {
+                cursor: None,
+                limit: 100,
+                direction: HistoryDirection::Forward,
+            },
+        )
+        .await
+        .unwrap()
+        .data
+        .items;
+    assert!(rows.iter().any(|row| matches!(
+        &row.item,
+        HistoryItemData::Compaction { source_position, context_tokens: Some(tokens), .. }
+            if *source_position == change.source_position
+                && tokens.before_tokens == change.before_tokens
+                && tokens.after_tokens == change.after_tokens
+    )));
     let state = fixture.session.state.lock().unwrap();
     assert_eq!(*state.history, raw);
     assert_eq!(state.projection.as_ref(), Some(&expected_projection));

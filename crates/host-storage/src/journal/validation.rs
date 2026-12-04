@@ -385,6 +385,7 @@ impl<'a> Validator<'a> {
                 source_position,
                 covered_items,
                 summary,
+                ..
             } => {
                 let projection =
                     CompactionProjection::new(*source_position, *covered_items, summary.clone());

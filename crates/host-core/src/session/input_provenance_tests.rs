@@ -152,6 +152,7 @@ async fn task055_validated_load_and_summary_slices_keep_native_positions_not_row
         HistoryEntry::Compaction {
             source_position: 3,
             covered_items: 2,
+            context_tokens: None,
             summary: SummaryHistory {
                 content: Text::new("committed summary"),
             },
@@ -226,6 +227,7 @@ async fn task055_failed_history_replacement_does_not_publish_new_input_metadata(
         HistoryEntry::Compaction {
             source_position: 1,
             covered_items: 9,
+            context_tokens: None,
             summary: SummaryHistory {
                 content: Text::new("invalid coverage"),
             },

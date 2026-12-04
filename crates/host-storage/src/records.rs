@@ -343,6 +343,8 @@ pub enum HistoryEntry {
         source_position: u64,
         covered_items: u64,
         summary: SummaryHistory,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context_tokens: Option<minicore_host_protocol::CompactionContextTokens>,
     },
 }
 impl HistoryEntry {

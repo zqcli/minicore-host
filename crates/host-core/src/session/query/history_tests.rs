@@ -694,6 +694,7 @@ async fn cold_pages_keep_public_positions_and_input_provenance_across_noncontent
         HistoryEntry::Compaction {
             source_position: 6,
             covered_items: 1,
+            context_tokens: None,
             summary: SummaryHistory {
                 content: Text::new("compacted seed"),
             },
