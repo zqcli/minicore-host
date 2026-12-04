@@ -278,7 +278,7 @@ pub async fn stop(host: &Arc<Host>) {
         }
     })
     .await
-    .unwrap();
+    .unwrap_or_else(|_| panic!("Host did not stop: {:?}", control.snapshot()));
 }
 
 pub struct Reply {

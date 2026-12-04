@@ -68,14 +68,15 @@ async fn create(host: &Arc<Host>, caller: &CallerContext, mode: StorageMode) -> 
         session_id: receipt.session_id.unwrap(),
     }
 }
-async fn until(mut ready: impl FnMut() -> bool) {
+async fn until(phase: &str, mut ready: impl FnMut() -> bool) {
     tokio::time::timeout(Duration::from_secs(5), async {
         while !ready() {
-            tokio::task::yield_now().await;
+            // Do not continuously reacquire owner locks while waiting for a worker.
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
     })
     .await
-    .unwrap();
+    .unwrap_or_else(|_| panic!("timed out waiting for {phase}"));
 }
 async fn shutdown(host: &Arc<Host>, caller: &CallerContext) {
     host.shutdown(
@@ -86,7 +87,15 @@ async fn shutdown(host: &Arc<Host>, caller: &CallerContext) {
         },
     )
     .unwrap();
-    until(|| host.info(caller).unwrap().lifecycle == HostLifecycle::Stopped).await;
+    let control = host.process_control();
+    let mut state = control.snapshot().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while state.lifecycle != HostLifecycle::Stopped {
+            state = control.changed(&state).await.unwrap();
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("Host did not stop: {:?}", control.snapshot()));
 }
 fn check_no_config(value: &impl serde::Serialize) {
     let json = serde_json::to_string(value).unwrap();
@@ -313,7 +322,7 @@ async fn session_filters_precede_pagination_and_close_reason_survives_reopen() {
         session_id: close.id.clone(),
     };
     host.close_session(&caller, &closed).unwrap();
-    until(|| {
+    until("Session to close", || {
         host.session_state(&caller, &closed).unwrap().data.lifecycle == SessionLifecycle::Closed
     })
     .await;
@@ -583,7 +592,10 @@ async fn model_tool_and_cleanup_work_follow_real_runtime_and_published_state() {
     )
     .unwrap();
     model_gate.reached().await;
-    until(|| states.snapshot().unwrap().data.owned_work.model).await;
+    until("model work to become visible", || {
+        states.snapshot().unwrap().data.owned_work.model
+    })
+    .await;
     assert!(states.snapshot().unwrap().data.owned_work.tools.is_empty());
     model_gate.release.add_permits(1);
     tool_gate.reached().await;
@@ -626,7 +638,7 @@ async fn model_tool_and_cleanup_work_follow_real_runtime_and_published_state() {
         "a Turn outcome does not close its Session"
     );
     cleanup.release.add_permits(1);
-    until(|| {
+    until("Turn cleanup to settle", || {
         host.session_state(&caller, &target)
             .unwrap()
             .data
@@ -716,7 +728,7 @@ fn accepted_metadata_save_and_agent_own_deletion_remain_visible_while_disk_waits
             MetadataUpdateResult::Saving { config_revision: 0 }
         );
 
-        until(|| {
+        until("metadata save to become visible", || {
             host.session_state(&caller, &target)
                 .unwrap()
                 .data
@@ -750,7 +762,16 @@ fn accepted_metadata_save_and_agent_own_deletion_remain_visible_while_disk_waits
         assert_eq!(deletion, serde_json::json!({"status":"pending"}));
         release.send(()).unwrap();
         blocker.await.unwrap();
-        until(|| host.agents(&caller).is_ok_and(|agents| agents.is_empty())).await;
+        until("Agent deletion to settle", || {
+            let agents = host.agents(&caller).unwrap();
+            for summary in &agents {
+                if let Some(DataDeletion::Failed { error }) = &summary.deletion {
+                    panic!("Agent deletion failed: {error:?}");
+                }
+            }
+            agents.is_empty()
+        })
+        .await;
         shutdown(&host, &caller).await;
     });
 }
