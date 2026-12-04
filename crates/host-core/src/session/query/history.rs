@@ -1,6 +1,11 @@
 use super::*;
-use crate::{HistoryItemData, HistoryRecordData, SessionHistorySnapshot, TurnTerminalData};
+use crate::{
+    HistoryItemData, HistoryPageCursor, HistoryRecordData, SessionHistorySnapshot, TurnTerminalData,
+};
+
 use minicore_host_storage::HistoryRecord;
+
+type HistoryReadPage = (SessionHistorySnapshot, HistoryPageCursor);
 
 impl HistoryItemData {
     pub(in crate::session) fn from_input(
@@ -86,6 +91,16 @@ impl SessionController {
         caller: &CallerContext,
         request: &HistoryReadRequest,
     ) -> Result<SessionHistorySnapshot, Fault> {
+        self.history_read_with_cursor(caller, request)
+            .await
+            .map(|(snapshot, _)| snapshot)
+    }
+
+    pub(crate) async fn history_read_with_cursor(
+        &self,
+        caller: &CallerContext,
+        request: &HistoryReadRequest,
+    ) -> Result<HistoryReadPage, Fault> {
         request
             .validate()
             .map_err(|e| Fault::new(FaultKind::SessionHistoryCursorInvalid, e.to_string()))?;
@@ -109,7 +124,7 @@ impl SessionController {
                 && let Some(page) = self.cached_history_page(cache, window, request)?
             {
                 Self::available(&state)?;
-                if page.data.next_cursor.is_none() {
+                if page.0.data.next_cursor.is_none() {
                     state.cold_history = None;
                 }
                 return Ok(Some(page));
@@ -213,7 +228,7 @@ impl SessionController {
         request: &HistoryReadRequest,
     ) -> Result<
         (
-            SessionHistorySnapshot,
+            HistoryReadPage,
             Option<ColdHistoryCache>,
             minicore_host_storage::HistoryTree,
         ),
@@ -223,8 +238,10 @@ impl SessionController {
         // and a bounded adjacent block for continuation, never the full transcript.
         let tree = minicore_host_storage::HistoryTree::from_records(history)
             .map_err(|error| Fault::new(FaultKind::SessionHistoryLoadFailed, error.to_string()))?;
-        let (start, end, upper_bound, next_cursor) =
-            self.history_range(tree.route().len(), tree.generation(), window, request)?;
+        let cursor = self.history_range(tree.route().len(), tree.generation(), window, request)?;
+        let (start, end) = (cursor.range.start, cursor.range.end);
+        let upper_bound = cursor.upper as u64;
+        let next_cursor = cursor.after(end - start)?;
         let items = tree.route()[start..end]
             .iter()
             .map(|&index| route_record(&history[index], &tree))
@@ -240,14 +257,17 @@ impl SessionController {
             )
         });
         Ok((
-            SessionHistorySnapshot {
-                source: self.identity(),
-                data: HistoryPageData {
-                    items,
-                    next_cursor,
-                    upper_bound,
+            (
+                SessionHistorySnapshot {
+                    source: self.identity(),
+                    data: HistoryPageData {
+                        items,
+                        next_cursor,
+                        upper_bound,
+                    },
                 },
-            },
+                cursor,
+            ),
             cache,
             tree,
         ))
@@ -257,23 +277,28 @@ impl SessionController {
         cache: &ColdHistoryCache,
         window: HistoryWindow,
         request: &HistoryReadRequest,
-    ) -> Result<Option<SessionHistorySnapshot>, Fault> {
+    ) -> Result<Option<HistoryReadPage>, Fault> {
         if window.upper != cache.upper || window.generation != cache.generation {
             return Ok(None);
         }
-        let (start, end, upper_bound, next_cursor) =
-            self.history_range(cache.upper, cache.generation, Some(window), request)?;
+        let cursor = self.history_range(cache.upper, cache.generation, Some(window), request)?;
+        let (start, end) = (cursor.range.start, cursor.range.end);
+        let upper_bound = cursor.upper as u64;
+        let next_cursor = cursor.after(end - start)?;
         if start < cache.start || end > cache.start + cache.items.len() {
             return Ok(None);
         }
-        Ok(Some(SessionHistorySnapshot {
-            source: self.identity(),
-            data: HistoryPageData {
-                items: cache.items[start - cache.start..end - cache.start].to_vec(),
-                next_cursor,
-                upper_bound,
+        Ok(Some((
+            SessionHistorySnapshot {
+                source: self.identity(),
+                data: HistoryPageData {
+                    items: cache.items[start - cache.start..end - cache.start].to_vec(),
+                    next_cursor,
+                    upper_bound,
+                },
             },
-        }))
+            cursor,
+        )))
     }
     fn history_page(
         &self,
@@ -281,21 +306,26 @@ impl SessionController {
         tree: &minicore_host_storage::HistoryTree,
         window: Option<HistoryWindow>,
         request: &HistoryReadRequest,
-    ) -> Result<SessionHistorySnapshot, Fault> {
-        let (start, end, upper_bound, next_cursor) =
-            self.history_range(tree.route().len(), tree.generation(), window, request)?;
+    ) -> Result<HistoryReadPage, Fault> {
+        let cursor = self.history_range(tree.route().len(), tree.generation(), window, request)?;
+        let (start, end) = (cursor.range.start, cursor.range.end);
+        let upper_bound = cursor.upper as u64;
+        let next_cursor = cursor.after(end - start)?;
         let items = tree.route()[start..end]
             .iter()
             .map(|&index| route_record(&history[index], tree))
             .collect();
-        Ok(SessionHistorySnapshot {
-            source: self.identity(),
-            data: HistoryPageData {
-                items,
-                next_cursor,
-                upper_bound,
+        Ok((
+            SessionHistorySnapshot {
+                source: self.identity(),
+                data: HistoryPageData {
+                    items,
+                    next_cursor,
+                    upper_bound,
+                },
             },
-        })
+            cursor,
+        ))
     }
     fn history_range(
         &self,
@@ -303,7 +333,7 @@ impl SessionController {
         generation: u64,
         window: Option<HistoryWindow>,
         request: &HistoryReadRequest,
-    ) -> Result<(usize, usize, u64, Option<String>), Fault> {
+    ) -> Result<HistoryPageCursor, Fault> {
         if window.is_some_and(|window| window.generation != generation) {
             return Err(Fault::new(
                 FaultKind::SessionHistoryCursorInvalid,
@@ -322,27 +352,18 @@ impl SessionController {
             return Err(history_cursor_beyond_tail());
         }
         let limit = usize::try_from(request.limit).unwrap_or(usize::MAX);
-        let (start, end, next) = match request.direction {
-            HistoryDirection::Forward => {
-                let end = boundary.saturating_add(limit).min(upper);
-                (boundary, end, (end < upper).then_some(end))
-            }
-            HistoryDirection::Backward => {
-                let start = boundary.saturating_sub(limit);
-                (start, boundary, (start > 0).then_some(start))
-            }
+        let range = match request.direction {
+            HistoryDirection::Forward => boundary..boundary.saturating_add(limit).min(upper),
+            HistoryDirection::Backward => boundary.saturating_sub(limit)..boundary,
         };
-        let direction = match request.direction {
-            HistoryDirection::Forward => "f",
-            HistoryDirection::Backward => "b",
-        };
-        let cursor = next.map(|next| {
-            format!(
-                "v3.{}.{}.{direction}.{next}.{upper}.{generation}",
-                self.incarnation, self.id
-            )
-        });
-        Ok((start, end, upper as u64, cursor))
+        Ok(HistoryPageCursor {
+            incarnation: self.incarnation.clone(),
+            session_id: self.id.clone(),
+            direction: request.direction,
+            range,
+            upper,
+            generation,
+        })
     }
     fn history_cursor(
         &self,

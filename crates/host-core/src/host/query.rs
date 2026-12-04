@@ -214,6 +214,16 @@ impl Host {
             .history_read(caller, request)
             .await
     }
+    pub(crate) async fn history_read_with_cursor(
+        &self,
+        caller: &CallerContext,
+        target: &SessionRef,
+        request: &HistoryReadRequest,
+    ) -> Result<(SessionHistorySnapshot, crate::HistoryPageCursor), Fault> {
+        self.session(caller, target)?
+            .history_read_with_cursor(caller, request)
+            .await
+    }
     pub async fn session_tree(
         &self,
         caller: &CallerContext,

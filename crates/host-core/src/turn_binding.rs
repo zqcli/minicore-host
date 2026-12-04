@@ -478,13 +478,13 @@ impl TurnCapability {
 }
 
 impl TurnCapability {
-    pub async fn history_read(
+    pub async fn history_read_with_cursor(
         &self,
         target: &SessionRef,
         request: &HistoryReadRequest,
-    ) -> Result<SessionHistorySnapshot, Fault> {
+    ) -> Result<(SessionHistorySnapshot, HistoryPageCursor), Fault> {
         self.host()?
-            .history_read(&self.caller()?, target, request)
+            .history_read_with_cursor(&self.caller()?, target, request)
             .await
     }
 }

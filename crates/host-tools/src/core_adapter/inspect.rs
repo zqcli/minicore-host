@@ -54,42 +54,62 @@ const MAX_INSPECT_ITEM_STRING_BYTES: usize = 4 * 1024;
 
 pub(super) fn compact_history(
     page: HistoryPageData<core::HistoryRecordData>,
+    cursor: core::HistoryPageCursor,
+    direction: HistoryDirection,
     default_page: bool,
 ) -> Result<Value, Fault> {
-    let byte_budget = if default_page {
-        DEFAULT_INSPECT_HISTORY_BYTES
+    let count = page.items.len();
+    let (items, truncated) = compact_history_items(page.items, direction, default_page)?;
+    let next_cursor = if items.len() < count {
+        cursor.after(items.len())?
     } else {
-        EXPLICIT_INSPECT_HISTORY_BYTES
+        page.next_cursor
     };
-    let mut sanitized = Vec::with_capacity(page.items.len());
-    let mut truncated = false;
-    for item in page.items {
-        let mut value = encoded(item)?;
-        strip_replay_and_cap_strings(&mut value, &mut truncated);
-        sanitized.push(value);
-    }
-    // Owner pages are oldest-to-newest, including Backward reads. Keep the latest tail.
-    let mut kept = Vec::new();
-    let mut used = 0usize;
-    for item in sanitized.into_iter().rev() {
-        let size = serde_json::to_string(&item).map_or(0, |s| s.len());
-        if !kept.is_empty() && used.saturating_add(size) > byte_budget {
-            truncated = true;
-            break;
-        }
-        used = used.saturating_add(size);
-        kept.push(item);
-    }
-    kept.reverse();
     let mut out = json!({
-        "items": kept,
-        "next_cursor": page.next_cursor,
+        "items": items,
+        "next_cursor": next_cursor,
         "upper_bound": page.upper_bound,
     });
     if truncated {
         out["truncated"] = Value::Bool(true);
     }
     Ok(out)
+}
+
+fn compact_history_items(
+    mut items: Vec<core::HistoryRecordData>,
+    direction: HistoryDirection,
+    default_page: bool,
+) -> Result<(Vec<Value>, bool), Fault> {
+    let byte_budget = if default_page {
+        DEFAULT_INSPECT_HISTORY_BYTES
+    } else {
+        EXPLICIT_INSPECT_HISTORY_BYTES
+    };
+    // Owner pages are chronological in both directions. Consume from the
+    // requested edge, then restore that order for display.
+    let backward = direction == HistoryDirection::Backward;
+    if backward {
+        items.reverse();
+    }
+    let mut truncated = false;
+    let mut kept = Vec::new();
+    let mut used = 0usize;
+    for item in items {
+        let mut value = encoded(item)?;
+        strip_replay_and_cap_strings(&mut value, &mut truncated);
+        let size = serde_json::to_string(&value).map_or(0, |s| s.len());
+        if !kept.is_empty() && used.saturating_add(size) > byte_budget {
+            truncated = true;
+            break;
+        }
+        used = used.saturating_add(size);
+        kept.push(value);
+    }
+    if backward {
+        kept.reverse();
+    }
+    Ok((kept, truncated))
 }
 
 fn strip_replay_and_cap_strings(value: &mut Value, truncated: &mut bool) {
@@ -325,34 +345,42 @@ mod tests {
         }
     }
 
-    fn positions(view: &Value) -> Vec<u64> {
-        view["items"]
-            .as_array()
-            .unwrap()
+    fn positions(items: &[Value]) -> Vec<u64> {
+        items
             .iter()
             .map(|item| item["position"].as_u64().unwrap())
             .collect()
     }
 
     #[test]
-    fn history_projection_preserves_owner_order_and_page_boundaries() {
-        // Backward reads select the latest tail but return it oldest-to-newest.
-        for default_page in [true, false] {
-            let view = compact_history(history_page("summary"), default_page).unwrap();
-            assert_eq!(positions(&view), vec![41, 42, 43, 44, 45, 46]);
-            assert_eq!(view["next_cursor"], "older-page");
-            assert_eq!(view["upper_bound"], 47);
-            assert!(view.get("truncated").is_none());
+    fn history_projection_preserves_owner_order() {
+        for direction in [HistoryDirection::Forward, HistoryDirection::Backward] {
+            for default_page in [true, false] {
+                let (items, truncated) =
+                    compact_history_items(history_page("summary").items, direction, default_page)
+                        .unwrap();
+                assert_eq!(positions(&items), vec![41, 42, 43, 44, 45, 46]);
+                assert!(!truncated);
+            }
         }
     }
 
     #[test]
-    fn history_budget_keeps_newest_records_in_owner_order() {
+    fn history_budget_keeps_requested_edge_in_owner_order() {
         let page = history_page(&"x".repeat(12 * 1024));
-        for (default_page, expected) in [(true, vec![45, 46]), (false, vec![42, 43, 44, 45, 46])] {
-            let view = compact_history(page.clone(), default_page).unwrap();
-            assert_eq!(positions(&view), expected);
-            assert_eq!(view["truncated"], true);
+        for (default_page, forward, backward) in [
+            (true, vec![41, 42], vec![45, 46]),
+            (false, vec![41, 42, 43, 44, 45], vec![42, 43, 44, 45, 46]),
+        ] {
+            for (direction, expected) in [
+                (HistoryDirection::Forward, forward),
+                (HistoryDirection::Backward, backward),
+            ] {
+                let (items, truncated) =
+                    compact_history_items(page.items.clone(), direction, default_page).unwrap();
+                assert_eq!(positions(&items), expected);
+                assert!(truncated);
+            }
         }
     }
 }

@@ -48,20 +48,20 @@ async fn branch_selection_changes_actual_requests_without_replaying_work() {
     let first = complete(&fixture, "first prompt", 1).await;
     let exact = format!("second prompt\n{}", "长内容".repeat(80));
     let second = complete(&fixture, &exact, 2).await;
-    let cursor = fixture
+    let (page, cursor) = fixture
         .session
-        .history_read(
+        .history_read_with_cursor(
             &caller,
             &HistoryReadRequest {
                 direction: HistoryDirection::Forward,
                 cursor: None,
-                limit: 1,
+                limit: 100,
             },
         )
         .await
-        .unwrap()
-        .data
-        .next_cursor;
+        .unwrap();
+    assert!(page.data.next_cursor.is_none());
+    let cursor = cursor.after(1).unwrap();
     let selection = fixture
         .session
         .tree_select(

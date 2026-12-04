@@ -66,8 +66,16 @@ impl CoreTurnPort {
                         cursor: None,
                         limit: 6,
                     });
-                    let data = self.capability.history_read(&target, &page).await?.data;
-                    Some(inspect::compact_history(data, default_page)?)
+                    let (snapshot, cursor) = self
+                        .capability
+                        .history_read_with_cursor(&target, &page)
+                        .await?;
+                    Some(inspect::compact_history(
+                        snapshot.data,
+                        cursor,
+                        page.direction,
+                        default_page,
+                    )?)
                 } else {
                     None
                 };

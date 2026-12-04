@@ -339,6 +339,47 @@ pub struct SessionHistorySnapshot {
     pub data: HistoryPageData<HistoryRecordData>,
 }
 
+/// Owner-captured pagination context for a presentation that returns only part
+/// of a page. This is not a wire value or a new read; the original fixed window
+/// and tree generation remain authoritative.
+#[derive(Debug)]
+pub struct HistoryPageCursor {
+    pub(crate) incarnation: HostIncarnation,
+    pub(crate) session_id: SessionId,
+    pub(crate) direction: HistoryDirection,
+    pub(crate) range: std::ops::Range<usize>,
+    pub(crate) upper: usize,
+    pub(crate) generation: u64,
+}
+
+impl HistoryPageCursor {
+    /// Continue after this many records from the requested edge of the page.
+    pub fn after(&self, returned: usize) -> Result<Option<String>, Fault> {
+        if returned > self.range.len() || (returned == 0 && !self.range.is_empty()) {
+            return Err(Fault::new(
+                FaultKind::SessionHistoryCursorInvalid,
+                "history continuation must advance within the returned page",
+            ));
+        }
+        let (direction, boundary, has_more) = match self.direction {
+            HistoryDirection::Forward => {
+                let boundary = self.range.start + returned;
+                ("f", boundary, boundary < self.upper)
+            }
+            HistoryDirection::Backward => {
+                let boundary = self.range.end - returned;
+                ("b", boundary, boundary > 0)
+            }
+        };
+        Ok(has_more.then(|| {
+            format!(
+                "v3.{}.{}.{direction}.{boundary}.{}.{}",
+                self.incarnation, self.session_id, self.upper, self.generation
+            )
+        }))
+    }
+}
+
 /// Utility calls are accounted separately from ordinary Turn responses.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CompactionUsage {

@@ -1575,6 +1575,62 @@ fn counted_fixture(entries: Vec<HistoryEntry>) -> (Fixture, Arc<AtomicUsize>) {
 }
 
 #[tokio::test]
+async fn partial_page_cursor_preserves_cold_window_without_another_read() {
+    for direction in [HistoryDirection::Forward, HistoryDirection::Backward] {
+        let (fixture, reads) =
+            counted_fixture(vec![summary("second"), summary("third"), summary("fourth")]);
+        let request = HistoryReadRequest {
+            direction,
+            ..read_request()
+        };
+        let (page, cursor) = fixture
+            .session
+            .history_read_with_cursor(&fixture.connection.caller(), &request)
+            .await
+            .unwrap();
+        assert_eq!(page.data.items.len(), 4);
+        assert!(page.data.next_cursor.is_none());
+        let next = cursor.after(2).unwrap();
+        assert!(next.is_some());
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            1,
+            "cursor creation does not reread history"
+        );
+
+        let mut journal = fixture.store.open_journal().unwrap();
+        journal
+            .accept(vec![summary("outside the captured window")])
+            .unwrap();
+        journal.persist_pending().unwrap();
+        drop(journal);
+        let rest = fixture
+            .session
+            .history_read(
+                &fixture.connection.caller(),
+                &HistoryReadRequest {
+                    cursor: next,
+                    ..request
+                },
+            )
+            .await
+            .unwrap()
+            .data;
+        assert_eq!(rest.upper_bound, page.data.upper_bound);
+        assert!(rest.next_cursor.is_none());
+        let expected = match direction {
+            HistoryDirection::Forward => &page.data.items[2..],
+            HistoryDirection::Backward => &page.data.items[..2],
+        };
+        assert_eq!(
+            serde_json::to_value(rest.items).unwrap(),
+            serde_json::to_value(expected).unwrap()
+        );
+        assert!(!fixture.session.state.lock().unwrap().history_loaded);
+    }
+}
+
+#[tokio::test]
 async fn cold_pagination_reuses_bounded_blocks_in_both_directions() {
     for direction in [HistoryDirection::Forward, HistoryDirection::Backward] {
         let (fixture, reads) =
