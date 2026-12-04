@@ -53,13 +53,9 @@ const EXPLICIT_INSPECT_HISTORY_BYTES: usize = 64 * 1024;
 const MAX_INSPECT_ITEM_STRING_BYTES: usize = 4 * 1024;
 
 pub(super) fn compact_history(
-    mut page: HistoryPageData<core::HistoryRecordData>,
+    page: HistoryPageData<core::HistoryRecordData>,
     default_page: bool,
 ) -> Result<Value, Fault> {
-    if default_page {
-        // Default reads query Backward for the latest tail; restore chronological order.
-        page.items.reverse();
-    }
     let byte_budget = if default_page {
         DEFAULT_INSPECT_HISTORY_BYTES
     } else {
@@ -72,7 +68,7 @@ pub(super) fn compact_history(
         strip_replay_and_cap_strings(&mut value, &mut truncated);
         sanitized.push(value);
     }
-    // Keep the most recent items that fit within the byte budget.
+    // Owner pages are oldest-to-newest, including Backward reads. Keep the latest tail.
     let mut kept = Vec::new();
     let mut used = 0usize;
     for item in sanitized.into_iter().rev() {
@@ -304,4 +300,59 @@ pub(super) fn toolcall(
             output: output.map(|value| &value.data),
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn history_page(text: &str) -> HistoryPageData<core::HistoryRecordData> {
+        HistoryPageData {
+            items: (41..=46)
+                .map(|position| core::HistoryRecordData {
+                    position,
+                    recorded_at: Timestamp::from_unix_milliseconds(0).unwrap(),
+                    turn_id: None,
+                    response_index: None,
+                    delegations: Vec::new(),
+                    item: core::HistoryItemData::Summary {
+                        text: text.to_owned(),
+                    },
+                })
+                .collect(),
+            next_cursor: Some("older-page".to_owned()),
+            upper_bound: 47,
+        }
+    }
+
+    fn positions(view: &Value) -> Vec<u64> {
+        view["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["position"].as_u64().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn history_projection_preserves_owner_order_and_page_boundaries() {
+        // Backward reads select the latest tail but return it oldest-to-newest.
+        for default_page in [true, false] {
+            let view = compact_history(history_page("summary"), default_page).unwrap();
+            assert_eq!(positions(&view), vec![41, 42, 43, 44, 45, 46]);
+            assert_eq!(view["next_cursor"], "older-page");
+            assert_eq!(view["upper_bound"], 47);
+            assert!(view.get("truncated").is_none());
+        }
+    }
+
+    #[test]
+    fn history_budget_keeps_newest_records_in_owner_order() {
+        let page = history_page(&"x".repeat(12 * 1024));
+        for (default_page, expected) in [(true, vec![45, 46]), (false, vec![42, 43, 44, 45, 46])] {
+            let view = compact_history(page.clone(), default_page).unwrap();
+            assert_eq!(positions(&view), expected);
+            assert_eq!(view["truncated"], true);
+        }
+    }
 }
