@@ -1,10 +1,15 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.15.7` · **Updated**: `2026-12-04`
+> - **Baseline**: `0.15.8` · **Updated**: `2026-12-04`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
+
+## 0.15.8 — 2026-12-04
+
+- Use the Host default model for open Sessions whose configured model was removed; retain successful configuration changes when a Session migration fails and report a partial reload.
+- Continue Agent inspect history at the first record not returned in the requested direction, even when the tool's output limit shortens a page.
 
 ## 0.15.7 — 2026-12-04
 
