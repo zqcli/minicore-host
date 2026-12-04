@@ -239,38 +239,24 @@ impl SessionController {
         let tree = minicore_host_storage::HistoryTree::from_records(history)
             .map_err(|error| Fault::new(FaultKind::SessionHistoryLoadFailed, error.to_string()))?;
         let cursor = self.history_range(tree.route().len(), tree.generation(), window, request)?;
-        let (start, end) = (cursor.range.start, cursor.range.end);
-        let upper_bound = cursor.upper as u64;
-        let next_cursor = cursor.after(end - start)?;
-        let items = tree.route()[start..end]
+        let range = cursor.range.clone();
+        let upper = cursor.upper;
+        let items = tree.route()[range.clone()]
             .iter()
             .map(|&index| route_record(&history[index], &tree))
             .collect();
-        let cache = next_cursor.as_ref().and_then(|_| {
+        let page = self.history_snapshot(items, cursor)?;
+        let cache = page.0.data.next_cursor.as_ref().and_then(|_| {
             ColdHistoryCache::capture(
                 history,
                 &tree,
-                start,
-                end,
-                upper_bound as usize,
+                range.start,
+                range.end,
+                upper,
                 request.direction,
             )
         });
-        Ok((
-            (
-                SessionHistorySnapshot {
-                    source: self.identity(),
-                    data: HistoryPageData {
-                        items,
-                        next_cursor,
-                        upper_bound,
-                    },
-                },
-                cursor,
-            ),
-            cache,
-            tree,
-        ))
+        Ok((page, cache, tree))
     }
     fn cached_history_page(
         &self,
@@ -283,22 +269,11 @@ impl SessionController {
         }
         let cursor = self.history_range(cache.upper, cache.generation, Some(window), request)?;
         let (start, end) = (cursor.range.start, cursor.range.end);
-        let upper_bound = cursor.upper as u64;
-        let next_cursor = cursor.after(end - start)?;
         if start < cache.start || end > cache.start + cache.items.len() {
             return Ok(None);
         }
-        Ok(Some((
-            SessionHistorySnapshot {
-                source: self.identity(),
-                data: HistoryPageData {
-                    items: cache.items[start - cache.start..end - cache.start].to_vec(),
-                    next_cursor,
-                    upper_bound,
-                },
-            },
-            cursor,
-        )))
+        let items = cache.items[start - cache.start..end - cache.start].to_vec();
+        self.history_snapshot(items, cursor).map(Some)
     }
     fn history_page(
         &self,
@@ -308,13 +283,19 @@ impl SessionController {
         request: &HistoryReadRequest,
     ) -> Result<HistoryReadPage, Fault> {
         let cursor = self.history_range(tree.route().len(), tree.generation(), window, request)?;
-        let (start, end) = (cursor.range.start, cursor.range.end);
-        let upper_bound = cursor.upper as u64;
-        let next_cursor = cursor.after(end - start)?;
-        let items = tree.route()[start..end]
+        let items = tree.route()[cursor.range.clone()]
             .iter()
             .map(|&index| route_record(&history[index], tree))
             .collect();
+        self.history_snapshot(items, cursor)
+    }
+    fn history_snapshot(
+        &self,
+        items: Vec<HistoryRecordData>,
+        cursor: HistoryPageCursor,
+    ) -> Result<HistoryReadPage, Fault> {
+        let next_cursor = cursor.after(items.len())?;
+        let upper_bound = cursor.upper as u64;
         Ok((
             SessionHistorySnapshot {
                 source: self.identity(),
