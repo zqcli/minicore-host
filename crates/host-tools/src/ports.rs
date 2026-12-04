@@ -4,7 +4,7 @@ use crate::{
 };
 pub use minicore_host_core::{
     DelegationCompletion, DelegationDisposition, DelegationInputRange, DelegationRegistration,
-    TurnSource as ToolSource,
+    SessionSummary, TurnSource as ToolSource,
 };
 use minicore_host_protocol::*;
 use serde::{Deserialize, Serialize};
@@ -39,6 +39,17 @@ pub struct SessionRuntimeStatus {
     pub pending_follow_up: usize,
 }
 
+impl From<&SessionSummary> for SessionRuntimeStatus {
+    fn from(summary: &SessionSummary) -> Self {
+        Self {
+            status: summary.status,
+            last_outcome: summary.last_outcome,
+            pending_steer: summary.next_step + summary.agent_next_step,
+            pending_follow_up: summary.next_turn + summary.agent_next_turn,
+        }
+    }
+}
+
 /// Narrow owner operations bound by the backend to one admitted public Turn.
 /// Implementations must check the opaque owner's active capability at each
 /// acceptance boundary. An external connection CallerContext is NOT a valid
@@ -57,11 +68,14 @@ pub trait TurnPort: Send + Sync + 'static {
     fn model_supports_web_search(&self, _model: &ModelRef) -> Result<bool, Fault> {
         Ok(true)
     }
+    fn session_summary(&self, _target: &SessionRef) -> Result<Option<SessionSummary>, Fault> {
+        Ok(None)
+    }
     fn session_runtime_status(
         &self,
-        _target: &SessionRef,
+        target: &SessionRef,
     ) -> Result<Option<SessionRuntimeStatus>, Fault> {
-        Ok(None)
+        Ok(self.session_summary(target)?.as_ref().map(Into::into))
     }
     fn agent_snapshot(&self, target: &AgentRef) -> Result<AgentConfigSnapshot, Fault>;
     fn session_snapshot(&self, target: &SessionRef) -> Result<SessionConfigSnapshot, Fault>;

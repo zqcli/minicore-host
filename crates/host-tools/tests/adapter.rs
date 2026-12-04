@@ -542,7 +542,13 @@ async fn inspect_team_and_released_memory_terminal_receipt() {
         session_id: created["session_id"].as_str().unwrap().parse().unwrap(),
     };
 
-    // Team inspection shows root and the active child in one unified `members` array.
+    // Team inspection only reads the Agent catalog once and one small Session
+    // projection per member, including the self/parent headers.
+    root.state.agent_catalog_reads.store(0, Ordering::Relaxed);
+    root.state.session_summary_reads.store(0, Ordering::Relaxed);
+    root.state
+        .session_snapshot_reads
+        .store(0, Ordering::Relaxed);
     let active_summary = invoke(
         &root_tool,
         json!({"action":"inspect","target":{"kind":"team"}}),
@@ -563,6 +569,22 @@ async fn inspect_team_and_released_memory_terminal_receipt() {
     assert_eq!(active_members[1]["name"], "fast-worker");
     assert_eq!(active_members[1]["state"], "running");
     assert_eq!(active_members[1]["can_send"], true);
+    assert_eq!(root.state.agent_catalog_reads.load(Ordering::Relaxed), 1);
+    assert_eq!(root.state.session_summary_reads.load(Ordering::Relaxed), 2);
+    assert_eq!(root.state.session_snapshot_reads.load(Ordering::Relaxed), 0);
+    root.state.agent_catalog_reads.store(0, Ordering::Relaxed);
+    root.state.session_summary_reads.store(0, Ordering::Relaxed);
+    let child_tool = AgentTool::new(root.for_session(child_ref.clone()).port(), scopes.clone());
+    let child_summary = invoke(
+        &child_tool,
+        json!({"action":"inspect","target":{"kind":"team"}}),
+    )
+    .await;
+    assert_eq!(child_summary["self"]["member"], "fast-worker");
+    assert_eq!(child_summary["parent"]["member"], "root");
+    assert_eq!(root.state.agent_catalog_reads.load(Ordering::Relaxed), 1);
+    assert_eq!(root.state.session_summary_reads.load(Ordering::Relaxed), 2);
+    assert_eq!(root.state.session_snapshot_reads.load(Ordering::Relaxed), 0);
 
     // Settle the memory child; it transitions to `idle` and stays open for follow-up sends.
     let relation = root
@@ -579,7 +601,16 @@ async fn inspect_team_and_released_memory_terminal_receipt() {
         .sink
         .handoff(completion(&relation.registration, TurnOutcome::Completed))
         .unwrap();
-    assert_eq!(capacity(&root_tool).await, json!({"used":1,"limit":1}));
+    let finishing = invoke(
+        &root_tool,
+        json!({"action":"inspect","target":{"kind":"team"}}),
+    )
+    .await;
+    assert_eq!(
+        finishing["delegation_capacity"],
+        json!({"used":1,"limit":1})
+    );
+    assert_eq!(finishing["members"][1]["state"], "finishing");
     release.add_permits(1);
     released(&root.state, 1).await;
     *root.state.release_gate.lock().unwrap() = None;

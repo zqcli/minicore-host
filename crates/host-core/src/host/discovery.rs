@@ -133,6 +133,14 @@ impl Host {
         Ok(items)
     }
 
+    pub(crate) fn session_summary(
+        &self,
+        caller: &CallerContext,
+        target: &SessionRef,
+    ) -> Result<Option<SessionSummary>, Fault> {
+        self.session(caller, target)?.summary(caller)
+    }
+
     pub fn list_sessions(
         &self,
         caller: &CallerContext,

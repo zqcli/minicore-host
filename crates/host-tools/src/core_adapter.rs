@@ -192,20 +192,20 @@ impl TurnPort for CoreTurnPort {
     fn model_supports_web_search(&self, model: &ModelRef) -> Result<bool, Fault> {
         self.capability.model_supports_web_search(model)
     }
-    fn session_runtime_status(
-        &self,
-        target: &SessionRef,
-    ) -> Result<Option<SessionRuntimeStatus>, Fault> {
-        let Ok(snapshot) = self.capability.session_state(target) else {
-            return Ok(None);
-        };
-        let data = &snapshot.data;
-        Ok(Some(SessionRuntimeStatus {
-            status: data.status,
-            last_outcome: data.last_outcome,
-            pending_steer: data.next_step.len() + data.agent_next_step.len(),
-            pending_follow_up: data.next_turn.len() + data.agent_next_turn.len(),
-        }))
+    fn session_summary(&self, target: &SessionRef) -> Result<Option<SessionSummary>, Fault> {
+        match self.capability.session_summary(target) {
+            // A settled temporary member can be reclaimed between scope and
+            // owner reads. Other failures must not masquerade as missing state.
+            Err(fault)
+                if matches!(
+                    fault.kind(),
+                    Some(FaultKind::HostAgentNotFound | FaultKind::AgentSessionNotFound)
+                ) =>
+            {
+                Ok(None)
+            }
+            result => result,
+        }
     }
     fn agent_snapshot(&self, target: &AgentRef) -> Result<AgentConfigSnapshot, Fault> {
         let snapshot = self.capability.agent_snapshot(target)?;

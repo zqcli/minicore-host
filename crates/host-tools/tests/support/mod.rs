@@ -63,6 +63,9 @@ pub struct FixtureState {
     pub notify_fails: AtomicBool,
     pub close_fails: AtomicBool,
     pub snapshot_reads: AtomicUsize,
+    pub session_snapshot_reads: AtomicUsize,
+    pub session_summary_reads: AtomicUsize,
+    pub agent_catalog_reads: AtomicUsize,
     pub writes: Mutex<Vec<AgentUpdateCandidate>>,
     pub update_conflict: AtomicBool,
     pub inspect_fault: Mutex<Option<Fault>>,
@@ -148,7 +151,17 @@ impl TurnPort for FixtureTurn {
     }
     fn available_agents(&self) -> Result<Vec<AvailableAgentEntry>, Fault> {
         self.check_active()?;
+        self.state
+            .agent_catalog_reads
+            .fetch_add(1, Ordering::Relaxed);
         Ok(self.state.available_agents.lock().unwrap().clone())
+    }
+    fn session_summary(&self, _: &SessionRef) -> Result<Option<SessionSummary>, Fault> {
+        self.check_active()?;
+        self.state
+            .session_summary_reads
+            .fetch_add(1, Ordering::Relaxed);
+        Ok(None)
     }
     fn agent_snapshot(&self, target: &AgentRef) -> Result<AgentConfigSnapshot, Fault> {
         self.check_active()?;
@@ -171,6 +184,9 @@ impl TurnPort for FixtureTurn {
     }
     fn session_snapshot(&self, _: &SessionRef) -> Result<SessionConfigSnapshot, Fault> {
         self.check_active()?;
+        self.state
+            .session_snapshot_reads
+            .fetch_add(1, Ordering::Relaxed);
         Ok(SessionConfigSnapshot {
             title: Some("fixture title".into()),
             config: SessionConfig::default(),

@@ -1411,6 +1411,24 @@ async fn agent_inbox_separates_from_user_queue_and_batches_blocked_steers_before
     assert_eq!(snap.agent_next_step.len(), 2);
     assert_eq!(snap.agent_next_turn.len(), 1);
 
+    parent_turn.tool(
+        "inspect-inboxes",
+        json!({"action":"inspect","target":{"kind":"team"}}),
+    );
+    let parent_turn = f.next(&parent).await;
+    let team = parent_turn.last_tool_result();
+    let child_entry = team["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["session_id"] == child.session_id.as_str())
+        .unwrap();
+    assert_eq!(
+        child_entry["pending_inbox"],
+        json!({"steer":3,"follow_up":2})
+    );
+    assert_eq!(child_entry["role"], "Backend");
+
     // Finish child's first response: Turn 1 must continue immediately with
     // [human steer, agent steer 1, agent steer 3] in FIFO order (human first),
     // while both follow-ups wait for later turns.
@@ -1474,4 +1492,114 @@ async fn agent_inbox_separates_from_user_queue_and_batches_blocked_steers_before
     child_turn3.complete("agent follow-up done");
     parent_turn.complete("parent done");
     f.finished(&root.source).await;
+}
+
+#[tokio::test]
+async fn team_inspect_uses_live_session_roles_for_root_child_and_parent() {
+    let mut f = Fixture::new();
+    let root = f.agent().await;
+    let caller = f.connection.caller();
+    f.host
+        .session_update(
+            &caller,
+            &root,
+            SessionUpdateRequest {
+                operation_id: OperationId::new().unwrap(),
+                expected_config_revision: 0,
+                changes: SessionUpdateChanges {
+                    config: SessionConfigPatch {
+                        role: Some(Role {
+                            name: "Coordinator".into(),
+                            ..Role::default()
+                        }),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            },
+        )
+        .await
+        .unwrap();
+    f.send(&root, "coordinate the review");
+    let inspect = json!({"action":"inspect","target":{"kind":"team"}});
+    f.next(&root).await.tool("standalone-team", inspect.clone());
+    let standalone = f.next(&root).await;
+    let team = standalone.last_tool_result();
+    assert_eq!(team["self"]["role"], "Coordinator");
+    assert_eq!(team["members"][0]["role"], "Coordinator");
+    assert!(team["parent"].is_null());
+    standalone.tool(
+        "reviewer",
+        json!({
+            "action":"create", "member":"review", "text":"review changes",
+            "settings":{"role":Role { name:"Reviewer".into(), ..Role::default() }},
+        }),
+    );
+    let (parent, child) = f.delegated_calls(&root).await;
+    let child_ref = child.source.session.clone();
+    assert_eq!(
+        root.agent_id, child_ref.agent_id,
+        "same Agent, different Session roles"
+    );
+    child.tool("child-team", inspect.clone());
+    let child = f.next(&child_ref).await;
+    let team = child.last_tool_result();
+    assert_eq!(team["self"]["role"], "Reviewer");
+    assert_eq!(team["parent"]["role"], "Coordinator");
+    assert_eq!(team["parent"]["agent_id"], root.agent_id.as_str());
+    for (session, role) in [(&root, "Coordinator"), (&child_ref, "Reviewer")] {
+        let entry = team["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["session_id"] == session.session_id.as_str())
+            .unwrap();
+        assert_eq!(entry["role"], role);
+        assert_eq!(entry["state"], "running");
+    }
+
+    // Editing the live Session must not substitute the Agent declaration or
+    // the old role bound to this still-running Turn.
+    f.host
+        .session_update(
+            &caller,
+            &child_ref,
+            SessionUpdateRequest {
+                operation_id: OperationId::new().unwrap(),
+                expected_config_revision: f
+                    .host
+                    .session_info(&caller, &child_ref)
+                    .unwrap()
+                    .config_revision,
+                changes: SessionUpdateChanges {
+                    config: SessionConfigPatch {
+                        role: Some(Role {
+                            name: "Security reviewer".into(),
+                            ..Role::default()
+                        }),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            },
+        )
+        .await
+        .unwrap();
+    parent.tool("updated-team", inspect);
+    let parent = f.next(&root).await;
+    let team = parent.last_tool_result();
+    let entry = team["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["session_id"] == child_ref.session_id.as_str())
+        .unwrap();
+    assert_eq!(entry["role"], "Security reviewer");
+    assert_eq!(team["self"]["role"], "Coordinator");
+    parent.complete("review delegated");
+    f.finished(&parent.source).await;
+    child.complete("review done");
+    let notified = f.next(&root).await;
+    notified.complete("review received");
+    f.finished(&notified.source).await;
 }

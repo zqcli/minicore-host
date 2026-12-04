@@ -187,6 +187,12 @@ impl TurnCapability {
     pub fn agent_summary(&self, target: &AgentRef) -> Result<crate::AgentSummary, Fault> {
         self.host()?.agent_summary(&self.caller()?, target)
     }
+    pub fn session_summary(
+        &self,
+        target: &SessionRef,
+    ) -> Result<Option<crate::SessionSummary>, Fault> {
+        self.host()?.session_summary(&self.caller()?, target)
+    }
     pub fn session_snapshot(&self, target: &SessionRef) -> Result<SessionInfo, Fault> {
         self.host()?.session_info(&self.caller()?, target)
     }
