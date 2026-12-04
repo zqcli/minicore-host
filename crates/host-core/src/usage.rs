@@ -290,6 +290,8 @@ pub(crate) struct StoredSessionUsage {
     pub is_delegated: bool,
     pub delegated_tasks: u64,
     pub ephemeral: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deleted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegated_by: Option<SessionRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -329,6 +331,7 @@ impl StoredSessionUsage {
             is_delegated,
             delegated_tasks: 0,
             ephemeral,
+            deleted: false,
             delegated_by: None,
             delegation_root: None,
             member_name: None,
@@ -503,34 +506,56 @@ impl UsageLedger {
         }
     }
 
-    pub(crate) fn record_ephemeral(&mut self, data_root: Option<&Path>, entry: StoredSessionUsage) {
+    pub(crate) fn record_retained(
+        &mut self,
+        data_root: Option<&Path>,
+        entry: StoredSessionUsage,
+    ) -> std::io::Result<()> {
         self.ensure_loaded(data_root);
         let key = Self::session_key(&entry.agent_id, &entry.session_id);
-        if let Some(root) = data_root {
+        if self
+            .ephemeral
+            .get(&key)
+            .is_some_and(|current| current.deleted)
+        {
+            return Ok(());
+        }
+        let saved = data_root.map_or(Ok(()), |root| {
             let dir = usage_dir(root);
-            if fs::create_dir_all(&dir).is_ok()
-                && let Ok(line) = serde_json::to_string(&entry)
-                && let Ok(mut f) = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(dir.join("ephemeral.jsonl"))
-            {
-                let _ = writeln!(f, "{line}");
-                let _ = f.sync_all();
-            }
+            fs::create_dir_all(&dir)?;
+            let mut line = serde_json::to_vec(&entry)?;
+            line.push(b'\n');
+            let mut file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join("ephemeral.jsonl"))?;
+            file.write_all(&line)?;
+            file.sync_all()
+        });
+        // Automatic memory retirement keeps its existing best-effort behavior.
+        // Explicit deletion may not discard the only history if this write failed.
+        if entry.deleted {
+            saved?;
         }
         self.ephemeral.insert(key, entry);
+        Ok(())
     }
 
     pub(crate) fn query(&self, request: &UsageQueryRequest, now_ms: i64) -> UsageQueryResult {
         let mut all_sessions: Vec<&StoredSessionUsage> =
             Vec::with_capacity(self.persistent.len() + self.ephemeral.len());
         for (k, v) in &self.persistent {
-            if !self.ephemeral.contains_key(k) {
+            if self
+                .ephemeral
+                .get(k)
+                .is_none_or(|retained| retained.deleted)
+            {
                 all_sessions.push(v);
             }
         }
-        all_sessions.extend(self.ephemeral.values());
+        all_sessions.extend(self.ephemeral.iter().filter_map(|(key, entry)| {
+            (!entry.deleted || !self.persistent.contains_key(key)).then_some(entry)
+        }));
         aggregate_usage(&all_sessions, request, now_ms)
     }
 }
@@ -702,6 +727,9 @@ pub(crate) fn aggregate_usage(
     let mut tool_map: BTreeMap<String, (u64, u64)> = BTreeMap::new();
 
     for s in sessions {
+        if s.deleted && (request.session.is_some() || request.root_session.is_some()) {
+            continue;
+        }
         if let Some(target) = &request.session {
             if s.agent_id != target.agent_id || s.session_id != target.session_id {
                 continue;
@@ -855,7 +883,7 @@ pub(crate) fn aggregate_usage(
             } else {
                 llm_ok += sess_reqs;
             }
-            if sess_date_match {
+            if sess_date_match && !s.deleted {
                 let primary_model = sess_model_tokens
                     .into_iter()
                     .max_by_key(|(_, tok)| *tok)
@@ -1226,7 +1254,7 @@ mod tests {
             duration_ms: Some(2_600),
             aborted: false,
         });
-        ledger.record_ephemeral(Some(dir.path()), eph);
+        ledger.record_retained(Some(dir.path()), eph).unwrap();
 
         // Reload cleanly from disk in a fresh ledger.
         let mut reloaded = UsageLedger::default();

@@ -1,4 +1,4 @@
-//! Host-owned `usage.query` read operation and ephemeral memory-session ledger capture.
+//! Host-owned `usage.query` and usage retention at Session cleanup.
 use super::*;
 use crate::usage::{
     StoredSessionUsage, UsageLedger, UsageQueryRequest, UsageQueryResult, now_unix_ms,
@@ -38,43 +38,97 @@ impl Host {
             .map(|store| store.canonical_path().to_path_buf())
     }
 
-    /// Captures a closed `StorageMode::Memory` session's usage rollup into the
-    /// durable `usage/ephemeral.jsonl` ledger before its memory history is reclaimed.
-    pub(crate) async fn record_ephemeral_session_usage(&self, session: &Arc<SessionController>) {
+    /// Captures usage before a closed memory session is reclaimed.
+    pub(crate) async fn record_ephemeral_session_usage(
+        self: &Arc<Self>,
+        session: &SessionController,
+    ) {
+        let _ = self.retain_session_usage(session, false).await;
+    }
+
+    /// Preserve only usage telemetry, not the explicitly deleted session's labels.
+    pub(crate) async fn retain_deleted_session_usage(
+        self: &Arc<Self>,
+        session: &SessionController,
+    ) -> Result<(), Fault> {
+        self.retain_session_usage(session, true).await
+    }
+
+    async fn retain_session_usage(
+        self: &Arc<Self>,
+        session: &SessionController,
+        deleted: bool,
+    ) -> Result<(), Fault> {
+        let deleted_fault = |reason: &str| Fault::new(FaultKind::SessionDeleteFailed, reason);
         let Some((info, is_delegated, member_name, delta, total_len)) =
             session.usage_history_delta(0).await
         else {
-            return;
+            // A memory session without readable history never loaded any usage.
+            // A failed earlier delete may already have retained the final usage.
+            if !deleted || session.storage_mode() != StorageMode::Persistent {
+                return Ok(());
+            }
+            let root = self.data_root_path();
+            let mut ledger = self
+                .usage_ledger
+                .lock()
+                .expect("Host usage ledger poisoned");
+            ledger.ensure_loaded(root.as_deref());
+            let key = UsageLedger::session_key(&session.agent_id, &session.id);
+            if deleted
+                && session.storage_mode() == StorageMode::Persistent
+                && !ledger
+                    .ephemeral
+                    .get(&key)
+                    .is_some_and(|entry| entry.deleted)
+            {
+                return Err(deleted_fault(
+                    "cannot read Session usage before deleting history",
+                ));
+            }
+            return Ok(());
         };
         if delta.is_empty() {
-            return;
+            return Ok(());
         }
-        let key_env = self.model_key_env_map();
         let is_delegated = is_delegated || info.delegated_by.is_some();
         let mut entry = StoredSessionUsage::new(
             info.agent_id,
             info.id,
-            info.title,
-            info.first_user_preview,
+            if deleted { None } else { info.title },
+            if deleted {
+                None
+            } else {
+                info.first_user_preview
+            },
             info.config.model.as_str().to_owned(),
             is_delegated,
-            true,
+            info.mode == StorageMode::Memory,
             info.last_activity_at.unix_milliseconds(),
         );
-        entry.delegated_by = info.delegated_by;
-        entry.delegation_root = info.delegation_root;
-        entry.member_name = member_name;
-        entry.ingest(&delta, &key_env);
+        entry.deleted = deleted;
+        if !deleted {
+            entry.delegated_by = info.delegated_by;
+            entry.delegation_root = info.delegation_root;
+            entry.member_name = member_name;
+        }
+        entry.ingest(&delta, &self.model_key_env_map());
         entry.scanned_records = total_len;
         if entry.requests.is_empty() {
-            return;
+            return Ok(());
         }
         let root = self.data_root_path();
-        let mut ledger = self
-            .usage_ledger
-            .lock()
-            .expect("Host usage ledger poisoned");
-        ledger.record_ephemeral(root.as_deref(), entry);
+        let host = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let mut ledger = host
+                .usage_ledger
+                .lock()
+                .expect("Host usage ledger poisoned");
+            ledger.record_retained(root.as_deref(), entry)
+        })
+        .await
+        .map_err(|_| deleted_fault("usage retention worker did not finish"))?
+        .map_err(|error| deleted_fault(&format!("cannot retain Session usage: {error}")))
     }
 
     /// Read-only cross-session usage query backed by incremental `usage/index.json`
@@ -205,9 +259,12 @@ impl Host {
         }
         // Drop deleted persistent sessions from the derived cache; keep ephemeral ledger intact.
         let before = ledger.persistent.len();
-        ledger
-            .persistent
-            .retain(|k, v| v.ephemeral || live_keys.contains(k));
+        let ledger = &mut *ledger;
+        let retained = &ledger.ephemeral;
+        ledger.persistent.retain(|key, value| {
+            live_keys.contains(key)
+                || (value.ephemeral && retained.get(key).is_none_or(|entry| !entry.deleted))
+        });
         if ledger.persistent.len() != before {
             index_dirty = true;
         }

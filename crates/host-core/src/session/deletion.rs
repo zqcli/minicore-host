@@ -154,6 +154,10 @@ impl SessionController {
                 "persistent Session has no retained storage owner",
             ));
         }
+        // Retain usage after execution is settled, while history still exists.
+        if let Ok(host) = self.access.host_owned() {
+            host.retain_deleted_session_usage(self).await?;
+        }
         // The real release joins driver/load/save/scope/tool work and releases
         // the history writer; a persisted acknowledgement alone is not enough.
         self.release_resources(true).await?;

@@ -380,6 +380,29 @@ async fn persistent_copy_survives_restart_and_source_deletion_without_recounting
     )
     .unwrap();
     until(|| host.session_info(&caller, &source).is_err()).await;
+    let totals = host
+        .usage_query(&caller, UsageQueryRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(totals.tokens.total, Some(32));
+    assert!(
+        totals.top_sessions.is_empty(),
+        "deleted source is not a session row"
+    );
+    let scoped = host
+        .usage_query(
+            &caller,
+            UsageQueryRequest {
+                session: Some(source.clone()),
+                ..UsageQueryRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(scoped.tokens.total, None);
+    assert!(scoped.top_sessions.is_empty());
+    let retained = std::fs::read_to_string(directory.path().join("usage/ephemeral.jsonl")).unwrap();
+    assert!(!retained.contains("durable first") && !retained.contains("excluded later"));
     assert!(child_dir.join("history.jsonl").exists());
     let records = history(&host, &caller, &child).await;
     assert!(format!("{records:?}").contains("durable first"));
@@ -390,8 +413,59 @@ async fn persistent_copy_survives_restart_and_source_deletion_without_recounting
     );
     assert_eq!(
         usage(&host, &caller).await,
-        16,
-        "only the remaining Session's new call counts"
+        48,
+        "two deleted-source requests plus only the fork's new request"
+    );
+    stop(&host, &caller).await;
+    drop(connection);
+    drop(host);
+    std::fs::remove_file(directory.path().join("usage/index.json")).unwrap();
+    let (resources, _) = self::resources();
+    let host = open(directory.path(), resources).await;
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+    let totals = host
+        .usage_query(&caller, UsageQueryRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(totals.tokens.total, Some(48));
+    assert_eq!(totals.top_sessions.len(), 1);
+    assert_eq!(totals.top_sessions[0].session_id, child.session_id);
+    stop(&host, &caller).await;
+}
+
+#[tokio::test]
+async fn deletion_retains_usage_without_a_previous_usage_query() {
+    let directory = tempfile::tempdir().unwrap();
+    let (resources, _) = resources();
+    let host = open(directory.path(), resources).await;
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+    for mode in [StorageMode::Memory, StorageMode::Persistent] {
+        let target = create(&host, &caller, mode).await;
+        send(&host, &caller, &target, "do not keep this prompt").await;
+        host.session_delete(
+            &caller,
+            &target,
+            SessionDeleteRequest {
+                operation_id: OperationId::new().unwrap(),
+                close: true,
+            },
+        )
+        .unwrap();
+        until(|| host.session_info(&caller, &target).is_err()).await;
+    }
+    let totals = host
+        .usage_query(&caller, UsageQueryRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(totals.tokens.total, Some(32));
+    assert_eq!(totals.requests_total, 2);
+    assert!(totals.top_sessions.is_empty());
+    assert!(
+        !std::fs::read_to_string(directory.path().join("usage/ephemeral.jsonl"))
+            .unwrap()
+            .contains("do not keep this prompt")
     );
     stop(&host, &caller).await;
 }
