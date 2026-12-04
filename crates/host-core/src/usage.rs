@@ -1,5 +1,5 @@
 //! Native Host cross-session usage aggregation, incremental derived index
-//! (`usage/index.json`) and durable ephemeral memory-session ledger
+//! (`usage/index.json`) and durable retained-session ledger
 //! (`usage/ephemeral.jsonl`).
 //!
 //! Security boundary: key attribution stores only `provider` + `api_key_env`
@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -437,7 +437,7 @@ struct UsageIndexFile {
 
 /// Host-owned incremental usage cache backed by `data_root/usage/index.json`
 /// (derived cache, rebuildable) and `data_root/usage/ephemeral.jsonl` (durable
-/// ledger for closed `memory` sessions).
+/// ledger for closed `memory` sessions and deleted sessions).
 #[derive(Default)]
 pub(crate) struct UsageLedger {
     loaded: bool,
@@ -468,12 +468,8 @@ impl UsageLedger {
         }
         let eph_path = dir.join("ephemeral.jsonl");
         if let Ok(file) = fs::File::open(&eph_path) {
-            for line in BufReader::new(file).lines().map_while(Result::ok) {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if let Ok(entry) = serde_json::from_str::<StoredSessionUsage>(trimmed) {
+            for line in BufReader::new(file).split(b'\n').map_while(Result::ok) {
+                if let Ok(entry) = serde_json::from_slice::<StoredSessionUsage>(&line) {
                     let key = Self::session_key(&entry.agent_id, &entry.session_id);
                     self.ephemeral.insert(key, entry);
                 }
@@ -527,8 +523,18 @@ impl UsageLedger {
             line.push(b'\n');
             let mut file = OpenOptions::new()
                 .create(true)
+                .read(true)
                 .append(true)
                 .open(dir.join("ephemeral.jsonl"))?;
+            if file.metadata()?.len() != 0 {
+                let mut last = [0];
+                file.seek(SeekFrom::End(-1))?;
+                file.read_exact(&mut last)?;
+                if last[0] != b'\n' {
+                    // Separate a torn append from the new record.
+                    file.write_all(b"\n")?;
+                }
+            }
             file.write_all(&line)?;
             file.sync_all()
         });

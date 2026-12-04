@@ -470,6 +470,57 @@ async fn deletion_retains_usage_without_a_previous_usage_query() {
     stop(&host, &caller).await;
 }
 
+#[tokio::test]
+async fn deletion_retains_usage_after_an_interrupted_ledger_append() {
+    use std::io::Write as _;
+
+    for partial_tail in [
+        b"{\"agent_id\":\"partial".as_slice(),
+        b"{\"agent_id\":\"\xe4\xb8",
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let (resources, _) = resources();
+        let host = open(directory.path(), resources.clone()).await;
+        let connection = host.connect().unwrap();
+        let caller = connection.caller();
+        for i in 0..2 {
+            let target = create(&host, &caller, StorageMode::Persistent).await;
+            send(&host, &caller, &target, "billable work").await;
+            host.session_delete(
+                &caller,
+                &target,
+                SessionDeleteRequest {
+                    operation_id: OperationId::new().unwrap(),
+                    close: true,
+                },
+            )
+            .unwrap();
+            until(|| host.session_info(&caller, &target).is_err()).await;
+            if i == 0 {
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(directory.path().join("usage/ephemeral.jsonl"))
+                    .unwrap()
+                    .write_all(partial_tail)
+                    .unwrap();
+            }
+        }
+        stop(&host, &caller).await;
+
+        let reopened = open(directory.path(), resources).await;
+        let reopened_connection = reopened.connect().unwrap();
+        let reopened_caller = reopened_connection.caller();
+        let totals = reopened
+            .usage_query(&reopened_caller, UsageQueryRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(totals.tokens.total, Some(32), "tail: {partial_tail:?}");
+        assert_eq!(totals.requests_total, 2);
+        assert!(totals.top_sessions.is_empty());
+        stop(&reopened, &reopened_caller).await;
+    }
+}
+
 async fn compact(host: &Host, caller: &CallerContext, target: &SessionRef) {
     host.session_compact(
         caller,
