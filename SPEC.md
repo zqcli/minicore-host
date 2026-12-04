@@ -1,5 +1,5 @@
 > - **Purpose**: Normative backend, object-ownership, execution, and protocol specification (single source of truth for Host semantics).
-> - **Baseline**: `0.15.4` (design `v4.11.22`) · **Updated**: `2026-12-03`
+> - **Baseline**: `0.15.4` (design `v4.11.22`) · **Updated**: `2026-12-04`
 > - **Update when**: Changing any protocol schema, ownership boundary, Turn/delegation/tree rule, persistence semantics, or acceptance invariant. Keep operational config details in `docs/guide.md`.
 
 **设计基线：v4.11.22｜2026-12-03。** Host 管理自身与直属对象，其他 Host 的连接与调用归工具。对象按直接归属标识，会话内操作复用已有 Session 调用上下文；普通消息正文仅为 text。异步委派采用 DSH 模式：启动工具返回受理事实后结束，子 Session 独立执行，最终结果作为新消息通知原直接父方。主会话与委派子会话遵循统一的权威运行生命周期状态 `SessionStatus`（`idle`／`running`／`waiting_input`／`paused`／`compacting`／`blocked`／`closing`／`closed`）与正交的 `last_outcome`（`completed`／`failed`／`cancelled`）：每轮 Turn 结束后会话回到 `idle` 并保留完整上下文，随时可接受后续消息；仅显式关闭（`closed`）或内存 LRU 回收（`released`）后不可再投递。SessionController 通过可复用的 `InputLanes` 抽象分别持有独立的 User 队列（`next_step` / `next_turn`）与 Agent 队列（`agent_next_step` / `agent_next_turn`），由既有任务唯一驱动完整 Turn，并保持人工优先消费顺序；同 workspace 的内部 Runtime 提供模型调用和工具执行原语。`MessageSource::Agent` 由 Host 权威补齐 `member`、`agent_name`、`role`、`relation` 与 `message_kind`，Agent 来源的 `Input context` 额外附带 `mode` 与 `received_at`。`AgentSummary` 与 `SessionSummary` 暴露 `role`、`status`、`last_outcome` 与双通道排队计数。模型响应结束、Turn 结束和子执行结束分别表达。核心流程保留明确的状态、交接与竞争边界；辅助接口首版提供实际对接所需的基本功能。回执、事件、状态、读取、持久记录、执行交接、配置、错误与交互共用已有身份和类型定义，各自表达对应事实。
@@ -43,7 +43,7 @@ Host 管 Agent，Agent 管自己的 Session，Agent 内部的 SessionController 
 
 ### B. 调用、执行与事实语义
 
-5. **标准接口逐层交接，复用调用上下文。** 普通业务输入统一使用 `message.send`，本 Host 内跨 Agent 由 Host 路由到目标 Agent，再由目标 Agent 交给 SessionController，目标明确也不设跨层直达 fast path。同进程使用普通调用，应用启动入口以窄接口装配共享能力，不强要求每层独立进程、actor 或序列化。直接调用标准接口投递，不内置防重、自动补投或可靠投递机制。会话内访问 Turn／ToolCall 复用已有 Session 调用上下文，多 Session 上下文可并存，上下文只封装定位信息，不授予操作权、不延长实体寿命，也不设服务端“当前 Session”。
+5. **标准接口逐层交接，复用调用上下文。** 普通业务输入统一使用 `message.send`，本 Host 内跨 Agent 由 Host 路由到目标 Agent，再由目标 Agent 交给 SessionController，目标明确也不设跨层直达 fast path。同进程使用普通调用，应用启动入口以窄接口装配共享能力，不强要求每层独立进程、actor 或序列化。直接调用标准接口投递，不内置防重、自动补投或可靠投递机制。会话内访问 Turn／ToolCall 复用已有 Session 调用上下文，多 Session 上下文可并存，上下文只封装定位信息，不授予操作权、不延长实体寿命，也不设服务端“当前 Session”。 新增客户端业务接口须在协议清单登记唯一方法名及权限类别，定义请求与结果类型，并在共用操作表绑定同一分层实现；stdio 与 WSS 共用分发，内嵌客户端复用同一操作，不按传输复制业务逻辑。交付前须验证 WSS 的实际调用及适用的权限边界，不能只测同进程入口。纯内部辅助函数和可信本地进程／连接控制不因 Rust 可见性而加入远端接口。
 
 6. **单会话单 Turn，双通道隔离且人工优先。** 每 Session 最多一个活动 Turn；启动调用只完成启动受理即返回，独立子执行不阻塞父 Turn，子完成通知可驱动后续模型请求或新 Turn。User 队列（`next_step`／`next_turn`）与 Agent 队列（`agent_next_step`／`agent_next_turn`）基于同一 `InputLanes` 抽象独立维护，队列内按接受顺序排列，消费保持人工优先且 `next_step` 先于 `next_turn`；Agent 间协作消息默认走 `steer`。取消、关闭和根委派范围收尾各有明确作用域，不以同名 `final` 混淆不同结束事实。
 
