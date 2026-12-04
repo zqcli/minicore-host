@@ -1,10 +1,14 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.15.5` · **Updated**: `2026-12-04`
+> - **Baseline**: `0.15.6` · **Updated**: `2026-12-04`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
+
+## 0.15.6 — 2026-12-04
+
+- Keep recorded usage in Overall totals after a Session is deleted. Deleted Sessions no longer appear in per-Session usage or Top Sessions.
 
 ## 0.15.5 — 2026-12-04
 

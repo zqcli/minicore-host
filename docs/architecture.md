@@ -1,7 +1,7 @@
 # Architecture
 
 > - **Purpose**: Workspace module overview, direct ownership hierarchy, crate layering, concurrency boundaries, and core execution invariants.
-> - **Baseline**: `0.15.5` · **Updated**: `2026-12-04`
+> - **Baseline**: `0.15.6` · **Updated**: `2026-12-04`
 > - **Update when**: Adding/splitting crates or major modules, changing lock/ownership boundaries, storage schema, or execution/compaction/usage architecture.
 
 ## Table of Contents
@@ -137,8 +137,9 @@ delegation-tree aggregation:
   (schema v2, tracking per-session `last_activity_ms`, `scanned_records`,
   `delegated_by`, `delegation_root`, `member_name`, `messages`, and per-tool
   `by_tool` counts) plus a durable ephemeral ledger at
-  `<data-root>/usage/ephemeral.jsonl` recorded before `memory` children are
-  retired.
+  `<data-root>/usage/ephemeral.jsonl` recorded before memory retirement or explicit
+  Session deletion. Deleted records contribute only to unscoped usage; titles,
+  previews and delegation labels are omitted from retained deletion records.
 - Supports optional `root_session` and `session` filters so frontends can
   inspect individual delegated subagents (including reclaimed `memory` tasks)
   and combined root+descendant totals without scanning `<data-root>/sessions`.
