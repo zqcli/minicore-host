@@ -1,5 +1,9 @@
 # Internal Host execution
 
+> - **Purpose**: Internal model and tool execution boundaries.
+> - **Baseline**: `0.15.6` · **Updated**: `2026-12-04`
+> - **Update when**: Execution outcomes, model facts or owner handoff contracts change.
+
 This workspace library is derived from minicore-runtime 0.10.0 at
 [`3aa47629929906832dcb309afb7d242c1ae3e53f`](https://github.com/zqcli/minicore-runtime/tree/3aa47629929906832dcb309afb7d242c1ae3e53f).
 The source declares the same MIT OR Apache-2.0 license as this workspace.
@@ -22,10 +26,11 @@ serialized assistant formats are unchanged.
 
 `ModelError` keeps its adapter-sanitized readable cause in `diagnostic.message`.
 Optional `ModelUpstreamDetails` retains actual HTTP status, provider type/code and
-request ID without a raw response or recursive exception object. The driver
+request ID and Retry-After wait without a raw response or recursive exception object.
+The wait is a provider fact, not permission to retry or proof of non-delivery. The driver
 preserves those facts when normalizing an observed error to Started/Never, when
 waiting for a permitted retry, and when returning partial output. Debug reports
-only source status and text sizes; explicit serialization carries the safe facts.
+only source status, retry wait and text sizes; explicit serialization carries the safe facts.
 
 `ModelCallParams` carries the owner's optional execution deadline. The driver
 combines it with the configured model timeout once per logical request and gives
@@ -36,6 +41,9 @@ An absent execution deadline does not create an artificial Turn deadline.
 frozen execution snapshot. The Session registers and settles its interactions
 through `ToolBatchHost`. The batch returns ordered results and any stop reason;
 the concrete tool owners still confirm actual cleanup before the Session finishes.
+Ordinary tool failures remain correctable results. Internal faults and broken
+policy/input contracts stop the batch, preserving the failed call and cancelling
+unstarted calls; only a real policy/user refusal produces a denied result.
 
 `ToolSpec` shares immutable, checked declarations. A selected `ToolSet` freezes
 the exact declaration read from each implementation; checked factory binding

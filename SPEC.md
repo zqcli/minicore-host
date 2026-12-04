@@ -1,5 +1,5 @@
 > - **Purpose**: Normative backend, object-ownership, execution, and protocol specification (single source of truth for Host semantics).
-> - **Baseline**: `0.15.5` (design `v4.11.22`) · **Updated**: `2026-12-04`
+> - **Baseline**: `0.15.6` (design `v4.11.22`) · **Updated**: `2026-12-04`
 > - **Update when**: Changing any protocol schema, ownership boundary, Turn/delegation/tree rule, persistence semantics, or acceptance invariant. Keep operational config details in `docs/guide.md`.
 
 **设计基线：v4.11.22｜2026-12-03。** Host 管理自身与直属对象，其他 Host 的连接与调用归工具。对象按直接归属标识，会话内操作复用已有 Session 调用上下文；普通消息正文仅为 text。异步委派采用 DSH 模式：启动工具返回受理事实后结束，子 Session 独立执行，最终结果作为新消息通知原直接父方。主会话与委派子会话遵循统一的权威运行生命周期状态 `SessionStatus`（`idle`／`running`／`waiting_input`／`paused`／`compacting`／`blocked`／`closing`／`closed`）与正交的 `last_outcome`（`completed`／`failed`／`cancelled`）：每轮 Turn 结束后会话回到 `idle` 并保留完整上下文，随时可接受后续消息；仅显式关闭（`closed`）或内存 LRU 回收（`released`）后不可再投递。SessionController 通过可复用的 `InputLanes` 抽象分别持有独立的 User 队列（`next_step` / `next_turn`）与 Agent 队列（`agent_next_step` / `agent_next_turn`），由既有任务唯一驱动完整 Turn，并保持人工优先消费顺序；同 workspace 的内部 Runtime 提供模型调用和工具执行原语。`MessageSource::Agent` 由 Host 权威补齐 `member`、`agent_name`、`role`、`relation` 与 `message_kind`，Agent 来源的 `Input context` 额外附带 `mode` 与 `received_at`。`AgentSummary` 与 `SessionSummary` 暴露 `role`、`status`、`last_outcome` 与双通道排队计数。模型响应结束、Turn 结束和子执行结束分别表达。核心流程保留明确的状态、交接与竞争边界；辅助接口首版提供实际对接所需的基本功能。回执、事件、状态、读取、持久记录、执行交接、配置、错误与交互共用已有身份和类型定义，各自表达对应事实。
@@ -230,7 +230,7 @@ Agent owner 的运行查询以可空 `configuration_source: {key}` 表达文件�
 
 外部 `host.reload` 请求为 `{operation_id, expected_revision}`，重读已绑定目录，不携带 candidate 或任意文件路径；无绑定目录时明确拒绝。文件读取、候选准备在锁外完成；配置操作权、版本核对、已接受工作和退出屏障沿用现有规则。先完整校验文件、引用及资源，再比较 Host 需重启项；任一需重启项变化时，本次 Host 与 Agent 变更都不应用。
 
-可热更时，Host 自身配置字段按原规则整份提交，然后逐层更新声明 Agent。不引入跨所有 Agent 的原子事务或补偿回滚：运行期保存失败必须保留已完成事实，回执报告各 key 的创建、更新、未变化或失败，不再有解绑结果；新建 Agent 复用原 AgentCreateReceipt 的分阶段结果。全部完成返回 Applied，真实部分完成返回 PartiallyApplied，准备阶段失败及需重启仍使用原结果。收到部分结果后客户端只刷新实际状态，不自动重试。密钥发布导致调用连接断开时，已接受的后续 owner 工作仍继续。
+可热更时，Host 自身配置字段按原规则整份提交，然后逐层更新声明 Agent。不引入跨所有 Agent 的原子事务或补偿回滚：运行期保存失败必须保留已完成事实，回执报告各 key 的创建、更新、未变化或失败，不再有解绑结果；新建 Agent 复用原 AgentCreateReceipt 的分阶段结果。全部完成返回 Applied，真实部分完成返回 PartiallyApplied，准备阶段失败及需重启仍使用原结果。收到部分结果后客户端只刷新实际状态，不自动重试。密钥发布导致调用连接断开时，已接受的后续 owner 工作仍继续。 发布后的 Session 元数据写入失败必须保留待确认候选与原错误；既有重载失败出口报告实际已发布的 Host 修订，不假称回滚。
 
 Role 或 Agent 指令更新只改变相关 Agent 以后创建的 Session；已有 Session 显式更新，当前 Turn 保持原绑定。Host 的 `prompts` 更新通过 `/reload` 热生效，可供已有 Session 的后续 Turn 与后续压缩使用（当前 Turn 保持冻结绑定）。Role/Agent 的 `instructions` 省略使用空串，显式空串清空，`null` 拒绝；Session patch 省略保持已有值。每个 Turn 绑定并组装固定提示词前缀，同一 Turn 的后续 Step 复用该前缀，实时历史及新输入继续按请求组装。不逐步回读文件或 Agent 默认配置。初始化后的文件不自动监控，业务重载与 UI 设置保存相互独立。
 
@@ -1156,7 +1156,7 @@ Host 运行环境的装配代码登记可用工具模块，复用同一声明供
 
 `apply_patch` 与 `read`、`write`、`edit`、`bash` 一样登记为普通本地工具，采用明确的 `{ path, patch }` 参数，作用于一份已经存在的 UTF-8 文本文件。支持成熟的精确 unified diff 与单个 Codex Update File 补丁；Add、Delete、Move、多文件补丁、含糊匹配和不合法内容明确拒绝。本次补齐原有单文件能力，不增加多文件事务、隐式转换或外部 patch 子进程。
 
-本地工具的业务失败（路径不存在或越界、编辑无匹配或多处匹配、补丁不匹配、参数无效等）以 failed 结果返回，结构化正文不变，模型与各前端看到同一结果；参数解析失败给出缺失字段或类型约束等具体原因，未知字段只说明期望的字段名，不回显模型提供的名称或取值。read 省略 limit 时按 2000 行或目录项读取，并以 next_offset 明确剩余范围。bash 的完整字节输出仍进入工具记录与观察；交给模型的结果中，单个输出流超过 32 KiB 时保留首尾各 16 KiB，以 omitted_bytes 与可见标记说明省略量，避免一次输出耗尽上下文。超时的 bash 返回带部分输出与 timed_out 状态的 failed 结果；其他工具超时、崩溃或无效交互请求以写明原因的 failed 结果返回，不使用无原因的统一文本。
+本地工具的业务失败（路径不存在或越界、编辑无匹配或多处匹配、补丁不匹配、参数无效等）以 failed 结果返回，结构化正文不变，模型与各前端看到同一结果；参数解析失败给出缺失字段或类型约束等具体原因，未知字段只说明期望的字段名，不回显模型提供的名称或取值。read 省略 limit 时按 2000 行或目录项读取，并以 next_offset 明确剩余范围。bash 的完整字节输出仍进入工具记录与观察；交给模型的结果中，单个输出流超过 32 KiB 时保留首尾各 16 KiB，以 omitted_bytes 与可见标记说明省略量，避免一次输出耗尽上下文。超时的 bash 返回带部分输出与 timed_out 状态的 failed 结果；其他工具的预期超时仍以写明原因的 failed 结果返回；工具内部异常、panic 或无效交互契约则通过现有执行停止出口映射为 TURN_INTERNAL_UNEXPECTED，不再请求模型继续。当前调用保存真实失败结果，尚未执行的后续调用按取消结清。审批策略异常同样禁止执行并报告实际故障，不能伪装成用户或策略的明确拒绝。
 
 补丁在实际 Workspace 与工具调用归属下解析、检查路径并执行，复用现有文件变更锁、原子替换、权限与同步规则。保留原有换行与无末尾换行语义，不做模糊修复、不加入字节或匹配工作量配额。实际 worker 持有资源直到解析、文件工作、前后内容记录和清理完成，取消或截止点不使后台文件写入脱离所有者。执行策略按修改类工具处理，变更记录及结果报告真实效果，不把无法核实的结果报告为已应用，也不假称回滚。
 
@@ -2252,6 +2252,9 @@ type、code、message 必需；message 供阅读，不用于程序分支。回�
 | code | type | 使用范围 |
 | --- | --- | --- |
 | 1101 | HOST_STORAGE_UNAVAILABLE | Host 公共存储依赖不可用 |
+| 1801 | HOST_CLIENT_WAIT_TIMEOUT | 客户端等待回复超时，未取得完整操作确认 |
+| 1802 | HOST_CLIENT_CONNECTION_FAILED | 客户端实际连接失败或断开，不推断业务终态 |
+| 1803 | HOST_CLIENT_PROTOCOL_FAILED | 本地协议校验失败或收到实际 JSON-RPC 协议错误；实际 RPC 码另行保留 |
 | 2101 | AGENT_CONFIG_INVALID | 配置校验失败，原配置保持有效 |
 | 3101 | SESSION_LIFECYCLE_CLOSED | 对 closed Session 执行不允许的操作 |
 | 3301 | SESSION_HISTORY_WRITE_FAILED | 原历史记录写入或必要持久化同步确认失败，不据此推断原记录完全未写入 |
@@ -2260,14 +2263,17 @@ type、code、message 必需；message 供阅读，不用于程序分支。回�
 | 4202 | TURN_MODEL_UPSTREAM_OVERLOADED | 已识别的暂时过载 |
 | 4203 | TURN_MODEL_UPSTREAM_QUOTA_EXHAUSTED | 额度、余额或消费上限耗尽 |
 | 4204 | TURN_MODEL_UPSTREAM_AUTHENTICATION_FAILED | 上游认证失败 |
+| 4205 | TURN_MODEL_RESPONSE_REJECTED | 模型明确拒答或内容被过滤 |
+| 4206 | TURN_MODEL_OUTPUT_LIMIT | 模型输出达到限制而终止 |
 | 4210 | TURN_MODEL_STREAM_INTERRUPTED | 输出流未正常结束 |
+| 4211 | TURN_MODEL_REQUEST_FAILED | 模型请求、连接或等待失败，尚未取得上游回应 |
 | 4299 | TURN_MODEL_UPSTREAM_UNCLASSIFIED | 已确认来自上游，但未适配具体原因 |
 | 1999 | HOST_INTERNAL_UNEXPECTED | Host 所属操作的非预期内部异常 |
 | 2999 | AGENT_INTERNAL_UNEXPECTED | Agent 所属操作的非预期内部异常 |
 | 3999 | SESSION_INTERNAL_UNEXPECTED | Session 所属操作的非预期内部异常 |
 | 4999 | TURN_INTERNAL_UNEXPECTED | Turn 所属执行的非预期内部异常 |
 
-HTTP 状态码、JSON-RPC 标准错误码与这组业务码分别保留。第 10 章的本地 Result 与 JSON-RPC 映射使用同一业务结论；JSON-RPC 的顶层 result/error 互斥。核心操作正常返回时，RPC result 承载整份业务 Receipt，Receipt.result 是其中按 kind 定义的功能结果，不再额外包裹本地 Result；查询等方法仍返回各自已有数据。接受前明确拒绝沿用 Fault 错误出口；业务 Fault 放入 RPC error 的结构化 data 或该方法回执的失败步骤。accepted 加 start_error 属于正常业务回执，部分提交必须保留已完成步骤；收到顶层 error 不能推断没有副作用。调用等待超时由调用端使用统一等待超时错误分支，反馈“等待回复超时，尚未取得操作确认”；断线保留实际连接错误及未取得完整确认的事实。这些端侧错误复用现有调用错误出口与原调用关联，不伪造服务端 Receipt、业务 Fault 来源或执行终态，也不覆盖已经观察到的接受与执行事实。具体类型名和数字编码按既有错误定义统一登记，所有接入适配使用同一语义，无需新增回执类型。客户端未识别某个叶子类型时仍保留 message、code 和实际终态，不丢弃错误或默认重试。
+HTTP 状态码、JSON-RPC 标准错误码与这组业务码分别保留。第 10 章的本地 Result 与 JSON-RPC 映射使用同一业务结论；JSON-RPC 的顶层 result/error 互斥。核心操作正常返回时，RPC result 承载整份业务 Receipt，Receipt.result 是其中按 kind 定义的功能结果，不再额外包裹本地 Result；查询等方法仍返回各自已有数据。接受前明确拒绝沿用 Fault 错误出口；业务 Fault 放入 RPC error 的结构化 data 或该方法回执的失败步骤。accepted 加 start_error 属于正常业务回执，部分提交必须保留已完成步骤；收到顶层 error 不能推断没有副作用。调用等待超时由调用端使用统一等待超时错误分支，反馈“等待回复超时，尚未取得操作确认”；断线保留实际连接错误及未取得完整确认的事实。这些端侧错误复用现有调用错误出口与原调用关联，不伪造服务端 Receipt、业务 Fault 来源或执行终态，也不覆盖已经观察到的接受与执行事实。 `CallError` 的本端等待、连接和协议分支分别使用同一登记表的 1801、1802、1803，保留端侧来源，不转成 `Business` 分支；实际 JSON-RPC 协议错误保留独立的 `rpc_code`，本地校验或断线不猜测 RPC 码。独立 CLI 保留安全的原始 Fault 类型、数字码和原因，不替换为笼统启动失败。具体类型名和数字编码按既有错误定义统一登记，所有接入适配使用同一语义，无需新增回执类型。客户端未识别某个叶子类型时仍保留 message、code 和实际终态，不丢弃错误或默认重试。
 
 ## 分类与传播出口
 
@@ -2349,7 +2355,7 @@ Fault 表达原因，执行事件表达真实进度与终态。启动 ToolCall �
 
 公开 message/details 只包含按类型约定的安全信息和必要关联，不原样暴露 panic payload、请求对象、认证信息或整份上游响应体。模型提供方从已知 HTTP／SSE 错误结构提取上游 message，在构造 ModelError 前遮盖本次请求实际绑定的凭证；保留普通文字、Unicode 和换行，将其他控制字符变成可读转义。确实没有可用 message 时才使用本地原因摘要。顶层 error、response.failed、错误 envelope 及 response.incomplete 已取得的具体原因均通过同一模型错误出口处理，不以成功 HTTP 状态掩盖流内失败。
 
-ModelError 的 diagnostic.message、Fault.message 与历史 TurnFinished.reason 传递同一安全可读原因，不新增同义 provider_message。原生模型错误可带固定的 upstream 来源结构：http_status、provider_type、provider_code、request_id，字段均可省略且只填写实际取得并清理后的值。Host 在既有模型错误转换处映射到 UpstreamDetails；4201—4204、4210、4299 及包含模型原因的 3702 可使用该结构，其余类型保持登记的 details 约束。未知上游原因使用 4299，明确识别的过载才使用 4202，不根据 message 文本决定分类或重试。Runtime 交付状态归一化及序列化保留来源字段；压缩仍以 SESSION_COMPACTION_FAILED 表达所属操作，并保留模型原因及来源。
+ModelError 的 diagnostic.message、Fault.message 与历史 TurnFinished.reason 传递同一安全可读原因，不新增同义 provider_message。原生模型错误可带固定的 upstream 来源结构：http_status、provider_type、provider_code、request_id，字段均可省略且只填写实际取得并清理后的值。Host 在既有模型错误转换处映射到 UpstreamDetails；4201—4206、4210—4211、4299 及包含模型原因的 3702 可使用该结构，其余类型保持登记的 details 约束。未知上游原因使用 4299，明确识别的过载才使用 4202，不根据 message 文本决定分类或重试。Runtime 交付状态归一化及序列化保留来源字段；原生 ModelUpstreamDetails 还保留上游 Retry-After 的剩余等待量，供已许可的重试使用，不凭该字段授权重试或把未知交付改为未开始。压缩仍以 SESSION_COMPACTION_FAILED 表达所属操作，并保留模型原因及来源。
 
 现有历史格式继续保存完整可读 reason，重启后不从字符串重建结构化 Fault。TUI、同进程与 WSS 结果保留同一安全 message，客户端统一处理终端控制序列。失败详情可以折叠预览并展开、复制、导出全文；启动、配置重载、关闭及普通操作错误同样保留实际原因。预览限制作用于展示分配，不截断 Host 业务结果或历史。diagnostic_id 只关联同一故障，已产生后随传播保留；没有日志落盘或永久可查保证。日志继续只记录约定元数据，不因公开错误原文而放开正文记录；日志失败不覆盖业务 Fault，不延迟 Turn/Session 完成和 memory 回收。
 

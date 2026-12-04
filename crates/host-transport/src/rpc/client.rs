@@ -128,11 +128,9 @@ impl Pending {
             RpcResponse::Failure(failure) => {
                 let error = match failure.error.data {
                     Some(fault) => CallError::Business(fault),
-                    None => CallError::Protocol {
-                        message: format!(
-                            "JSON-RPC {}: {}",
-                            failure.error.code, failure.error.message
-                        ),
+                    None => CallError::RpcProtocol {
+                        message: failure.error.message,
+                        rpc_code: failure.error.code,
                     },
                 };
                 (failure.id, Err(error))

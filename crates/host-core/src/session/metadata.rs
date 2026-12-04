@@ -69,89 +69,86 @@ impl SessionController {
         self: &Arc<Self>,
         host_config: &crate::HostConfig,
         agent_defaults: &SessionDefaults,
-    ) {
-        if host_config.models.is_empty() {
-            return;
-        }
+    ) -> Result<(), Fault> {
         let Some(fallback) = host_config.resolve_fallback_model(Some(&agent_defaults.model)) else {
-            return;
+            return Ok(());
         };
-        let planned = {
-            let mut state = self.state.lock().expect("Session mutex poisoned");
-            if state.lifecycle != SessionLifecycle::Open
-                || state.deleting
-                || state.releasing
-                || state.released
-                || state.reclaimed
-                || state.record_work.is_some()
+        self.ensure_executor()?;
+        let saved =
             {
-                return;
-            }
-            if host_config
-                .models
-                .iter()
-                .any(|m| m.model == state.info.config.model)
-            {
-                return;
-            }
-            let next_reasoning = if let Some(default_reasoning) = fallback.default_reasoning {
-                default_reasoning
-            } else if fallback
-                .supported_reasoning
-                .contains(&state.info.config.reasoning)
-            {
-                state.info.config.reasoning
-            } else if fallback
-                .supported_reasoning
-                .contains(&agent_defaults.reasoning)
-            {
-                agent_defaults.reasoning
-            } else {
-                fallback.effective_default_reasoning()
-            };
-            let next_web_search = if host_config.model_supports_web_search(fallback) {
-                state.info.config.web_search
-            } else {
-                None
-            };
-            let Some(next_revision) = state.info.config_revision.checked_add(1) else {
-                return;
-            };
-            state.info.config.model = fallback.model.clone();
-            state.info.config.reasoning = next_reasoning;
-            state.info.config.web_search = next_web_search;
-            state.info.config_revision = next_revision;
-            if state
-                .block_reason
-                .as_ref()
-                .is_some_and(|fault| fault.kind() == Some(FaultKind::SessionResourceMissing))
-            {
-                state.block_reason = None;
-            }
-            let persistent =
-                if state.info.mode == StorageMode::Persistent && state.record_base.is_some() {
-                    let candidate = self.record(&state);
-                    Some((self.store_owned(), candidate))
+                let mut state = self.state.lock().expect("Session mutex poisoned");
+                if state.lifecycle != SessionLifecycle::Open
+                    || state.deleting
+                    || state.releasing
+                    || state.released
+                    || state.reclaimed
+                    || state.record_work.is_some()
+                {
+                    return Ok(());
+                }
+                if host_config
+                    .models
+                    .iter()
+                    .any(|m| m.model == state.info.config.model)
+                {
+                    return Ok(());
+                }
+                let next_reasoning = if let Some(default_reasoning) = fallback.default_reasoning {
+                    default_reasoning
+                } else if fallback
+                    .supported_reasoning
+                    .contains(&state.info.config.reasoning)
+                {
+                    state.info.config.reasoning
+                } else if fallback
+                    .supported_reasoning
+                    .contains(&agent_defaults.reasoning)
+                {
+                    agent_defaults.reasoning
+                } else {
+                    fallback.effective_default_reasoning()
+                };
+                let next_web_search = if host_config.model_supports_web_search(fallback) {
+                    state.info.config.web_search
                 } else {
                     None
                 };
-            self.publish(&mut state);
-            persistent
-        };
-        if let Some((Some(store), candidate)) = planned {
-            let saved = candidate.clone();
-            if disk(FaultKind::SessionHistoryWriteFailed, move || {
-                store.save(&saved)
-            })
-            .await
-            .is_ok()
-            {
-                let mut state = self.state.lock().expect("Session mutex poisoned");
-                if state.info.config_revision == candidate.data.config_revision {
-                    state.record_base = Some(candidate);
+                let next_revision = state.info.config_revision.checked_add(1).ok_or_else(|| {
+                    Fault::new(
+                        FaultKind::SessionInternalUnexpected,
+                        "configuration revision exhausted",
+                    )
+                })?;
+                let mut config = state.info.config.clone();
+                config.model = fallback.model.clone();
+                config.reasoning = next_reasoning;
+                config.web_search = next_web_search;
+                if state.info.mode == StorageMode::Persistent {
+                    let mut candidate = self.record(&state);
+                    candidate.data.effective_config = config;
+                    candidate.data.config_revision = next_revision;
+                    let (sender, receiver) = oneshot::channel();
+                    self.spawn_record_save(&mut state, candidate, sender, None);
+                    receiver
+                } else {
+                    state.info.config = config;
+                    state.info.config_revision = next_revision;
+                    if state.block_reason.as_ref().is_some_and(|fault| {
+                        fault.kind() == Some(FaultKind::SessionResourceMissing)
+                    }) {
+                        state.block_reason = None;
+                    }
+                    self.publish(&mut state);
+                    return Ok(());
                 }
-            }
-        }
+            };
+        saved.await.map_err(|_| {
+            Fault::new(
+                FaultKind::SessionInternalUnexpected,
+                "metadata owner ended without a result",
+            )
+        })??;
+        Ok(())
     }
     fn record(&self, state: &SessionState) -> SessionRecord {
         let mut record = state
@@ -738,6 +735,54 @@ mod activity_tests {
             text: "accepted while paused".into(),
             in_reply_to: None,
         }
+    }
+
+    #[tokio::test]
+    async fn missing_model_migration_retains_failed_save_and_commits_only_on_reconciliation() {
+        let (_dir, owner, store, connection) = fixture(false);
+        let original = store.load().unwrap();
+        let path = store.canonical_path().join("session.json");
+        let backup = path.with_extension("backup");
+        std::fs::rename(&path, &backup).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let model: ModelRef = "fixture/replacement".parse().unwrap();
+        let config = crate::HostConfig {
+            models: vec![minicore_host_config::ModelSettings {
+                model: model.clone(),
+                provider: "fixture".into(),
+                provider_model: "replacement".into(),
+                context_window: 128_000,
+                supported_reasoning: vec![ReasoningPreference::Auto],
+                default_reasoning: None,
+                supports_tools: true,
+                web_search: None,
+            }],
+            ..Default::default()
+        };
+        let fault = owner
+            .reconcile_missing_model_owned(&config, &SessionDefaults::default())
+            .await
+            .unwrap_err();
+        assert_eq!(fault.kind(), Some(FaultKind::SessionHistoryWriteFailed));
+        {
+            let state = owner.state.lock().unwrap();
+            assert_eq!(state.info.config, original.data.effective_config);
+            assert_eq!(
+                state.record_work.as_ref().unwrap().fault.as_ref(),
+                Some(&fault)
+            );
+        }
+
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&backup, &path).unwrap();
+        let result = owner.reconcile_record(&connection.caller()).await.unwrap();
+        assert_eq!(result.config.model, model);
+        let committed = store.load().unwrap();
+        assert_eq!(
+            committed.data.config_revision,
+            original.data.config_revision + 1
+        );
+        assert_eq!(committed.data.effective_config, result.config);
     }
 
     #[tokio::test]

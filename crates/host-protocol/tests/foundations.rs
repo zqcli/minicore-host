@@ -390,3 +390,52 @@ fn session_retry_override_is_no_longer_a_wire_setting() {
             .is_none()
     );
 }
+
+#[test]
+fn client_errors_have_registered_codes_without_becoming_business_failures() {
+    for (error, kind) in [
+        (
+            CallError::WaitTimeout {
+                wait_timeout_ms: 30_000,
+            },
+            FaultKind::HostClientWaitTimeout,
+        ),
+        (
+            CallError::Connection {
+                message: "connection reset".into(),
+            },
+            FaultKind::HostClientConnectionFailed,
+        ),
+        (
+            CallError::Protocol {
+                message: "invalid response framing".into(),
+            },
+            FaultKind::HostClientProtocolFailed,
+        ),
+        (
+            CallError::RpcProtocol {
+                rpc_code: -32602,
+                message: "Invalid params".into(),
+            },
+            FaultKind::HostClientProtocolFailed,
+        ),
+    ] {
+        assert_eq!(error.code(), kind.code());
+        assert_eq!(error.type_name(), kind.type_name());
+        assert!(error.to_string().contains(&kind.code().to_string()));
+        assert!(!matches!(error, CallError::Business(_)));
+    }
+    let error = CallError::RpcProtocol {
+        rpc_code: -32602,
+        message: "Invalid params".into(),
+    };
+    assert_eq!(error.rpc_code(), Some(-32602));
+    assert_eq!(error.message(), "Invalid params");
+    assert!(error.to_string().contains("JSON-RPC -32602"));
+    let fault = Fault::new(FaultKind::SessionHistoryLoadFailed, "actual read failure");
+    let error = CallError::Business(fault.clone());
+    assert_eq!(error.code(), fault.code());
+    assert_eq!(error.type_name(), fault.type_name());
+    assert_eq!(error.to_string(), fault.to_string());
+    assert_eq!(error.rpc_code(), None);
+}

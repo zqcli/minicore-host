@@ -11,7 +11,7 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use minicore_host_protocol::{AgentId, SessionId, SessionRef, TurnOutcome};
+use minicore_host_protocol::{AgentId, Fault, SessionId, SessionRef, TurnOutcome};
 use minicore_host_runtime::model::Usage;
 use minicore_host_runtime::tools::ToolResultOutcome;
 use serde::{Deserialize, Serialize};
@@ -75,6 +75,28 @@ pub struct UsageQueryRequest {
     /// Optional exact single-session filter (matches live, persistent, or reclaimed ephemeral).
     #[serde(default)]
     pub session: Option<SessionRef>,
+}
+
+impl UsageQueryRequest {
+    pub(crate) fn includes_session(
+        &self,
+        agent_id: &AgentId,
+        session_id: &SessionId,
+        delegated_by: Option<&SessionRef>,
+        delegation_root: Option<&SessionRef>,
+        is_delegated: bool,
+    ) -> bool {
+        if let Some(target) = &self.session {
+            return agent_id == &target.agent_id && session_id == &target.session_id;
+        }
+        if let Some(root) = &self.root_session {
+            let is_root = agent_id == &root.agent_id && session_id == &root.session_id;
+            return is_root
+                || (self.include_delegated
+                    && (delegation_root == Some(root) || delegated_by == Some(root)));
+        }
+        self.include_delegated || !is_delegated
+    }
 }
 
 impl Default for UsageQueryRequest {
@@ -441,6 +463,7 @@ struct UsageIndexFile {
 #[derive(Default)]
 pub(crate) struct UsageLedger {
     loaded: bool,
+    pub(crate) retention_fault: Option<Fault>,
     pub(crate) persistent: BTreeMap<String, StoredSessionUsage>,
     pub(crate) ephemeral: BTreeMap<String, StoredSessionUsage>,
 }
@@ -450,13 +473,13 @@ impl UsageLedger {
         format!("{agent_id}/{session_id}")
     }
 
-    pub(crate) fn ensure_loaded(&mut self, data_root: Option<&Path>) {
+    pub(crate) fn ensure_loaded(&mut self, data_root: Option<&Path>) -> std::io::Result<()> {
         if self.loaded {
-            return;
+            return Ok(());
         }
-        self.loaded = true;
         let Some(root) = data_root else {
-            return;
+            self.loaded = true;
+            return Ok(());
         };
         let dir = usage_dir(root);
         let index_path = dir.join("index.json");
@@ -466,15 +489,43 @@ impl UsageLedger {
         {
             self.persistent = parsed.sessions;
         }
-        let eph_path = dir.join("ephemeral.jsonl");
-        if let Ok(file) = fs::File::open(&eph_path) {
-            for line in BufReader::new(file).split(b'\n').map_while(Result::ok) {
-                if let Ok(entry) = serde_json::from_slice::<StoredSessionUsage>(&line) {
-                    let key = Self::session_key(&entry.agent_id, &entry.session_id);
-                    self.ephemeral.insert(key, entry);
+        let file = match fs::File::open(dir.join("ephemeral.jsonl")) {
+            Ok(file) => Some(file),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        let mut retained = BTreeMap::new();
+        if let Some(file) = file {
+            let mut reader = BufReader::new(file);
+            let mut line = Vec::new();
+            let mut number = 0;
+            while reader.read_until(b'\n', &mut line)? != 0 {
+                number += 1;
+                match serde_json::from_slice::<StoredSessionUsage>(&line) {
+                    Ok(entry) => {
+                        retained
+                            .insert(Self::session_key(&entry.agent_id, &entry.session_id), entry);
+                    }
+                    // Only an unframed final append can be incomplete. A bad
+                    // completed record is lost durable data, not an empty cache.
+                    Err(error) if !line.ends_with(b"\n") && error.is_eof() => break,
+                    Err(error) => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "invalid retained usage record at line {number}, column {} ({:?})",
+                                error.column(),
+                                error.classify()
+                            ),
+                        ));
+                    }
                 }
+                line.clear();
             }
         }
+        self.ephemeral = retained;
+        self.loaded = true;
+        Ok(())
     }
 
     pub(crate) fn save_index(&self, data_root: Option<&Path>) {
@@ -507,7 +558,7 @@ impl UsageLedger {
         data_root: Option<&Path>,
         entry: StoredSessionUsage,
     ) -> std::io::Result<()> {
-        self.ensure_loaded(data_root);
+        self.ensure_loaded(data_root)?;
         let key = Self::session_key(&entry.agent_id, &entry.session_id);
         if self
             .ephemeral
@@ -524,27 +575,25 @@ impl UsageLedger {
             let mut file = OpenOptions::new()
                 .create(true)
                 .read(true)
-                .append(true)
+                .write(true)
+                .truncate(false)
                 .open(dir.join("ephemeral.jsonl"))?;
-            if file.metadata()?.len() != 0 {
-                let mut last = [0];
-                file.seek(SeekFrom::End(-1))?;
-                file.read_exact(&mut last)?;
-                if last[0] != b'\n' {
-                    // Separate a torn append from the new record.
-                    file.write_all(b"\n")?;
-                }
-            }
+            repair_unfinished_usage_append(&mut file)?;
+            file.seek(SeekFrom::End(0))?;
             file.write_all(&line)?;
             file.sync_all()
         });
-        // Automatic memory retirement keeps its existing best-effort behavior.
-        // Explicit deletion may not discard the only history if this write failed.
         if entry.deleted {
+            // Never discard the only full history after a failed retained write.
             saved?;
+            self.ephemeral.insert(key, entry);
+            Ok(())
+        } else {
+            // Memory retirement still releases execution resources. Its caller
+            // retains the write Fault instead of claiming durable success.
+            self.ephemeral.insert(key, entry);
+            saved
         }
-        self.ephemeral.insert(key, entry);
-        Ok(())
     }
 
     pub(crate) fn query(&self, request: &UsageQueryRequest, now_ms: i64) -> UsageQueryResult {
@@ -563,6 +612,50 @@ impl UsageLedger {
             (!entry.deleted || !self.persistent.contains_key(key)).then_some(entry)
         }));
         aggregate_usage(&all_sessions, request, now_ms)
+    }
+}
+
+/// Preserve complete records; remove only the final unframed invalid append.
+fn repair_unfinished_usage_append(file: &mut fs::File) -> std::io::Result<()> {
+    let len = file.metadata()?.len();
+    if len == 0 {
+        return Ok(());
+    }
+    file.seek(SeekFrom::End(-1))?;
+    let mut last = [0];
+    file.read_exact(&mut last)?;
+    if last[0] == b'\n' {
+        return Ok(());
+    }
+    let mut end = len;
+    let mut buffer = [0; 4096];
+    let start = loop {
+        let begin = end.saturating_sub(buffer.len() as u64);
+        let count = (end - begin) as usize;
+        file.seek(SeekFrom::Start(begin))?;
+        file.read_exact(&mut buffer[..count])?;
+        if let Some(index) = buffer[..count].iter().rposition(|byte| *byte == b'\n') {
+            break begin + index as u64 + 1;
+        }
+        if begin == 0 {
+            break 0;
+        }
+        end = begin;
+    };
+    file.seek(SeekFrom::Start(start))?;
+    let mut tail = Vec::new();
+    file.read_to_end(&mut tail)?;
+    match serde_json::from_slice::<StoredSessionUsage>(&tail) {
+        Ok(_) => file.write_all(b"\n"),
+        Err(error) if error.is_eof() => file.set_len(start),
+        Err(error) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "invalid retained usage tail at column {} ({:?})",
+                error.column(),
+                error.classify()
+            ),
+        )),
     }
 }
 
@@ -736,22 +829,13 @@ pub(crate) fn aggregate_usage(
         if s.deleted && (request.session.is_some() || request.root_session.is_some()) {
             continue;
         }
-        if let Some(target) = &request.session {
-            if s.agent_id != target.agent_id || s.session_id != target.session_id {
-                continue;
-            }
-        } else if let Some(root) = &request.root_session {
-            let is_root = s.agent_id == root.agent_id && s.session_id == root.session_id;
-            let belongs = is_root
-                || s.delegation_root.as_ref() == Some(root)
-                || s.delegated_by.as_ref() == Some(root);
-            if !belongs {
-                continue;
-            }
-            if !request.include_delegated && !is_root {
-                continue;
-            }
-        } else if !request.include_delegated && s.is_delegated {
+        if !request.includes_session(
+            &s.agent_id,
+            &s.session_id,
+            s.delegated_by.as_ref(),
+            s.delegation_root.as_ref(),
+            s.is_delegated,
+        ) {
             continue;
         }
         let s_key = UsageLedger::session_key(&s.agent_id, &s.session_id);
@@ -1171,6 +1255,54 @@ fn _usage_type_anchor(_: Usage) {}
 mod tests {
     use super::*;
 
+    fn retained_entry() -> StoredSessionUsage {
+        StoredSessionUsage::new(
+            AgentId::new().unwrap(),
+            SessionId::new().unwrap(),
+            None,
+            None,
+            "test/model".into(),
+            false,
+            true,
+            0,
+        )
+    }
+
+    #[test]
+    fn retained_write_failure_is_returned_without_claiming_durable_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ledger = UsageLedger::default();
+        ledger.ensure_loaded(Some(dir.path())).unwrap();
+        std::fs::create_dir_all(dir.path().join("usage/ephemeral.jsonl")).unwrap();
+        for deleted in [false, true] {
+            let mut entry = retained_entry();
+            entry.deleted = deleted;
+            let key = UsageLedger::session_key(&entry.agent_id, &entry.session_id);
+            assert!(ledger.record_retained(Some(dir.path()), entry).is_err());
+            assert_eq!(ledger.ephemeral.contains_key(&key), !deleted);
+        }
+    }
+
+    #[test]
+    fn retained_load_reports_io_failure_and_preserves_valid_unframed_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usage/ephemeral.jsonl");
+        std::fs::create_dir_all(&path).unwrap();
+        let mut ledger = UsageLedger::default();
+        assert!(ledger.ensure_loaded(Some(dir.path())).is_err());
+        assert!(!ledger.loaded);
+        std::fs::remove_dir(&path).unwrap();
+        let entry = retained_entry();
+        std::fs::write(&path, serde_json::to_vec(&entry).unwrap()).unwrap();
+        ledger.ensure_loaded(Some(dir.path())).unwrap();
+        ledger
+            .record_retained(Some(dir.path()), retained_entry())
+            .unwrap();
+        let mut reopened = UsageLedger::default();
+        reopened.ensure_loaded(Some(dir.path())).unwrap();
+        assert_eq!(reopened.ephemeral.len(), 2);
+    }
+
     #[test]
     fn civil_from_days_matches_known_dates() {
         assert_eq!(civil_from_days(0), (1970, 1, 1));
@@ -1264,7 +1396,7 @@ mod tests {
 
         // Reload cleanly from disk in a fresh ledger.
         let mut reloaded = UsageLedger::default();
-        reloaded.ensure_loaded(Some(dir.path()));
+        reloaded.ensure_loaded(Some(dir.path())).unwrap();
         let all = reloaded.query(
             &UsageQueryRequest {
                 include_delegated: true,

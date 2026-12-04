@@ -33,6 +33,7 @@ pub(super) fn upstream_rejection() -> minicore_host_runtime::model::ModelError {
         .with_upstream(ModelUpstreamDetails {
             http_status: Some(503), provider_type: Some("future_type".into()),
             provider_code: Some("future_code".into()), request_id: Some("req_original".into()),
+        ..Default::default()
         })
 }
 impl Model for FixtureModel {

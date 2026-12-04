@@ -6,10 +6,10 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    ApprovalDecision, ApprovalRequest, EnabledTool, ToolContext, ToolDecision,
+    ApprovalDecision, ApprovalRequest, EnabledTool, ToolContext, ToolDecision, ToolError,
     ToolExecutionOutcome, ToolInputRequest, ToolInvocation, ToolName, ToolOutput, ToolPolicy,
-    ToolPolicyRequest, ToolProgress, ToolProgressEmitter, ToolProgressSink, ToolResultOutcome,
-    ToolSpec,
+    ToolPolicyError, ToolPolicyRequest, ToolProgress, ToolProgressEmitter, ToolProgressSink,
+    ToolResultOutcome, ToolSpec,
 };
 use crate::error::{DiagnosticCategory, DiagnosticCode, DiagnosticSummary};
 use crate::execution::ExecutionConfig;
@@ -136,7 +136,31 @@ pub async fn run_tool_batch(
                 results.push(result);
             }
             ToolStep::End(stop) => {
-                results.extend(calls[index..].iter().map(|call| {
+                let (outcome, reason) = match &stop {
+                    ToolBatchStop::Cancelled | ToolBatchStop::Deadline => {
+                        (ToolResultOutcome::Cancelled, "tool batch interrupted")
+                    }
+                    ToolBatchStop::Policy(diagnostic)
+                    | ToolBatchStop::Interaction(diagnostic)
+                    | ToolBatchStop::Internal(diagnostic) => {
+                        (ToolResultOutcome::Failed, diagnostic.message().as_str())
+                    }
+                };
+                let result = terminal_tool_result(
+                    ctx.context.loop_id,
+                    ctx.context.request_index,
+                    call.tool_call_id(),
+                    call.name(),
+                    outcome,
+                    reason,
+                );
+                ctx.observe(ToolBatchEvent::Finished {
+                    call_id: call.tool_call_id().clone(),
+                    outcome,
+                    output_bytes: result.output.content().byte_len(),
+                });
+                results.push(result);
+                results.extend(calls[index + 1..].iter().map(|call| {
                     terminal_tool_result(
                         ctx.context.loop_id,
                         ctx.context.request_index,
@@ -159,21 +183,27 @@ pub async fn run_tool_batch(
     }
 }
 
-fn internal_failure() -> ToolBatchStop {
-    ToolBatchStop::Internal(DiagnosticSummary::static_text(
-        DiagnosticCode::Internal,
-        DiagnosticCategory::Internal,
-        "tool execution failed internally",
-        false,
-    ))
+fn internal_failure(message: impl AsRef<str>) -> ToolBatchStop {
+    ToolBatchStop::Internal(
+        DiagnosticSummary::new(
+            DiagnosticCode::Internal,
+            DiagnosticCategory::Internal,
+            Text::new(message.as_ref()),
+            false,
+        )
+        .expect("internal failure has safe diagnostic text"),
+    )
 }
-fn policy_failure() -> ToolBatchStop {
-    ToolBatchStop::Policy(DiagnosticSummary::static_text(
-        DiagnosticCode::PolicyFailed,
-        DiagnosticCategory::Policy,
-        "tool policy returned an invalid decision",
-        false,
-    ))
+fn policy_failure(message: impl AsRef<str>) -> ToolBatchStop {
+    ToolBatchStop::Policy(
+        DiagnosticSummary::new(
+            DiagnosticCode::PolicyFailed,
+            DiagnosticCategory::Policy,
+            Text::new(message.as_ref()),
+            false,
+        )
+        .expect("policy failure has safe diagnostic text"),
+    )
 }
 fn interaction_failure() -> ToolBatchStop {
     ToolBatchStop::Interaction(DiagnosticSummary::static_text(
@@ -186,8 +216,8 @@ fn interaction_failure() -> ToolBatchStop {
 
 /// Executes one tool call: policy decision, optional interaction, and the
 /// tool port itself. Ordinary tool failures become `Failed` results so the
-/// model can continue; only cancelled/deadline/broken interactions end the
-/// batch.
+/// model can continue. Cancellation, deadlines and internal execution or
+/// policy faults stop the batch without executing its remaining calls.
 async fn run_tool_call(
     ctx: &Batch,
     request_index: u32,
@@ -232,15 +262,13 @@ async fn run_tool_call(
             ));
         }
         PolicyStep::RequireApproval(request) => Some(request),
-        PolicyStep::Cancelled => return ToolStep::End(ToolBatchStop::Cancelled),
-        PolicyStep::TurnDeadline => return ToolStep::End(ToolBatchStop::Deadline),
-        PolicyStep::Invalid => return ToolStep::End(policy_failure()),
+        PolicyStep::End(stop) => return ToolStep::End(stop),
     };
 
     if let Some(request) = decision {
         let interaction_id = match InteractionId::new() {
             Ok(id) => id,
-            Err(_) => return ToolStep::End(internal_failure()),
+            Err(_) => return ToolStep::End(internal_failure("tool execution failed internally")),
         };
         let (reply, receiver) = oneshot::channel();
         let answer = match wait_interaction(
@@ -266,7 +294,7 @@ async fn run_tool_call(
                     None,
                 ));
             }
-            _ => return ToolStep::End(internal_failure()),
+            _ => return ToolStep::End(internal_failure("tool execution failed internally")),
         }
     }
 
@@ -295,7 +323,9 @@ async fn run_tool_call(
         ToolPort::RequestInput(request) => {
             let interaction_id = match InteractionId::new() {
                 Ok(id) => id,
-                Err(_) => return ToolStep::End(internal_failure()),
+                Err(_) => {
+                    return ToolStep::End(internal_failure("tool execution failed internally"));
+                }
             };
             let (reply, receiver) = oneshot::channel();
             let answer = match wait_interaction(
@@ -321,7 +351,7 @@ async fn run_tool_call(
                         content,
                     ))
                 }
-                _ => ToolStep::End(internal_failure()),
+                _ => ToolStep::End(internal_failure("tool execution failed internally")),
             }
         }
         ToolPort::Failed(reason) => ToolStep::Result(terminal_tool_result(
@@ -341,9 +371,7 @@ enum PolicyStep {
     InvalidInvocation(Text),
     Denied(Option<Text>),
     RequireApproval(ApprovalRequest),
-    Cancelled,
-    TurnDeadline,
-    Invalid,
+    End(ToolBatchStop),
 }
 
 async fn decide_policy(
@@ -375,8 +403,8 @@ async fn decide_policy(
     .await;
     match outcome {
         PortCallOutcome::Returned(Ok(decision)) => {
-            if decision.validate().is_err() {
-                return PolicyStep::Invalid;
+            if let Err(error) = decision.validate() {
+                return PolicyStep::End(policy_failure(error.to_string()));
             }
             match decision {
                 ToolDecision::Allow => PolicyStep::Allow,
@@ -385,14 +413,23 @@ async fn decide_policy(
                 ToolDecision::RequireApproval { request } => PolicyStep::RequireApproval(request),
             }
         }
-        PortCallOutcome::Cancelled => PolicyStep::Cancelled,
-        PortCallOutcome::DeadlineExceeded(DeadlineSource::Turn) => PolicyStep::TurnDeadline,
-        // Fail-closed: an unavailable or panicking policy denies the call
-        // rather than stopping the Turn.
-        PortCallOutcome::Returned(Err(_))
-        | PortCallOutcome::DeadlineExceeded(DeadlineSource::Port)
-        | PortCallOutcome::InvalidDeadline(_)
-        | PortCallOutcome::Panicked => PolicyStep::Denied(None),
+        PortCallOutcome::Cancelled | PortCallOutcome::Returned(Err(ToolPolicyError::Cancelled)) => {
+            PolicyStep::End(ToolBatchStop::Cancelled)
+        }
+        PortCallOutcome::DeadlineExceeded(DeadlineSource::Turn) => {
+            PolicyStep::End(ToolBatchStop::Deadline)
+        }
+        // Fail closed without misrepresenting an unavailable policy as a refusal.
+        PortCallOutcome::Returned(Err(error)) => PolicyStep::End(policy_failure(error.to_string())),
+        PortCallOutcome::DeadlineExceeded(DeadlineSource::Port) => {
+            PolicyStep::End(policy_failure("tool policy evaluation timed out"))
+        }
+        PortCallOutcome::InvalidDeadline(_) => {
+            PolicyStep::End(policy_failure("tool policy deadline is invalid"))
+        }
+        PortCallOutcome::Panicked => {
+            PolicyStep::End(policy_failure("tool policy evaluation panicked"))
+        }
     }
 }
 
@@ -441,19 +478,29 @@ async fn run_tool_port(
             ToolPort::RequestInput(request)
         }
         PortCallOutcome::Returned(Ok(ToolExecutionOutcome::RequestInput(_))) => {
-            ToolPort::Failed("tool failed: it requested invalid user input".into())
+            ToolPort::End(internal_failure("tool requested invalid user input"))
         }
         PortCallOutcome::Cancelled => ToolPort::End(ToolBatchStop::Cancelled),
         PortCallOutcome::DeadlineExceeded(DeadlineSource::Turn) => {
             ToolPort::End(ToolBatchStop::Deadline)
         }
-        PortCallOutcome::Returned(Err(error)) => ToolPort::Failed(format!("tool failed: {error}")),
+        PortCallOutcome::Returned(Err(ToolError::Cancelled)) => {
+            ToolPort::End(ToolBatchStop::Cancelled)
+        }
+        PortCallOutcome::Returned(Err(error @ (ToolError::Internal | ToolError::Panicked))) => {
+            ToolPort::End(internal_failure(error.to_string()))
+        }
+        PortCallOutcome::Returned(Err(
+            error @ (ToolError::Failed | ToolError::TimedOut | ToolError::InvalidInvocation),
+        )) => ToolPort::Failed(format!("tool failed: {error}")),
         PortCallOutcome::DeadlineExceeded(DeadlineSource::Port) => ToolPort::Failed(format!(
             "tool failed: no result within the {}s tool timeout",
             ctx.context.tool_timeout.as_secs()
         )),
-        PortCallOutcome::Panicked => ToolPort::Failed("tool failed: the tool panicked".into()),
-        PortCallOutcome::InvalidDeadline(_) => ToolPort::End(internal_failure()),
+        PortCallOutcome::Panicked => ToolPort::End(internal_failure("tool operation panicked")),
+        PortCallOutcome::InvalidDeadline(_) => {
+            ToolPort::End(internal_failure("tool deadline is invalid"))
+        }
     }
 }
 

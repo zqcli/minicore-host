@@ -695,6 +695,66 @@ async fn real_agent_save_failure_reports_partial_host_and_sibling_commits() {
 }
 
 #[tokio::test]
+async fn reload_reports_session_model_save_failure_at_the_published_host_revision() {
+    let fixture = Fixture::new();
+    fixture.agent("main.json", "main", "Main", "instructions");
+    let host = fixture.open().await;
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+    let session = default_session(&host, &caller, &target(&host, &caller, "main"));
+    let path = fixture.config.join("host.json");
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    config["providers"] = json!({"fixture": {
+        "baseurl": "https://example.invalid/v1", "api": "responses", "api_key": "$TEST_KEY"
+    }});
+    config["models"] = json!([{
+        "name": "fixture/fallback", "provider": "fixture", "model": "fallback",
+        "context_window": 128000, "reasoning": ["auto"], "supports_tools": true
+    }]);
+    std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+    let record = fixture
+        .data
+        .join("sessions")
+        .join(session.session_id.as_str())
+        .join("session.json");
+    let backup = record.with_extension("backup");
+    std::fs::rename(&record, &backup).unwrap();
+    std::fs::create_dir(&record).unwrap();
+
+    let HostReloadResult::Failed {
+        config_revision,
+        error,
+    } = reload(&host, &caller).await
+    else {
+        panic!("expected the actual Session save fault");
+    };
+    assert_eq!(config_revision, 1);
+    assert_eq!(error.kind(), Some(FaultKind::SessionHistoryWriteFailed));
+    assert_eq!(
+        host.config_get(&caller).unwrap().config_revision,
+        config_revision
+    );
+    assert_eq!(
+        host.session_info(&caller, &session)
+            .unwrap()
+            .config
+            .model
+            .as_str(),
+        "test/model"
+    );
+
+    std::fs::remove_dir(&record).unwrap();
+    std::fs::rename(&backup, &record).unwrap();
+    let repaired = host
+        .reconcile_session_record(&caller, &session)
+        .await
+        .unwrap();
+    assert_eq!(repaired.config.model.as_str(), "fixture/fallback");
+    stop(&host, &caller).await;
+}
+
+#[tokio::test]
 async fn key_rotation_does_not_cancel_new_configured_agent_creation() {
     let fixture = Fixture::new();
     fixture.host(&HostConfig {

@@ -131,6 +131,9 @@ impl ResponseContext {
     fn details(&self, value: Option<&Value>) -> ModelUpstreamDetails {
         ModelUpstreamDetails {
             http_status: Some(self.status),
+            retry_after: self
+                .retry_at
+                .and_then(|at| at.checked_duration_since(Instant::now())),
             provider_type: self.field(value, "type"),
             provider_code: self.field(value, "code"),
             request_id: self

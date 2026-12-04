@@ -11,8 +11,8 @@ use minicore_host_runtime::tools::{
     ApprovalDecision, ApprovalRequest, ApprovalRisk, Tool, ToolBatchContext, ToolBatchEvent,
     ToolBatchHost, ToolBatchReport, ToolBatchStop, ToolContext, ToolDecision, ToolError,
     ToolExecutionOutcome, ToolFuture, ToolInputAnswer, ToolInputAnswerKind, ToolInputRequest,
-    ToolInvocation, ToolOutput, ToolPolicy, ToolPolicyFuture, ToolPolicyRequest, ToolResultOutcome,
-    ToolSet, ToolSpec, run_tool_batch,
+    ToolInvocation, ToolOutput, ToolPolicy, ToolPolicyError, ToolPolicyFuture, ToolPolicyRequest,
+    ToolResultOutcome, ToolSet, ToolSpec, run_tool_batch,
 };
 use minicore_host_runtime::{
     ExecutionConfig, InteractionAnswer, InteractionId, LoopId, PendingInteraction,
@@ -37,6 +37,9 @@ enum Action {
     FailedWithOutput,
     Hold,
     Input,
+    Error(ToolError),
+    Panic,
+    InvalidInput,
 }
 struct TestTool {
     spec: ToolSpec,
@@ -88,6 +91,13 @@ impl Tool for TestTool {
                     ToolOutput::new("missing required field `target`").unwrap(),
                 )),
                 Action::Hold => std::future::pending().await,
+                Action::Error(error) => Err(error),
+                Action::Panic => panic!("scripted tool panic"),
+                Action::InvalidInput => Ok(ToolExecutionOutcome::RequestInput(ToolInputRequest {
+                    prompt: minicore_host_runtime::Text::new("invalid choices"),
+                    choices: vec![],
+                    answer_kind: ToolInputAnswerKind::SingleChoice,
+                })),
                 Action::Input => Ok(ToolExecutionOutcome::RequestInput(
                     ToolInputRequest::new("enter text", vec![], ToolInputAnswerKind::Text).unwrap(),
                 )),
@@ -436,4 +446,99 @@ async fn accepted_answer_is_retained_when_cancellation_wins_before_tool_executio
     assert_eq!(owner.accepted.lock().unwrap().len(), 1);
     assert_eq!(owner.finished.lock().unwrap().len(), 1);
     assert!(tool.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn internal_tool_failures_stop_the_batch_and_preserve_failed_call_facts() {
+    for (action, reason) in [
+        (
+            Action::Error(ToolError::Internal),
+            "tool operation failed internally",
+        ),
+        (
+            Action::Error(ToolError::Panicked),
+            "tool operation panicked",
+        ),
+        (Action::Panic, "tool operation panicked"),
+        (Action::InvalidInput, "tool requested invalid user input"),
+    ] {
+        let tool = TestTool::new(vec![action, Action::Success]);
+        let owner = Arc::new(TestOwner::default());
+        let report = run(
+            config(tool.clone(), None),
+            calls(2),
+            context(CancellationToken::new()),
+            owner.clone(),
+        )
+        .await;
+        let Some(ToolBatchStop::Internal(diagnostic)) = report.stop else {
+            panic!("internal failure must stop the batch");
+        };
+        assert_eq!(diagnostic.message().as_str(), reason);
+        assert_eq!(*tool.calls.lock().unwrap(), ["call_0"]);
+        assert_eq!(report.results[0].outcome, ToolResultOutcome::Failed);
+        assert_eq!(report.results[0].output.content().as_str(), reason);
+        assert_eq!(report.results[1].outcome, ToolResultOutcome::Cancelled);
+        assert!(matches!(
+            owner.events.lock().unwrap().last(),
+            Some(ToolBatchEvent::Finished {
+                outcome: ToolResultOutcome::Failed,
+                ..
+            })
+        ));
+    }
+}
+
+enum BrokenPolicy {
+    Error(ToolPolicyError),
+    Panic,
+    Hold,
+}
+impl ToolPolicy for BrokenPolicy {
+    fn decide<'a>(&'a self, _: ToolPolicyRequest<'a>) -> ToolPolicyFuture<'a> {
+        Box::pin(async move {
+            match self {
+                Self::Error(error) => Err(*error),
+                Self::Panic => panic!("scripted policy panic"),
+                Self::Hold => std::future::pending().await,
+            }
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn policy_failures_are_not_refusals_and_never_execute_tools() {
+    for (policy, reason) in [
+        (
+            BrokenPolicy::Error(ToolPolicyError::Failed),
+            "tool policy evaluation failed",
+        ),
+        (
+            BrokenPolicy::Error(ToolPolicyError::InvalidDecision),
+            "tool policy returned an invalid decision",
+        ),
+        (
+            BrokenPolicy::Error(ToolPolicyError::Internal),
+            "tool policy evaluation failed internally",
+        ),
+        (BrokenPolicy::Panic, "tool policy evaluation panicked"),
+        (BrokenPolicy::Hold, "tool policy evaluation timed out"),
+    ] {
+        let tool = TestTool::new(vec![]);
+        let report = run(
+            config(tool.clone(), Some(Arc::new(policy))),
+            calls(2),
+            context(CancellationToken::new()),
+            Arc::new(TestOwner::default()),
+        )
+        .await;
+        let Some(ToolBatchStop::Policy(diagnostic)) = report.stop else {
+            panic!("policy failure must stop the batch");
+        };
+        assert_eq!(diagnostic.message().as_str(), reason);
+        assert!(tool.calls.lock().unwrap().is_empty());
+        assert_eq!(report.results[0].outcome, ToolResultOutcome::Failed);
+        assert_eq!(report.results[0].output.content().as_str(), reason);
+        assert_eq!(report.results[1].outcome, ToolResultOutcome::Cancelled);
+    }
 }

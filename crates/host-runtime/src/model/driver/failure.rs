@@ -83,7 +83,10 @@ impl RetryPolicySnapshot {
                     matches!(details.http_status, Some(408 | 500 | 502 | 503 | 504 | 529))
                 }) =>
             {
-                None
+                failure
+                    .error
+                    .upstream()
+                    .and_then(|source| source.retry_after)
             }
             _ => return None,
         };

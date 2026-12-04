@@ -353,7 +353,32 @@ fn json_files(directory: &Path) -> Result<Vec<PathBuf>, Fault> {
 fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T, Fault> {
     let text = std::fs::read_to_string(path)
         .map_err(|error| file_error(path, "read configuration", error))?;
-    serde_json::from_str(&text).map_err(|error| file_error(path, "parse JSON configuration", error))
+    serde_json::from_str(&text).map_err(|error| {
+        // Serde's Display can include the supplied scalar (including a secret
+        // put in the wrong field). Keep the useful location without echoing it.
+        let reason = match error.classify() {
+            serde_json::error::Category::Io => "JSON read failed",
+            serde_json::error::Category::Syntax => "invalid JSON syntax",
+            serde_json::error::Category::Data
+                if error.to_string().starts_with("unknown field ") =>
+            {
+                "unknown configuration field"
+            }
+            serde_json::error::Category::Data => {
+                "value or field does not match the configuration schema"
+            }
+            serde_json::error::Category::Eof => "unexpected end of JSON",
+        };
+        file_error(
+            path,
+            "parse JSON configuration",
+            format_args!(
+                "{reason} at line {} column {}",
+                error.line(),
+                error.column()
+            ),
+        )
+    })
 }
 
 pub(crate) fn file_error(path: &Path, action: &str, error: impl std::fmt::Display) -> Fault {

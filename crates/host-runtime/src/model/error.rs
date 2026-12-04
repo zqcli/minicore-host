@@ -137,6 +137,9 @@ pub struct ModelUpstreamDetails {
     pub provider_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
+    /// Remaining provider-requested wait, independent of retry authorization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after: Option<Duration>,
 }
 
 impl fmt::Debug for ModelUpstreamDetails {
@@ -144,6 +147,7 @@ impl fmt::Debug for ModelUpstreamDetails {
         formatter
             .debug_struct("ModelUpstreamDetails")
             .field("http_status", &self.http_status)
+            .field("retry_after", &self.retry_after)
             .field(
                 "provider_type_bytes",
                 &self.provider_type.as_ref().map(String::len),

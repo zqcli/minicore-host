@@ -23,9 +23,12 @@ fn upstream_error_facts_round_trip_without_entering_debug_text() {
         provider_type: Some("future_provider_type".into()),
         provider_code: Some("future_provider_code".into()),
         request_id: Some("actual_provider_request".into()),
+        retry_after: Some(Duration::from_secs(60)),
     });
     let wire = serde_json::to_value(&error).unwrap();
     assert_eq!(wire["upstream"]["http_status"], 503);
+    assert_eq!(wire["upstream"]["retry_after"]["secs"], 60);
+    assert_eq!(error.retry_hint(), &RetryHint::Never);
     assert_eq!(
         serde_json::from_value::<ModelError>(wire.clone()).unwrap(),
         error

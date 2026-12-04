@@ -130,7 +130,7 @@ pub const TRANSPORT_FAILED: EventSpec = event(
     Level::ERROR,
     "transport.failed",
     "Process transport failed",
-    &["transport"],
+    &["transport", "error_type", "error_code"],
 );
 pub const SHUTDOWN_BLOCKED: EventSpec = event(
     Level::ERROR,

@@ -278,8 +278,26 @@ async fn cancellation_after_binding_before_model_keeps_each_input_once_without_m
 }
 
 #[tokio::test]
-async fn invalid_no_tool_finish_preserves_upstream_fault_and_actual_output() {
-    for reason in [ModelFinishReason::Unknown, ModelFinishReason::ToolCalls] {
+async fn failed_model_finishes_preserve_their_classification_and_actual_output() {
+    for (reason, kind) in [
+        (
+            ModelFinishReason::Unknown,
+            FaultKind::TurnModelUpstreamUnclassified,
+        ),
+        (
+            ModelFinishReason::ToolCalls,
+            FaultKind::TurnModelUpstreamUnclassified,
+        ),
+        (ModelFinishReason::Length, FaultKind::TurnModelOutputLimit),
+        (
+            ModelFinishReason::Refused,
+            FaultKind::TurnModelResponseRejected,
+        ),
+        (
+            ModelFinishReason::ContentFiltered,
+            FaultKind::TurnModelResponseRejected,
+        ),
+    ] {
         let fixture = setup(
             Arc::new(Resources {
                 model: model(vec![vec![
@@ -295,11 +313,8 @@ async fn invalid_no_tool_finish_preserves_upstream_fault_and_actual_output() {
         let state = fixture.session.state.lock().unwrap();
         let result = state.completed.values().next().unwrap();
         assert_eq!(result.info.outcome, Some(TurnOutcome::Failed));
-        assert_eq!(
-            result.info.fault.as_ref().unwrap().kind(),
-            Some(FaultKind::TurnModelUpstreamUnclassified)
-        );
-        if reason == ModelFinishReason::Unknown {
+        assert_eq!(result.info.fault.as_ref().unwrap().kind(), Some(kind));
+        if reason != ModelFinishReason::ToolCalls {
             assert!(
                 matches!(&result.history[..], [HistoryItem::User(_), HistoryItem::Assistant(value)] if value.finish_reason == reason)
             );
@@ -361,4 +376,103 @@ async fn prompt_panics_cancel_retained_child_and_do_not_start_model() {
         );
         assert_eq!(result.info.persistence, PersistenceState::Persisted);
     }
+}
+
+#[test]
+fn local_model_failures_do_not_claim_an_upstream_rejection() {
+    use minicore_host_runtime::model::{ModelError, ModelErrorKind};
+    for (kind, expected) in [
+        (ModelErrorKind::Internal, FaultKind::TurnInternalUnexpected),
+        (ModelErrorKind::Panicked, FaultKind::TurnInternalUnexpected),
+        (
+            ModelErrorKind::InvalidRequest,
+            FaultKind::TurnInternalUnexpected,
+        ),
+        (ModelErrorKind::Timeout, FaultKind::TurnModelRequestFailed),
+        (
+            ModelErrorKind::TransportUnavailable,
+            FaultKind::TurnModelRequestFailed,
+        ),
+        (
+            ModelErrorKind::RequestOutcomeUnknown,
+            FaultKind::TurnModelRequestFailed,
+        ),
+    ] {
+        let error = ModelError::unknown(
+            kind,
+            DiagnosticSummary::new(
+                DiagnosticCode::ModelUnavailable,
+                DiagnosticCategory::Model,
+                Text::new("actual local model failure"),
+                false,
+            )
+            .unwrap(),
+        );
+        let fault = runtime_model_fault(&error);
+        assert_eq!(fault.kind(), Some(expected));
+        assert_eq!(fault.message(), "actual local model failure");
+        assert!(fault.details().is_none());
+    }
+}
+
+#[tokio::test]
+async fn tool_internal_failure_finishes_the_turn_without_another_model_request() {
+    struct BrokenTool(ToolSpec);
+    impl Tool for BrokenTool {
+        fn spec(&self) -> &ToolSpec {
+            &self.0
+        }
+        fn execute<'a>(&'a self, _: ToolInvocation, _: ToolContext) -> ToolFuture<'a> {
+            Box::pin(async { Err(minicore_host_runtime::tools::ToolError::Internal) })
+        }
+    }
+    let mut tools = ToolSet::builder();
+    tools.register(BrokenTool(
+        ToolSpec::new(
+            "broken".parse().unwrap(),
+            "broken test tool",
+            serde_json::json!({}),
+        )
+        .unwrap(),
+    ));
+    let call_id = "broken-call".parse().unwrap();
+    let model = model(vec![
+        vec![
+            ModelEvent::ToolCallStart {
+                tool_call_id: call_id,
+                tool_name: "broken".parse().unwrap(),
+            },
+            ModelEvent::tool_call_arguments_delta("broken-call".parse().unwrap(), "{}"),
+            ModelEvent::ToolCallEnd {
+                tool_call_id: "broken-call".parse().unwrap(),
+            },
+            ModelEvent::Finish {
+                reason: ModelFinishReason::ToolCalls,
+            },
+        ],
+        final_events("must not continue"),
+    ]);
+    let fixture = setup(
+        Arc::new(Resources {
+            model: model.clone(),
+            tools: tools.build().unwrap(),
+        }),
+        |inner| inner,
+    );
+    send(&fixture, "run internal-failure fixture");
+    until(&fixture, |state| state.completed.len() == 1).await;
+    assert_eq!(model.calls.load(Ordering::SeqCst), 1);
+    let state = fixture.session.state.lock().unwrap();
+    let result = &state.completed.values().next().unwrap().result;
+    assert_eq!(result.info.outcome, Some(TurnOutcome::Failed));
+    assert_eq!(
+        result.info.fault.as_ref().unwrap().kind(),
+        Some(FaultKind::TurnInternalUnexpected)
+    );
+    assert_eq!(result.info.persistence, PersistenceState::Persisted);
+    assert!(
+        matches!(&result.history[..], [HistoryItem::User(_), HistoryItem::Assistant(_), HistoryItem::ToolResult(tool)]
+        if tool.outcome == minicore_host_runtime::tools::ToolResultOutcome::Failed
+        && tool.output.content().as_str() == "tool operation failed internally")
+    );
 }

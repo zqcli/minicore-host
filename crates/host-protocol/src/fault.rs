@@ -76,6 +76,9 @@ fault_registry! {
     HostWorkspaceCursorInvalid = 1707, "HOST_WORKSPACE_CURSOR_INVALID", [Host], None, false;
     HostWorkspaceIoFailed = 1708, "HOST_WORKSPACE_IO_FAILED", [Host], None, false;
     HostWorkspaceUnsupported = 1709, "HOST_WORKSPACE_UNSUPPORTED", [Host], None, false;
+    HostClientWaitTimeout = 1801, "HOST_CLIENT_WAIT_TIMEOUT", [Host], None, false;
+    HostClientConnectionFailed = 1802, "HOST_CLIENT_CONNECTION_FAILED", [Host], None, false;
+    HostClientProtocolFailed = 1803, "HOST_CLIENT_PROTOCOL_FAILED", [Host], None, false;
     HostInternalUnexpected = 1999, "HOST_INTERNAL_UNEXPECTED", [Host], None, false;
     AgentConfigInvalid = 2101, "AGENT_CONFIG_INVALID", [Agent, AgentConfig], None, false;
     AgentConfigConflict = 2102, "AGENT_CONFIG_CONFLICT", [Agent, AgentConfig], None, false;
@@ -126,7 +129,10 @@ fault_registry! {
     TurnModelUpstreamOverloaded = 4202, "TURN_MODEL_UPSTREAM_OVERLOADED", [Turn, TurnModel, TurnModelUpstream], Upstream, true;
     TurnModelUpstreamQuotaExhausted = 4203, "TURN_MODEL_UPSTREAM_QUOTA_EXHAUSTED", [Turn, TurnModel, TurnModelUpstream], Upstream, false;
     TurnModelUpstreamAuthenticationFailed = 4204, "TURN_MODEL_UPSTREAM_AUTHENTICATION_FAILED", [Turn, TurnModel, TurnModelUpstream], Upstream, false;
+    TurnModelResponseRejected = 4205, "TURN_MODEL_RESPONSE_REJECTED", [Turn, TurnModel, TurnModelUpstream], Upstream, false;
+    TurnModelOutputLimit = 4206, "TURN_MODEL_OUTPUT_LIMIT", [Turn, TurnModel, TurnModelUpstream], Upstream, false;
     TurnModelStreamInterrupted = 4210, "TURN_MODEL_STREAM_INTERRUPTED", [Turn, TurnModel, TurnModelStream], Upstream, false;
+    TurnModelRequestFailed = 4211, "TURN_MODEL_REQUEST_FAILED", [Turn, TurnModel], Upstream, false;
     TurnModelUpstreamUnclassified = 4299, "TURN_MODEL_UPSTREAM_UNCLASSIFIED", [Turn, TurnModel, TurnModelUpstream], Upstream, false;
     TurnInternalUnexpected = 4999, "TURN_INTERNAL_UNEXPECTED", [Turn], None, false;
 }
@@ -411,24 +417,71 @@ impl<'de> Deserialize<'de> for Fault {
     }
 }
 
-/// Client-side errors preserve provenance. Timeout/connection/protocol failure
-/// never fabricates a server receipt, Fault, or execution outcome.
+/// Client-side errors preserve provenance. Local failures use the shared error
+/// registry without fabricating a server receipt or business execution outcome.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CallError {
     Business(Fault),
-    WaitTimeout { wait_timeout_ms: u64 },
-    Connection { message: String },
-    Protocol { message: String },
+    WaitTimeout {
+        wait_timeout_ms: u64,
+    },
+    Connection {
+        message: String,
+    },
+    Protocol {
+        message: String,
+    },
+    /// An actual protocol error response, not a local framing/validation error.
+    RpcProtocol {
+        rpc_code: i64,
+        message: String,
+    },
+}
+impl CallError {
+    fn identity(&self) -> (&str, u16) {
+        let kind = match self {
+            Self::Business(fault) => return (fault.type_name(), fault.code()),
+            Self::WaitTimeout { .. } => FaultKind::HostClientWaitTimeout,
+            Self::Connection { .. } => FaultKind::HostClientConnectionFailed,
+            Self::Protocol { .. } | Self::RpcProtocol { .. } => FaultKind::HostClientProtocolFailed,
+        };
+        (kind.type_name(), kind.code())
+    }
+    /// Registered MiniCore code, distinct from the peer's JSON-RPC code.
+    pub fn code(&self) -> u16 {
+        self.identity().1
+    }
+    pub fn type_name(&self) -> &str {
+        self.identity().0
+    }
+    pub const fn rpc_code(&self) -> Option<i64> {
+        match self {
+            Self::RpcProtocol { rpc_code, .. } => Some(*rpc_code),
+            Self::Business(_)
+            | Self::WaitTimeout { .. }
+            | Self::Connection { .. }
+            | Self::Protocol { .. } => None,
+        }
+    }
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Business(fault) => fault.message(),
+            Self::WaitTimeout { .. } => {
+                "waiting for a reply timed out; operation confirmation was not obtained"
+            }
+            Self::Connection { message }
+            | Self::Protocol { message }
+            | Self::RpcProtocol { message, .. } => message,
+        }
+    }
 }
 impl fmt::Display for CallError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Business(fault) => fault.fmt(f),
-            Self::WaitTimeout { .. } => f.write_str(
-                "waiting for a reply timed out; operation confirmation was not obtained",
-            ),
-            Self::Connection { message } | Self::Protocol { message } => message.fmt(f),
+        write!(f, "{} ({}): ", self.type_name(), self.code())?;
+        if let Some(code) = self.rpc_code() {
+            write!(f, "JSON-RPC {code}: ")?;
         }
+        f.write_str(self.message())
     }
 }
 impl std::error::Error for CallError {}

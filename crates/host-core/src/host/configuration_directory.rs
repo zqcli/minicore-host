@@ -162,7 +162,7 @@ impl Host {
                 _ => {}
             }
         }
-        owner.reconcile_missing_session_models_owned().await;
+        owner.reconcile_missing_session_models_owned().await?;
         owner.state.lock().expect("Host mutex poisoned").lifecycle = HostLifecycle::Running;
         owner
             .lifecycle_record("host.started", "running", StorageMode::Persistent, None)
@@ -277,10 +277,12 @@ impl Host {
 
     /// Migrates open Sessions whose saved model was removed or renamed out of
     /// `HostConfig.models` onto the resolved default model.
-    pub(super) async fn reconcile_missing_session_models_owned(self: &Arc<Self>) {
+    pub(super) async fn reconcile_missing_session_models_owned(
+        self: &Arc<Self>,
+    ) -> Result<(), Fault> {
         let host_config = self.configuration.snapshot().config.clone();
         if host_config.models.is_empty() {
-            return;
+            return Ok(());
         }
         let agents: Vec<Arc<AgentOwner>> = self
             .state
@@ -290,13 +292,18 @@ impl Host {
             .values()
             .cloned()
             .collect();
+        let mut first_failure = None;
         for agent in agents {
             let defaults = agent.configuration_info_owned().config.session_defaults;
             for session in agent.session_handles() {
-                session
+                if let Err(fault) = session
                     .reconcile_missing_model_owned(&host_config, &defaults)
-                    .await;
+                    .await
+                {
+                    first_failure.get_or_insert(fault);
+                }
             }
         }
+        first_failure.map_or(Ok(()), Err)
     }
 }

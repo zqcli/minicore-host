@@ -521,6 +521,129 @@ async fn deletion_retains_usage_after_an_interrupted_ledger_append() {
     }
 }
 
+#[tokio::test]
+async fn usage_query_reports_cold_history_failure_only_in_the_requested_scope() {
+    let directory = tempfile::tempdir().unwrap();
+    let (resources, _) = resources();
+    let host = open(directory.path(), resources.clone()).await;
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+    let healthy = create(&host, &caller, StorageMode::Persistent).await;
+    let broken = create(&host, &caller, StorageMode::Persistent).await;
+    send(&host, &caller, &healthy, "healthy billable work").await;
+    send(&host, &caller, &broken, "broken billable work").await;
+    stop(&host, &caller).await;
+    drop(connection);
+    drop(host);
+    let broken_dir = directory
+        .path()
+        .join("sessions")
+        .join(broken.session_id.as_str());
+    std::fs::write(
+        broken_dir.join("history.jsonl"),
+        b"invalid history record\n",
+    )
+    .unwrap();
+
+    for belongs_to_healthy in [false, true] {
+        if belongs_to_healthy {
+            // Exercise actual persisted delegation metadata after restart.
+            let file = broken_dir.join("session.json");
+            let mut record: SessionRecord =
+                serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            record.data.parent = Some(healthy.clone());
+            record.data.delegation_root = Some(healthy.clone());
+            std::fs::write(file, serde_json::to_vec(&record).unwrap()).unwrap();
+        }
+        let reopened = open(directory.path(), resources.clone()).await;
+        let connection = reopened.connect().unwrap();
+        let caller = connection.caller();
+        let fault = reopened
+            .usage_query(&caller, UsageQueryRequest::default())
+            .await
+            .unwrap_err();
+        assert_eq!(fault.kind(), Some(FaultKind::SessionHistoryLoadFailed));
+        assert_eq!(fault.code(), 3302);
+        let exact = reopened
+            .usage_query(
+                &caller,
+                UsageQueryRequest {
+                    session: Some(healthy.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(exact.tokens.total, Some(16));
+        let tree = reopened
+            .usage_query(
+                &caller,
+                UsageQueryRequest {
+                    root_session: Some(healthy.clone()),
+                    ..Default::default()
+                },
+            )
+            .await;
+        if belongs_to_healthy {
+            assert_eq!(
+                tree.unwrap_err().kind(),
+                Some(FaultKind::SessionHistoryLoadFailed)
+            );
+        } else {
+            assert_eq!(tree.unwrap().tokens.total, Some(16));
+        }
+        let own = reopened
+            .usage_query(
+                &caller,
+                UsageQueryRequest {
+                    root_session: Some(healthy.clone()),
+                    include_delegated: false,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(own.tokens.total, Some(16));
+        stop(&reopened, &caller).await;
+    }
+}
+
+#[tokio::test]
+async fn usage_query_reports_retained_ledger_corruption_and_can_read_after_repair() {
+    let directory = tempfile::tempdir().unwrap();
+    let (resources, _) = resources();
+    let host = open(directory.path(), resources).await;
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+    let usage_dir = directory.path().join("usage");
+    std::fs::create_dir_all(&usage_dir).unwrap();
+    let ledger = usage_dir.join("ephemeral.jsonl");
+    for broken in [
+        b"invalid complete record\n".as_slice(),
+        b"invalid unframed record",
+        b"{\"agent_id\":\"private-invalid-value\"}\n",
+    ] {
+        std::fs::write(&ledger, broken).unwrap();
+        let fault = host
+            .usage_query(&caller, UsageQueryRequest::default())
+            .await
+            .unwrap_err();
+        assert_eq!(fault.kind(), Some(FaultKind::HostStorageUnavailable));
+        assert!(fault.message().contains("line 1"));
+        assert!(!fault.message().contains("private-invalid-value"));
+    }
+    // A failed load is not cached as an empty successful load.
+    std::fs::write(&ledger, b"").unwrap();
+    assert_eq!(
+        host.usage_query(&caller, UsageQueryRequest::default())
+            .await
+            .unwrap()
+            .requests_total,
+        0
+    );
+    stop(&host, &caller).await;
+}
+
 async fn compact(host: &Host, caller: &CallerContext, target: &SessionRef) {
     host.session_compact(
         caller,

@@ -306,3 +306,21 @@ async fn unknown_partial_create_fault_retains_committed_agent_and_failed_session
         value(partial)
     );
 }
+
+#[tokio::test]
+async fn peer_rpc_error_retains_protocol_code_and_does_not_claim_a_business_failure() {
+    let (host, _) = fixture();
+    let handle = host.connect().unwrap();
+    let (client, mut peer) = delayed_peer(handle.initial_info().clone()).await;
+    let calling = tokio::spawn(async move { client.info(options(1_000)).await });
+    let request = peer.read().await;
+    peer.write(json!({"jsonrpc":"2.0", "id":request["id"], "error":{
+        "code":-32602, "message":"Invalid params"
+    }}))
+    .await;
+    let error = calling.await.unwrap().unwrap_err();
+    assert_eq!(error.code(), FaultKind::HostClientProtocolFailed.code());
+    assert_eq!(error.rpc_code(), Some(-32602));
+    assert_eq!(error.message(), "Invalid params");
+    assert!(matches!(error, CallError::RpcProtocol { .. }));
+}

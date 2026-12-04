@@ -338,6 +338,7 @@ impl Call {
         fault: Option<&Fault>,
         rpc_code: Option<i64>,
         wait_timeout_ms: Option<u64>,
+        local_error: Option<&CallError>,
     ) {
         if self.finished {
             return;
@@ -364,6 +365,8 @@ impl Call {
                 "delivery",
                 "rpc_code",
                 "wait_timeout_ms",
+                "error_type",
+                "error_code",
                 "target_host_id",
                 "target_host_incarnation",
                 "target_agent_id",
@@ -391,32 +394,49 @@ impl Call {
             if let Some(timeout) = wait_timeout_ms {
                 data = data.attribute("wait_timeout_ms", timeout);
             }
+            if let Some(error) = local_error {
+                data = data
+                    .attribute("error_type", error.type_name())
+                    .attribute("error_code", u64::from(error.code()));
+            }
             data
         });
     }
     pub(crate) fn client_finished<T>(&mut self, result: &Result<T, CallError>) {
         match result {
-            Ok(_) => self.finish("response_received", "confirmed", None, None, None),
+            Ok(_) => self.finish("response_received", "confirmed", None, None, None, None),
             Err(CallError::Business(fault)) => {
-                self.finish("business_error", "confirmed", Some(fault), None, None)
+                self.finish("business_error", "confirmed", Some(fault), None, None, None)
             }
-            Err(CallError::WaitTimeout { wait_timeout_ms }) => self.finish(
+            Err(error @ CallError::WaitTimeout { wait_timeout_ms }) => self.finish(
                 "wait_timeout",
                 "unconfirmed",
                 None,
                 None,
                 Some(*wait_timeout_ms),
+                Some(error),
             ),
-            Err(CallError::Connection { .. }) => {
-                self.finish("connection_error", "unconfirmed", None, None, None)
-            }
-            Err(CallError::Protocol { .. }) => {
-                self.finish("protocol_error", "unconfirmed", None, None, None)
-            }
+            Err(error @ CallError::Connection { .. }) => self.finish(
+                "connection_error",
+                "unconfirmed",
+                None,
+                None,
+                None,
+                Some(error),
+            ),
+            Err(error @ (CallError::Protocol { .. } | CallError::RpcProtocol { .. })) => self
+                .finish(
+                    "protocol_error",
+                    "unconfirmed",
+                    None,
+                    error.rpc_code(),
+                    None,
+                    Some(error),
+                ),
         }
     }
     pub(crate) fn server_succeeded(&mut self) {
-        self.finish("response_ready", "not_sent", None, None, None);
+        self.finish("response_ready", "not_sent", None, None, None, None);
     }
     pub(crate) fn server_error(&mut self, error: &RpcError) {
         self.finish(
@@ -428,6 +448,7 @@ impl Call {
             "not_sent",
             error.data.as_ref(),
             Some(error.code),
+            None,
             None,
         );
     }
@@ -441,7 +462,7 @@ impl Call {
 impl Drop for Call {
     fn drop(&mut self) {
         // Abandoning a request wait is not cancellation or an owner completion.
-        self.finish("wait_abandoned", "unconfirmed", None, None, None);
+        self.finish("wait_abandoned", "unconfirmed", None, None, None, None);
     }
 }
 

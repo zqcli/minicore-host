@@ -128,6 +128,7 @@ async fn stream_error_after_observed_output_preserves_partial_without_retry() {
         provider_type: Some("overloaded_error".into()),
         provider_code: Some("server_overloaded".into()),
         request_id: Some("req_observed".into()),
+        ..Default::default()
     };
     for event in [
         ModelEvent::text_delta("partial"),
@@ -358,7 +359,7 @@ async fn one_driver_allows_true_concurrent_model_calls() {
     assert!(matches!(second.parts(), [AssistantPart::Text(_)]));
 }
 
-#[tokio::test(flavor = "current_thread")]
+#[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn explicit_temporary_http_failures_without_output_can_retry() {
     let diag = DiagnosticSummary::new(
         DiagnosticCode::ModelUnavailable,
@@ -375,6 +376,7 @@ async fn explicit_temporary_http_failures_without_output_can_retry() {
                     ModelError::unknown(ModelErrorKind::UpstreamUnclassified, diag.clone())
                         .with_upstream(crate::model::ModelUpstreamDetails {
                             http_status: Some(status),
+                            retry_after: Some(Duration::from_secs(2)),
                             ..Default::default()
                         }),
                 ),
@@ -383,6 +385,7 @@ async fn explicit_temporary_http_failures_without_output_can_retry() {
         );
         let driver = model.driver(&with_retry(RetryPolicySnapshot::new(2, Duration::ZERO)));
         let (progress, _receiver) = progress_channel();
+        let started = tokio::time::Instant::now();
         let response = driver
             .run(
                 request(),
@@ -391,6 +394,7 @@ async fn explicit_temporary_http_failures_without_output_can_retry() {
             )
             .await
             .unwrap();
+        assert!(started.elapsed() >= Duration::from_secs(2));
         assert_text(&response, "retried");
         assert_eq!(model.starts(), 2);
     }

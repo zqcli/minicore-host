@@ -252,7 +252,12 @@ fn host_does_not_accept_the_retired_instruction_keys() {
         host[field] = json!("old");
         write_json(&root.path().join("host.json"), &host);
         let fault = load_config_directory(root.path()).unwrap_err();
-        assert!(fault.to_string().contains(field), "{fault}");
+        assert_eq!(fault.kind(), Some(FaultKind::HostConfigInvalid));
+        assert!(
+            fault.message().contains("unknown configuration field"),
+            "{fault}"
+        );
+        assert!(fault.message().contains("line "), "{fault}");
     }
 }
 
@@ -672,10 +677,11 @@ fn host_model_retries_are_bounded_extra_attempts_and_cannot_be_overridden() {
     let mut declaration = agent("worker", "code");
     declaration["session_defaults"]["execution"]["model_retry_attempts"] = json!(4);
     write_json(&root.path().join("agents/worker.json"), &declaration);
+    let fault = load_config_directory(root.path()).unwrap_err();
+    assert_eq!(fault.kind(), Some(FaultKind::HostConfigInvalid));
     assert!(
-        load_config_directory(root.path())
-            .unwrap_err()
-            .to_string()
-            .contains("model_retry_attempts")
+        fault.message().contains("unknown configuration field"),
+        "{fault}"
     );
+    assert!(fault.message().contains("worker.json"), "{fault}");
 }

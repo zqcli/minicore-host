@@ -43,7 +43,33 @@ impl Host {
         self: &Arc<Self>,
         session: &SessionController,
     ) {
-        let _ = self.retain_session_usage(session, false).await;
+        if let Err(fault) = self.retain_session_usage(session, false).await {
+            // Closing memory sessions still release their resources, but a
+            // later Overall query must not conceal the failed durable write.
+            self.usage_ledger
+                .lock()
+                .expect("Host usage ledger poisoned")
+                .retention_fault
+                .get_or_insert_with(|| fault.clone());
+            crate::diagnostics::Record::new(
+                crate::diagnostics::event(
+                    tracing::Level::ERROR,
+                    minicore_host_diagnostics::Scope::Host,
+                    "host.usage",
+                    "usage.retention_failed",
+                    "Host could not persist retained Session usage",
+                    &[],
+                ),
+                minicore_host_diagnostics::EventData::default()
+                    .context(minicore_host_diagnostics::Context {
+                        agent_id: Some(session.agent_id.clone()),
+                        session_id: Some(session.id.clone()),
+                        ..self.diagnostic_context()
+                    })
+                    .fault(&fault),
+            )
+            .emit();
+        }
     }
 
     /// Preserve only usage telemetry, not the explicitly deleted session's labels.
@@ -61,7 +87,7 @@ impl Host {
     ) -> Result<(), Fault> {
         let deleted_fault = |reason: &str| Fault::new(FaultKind::SessionDeleteFailed, reason);
         let Some((info, is_delegated, member_name, delta, total_len)) =
-            session.usage_history_delta(0).await
+            session.usage_history_delta(0).await?
         else {
             // A memory session without readable history never loaded any usage.
             // A failed earlier delete may already have retained the final usage.
@@ -73,7 +99,9 @@ impl Host {
                 .usage_ledger
                 .lock()
                 .expect("Host usage ledger poisoned");
-            ledger.ensure_loaded(root.as_deref());
+            ledger
+                .ensure_loaded(root.as_deref())
+                .map_err(usage_storage_fault)?;
             let key = UsageLedger::session_key(&session.agent_id, &session.id);
             if deleted
                 && session.storage_mode() == StorageMode::Persistent
@@ -124,11 +152,27 @@ impl Host {
                 .usage_ledger
                 .lock()
                 .expect("Host usage ledger poisoned");
-            ledger.record_retained(root.as_deref(), entry)
+            let result = ledger
+                .record_retained(root.as_deref(), entry)
+                .map_err(|error| {
+                    if deleted {
+                        deleted_fault(&format!("cannot retain Session usage: {error}"))
+                    } else {
+                        usage_storage_fault(error)
+                    }
+                });
+            if !deleted && let Err(fault) = &result {
+                ledger.retention_fault.get_or_insert_with(|| fault.clone());
+            }
+            result
         })
         .await
-        .map_err(|_| deleted_fault("usage retention worker did not finish"))?
-        .map_err(|error| deleted_fault(&format!("cannot retain Session usage: {error}")))
+        .map_err(|_| {
+            Fault::new(
+                FaultKind::HostInternalUnexpected,
+                "usage retention worker did not finish",
+            )
+        })?
     }
 
     /// Read-only cross-session usage query backed by incremental `usage/index.json`
@@ -162,7 +206,12 @@ impl Host {
                 .usage_ledger
                 .lock()
                 .expect("Host usage ledger poisoned");
-            ledger.ensure_loaded(root.as_deref());
+            ledger
+                .ensure_loaded(root.as_deref())
+                .map_err(usage_storage_fault)?;
+            if let Some(fault) = &ledger.retention_fault {
+                return Err(fault.clone());
+            }
             ledger
                 .persistent
                 .iter()
@@ -174,11 +223,20 @@ impl Host {
         let mut updates: Vec<PendingUsageUpdate> = Vec::new();
 
         for session in sessions {
-            let Some((info, _is_delegated, fast_len)) = session.usage_metadata() else {
+            let Some((info, is_delegated, fast_len)) = session.usage_metadata() else {
                 continue;
             };
             let key = UsageLedger::session_key(&info.agent_id, &info.id);
             live_keys.insert(key.clone());
+            if !request.includes_session(
+                &info.agent_id,
+                &info.id,
+                info.delegated_by.as_ref(),
+                info.delegation_root.as_ref(),
+                is_delegated || info.delegated_by.is_some(),
+            ) {
+                continue;
+            }
             let last_ms = info.last_activity_at.unix_milliseconds();
             let cached = cached_watermarks.get(&key).copied();
             let unchanged = match (cached, fast_len) {
@@ -192,7 +250,7 @@ impl Host {
             let from_pos = cached.map_or(0, |(_, len)| len);
             let is_ephemeral = info.mode == StorageMode::Memory;
             if let Some((fresh_info, fresh_del, member_name, delta, total_len)) =
-                session.usage_history_delta(from_pos).await
+                session.usage_history_delta(from_pos).await?
             {
                 updates.push(PendingUsageUpdate {
                     key,
@@ -210,7 +268,12 @@ impl Host {
             .usage_ledger
             .lock()
             .expect("Host usage ledger poisoned");
-        ledger.ensure_loaded(root.as_deref());
+        ledger
+            .ensure_loaded(root.as_deref())
+            .map_err(usage_storage_fault)?;
+        if let Some(fault) = &ledger.retention_fault {
+            return Err(fault.clone());
+        }
         let mut index_dirty = false;
         for PendingUsageUpdate {
             key,
@@ -273,4 +336,11 @@ impl Host {
         }
         Ok(ledger.query(&request, now_unix_ms()))
     }
+}
+
+fn usage_storage_fault(error: std::io::Error) -> Fault {
+    Fault::new(
+        FaultKind::HostStorageUnavailable,
+        format!("retained usage ledger is unavailable: {error}"),
+    )
 }

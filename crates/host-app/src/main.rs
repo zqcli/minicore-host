@@ -7,6 +7,7 @@ mod process;
 mod signals;
 mod transport;
 
+use minicore_host_protocol::{CallError, Fault, FaultKind};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -23,8 +24,10 @@ fn main() -> ExitCode {
     }
 }
 
-fn run() -> Result<(), &'static str> {
-    let Some(options) = cli::Options::parse(std::env::args_os().skip(1))? else {
+fn run() -> Result<(), CallError> {
+    let Some(options) = cli::Options::parse(std::env::args_os().skip(1))
+        .map_err(|message| Fault::new(FaultKind::HostConfigInvalid, message))?
+    else {
         eprintln!("{}", cli::HELP);
         return Ok(());
     };
@@ -33,7 +36,12 @@ fn run() -> Result<(), &'static str> {
         .worker_threads(2)
         .enable_all()
         .build()
-        .map_err(|_| "cannot initialize the execution runtime")?;
+        .map_err(|_| {
+            Fault::new(
+                FaultKind::HostInternalUnexpected,
+                "cannot initialize the execution runtime",
+            )
+        })?;
     let mut diagnostics = None;
     let result = runtime.block_on(process::run(options, &mut diagnostics));
     // The stopped barrier has joined business work. Tokio's parked stdin read

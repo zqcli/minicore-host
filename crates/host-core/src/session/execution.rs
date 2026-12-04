@@ -625,19 +625,21 @@ impl SessionController {
                     );
                     (TurnOutcome::Failed, Some(runtime_model_fault(&error)))
                 }
-                reason => (
+                ModelFinishReason::Length => (
                     TurnOutcome::Failed,
                     Some(Fault::new(
-                        FaultKind::TurnInternalUnexpected,
-                        match reason {
-                            ModelFinishReason::Length => {
-                                "model output exceeded the configured limit"
-                            }
-                            ModelFinishReason::Refused => "model refused to answer",
-                            ModelFinishReason::ContentFiltered => {
-                                "model response was content filtered"
-                            }
-                            _ => unreachable!(),
+                        FaultKind::TurnModelOutputLimit,
+                        "model output exceeded the configured limit",
+                    )),
+                ),
+                ModelFinishReason::Refused | ModelFinishReason::ContentFiltered => (
+                    TurnOutcome::Failed,
+                    Some(Fault::new(
+                        FaultKind::TurnModelResponseRejected,
+                        if response.finish_reason() == ModelFinishReason::Refused {
+                            "model refused to answer"
+                        } else {
+                            "model response was content filtered"
                         },
                     )),
                 ),
@@ -964,13 +966,38 @@ pub(super) fn runtime_model_fault(error: &minicore_host_runtime::model::ModelErr
         ModelErrorKind::RateLimited => FaultKind::TurnModelUpstreamRateLimited,
         ModelErrorKind::ProviderUnavailable => FaultKind::TurnModelUpstreamOverloaded,
         ModelErrorKind::QuotaExceeded => FaultKind::TurnModelUpstreamQuotaExhausted,
-        ModelErrorKind::AuthMissing | ModelErrorKind::AuthRejected => {
-            FaultKind::TurnModelUpstreamAuthenticationFailed
+        ModelErrorKind::AuthRejected => FaultKind::TurnModelUpstreamAuthenticationFailed,
+        ModelErrorKind::Internal | ModelErrorKind::Panicked => {
+            return Fault::new(
+                FaultKind::TurnInternalUnexpected,
+                error.diagnostic().message().as_str(),
+            );
+        }
+        ModelErrorKind::InvalidRequest if error.upstream().is_none() => {
+            return Fault::new(
+                FaultKind::TurnInternalUnexpected,
+                error.diagnostic().message().as_str(),
+            );
+        }
+        ModelErrorKind::Unavailable
+        | ModelErrorKind::AuthMissing
+        | ModelErrorKind::TransportUnavailable
+        | ModelErrorKind::Cancelled => FaultKind::TurnModelRequestFailed,
+        ModelErrorKind::Timeout | ModelErrorKind::RequestOutcomeUnknown => {
+            if error.upstream().is_some() {
+                FaultKind::TurnModelUpstreamUnclassified
+            } else {
+                FaultKind::TurnModelRequestFailed
+            }
         }
         ModelErrorKind::IncompleteResponse | ModelErrorKind::StreamInterrupted => {
             FaultKind::TurnModelStreamInterrupted
         }
-        _ => FaultKind::TurnModelUpstreamUnclassified,
+        ModelErrorKind::InvalidRequest
+        | ModelErrorKind::ContextOverflow
+        | ModelErrorKind::InvalidProviderResponse
+        | ModelErrorKind::UnexpectedToolCall
+        | ModelErrorKind::UpstreamUnclassified => FaultKind::TurnModelUpstreamUnclassified,
     };
     let mut fault = model_fault_with_kind(kind, error);
     if kind.allows_retry_after_ms()

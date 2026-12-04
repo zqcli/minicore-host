@@ -41,8 +41,33 @@ async fn help_invalid_arguments_and_invalid_configuration_never_write_stdout_or_
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
     output.safe_diagnostics();
-    assert!(!output.stderr.join("\n").contains(path.to_str().unwrap()));
+    let failure = output.stderr.join("\n");
+    assert!(failure.contains("HOST_CONFIG_INVALID (1601)"));
+    assert!(failure.contains("parse JSON configuration"));
+    assert!(failure.contains(path.to_str().unwrap()));
+    assert!(failure.contains("line 1"));
     assert!(!dir.path().join("root/host.json").exists());
+
+    // Deserializers may include the invalid scalar in their raw error text.
+    // The config boundary must report location/category, never that scalar.
+    write_config(&path, &config(None, false));
+    let file = path.join("host.json");
+    let mut declaration: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    declaration["logging"]["level"] = json!(MODEL_KEY);
+    std::fs::write(file, serde_json::to_vec(&declaration).unwrap()).unwrap();
+    let output = Process::start(&dir.path().join("root"), &path, true, None)
+        .finish()
+        .await;
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    output.safe_diagnostics();
+    assert!(
+        output
+            .stderr
+            .join("\n")
+            .contains("HOST_CONFIG_INVALID (1601)")
+    );
+    assert!(output.stderr.join("\n").contains("line 1"));
 }
 
 #[tokio::test]
@@ -59,6 +84,12 @@ async fn actual_identity_is_saved_new_incarnation_is_generated_and_root_is_exclu
     let conflict = Process::start(&root, &path, true, None).finish().await;
     assert!(!conflict.status.success());
     assert!(conflict.stdout.is_empty());
+    assert!(
+        conflict
+            .stderr
+            .join("\n")
+            .contains("HOST_STORAGE_UNAVAILABLE (1101)")
+    );
     let before = std::fs::read(root.join("host.json")).unwrap();
     first.send("host.shutdown", shutdown("graceful"));
     let output = first.finish().await;
@@ -210,6 +241,9 @@ async fn configured_wss_requires_valid_tls_and_key_and_first_real_client_gets_ri
     let missing_tls = Process::start(&root, &path, false, None).finish().await;
     assert!(!missing_tls.status.success());
     assert!(missing_tls.stdout.is_empty());
+    let failure = missing_tls.stderr.join("\n");
+    assert!(failure.contains("HOST_CONFIG_INVALID (1601)"));
+    assert!(failure.contains("requires --tls-cert and --tls-key"));
     assert!(!root.join("host.json").exists());
     let mut child = Process::start(&root, &path, false, Some((&cert, &key)));
     let started = child.event("host.process", "host.started").await;

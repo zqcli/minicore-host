@@ -2213,3 +2213,41 @@ async fn chat_sse_rejection_and_fallback_keep_source_without_replaying_started_o
         }
     }
 }
+
+#[tokio::test]
+async fn transient_http_retry_after_is_preserved_without_claiming_safe_delivery() {
+    for status in [408, 500, 502, 503, 504, 529] {
+        for (timeout, wait) in [(120, 60), (3, 10)] {
+            let fixture = Fixture::start(vec![
+                Reply::Full {
+                    status,
+                    content_type: "application/json",
+                    headers: format!("Retry-After: {wait}\r\n"),
+                    body: json!({"error":{"type":"server_error","message":"temporary upstream failure"}}).to_string(),
+                    fragment: 0,
+                },
+                Reply::sse(final_text("must not happen")),
+            ]).await;
+            let report = tokio::time::timeout(
+                Duration::from_secs(5),
+                call_with_options(
+                    provider(&fixture.endpoint),
+                    ToolSet::default(),
+                    ExecutionOptions {
+                        model_retry_attempts: 2,
+                        model_timeout: Duration::from_secs(timeout),
+                        ..call_options()
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+            let error = failure(&report);
+            assert_eq!(error.delivery(), DeliveryState::Unknown);
+            assert_eq!(*error.retry_hint(), RetryHint::Never);
+            assert!(error.upstream().unwrap().retry_after.unwrap() > Duration::from_secs(wait - 1));
+            assert_eq!(report.attempts, 1);
+            assert_eq!(fixture.finish().await.len(), 1);
+        }
+    }
+}

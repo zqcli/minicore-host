@@ -7,21 +7,23 @@ use crate::{
 use minicore_host_core::{Host, HostProcessControl, HostProcessSnapshot};
 use minicore_host_diagnostics::{Context, EventData};
 use minicore_host_protocol::{
-    Fault, FaultKind, HostLifecycle, HostShutdownRequest, HostShutdownStrategy, OperationId,
+    CallError, Fault, FaultKind, HostLifecycle, HostShutdownRequest, HostShutdownStrategy,
+    OperationId,
 };
 use minicore_host_resources::HostResourceBuilder;
 use std::sync::Arc;
 use tokio::task::JoinSet;
 
-pub async fn run(
-    options: Options,
-    diagnostics: &mut Option<Diagnostics>,
-) -> Result<(), &'static str> {
-    let mut signals = Signals::new().map_err(|_| "cannot initialize process signals")?;
+pub async fn run(options: Options, diagnostics: &mut Option<Diagnostics>) -> Result<(), CallError> {
+    let mut signals = Signals::new().map_err(|error| {
+        Fault::new(
+            FaultKind::HostInternalUnexpected,
+            format!("cannot initialize process signals: {error}"),
+        )
+    })?;
     let mut network = None;
-    let mut preparation_error = None;
-    let host = Host::open_directory_configured(&options.data_root, &options.config_dir, |config| async {
-        let prepare = async {
+    let host =
+        Host::open_directory_configured(&options.data_root, &options.config_dir, |config| async {
             *diagnostics = Some(
                 tokio::task::spawn_blocking({
                     let settings = config.logging.clone();
@@ -29,34 +31,28 @@ pub async fn run(
                     move || Diagnostics::install(&data_root, settings)
                 })
                 .await
-                .map_err(|_| "diagnostic initialization worker failed")??,
+                .map_err(|_| {
+                    Fault::new(
+                        FaultKind::HostInternalUnexpected,
+                        "diagnostic initialization worker failed",
+                    )
+                })?
+                .map_err(|message| Fault::new(FaultKind::HostConfigInvalid, message))?,
             );
             network = transport::prepare(&options, &config.remote).await?;
-            Ok::<_, &'static str>(())
-        }
-        .await;
-        if let Err(message) = prepare {
-            preparation_error = Some(message);
-            return Err(Fault::new(FaultKind::HostConfigInvalid, message));
-        }
-        HostResourceBuilder::builtins()?.prepare(config).await
-    })
-    .await
-    .map_err(|fault| {
-        diagnostics::fault(diagnostics::STARTUP_FAILED, Context::default(), &fault);
-        preparation_error.unwrap_or(
-            "Host initialization failed; check config-dir, credentials and exclusive data-root access",
-        )
-    })?;
+            HostResourceBuilder::builtins()?.prepare(config).await
+        })
+        .await
+        .inspect_err(|fault| {
+            diagnostics::fault(diagnostics::STARTUP_FAILED, Context::default(), fault);
+        })?;
     if let Some(diagnostics) = diagnostics.as_ref() {
         // This fresh Host has no binding. It receives only a read-only handle;
         // neither binding nor its later shutdown owns the process writer.
         let _ = host.bind_logging_health(diagnostics.health());
     }
     let control = host.process_control();
-    let mut current = control
-        .snapshot()
-        .map_err(|_| "Host lifecycle is unavailable")?;
+    let mut current = control.snapshot()?;
     let context = context(&current);
     let listen_port = network
         .as_ref()
@@ -71,7 +67,9 @@ pub async fn run(
                 "stdio",
                 minicore_host_transport::serve_stdio(host, tokio::io::stdin(), tokio::io::stdout())
                     .await
-                    .is_ok(),
+                    .map_err(|error| CallError::Connection {
+                        message: error.to_string(),
+                    }),
             )
         });
     }
@@ -80,9 +78,7 @@ pub async fn run(
         transports.spawn(async move {
             (
                 "wss",
-                minicore_host_transport::serve_wss(host, listener, tls)
-                    .await
-                    .is_ok(),
+                minicore_host_transport::serve_wss(host, listener, tls).await,
             )
         });
     }
@@ -96,11 +92,11 @@ pub async fn run(
         }
         data
     });
-    let mut failed = false;
+    let mut failure = None;
     while current.lifecycle != HostLifecycle::Stopped {
         tokio::select! {
             next = control.changed(&current) => {
-                current = next.map_err(|_| "Host lifecycle supervision failed")?;
+                current = next?;
                 diagnostics::STATE.emit(|| EventData::default().context(context.clone())
                     .attribute("lifecycle", lifecycle(current.lifecycle))
                     .attribute("strategy", strategy(current.shutdown_strategy)));
@@ -112,24 +108,30 @@ pub async fn run(
                 request_shutdown(&control, &context, "signal")?;
             }
             Some(result) = transports.join_next(), if !transports.is_empty() => {
-                match result {
-                    Ok(("stdio", success)) => {
-                        if !success {
-                            failed = true;
-                            diagnostics::TRANSPORT_FAILED.emit(|| EventData::default().context(context.clone()).attribute("transport", "stdio"));
-                        }
-                        diagnostics::DISCONNECTED.emit(|| EventData::default().context(context.clone()));
-                    },
-                    Ok((name, _)) => {
-                        failed = true;
-                        diagnostics::TRANSPORT_FAILED.emit(|| EventData::default().context(context.clone()).attribute("transport", name));
-                        request_shutdown(&control, &context, "transport_failure")?;
-                    }
-                    Err(_) => {
-                        failed = true;
-                        diagnostics::TRANSPORT_FAILED.emit(|| EventData::default().context(context.clone()).attribute("transport", "task"));
-                        request_shutdown(&control, &context, "transport_failure")?;
-                    }
+                let (name, result) = match result {
+                    Ok(result) => result,
+                    Err(_) => ("task", Err(Fault::new(
+                        FaultKind::HostInternalUnexpected,
+                        "transport task ended unexpectedly",
+                    ).into())),
+                };
+                let result = if name == "wss" && result.is_ok() {
+                    Err(Fault::new(FaultKind::HostInternalUnexpected, "WSS listener ended unexpectedly").into())
+                } else {
+                    result
+                };
+                if let Err(error) = result {
+                    diagnostics::TRANSPORT_FAILED.emit(|| EventData::default()
+                        .context(context.clone())
+                        .attribute("transport", name)
+                        .attribute("error_type", error.type_name())
+                        .attribute("error_code", u64::from(error.code())));
+                    failure.get_or_insert(error);
+                }
+                if name == "stdio" {
+                    diagnostics::DISCONNECTED.emit(|| EventData::default().context(context.clone()));
+                } else {
+                    request_shutdown(&control, &context, "transport_failure")?;
                 }
             }
         }
@@ -140,26 +142,24 @@ pub async fn run(
     while transports.join_next().await.is_some() {}
     diagnostics::STOPPED.emit(|| EventData::default().context(context));
     drop(host);
-    if failed {
-        Err("transport failure; Host completed controlled cleanup")
-    } else {
-        Ok(())
-    }
+    failure.map_or(Ok(()), Err)
 }
 
 fn request_shutdown(
     control: &HostProcessControl,
     context: &Context,
     reason: &'static str,
-) -> Result<(), &'static str> {
-    let operation_id =
-        OperationId::new().map_err(|_| "cannot allocate shutdown operation identity")?;
-    control
-        .shutdown(HostShutdownRequest {
-            operation_id: operation_id.clone(),
-            strategy: HostShutdownStrategy::Graceful,
-        })
-        .map_err(|_| "Host did not accept controlled shutdown")?;
+) -> Result<(), Fault> {
+    let operation_id = OperationId::new().map_err(|_| {
+        Fault::new(
+            FaultKind::HostInternalUnexpected,
+            "cannot allocate shutdown operation identity",
+        )
+    })?;
+    control.shutdown(HostShutdownRequest {
+        operation_id: operation_id.clone(),
+        strategy: HostShutdownStrategy::Graceful,
+    })?;
     // Observers may use this event as an acceptance barrier. Emit it only
     // after the Host has committed its lifecycle transition.
     diagnostics::SHUTDOWN_REQUESTED.emit(|| {

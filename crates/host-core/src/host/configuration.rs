@@ -322,7 +322,7 @@ impl Host {
             }
             let revision = request.expected_revision + 1;
             if owner
-                .publish_configuration(prepared, revision, store, index.as_ref(), false)
+                .publish_configuration(prepared, revision, store, index.as_ref())
                 .await
                 .is_err()
             {
@@ -331,27 +331,26 @@ impl Host {
             let agents = owner
                 .apply_directory_agents(loaded.agents, existing, &request.operation_id)
                 .await;
-            owner.reconcile_missing_session_models_owned().await;
-            let result = if agents.iter().all(AgentConfigurationResult::succeeded) {
-                HostReloadResult::Applied {
-                    config_revision: revision,
-                    agents,
-                }
-            } else {
+            let session_result = owner.reconcile_missing_session_models_owned().await;
+            let result = if agents.iter().any(|agent| !agent.succeeded()) {
+                // Keep the actual per-Agent receipt. Session save failures
+                // remain visible on their own pending metadata records.
                 HostReloadResult::PartiallyApplied {
                     config_revision: revision,
                     agents,
                 }
+            } else if let Err(error) = session_result {
+                HostReloadResult::Failed {
+                    config_revision: revision,
+                    error,
+                }
+            } else {
+                HostReloadResult::Applied {
+                    config_revision: revision,
+                    agents,
+                }
             };
-            let mut state = owner
-                .configuration
-                .state
-                .lock()
-                .expect("Host configuration mutex poisoned");
-            update_reload(&mut state, index.as_ref(), result);
-            state.saving = false;
-            drop(state);
-            owner.changed.notify_waiters();
+            owner.finish_configuration(index.as_ref(), result);
         });
         Ok(receipt)
     }
@@ -386,12 +385,23 @@ impl Host {
         let owner = Arc::clone(self);
         let store = self.store();
         runtime.spawn(async move {
-            let result = owner
-                .publish_configuration(candidate, expected_revision + 1, store, None, true)
-                .await;
-            if result.is_ok() {
-                owner.reconcile_missing_session_models_owned().await;
+            let result = async {
+                let revision = expected_revision + 1;
+                owner
+                    .publish_configuration(candidate, revision, store, None)
+                    .await?;
+                if let Err(fault) = owner.reconcile_missing_session_models_owned().await {
+                    owner.finish_configuration_failure(None, fault.clone(), None, false);
+                    return Err(fault);
+                }
+                let result = HostReloadResult::Applied {
+                    config_revision: revision,
+                    agents: Vec::new(),
+                };
+                owner.finish_configuration(None, result.clone());
+                Ok(result)
             }
+            .await;
             let _ = sender.send(result);
         });
         receiver.await.map_err(|_| {
@@ -484,6 +494,18 @@ impl Host {
         })
     }
 
+    fn finish_configuration(&self, index: Option<&ReloadIndex>, result: HostReloadResult) {
+        let mut state = self
+            .configuration
+            .state
+            .lock()
+            .expect("Host configuration mutex poisoned");
+        update_reload(&mut state, index, result);
+        state.saving = false;
+        drop(state);
+        self.changed.notify_waiters();
+    }
+
     fn finish_configuration_failure(
         &self,
         index: Option<&ReloadIndex>,
@@ -518,8 +540,7 @@ impl Host {
         revision: ConfigRevision,
         store: Option<HostStore>,
         index: Option<&ReloadIndex>,
-        complete: bool,
-    ) -> Result<HostReloadResult, Fault> {
+    ) -> Result<(), Fault> {
         // Reload never replaces the startup assembler. Release any redundant
         // candidate handle outside owner locks and before work is settled.
         drop(candidate.preparer.take());
@@ -603,15 +624,8 @@ impl Host {
             update_reload(
                 &mut state,
                 index,
-                if complete {
-                    HostReloadResult::Applied {
-                        config_revision: revision,
-                        agents: Vec::new(),
-                    }
-                } else {
-                    HostReloadResult::Applying {
-                        config_revision: revision,
-                    }
+                HostReloadResult::Applying {
+                    config_revision: revision,
                 },
             );
             Ok(old)
@@ -625,21 +639,8 @@ impl Host {
                 return Err(fault);
             }
         }
-        let result = HostReloadResult::Applied {
-            config_revision: revision,
-            agents: Vec::new(),
-        };
-        let mut state = self
-            .configuration
-            .state
-            .lock()
-            .expect("Host configuration mutex poisoned");
-        if complete {
-            state.saving = false;
-        }
-        drop(state);
         self.changed.notify_waiters();
-        Ok(result)
+        Ok(())
     }
 }
 
