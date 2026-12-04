@@ -570,7 +570,7 @@ impl Host {
         }
         // This is accepted Host work, not a new request or a forged internal
         // connection. Publication and key invalidation share the same boundary.
-        let published = self.access.publish_network(None, candidate.access_key, || {
+        let published = self.access.publish_network(candidate.access_key, || {
             let mut state = self
                 .configuration
                 .state

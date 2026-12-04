@@ -354,8 +354,6 @@ connections and accepted business work survive. The initiating WSS connection
 may end before receiving its receipt; reconnect explicitly using the new key and
 query the original operation ID, without resending the reload. The replacement
 is a new connection with ordinary first-arrival operation-right rules.
-The caller-checked `Host::publish_network_configuration` hook remains a low-level
-embedding API, not an additional JSON method.
 
 WSS and stdio use the same request decoder, business dispatch, error/result
 mapping and client correlation. WSS uses one complete text message per request

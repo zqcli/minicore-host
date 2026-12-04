@@ -2047,57 +2047,34 @@ fn inherited_history_is_committed_before_copied_session_metadata() {
 }
 
 #[test]
-fn legacy_retry_setting_is_retired_only_when_reading_metadata() {
+fn retired_retry_setting_is_rejected_in_agent_and_session_metadata() {
     let f = Fixture::new();
-    let agent = f.agent.load().unwrap();
-    let session = f.session.load().unwrap();
-    for (path, original, pointer) in [
+    for (path, mut value, pointer) in [
         (
             f.host
                 .canonical_path()
                 .join("agents")
                 .join(format!("{}.json", f.agent.id())),
-            serde_json::to_value(&agent).unwrap(),
+            serde_json::to_value(f.agent.load().unwrap()).unwrap(),
             "/data/configuration/config/session_defaults/execution",
         ),
         (
             f.session.canonical_path().join("session.json"),
-            serde_json::to_value(&session).unwrap(),
+            serde_json::to_value(f.session.load().unwrap()).unwrap(),
             "/data/effective_config/execution",
         ),
     ] {
-        let mut value = original.clone();
         value.pointer_mut(pointer).unwrap()["model_retry_attempts"] = serde_json::json!(4);
-        let old_bytes = serde_json::to_vec(&value).unwrap();
-        fs::write(&path, &old_bytes).unwrap();
-        assert_eq!(f.agent.load().unwrap(), agent);
-        assert_eq!(f.session.load().unwrap(), session);
-        assert_eq!(fs::read(&path).unwrap(), old_bytes);
-
-        // Malformed or unrelated old metadata is not silently accepted.
-        for invalid in [
-            serde_json::json!(0),
-            serde_json::json!(5),
-            serde_json::json!("4"),
-        ] {
-            value.pointer_mut(pointer).unwrap()["model_retry_attempts"] = invalid;
-            fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
-            if pointer.contains("configuration") {
-                assert!(f.agent.load().is_err());
-            } else {
-                assert!(f.session.load().is_err());
-            }
-        }
-        fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
+        let bytes = serde_json::to_vec(&value).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let error = if pointer.contains("configuration") {
+            f.agent.load().unwrap_err()
+        } else {
+            f.session.load().unwrap_err()
+        };
+        assert!(matches!(
+            error, StorageError::InvalidObject { reason } if reason.contains("model_retry_attempts")
+        ));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
     }
-    // HostStore's generic config is opaque, not an Agent configuration.
-    let host = HostRecord::new(
-        f.host.id().clone(),
-        serde_json::json!({
-            "session_defaults": {"execution": {"model_retry_attempts": 0}}
-        }),
-        2,
-    );
-    f.host.save_host(&host).unwrap();
-    assert_eq!(f.host.load_host::<serde_json::Value>().unwrap(), host);
 }

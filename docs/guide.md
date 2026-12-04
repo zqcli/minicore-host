@@ -1,7 +1,7 @@
 # Host Configuration & Tool Approval Guide
 
 > - **Purpose**: Operator and user reference for the Host JSON configuration directory, `default_model` fallback, instruction layers, explicit reload, and built-in tool approval.
-> - **Baseline**: `0.15.4` · **Updated**: `2026-12-03`
+> - **Baseline**: `0.15.5` · **Updated**: `2026-12-04`
 > - **Update when**: Changing `host.json`/`agents/*.json`/`roles/*.json` schemas, CLI startup flags, fallback rules, or tool approval policies. Keep protocol semantics in `SPEC.md`.
 
 ## Table of Contents
@@ -81,12 +81,11 @@ Existing files and the embedded fallback are not changed.
 
 ## Providers & models
 
-**Upgrading to 0.15.4:** Remove `model_retry_attempts` from the execution settings
+**Retry configuration:** Remove `model_retry_attempts` from the execution settings
 in Agent files or API requests. To preserve an old limit, set top-level
 `model_retries` in `host.json` to the old count minus one. There is one
-Host-wide limit; choose a value if Agents used different limits. Existing
-saved Session and inline Agent records still load; their retired retry count
-is ignored and history does not need migration. A provider
+Host-wide limit; choose a value if Agents used different limits. Saved Agent and
+Session configuration records containing the removed field are rejected too; Host does not rewrite them or their transcripts. A provider
 configured with `stream: "wss"` no longer falls back. Use `"sse"` for a
 channel that cannot serve Responses over WebSocket.
 
@@ -256,7 +255,7 @@ resolving without changing the data root.
 See [example-config/agents/assistant.json](../example-config/agents/assistant.json)
 and [example-config/roles/coding.json](../example-config/roles/coding.json).
 `session_defaults.reasoning`, `session_defaults.tools`, and `session_defaults.execution`
-(including individual timeout, retry, and `compaction` fields) all carry built-in defaults,
+(including individual timeout and `compaction` fields) all carry built-in defaults,
 so Agent files only need to declare `model` plus any settings they override.
 
 - `key` is the stable declaration identity within one Host; `name` is the

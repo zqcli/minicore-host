@@ -153,37 +153,6 @@ async fn key_publication_closes_network_peers_but_preserves_local_stdio_operator
     local_server.await.unwrap().unwrap();
 }
 
-#[tokio::test]
-async fn failed_or_unchanged_publication_keeps_network_connection_and_valid_key() {
-    let (host, _) = fixture();
-    let trusted = host.connect().unwrap();
-    let server = Server::start(host.clone()).await;
-    let client = server.client(FIRST).await.unwrap();
-    let before = client.info(options(500)).await.unwrap().control;
-    // Failure represents the configuration owner's version/whole-candidate
-    // rejection, not an implementation of the deferred host.reload workflow.
-    let rejected = Fault::new(
-        FaultKind::HostMethodUnavailable,
-        "fixture publication rejected",
-    );
-    assert_eq!(
-        host.publish_network_configuration(
-            &trusted.caller(),
-            Some(SECOND.into()),
-            || Err::<(), _>(rejected.clone())
-        ),
-        Err(rejected)
-    );
-    assert!(matches!(
-        server.client(SECOND).await,
-        Err(CallError::Business(_))
-    ));
-    host.publish_network_configuration(&trusted.caller(), Some(FIRST.into()), || Ok(()))
-        .unwrap();
-    assert_eq!(client.info(options(500)).await.unwrap().control, before);
-    assert!(server.client(FIRST).await.is_ok());
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn old_network_request_blocked_before_acceptance_cannot_borrow_new_key_authority() {
     let (host, resources) = fixture();

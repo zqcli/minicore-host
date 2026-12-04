@@ -296,15 +296,11 @@ impl ConnectionRegistry {
     /// child calls, or reentry. A failed commit leaves authentication unchanged.
     pub(crate) fn publish_network<T>(
         &self,
-        caller: Option<&CallerContext>,
         candidate: Option<String>,
         publish: impl FnOnce() -> Result<T, Fault>,
     ) -> Result<T, Fault> {
         let candidate = candidate.map(AccessKey::new).transpose()?;
         let mut state = self.state.lock().expect("connection mutex poisoned");
-        if let Some(caller) = caller {
-            self.check(&state, caller, true)?;
-        }
         let result = publish()?;
         let before_matches = {
             let new_effective = state.override_network_key.as_ref().or(candidate.as_ref());
@@ -659,14 +655,14 @@ mod network_tests {
         for invalid in ["", " \t\n"] {
             assert!(
                 registry
-                    .publish_network(None, Some(invalid.into()), || Ok(()))
+                    .publish_network(Some(invalid.into()), || Ok(()))
                     .is_err()
             );
         }
         let key = AccessKey::new(FIRST.into()).unwrap();
         assert_eq!(format!("{key:?}"), "AccessKey([REDACTED])");
         registry
-            .publish_network(None, Some(FIRST.into()), || Ok(()))
+            .publish_network(Some(FIRST.into()), || Ok(()))
             .unwrap();
         assert!(registry.connect_network("").is_err());
         assert!(registry.connect_network(SECOND).is_err());
@@ -678,7 +674,7 @@ mod network_tests {
     fn publication_failure_and_same_key_preserve_original_connections() {
         let registry = registry();
         registry
-            .publish_network(None, Some(FIRST.into()), || Ok(()))
+            .publish_network(Some(FIRST.into()), || Ok(()))
             .unwrap();
         let operator = registry.connect_network(FIRST).unwrap();
         let before = registry.snapshot(&operator.caller()).unwrap();
@@ -687,16 +683,12 @@ mod network_tests {
             "fixture candidate cannot be published",
         );
         assert_eq!(
-            registry.publish_network(
-                Some(&operator.caller()),
-                Some(SECOND.into()),
-                || Err::<(), _>(failure.clone())
-            ),
+            registry.publish_network(Some(SECOND.into()), || Err::<(), _>(failure.clone())),
             Err(failure)
         );
         assert!(registry.connect_network(SECOND).is_err());
         assert_eq!(
-            registry.publish_network(Some(&operator.caller()), Some(FIRST.into()), || Ok(42)),
+            registry.publish_network(Some(FIRST.into()), || Ok(42)),
             Ok(42)
         );
         assert_eq!(registry.snapshot(&operator.caller()).unwrap(), before);
@@ -714,7 +706,7 @@ mod network_tests {
     async fn successful_key_commit_invalidates_network_only_before_returning() {
         let registry = registry();
         registry
-            .publish_network(None, Some(FIRST.into()), || Ok(()))
+            .publish_network(Some(FIRST.into()), || Ok(()))
             .unwrap();
         let operator = registry.connect_network(FIRST).unwrap();
         let observer = registry.connect_network(FIRST).unwrap();
@@ -722,7 +714,7 @@ mod network_tests {
         let revocation = operator.closed();
         let mut published = false;
         registry
-            .publish_network(Some(&operator.caller()), Some(SECOND.into()), || {
+            .publish_network(Some(SECOND.into()), || {
                 published = true;
                 Ok(())
             })
@@ -756,27 +748,15 @@ mod network_tests {
     }
 
     #[test]
-    fn local_operator_survives_rotation_and_readonly_cannot_publish() {
+    fn local_operator_survives_network_key_rotation() {
         let registry = registry();
         let local = registry.connect().unwrap();
         registry
-            .publish_network(None, Some(FIRST.into()), || Ok(()))
+            .publish_network(Some(FIRST.into()), || Ok(()))
             .unwrap();
-        let network = registry.connect_network(FIRST).unwrap();
-        let mut called = false;
-        assert_eq!(
-            registry
-                .publish_network(Some(&network.caller()), Some(SECOND.into()), || {
-                    called = true;
-                    Ok(())
-                })
-                .unwrap_err()
-                .kind(),
-            Some(FaultKind::HostAccessReadOnly)
-        );
-        assert!(!called);
+        let _network = registry.connect_network(FIRST).unwrap();
         registry
-            .publish_network(Some(&local.caller()), Some(SECOND.into()), || Ok(()))
+            .publish_network(Some(SECOND.into()), || Ok(()))
             .unwrap();
         assert_eq!(registry.snapshot(&local.caller()).unwrap().revision, 1);
         assert!(registry.accept(&local.caller(), || Ok(())).is_ok());
@@ -793,7 +773,7 @@ mod network_tests {
     fn acceptance_and_key_commit_have_one_linearization_boundary() {
         let registry = registry();
         registry
-            .publish_network(None, Some(FIRST.into()), || Ok(()))
+            .publish_network(Some(FIRST.into()), || Ok(()))
             .unwrap();
         let network = registry.connect_network(FIRST).unwrap();
         let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
@@ -812,7 +792,7 @@ mod network_tests {
         let (commit_tx, commit_rx) = std::sync::mpsc::channel();
         let publishing = std::thread::spawn(move || {
             publishing_registry
-                .publish_network(None, Some(SECOND.into()), || {
+                .publish_network(Some(SECOND.into()), || {
                     commit_tx.send(()).unwrap();
                     Ok(())
                 })
@@ -871,7 +851,7 @@ mod network_tests {
         );
 
         // A config reload publishing `None` keeps the runtime override active.
-        registry.publish_network(None, None, || Ok(())).unwrap();
+        registry.publish_network(None, || Ok(())).unwrap();
         assert!(registry.accept(&remote.caller(), || Ok(())).is_ok());
 
         // Local cannot reclaim while remote still holds operator.

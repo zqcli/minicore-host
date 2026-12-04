@@ -102,7 +102,7 @@ impl Host {
             .map_err(|error| Fault::new(FaultKind::HostInternalUnexpected, error.to_string()))?;
         let access = ConnectionRegistry::new(id.clone(), incarnation.clone());
         let (configuration, key) = ConfigurationOwner::new(candidate, revision);
-        access.publish_network(None, key, || Ok(()))?;
+        access.publish_network(key, || Ok(()))?;
         let resources: Arc<dyn ResourceResolver> = configuration.clone();
         let owner = Arc::new_cyclic(|weak| Self {
             self_weak: weak.clone(),

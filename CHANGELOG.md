@@ -1,10 +1,16 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.15.4` · **Updated**: `2026-12-03`
+> - **Baseline**: `0.15.5` · **Updated**: `2026-12-04`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
+
+## 0.15.5 — 2026-12-04
+
+- Reject retired retry settings in persisted Agent and Session configuration instead of silently dropping them. Stored records and transcripts are not rewritten.
+- Remove the obsolete embedding-only configuration publication hook; use the canonical Host reload path.
+- Require shared RPC registration and WSS verification for new public business APIs.
 
 ## 0.15.4 — 2026-12-03
 

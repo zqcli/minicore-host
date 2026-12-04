@@ -578,7 +578,7 @@ fn read_object<T: DeserializeOwned + Serialize>(
     dir: &Directory,
     name: &str,
 ) -> Result<T, StorageError> {
-    let mut value = strict_json::value(&dir.read_metadata(name)?)
+    let value = strict_json::value(&dir.read_metadata(name)?)
         .map_err(|reason| StorageError::InvalidObject { reason })?;
     let version = value
         .get("schema_version")
@@ -591,23 +591,6 @@ fn read_object<T: DeserializeOwned + Serialize>(
             found: version,
             supported: SCHEMA_VERSION,
             position: None,
-        });
-    }
-    // Retirement is disk-only: prior Agent/Session metadata stays readable while
-    // config and RPC remain strict. No transcript or stored bytes are rewritten.
-    let execution_path = match name {
-        "host.json" => None,
-        "session.json" => Some("/data/effective_config/execution"),
-        _ => Some("/data/configuration/config/session_defaults/execution"),
-    };
-    if let Some(execution) = execution_path
-        .and_then(|path| value.pointer_mut(path))
-        .and_then(serde_json::Value::as_object_mut)
-        && let Some(attempts) = execution.remove("model_retry_attempts")
-        && !attempts.as_u64().is_some_and(|n| (1..=4).contains(&n))
-    {
-        return Err(StorageError::InvalidObject {
-            reason: "invalid retired model_retry_attempts in stored metadata".into(),
         });
     }
     strict_json::decode(value).map_err(|reason| StorageError::InvalidObject { reason })
