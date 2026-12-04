@@ -671,11 +671,13 @@ async fn real_agent_save_failure_reports_partial_host_and_sibling_commits() {
     let HostReloadResult::PartiallyApplied {
         config_revision,
         agents,
+        session_error,
     } = result
     else {
         panic!("expected real partial result")
     };
     assert_eq!(config_revision, 1);
+    assert_eq!(session_error, None);
     assert!(matches!(&agents[0], AgentConfigurationResult::Updated { key, .. } if key == "a"));
     assert!(
         matches!(&agents[1], AgentConfigurationResult::Failed { key, agent_id: Some(id), .. } if key == "b" && id == &b.agent_id)
@@ -722,14 +724,18 @@ async fn reload_reports_session_model_save_failure_at_the_published_host_revisio
     std::fs::rename(&record, &backup).unwrap();
     std::fs::create_dir(&record).unwrap();
 
-    let HostReloadResult::Failed {
+    let HostReloadResult::PartiallyApplied {
         config_revision,
-        error,
+        agents,
+        session_error: Some(error),
     } = reload(&host, &caller).await
     else {
         panic!("expected the actual Session save fault");
     };
     assert_eq!(config_revision, 1);
+    assert!(
+        matches!(&agents[..], [AgentConfigurationResult::Unchanged { key, .. }] if key == "main")
+    );
     assert_eq!(error.kind(), Some(FaultKind::SessionHistoryWriteFailed));
     assert_eq!(
         host.config_get(&caller).unwrap().config_revision,

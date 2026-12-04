@@ -528,18 +528,9 @@ impl HostConfig {
 
     /// Resolves the fallback model for an open Session whose saved model is no
     /// longer present in `self.models`:
-    /// 1. The owning Agent's `session_defaults.model` (if configured)
-    /// 2. `self.default_model` (if configured)
-    /// 3. The first configured model in `self.models`
-    pub fn resolve_fallback_model(
-        &self,
-        agent_default: Option<&ModelRef>,
-    ) -> Option<&ModelSettings> {
-        if let Some(target) = agent_default
-            && let Some(found) = self.models.iter().find(|m| &m.model == target)
-        {
-            return Some(found);
-        }
+    /// 1. `self.default_model` (if configured)
+    /// 2. The first configured model in `self.models`
+    pub fn resolve_fallback_model(&self) -> Option<&ModelSettings> {
         if let Some(target) = &self.default_model
             && let Some(found) = self.models.iter().find(|m| &m.model == target)
         {
@@ -994,7 +985,7 @@ mod tests {
     }
 
     #[test]
-    fn default_model_validation_and_three_level_fallback_resolution() {
+    fn default_model_validation_and_fallback_resolution() {
         let mut cfg = HostConfig {
             providers: BTreeMap::from([("p".into(), sample_provider())]),
             models: vec![sample_model("p/first"), sample_model("p/second")],
@@ -1006,27 +997,17 @@ mod tests {
         cfg.default_model = Some("p/second".parse().unwrap());
         assert!(cfg.validate().is_ok());
 
-        let first: ModelRef = "p/first".parse().unwrap();
-        let gone: ModelRef = "p/gone".parse().unwrap();
         assert_eq!(
-            cfg.resolve_fallback_model(Some(&first)).unwrap().model,
-            first
-        );
-        assert_eq!(
-            cfg.resolve_fallback_model(Some(&gone))
-                .unwrap()
-                .model
-                .as_str(),
+            cfg.resolve_fallback_model().unwrap().model.as_str(),
             "p/second"
         );
         cfg.default_model = None;
         assert_eq!(
-            cfg.resolve_fallback_model(Some(&gone))
-                .unwrap()
-                .model
-                .as_str(),
+            cfg.resolve_fallback_model().unwrap().model.as_str(),
             "p/first"
         );
+        cfg.models.clear();
+        assert!(cfg.resolve_fallback_model().is_none());
     }
 
     #[test]

@@ -59,9 +59,8 @@ impl SessionController {
     }
 
     /// Reconciles an open Session whose persisted model is no longer configured
-    /// in `host_config.models` by falling back to the Host's 3-level default
-    /// model chain (Agent default -> Host `default_model` -> first configured
-    /// model) and adjusting incompatible `reasoning`/`web_search` settings.
+    /// in `host_config.models` by falling back to Host `default_model`, then the
+    /// first configured model, and adjusting incompatible reasoning/web search.
     ///
     /// Sessions whose model is still configured, closed Sessions, and Hosts with
     /// an empty model catalog are never modified.
@@ -70,7 +69,7 @@ impl SessionController {
         host_config: &crate::HostConfig,
         agent_defaults: &SessionDefaults,
     ) -> Result<(), Fault> {
-        let Some(fallback) = host_config.resolve_fallback_model(Some(&agent_defaults.model)) else {
+        let Some(fallback) = host_config.resolve_fallback_model() else {
             return Ok(());
         };
         self.ensure_executor()?;
@@ -734,6 +733,61 @@ mod activity_tests {
             mode: MessageMode::FollowUp,
             text: "accepted while paused".into(),
             in_reply_to: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_models_choose_host_default_without_changing_valid_sessions() {
+        for (host_default, keep_original, expected) in [
+            (Some("fixture/host"), false, "fixture/host"),
+            (None, false, "fixture/first"),
+            (Some("fixture/host"), true, "default"),
+        ] {
+            let (_dir, owner, store, _) = fixture(false);
+            let original = store.load().unwrap();
+            let model = |name: &str| minicore_host_config::ModelSettings {
+                model: name.parse().unwrap(),
+                provider: "fixture".into(),
+                provider_model: name.into(),
+                context_window: 128_000,
+                supported_reasoning: vec![ReasoningPreference::Auto],
+                default_reasoning: None,
+                supports_tools: true,
+                web_search: None,
+            };
+            let mut config = crate::HostConfig {
+                models: vec![
+                    model("fixture/first"),
+                    model("fixture/agent"),
+                    model("fixture/host"),
+                ],
+                default_model: host_default.map(|name| name.parse().unwrap()),
+                ..Default::default()
+            };
+            if keep_original {
+                config
+                    .models
+                    .push(model(original.data.effective_config.model.as_str()));
+            }
+            owner
+                .reconcile_missing_model_owned(
+                    &config,
+                    &SessionDefaults {
+                        model: "fixture/agent".parse().unwrap(),
+                        ..SessionDefaults::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let committed = store.load().unwrap();
+            assert_eq!(committed.data.effective_config.model.as_str(), expected);
+            assert_eq!(
+                committed.data.config_revision,
+                original.data.config_revision + u64::from(!keep_original)
+            );
+            if keep_original {
+                assert_eq!(committed, original);
+            }
         }
     }
 

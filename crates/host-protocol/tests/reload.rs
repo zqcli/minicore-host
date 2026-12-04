@@ -58,6 +58,7 @@ fn reload_rejects_aliases_unrelated_targets_and_inconsistent_phase_fields() {
         json!({"status":"restart_required","config_revision":3,"fields":["network_listen"]}),
         json!({"status":"restart_required","config_revision":3,"fields":["logging","logging"]}),
         json!({"status":"applied","config_revision":4,"fields":["logging"]}),
+        json!({"status":"partially_applied","config_revision":4,"agents":[],"session_error":null}),
     ] {
         assert!(serde_json::from_value::<HostReloadReceipt>(receipt(result)).is_err());
     }
@@ -88,11 +89,17 @@ fn reload_serialization_rejects_fabricated_empty_restart_facts() {
 #[test]
 fn reload_partial_results_require_real_failed_owner_facts() {
     let failure = json!({"status":"failed","key":"writer","agent_id":ID,"error":Fault::new(FaultKind::HostStorageUnavailable,"save failed")});
-    let wire = receipt(
+    let session_error = Fault::new(FaultKind::SessionHistoryWriteFailed, "Session save failed");
+    for result in [
         json!({"status":"partially_applied","config_revision":4,"agents":[failure.clone()]}),
-    );
-    let parsed: HostReloadReceipt = serde_json::from_value(wire.clone()).unwrap();
-    assert_eq!(serde_json::to_value(parsed).unwrap(), wire);
+        json!({"status":"partially_applied","config_revision":4,"agents":[],"session_error":session_error}),
+        json!({"status":"partially_applied","config_revision":4,"agents":[failure.clone()],"session_error":session_error}),
+        json!({"status":"partially_applied","config_revision":4,"agents":[{"status":"unchanged","key":"writer","agent_id":ID,"config_revision":2}],"session_error":session_error}),
+    ] {
+        let wire = receipt(result);
+        let parsed: HostReloadReceipt = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), wire);
+    }
     assert!(
         serde_json::from_value::<HostReloadReceipt>(receipt(
             json!({"status":"applied","config_revision":4,"agents":[failure]})

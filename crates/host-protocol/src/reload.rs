@@ -117,6 +117,13 @@ pub enum HostReloadResult {
     PartiallyApplied {
         config_revision: ConfigRevision,
         agents: Vec<AgentConfigurationResult>,
+        /// The first Session model reconciliation failure after Host publication.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::present"
+        )]
+        session_error: Option<Fault>,
     },
     RestartRequired {
         config_revision: ConfigRevision,
@@ -143,13 +150,19 @@ impl HostReloadResult {
                 }
                 Ok(())
             }
-            Self::PartiallyApplied { agents, .. } => {
+            Self::PartiallyApplied {
+                agents,
+                session_error,
+                ..
+            } => {
                 for agent in agents {
                     agent.validate()?;
                 }
-                if agents.iter().all(AgentConfigurationResult::succeeded) {
+                if let Some(error) = session_error {
+                    error.validate()?;
+                } else if agents.iter().all(AgentConfigurationResult::succeeded) {
                     return Err(invalid(
-                        "partially applied reload needs an actual Agent failure",
+                        "partially applied reload needs an actual Agent or Session failure",
                     ));
                 }
                 Ok(())

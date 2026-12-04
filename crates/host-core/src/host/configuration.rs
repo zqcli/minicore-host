@@ -331,18 +331,13 @@ impl Host {
             let agents = owner
                 .apply_directory_agents(loaded.agents, existing, &request.operation_id)
                 .await;
-            let session_result = owner.reconcile_missing_session_models_owned().await;
-            let result = if agents.iter().any(|agent| !agent.succeeded()) {
-                // Keep the actual per-Agent receipt. Session save failures
-                // remain visible on their own pending metadata records.
+            let session_error = owner.reconcile_missing_session_models_owned().await.err();
+            let result = if session_error.is_some() || agents.iter().any(|agent| !agent.succeeded())
+            {
                 HostReloadResult::PartiallyApplied {
                     config_revision: revision,
                     agents,
-                }
-            } else if let Err(error) = session_result {
-                HostReloadResult::Failed {
-                    config_revision: revision,
-                    error,
+                    session_error,
                 }
             } else {
                 HostReloadResult::Applied {
@@ -390,13 +385,16 @@ impl Host {
                 owner
                     .publish_configuration(candidate, revision, store, None)
                     .await?;
-                if let Err(fault) = owner.reconcile_missing_session_models_owned().await {
-                    owner.finish_configuration_failure(None, fault.clone(), None, false);
-                    return Err(fault);
-                }
-                let result = HostReloadResult::Applied {
-                    config_revision: revision,
-                    agents: Vec::new(),
+                let result = match owner.reconcile_missing_session_models_owned().await {
+                    Ok(()) => HostReloadResult::Applied {
+                        config_revision: revision,
+                        agents: Vec::new(),
+                    },
+                    Err(error) => HostReloadResult::PartiallyApplied {
+                        config_revision: revision,
+                        agents: Vec::new(),
+                        session_error: Some(error),
+                    },
                 };
                 owner.finish_configuration(None, result.clone());
                 Ok(result)

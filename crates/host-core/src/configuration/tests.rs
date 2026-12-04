@@ -206,6 +206,109 @@ async fn actual_host_record_failure_keeps_live_configuration_and_key_and_blocks_
     .unwrap();
 }
 
+#[tokio::test]
+async fn prepared_reload_reports_session_save_failure_after_publication_as_partial() {
+    let directory = tempfile::tempdir().unwrap();
+    let host = Host::open_configured(directory.path(), config("old"), |config| async move {
+        Ok(prepared(config, "old-key"))
+    })
+    .await
+    .unwrap();
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+    let created = host
+        .create_agent_async(
+            &caller,
+            AgentCreate {
+                operation_id: OperationId::new().unwrap(),
+                name: "reload fixture".into(),
+                mode: StorageMode::Persistent,
+                config: AgentConfig::default(),
+                default_session: None,
+                initial_message: None,
+            },
+        )
+        .await
+        .unwrap();
+    let session = SessionRef {
+        agent_id: created.agent_id.unwrap(),
+        session_id: created.session_id.unwrap(),
+    };
+    let mut candidate = config("published");
+    candidate.providers.insert(
+        "fixture".into(),
+        ProviderSettings {
+            baseurl: "https://example.invalid/v1".into(),
+            api: ProviderApi::Responses,
+            api_key_env: "TEST_KEY".into(),
+            stream: None,
+            request_timeout_ms: None,
+            network: None,
+            headers: Vec::new(),
+        },
+    );
+    candidate.models.push(ModelSettings {
+        model: "fixture/fallback".parse().unwrap(),
+        provider: "fixture".into(),
+        provider_model: "fallback".into(),
+        context_window: 128_000,
+        supported_reasoning: vec![ReasoningPreference::Auto],
+        default_reasoning: None,
+        supports_tools: true,
+        web_search: None,
+    });
+    let record = directory
+        .path()
+        .join("sessions")
+        .join(session.session_id.as_str())
+        .join("session.json");
+    let backup = record.with_extension("backup");
+    std::fs::rename(&record, &backup).unwrap();
+    std::fs::create_dir(&record).unwrap();
+    let result = host
+        .reload_configuration(&caller, 0, prepared(candidate, "new-key"))
+        .await;
+    let HostReloadResult::PartiallyApplied {
+        config_revision: 1,
+        agents,
+        session_error: Some(error),
+    } = result.unwrap()
+    else {
+        panic!("expected partial reload after publication");
+    };
+    assert!(agents.is_empty());
+    assert_eq!(error.kind(), Some(FaultKind::SessionHistoryWriteFailed));
+    assert_eq!(host.config_get(&caller).unwrap().config.name, "published");
+    assert_eq!(
+        host.session_info(&caller, &session)
+            .unwrap()
+            .config
+            .model
+            .as_str(),
+        "default"
+    );
+    std::fs::remove_dir(&record).unwrap();
+    std::fs::rename(&backup, &record).unwrap();
+    assert_eq!(
+        host.reconcile_session_record(&caller, &session)
+            .await
+            .unwrap()
+            .config
+            .model
+            .as_str(),
+        "fixture/fallback"
+    );
+    host.shutdown(
+        &caller,
+        HostShutdownRequest {
+            operation_id: OperationId::new().unwrap(),
+            strategy: HostShutdownStrategy::Force,
+        },
+    )
+    .unwrap();
+    stopped(&host, &caller).await;
+}
+
 struct GatedPreparationResources {
     gate: Arc<SaveGate>,
     execution: minicore_host_runtime::ExecutionConfig,
