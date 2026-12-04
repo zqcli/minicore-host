@@ -44,7 +44,13 @@ async fn help_invalid_arguments_and_invalid_configuration_never_write_stdout_or_
     let failure = output.stderr.join("\n");
     assert!(failure.contains("HOST_CONFIG_INVALID (1601)"));
     assert!(failure.contains("parse JSON configuration"));
-    assert!(failure.contains(path.to_str().unwrap()));
+    // Host reports the canonical declaration path, which can carry a
+    // verbatim prefix on Windows even when the supplied directory does not.
+    let declaration_path = path.canonicalize().unwrap().join("host.json");
+    assert!(
+        failure.contains(declaration_path.to_str().unwrap()),
+        "{failure}"
+    );
     assert!(failure.contains("line 1"));
     assert!(!dir.path().join("root/host.json").exists());
 
