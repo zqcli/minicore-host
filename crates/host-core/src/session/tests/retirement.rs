@@ -36,7 +36,8 @@ fn idle_closed_memory_reclaims_bodies_and_root_without_a_runtime() {
         .begin_close_owned(OperationId::new().unwrap())
         .unwrap();
     diagnostic::emit(records);
-    assert!(session.retire_closed_immediately_owned().unwrap());
+    assert!(session.release_closed_immediately_owned().unwrap());
+    session.reclaim_released_memory_owned().unwrap();
     assert_eq!(
         observer.snapshot().unwrap_err().kind(),
         Some(FaultKind::AgentSessionNotFound)

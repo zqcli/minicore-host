@@ -1,5 +1,6 @@
 mod history;
 pub(super) use history::ColdHistoryCache;
+pub(crate) use history::UsageHistoryDelta;
 mod output;
 mod saved;
 

@@ -135,8 +135,8 @@ impl AgentOwner {
         for child in children {
             child.release_host_resources_owned().await?;
             if child.storage_mode() == StorageMode::Memory {
-                child.reclaim_shutdown_memory_owned()?;
-                self.remove_retired_session_owned(&child, Some(operation));
+                self.reclaim_released_memory_owned(&child, Some(operation))
+                    .await?;
             }
         }
         // No new business may enter after the Host fence. Reconciliation only

@@ -25,6 +25,7 @@ mod metadata;
 mod model;
 mod observation;
 mod query;
+pub(crate) use query::UsageHistoryDelta;
 mod tool_edits;
 mod tool_output;
 mod tree;

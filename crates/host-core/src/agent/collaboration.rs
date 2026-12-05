@@ -59,8 +59,9 @@ impl AgentOwner {
                             target.finish_close_owned(Some(&operation)).await?;
                             target.join_close_owned().await?;
                             if target.storage_mode() == StorageMode::Memory {
-                                target.retire_closed_owned().await?;
-                                owner.remove_retired_session_owned(&target, Some(&operation));
+                                owner
+                                    .retire_closed_memory_owned(&target, Some(&operation))
+                                    .await?;
                             }
                             Ok::<_, Fault>(())
                         }

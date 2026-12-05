@@ -1,78 +1,81 @@
-//! Host-owned `usage.query` and usage retention at Session cleanup.
+//! Host-owned usage projections and the retention handoff from Agent cleanup.
 use super::*;
+use crate::session::UsageHistoryDelta;
 use crate::usage::{
     StoredSessionUsage, UsageLedger, UsageQueryRequest, UsageQueryResult, now_unix_ms,
 };
+use minicore_host_storage::HistoryRecord;
 use std::collections::{BTreeSet, HashMap};
 
-struct PendingUsageUpdate {
-    key: String,
-    info: crate::SessionInfo,
-    is_delegated: bool,
-    member_name: Option<String>,
-    delta: Vec<HistoryRecordData>,
-    total_len: usize,
-    is_ephemeral: bool,
-}
-
 impl Host {
-    fn model_key_env_map(&self) -> HashMap<String, String> {
-        let cfg = self
-            .configuration
-            .state
-            .lock()
-            .expect("Host configuration mutex poisoned");
-        let config = &cfg.snapshot.config;
-        config
-            .models
-            .iter()
-            .filter_map(|m| {
-                let provider = config.provider_for(m)?;
-                Some((m.model.as_str().to_owned(), provider.api_key_env.clone()))
-            })
-            .collect()
-    }
-
     fn data_root_path(&self) -> Option<std::path::PathBuf> {
         self.store()
             .map(|store| store.canonical_path().to_path_buf())
     }
 
-    /// Captures usage before a closed memory session is reclaimed.
+    pub(crate) fn usage_is_durable(&self) -> bool {
+        self.store().is_some()
+    }
+
+    /// A settled Memory Session is offered to the Host before reclaiming it.
     pub(crate) async fn record_ephemeral_session_usage(
         self: &Arc<Self>,
         session: &SessionController,
     ) {
         if let Err(fault) = self.retain_session_usage(session, false).await {
-            // Closing memory sessions still release their resources, but a
-            // later Overall query must not conceal the failed durable write.
-            self.usage_ledger
-                .lock()
-                .expect("Host usage ledger poisoned")
-                .retention_fault
-                .get_or_insert_with(|| fault.clone());
-            crate::diagnostics::Record::new(
-                crate::diagnostics::event(
-                    tracing::Level::ERROR,
-                    minicore_host_diagnostics::Scope::Host,
-                    "host.usage",
-                    "usage.retention_failed",
-                    "Host could not persist retained Session usage",
-                    &[],
-                ),
-                minicore_host_diagnostics::EventData::default()
-                    .context(minicore_host_diagnostics::Context {
-                        agent_id: Some(session.agent_id.clone()),
-                        session_id: Some(session.id.clone()),
-                        ..self.diagnostic_context()
-                    })
-                    .fault(&fault),
-            )
-            .emit();
+            self.log_usage_retention_failure(session, &fault);
         }
     }
 
-    /// Preserve only usage telemetry, not the explicitly deleted session's labels.
+    /// Built-in MemoryHistory can be retired synchronously on a pure Memory Host.
+    pub(crate) fn record_ephemeral_usage_in_memory(&self, session: &SessionController) {
+        let Some(entry) = session
+            .usage_memory_history()
+            .and_then(|delta| retained_usage(delta, false))
+        else {
+            return;
+        };
+        let result = self
+            .usage_ledger
+            .lock()
+            .expect("Host usage ledger poisoned")
+            .record_retained(None, entry);
+        if let Err(error) = result {
+            self.log_usage_retention_failure(session, &usage_storage_fault(error));
+        }
+    }
+
+    pub(crate) fn discard_live_usage(&self, agent: &AgentId, session: &SessionId) {
+        self.usage_ledger
+            .lock()
+            .expect("Host usage ledger poisoned")
+            .persistent
+            .remove(&UsageLedger::session_key(agent, session));
+    }
+
+    fn log_usage_retention_failure(&self, session: &SessionController, fault: &Fault) {
+        crate::diagnostics::Record::new(
+            crate::diagnostics::event(
+                tracing::Level::ERROR,
+                minicore_host_diagnostics::Scope::Host,
+                "host.usage",
+                "usage.retention_failed",
+                "Host could not persist retained Session usage",
+                &[],
+            ),
+            minicore_host_diagnostics::EventData::default()
+                .context(minicore_host_diagnostics::Context {
+                    agent_id: Some(session.agent_id.clone()),
+                    session_id: Some(session.id.clone()),
+                    ..self.diagnostic_context()
+                })
+                .fault(fault),
+        )
+        .emit();
+    }
+
+    /// Explicit deletion removes labels and must not destroy its only history
+    /// if the separate retained write fails.
     pub(crate) async fn retain_deleted_session_usage(
         self: &Arc<Self>,
         session: &SessionController,
@@ -85,16 +88,12 @@ impl Host {
         session: &SessionController,
         deleted: bool,
     ) -> Result<(), Fault> {
-        let deleted_fault = |reason: &str| Fault::new(FaultKind::SessionDeleteFailed, reason);
-        let Some((info, is_delegated, member_name, delta, total_len)) =
-            session.usage_history_delta(0).await?
-        else {
-            // A memory session without readable history never loaded any usage.
-            // A failed earlier delete may already have retained the final usage.
+        let root = self.data_root_path();
+        let Some(delta) = session.usage_history_delta(0).await? else {
             if !deleted || session.storage_mode() != StorageMode::Persistent {
                 return Ok(());
             }
-            let root = self.data_root_path();
+            // A previous delete may have retained the final usage already.
             let mut ledger = self
                 .usage_ledger
                 .lock()
@@ -103,68 +102,39 @@ impl Host {
                 .ensure_loaded(root.as_deref())
                 .map_err(usage_storage_fault)?;
             let key = UsageLedger::session_key(&session.agent_id, &session.id);
-            if deleted
-                && session.storage_mode() == StorageMode::Persistent
-                && !ledger
-                    .ephemeral
-                    .get(&key)
-                    .is_some_and(|entry| entry.deleted)
+            if !ledger
+                .ephemeral
+                .get(&key)
+                .is_some_and(|entry| entry.deleted)
             {
-                return Err(deleted_fault(
+                return Err(Fault::new(
+                    FaultKind::SessionDeleteFailed,
                     "cannot read Session usage before deleting history",
                 ));
             }
             return Ok(());
         };
-        if delta.is_empty() {
+        let Some(entry) = retained_usage(delta, deleted) else {
             return Ok(());
-        }
-        let is_delegated = is_delegated || info.delegated_by.is_some();
-        let mut entry = StoredSessionUsage::new(
-            info.agent_id,
-            info.id,
-            if deleted { None } else { info.title },
-            if deleted {
-                None
-            } else {
-                info.first_user_preview
-            },
-            info.config.model.as_str().to_owned(),
-            is_delegated,
-            info.mode == StorageMode::Memory,
-            info.last_activity_at.unix_milliseconds(),
-        );
-        entry.deleted = deleted;
-        if !deleted {
-            entry.delegated_by = info.delegated_by;
-            entry.delegation_root = info.delegation_root;
-            entry.member_name = member_name;
-        }
-        entry.ingest(&delta, &self.model_key_env_map());
-        entry.scanned_records = total_len;
-        if entry.requests.is_empty() {
-            return Ok(());
-        }
-        let root = self.data_root_path();
+        };
         let host = Arc::clone(self);
+        // Freeze once. Automatic retention retries this same entry, never a new
+        // snapshot after release, and does not block the async executor.
         tokio::task::spawn_blocking(move || {
-            let mut ledger = host
-                .usage_ledger
+            host.usage_ledger
                 .lock()
-                .expect("Host usage ledger poisoned");
-            let result = ledger
+                .expect("Host usage ledger poisoned")
                 .record_retained(root.as_deref(), entry)
                 .map_err(|error| {
                     if deleted {
-                        deleted_fault(&format!("cannot retain Session usage: {error}"))
+                        Fault::new(
+                            FaultKind::SessionDeleteFailed,
+                            format!("cannot retain Session usage: {error}"),
+                        )
                     } else {
                         usage_storage_fault(error)
                     }
-                });
-            if !deleted && let Err(fault) = &result {
-                ledger.retention_fault.get_or_insert_with(|| fault.clone());
-            }
-            result
+                })
         })
         .await
         .map_err(|_| {
@@ -175,15 +145,13 @@ impl Host {
         })?
     }
 
-    /// Read-only cross-session usage query backed by incremental `usage/index.json`
-    /// and `usage/ephemeral.jsonl` under `data_root`.
+    /// Read-only cross-session usage backed by the confirmed index and retained
+    /// ledger, plus any currently readable live observations.
     pub async fn usage_query(
         &self,
         caller: &CallerContext,
         request: UsageQueryRequest,
     ) -> Result<UsageQueryResult, Fault> {
-        // Authorize read access and collect current Agent/Session handles without
-        // holding any Host or Agent lock across async cold-history reads.
         let agents: Vec<Arc<AgentOwner>> = self.access.read(caller, || {
             Ok(self
                 .state
@@ -194,14 +162,8 @@ impl Host {
                 .cloned()
                 .collect())
         })?;
-        let mut sessions: Vec<Arc<SessionController>> = Vec::new();
-        for agent in agents {
-            sessions.extend(agent.session_handles());
-        }
-
         let root = self.data_root_path();
-        let key_env = self.model_key_env_map();
-        let cached_watermarks: HashMap<String, (i64, usize)> = {
+        let watermarks: HashMap<String, (i64, usize)> = {
             let mut ledger = self
                 .usage_ledger
                 .lock()
@@ -209,58 +171,42 @@ impl Host {
             ledger
                 .ensure_loaded(root.as_deref())
                 .map_err(usage_storage_fault)?;
-            if let Some(fault) = &ledger.retention_fault {
-                return Err(fault.clone());
-            }
             ledger
                 .persistent
                 .iter()
-                .map(|(k, v)| (k.clone(), (v.last_activity_ms, v.scanned_records)))
+                .map(|(key, entry)| (key.clone(), (entry.last_activity_ms, entry.scanned_records)))
                 .collect()
         };
-
-        let mut live_keys: BTreeSet<String> = BTreeSet::new();
-        let mut updates: Vec<PendingUsageUpdate> = Vec::new();
-
-        for session in sessions {
-            let Some((info, is_delegated, fast_len)) = session.usage_metadata() else {
+        let mut sources = Vec::new();
+        let mut updates = Vec::new();
+        for session in agents.iter().flat_map(|agent| agent.session_handles()) {
+            let Some((info, in_memory_len)) = session.usage_metadata() else {
                 continue;
             };
             let key = UsageLedger::session_key(&info.agent_id, &info.id);
-            live_keys.insert(key.clone());
+            sources.push((key.clone(), Arc::clone(&session)));
             if !request.includes_session(
                 &info.agent_id,
                 &info.id,
                 info.delegated_by.as_ref(),
                 info.delegation_root.as_ref(),
-                is_delegated || info.delegated_by.is_some(),
+                info.delegated_by.is_some(),
             ) {
                 continue;
             }
+            let cached = watermarks.get(&key).copied();
             let last_ms = info.last_activity_at.unix_milliseconds();
-            let cached = cached_watermarks.get(&key).copied();
-            let unchanged = match (cached, fast_len) {
+            let unchanged = match (cached, in_memory_len) {
                 (Some((c_ms, c_len)), Some(cur_len)) => c_ms == last_ms && c_len == cur_len,
                 (Some((c_ms, c_len)), None) => c_ms == last_ms && c_len > 0,
                 _ => false,
             };
-            if unchanged {
-                continue;
-            }
-            let from_pos = cached.map_or(0, |(_, len)| len);
-            let is_ephemeral = info.mode == StorageMode::Memory;
-            if let Some((fresh_info, fresh_del, member_name, delta, total_len)) =
-                session.usage_history_delta(from_pos).await?
+            if !unchanged
+                && let Some(snapshot) = session
+                    .usage_history_delta(cached.map_or(0, |(_, len)| len))
+                    .await?
             {
-                updates.push(PendingUsageUpdate {
-                    key,
-                    info: fresh_info,
-                    is_delegated: fresh_del,
-                    member_name,
-                    delta,
-                    total_len,
-                    is_ephemeral,
-                });
+                updates.push((key, snapshot));
             }
         }
 
@@ -268,79 +214,203 @@ impl Host {
             .usage_ledger
             .lock()
             .expect("Host usage ledger poisoned");
-        ledger
-            .ensure_loaded(root.as_deref())
-            .map_err(usage_storage_fault)?;
-        if let Some(fault) = &ledger.retention_fault {
-            return Err(fault.clone());
-        }
+        // Recheck ownership after the async read. Reclaim marks the Session
+        // before it calls into the ledger, without holding a Session mutex.
+        let live: BTreeSet<_> = sources
+            .into_iter()
+            .filter_map(|(key, session)| session.usage_source_is_live().then_some(key))
+            .collect();
+        let mut transient = HashMap::new();
         let mut index_dirty = false;
-        for PendingUsageUpdate {
-            key,
-            info,
-            is_delegated,
-            member_name,
-            delta,
-            total_len,
-            is_ephemeral,
-        } in updates
-        {
-            let is_delegated = is_delegated || info.delegated_by.is_some();
-            let entry = ledger.persistent.entry(key).or_insert_with(|| {
-                StoredSessionUsage::new(
-                    info.agent_id.clone(),
-                    info.id.clone(),
-                    info.title.clone(),
-                    info.first_user_preview.clone(),
-                    info.config.model.as_str().to_owned(),
-                    is_delegated,
-                    is_ephemeral,
-                    info.last_activity_at.unix_milliseconds(),
-                )
-            });
-            entry.title = info.title;
-            entry.preview = info.first_user_preview;
-            entry.default_model = info.config.model.as_str().to_owned();
-            entry.is_delegated = is_delegated;
-            if info.delegated_by.is_some() {
-                entry.delegated_by = info.delegated_by;
+        for (key, update) in updates {
+            if !live.contains(&key) {
+                continue;
             }
-            if info.delegation_root.is_some() {
-                entry.delegation_root = info.delegation_root;
-            }
-            if member_name.is_some() {
-                entry.member_name = member_name;
-            }
-            entry.last_activity_ms = info.last_activity_at.unix_milliseconds();
-            if !delta.is_empty() {
-                entry.ingest(&delta, &key_env);
-            }
-            entry.scanned_records = total_len;
-            if !is_ephemeral {
-                index_dirty = true;
+            let memory = update.info.mode == StorageMode::Memory;
+            if memory || update.confirmed {
+                let entry = ledger
+                    .persistent
+                    .entry(key)
+                    .or_insert_with(|| fresh_usage(&update));
+                let changed = merge_usage(entry, update);
+                index_dirty |= changed && !memory;
+            } else {
+                // Readable and durable are distinct. Do not let another
+                // Session's index write publish this unconfirmed range.
+                let mut entry = ledger
+                    .persistent
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_else(|| fresh_usage(&update));
+                if merge_usage(&mut entry, update) {
+                    transient.insert(key, entry);
+                }
             }
         }
-        // Drop deleted persistent sessions from the derived cache; keep ephemeral ledger intact.
-        let before = ledger.persistent.len();
-        let ledger = &mut *ledger;
-        let retained = &ledger.ephemeral;
-        ledger.persistent.retain(|key, value| {
-            live_keys.contains(key)
-                || (value.ephemeral && retained.get(key).is_none_or(|entry| !entry.deleted))
-        });
-        if ledger.persistent.len() != before {
-            index_dirty = true;
+        let cache_error = if index_dirty {
+            ledger.save_index(root.as_deref()).err()
+        } else {
+            None
+        };
+        let result = ledger.query(&request, now_unix_ms(), &live, &transient);
+        drop(ledger);
+        if let Some(error) = cache_error {
+            let fault = usage_storage_fault(error);
+            crate::diagnostics::Record::new(
+                crate::diagnostics::event(
+                    tracing::Level::ERROR,
+                    minicore_host_diagnostics::Scope::Host,
+                    "host.usage",
+                    "usage.index_save_failed",
+                    "Host could not save the rebuildable usage index",
+                    &[],
+                ),
+                minicore_host_diagnostics::EventData::default()
+                    .context(self.diagnostic_context())
+                    .fault(&fault),
+            )
+            .emit();
         }
-        if index_dirty {
-            ledger.save_index(root.as_deref());
-        }
-        Ok(ledger.query(&request, now_unix_ms()))
+        Ok(result)
     }
+}
+
+fn fresh_usage(update: &UsageHistoryDelta) -> StoredSessionUsage {
+    let info = &update.info;
+    StoredSessionUsage::new(
+        info.agent_id.clone(),
+        info.id.clone(),
+        None,
+        None,
+        info.config.model.as_str().to_owned(),
+        info.delegated_by.is_some(),
+        info.mode == StorageMode::Memory,
+        info.last_activity_at.unix_milliseconds(),
+    )
+}
+
+fn retained_usage(update: UsageHistoryDelta, deleted: bool) -> Option<StoredSessionUsage> {
+    let mut entry = fresh_usage(&update);
+    merge_usage(&mut entry, update);
+    if entry.requests.is_empty() {
+        return None;
+    }
+    entry.deleted = deleted;
+    entry.preview = None;
+    if deleted {
+        entry.title = None;
+        entry.delegated_by = None;
+        entry.delegation_root = None;
+        entry.member_name = None;
+    }
+    Some(entry)
+}
+
+fn merge_usage(entry: &mut StoredSessionUsage, update: UsageHistoryDelta) -> bool {
+    let time = update.info.last_activity_at.unix_milliseconds();
+    if update.total_len < entry.scanned_records
+        || (update.total_len == entry.scanned_records && time < entry.last_activity_ms)
+    {
+        return false;
+    }
+    let start = update
+        .records
+        .partition_point(|r| r.position < entry.scanned_records as u64);
+    ingest_native(entry, &update.records[start..]);
+    entry.scanned_records = update.total_len;
+    entry.last_activity_ms = entry.last_activity_ms.max(time);
+    entry.title = update.info.title;
+    entry.preview = update.info.first_user_preview;
+    entry.default_model = update.info.config.model.as_str().to_owned();
+    entry.is_delegated = update.info.delegated_by.is_some();
+    entry.delegated_by = update.info.delegated_by;
+    entry.delegation_root = update.info.delegation_root;
+    if update.member_name.is_some() {
+        entry.member_name = update.member_name;
+    }
+    true
+}
+
+// Adapter to the base aggregation until the native fact collection is integrated.
+fn ingest_native(entry: &mut StoredSessionUsage, records: &[HistoryRecord]) {
+    let records: Vec<_> = records.iter().map(HistoryRecordData::from_record).collect();
+    entry.ingest(&records, &HashMap::new());
 }
 
 fn usage_storage_fault(error: std::io::Error) -> Fault {
     Fault::new(
         FaultKind::HostStorageUnavailable,
-        format!("retained usage ledger is unavailable: {error}"),
+        format!("usage storage is unavailable: {error}"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use minicore_host_runtime::{
+        LoopId, UserInput,
+        history::{UserHistory, UserMessageKind},
+    };
+    use minicore_host_storage::HistoryEntry;
+
+    #[test]
+    fn overlapping_native_snapshots_do_not_repeat_input_or_retreat_the_watermark() {
+        let timestamp = Timestamp::from_unix_milliseconds(2000).unwrap();
+        let info = crate::SessionInfo {
+            created_at: timestamp,
+            last_activity_at: timestamp,
+            agent_config_revision: 0,
+            id: SessionId::new().unwrap(),
+            agent_id: AgentId::new().unwrap(),
+            title: None,
+            first_user_preview: None,
+            tree_parent: None,
+            forked_from: None,
+            mode: StorageMode::Persistent,
+            config_revision: 0,
+            config: SessionConfig::default(),
+            delegated_by: None,
+            delegation_root: None,
+        };
+        let input = |position| {
+            HistoryRecord::at(
+                info.id.clone(),
+                position,
+                timestamp,
+                HistoryEntry::Input {
+                    received_at: timestamp,
+                    turn_id: TurnId::new().unwrap(),
+                    message_id: MessageId::new().unwrap(),
+                    source: MessageSource::User,
+                    mode: MessageMode::Steer,
+                    in_reply_to: None,
+                    user: UserHistory {
+                        loop_id: LoopId::new().unwrap(),
+                        kind: UserMessageKind::Prompt,
+                        input: UserInput::text("usage overlap fixture").unwrap(),
+                    },
+                },
+            )
+        };
+        let records: Vec<_> = (0..4).map(input).collect();
+        let update = |start, end, timestamp_ms| UsageHistoryDelta {
+            info: crate::SessionInfo {
+                last_activity_at: Timestamp::from_unix_milliseconds(timestamp_ms).unwrap(),
+                ..info.clone()
+            },
+            member_name: None,
+            records: records[start..end].to_vec(),
+            total_len: end,
+            confirmed: true,
+        };
+        let initial = update(0, 2, 2000);
+        let mut entry = fresh_usage(&initial);
+        assert!(merge_usage(&mut entry, initial));
+        assert!(merge_usage(&mut entry, update(1, 4, 4000)));
+        assert!(!merge_usage(&mut entry, update(0, 3, 3000)));
+        merge_usage(&mut entry, update(0, 4, 4000));
+        assert_eq!(entry.scanned_records, 4);
+        assert_eq!(entry.last_activity_ms, 4000);
+        assert_eq!(entry.messages.user, 4);
+    }
 }

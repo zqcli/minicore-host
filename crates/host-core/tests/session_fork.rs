@@ -26,6 +26,7 @@ use std::{
 struct FixtureModel {
     descriptor: ModelDescriptor,
     seen: Arc<Mutex<Vec<ModelRequest>>>,
+    reported_usage: Usage,
 }
 impl Model for FixtureModel {
     fn descriptor(&self) -> &ModelDescriptor {
@@ -33,12 +34,11 @@ impl Model for FixtureModel {
     }
     fn start<'a>(&'a self, request: ModelRequest, _: ModelCallContext) -> ModelStartFuture<'a> {
         self.seen.lock().unwrap().push(request);
-        Box::pin(async {
+        let usage = self.reported_usage;
+        Box::pin(async move {
             Ok(Box::pin(stream::iter([
                 Ok(ModelEvent::text_delta("fixture reply")),
-                Ok(ModelEvent::Usage {
-                    usage: Usage::new(10, 4, 2),
-                }),
+                Ok(ModelEvent::Usage { usage }),
                 Ok(ModelEvent::Finish {
                     reason: ModelFinishReason::Stop,
                 }),
@@ -72,6 +72,11 @@ impl ResourceResolver for Resources {
     }
 }
 fn resources() -> (Arc<dyn ResourceResolver>, Arc<Mutex<Vec<ModelRequest>>>) {
+    resources_with_usage(Usage::new(10, 4, 2).with_provider_total_tokens(Some(16)))
+}
+fn resources_with_usage(
+    reported_usage: Usage,
+) -> (Arc<dyn ResourceResolver>, Arc<Mutex<Vec<ModelRequest>>>) {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let model = FixtureModel {
         descriptor: ModelDescriptor::new(
@@ -82,6 +87,7 @@ fn resources() -> (Arc<dyn ResourceResolver>, Arc<Mutex<Vec<ModelRequest>>>) {
         )
         .unwrap(),
         seen: seen.clone(),
+        reported_usage,
     };
     (
         Arc::new(Resources {
@@ -214,11 +220,18 @@ async fn usage(host: &Host, caller: &CallerContext) -> u64 {
         .unwrap_or(0)
 }
 async fn stop(host: &Arc<Host>, caller: &CallerContext) {
+    stop_with_strategy(host, caller, HostShutdownStrategy::Graceful).await;
+}
+async fn stop_with_strategy(
+    host: &Arc<Host>,
+    caller: &CallerContext,
+    strategy: HostShutdownStrategy,
+) {
     host.shutdown(
         caller,
         HostShutdownRequest {
             operation_id: OperationId::new().unwrap(),
-            strategy: HostShutdownStrategy::Graceful,
+            strategy,
         },
     )
     .unwrap();
@@ -833,4 +846,140 @@ async fn copied_compaction_belongs_to_the_selected_route_and_keeps_its_native_co
         );
     }
     stop(&host, &caller).await;
+}
+
+#[tokio::test]
+async fn retired_memory_usage_survives_without_an_earlier_query() {
+    for finish in [
+        None,
+        Some(HostShutdownStrategy::Graceful),
+        Some(HostShutdownStrategy::Force),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let (resources, _) =
+            resources_with_usage(Usage::new(3000, 0, 0).with_provider_total_tokens(Some(3000)));
+        let host = open(directory.path(), resources.clone()).await;
+        let connection = host.connect().unwrap();
+        let caller = connection.caller();
+        let primary = create(&host, &caller, StorageMode::Persistent).await;
+        let temporary = create(&host, &caller, StorageMode::Memory).await;
+        let memory_agent = AgentRef {
+            host_id: host.info(&caller).unwrap().host_id,
+            agent_id: temporary.agent_id.clone(),
+        };
+        send(&host, &caller, &primary, "3k durable session").await;
+        for text in ["private first", "private second", "private third"] {
+            send(&host, &caller, &temporary, text).await;
+        }
+        let usage_dir = directory.path().join("usage");
+        assert!(!usage_dir.join("ephemeral.jsonl").exists());
+        if let Some(strategy) = finish {
+            stop_with_strategy(&host, &caller, strategy).await;
+        } else {
+            host.session_close(
+                &caller,
+                &temporary,
+                SessionCloseRequest {
+                    operation_id: OperationId::new().unwrap(),
+                },
+            )
+            .unwrap();
+            until(|| host.session_info(&caller, &temporary).is_err()).await;
+            until(|| host.agent_info(&caller, &memory_agent).is_err()).await;
+            stop(&host, &caller).await;
+        }
+        drop(connection);
+        drop(host);
+        let ledger = std::fs::read_to_string(usage_dir.join("ephemeral.jsonl")).unwrap();
+        assert_eq!(ledger.lines().count(), 1, "one frozen snapshot");
+        assert!(!ledger.contains("private first") && !ledger.contains("private second"));
+        let reopened = open(directory.path(), resources).await;
+        let connection = reopened.connect().unwrap();
+        let caller = connection.caller();
+        assert_eq!(usage(&reopened, &caller).await, 12000);
+        let exact = reopened
+            .usage_query(
+                &caller,
+                UsageQueryRequest {
+                    session: Some(temporary.clone()),
+                    ..UsageQueryRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(exact.tokens.total, Some(9000));
+        assert_eq!(exact.requests_total, 3);
+        let index = std::fs::read_to_string(usage_dir.join("index.json")).unwrap();
+        assert!(!index.contains(temporary.session_id.as_str()));
+        stop(&reopened, &caller).await;
+    }
+}
+
+#[tokio::test]
+async fn retention_write_failure_logs_without_poisoning_unrelated_usage() {
+    use minicore_host_diagnostics::{Options, Output, ShutdownOutcome};
+    use tracing::instrument::WithSubscriber;
+
+    let directory = tempfile::tempdir().unwrap();
+    let logs = tempfile::NamedTempFile::new().unwrap();
+    let mut options = Options::new("usage-retention-fixture");
+    options.level = tracing::Level::TRACE;
+    options.output = Output::File(logs.path().into());
+    let (dispatch, guard) = minicore_host_diagnostics::prepare(options).unwrap();
+    async {
+        let (resources, _) =
+            resources_with_usage(Usage::new(3000, 0, 0).with_provider_total_tokens(Some(3000)));
+        let host = open(directory.path(), resources).await;
+        let connection = host.connect().unwrap();
+        let caller = connection.caller();
+        let primary = create(&host, &caller, StorageMode::Persistent).await;
+        let temporary = create(&host, &caller, StorageMode::Memory).await;
+        send(&host, &caller, &primary, "3k stays queryable").await;
+        for text in ["9k total part 1", "9k total part 2", "9k total part 3"] {
+            send(&host, &caller, &temporary, text).await;
+        }
+        let usage_dir = directory.path().join("usage");
+        std::fs::create_dir_all(usage_dir.join("index.json.tmp")).unwrap();
+        assert_eq!(usage(&host, &caller).await, 12000);
+        assert_eq!(usage(&host, &caller).await, 12000);
+        std::fs::create_dir(usage_dir.join("ephemeral.jsonl")).unwrap();
+        host.session_close(
+            &caller,
+            &temporary,
+            SessionCloseRequest {
+                operation_id: OperationId::new().unwrap(),
+            },
+        )
+        .unwrap();
+        until(|| host.session_info(&caller, &temporary).is_err()).await;
+        assert_eq!(usage(&host, &caller).await, 3000);
+        let exact = host
+            .usage_query(
+                &caller,
+                UsageQueryRequest {
+                    session: Some(temporary),
+                    ..UsageQueryRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(exact.tokens.total, None);
+        stop(&host, &caller).await;
+    }
+    .with_subscriber(dispatch)
+    .await;
+    assert_eq!(
+        guard.shutdown(Duration::from_secs(2)),
+        ShutdownOutcome::Flushed
+    );
+    let log = std::fs::read_to_string(logs.path()).unwrap();
+    let rows: Vec<serde_json::Value> = log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    for event in ["usage.index_save_failed", "usage.retention_failed"] {
+        let matches: Vec<_> = rows.iter().filter(|row| row["event"] == event).collect();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0]["fault_code"], 1101);
+    }
 }

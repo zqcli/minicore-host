@@ -21,19 +21,54 @@ impl AgentOwner {
                 .collect::<Vec<_>>()
         };
         for child in children {
-            if child.storage_mode() != StorageMode::Memory {
+            if !child.ready_for_memory_retirement_owned() {
                 continue;
             }
-            if let Ok(host) = self.access.host_owned() {
-                host.record_ephemeral_session_usage(&child).await;
+            let claimed = {
+                let mut state = self.state.lock().expect("Agent mutex poisoned");
+                !state.deleting
+                    && !state.deleting_sessions.contains(&child.id)
+                    && state.closing.contains(&child.id)
+                    && state.close_running.insert(child.id.clone())
+            };
+            if !claimed {
+                continue;
             }
-            if child.retire_closed_owned().await.is_ok() {
-                self.remove_retired_session_owned(&child, None);
-            }
+            // Only a settled closed Session can reach this release path; use
+            // the same direct-owner reservation as explicit/internal close.
+            let _ = self.retire_closed_memory_owned(&child, None).await;
+            self.state
+                .lock()
+                .expect("Agent mutex poisoned")
+                .close_running
+                .remove(&child.id);
+            self.changed.notify_waiters();
         }
         self.join_empty_owner_tasks().await;
         self.try_retire_empty_owned(None);
     }
+    pub(super) async fn retire_closed_memory_owned(
+        &self,
+        child: &Arc<SessionController>,
+        operation: Option<&OperationId>,
+    ) -> Result<(), Fault> {
+        child.release_closed_resources_owned().await?;
+        self.reclaim_released_memory_owned(child, operation).await
+    }
+
+    pub(super) async fn reclaim_released_memory_owned(
+        &self,
+        child: &Arc<SessionController>,
+        operation: Option<&OperationId>,
+    ) -> Result<(), Fault> {
+        if let Ok(host) = self.access.host_owned() {
+            host.record_ephemeral_session_usage(child).await;
+        }
+        child.reclaim_released_memory_owned()?;
+        self.remove_retired_session_owned(child, operation);
+        Ok(())
+    }
+
     async fn join_empty_owner_tasks(&self) {
         let tasks = {
             let mut state = self.state.lock().expect("Agent mutex poisoned");
@@ -103,6 +138,9 @@ impl AgentOwner {
             state.sessions.remove(&child.id)
         };
         drop(removed);
+        if let Ok(host) = self.access.host_owned() {
+            host.discard_live_usage(&self.id, &child.id);
+        }
         self.changed.notify_waiters();
         self.session_removed_record(&child.id, child.storage_mode(), operation)
             .emit();

@@ -2,7 +2,7 @@ use super::*;
 use tracing::{Instrument, instrument::WithSubscriber};
 
 impl Host {
-    pub(super) fn ensure_retirement_watch(&self) {
+    pub(crate) fn ensure_retirement_watch(&self) {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };

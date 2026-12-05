@@ -135,7 +135,7 @@ impl SessionController {
     }
     /// Only the built-in no-resource MemoryHistory may retire without an async
     /// worker. Custom backends still receive their explicit release callback.
-    pub(crate) fn retire_closed_immediately_owned(self: &Arc<Self>) -> Result<bool, Fault> {
+    pub(crate) fn release_closed_immediately_owned(self: &Arc<Self>) -> Result<bool, Fault> {
         if self.backend.as_ref().type_id() != std::any::TypeId::of::<MemoryHistory>() {
             return Ok(false);
         }
@@ -211,29 +211,34 @@ impl SessionController {
             state.load_id = None;
         }
         self.scope_root_closed_owned();
-        self.reclaim_bodies();
         Ok(true)
     }
-    /// Host stopped ends a memory entity's running lifetime, independently of
-    /// business close. The direct Agent invokes this only after actual release.
-    pub(crate) fn reclaim_shutdown_memory_owned(&self) -> Result<(), Fault> {
+    /// A direct Agent reclaims Memory bodies only after actual release and
+    /// after it has offered the settled numbers to the Host ledger.
+    pub(crate) fn reclaim_released_memory_owned(&self) -> Result<(), Fault> {
         {
             let state = self.state.lock().expect("Session mutex poisoned");
             if state.info.mode != StorageMode::Memory || !state.released || state.releasing {
                 return Err(Fault::new(
                     FaultKind::SessionBusy,
-                    "shutdown memory reclamation requires completed resource retirement",
+                    "memory reclamation requires completed resource retirement",
                 ));
             }
         }
         self.reclaim_bodies();
         Ok(())
     }
-    pub(crate) async fn retire_closed_owned(self: &Arc<Self>) -> Result<(), Fault> {
+    pub(crate) async fn release_closed_resources_owned(self: &Arc<Self>) -> Result<(), Fault> {
         self.release_resources(true).await?;
         self.scope_root_closed_owned();
-        self.reclaim_bodies();
         Ok(())
+    }
+
+    pub(crate) fn ready_for_memory_retirement_owned(&self) -> bool {
+        let state = self.state.lock().expect("Session mutex poisoned");
+        state.info.mode == StorageMode::Memory
+            && state.lifecycle == SessionLifecycle::Closed
+            && Self::work_settled(&state)
     }
     pub(super) fn reclaim_bodies(&self) {
         let retired = {

@@ -11,14 +11,14 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use minicore_host_protocol::{AgentId, Fault, SessionId, SessionRef, TurnOutcome};
+use minicore_host_protocol::{AgentId, SessionId, SessionRef, TurnOutcome};
 use minicore_host_runtime::model::Usage;
 use minicore_host_runtime::tools::ToolResultOutcome;
 use serde::{Deserialize, Serialize};
 
 use crate::{HistoryItemData, HistoryRecordData};
 
-const INDEX_SCHEMA_VERSION: u32 = 2;
+const INDEX_SCHEMA_VERSION: u32 = 3;
 const DEFAULT_TOP_SESSIONS_LIMIT: usize = 50;
 
 fn default_true() -> bool {
@@ -463,7 +463,6 @@ struct UsageIndexFile {
 #[derive(Default)]
 pub(crate) struct UsageLedger {
     loaded: bool,
-    pub(crate) retention_fault: Option<Fault>,
     pub(crate) persistent: BTreeMap<String, StoredSessionUsage>,
     pub(crate) ephemeral: BTreeMap<String, StoredSessionUsage>,
 }
@@ -488,6 +487,7 @@ impl UsageLedger {
             && parsed.schema_version == INDEX_SCHEMA_VERSION
         {
             self.persistent = parsed.sessions;
+            self.persistent.retain(|_, entry| !entry.ephemeral);
         }
         let file = match fs::File::open(dir.join("ephemeral.jsonl")) {
             Ok(file) => Some(file),
@@ -528,29 +528,28 @@ impl UsageLedger {
         Ok(())
     }
 
-    pub(crate) fn save_index(&self, data_root: Option<&Path>) {
+    pub(crate) fn save_index(&self, data_root: Option<&Path>) -> std::io::Result<()> {
         let Some(root) = data_root else {
-            return;
+            return Ok(());
         };
         let dir = usage_dir(root);
-        if fs::create_dir_all(&dir).is_err() {
-            return;
-        }
+        fs::create_dir_all(&dir)?;
         let payload = UsageIndexFile {
             schema_version: INDEX_SCHEMA_VERSION,
-            sessions: self.persistent.clone(),
+            sessions: self
+                .persistent
+                .iter()
+                .filter(|(_, entry)| !entry.ephemeral)
+                .map(|(key, entry)| (key.clone(), entry.clone()))
+                .collect(),
         };
-        let Ok(bytes) = serde_json::to_vec(&payload) else {
-            return;
-        };
+        let bytes = serde_json::to_vec(&payload)?;
         let tmp = dir.join("index.json.tmp");
         let target = dir.join("index.json");
-        if let Ok(mut f) = fs::File::create(&tmp)
-            && f.write_all(&bytes).is_ok()
-            && f.sync_all().is_ok()
-        {
-            let _ = fs::rename(&tmp, &target);
-        }
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        fs::rename(tmp, target)
     }
 
     pub(crate) fn record_retained(
@@ -567,49 +566,59 @@ impl UsageLedger {
         {
             return Ok(());
         }
-        let saved = data_root.map_or(Ok(()), |root| {
+        if let Some(root) = data_root {
             let dir = usage_dir(root);
-            fs::create_dir_all(&dir)?;
             let mut line = serde_json::to_vec(&entry)?;
             line.push(b'\n');
-            let mut file = OpenOptions::new()
-                .create(true)
-                .read(true)
-                .write(true)
-                .truncate(false)
-                .open(dir.join("ephemeral.jsonl"))?;
-            repair_unfinished_usage_append(&mut file)?;
-            file.seek(SeekFrom::End(0))?;
-            file.write_all(&line)?;
-            file.sync_all()
-        });
-        if entry.deleted {
-            // Never discard the only full history after a failed retained write.
-            saved?;
-            self.ephemeral.insert(key, entry);
-            Ok(())
-        } else {
-            // Memory retirement still releases execution resources. Its caller
-            // retains the write Fault instead of claiming durable success.
-            self.ephemeral.insert(key, entry);
-            saved
+            let append = || {
+                fs::create_dir_all(&dir)?;
+                let mut file = OpenOptions::new()
+                    .create(true)
+                    .read(true)
+                    .write(true)
+                    .truncate(false)
+                    .open(dir.join("ephemeral.jsonl"))?;
+                repair_unfinished_usage_append(&mut file)?;
+                file.seek(SeekFrom::End(0))?;
+                file.write_all(&line)?;
+                file.sync_all()
+            };
+            let mut result = append();
+            if !entry.deleted {
+                // Only a frozen automatic snapshot is retried. An uncertain
+                // sync can leave a valid row; the same Session key wins once.
+                for _ in 1..3 {
+                    if result.is_ok() {
+                        break;
+                    }
+                    result = append();
+                }
+            }
+            result?;
         }
+        self.ephemeral.insert(key, entry);
+        Ok(())
     }
 
-    pub(crate) fn query(&self, request: &UsageQueryRequest, now_ms: i64) -> UsageQueryResult {
+    pub(crate) fn query(
+        &self,
+        request: &UsageQueryRequest,
+        now_ms: i64,
+        live: &BTreeSet<String>,
+        transient: &HashMap<String, StoredSessionUsage>,
+    ) -> UsageQueryResult {
         let mut all_sessions: Vec<&StoredSessionUsage> =
-            Vec::with_capacity(self.persistent.len() + self.ephemeral.len());
-        for (k, v) in &self.persistent {
-            if self
-                .ephemeral
-                .get(k)
-                .is_none_or(|retained| retained.deleted)
+            Vec::with_capacity(live.len() + self.ephemeral.len());
+        for key in live {
+            if self.ephemeral.get(key).is_none_or(|entry| entry.deleted)
+                && let Some(entry) = transient.get(key).or_else(|| self.persistent.get(key))
             {
-                all_sessions.push(v);
+                all_sessions.push(entry);
             }
         }
         all_sessions.extend(self.ephemeral.iter().filter_map(|(key, entry)| {
-            (!entry.deleted || !self.persistent.contains_key(key)).then_some(entry)
+            // Deleted retention may be staged before actual deletion succeeds.
+            (!entry.deleted || !live.contains(key)).then_some(entry)
         }));
         aggregate_usage(&all_sessions, request, now_ms)
     }
@@ -1279,7 +1288,7 @@ mod tests {
             entry.deleted = deleted;
             let key = UsageLedger::session_key(&entry.agent_id, &entry.session_id);
             assert!(ledger.record_retained(Some(dir.path()), entry).is_err());
-            assert_eq!(ledger.ephemeral.contains_key(&key), !deleted);
+            assert!(!ledger.ephemeral.contains_key(&key));
         }
     }
 
@@ -1346,7 +1355,7 @@ mod tests {
         ledger
             .persistent
             .insert(UsageLedger::session_key(&agent_id, &main_id), main);
-        ledger.save_index(Some(dir.path()));
+        ledger.save_index(Some(dir.path())).unwrap();
 
         let mut eph = StoredSessionUsage::new(
             agent_id.clone(),
@@ -1397,12 +1406,16 @@ mod tests {
         // Reload cleanly from disk in a fresh ledger.
         let mut reloaded = UsageLedger::default();
         reloaded.ensure_loaded(Some(dir.path())).unwrap();
+        let live = BTreeSet::from([UsageLedger::session_key(&agent_id, &main_id)]);
+        let transient = HashMap::new();
         let all = reloaded.query(
             &UsageQueryRequest {
                 include_delegated: true,
                 ..UsageQueryRequest::default()
             },
             1_795_860_020_000,
+            &live,
+            &transient,
         );
         assert_eq!(all.sessions_total, 2);
         assert_eq!(all.main_sessions, 1);
@@ -1422,6 +1435,8 @@ mod tests {
                 ..UsageQueryRequest::default()
             },
             1_795_860_020_000,
+            &live,
+            &transient,
         );
         assert_eq!(main_only.sessions_total, 1);
         assert_eq!(main_only.tokens.total, Some(5_350));
@@ -1434,6 +1449,8 @@ mod tests {
                 ..UsageQueryRequest::default()
             },
             1_795_860_020_000,
+            &live,
+            &transient,
         );
         assert_eq!(tree.sessions_total, 2);
         assert_eq!(tree.tokens.total, Some(7_950));
@@ -1450,6 +1467,8 @@ mod tests {
                 ..UsageQueryRequest::default()
             },
             1_795_860_020_000,
+            &live,
+            &transient,
         );
         assert_eq!(single_child.sessions_total, 1);
         assert_eq!(single_child.delegated_sessions, 1);

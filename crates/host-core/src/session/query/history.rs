@@ -477,7 +477,7 @@ impl std::io::Write for CacheByteBudget {
 }
 
 impl HistoryRecordData {
-    pub(in crate::session) fn from_record(record: &HistoryRecord) -> Self {
+    pub(crate) fn from_record(record: &HistoryRecord) -> Self {
         let response_index = match &record.entry {
             HistoryEntry::Runtime {
                 response_index,
@@ -499,78 +499,108 @@ impl HistoryRecordData {
     }
 }
 
+pub(crate) struct UsageHistoryDelta {
+    pub(crate) info: crate::SessionInfo,
+    pub(crate) member_name: Option<String>,
+    pub(crate) records: Vec<HistoryRecord>,
+    pub(crate) total_len: usize,
+    pub(crate) confirmed: bool,
+}
+
 impl SessionController {
-    /// Lightweight metadata snapshot for incremental `usage.query` watermark checks.
-    pub(crate) fn usage_metadata(&self) -> Option<(crate::SessionInfo, bool, Option<usize>)> {
+    /// Lightweight metadata snapshot for incremental usage watermark checks.
+    pub(crate) fn usage_metadata(&self) -> Option<(crate::SessionInfo, Option<usize>)> {
+        let state = self.state.lock().expect("Session mutex poisoned");
+        (!state.reclaimed).then(|| {
+            (
+                state.info.clone(),
+                state.readable_history.as_ref().map(Vec::len),
+            )
+        })
+    }
+
+    pub(crate) fn usage_source_is_live(&self) -> bool {
+        !self.state.lock().expect("Session mutex poisoned").reclaimed
+    }
+
+    /// The synchronous close fast path is only for built-in MemoryHistory.
+    pub(crate) fn usage_memory_history(&self) -> Option<UsageHistoryDelta> {
         let state = self.state.lock().expect("Session mutex poisoned");
         if state.reclaimed {
             return None;
         }
-        let is_delegated = state.delegation.is_some();
-        let in_memory_len = state.readable_history.as_ref().map(Vec::len);
-        Some((state.info.clone(), is_delegated, in_memory_len))
+        state
+            .readable_history
+            .as_ref()
+            .map(|history| Self::usage_delta(&state, history, 0, false))
     }
 
-    /// Reads records starting from `from_position` without loading an unloaded
-    /// persistent session into execution memory.
+    /// Reads native records without loading an unloaded Session for execution.
     pub(crate) async fn usage_history_delta(
         &self,
         from_position: usize,
-    ) -> Result<
-        Option<(
-            crate::SessionInfo,
-            bool,
-            Option<String>,
-            Vec<HistoryRecordData>,
-            usize,
-        )>,
-        Fault,
-    > {
-        let (info, is_delegated, member_name, in_memory) = {
+    ) -> Result<Option<UsageHistoryDelta>, Fault> {
+        {
             let state = self.state.lock().expect("Session mutex poisoned");
             if state.reclaimed {
                 return Ok(None);
             }
-            let is_delegated = state.delegation.is_some();
-            let member_name = state
-                .delegation
-                .as_ref()
-                .and_then(|slot| slot.relation.registration.name.clone());
-            let slice = state.readable_history.as_ref().map(|history| {
-                let total = history.len();
-                let start = from_position
-                    .max(state.inherited_history_len as usize)
-                    .min(total);
-                (
-                    history[start..]
-                        .iter()
-                        .filter(|record| !matches!(record.entry, HistoryEntry::TreeSelected { .. }))
-                        .map(HistoryRecordData::from_record)
-                        .collect(),
-                    total,
-                )
-            });
-            (state.info.clone(), is_delegated, member_name, slice)
-        };
-        if let Some((delta, total)) = in_memory {
-            return Ok(Some((info, is_delegated, member_name, delta, total)));
+            if let Some(history) = &state.readable_history {
+                return Ok(Some(Self::usage_delta(
+                    &state,
+                    history,
+                    from_position,
+                    false,
+                )));
+            }
         }
-        let Some(entries) = self.backend.read_cold().await? else {
+        let history = self.backend.read_cold().await;
+        let state = self.state.lock().expect("Session mutex poisoned");
+        if state.reclaimed {
+            return Ok(None);
+        }
+        let Some(history) = history? else {
             return Ok(None);
         };
-        let total = entries.len();
-        let inherited = self
-            .state
-            .lock()
-            .expect("Session mutex poisoned")
-            .inherited_history_len;
-        let start = from_position.max(inherited as usize).min(total);
-        let delta = entries[start..]
-            .iter()
-            .filter(|record| !matches!(record.entry, HistoryEntry::TreeSelected { .. }))
-            .map(HistoryRecordData::from_record)
-            .collect();
-        Ok(Some((info, is_delegated, member_name, delta, total)))
+        Ok(Some(Self::usage_delta(
+            &state,
+            &history,
+            from_position,
+            true,
+        )))
+    }
+
+    fn usage_delta(
+        state: &SessionState,
+        history: &[HistoryRecord],
+        from_position: usize,
+        cold: bool,
+    ) -> UsageHistoryDelta {
+        let total_len = history.len();
+        let start = from_position
+            .max(state.inherited_history_len as usize)
+            .min(total_len);
+        UsageHistoryDelta {
+            info: state.info.clone(),
+            member_name: state
+                .delegation
+                .as_ref()
+                .filter(|slot| slot.has_accepted())
+                .and_then(|slot| slot.relation.registration.name.clone()),
+            records: history[start..]
+                .iter()
+                .filter(|record| !matches!(record.entry, HistoryEntry::TreeSelected { .. }))
+                .cloned()
+                .collect(),
+            total_len,
+            // Acceptance publishes readable history and advances history_position
+            // before original save confirmation. Never checkpoint that range.
+            confirmed: state.info.mode == StorageMode::Persistent
+                && state.history_work.is_none()
+                && state.record_work.is_none()
+                && ((cold && state.readable_history.is_none())
+                    || state.history_position == total_len as u64),
+        }
     }
 }
 

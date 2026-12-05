@@ -190,7 +190,7 @@ async fn branch_selection_changes_actual_requests_without_replaying_work() {
             .await
             .unwrap()
             .unwrap()
-            .4,
+            .total_len,
         10
     );
     let branch = fixture

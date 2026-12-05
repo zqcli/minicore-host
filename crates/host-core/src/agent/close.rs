@@ -10,7 +10,11 @@ impl AgentOwner {
     ) -> Result<SessionCloseReceipt, Fault> {
         let operation = request.operation_id.clone();
         let persistent = self.store().is_some();
-        let runtime = if persistent {
+        let durable_usage = self
+            .access
+            .host_owned()
+            .is_ok_and(|host| host.usage_is_durable());
+        let runtime = if persistent || durable_usage {
             Some(tokio::runtime::Handle::try_current().map_err(|_| {
                 Fault::new(
                     FaultKind::AgentLifecycleUnavailable,
@@ -78,10 +82,16 @@ impl AgentOwner {
         if !first {
             return Ok(receipt);
         }
-        if !persistent {
+        if runtime.is_none() {
             self.clear_default_if(id);
-            if child.retire_closed_immediately_owned() == Ok(true) {
-                self.remove_retired_session_owned(&child, Some(&operation));
+            if child.release_closed_immediately_owned() == Ok(true) {
+                if let Ok(host) = self.access.host_owned() {
+                    host.record_ephemeral_usage_in_memory(&child);
+                }
+                match child.reclaim_released_memory_owned() {
+                    Ok(()) => self.remove_retired_session_owned(&child, Some(&operation)),
+                    Err(fault) => child.set_close_fault(fault),
+                }
             }
             self.state
                 .lock()
@@ -99,12 +109,17 @@ impl AgentOwner {
         let task = runtime.expect("persistent close runtime").spawn(
             async move {
                 let result = async {
-                    owner.clear_default_before_close(&id, &operation).await?;
+                    if persistent {
+                        owner.clear_default_before_close(&id, &operation).await?;
+                    } else {
+                        owner.clear_default_if(&id);
+                    }
                     child.finish_close_owned(Some(&operation)).await?;
                     child.join_close_owned().await?;
                     if child.storage_mode() == StorageMode::Memory {
-                        child.retire_closed_owned().await?;
-                        owner.remove_retired_session_owned(&child, Some(&operation));
+                        owner
+                            .retire_closed_memory_owned(&child, Some(&operation))
+                            .await?;
                     }
                     Ok::<_, Fault>(())
                 }
@@ -118,6 +133,12 @@ impl AgentOwner {
                     child.set_close_fault(fault);
                 }
                 owner.changed.notify_waiters();
+                if !persistent {
+                    owner.try_retire_empty_owned(Some(&operation));
+                    if let Ok(host) = owner.access.host_owned() {
+                        host.ensure_retirement_watch();
+                    }
+                }
             }
             .with_current_subscriber(),
         );

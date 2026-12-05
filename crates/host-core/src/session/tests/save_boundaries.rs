@@ -84,6 +84,17 @@ async fn real_files_confirm_response_tool_and_turn_boundaries_before_continuatio
     );
     assert_eq!(tool_calls.load(Ordering::SeqCst), 0);
     assert!(records(&fixture).is_empty());
+    let readable = fixture
+        .session
+        .usage_history_delta(0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !readable.confirmed,
+        "readable history is not a confirmed usage checkpoint"
+    );
+    assert_eq!(readable.total_len, 2);
     // Receipt/query/queue mutation remains available while actual save work is held.
     fixture.session.pause(&fixture.connection.caller()).unwrap();
     assert!(
@@ -100,6 +111,17 @@ async fn real_files_confirm_response_tool_and_turn_boundaries_before_continuatio
     until(&fixture, |state| state.history_work.is_none()).await;
     assert_eq!(tool_calls.load(Ordering::SeqCst), 0);
     assert_eq!(records(&fixture).len(), 2);
+    let saved = fixture
+        .session
+        .usage_history_delta(0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        saved.confirmed,
+        "the original response checkpoint is now confirmed"
+    );
+    assert_eq!(saved.total_len, readable.total_len);
     fixture
         .session
         .resume(&fixture.connection.caller())
