@@ -265,6 +265,7 @@ impl SessionController {
                     _activation: activation,
                     tool_cleanup: tool_cleanup::ToolCleanupWork::new(cleanup),
                     context_binding,
+                    usage_source: resources.execution.model().usage_source().cloned(),
                     info: TurnInfo {
                         id: turn_id.clone(),
                         session_id: self.id.clone(),

@@ -103,7 +103,20 @@ fn context_history(
                 raw_item_index: index as u64,
                 model: response.model.clone(),
                 covered_by_compaction: (index as u64) < covered,
-                usage: response.usage,
+                usage: response.usage.with_provider_token_parts(None, None),
+                prompt_tokens: response.usage.provider_input_tokens().or_else(|| {
+                    response
+                        .usage
+                        .input_tokens()?
+                        .checked_add(response.usage.cache_read_tokens()?)?
+                        .checked_add(response.usage.cache_write_tokens()?)
+                }),
+                generated_tokens: response.usage.provider_output_tokens().or_else(|| {
+                    response
+                        .usage
+                        .output_tokens()?
+                        .checked_add(response.usage.reasoning_tokens()?)
+                }),
             })
         }),
     }

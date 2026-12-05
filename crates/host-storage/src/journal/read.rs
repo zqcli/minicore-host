@@ -21,7 +21,7 @@ impl LoadedHistory {
     pub fn runtime_history(&self) -> Vec<HistoryItem> {
         self.records
             .iter()
-            .filter_map(|record| record.entry.runtime_item())
+            .filter_map(HistoryRecord::runtime_item)
             .collect()
     }
 }

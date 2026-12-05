@@ -133,6 +133,12 @@ pub struct ContextResponseUsage {
     /// Runtime preserves absent provider fields as None. No counters are
     /// inferred from text length, combined, or copied from utility calls.
     pub usage: Usage,
+    /// Full reported prompt input, including cache reads and writes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens: Option<u64>,
+    /// Full reported generated output, including reasoning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generated_tokens: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

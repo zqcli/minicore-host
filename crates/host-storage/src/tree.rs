@@ -132,6 +132,11 @@ impl HistoryTree {
         materialize: bool,
     ) -> Result<(), HistoryProblem> {
         let index = self.previous.len();
+        if matches!(entry, HistoryEntry::UtilityUsage) {
+            self.previous.push(None);
+            self.depths.push(0);
+            return Ok(());
+        }
         if let HistoryEntry::TreeSelected { turn_id } = entry {
             self.pending.clear();
             self.tip = turn_id

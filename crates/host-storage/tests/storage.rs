@@ -511,14 +511,12 @@ fn unsupported_history_schema_has_original_position_and_is_unchanged() {
         &f.session,
         vec![input(TurnId::new().unwrap(), LoopId::new().unwrap())],
     );
-    let second = HistoryRecord {
-        delegations: Vec::new(),
-        recorded_at: minicore_host_protocol::Timestamp::now(),
-        schema_version: 999,
-        session_id: f.session.id().clone(),
-        position: 1,
-        entry: input(TurnId::new().unwrap(), LoopId::new().unwrap()),
-    };
+    let mut second = HistoryRecord::new(
+        f.session.id().clone(),
+        1,
+        input(TurnId::new().unwrap(), LoopId::new().unwrap()),
+    );
+    second.schema_version = 999;
     let mut bytes = first.clone();
     serde_json::to_writer(&mut bytes, &second).unwrap();
     fs::write(f.history_path(), &bytes).unwrap();

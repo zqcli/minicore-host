@@ -403,7 +403,7 @@ fn route_context(
                 marker: candidate,
                 source_items: raw.len(),
             });
-        } else if let Some(item) = record.entry.runtime_item() {
+        } else if let Some(item) = record.runtime_item() {
             provenance.record(raw.len(), &record.entry);
             raw.push(item);
         }

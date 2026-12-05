@@ -69,6 +69,7 @@ struct ActiveTurn {
     _activation: crate::turn_binding::ActivationLease,
     tool_cleanup: tool_cleanup::ToolCleanupWork,
     context_binding: crate::context::BoundContextConfiguration,
+    usage_source: Option<minicore_host_runtime::model::ModelUsageSource>,
     info: TurnInfo,
     loop_id: LoopId,
     cancellation: CancellationToken,

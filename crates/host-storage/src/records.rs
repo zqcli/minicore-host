@@ -7,7 +7,7 @@ use minicore_host_protocol::{
 use minicore_host_runtime::{
     LoopId,
     history::{HistoryItem, SummaryHistory, UserHistory},
-    model::ModelPartial,
+    model::{ModelPartial, ModelRef, ModelUsageSource, Usage},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -253,9 +253,9 @@ pub struct SessionData {
     pub agent_config_revision: ConfigRevision,
     pub config_revision: ConfigRevision,
     pub effective_config: SessionConfig,
-    /// Historical creation provenance only, never a resumable delegation.
+    /// First accepted delegation parent, never a resumable delegation.
     pub parent: Option<SessionRef>,
-    /// Historical root Session of the delegation scope, when delegated.
+    /// Historical root Session of the first accepted delegation scope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegation_root: Option<SessionRef>,
     /// Persist only a committed close, never a runtime closing transition.
@@ -304,6 +304,8 @@ impl SaveRange {
     deny_unknown_fields
 )]
 pub enum HistoryEntry {
+    /// Actual utility model usage without a successful context projection.
+    UtilityUsage,
     /// Select a settled route without rewriting any earlier transcript bytes.
     TreeSelected { turn_id: Option<TurnId> },
     Input {
@@ -354,7 +356,10 @@ impl HistoryEntry {
             | Self::Runtime { turn_id, .. }
             | Self::Partial { turn_id, .. }
             | Self::TurnFinished { turn_id, .. } => Some(turn_id),
-            Self::Summary { .. } | Self::Compaction { .. } | Self::TreeSelected { .. } => None,
+            Self::Summary { .. }
+            | Self::Compaction { .. }
+            | Self::TreeSelected { .. }
+            | Self::UtilityUsage => None,
         }
     }
     /// A projection, not execution recovery. Partial and finish facts are never
@@ -367,7 +372,8 @@ impl HistoryEntry {
             Self::Partial { .. }
             | Self::TurnFinished { .. }
             | Self::Compaction { .. }
-            | Self::TreeSelected { .. } => None,
+            | Self::TreeSelected { .. }
+            | Self::UtilityUsage => None,
         }
     }
 }
@@ -383,7 +389,49 @@ pub struct HistoryRecord {
     /// not alter native Runtime content or restore a delegation on load.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub delegations: Vec<DelegationAssociation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_source: Option<ModelUsageSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_model: Option<ModelRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_tokens: Option<ProviderTokenParts>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub utility_usage: Vec<UtilityUsageSample>,
     pub entry: HistoryEntry,
+}
+
+/// Gross provider counts stay in the native envelope, not the strict Runtime
+/// Usage wire object. They overlap the detailed counts and are not added twice.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderTokenParts {
+    pub input: Option<u64>,
+    pub output: Option<u64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UtilityUsageSample {
+    pub usage: Option<Usage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_tokens: Option<ProviderTokenParts>,
+}
+impl UtilityUsageSample {
+    pub fn new(mut usage: Option<Usage>) -> Self {
+        let provider_tokens = usage.as_mut().and_then(take_provider_tokens);
+        Self {
+            usage,
+            provider_tokens,
+        }
+    }
+}
+fn take_provider_tokens(usage: &mut Usage) -> Option<ProviderTokenParts> {
+    let parts = ProviderTokenParts {
+        input: usage.provider_input_tokens(),
+        output: usage.provider_output_tokens(),
+    };
+    *usage = usage.with_provider_token_parts(None, None);
+    (parts.input.is_some() || parts.output.is_some()).then_some(parts)
 }
 impl HistoryRecord {
     pub fn new(session_id: SessionId, position: u64, entry: HistoryEntry) -> Self {
@@ -393,15 +441,41 @@ impl HistoryRecord {
         session_id: SessionId,
         position: u64,
         recorded_at: Timestamp,
-        entry: HistoryEntry,
+        mut entry: HistoryEntry,
     ) -> Self {
+        let provider_tokens = match &mut entry {
+            HistoryEntry::Runtime {
+                item: HistoryItem::Assistant(response),
+                ..
+            } => take_provider_tokens(&mut response.usage),
+            HistoryEntry::Partial { partial, .. } => {
+                partial.usage.as_mut().and_then(take_provider_tokens)
+            }
+            _ => None,
+        };
         Self {
             schema_version: HISTORY_SCHEMA_VERSION,
             session_id,
             position,
             recorded_at,
             delegations: Vec::new(),
+            usage_source: None,
+            usage_model: None,
+            provider_tokens,
+            utility_usage: Vec::new(),
             entry,
         }
+    }
+    /// Restore transient gross counts for owner-side context snapshots only.
+    pub fn runtime_item(&self) -> Option<HistoryItem> {
+        let mut item = self.entry.runtime_item()?;
+        if let HistoryItem::Assistant(response) = &mut item
+            && let Some(parts) = self.provider_tokens
+        {
+            response.usage = response
+                .usage
+                .with_provider_token_parts(parts.input, parts.output);
+        }
+        Some(item)
     }
 }

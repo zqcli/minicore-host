@@ -42,6 +42,57 @@ async fn compaction_model_rejection_keeps_original_message_and_source() {
     assert_eq!(markers(&fixture), 0);
 }
 
+#[tokio::test]
+async fn compaction_retains_reported_usage_with_or_without_a_projection() {
+    for succeeds in [true, false] {
+        let usage = Usage::default().with_provider_token_parts(Some(2), Some(1));
+        let mut events = vec![ModelEvent::Usage { usage }];
+        if succeeds {
+            events.extend(final_events("Keep the open task and its existing results."));
+        }
+        let model = Arc::new(FixtureModel {
+            descriptor: UtilityModel::new(Vec::new(), false).descriptor.clone(),
+            calls: AtomicUsize::new(0),
+            scripts: Mutex::new(VecDeque::from([events])),
+        });
+        let fixture = setup(
+            UtilityResources::new(model.clone(), ToolSet::default()),
+            |inner| inner,
+        );
+        seed(&fixture, false).await;
+        let before = fixture.session.state.lock().unwrap().history.clone();
+        start(&fixture);
+        let activity = compacted(&fixture).await;
+        assert_eq!(
+            matches!(
+                activity.state,
+                CompactionState::Finished {
+                    result: CompactionOutcome::Compacted { .. }
+                }
+            ),
+            succeeds,
+        );
+        assert_eq!(model.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(markers(&fixture), usize::from(succeeds));
+        let saved = records(&fixture);
+        let record = saved.last().unwrap();
+        assert_eq!(record.utility_usage.len(), 1);
+        assert_eq!(
+            record.utility_usage[0].provider_tokens.unwrap().input,
+            Some(2)
+        );
+        assert_eq!(
+            record.utility_usage[0].provider_tokens.unwrap().output,
+            Some(1)
+        );
+        assert_eq!(record.usage_model.as_ref().unwrap().as_str(), "test/model");
+        if !succeeds {
+            assert!(matches!(record.entry, HistoryEntry::UtilityUsage));
+            assert_eq!(*fixture.session.state.lock().unwrap().history, *before);
+        }
+    }
+}
+
 struct UtilityModel {
     descriptor: ModelDescriptor,
     utility_calls: AtomicUsize,

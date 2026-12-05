@@ -18,6 +18,7 @@ pub(super) struct Binding {
 pub(super) enum SaveBinding {
     Turn(Binding),
     Compaction(compaction::CompactionBinding),
+    CompactionUsage(compaction::CompactionBinding),
     TreeSelection(u64),
 }
 pub(super) struct HistorySaveWork {
@@ -110,6 +111,15 @@ impl SessionController {
                     let mut record =
                         HistoryRecord::at(self.id.clone(), position, recorded_at, entry);
                     record.delegations = delegations;
+                    if matches!(
+                        &record.entry,
+                        HistoryEntry::Runtime {
+                            item: HistoryItem::Assistant(_),
+                            ..
+                        }
+                    ) {
+                        record.usage_source = active.usage_source.clone();
+                    }
                     record
                 })
                 .collect::<Vec<_>>();
@@ -168,7 +178,7 @@ impl SessionController {
             let loop_id = active.loop_id;
             let response_index = u64::from(partial.request_index);
             let recorded_at = Timestamp::now();
-            let entries = vec![HistoryRecord::at(
+            let mut record = HistoryRecord::at(
                 self.id.clone(),
                 state.history_position,
                 recorded_at,
@@ -178,7 +188,10 @@ impl SessionController {
                     response_index: partial.request_index,
                     partial: partial.clone(),
                 },
-            )];
+            );
+            record.usage_source = active.usage_source.clone();
+            record.usage_model = Some(active.context_binding.model.model.clone());
+            let entries = vec![record];
             let binding =
                 Self::register_turn_save(&mut state, turn_id, Boundary::Partial { loop_id }, 1)?;
             let active = state.active.as_mut().expect("checked Turn");
@@ -249,7 +262,9 @@ impl SessionController {
         self.settle_save(&binding, result)?;
         if matches!(
             &binding,
-            SaveBinding::TreeSelection(_) | SaveBinding::Compaction(_)
+            SaveBinding::TreeSelection(_)
+                | SaveBinding::Compaction(_)
+                | SaveBinding::CompactionUsage(_)
         ) || matches!(&binding, SaveBinding::Turn(binding) if binding.boundary == Boundary::Terminal)
         {
             self.checkpoint_tree().await;
@@ -259,10 +274,9 @@ impl SessionController {
     pub(super) fn register_compaction_save(
         &self,
         state: &mut SessionState,
-        binding: compaction::CompactionBinding,
+        binding: SaveBinding,
         entry_count: usize,
     ) -> SaveBinding {
-        let binding = SaveBinding::Compaction(binding);
         state.history_position += entry_count as u64;
         state.history_work = Some(HistorySaveWork {
             binding: binding.clone(),
@@ -276,6 +290,7 @@ impl SessionController {
         binding: &SaveBinding,
         result: Result<PersistenceState, Fault>,
     ) -> Result<(), Fault> {
+        let usage_only = matches!(binding, SaveBinding::CompactionUsage(_));
         let mut state = self.state.lock().expect("Session mutex poisoned");
         if state
             .history_work
@@ -292,7 +307,7 @@ impl SessionController {
             {
                 return Err(stale_history());
             }
-            SaveBinding::Compaction(binding)
+            SaveBinding::Compaction(binding) | SaveBinding::CompactionUsage(binding)
                 if state
                     .compaction
                     .as_ref()
@@ -362,7 +377,7 @@ impl SessionController {
                     }
                 }
             }
-            SaveBinding::Compaction(binding) => {
+            SaveBinding::Compaction(binding) | SaveBinding::CompactionUsage(binding) => {
                 // Automatic utility persistence has its own facts, while a
                 // failed boundary still blocks the owning Turn's final handoff.
                 if let Some(turn_id) = binding.turn_id()
@@ -383,7 +398,11 @@ impl SessionController {
                         };
                     }
                 }
-                compaction_records = self.settle_compaction_save(&mut state, binding, &result)?;
+                compaction_records = if usage_only {
+                    self.settle_compaction_usage_save(&mut state, binding, &result)?
+                } else {
+                    self.settle_compaction_save(&mut state, binding, &result)?
+                };
             }
         }
         self.publish(&mut state);
@@ -404,7 +423,7 @@ impl SessionController {
                 SaveBinding::TreeSelection(_) => {
                     (diagnostic::session_context(&self.identity()), "tree_select")
                 }
-                SaveBinding::Compaction(binding) => (
+                SaveBinding::Compaction(binding) | SaveBinding::CompactionUsage(binding) => (
                     diagnostics::compaction_context(&self.identity(), binding),
                     "compaction",
                 ),
@@ -418,6 +437,10 @@ impl SessionController {
         let operation = match binding {
             SaveBinding::Compaction(compaction::CompactionBinding::Manual {
                 operation_id, ..
+            })
+            | SaveBinding::CompactionUsage(compaction::CompactionBinding::Manual {
+                operation_id,
+                ..
             }) => Some(operation_id),
             _ => None,
         };
@@ -517,7 +540,7 @@ impl SessionController {
                 }
                 Some(binding.turn_id.clone())
             }
-            SaveBinding::Compaction(binding) => {
+            SaveBinding::Compaction(binding) | SaveBinding::CompactionUsage(binding) => {
                 if state
                     .compaction
                     .as_ref()

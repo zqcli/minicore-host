@@ -6,7 +6,7 @@ mod prompt;
 use minicore_host_compaction::{self as engine, CompactionCandidate, HistorySnapshot};
 use minicore_host_runtime::model::{Model, ModelCallContext};
 use minicore_host_runtime::prompt::PromptError;
-use minicore_host_storage::CompactionProjection;
+use minicore_host_storage::{CompactionProjection, UtilityUsageSample};
 use prompt::RequestHistory;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -51,6 +51,7 @@ pub(super) struct CompactionWork {
     cancellation: CancellationToken,
     candidate: Option<ProjectionAtSource>,
     accepted_record: Option<HistoryRecord>,
+    usage_fault: Option<Fault>,
     completion: watch::Sender<Option<Result<(), Fault>>>,
     started: Instant,
     #[cfg(test)]
@@ -77,6 +78,7 @@ impl CompactionWork {
             cancellation,
             candidate: None,
             accepted_record: None,
+            usage_fault: None,
             completion: watch::channel(None).0,
             started: Instant::now(),
             #[cfg(test)]
@@ -85,6 +87,7 @@ impl CompactionWork {
     }
     fn committing(&self) -> bool {
         matches!(self.activity.state, CompactionState::Committing { .. })
+            || self.usage_fault.is_some()
     }
 }
 
@@ -460,15 +463,17 @@ impl SessionController {
                     }
                     error => failure(error.to_string()),
                 };
-                self.fail_compaction(binding, fault);
+                self.fail_after_utility(binding, model.as_ref(), &error.utility_usage, fault)
+                    .await;
                 return;
             }
         };
         self.record_utility(binding, utility_loop, &candidate.utility_usage);
-        let save = match self.claim_compaction_commit(binding, &candidate) {
+        let save = match self.claim_compaction_commit(binding, &candidate, model.as_ref()) {
             Ok(save) => save,
             Err(fault) => {
-                self.fail_compaction(binding, fault);
+                self.fail_after_utility(binding, model.as_ref(), &candidate.utility_usage, fault)
+                    .await;
                 return;
             }
         };
@@ -515,6 +520,7 @@ impl SessionController {
         self: &Arc<Self>,
         binding: &CompactionBinding,
         candidate: &CompactionCandidate,
+        model: &dyn Model,
     ) -> Result<(history::SaveBinding, Vec<HistoryRecord>), Fault> {
         let mut state = self.state.lock().expect("Session mutex poisoned");
         let work = state
@@ -561,34 +567,7 @@ impl SessionController {
         }
         let covered = work.previous_coverage + candidate.covered().end as u64
             - u64::from(work.previous_coverage > 0);
-        // Inputs already accepted for this Turn have published native positions.
-        // Automatic compaction must append that original unsaved prefix before
-        // its marker, within this same registered save; it may not overtake them.
-        let mut records = if let Some(active) = &state.active {
-            state.history[active.save_cursor..]
-                .iter()
-                .enumerate()
-                .map(|(offset, item)| {
-                    let position = state.history_position + offset as u64;
-                    let entry = state.input_provenance.entry(
-                        active.save_cursor + offset,
-                        &active.info.id,
-                        item,
-                    )?;
-                    let recorded_at = state.readable_history.as_ref().expect("loaded history")
-                        [position as usize]
-                        .recorded_at;
-                    Ok(HistoryRecord::at(
-                        self.id.clone(),
-                        position,
-                        recorded_at,
-                        entry,
-                    ))
-                })
-                .collect::<Result<Vec<_>, Fault>>()?
-        } else {
-            Vec::new()
-        };
+        let mut records = self.unsaved_compaction_prefix(&state)?;
         let source_position = state.history_position + records.len() as u64;
         let projection =
             CompactionProjection::new(source_position, covered, candidate.summary.clone());
@@ -602,7 +581,7 @@ impl SessionController {
             after_tokens: candidate.after_tokens,
         };
         let recorded_at = Timestamp::now();
-        let entry = HistoryRecord::at(
+        let mut entry = HistoryRecord::at(
             self.id.clone(),
             source_position,
             recorded_at,
@@ -613,6 +592,7 @@ impl SessionController {
                 },
             )),
         );
+        attach_utility_usage(&mut entry, model, &candidate.utility_usage);
         state.info.last_activity_at = state.info.last_activity_at.max(recorded_at);
         let saved_native_end = state.history.len();
         let work = state.compaction.as_mut().expect("checked work");
@@ -630,7 +610,11 @@ impl SessionController {
         if let Some(active) = state.active.as_mut() {
             active.save_cursor = saved_native_end;
         }
-        let save = self.register_compaction_save(&mut state, binding.clone(), records.len());
+        let save = self.register_compaction_save(
+            &mut state,
+            history::SaveBinding::Compaction(binding.clone()),
+            records.len(),
+        );
         self.checkpoint_activity_locked(&mut state);
         self.publish_compaction(&mut state);
         let record = diagnostics::compaction_committing(
@@ -699,6 +683,143 @@ impl SessionController {
         };
         Ok(records)
     }
+    /// Actual failed utility usage uses the same original-save boundary, not a
+    /// second accounting writer. A rejected projection never enters model context.
+    async fn fail_after_utility(
+        self: &Arc<Self>,
+        binding: &CompactionBinding,
+        model: &dyn Model,
+        usage: &[engine::UtilityUsage],
+        fault: Fault,
+    ) {
+        if !usage.iter().any(|sample| sample.usage.is_some()) {
+            self.fail_compaction(binding, fault);
+            return;
+        }
+        let save = self.claim_utility_save(binding, model, usage, fault.clone());
+        match save {
+            Ok((binding, records)) => {
+                let _ = self.persist_registered(binding, records).await;
+                self.checkpoint_activity();
+            }
+            Err(error) => self.fail_compaction(binding, error),
+        }
+    }
+
+    fn claim_utility_save(
+        self: &Arc<Self>,
+        binding: &CompactionBinding,
+        model: &dyn Model,
+        usage: &[engine::UtilityUsage],
+        fault: Fault,
+    ) -> Result<(history::SaveBinding, Vec<HistoryRecord>), Fault> {
+        let mut state = self.state.lock().expect("Session mutex poisoned");
+        let work = state
+            .compaction
+            .as_ref()
+            .filter(|work| &work.binding == binding && !work.committing())
+            .ok_or_else(stale)?;
+        if state.history_work.is_some() || state.history_position != work.source.revision {
+            return Err(stale());
+        }
+        let mut records = self.unsaved_compaction_prefix(&state)?;
+        let mut record = HistoryRecord::new(
+            self.id.clone(),
+            state.history_position + records.len() as u64,
+            HistoryEntry::UtilityUsage,
+        );
+        attach_utility_usage(&mut record, model, usage);
+        state.info.last_activity_at = state.info.last_activity_at.max(record.recorded_at);
+        let saved_native_end = state.history.len();
+        let work = state.compaction.as_mut().expect("checked utility");
+        work.accepted_record = Some(record.clone());
+        work.usage_fault = Some(fault);
+        records.push(record);
+        if let Some(active) = state.active.as_mut() {
+            active.save_cursor = saved_native_end;
+        }
+        let save = self.register_compaction_save(
+            &mut state,
+            history::SaveBinding::CompactionUsage(binding.clone()),
+            records.len(),
+        );
+        self.checkpoint_activity_locked(&mut state);
+        self.publish_compaction(&mut state);
+        Ok((save, records))
+    }
+
+    fn unsaved_compaction_prefix(&self, state: &SessionState) -> Result<Vec<HistoryRecord>, Fault> {
+        // Both a projection marker and a usage-only record must follow the
+        // original consumed-input prefix; the save may not overtake inputs.
+        if let Some(active) = &state.active {
+            state.history[active.save_cursor..]
+                .iter()
+                .enumerate()
+                .map(|(offset, item)| {
+                    let position = state.history_position + offset as u64;
+                    let entry = state.input_provenance.entry(
+                        active.save_cursor + offset,
+                        &active.info.id,
+                        item,
+                    )?;
+                    let recorded_at = state.readable_history.as_ref().expect("loaded history")
+                        [position as usize]
+                        .recorded_at;
+                    Ok(HistoryRecord::at(
+                        self.id.clone(),
+                        position,
+                        recorded_at,
+                        entry,
+                    ))
+                })
+                .collect()
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    pub(super) fn settle_compaction_usage_save(
+        &self,
+        state: &mut SessionState,
+        binding: &CompactionBinding,
+        result: &Result<PersistenceState, Fault>,
+    ) -> Result<Vec<Record>, Fault> {
+        let work = state
+            .compaction
+            .as_mut()
+            .filter(|work| &work.binding == binding && work.usage_fault.is_some())
+            .ok_or_else(stale)?;
+        match result {
+            Ok(_) => {
+                let fault = work.usage_fault.take().expect("original utility failure");
+                let record = work.accepted_record.take().expect("original usage record");
+                state
+                    .tree
+                    .push(&record.entry)
+                    .expect("accepted utility usage");
+                state
+                    .readable_history
+                    .as_mut()
+                    .expect("loaded history")
+                    .push(record);
+                Ok(self.complete_compaction_locked(
+                    state,
+                    binding,
+                    CompactionOutcome::Failed {
+                        fault: fault.clone(),
+                    },
+                    Err(fault),
+                ))
+            }
+            Err(error) => {
+                work.completion.send_replace(Some(Err(error.clone())));
+                Self::claim_compaction_failure(state, binding, error, true);
+                self.publish_compaction(state);
+                Ok(Vec::new())
+            }
+        }
+    }
+
     fn fail_compaction(&self, binding: &CompactionBinding, fault: Fault) {
         self.complete_compaction(
             binding,
@@ -939,6 +1060,18 @@ impl SessionController {
         record.emit();
         Ok(completion)
     }
+}
+fn attach_utility_usage(
+    record: &mut HistoryRecord,
+    model: &dyn Model,
+    usage: &[engine::UtilityUsage],
+) {
+    record.usage_source = model.usage_source().cloned();
+    record.usage_model = Some(model.descriptor().model_ref.clone());
+    record.utility_usage = usage
+        .iter()
+        .map(|sample| UtilityUsageSample::new(sample.usage))
+        .collect();
 }
 fn failure(message: impl Into<String>) -> Fault {
     Fault::new(FaultKind::SessionCompactionFailed, message)

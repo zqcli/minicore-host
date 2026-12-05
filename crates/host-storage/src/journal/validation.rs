@@ -380,7 +380,7 @@ impl<'a> Validator<'a> {
                     },
                 );
             }
-            HistoryEntry::Summary { .. } => {}
+            HistoryEntry::Summary { .. } | HistoryEntry::UtilityUsage => {}
             HistoryEntry::Compaction {
                 source_position,
                 covered_items,
@@ -463,7 +463,8 @@ impl<'a> Validator<'a> {
             HistoryEntry::Partial { .. }
             | HistoryEntry::TurnFinished { .. }
             | HistoryEntry::Compaction { .. }
-            | HistoryEntry::TreeSelected { .. } => {}
+            | HistoryEntry::TreeSelected { .. }
+            | HistoryEntry::UtilityUsage => {}
         }
         Ok(())
     }

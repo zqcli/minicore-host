@@ -7,7 +7,8 @@ use minicore_host_runtime::{
     HistoryItem, SummaryHistory, Text,
     model::{
         AssistantPart, Model, ModelCallContext, ModelCallParams, ModelDriver, ModelDriverConfig,
-        ModelErrorKind, ModelFinishReason, ModelMessage, ModelRequest, Usage,
+        ModelDriverFailure, ModelErrorKind, ModelFinishReason, ModelMessage, ModelRequest,
+        ModelResponse, Usage,
     },
 };
 use serde_json::Value;
@@ -204,12 +205,7 @@ async fn generate_inner(
             .request_index
             .checked_add(call_number)
             .ok_or(CompactionError::RequestIndexOverflow)?;
-        let mut observation = UtilityUsage {
-            request_index,
-            usage: None,
-            completed: false,
-        };
-        let result = call_model(
+        let content = call_model(
             &driver,
             request,
             ModelCallContext::new(
@@ -218,11 +214,10 @@ async fn generate_inner(
                 context.cancellation.clone(),
                 context.deadline,
             ),
-            &mut observation,
+            usage,
         )
-        .await;
-        usage.push(observation);
-        previous = Some(SummaryHistory { content: result? });
+        .await?;
+        previous = Some(SummaryHistory { content });
         position = end;
     }
     check_active(&context)?;
@@ -433,7 +428,7 @@ async fn call_model(
     driver: &ModelDriver<'_>,
     request: ModelRequest,
     context: ModelCallContext,
-    observation: &mut UtilityUsage,
+    usage: &mut Vec<UtilityUsage>,
 ) -> Result<Text, CompactionError> {
     check_active(&context)?;
     let report = driver
@@ -448,10 +443,27 @@ async fn call_model(
             &mut |_| {},
         )
         .await;
-    let response = match report.outcome {
+    let observed = match &report.outcome {
+        Ok(response) => response.usage().copied(),
+        Err(failure) => failure.usage(),
+    };
+    let result = summary_text(report.outcome);
+    if report.attempts > 0 {
+        usage.push(UtilityUsage {
+            request_index: context.request_index,
+            usage: observed,
+            completed: result.is_ok(),
+        });
+    }
+    result
+}
+
+fn summary_text(
+    outcome: Result<ModelResponse, ModelDriverFailure>,
+) -> Result<Text, CompactionError> {
+    let response = match outcome {
         Ok(response) => response,
         Err(failure) => {
-            observation.usage = failure.usage;
             // Adapter failures already carry the safe original reason and
             // source, including a real HTTP 408. Keep it intact; cancellation
             // and local deadlines without a response retain the utility kind.
@@ -471,7 +483,6 @@ async fn call_model(
             });
         }
     };
-    observation.usage = response.usage().copied();
     if response.finish_reason() != ModelFinishReason::Stop {
         return Err(CompactionError::InvalidResponse);
     }
@@ -491,7 +502,6 @@ async fn call_model(
     else {
         unreachable!("the system constructor returns a system message")
     };
-    observation.completed = true;
     Ok(Text::new(text.as_ref()))
 }
 
