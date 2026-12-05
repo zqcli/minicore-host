@@ -161,7 +161,7 @@ async fn stream_error_after_observed_output_preserves_partial_without_retry() {
             )
             .await
             .unwrap_err();
-        assert!(error.partial.is_some() || error.usage.is_some());
+        assert!(error.partial.is_some());
         let error = error.error();
         assert_eq!(error.kind(), ModelErrorKind::ProviderUnavailable);
         assert_eq!(error.delivery(), DeliveryState::Started);

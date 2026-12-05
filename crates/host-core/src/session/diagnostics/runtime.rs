@@ -94,7 +94,7 @@ pub(in crate::session) fn model_reported(
     let response = report.outcome.as_ref().ok();
     let observed_usage = match &report.outcome {
         Ok(response) => response.usage().copied(),
-        Err(failure) => failure.usage,
+        Err(failure) => failure.usage(),
     };
     let data = || {
         let mut data = EventData::default()

@@ -296,10 +296,6 @@ impl<'a> Assembler<'a> {
         })
     }
 
-    pub(super) fn usage(&self) -> Option<Usage> {
-        self.usage
-    }
-
     pub(super) fn into_partial(mut self, request_index: u32) -> Option<ModelPartial> {
         let mut content = Vec::with_capacity(self.slots.len());
         let mut incomplete_tool_calls = Vec::new();

@@ -1,5 +1,21 @@
 use serde::{Deserialize, Serialize};
 
+/// Non-secret accounting attribution supplied by the bound model resource.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelUsageSource {
+    pub provider: String,
+    pub credential: ModelCredentialSource,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "name", rename_all = "snake_case")]
+pub enum ModelCredentialSource {
+    Environment(String),
+    Inline,
+    External,
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Usage {
@@ -15,6 +31,12 @@ pub struct Usage {
     cache_write_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     provider_total_tokens: Option<u64>,
+    // Gross facts travel separately in native history and context snapshots.
+    // The existing public Usage wire envelope remains unchanged.
+    #[serde(skip)]
+    provider_input_tokens: Option<u64>,
+    #[serde(skip)]
+    provider_output_tokens: Option<u64>,
 }
 
 impl Usage {
@@ -38,6 +60,8 @@ impl Usage {
             cache_read_tokens: None,
             cache_write_tokens: None,
             provider_total_tokens: None,
+            provider_input_tokens: None,
+            provider_output_tokens: None,
         }
     }
 
@@ -53,6 +77,17 @@ impl Usage {
 
     pub const fn with_provider_total_tokens(mut self, value: Option<u64>) -> Self {
         self.provider_total_tokens = value;
+        self
+    }
+
+    /// Record gross provider counts before subtracting cache and reasoning splits.
+    pub const fn with_provider_token_parts(
+        mut self,
+        input: Option<u64>,
+        output: Option<u64>,
+    ) -> Self {
+        self.provider_input_tokens = input;
+        self.provider_output_tokens = output;
         self
     }
 
@@ -78,6 +113,16 @@ impl Usage {
 
     pub const fn provider_total_tokens(&self) -> Option<u64> {
         self.provider_total_tokens
+    }
+
+    /// Full reported prompt size, including cache reads and writes.
+    pub const fn provider_input_tokens(&self) -> Option<u64> {
+        self.provider_input_tokens
+    }
+
+    /// Full reported generated count, including reasoning.
+    pub const fn provider_output_tokens(&self) -> Option<u64> {
+        self.provider_output_tokens
     }
 
     /// Sums only when all three core token counts are reported and the sum fits.

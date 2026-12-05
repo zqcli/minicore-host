@@ -490,7 +490,8 @@ impl ProviderUsage {
         }
         Ok(Usage::from_optional(input, output, reasoning)
             .with_cache_read_tokens(cached)
-            .with_provider_total_tokens(self.total_tokens))
+            .with_provider_total_tokens(self.total_tokens)
+            .with_provider_token_parts(self.prompt_tokens, self.completion_tokens))
     }
 }
 

@@ -23,7 +23,7 @@ pub use response::{
     IncompleteToolCall, ModelEvent, ModelFinishReason, ModelPartial, ModelResponse,
 };
 pub use retry::ModelRetryProgress;
-pub use usage::{ModelTiming, Usage};
+pub use usage::{ModelCredentialSource, ModelTiming, ModelUsageSource, Usage};
 
 pub(crate) use driver::{MAX_MODEL_CALL_TIMEOUT, MAX_MODEL_RETRY_DELAY};
 pub use driver::{

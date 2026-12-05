@@ -5,7 +5,7 @@ use std::{fmt, time::Instant};
 use futures_util::{StreamExt, stream as futures_stream};
 use minicore_host_runtime::model::{
     Model, ModelCallContext, ModelDescriptor, ModelError, ModelErrorKind, ModelRequest,
-    ModelStartFuture, ModelStream,
+    ModelStartFuture, ModelStream, ModelUsageSource,
 };
 use tokio::time::Instant as TokioInstant;
 use tracing::Instrument;
@@ -72,6 +72,12 @@ impl OpenAiResponsesModel {
             request_timeout,
             web_search,
         })
+    }
+
+    /// Bind non-secret accounting provenance to the shared connection.
+    pub fn with_usage_source(mut self, source: ModelUsageSource) -> Self {
+        self.connection = self.connection.with_usage_source(source);
+        self
     }
 
     pub fn from_env(
@@ -192,6 +198,10 @@ async fn first_stream(state: stream::State) -> Result<ModelStream, ModelError> {
 impl Model for OpenAiResponsesModel {
     fn descriptor(&self) -> &ModelDescriptor {
         &self.connection.descriptor
+    }
+
+    fn usage_source(&self) -> Option<&ModelUsageSource> {
+        self.connection.usage_source()
     }
 
     fn start<'a>(

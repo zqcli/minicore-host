@@ -2,7 +2,7 @@ use super::*;
 use futures_util::StreamExt;
 use minicore_host_runtime::model::{
     Model, ModelCallContext, ModelDescriptor, ModelError, ModelErrorKind, ModelEvent, ModelRequest,
-    ModelStartFuture, ModelStream,
+    ModelStartFuture, ModelStream, ModelUsageSource,
 };
 
 /// Runtime checks identities within one response. The public Host identity is
@@ -19,6 +19,10 @@ struct TurnModel {
 impl Model for TurnModel {
     fn descriptor(&self) -> &ModelDescriptor {
         &self.descriptor
+    }
+
+    fn usage_source(&self) -> Option<&ModelUsageSource> {
+        self.inner.usage_source()
     }
 
     fn start<'a>(

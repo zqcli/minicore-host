@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::ids::LoopId;
 
-use super::{ModelError, ModelEvent};
+use super::{ModelError, ModelEvent, ModelUsageSource};
 use super::{ModelRef, ModelRequest, ModelValueError, ReasoningPreference};
 
 #[derive(Clone, Eq, PartialEq)]
@@ -109,6 +109,10 @@ pub type ModelStream = Pin<Box<dyn Stream<Item = Result<ModelEvent, ModelError>>
 pub trait Model: Send + Sync + 'static {
     fn descriptor(&self) -> &ModelDescriptor;
 
+    fn usage_source(&self) -> Option<&ModelUsageSource> {
+        None
+    }
+
     fn start<'a>(
         &'a self,
         request: ModelRequest,
@@ -119,6 +123,10 @@ pub trait Model: Send + Sync + 'static {
 impl<T: Model + ?Sized> Model for Arc<T> {
     fn descriptor(&self) -> &ModelDescriptor {
         (**self).descriptor()
+    }
+
+    fn usage_source(&self) -> Option<&ModelUsageSource> {
+        (**self).usage_source()
     }
 
     fn start<'a>(

@@ -182,6 +182,11 @@ async fn real_http_sse_streams_text_reasoning_usage_and_exact_request() {
     assert_eq!(answer.usage().unwrap().reasoning_tokens(), Some(3));
     assert_eq!(answer.usage().unwrap().cache_read_tokens(), Some(2));
     assert_eq!(answer.usage().unwrap().provider_total_tokens(), Some(21));
+    assert_eq!(answer.usage().unwrap().provider_input_tokens(), Some(12));
+    assert_eq!(answer.usage().unwrap().provider_output_tokens(), Some(9));
+    let wire = serde_json::to_value(answer.usage().unwrap()).unwrap();
+    assert!(wire.get("provider_input_tokens").is_none());
+    assert!(wire.get("provider_output_tokens").is_none());
     assert_eq!(answer.provider_replay().unwrap().payload()["usage"], usage);
     assert!(
         !serde_json::to_string(assistant(&report))

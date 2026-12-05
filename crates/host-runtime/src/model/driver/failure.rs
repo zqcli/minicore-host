@@ -7,7 +7,7 @@ use crate::error::{DiagnosticCategory, DiagnosticCode, DiagnosticSummary};
 use crate::time::DeadlineSource;
 use crate::value::Text;
 
-use super::super::{DeliveryState, ModelError, ModelErrorKind, ModelPartial, RetryHint};
+use super::super::{DeliveryState, ModelError, ModelErrorKind, ModelPartial, RetryHint, Usage};
 use super::MAX_MODEL_RETRY_DELAY;
 
 #[derive(Clone, Copy, Debug)]
@@ -46,7 +46,7 @@ impl RetryPolicySnapshot {
     pub(super) fn evaluate_retry(
         self,
         attempt: u8,
-        failure: &AttemptFailure,
+        failure: &ModelDriverFailure,
         deadline: TokioInstant,
     ) -> Option<Duration> {
         if attempt + 1 >= self.max_attempts
@@ -56,7 +56,6 @@ impl RetryPolicySnapshot {
             )
             || failure.deadline_source.is_some()
             || failure.partial.is_some()
-            || failure.usage.is_some()
             || failure.error.delivery() == DeliveryState::Started
         {
             return None;
@@ -104,7 +103,6 @@ pub struct ModelDriverFailure {
     pub(super) error: Box<ModelError>,
     pub(super) deadline_source: Option<DeadlineSource>,
     pub partial: Option<Box<ModelPartial>>,
-    pub usage: Option<crate::model::Usage>,
 }
 
 impl ModelDriverFailure {
@@ -125,7 +123,6 @@ impl ModelDriverFailure {
             error: Box::new(error),
             deadline_source: None,
             partial: None,
-            usage: None,
         }
     }
 
@@ -134,52 +131,14 @@ impl ModelDriverFailure {
             error: Box::new(error),
             deadline_source: Some(source),
             partial: None,
-            usage: None,
         }
     }
-}
-
-pub(super) struct AttemptFailure {
-    pub(super) error: Box<ModelError>,
-    pub(super) deadline_source: Option<DeadlineSource>,
-    partial: Option<Box<ModelPartial>>,
-    usage: Option<crate::model::Usage>,
-}
-
-impl AttemptFailure {
-    pub(super) fn new(error: ModelError) -> Self {
-        Self {
-            error: Box::new(error),
-            deadline_source: None,
-            partial: None,
-            usage: None,
-        }
+    /// The retained partial owns failed-request usage, even when no output arrived.
+    pub fn usage(&self) -> Option<Usage> {
+        self.partial.as_ref().and_then(|partial| partial.usage)
     }
 
-    pub(super) fn deadline(error: ModelError, source: DeadlineSource) -> Self {
-        Self {
-            error: Box::new(error),
-            deadline_source: Some(source),
-            partial: None,
-            usage: None,
-        }
-    }
-
-    pub(super) fn into_driver_failure(self) -> ModelDriverFailure {
-        ModelDriverFailure {
-            error: self.error,
-            deadline_source: self.deadline_source,
-            partial: self.partial,
-            usage: self.usage,
-        }
-    }
-
-    pub(super) fn with_observation(
-        mut self,
-        usage: Option<crate::model::Usage>,
-        partial: Option<ModelPartial>,
-    ) -> Self {
-        self.usage = usage;
+    pub(super) fn with_partial(mut self, partial: Option<ModelPartial>) -> Self {
         self.partial = partial.map(Box::new);
         self
     }
@@ -258,6 +217,5 @@ pub(super) async fn wait_for_retry(
         error: Box::new(error),
         deadline_source,
         partial: None,
-        usage: None,
     })
 }

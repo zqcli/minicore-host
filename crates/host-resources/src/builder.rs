@@ -15,7 +15,7 @@ use minicore_host_provider::{
     CustomHeaders, DEFAULT_CONNECT_TIMEOUT, OpenAiChatConfig, OpenAiChatModel,
     OpenAiResponsesConfig, OpenAiResponsesModel, OutboundConfig, OutboundTransport, SecretApiKey,
 };
-use minicore_host_runtime::model::ModelDescriptor;
+use minicore_host_runtime::model::{ModelCredentialSource, ModelDescriptor, ModelUsageSource};
 use minicore_host_tools::{ScopeManager, ToolRegistry};
 use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 
@@ -66,13 +66,18 @@ impl HostResourceBuilder {
     pub async fn prepare(&self, config: HostConfig) -> Result<PreparedHostConfiguration, Fault> {
         config.validate()?;
         let mut provider_keys = BTreeMap::new();
+        let mut credential_sources = BTreeMap::new();
         for (name, provider) in &config.providers {
-            let key = match config.inline_secrets.provider_key(name) {
-                Some(value) => SecretApiKey::new(value),
-                None => SecretApiKey::from_env(&provider.api_key_env),
-            }
-            .map_err(|error| invalid(format!("provider {name}: {error}")))?;
+            let (key, credential) = match config.inline_secrets.provider_key(name) {
+                Some(value) => (SecretApiKey::new(value), ModelCredentialSource::Inline),
+                None => (
+                    SecretApiKey::from_env(&provider.api_key_env),
+                    ModelCredentialSource::Environment(provider.api_key_env.clone()),
+                ),
+            };
+            let key = key.map_err(|error| invalid(format!("provider {name}: {error}")))?;
             provider_keys.insert(name.clone(), key);
+            credential_sources.insert(name.clone(), credential);
         }
         let remote_access_key = config
             .remote
@@ -83,12 +88,13 @@ impl HostResourceBuilder {
                     .map_err(|_| invalid("configured remote access key is unavailable"))
             })
             .transpose()?;
-        self.prepare_with_credentials(
+        self.prepare_with_sources(
             config,
             HostCredentials {
                 provider_keys,
                 remote_access_key,
             },
+            credential_sources,
         )
         .await
     }
@@ -99,7 +105,17 @@ impl HostResourceBuilder {
     pub async fn prepare_with_credentials(
         &self,
         config: HostConfig,
+        credentials: HostCredentials,
+    ) -> Result<PreparedHostConfiguration, Fault> {
+        self.prepare_with_sources(config, credentials, BTreeMap::new())
+            .await
+    }
+
+    async fn prepare_with_sources(
+        &self,
+        config: HostConfig,
         mut credentials: HostCredentials,
+        credential_sources: BTreeMap<String, ModelCredentialSource>,
     ) -> Result<PreparedHostConfiguration, Fault> {
         config.validate()?;
         let tools = Arc::clone(&self.tools);
@@ -188,6 +204,13 @@ impl HostResourceBuilder {
                     settings.supports_tools,
                 )
                 .map_err(|_| invalid("model capabilities are invalid"))?;
+                let usage_source = ModelUsageSource {
+                    provider: settings.provider.clone(),
+                    credential: credential_sources
+                        .get(&settings.provider)
+                        .cloned()
+                        .unwrap_or(ModelCredentialSource::External),
+                };
                 let model = match provider.api {
                     ProviderApi::ChatCompletions => {
                         let mut connection = OpenAiChatConfig::new(
@@ -198,8 +221,9 @@ impl HostResourceBuilder {
                         connection.request_timeout = provider.request_timeout;
                         connection.outbound = Some(provider.transport.clone());
                         connection.headers = provider.headers.clone();
-                        OpenAiChatModel::new(connection, provider.key.clone())
-                            .map(|model| PreparedModel::Chat(Arc::new(model)))
+                        OpenAiChatModel::new(connection, provider.key.clone()).map(|model| {
+                            PreparedModel::Chat(Arc::new(model.with_usage_source(usage_source)))
+                        })
                     }
                     ProviderApi::Responses => {
                         let mut connection = OpenAiResponsesConfig::new(
@@ -216,8 +240,11 @@ impl HostResourceBuilder {
                         };
                         connection.outbound = Some(provider.transport.clone());
                         connection.headers = provider.headers.clone();
-                        OpenAiResponsesModel::new(connection, provider.key.clone())
-                            .map(|model| PreparedModel::Responses(Arc::new(model)))
+                        OpenAiResponsesModel::new(connection, provider.key.clone()).map(|model| {
+                            PreparedModel::Responses(Arc::new(
+                                model.with_usage_source(usage_source),
+                            ))
+                        })
                     }
                 }
                 .map_err(|error| invalid(format!("model {}: {error}", settings.model)))?;

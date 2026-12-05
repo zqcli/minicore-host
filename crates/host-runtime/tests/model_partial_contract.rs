@@ -163,7 +163,7 @@ async fn failure_returns_assembled_partial_and_unfinished_tool_arguments_without
     assert_eq!(report.attempts, 1);
     let failure = report.outcome.unwrap_err();
     assert_eq!(failure.error().kind(), ModelErrorKind::StreamInterrupted);
-    assert_eq!(failure.usage, Some(usage));
+    assert_eq!(failure.usage(), Some(usage));
     let partial = failure.partial.unwrap();
     assert_eq!(partial.request_index, 4);
     assert!(
@@ -346,7 +346,7 @@ async fn cancelled_empty_model_has_no_synthetic_partial() {
     let failure = report.outcome.unwrap_err();
     assert_eq!(failure.error().delivery(), DeliveryState::NotStarted);
     assert!(failure.partial.is_none());
-    assert!(failure.usage.is_none());
+    assert!(failure.usage().is_none());
 }
 
 #[tokio::test]
@@ -409,7 +409,7 @@ async fn usage_without_content_survives_failure_when_attempts_exhausted() {
     assert!(partial.content.is_empty());
     assert!(partial.incomplete_tool_calls.is_empty());
     assert_eq!(partial.usage, Some(usage));
-    assert_eq!(failure.usage, Some(usage));
+    assert_eq!(failure.usage(), Some(usage));
     assert_eq!(failure.error().delivery(), DeliveryState::Started);
     assert_eq!(model.starts.load(Ordering::SeqCst), 1);
 }
@@ -438,7 +438,7 @@ async fn duplicate_usage_is_ambiguous_and_not_billed_from_the_last_event() {
         failure.error().kind(),
         ModelErrorKind::InvalidProviderResponse
     );
-    assert_eq!(failure.usage, None);
+    assert_eq!(failure.usage(), None);
     assert_eq!(failure.partial.unwrap().usage, None);
 }
 

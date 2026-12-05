@@ -400,6 +400,7 @@ impl ProviderUsage {
         Ok(Usage::from_optional(input, output, reasoning)
             .with_cache_read_tokens(cached)
             .with_cache_write_tokens(written)
-            .with_provider_total_tokens(self.total_tokens))
+            .with_provider_total_tokens(self.total_tokens)
+            .with_provider_token_parts(self.input_tokens, self.output_tokens))
     }
 }

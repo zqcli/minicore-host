@@ -26,7 +26,7 @@ use std::{fmt, sync::Arc, time::Instant};
 use futures_util::{StreamExt, stream as futures_stream};
 use minicore_host_runtime::model::{
     Model, ModelCallContext, ModelDescriptor, ModelError, ModelErrorKind, ModelRequest,
-    ModelStartFuture, ModelStream,
+    ModelStartFuture, ModelStream, ModelUsageSource,
 };
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use tokio::time::Instant as TokioInstant;
@@ -38,6 +38,7 @@ use tracing::Instrument;
 /// keep their original instance and credentials until their owners release it.
 pub struct OpenAiChatModel {
     descriptor: ModelDescriptor,
+    usage_source: Option<ModelUsageSource>,
     client: reqwest::Client,
     outbound: OutboundTransport,
     request_timeout: Option<std::time::Duration>,
@@ -78,6 +79,7 @@ impl OpenAiChatModel {
         let secrets = config.headers.collect_secrets(raw_key);
         Ok(Self {
             descriptor: config.descriptor,
+            usage_source: None,
             provider_model: config.provider_model,
             endpoint,
             authorization,
@@ -95,6 +97,7 @@ impl OpenAiChatModel {
         let client = outbound.build_http_client(self.request_timeout)?;
         Ok(Self {
             descriptor: self.descriptor.clone(),
+            usage_source: self.usage_source.clone(),
             client,
             outbound,
             request_timeout: self.request_timeout,
@@ -104,6 +107,12 @@ impl OpenAiChatModel {
             custom_headers: self.custom_headers.clone(),
             secrets: Arc::clone(&self.secrets),
         })
+    }
+
+    /// Bind non-secret accounting provenance to this immutable client.
+    pub fn with_usage_source(mut self, source: ModelUsageSource) -> Self {
+        self.usage_source = Some(source);
+        self
     }
 
     /// Read a key from the named environment variable, never from Session config.
@@ -188,6 +197,10 @@ impl OpenAiChatModel {
 impl Model for OpenAiChatModel {
     fn descriptor(&self) -> &ModelDescriptor {
         &self.descriptor
+    }
+
+    fn usage_source(&self) -> Option<&ModelUsageSource> {
+        self.usage_source.as_ref()
     }
 
     fn start<'a>(

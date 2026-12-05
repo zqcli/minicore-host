@@ -316,6 +316,8 @@ async fn streams_text_reasoning_usage_and_stateless_request() {
         ),
         (Some(12), Some(6), Some(3), Some(2), Some(1), Some(24))
     );
+    assert_eq!(counts.provider_input_tokens(), Some(15));
+    assert_eq!(counts.provider_output_tokens(), Some(9));
     let replay = response.provider_replay().unwrap();
     assert_eq!(replay.payload()["usage"], usage);
     assert!(!replay.payload().to_string().contains("Hello"));

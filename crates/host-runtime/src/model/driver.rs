@@ -23,8 +23,7 @@ mod failure;
 use assembler::Assembler;
 pub use failure::ModelDriverFailure;
 use failure::{
-    AttemptFailure, RetryPolicySnapshot, generated_error, normalize_after_event, observed_delivery,
-    wait_for_retry,
+    RetryPolicySnapshot, generated_error, normalize_after_event, observed_delivery, wait_for_retry,
 };
 
 pub(crate) const MAX_MODEL_CALL_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
@@ -244,7 +243,7 @@ impl<'a> ModelDriver<'a> {
                             waited?;
                             attempt += 1;
                         }
-                        None => return Err(failure.into_driver_failure()),
+                        None => return Err(failure),
                     }
                 }
             }
@@ -276,7 +275,7 @@ impl<'a> ModelDriver<'a> {
         deadline_source: DeadlineSource,
         start: super::ModelStartFuture<'_>,
         observer: Observer<'_>,
-    ) -> Result<ModelResponse, AttemptFailure> {
+    ) -> Result<ModelResponse, ModelDriverFailure> {
         let cancellation = context.cancellation.clone();
         let request_index = context.request_index;
         let deadline = TokioInstant::from_std(context.deadline);
@@ -288,20 +287,20 @@ impl<'a> ModelDriver<'a> {
         let stream = tokio::select! {
             biased;
             _ = cancellation.cancelled() => {
-                return Err(AttemptFailure::new(
+                return Err(ModelDriverFailure::ordinary(
                     generated_error(ModelErrorKind::Cancelled, DeliveryState::Unknown),
                 ));
             }
             _ = &mut timeout => {
-                return Err(AttemptFailure::deadline(
+                return Err(ModelDriverFailure::deadline(
                     generated_error(ModelErrorKind::Timeout, DeliveryState::Unknown),
                     deadline_source,
                 ));
             }
             result = &mut start => match result {
                 Ok(Ok(stream)) => stream,
-                Ok(Err(error)) => return Err(AttemptFailure::new(error)),
-                Err(_) => return Err(AttemptFailure::new(
+                Ok(Err(error)) => return Err(ModelDriverFailure::ordinary(error)),
+                Err(_) => return Err(ModelDriverFailure::ordinary(
                     generated_error(ModelErrorKind::Panicked, DeliveryState::Unknown),
                 )),
             }
@@ -317,7 +316,7 @@ impl<'a> ModelDriver<'a> {
                 let item = tokio::select! {
                     biased;
                     _ = cancellation.cancelled() => {
-                        return Err(AttemptFailure::new(
+                        return Err(ModelDriverFailure::ordinary(
                             generated_error(
                                 ModelErrorKind::Cancelled,
                                 observed_delivery(assembler.observed_event),
@@ -325,7 +324,7 @@ impl<'a> ModelDriver<'a> {
                         ));
                     }
                     _ = &mut timeout => {
-                        return Err(AttemptFailure::deadline(
+                        return Err(ModelDriverFailure::deadline(
                             generated_error(
                                 ModelErrorKind::Timeout,
                                 observed_delivery(assembler.observed_event),
@@ -338,7 +337,9 @@ impl<'a> ModelDriver<'a> {
                 match item {
                     Ok(Some(Ok(event))) => {
                         assembler.observed_event = true;
-                        let progress_event = assembler.push(event).map_err(AttemptFailure::new)?;
+                        let progress_event = assembler
+                            .push(event)
+                            .map_err(ModelDriverFailure::ordinary)?;
                         if let Some(progress_event) = progress_event {
                             observer(match progress_event {
                                 ModelDriverProgress::TextDelta(text) => {
@@ -354,13 +355,13 @@ impl<'a> ModelDriver<'a> {
                     }
                     Ok(Some(Err(error))) => {
                         let error = normalize_after_event(error, assembler.observed_event);
-                        return Err(AttemptFailure::new(error));
+                        return Err(ModelDriverFailure::ordinary(error));
                     }
                     Ok(None) => {
-                        return assembler.finish().map_err(AttemptFailure::new);
+                        return assembler.finish().map_err(ModelDriverFailure::ordinary);
                     }
                     Err(_) => {
-                        return Err(AttemptFailure::new(generated_error(
+                        return Err(ModelDriverFailure::ordinary(generated_error(
                             ModelErrorKind::Panicked,
                             observed_delivery(assembler.observed_event),
                         )));
@@ -369,10 +370,7 @@ impl<'a> ModelDriver<'a> {
             }
         }
         .await;
-        result.map_err(|failure: AttemptFailure| {
-            let usage = assembler.usage();
-            failure.with_observation(usage, assembler.into_partial(request_index))
-        })
+        result.map_err(|failure| failure.with_partial(assembler.into_partial(request_index)))
     }
 }
 
