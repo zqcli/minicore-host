@@ -21,7 +21,6 @@ struct PreparedSession {
     mode: StorageMode,
     config: SessionConfig,
     agent_revision: ConfigRevision,
-    delegation_provenance: Option<(SessionRef, SessionRef)>,
     fork: Option<SessionForkSeed>,
 }
 struct SessionForkSeed {
@@ -76,7 +75,6 @@ impl AgentOwner {
                 },
                 None,
                 CreationOrigin::SessionRequest,
-                None,
                 Some(fork),
                 context,
                 &mut span,
@@ -153,11 +151,10 @@ impl AgentOwner {
                 .collect())
         })
     }
-    pub(crate) async fn create_session_with_provenance_async(
+    pub(crate) async fn create_session_async(
         self: &Arc<Self>,
         caller: &CallerContext,
         request: SessionCreate,
-        provenance: Option<(SessionRef, SessionRef)>,
     ) -> Result<SessionCreateReceipt, Fault> {
         let context = Context {
             operation_id: Some(request.operation_id.clone()),
@@ -190,7 +187,6 @@ impl AgentOwner {
                 options,
                 request.initial_message,
                 CreationOrigin::SessionRequest,
-                provenance,
                 None,
                 context.clone(),
                 &mut span,
@@ -214,7 +210,6 @@ impl AgentOwner {
         options: SessionOptions,
         message: Option<MessageInput>,
         configuration_creation: bool,
-        provenance: Option<(SessionRef, SessionRef)>,
     ) -> Result<SessionCreateReceipt, Fault> {
         let context = Context {
             operation_id: Some(operation.clone()),
@@ -240,7 +235,6 @@ impl AgentOwner {
             } else {
                 CreationOrigin::AgentCreation
             },
-            provenance,
             None,
             context.clone(),
             &mut span,
@@ -264,7 +258,6 @@ impl AgentOwner {
         options: SessionOptions,
         message: Option<MessageInput>,
         origin: CreationOrigin,
-        provenance: Option<(SessionRef, SessionRef)>,
         fork: Option<SessionForkSeed>,
         context: Context,
         span: &mut Option<tracing::Span>,
@@ -328,7 +321,6 @@ impl AgentOwner {
             agent_revision: fork
                 .as_ref()
                 .map_or(state.info.config_revision, |seed| seed.agent_revision),
-            delegation_provenance: provenance,
             fork,
         };
         let initial = SessionCreateReceipt {
@@ -496,14 +488,8 @@ impl AgentOwner {
                     agent_config_revision: prepared.agent_revision,
                     config_revision: 0,
                     effective_config: prepared.config,
-                    parent: prepared
-                        .delegation_provenance
-                        .as_ref()
-                        .map(|(parent, _)| parent.clone()),
-                    delegation_root: prepared
-                        .delegation_provenance
-                        .as_ref()
-                        .map(|(_, root)| root.clone()),
+                    parent: None,
+                    delegation_root: None,
                     closed: None,
                 },
             );
@@ -540,8 +526,7 @@ impl AgentOwner {
                 Arc::new(MemoryHistory),
                 Vec::new(),
                 Arc::clone(&self.enabled),
-            )
-            .with_delegation_provenance(prepared.delegation_provenance);
+            );
             match prepared.fork {
                 Some(fork) => session
                     .with_fork_origin(fork.tree_parent, fork.origin)

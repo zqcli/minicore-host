@@ -93,21 +93,6 @@ impl SessionController {
             .expect("Session lease mutex poisoned") = lease;
         self
     }
-    pub(crate) fn with_delegation_provenance(
-        mut self: Arc<Self>,
-        provenance: Option<(SessionRef, SessionRef)>,
-    ) -> Arc<Self> {
-        if let Some((parent, root)) = provenance {
-            let state = Arc::get_mut(&mut self)
-                .expect("unpublished Session")
-                .state
-                .get_mut()
-                .expect("Session mutex poisoned");
-            state.info.delegated_by = Some(parent);
-            state.info.delegation_root = Some(root);
-        }
-        self
-    }
     pub(crate) fn with_fork_origin(
         mut self: Arc<Self>,
         parent: Option<SessionRef>,

@@ -456,3 +456,64 @@ async fn appended_steer_retains_shared_turn_before_first_follow_up() {
 async fn appended_steer_result_survives_removal_of_first_follow_up() {
     appended_steer_precedes_first_follow_up(true).await;
 }
+
+#[tokio::test]
+async fn delegation_history_is_committed_only_by_the_first_accepted_input() {
+    let mut f = Fixture::new().await;
+    let parent = f.agent(StorageMode::Memory).await;
+    let child = f.agent(StorageMode::Persistent).await;
+    f.send(&parent, input(MessageMode::FollowUp));
+    let cap = recv(&mut f.bindings).await.capability();
+    let _parent_call = recv(&mut f.calls).await;
+    let caller = f.connection.caller();
+    cap.prepare_scope(Arc::new(Hooks)).unwrap();
+    f.host.pause(&caller, &child).unwrap();
+
+    let task = input(MessageMode::FollowUp);
+    let relation = registration(&cap, &child, &task);
+    let (sink, _completions) = mpsc::unbounded_channel();
+    let permit = cap
+        .prepare_delegation(relation.clone(), Arc::new(Sink(sink.clone())))
+        .unwrap();
+    assert!(
+        cap.send_delegated(&relation, input(MessageMode::FollowUp))
+            .is_err()
+    );
+    permit
+        .release(DelegationDisposition::NotAccepted)
+        .await
+        .unwrap();
+    let unassigned = f.host.session_info(&caller, &child).unwrap();
+    assert!(unassigned.delegated_by.is_none());
+    assert!(unassigned.delegation_root.is_none());
+
+    let _accepted = cap
+        .prepare_delegation(relation.clone(), Arc::new(Sink(sink)))
+        .unwrap();
+    cap.send_delegated(&relation, task).unwrap();
+    let assigned = f.host.session_info(&caller, &child).unwrap();
+    assert_eq!(assigned.delegated_by.as_ref(), Some(&parent));
+    assert_eq!(assigned.delegation_root.as_ref(), Some(&parent));
+    let path = f
+        .directory
+        .path()
+        .join("sessions")
+        .join(child.session_id.as_str())
+        .join("session.json");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let value: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            if value["data"]["parent"] == serde_json::to_value(&parent).unwrap() {
+                assert_eq!(
+                    value["data"]["delegation_root"],
+                    serde_json::to_value(&parent).unwrap()
+                );
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}

@@ -185,7 +185,14 @@ impl SessionController {
         runtime: UserInput,
         source: MessageSource,
     ) -> Result<(MessageAccepted, Record), Fault> {
-        self.accept_message_with_delegations_locked(state, message, runtime, source, Vec::new())
+        self.accept_message_with_delegations_locked(
+            state,
+            message,
+            runtime,
+            source,
+            Vec::new(),
+            None,
+        )
     }
     pub(super) fn accept_message_with_delegations_locked(
         self: &Arc<Self>,
@@ -194,6 +201,7 @@ impl SessionController {
         runtime: UserInput,
         source: MessageSource,
         delegations: Vec<DelegationAssociation>,
+        initial_delegation: Option<&crate::DelegationRegistration>,
     ) -> Result<(MessageAccepted, Record), Fault> {
         Self::open(state)?;
         self.access.ensure_execution_owned()?;
@@ -220,6 +228,13 @@ impl SessionController {
         };
         let channel = source.channel();
         let order = state.lanes_mut(channel).alloc_order(queue)?;
+        // A prepared slot is only a routing reservation. Keep the first
+        // historical association at the actual input acceptance boundary.
+        if let Some(registration) = initial_delegation.filter(|_| state.info.delegated_by.is_none())
+        {
+            state.info.delegated_by = Some(registration.parent.clone());
+            state.info.delegation_root = Some(registration.root.clone());
+        }
         let received_at = Timestamp::now();
         state.info.last_activity_at = state.info.last_activity_at.max(received_at);
         if !state.preview_needs_history

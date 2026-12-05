@@ -110,14 +110,6 @@ impl SessionController {
                 "target already has a registered collaboration relationship",
             ));
         }
-        state
-            .info
-            .delegated_by
-            .get_or_insert_with(|| registration.parent.clone());
-        state
-            .info
-            .delegation_root
-            .get_or_insert_with(|| registration.root.clone());
         let relation = Arc::new(DelegationState {
             registration,
             child: Arc::downgrade(self),
@@ -185,6 +177,7 @@ impl SessionController {
     > {
         let runtime = UserInput::text(&message.text)
             .map_err(|_| Fault::new(FaultKind::SessionInputInvalid, "input must not be empty"))?;
+        self.ensure_executor()?;
         let mut state = self.state.lock().expect("Session mutex poisoned");
         let slot = state
             .delegation
@@ -238,7 +231,14 @@ impl SessionController {
             other => other,
         };
         let id = message.message_id.clone();
-        let receipt = self.accept_message_locked(&mut state, message, runtime, source)?;
+        let receipt = self.accept_message_with_delegations_locked(
+            &mut state,
+            message,
+            runtime,
+            source,
+            Vec::new(),
+            is_initial_task.then_some(registration),
+        )?;
         state
             .delegation
             .as_mut()
@@ -288,6 +288,7 @@ impl SessionController {
             runtime,
             source,
             delegations,
+            None,
         )
     }
     pub(crate) fn release_delegation_owned(
@@ -522,14 +523,6 @@ impl SessionController {
             ));
     }
 
-    pub(crate) fn delegation_root_owned(&self) -> Option<SessionRef> {
-        let state = self.state.lock().expect("Session mutex poisoned");
-        state
-            .delegation
-            .as_ref()
-            .map(|slot| slot.relation.registration.root.clone())
-            .or_else(|| state.info.delegation_root.clone())
-    }
     pub(crate) fn is_delegated_owned(&self) -> bool {
         let state = self.state.lock().expect("Session mutex poisoned");
         state.delegation.is_some() || state.info.delegated_by.is_some()

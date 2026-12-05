@@ -472,7 +472,6 @@ impl SessionStore {
             });
         }
         if old.data.agent_config_revision != record.data.agent_config_revision
-            || old.data.parent != record.data.parent
             || old.data.tree_parent != record.data.tree_parent
             || old.data.forked_from != record.data.forked_from
             || old.data.inherited_history_len != record.data.inherited_history_len
@@ -480,6 +479,18 @@ impl SessionStore {
         {
             return Err(StorageError::InvalidObject {
                 reason: "Session creation provenance cannot change".into(),
+            });
+        }
+        let previously_unassigned = old.data.parent.is_none() && old.data.delegation_root.is_none();
+        let first_delegation = previously_unassigned
+            && record.data.parent.is_some()
+            && record.data.delegation_root.is_some();
+        if !first_delegation
+            && (old.data.parent != record.data.parent
+                || old.data.delegation_root != record.data.delegation_root)
+        {
+            return Err(StorageError::InvalidObject {
+                reason: "a Session's first accepted delegation cannot change".into(),
             });
         }
         if record.data.last_activity_at < old.data.last_activity_at {

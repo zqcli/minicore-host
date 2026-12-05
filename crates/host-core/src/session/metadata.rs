@@ -17,6 +17,8 @@ impl SessionRecordWork {
         baseline.data.last_activity_at = self.candidate.data.last_activity_at;
         baseline.data.first_user_preview = self.candidate.data.first_user_preview.clone();
         baseline.data.last_outcome = self.candidate.data.last_outcome;
+        baseline.data.parent = self.candidate.data.parent.clone();
+        baseline.data.delegation_root = self.candidate.data.delegation_root.clone();
         baseline == self.candidate
     }
 }
@@ -41,6 +43,8 @@ impl SessionController {
                 base.data.last_activity_at >= state.info.last_activity_at
                     && base.data.first_user_preview == state.info.first_user_preview
                     && base.data.last_outcome == state.last_outcome
+                    && base.data.parent == state.info.delegated_by
+                    && base.data.delegation_root == state.info.delegation_root
             })
         {
             return;
@@ -159,6 +163,8 @@ impl SessionController {
         record.data.title = state.info.title.clone();
         record.data.first_user_preview = state.info.first_user_preview.clone();
         record.data.last_outcome = state.last_outcome;
+        record.data.parent = state.info.delegated_by.clone();
+        record.data.delegation_root = state.info.delegation_root.clone();
         record.data.config_revision = state.info.config_revision;
         record.data.effective_config = state.info.config.clone();
         record
