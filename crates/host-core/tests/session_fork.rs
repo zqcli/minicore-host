@@ -867,6 +867,27 @@ async fn retired_memory_usage_survives_without_an_earlier_query() {
             host_id: host.info(&caller).unwrap().host_id,
             agent_id: temporary.agent_id.clone(),
         };
+        host.session_update(
+            &caller,
+            &temporary,
+            SessionUpdateRequest {
+                operation_id: OperationId::new().unwrap(),
+                expected_config_revision: 0,
+                changes: SessionUpdateChanges {
+                    title: NullablePatch::Set("private runtime-only title".into()),
+                    config: Default::default(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            host.session_info(&caller, &temporary)
+                .unwrap()
+                .title
+                .as_deref(),
+            Some("private runtime-only title")
+        );
         send(&host, &caller, &primary, "3k durable session").await;
         for text in ["private first", "private second", "private third"] {
             send(&host, &caller, &temporary, text).await;
@@ -893,6 +914,7 @@ async fn retired_memory_usage_survives_without_an_earlier_query() {
         let ledger = std::fs::read_to_string(usage_dir.join("ephemeral.jsonl")).unwrap();
         assert_eq!(ledger.lines().count(), 1, "one frozen snapshot");
         assert!(!ledger.contains("private first") && !ledger.contains("private second"));
+        assert!(!ledger.contains("private runtime-only title"));
         let reopened = open(directory.path(), resources).await;
         let connection = reopened.connect().unwrap();
         let caller = connection.caller();
@@ -909,6 +931,9 @@ async fn retired_memory_usage_survives_without_an_earlier_query() {
             .unwrap();
         assert_eq!(exact.tokens.total, Some(9000));
         assert_eq!(exact.requests_total, 3);
+        assert_eq!(exact.top_sessions.len(), 1);
+        let row = &exact.top_sessions[0];
+        assert!(row.title.is_none() && row.preview.is_none() && row.member_name.is_none());
         let index = std::fs::read_to_string(usage_dir.join("index.json")).unwrap();
         assert!(!index.contains(temporary.session_id.as_str()));
         stop(&reopened, &caller).await;

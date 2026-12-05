@@ -549,6 +549,13 @@ impl StoredSessionUsage {
         }
     }
 
+    // Retained usage is not a second source of human-readable Session data.
+    fn clear_labels(&mut self) {
+        self.title = None;
+        self.preview = None;
+        self.member_name = None;
+    }
+
     pub(crate) fn ingest(&mut self, records: &[HistoryRecord]) {
         for record in records {
             self.delegated_tasks = self
@@ -672,7 +679,8 @@ impl UsageLedger {
             while reader.read_until(b'\n', &mut line)? != 0 {
                 number += 1;
                 match serde_json::from_slice::<StoredSessionUsage>(&line) {
-                    Ok(entry) => {
+                    Ok(mut entry) => {
+                        entry.clear_labels();
                         retained
                             .insert(Self::session_key(&entry.agent_id, &entry.session_id), entry);
                     }
@@ -725,9 +733,10 @@ impl UsageLedger {
     pub(crate) fn record_retained(
         &mut self,
         data_root: Option<&Path>,
-        entry: StoredSessionUsage,
+        mut entry: StoredSessionUsage,
     ) -> std::io::Result<()> {
         self.ensure_loaded(data_root)?;
+        entry.clear_labels();
         let key = Self::session_key(&entry.agent_id, &entry.session_id);
         if self
             .ephemeral

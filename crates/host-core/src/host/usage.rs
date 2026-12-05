@@ -295,12 +295,9 @@ fn retained_usage(update: UsageHistoryDelta, deleted: bool) -> Option<StoredSess
         return None;
     }
     entry.deleted = deleted;
-    entry.preview = None;
     if deleted {
-        entry.title = None;
         entry.delegated_by = None;
         entry.delegation_root = None;
-        entry.member_name = None;
     }
     Some(entry)
 }
