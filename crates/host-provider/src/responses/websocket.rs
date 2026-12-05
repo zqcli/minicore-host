@@ -62,9 +62,10 @@ pub(super) async fn start(
         Ok(opened) => opened,
         Err(WsDialError::Http(response)) => {
             let status = response.status().as_u16();
-            diagnostic.response(status);
+            let ctx = response_context(status, response.headers());
+            diagnostic.response(status, ctx.request_id());
             return Err(error::http_rejection(
-                response_context(status, response.headers()),
+                ctx,
                 response.body().as_deref().unwrap_or_default(),
             ));
         }
@@ -74,8 +75,8 @@ pub(super) async fn start(
         Err(WsDialError::Tls) => return Err(error::local(ModelErrorKind::TransportUnavailable)),
     };
     let status = response.status().as_u16();
-    diagnostic.response(status);
     let error_context = response_context(status, response.headers());
+    diagnostic.response(status, error_context.request_id());
     tokio::select! {
         biased;
         _ = context.cancellation.cancelled() => return Err(error::unknown(ModelErrorKind::Cancelled)),

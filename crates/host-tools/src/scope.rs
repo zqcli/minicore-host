@@ -124,10 +124,15 @@ struct Registry {
     retained_temporary: VecDeque<RetainedTemporary>,
 }
 struct RetainedTemporary {
+    host_id: HostId,
+    host_incarnation: HostIncarnation,
     session: SessionRef,
+    parent_session_id: SessionId,
+    name: Option<String>,
     depth: usize,
     scope: Weak<Scope>,
     permit: Arc<dyn DelegationPort>,
+    evicted_for_lru: bool,
 }
 impl Registry {
     fn member_scope(&self, session: &SessionRef) -> Option<Arc<Scope>> {
@@ -355,7 +360,24 @@ impl ScopeManager {
             members.as_ref().and_then(|members| members.get(source)),
             allow_delegation,
         )?;
-        registry.check_admission(root, members.as_deref(), Some(name), limit)?;
+        let active_count =
+            registry.pending_count(root) + members.as_deref().map_or(0, HashMap::len);
+        if let Err(fault) = registry.check_admission(root, members.as_deref(), Some(name), limit) {
+            let root = root.clone();
+            drop(members);
+            drop(registry);
+            if fault.kind() == Some(FaultKind::SessionBusy) {
+                crate::diagnostics::delegation_capacity_rejected(
+                    port.source(),
+                    &root,
+                    Some(name),
+                    active_count,
+                    limit.get(),
+                    &fault,
+                );
+            }
+            return Err(fault);
+        }
         registry
             .pending_creates
             .entry(root.clone())
@@ -565,12 +587,30 @@ impl ScopeManager {
                         // Convert the held slot under the same registry lock.
                         reservation.release(&mut registry);
                     } else {
-                        registry.check_admission(
+                        let limit = limit.expect("unreserved start has a sampled limit");
+                        let active_count = registry.pending_count(&scope.root) + members.len();
+                        if let Err(fault) = registry.check_admission(
                             &scope.root,
                             Some(&members),
                             start.name.as_deref(),
-                            limit.expect("unreserved start has a sampled limit"),
-                        )?;
+                            limit,
+                        ) {
+                            let root = scope.root.clone();
+                            let name = start.name.clone();
+                            drop(members);
+                            drop(registry);
+                            if fault.kind() == Some(FaultKind::SessionBusy) {
+                                crate::diagnostics::delegation_capacity_rejected(
+                                    source,
+                                    &root,
+                                    name.as_deref(),
+                                    active_count,
+                                    limit.get(),
+                                    &fault,
+                                );
+                            }
+                            return Err(fault);
+                        }
                     }
                     registry
                         .retained_temporary
@@ -651,18 +691,36 @@ impl ScopeManager {
         }
         .await;
         if result.is_ok() {
-            member.accepted.store(true, Ordering::Release);
+            let first_accept = !member.accepted.swap(true, Ordering::AcqRel);
             // If this Session was previously settled in this scope, clear its
             // old settled receipt now that the new delegated run is accepted so
             // team inspection reports it solely in its active state.
-            scope
-                .settled
-                .lock()
-                .expect("scope settled poisoned")
-                .retain(|item| {
+            let was_settled = {
+                let mut settled = scope.settled.lock().expect("scope settled poisoned");
+                let before = settled.len();
+                settled.retain(|item| {
                     !(item.agent_id == member.registration.child.agent_id
                         && item.session_id == member.registration.child.session_id)
                 });
+                settled.len() < before
+            };
+            if first_accept {
+                let active_members = scope.members.lock().expect("scope members poisoned").len();
+                if was_settled {
+                    crate::diagnostics::delegation_continued(
+                        &member.registration,
+                        member.depth,
+                        active_members,
+                    );
+                } else {
+                    crate::diagnostics::delegation_started(
+                        &member.registration,
+                        member.depth,
+                        member.allow_delegation,
+                        active_members,
+                    );
+                }
+            }
             // Projection follows the real acceptance and must never turn an
             // accepted message into an error implying non-execution.
             if let Some(association) = permit.association() {
@@ -706,11 +764,21 @@ impl ScopeManager {
         scope.permit.get().ok_or_else(closed)?.seal()?;
         scope.closing.cancel();
         let operation = operation_id.clone();
+        let host_id = port.source().host_id.clone();
+        let host_incarnation = port.source().host_incarnation.clone();
         runtime.spawn(async move {
             // The root owner invokes the registered cleanup hook once. A failed
             // close is not immediately retried by a second adapter cleanup pass.
-            if let Some(permit) = scope.permit.get() {
-                let _ = permit.close_root(operation).await;
+            if let Some(permit) = scope.permit.get()
+                && let Err(fault) = permit.close_root(operation.clone()).await
+            {
+                crate::diagnostics::delegation_scope_close_failed(
+                    &host_id,
+                    &host_incarnation,
+                    &scope.root,
+                    &operation,
+                    &fault,
+                );
             }
         });
         Ok(ScopeCloseAccepted {
@@ -1489,10 +1557,15 @@ impl ScopeManager {
                 .retained_temporary
                 .retain(|entry| entry.session != member.registration.child);
             let entry = RetainedTemporary {
+                host_id: member.registration.host_id.clone(),
+                host_incarnation: member.registration.host_incarnation.clone(),
                 session: member.registration.child.clone(),
+                parent_session_id: member.registration.parent.session_id.clone(),
+                name: member.registration.name.clone(),
                 depth: member.depth,
                 scope: member.scope.clone(),
                 permit,
+                evicted_for_lru: false,
             };
             if scope.closing.is_cancelled() || self.retained_temporary_limit == 0 {
                 to_evict.push(entry);
@@ -1506,7 +1579,8 @@ impl ScopeManager {
                     else {
                         break;
                     };
-                    if let Some(evicted) = registry.retained_temporary.remove(index) {
+                    if let Some(mut evicted) = registry.retained_temporary.remove(index) {
+                        evicted.evicted_for_lru = true;
                         to_evict.push(evicted);
                     }
                 }
@@ -1739,19 +1813,50 @@ impl Member {
             permit.release(disposition).await
         }
         .await;
+        let receipt = self.settled_receipt(&completion, delivered, scope_closed);
+        let settled_outcome = receipt.outcome.clone();
         if let Some(scope) = self.scope.upgrade() {
-            scope.record_settled(self.settled_receipt(&completion, delivered, scope_closed));
+            scope.record_settled(receipt);
         }
         let retain = (!scope_closed && self.registration.temporary && outcome.is_ok())
             .then(|| self.permit.get().cloned())
             .flatten();
+        let fault = outcome.as_ref().err().cloned();
         let evicted = self.finish_with_retention(outcome, retain);
+        crate::diagnostics::delegation_settled(
+            &self.registration,
+            self.depth,
+            &settled_outcome,
+            delivered,
+            scope_closed,
+            u64::try_from(self.started_at.elapsed().as_millis()).ok(),
+            fault.as_ref(),
+        );
+        let retained_limit = self
+            .scope
+            .upgrade()
+            .and_then(|scope| scope.manager.upgrade())
+            .map_or(MAX_RETAINED_TEMPORARY_CHILDREN, |manager| {
+                manager.retained_temporary_limit
+            });
         for entry in evicted {
-            if let Ok(operation) = OperationId::new()
-                && entry.permit.close(operation).await.is_ok()
-                && let Some(scope) = entry.scope.upgrade()
-            {
+            let closed_ok = match OperationId::new() {
+                Ok(operation) => entry.permit.close(operation).await.is_ok(),
+                Err(_) => false,
+            };
+            if closed_ok && let Some(scope) = entry.scope.upgrade() {
                 scope.mark_settled_released(&entry.session);
+            }
+            if entry.evicted_for_lru {
+                crate::diagnostics::delegation_memory_evicted(
+                    &entry.host_id,
+                    &entry.host_incarnation,
+                    &entry.session,
+                    &entry.parent_session_id,
+                    entry.name.as_deref(),
+                    retained_limit,
+                    closed_ok,
+                );
             }
         }
     }

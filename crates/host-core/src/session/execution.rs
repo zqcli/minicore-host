@@ -336,14 +336,20 @@ impl SessionController {
         let mut state = self.state.lock().expect("Session mutex poisoned");
         let schedule = diagnostics::Schedule::capture(&state);
         let previous = state.lifecycle;
-        let record = (fault.kind() == Some(FaultKind::SessionHistoryLoadFailed)).then(|| {
+        let record = if fault.kind() == Some(FaultKind::SessionHistoryLoadFailed) {
             diagnostics::history_failed(
                 diagnostic::session_context(&self.identity()),
                 &fault,
                 "prepare_load",
                 state.controller_revision,
             )
-        });
+        } else {
+            diagnostics::preparation_failed(
+                diagnostic::session_context(&self.identity()),
+                &fault,
+                state.controller_revision,
+            )
+        };
         state.preparing = false;
         state.resume_after_load = None;
         if fault.kind() == Some(FaultKind::SessionHistoryLoadFailed) {
@@ -354,12 +360,11 @@ impl SessionController {
         state.driver_running = false;
         Self::finish_memory_close(&mut state);
         self.publish(&mut state);
-        let record =
-            record.map(|record| record.published(state.controller_revision, state.runner_revision));
+        let record = record.published(state.controller_revision, state.runner_revision);
         let scheduling = self.scheduling_record(&state, schedule, "preparation_failed", None);
         let closed = self.closed_record(&state, previous);
         drop(state);
-        diagnostic::emit(record);
+        record.emit();
         diagnostic::emit(scheduling);
         diagnostic::emit(closed);
         self.handoff_delegation_owned();
@@ -582,6 +587,12 @@ impl SessionController {
                 &source,
                 loop_id,
                 request_index,
+                execution.descriptor().model_ref.as_str(),
+                execution
+                    .model()
+                    .usage_source()
+                    .map(|source| source.provider.as_str()),
+                timing,
                 &report,
             ));
             let response = match report.outcome {
@@ -822,30 +833,56 @@ impl SessionController {
         deadline: Option<tokio::time::Instant>,
         cancellation: &CancellationToken,
     ) -> bool {
+        let mut paused_at: Option<(TurnIdentity, Instant)> = None;
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            {
+            let step_record = {
                 let mut state = self.state.lock().expect("Session mutex poisoned");
                 if self.stop_turn_locked(&mut state, turn_id, deadline) {
                     self.publish(&mut state);
                     return false;
                 }
                 if !state.is_step_paused() {
+                    let resumed = paused_at.take().map(|(source, started)| {
+                        diagnostics::turn_step_resumed(
+                            &source,
+                            u64::try_from(started.elapsed().as_millis()).ok(),
+                        )
+                    });
+                    drop(state);
+                    diagnostic::emit(resumed);
                     return true;
                 }
+                let paused = state.paused;
+                let parent_paused = state.parent_paused;
+                let mut record = None;
                 if let Some(active) = state
                     .active
                     .as_mut()
                     .filter(|active| &active.info.id == turn_id)
-                    && active.info.phase.is_some()
                 {
-                    active.info.phase = None;
-                    self.publish(&mut state);
-                    continue;
+                    if paused_at.is_none() {
+                        let source = self.turn_identity(&active.info);
+                        record = Some(diagnostics::turn_step_paused(
+                            &source,
+                            paused,
+                            parent_paused,
+                        ));
+                        paused_at = Some((source, Instant::now()));
+                    }
+                    if active.info.phase.is_some() {
+                        active.info.phase = None;
+                        self.publish(&mut state);
+                        drop(state);
+                        diagnostic::emit(record);
+                        continue;
+                    }
                 }
-            }
+                record
+            };
+            diagnostic::emit(step_record);
             if let Some(deadline) = deadline {
                 tokio::select! {
                     _ = changed => {}
@@ -930,7 +967,8 @@ impl SessionController {
             history: state.history[active.start_history..].to_vec(),
             partials: active.partials,
         };
-        self.observe_finished(&mut state, &result.info, active.deadline_expired);
+        let interaction_records =
+            self.observe_finished(&mut state, &result.info, active.deadline_expired);
         let record = diagnostics::turn_finished(
             &self.turn_identity(&result.info),
             &result.info,
@@ -952,6 +990,7 @@ impl SessionController {
         let record = record.published(state.controller_revision, state.runner_revision);
         let closed = self.closed_record(&state, previous);
         drop(state);
+        diagnostic::emit(interaction_records);
         record.emit();
         diagnostic::emit(closed);
         self.handoff_delegation_owned();

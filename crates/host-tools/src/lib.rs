@@ -7,6 +7,7 @@
 mod action;
 mod config;
 mod core_adapter;
+mod diagnostics;
 mod local_binding;
 mod ports;
 mod registry;

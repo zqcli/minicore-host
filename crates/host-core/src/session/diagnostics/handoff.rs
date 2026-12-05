@@ -10,13 +10,14 @@ pub(in crate::session) fn handoff_data(
     input_ranges: usize,
     discarded: usize,
 ) -> EventData {
-    EventData::default()
+    let mut data = EventData::default()
         .context(Context {
             message_id: Some(registration.task_message_id.clone()),
             ..diagnostic::session_context(source)
         })
         .attribute("origin_agent_id", registration.parent.agent_id.as_str())
         .attribute("origin_session_id", registration.parent.session_id.as_str())
+        .attribute("delegated_by", registration.parent.session_id.as_str())
         .attribute("origin_turn_id", registration.origin.turn_id.as_str())
         .attribute(
             "origin_tool_call_id",
@@ -25,7 +26,11 @@ pub(in crate::session) fn handoff_data(
         .attribute("turn_results", turns.len() as u64)
         .attribute("result_turn_ids", turns)
         .attribute("input_ranges", input_ranges as u64)
-        .attribute("discarded_inputs", discarded as u64)
+        .attribute("discarded_inputs", discarded as u64);
+    if let Some(name) = &registration.name {
+        data = data.attribute("delegation_name", name.as_str());
+    }
+    data
 }
 pub(in crate::session) fn handoff_finished(mut data: EventData, fault: Option<&Fault>) -> Record {
     let level = match fault {
@@ -56,6 +61,8 @@ pub(in crate::session) fn handoff_finished(mut data: EventData, fault: Option<&F
             &[
                 "origin_agent_id",
                 "origin_session_id",
+                "delegated_by",
+                "delegation_name",
                 "origin_turn_id",
                 "origin_tool_call_id",
                 "turn_results",

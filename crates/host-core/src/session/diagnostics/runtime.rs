@@ -52,8 +52,12 @@ const MODEL_ATTRIBUTES: &[&str] = &[
     "request_index",
     "response_index",
     "attempt",
+    "model",
+    "provider",
     "outcome",
     "finish_reason",
+    "duration_ms",
+    "first_token_ms",
     "input_tokens",
     "output_tokens",
     "reasoning_tokens",
@@ -86,6 +90,9 @@ pub(in crate::session) fn model_reported(
     source: &TurnIdentity,
     loop_id: LoopId,
     request_index: u32,
+    model: &str,
+    provider: Option<&str>,
+    timing: Option<minicore_host_runtime::model::ModelTiming>,
     report: &minicore_host_runtime::model::ModelCallReport,
 ) -> Vec<Record> {
     if report.attempts == 0 {
@@ -103,6 +110,7 @@ pub(in crate::session) fn model_reported(
             .attribute("request_index", u64::from(request_index))
             .attribute("response_index", u64::from(request_index))
             .attribute("attempt", u64::from(report.attempts))
+            .attribute("model", model)
             .attribute(
                 "outcome",
                 if response.is_some() {
@@ -111,6 +119,17 @@ pub(in crate::session) fn model_reported(
                     "no_complete_response"
                 },
             );
+        if let Some(provider) = provider {
+            data = data.attribute("provider", provider);
+        }
+        if let Some(timing) = timing {
+            if let Some(duration_ms) = timing.duration_ms {
+                data = data.attribute("duration_ms", duration_ms);
+            }
+            if let Some(first_token_ms) = timing.first_token_ms {
+                data = data.attribute("first_token_ms", first_token_ms);
+            }
+        }
         if let Some(response) = response {
             data = data.attribute(
                 "finish_reason",

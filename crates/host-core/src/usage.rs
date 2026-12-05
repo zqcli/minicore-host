@@ -645,6 +645,10 @@ pub(crate) struct UsageLedger {
 }
 
 impl UsageLedger {
+    pub(crate) fn is_loaded(&self) -> bool {
+        self.loaded
+    }
+
     pub(crate) fn session_key(agent_id: &AgentId, session_id: &SessionId) -> String {
         format!("{agent_id}/{session_id}")
     }
@@ -733,9 +737,20 @@ impl UsageLedger {
     pub(crate) fn record_retained(
         &mut self,
         data_root: Option<&Path>,
-        mut entry: StoredSessionUsage,
+        entry: StoredSessionUsage,
     ) -> std::io::Result<()> {
-        self.ensure_loaded(data_root)?;
+        self.record_retained_with_retries(data_root, entry).0
+    }
+
+    pub(crate) fn record_retained_with_retries(
+        &mut self,
+        data_root: Option<&Path>,
+        mut entry: StoredSessionUsage,
+    ) -> (std::io::Result<()>, Vec<(u8, std::io::ErrorKind)>) {
+        let mut retries = Vec::new();
+        if let Err(error) = self.ensure_loaded(data_root) {
+            return (Err(error), retries);
+        }
         entry.clear_labels();
         let key = Self::session_key(&entry.agent_id, &entry.session_id);
         if self
@@ -743,11 +758,14 @@ impl UsageLedger {
             .get(&key)
             .is_some_and(|current| current.deleted)
         {
-            return Ok(());
+            return (Ok(()), retries);
         }
         if let Some(root) = data_root {
             let dir = usage_dir(root);
-            let mut line = serde_json::to_vec(&entry)?;
+            let mut line = match serde_json::to_vec(&entry) {
+                Ok(line) => line,
+                Err(error) => return (Err(error.into()), retries),
+            };
             line.push(b'\n');
             let append = || {
                 fs::create_dir_all(&dir)?;
@@ -766,17 +784,20 @@ impl UsageLedger {
             if !entry.deleted {
                 // Only a frozen automatic snapshot is retried. An uncertain
                 // sync can leave a valid row; the same Session key wins once.
-                for _ in 1..3 {
-                    if result.is_ok() {
-                        break;
+                for attempt in 1u8..3u8 {
+                    match &result {
+                        Ok(()) => break,
+                        Err(error) => retries.push((attempt, error.kind())),
                     }
                     result = append();
                 }
             }
-            result?;
+            if let Err(error) = result {
+                return (Err(error), retries);
+            }
         }
         self.ephemeral.insert(key, entry);
-        Ok(())
+        (Ok(()), retries)
     }
 
     pub(crate) fn query(

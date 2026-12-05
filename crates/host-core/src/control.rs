@@ -196,7 +196,10 @@ impl ConnectionRegistry {
     pub(crate) fn new(host_id: HostId, incarnation: HostIncarnation) -> Arc<Self> {
         let (network_status, _) = tokio::sync::watch::channel(NetworkStatus::default());
         Arc::new(Self {
-            observation: crate::observation::ObservationHub::new(),
+            observation: crate::observation::ObservationHub::new(
+                host_id.clone(),
+                incarnation.clone(),
+            ),
             host_id,
             incarnation,
             host: std::sync::OnceLock::new(),
@@ -213,6 +216,129 @@ impl ConnectionRegistry {
             }),
         })
     }
+    fn diagnostic_context(&self) -> minicore_host_diagnostics::Context {
+        minicore_host_diagnostics::Context {
+            host_id: Some(self.host_id.clone()),
+            host_incarnation: Some(self.incarnation.clone()),
+            ..minicore_host_diagnostics::Context::default()
+        }
+    }
+    fn emit_connection_opened(
+        &self,
+        connection_number: u64,
+        network: bool,
+        can_operate: bool,
+        control_revision: u64,
+    ) {
+        crate::diagnostics::Record::new(
+            crate::diagnostics::event(
+                tracing::Level::INFO,
+                minicore_host_diagnostics::Scope::Host,
+                "host.access",
+                "transport.connection_opened",
+                "Host connection opened",
+                &[
+                    "connection_number",
+                    "transport",
+                    "can_operate",
+                    "control_revision",
+                ],
+            ),
+            minicore_host_diagnostics::EventData::default()
+                .context(self.diagnostic_context())
+                .attribute("connection_number", connection_number)
+                .attribute("transport", if network { "network" } else { "local" })
+                .attribute("can_operate", can_operate)
+                .attribute("control_revision", control_revision),
+        )
+        .emit();
+    }
+    fn emit_auth_rejected(&self, configured: bool, fault: &Fault) {
+        crate::diagnostics::Record::new(
+            crate::diagnostics::event(
+                tracing::Level::WARN,
+                minicore_host_diagnostics::Scope::Host,
+                "host.access",
+                "transport.auth_rejected",
+                "Network connection authentication rejected",
+                &["transport", "configured"],
+            ),
+            minicore_host_diagnostics::EventData::default()
+                .context(self.diagnostic_context())
+                .fault(fault)
+                .attribute("transport", "network")
+                .attribute("configured", configured),
+        )
+        .emit();
+    }
+    fn emit_connection_closed(
+        &self,
+        connection_number: u64,
+        network: bool,
+        released_operator: bool,
+        control_revision: u64,
+    ) {
+        crate::diagnostics::Record::new(
+            crate::diagnostics::event(
+                tracing::Level::INFO,
+                minicore_host_diagnostics::Scope::Host,
+                "host.access",
+                "transport.connection_closed",
+                "Host connection closed",
+                &[
+                    "connection_number",
+                    "transport",
+                    "released_operator",
+                    "control_revision",
+                ],
+            ),
+            minicore_host_diagnostics::EventData::default()
+                .context(self.diagnostic_context())
+                .attribute("connection_number", connection_number)
+                .attribute("transport", if network { "network" } else { "local" })
+                .attribute("released_operator", released_operator)
+                .attribute("control_revision", control_revision),
+        )
+        .emit();
+    }
+    fn emit_control_changed(
+        &self,
+        action: &'static str,
+        connection_number: Option<u64>,
+        operator_is_network: bool,
+        control_revision: u64,
+        revoked_connections: Option<u64>,
+    ) {
+        let mut data = minicore_host_diagnostics::EventData::default()
+            .context(self.diagnostic_context())
+            .attribute("action", action)
+            .attribute("operator_is_network", operator_is_network)
+            .attribute("control_revision", control_revision);
+        if let Some(connection_number) = connection_number {
+            data = data.attribute("connection_number", connection_number);
+        }
+        if let Some(revoked_connections) = revoked_connections {
+            data = data.attribute("revoked_connections", revoked_connections);
+        }
+        crate::diagnostics::Record::new(
+            crate::diagnostics::event(
+                tracing::Level::INFO,
+                minicore_host_diagnostics::Scope::Host,
+                "host.access",
+                "host.control_changed",
+                "Host operator control state changed",
+                &[
+                    "action",
+                    "connection_number",
+                    "operator_is_network",
+                    "control_revision",
+                    "revoked_connections",
+                ],
+            ),
+            data,
+        )
+        .emit();
+    }
     pub(crate) fn network_status(&self) -> NetworkStatus {
         let state = self.state.lock().expect("connection mutex poisoned");
         state.network_status()
@@ -223,8 +349,12 @@ impl ConnectionRegistry {
     pub(crate) fn connect(self: &Arc<Self>) -> Result<ConnectionHandle, Fault> {
         let mut state = self.state.lock().expect("connection mutex poisoned");
         let connection = self.register(&mut state, false)?;
+        let connection_number = connection.identity.number;
+        let can_operate = connection.initial.can_operate;
+        let control_revision = connection.initial.control.revision;
         drop(state);
-        if connection.initial.can_operate {
+        self.emit_connection_opened(connection_number, false, can_operate, control_revision);
+        if can_operate {
             self.publish_control_change();
         }
         Ok(connection)
@@ -234,20 +364,28 @@ impl ConnectionRegistry {
         supplied_key: &str,
     ) -> Result<ConnectionHandle, Fault> {
         let mut state = self.state.lock().expect("connection mutex poisoned");
+        let configured = state.effective_network_key().is_some();
         if !state
             .effective_network_key()
             .is_some_and(|key| key.matches(supplied_key))
         {
-            return Err(Fault::new(
+            drop(state);
+            let fault = Fault::new(
                 FaultKind::HostAccessInvalid,
                 "network authentication failed",
-            ));
+            );
+            self.emit_auth_rejected(configured, &fault);
+            return Err(fault);
         }
         let connection = self.register(&mut state, true)?;
         let status = state.network_status();
+        let connection_number = connection.identity.number;
+        let can_operate = connection.initial.can_operate;
+        let control_revision = connection.initial.control.revision;
         drop(state);
+        self.emit_connection_opened(connection_number, true, can_operate, control_revision);
         self.network_status.send_replace(status);
-        if connection.initial.can_operate {
+        if can_operate {
             self.publish_control_change();
         }
         Ok(connection)
@@ -269,7 +407,8 @@ impl ConnectionRegistry {
             _ => false,
         }
     }
-    fn revoke_network_connections(&self, state: &mut RegistryState) {
+    fn revoke_network_connections(&self, state: &mut RegistryState) -> (usize, bool) {
+        let mut revoked_connections = 0usize;
         let mut released_operator = false;
         let operator = state.operator;
         state.connections.retain(|number, stored| {
@@ -279,6 +418,7 @@ impl ConnectionRegistry {
                 }
                 identity.validity.send_replace(false);
                 self.observation.close_connection(identity.number);
+                revoked_connections += 1;
             }
             released_operator |= operator == Some(*number);
             false
@@ -290,6 +430,7 @@ impl ConnectionRegistry {
                 .checked_add(1)
                 .expect("control revision exhausted");
         }
+        (revoked_connections, released_operator)
     }
     /// The embedding owner prepares/validates configuration outside this lock.
     /// `publish` must only check versions and commit prepared state: no I/O,
@@ -308,12 +449,24 @@ impl ConnectionRegistry {
         };
         state.config_network_key = candidate;
         let changed = !before_matches;
-        if changed {
-            self.revoke_network_connections(&mut state);
-        }
+        let (revoked_connections, released_operator) = if changed {
+            self.revoke_network_connections(&mut state)
+        } else {
+            (0, false)
+        };
         let status = state.network_status();
+        let control_revision = state.revision;
         drop(state);
         if changed {
+            if revoked_connections > 0 || released_operator {
+                self.emit_control_changed(
+                    "network_revoked",
+                    None,
+                    status.operator_is_network,
+                    control_revision,
+                    Some(revoked_connections as u64),
+                );
+            }
             self.network_status.send_replace(status);
             self.publish_control_change();
         }
@@ -332,12 +485,24 @@ impl ConnectionRegistry {
         };
         state.override_network_key = candidate;
         let changed = !before_matches;
-        if changed {
-            self.revoke_network_connections(&mut state);
-        }
+        let (revoked_connections, released_operator) = if changed {
+            self.revoke_network_connections(&mut state)
+        } else {
+            (0, false)
+        };
         let status = state.network_status();
+        let control_revision = state.revision;
         drop(state);
         if changed {
+            if revoked_connections > 0 || released_operator {
+                self.emit_control_changed(
+                    "network_revoked",
+                    None,
+                    status.operator_is_network,
+                    control_revision,
+                    Some(revoked_connections as u64),
+                );
+            }
             self.network_status.send_replace(status);
             self.publish_control_change();
         }
@@ -369,8 +534,17 @@ impl ConnectionRegistry {
                 .expect("control revision exhausted");
         }
         let status = state.network_status();
+        let connection_number = identity.number;
+        let control_revision = state.revision;
         drop(state);
         if released {
+            self.emit_control_changed(
+                "released",
+                Some(connection_number),
+                status.operator_is_network,
+                control_revision,
+                None,
+            );
             self.network_status.send_replace(status);
             self.publish_control_change();
         }
@@ -408,7 +582,16 @@ impl ConnectionRegistry {
             .checked_add(1)
             .expect("control revision exhausted");
         let status = state.network_status();
+        let connection_number = identity.number;
+        let control_revision = state.revision;
         drop(state);
+        self.emit_control_changed(
+            "reclaimed",
+            Some(connection_number),
+            status.operator_is_network,
+            control_revision,
+            None,
+        );
         self.network_status.send_replace(status);
         self.publish_control_change();
         Ok(())
@@ -484,7 +667,14 @@ impl ConnectionRegistry {
                 .expect("control revision exhausted");
         }
         let status = identity.network.then(|| state.network_status());
+        let control_revision = state.revision;
         drop(state);
+        self.emit_connection_closed(
+            identity.number,
+            identity.network,
+            released_operator,
+            control_revision,
+        );
         if let Some(status) = status {
             self.network_status.send_replace(status);
         }

@@ -33,10 +33,10 @@
 
 ### Delegation & Observability
 
-- [ ] **`H5` [P2] Preserve L2 descendant summaries after `memory` child release and enrich `host.log`**
+- [-] **`H5` [P2] Preserve L2 descendant summaries after `memory` child release and enrich `host.log`**
   - **Location**: `crates/host-core` & `crates/host-tools` delegation archive and structured diagnostics
   - **Problem**: After `memory` L1/L2 children retire, Root archives retain only direct L1 entries (losing L2 tree visibility on reconnect), and `host.log` omits `delegation_name` and `delegated_by`.
-  - **Plan**: Carry compact `descendants` metadata (`session_id`, `parent_session_id`, `name`, `outcome`, timestamps) in L1 handoffs/Root archives and log `delegation_name` + `delegated_by` in `host.log`.
+  - **Plan**: Carry compact `descendants` metadata (`session_id`, `parent_session_id`, `name`, `outcome`, timestamps) in L1 handoffs/Root archives (remaining); `host.log` now logs `delegation_name` and `delegated_by` on delegation lifecycle and handoff events.
 
 - [ ] **`H11` [P2] Per-request message processing receipts (`first_request_index`, `responded`) & `wait(message)`**
   - **Location**: `crates/host-core/src/types.rs`, `crates/host-core/src/session/{input,execution}.rs`, `crates/host-tools/src/core_adapter/inspect.rs`

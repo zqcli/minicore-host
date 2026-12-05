@@ -142,6 +142,7 @@ impl OpenAiChatModel {
             .await
             .ok_or_else(|| error::unknown(ModelErrorKind::IncompleteResponse))?;
         let first = first?;
+        diagnostic.observe_event(&first);
         Ok(Box::pin(
             futures_stream::once(async move { Ok(first) })
                 .chain(futures_stream::unfold(state, stream::next)),
@@ -176,7 +177,8 @@ impl OpenAiChatModel {
             _ = tokio::time::sleep_until(deadline) => return Err(error::unknown(ModelErrorKind::Timeout)),
             response = self.client.execute(http_request) => response.map_err(error::send)?,
         };
-        diagnostic.response(response.status().as_u16());
+        let response_context = error::ResponseContext::new(&response, &self.secrets);
+        diagnostic.response(response.status().as_u16(), response_context.request_id());
         if !response.status().is_success() {
             return Err(error::http(response, context, deadline, &self.secrets).await);
         }
@@ -209,7 +211,19 @@ impl Model for OpenAiChatModel {
         context: ModelCallContext,
     ) -> ModelStartFuture<'a> {
         Box::pin(async move {
-            let mut diagnostic = diagnostics::Request::start(&context);
+            let mut diagnostic = diagnostics::Request::start(
+                &context,
+                diagnostics::RequestMetadata {
+                    api: "chat_completions",
+                    stream_transport: "sse",
+                    model: self.descriptor.model_ref.as_str().to_owned(),
+                    provider: self
+                        .usage_source
+                        .as_ref()
+                        .map(|source| source.provider.clone()),
+                    network: self.outbound.name().map(str::to_owned),
+                },
+            );
             let span = diagnostic.span();
             let result = self
                 .start_request(request, context, &mut diagnostic)

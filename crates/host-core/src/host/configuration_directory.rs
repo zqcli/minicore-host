@@ -167,6 +167,7 @@ impl Host {
         owner
             .lifecycle_record("host.started", "running", StorageMode::Persistent, None)
             .emit();
+        owner.host_ready_record(StorageMode::Persistent).emit();
         Ok(owner)
     }
 

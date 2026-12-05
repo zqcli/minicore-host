@@ -364,17 +364,15 @@ impl SessionController {
                 state.pause_generation = state.pause_generation.saturating_add(1);
             }
             self.publish(&mut state);
-            let record = self.scheduling_record(
-                &state,
-                previous,
-                if paused {
-                    "parent_pause"
-                } else {
-                    "parent_resume"
-                },
-                None,
-            );
-            (true, record)
+            let reason = if paused {
+                "parent_pause"
+            } else {
+                "parent_resume"
+            };
+            let mut records = Vec::new();
+            records.extend(self.scheduling_record(&state, previous, reason, None));
+            records.extend(self.pause_transition_record(&state, previous, reason, None));
+            (true, records)
         };
         diagnostic::emit(record);
         if changed && !paused {

@@ -117,23 +117,27 @@ impl Host {
             return Ok(());
         };
         let host = Arc::clone(self);
+        let agent_id = session.agent_id.clone();
+        let session_id = session.id.clone();
         // Freeze once. Automatic retention retries this same entry, never a new
         // snapshot after release, and does not block the async executor.
-        tokio::task::spawn_blocking(move || {
-            host.usage_ledger
+        let (result, retries) = tokio::task::spawn_blocking(move || {
+            let (result, retries) = host
+                .usage_ledger
                 .lock()
                 .expect("Host usage ledger poisoned")
-                .record_retained(root.as_deref(), entry)
-                .map_err(|error| {
-                    if deleted {
-                        Fault::new(
-                            FaultKind::SessionDeleteFailed,
-                            format!("cannot retain Session usage: {error}"),
-                        )
-                    } else {
-                        usage_storage_fault(error)
-                    }
-                })
+                .record_retained_with_retries(root.as_deref(), entry);
+            let result = result.map_err(|error| {
+                if deleted {
+                    Fault::new(
+                        FaultKind::SessionDeleteFailed,
+                        format!("cannot retain Session usage: {error}"),
+                    )
+                } else {
+                    usage_storage_fault(error)
+                }
+            });
+            (result, retries)
         })
         .await
         .map_err(|_| {
@@ -141,7 +145,30 @@ impl Host {
                 FaultKind::HostInternalUnexpected,
                 "usage retention worker did not finish",
             )
-        })?
+        })?;
+        for (attempt, kind) in retries {
+            crate::diagnostics::Record::new(
+                crate::diagnostics::event(
+                    tracing::Level::WARN,
+                    minicore_host_diagnostics::Scope::Host,
+                    "host.usage",
+                    "usage.retention_retrying",
+                    "Retrying persisted Session usage retention after write failure",
+                    &["attempt", "max_attempts", "io_error_kind"],
+                ),
+                minicore_host_diagnostics::EventData::default()
+                    .context(minicore_host_diagnostics::Context {
+                        agent_id: Some(agent_id.clone()),
+                        session_id: Some(session_id.clone()),
+                        ..self.diagnostic_context()
+                    })
+                    .attribute("attempt", u64::from(attempt))
+                    .attribute("max_attempts", 3u64)
+                    .attribute("io_error_kind", format!("{kind:?}")),
+            )
+            .emit();
+        }
+        result
     }
 
     /// Read-only cross-session usage backed by the confirmed index and retained
@@ -151,6 +178,7 @@ impl Host {
         caller: &CallerContext,
         request: UsageQueryRequest,
     ) -> Result<UsageQueryResult, Fault> {
+        let started = std::time::Instant::now();
         let agents: Vec<Arc<AgentOwner>> = self.access.read(caller, || {
             Ok(self
                 .state
@@ -162,19 +190,21 @@ impl Host {
                 .collect())
         })?;
         let root = self.data_root_path();
-        let watermarks: HashMap<String, (i64, usize)> = {
+        let (cold_loaded, watermarks): (bool, HashMap<String, (i64, usize)>) = {
             let mut ledger = self
                 .usage_ledger
                 .lock()
                 .expect("Host usage ledger poisoned");
+            let was_loaded = ledger.is_loaded();
             ledger
                 .ensure_loaded(root.as_deref())
                 .map_err(usage_storage_fault)?;
-            ledger
+            let marks = ledger
                 .persistent
                 .iter()
                 .map(|(key, entry)| (key.clone(), (entry.last_activity_ms, entry.scanned_records)))
-                .collect()
+                .collect();
+            (!was_loaded, marks)
         };
         let mut sources = Vec::new();
         let mut updates = Vec::new();
@@ -219,6 +249,7 @@ impl Host {
             .into_iter()
             .filter_map(|(key, session)| session.usage_source_is_live().then_some(key))
             .collect();
+        let sessions_scanned = updates.len() as u64;
         let mut transient = HashMap::new();
         let mut index_dirty = false;
         for (key, update) in updates {
@@ -251,6 +282,7 @@ impl Host {
         } else {
             None
         };
+        let index_saved = index_dirty && cache_error.is_none();
         let result = ledger.query(&request, now_unix_ms(), &live, &transient);
         drop(ledger);
         if let Some(error) = cache_error {
@@ -270,6 +302,51 @@ impl Host {
             )
             .emit();
         }
+        let scope = if request.session.is_some() {
+            "session"
+        } else if request.root_session.is_some() {
+            "root"
+        } else {
+            "overall"
+        };
+        let range = match request.range {
+            crate::UsageRangeKind::Days7 => "days_7",
+            crate::UsageRangeKind::Days30 => "days_30",
+            crate::UsageRangeKind::Days90 => "days_90",
+            crate::UsageRangeKind::Year1 => "year_1",
+            crate::UsageRangeKind::AllTime => "all_time",
+        };
+        let mut query_data = minicore_host_diagnostics::EventData::default()
+            .context(self.diagnostic_context())
+            .attribute("scope", scope)
+            .attribute("range", range)
+            .attribute("include_delegated", request.include_delegated)
+            .attribute("cold_loaded", cold_loaded)
+            .attribute("sessions_scanned", sessions_scanned)
+            .attribute("index_saved", index_saved);
+        if let Ok(duration_ms) = u64::try_from(started.elapsed().as_millis()) {
+            query_data = query_data.attribute("duration_ms", duration_ms);
+        }
+        crate::diagnostics::Record::new(
+            crate::diagnostics::event(
+                tracing::Level::DEBUG,
+                minicore_host_diagnostics::Scope::Host,
+                "host.usage",
+                "usage.query_finished",
+                "Host usage query completed",
+                &[
+                    "scope",
+                    "range",
+                    "include_delegated",
+                    "cold_loaded",
+                    "sessions_scanned",
+                    "index_saved",
+                    "duration_ms",
+                ],
+            ),
+            query_data,
+        )
+        .emit();
         Ok(result)
     }
 }

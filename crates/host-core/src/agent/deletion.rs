@@ -50,7 +50,7 @@ impl AgentOwner {
                 state.deleting_sessions.insert(id.clone());
                 child
             };
-            let (accepted, diagnostics) =
+            let (accepted, mut diagnostics) =
                 match child.claim_delete_owned(request.close, &request.operation_id) {
                     Ok(accepted) => accepted,
                     Err(error) => {
@@ -62,6 +62,12 @@ impl AgentOwner {
                         return Err(error);
                     }
                 };
+            diagnostics.push(self.session_delete_accepted_record(
+                id,
+                child.storage_mode(),
+                request.close,
+                &operation,
+            ));
             let receipt = SessionDeleteReceipt {
                 kind: SessionDeleteKind::SessionDelete,
                 host_id: self.host_id.clone(),
@@ -76,36 +82,53 @@ impl AgentOwner {
             let mut state = self.state.lock().expect("Agent mutex poisoned");
             state.closing.insert(id.clone());
             Self::retain_control(&mut state, Receipt::SessionDelete(receipt.clone()));
-            let task = runtime.spawn(
-                async move {
-                    let data = AssertUnwindSafe(owner.delete_session_work(
-                        &child,
-                        request.close,
-                        &operation,
-                    ))
-                    .catch_unwind()
-                    .await
-                    .unwrap_or_else(|_| {
-                        Err(Fault::new(
-                            FaultKind::SessionDeleteFailed,
-                            "Session deletion worker panicked",
-                        ))
-                    })
-                    .unwrap_or_else(|error| DataDeletion::Failed { error });
-                    child.deletion_result_owned(data.clone());
-                    if data.removed() {
-                        owner.remove_retired_session_owned(&child, Some(&operation));
+            let task =
+                runtime.spawn(
+                    async move {
+                        let (data, already_logged) = match AssertUnwindSafe(
+                            owner.delete_session_work(&child, request.close, &operation),
+                        )
+                        .catch_unwind()
+                        .await
+                        {
+                            Ok(Ok(data)) => (data, false),
+                            Ok(Err((error, logged))) => (DataDeletion::Failed { error }, logged),
+                            Err(_) => (
+                                DataDeletion::Failed {
+                                    error: Fault::new(
+                                        FaultKind::SessionDeleteFailed,
+                                        "Session deletion worker panicked",
+                                    ),
+                                },
+                                false,
+                            ),
+                        };
+                        let mode = child.storage_mode();
+                        child.deletion_result_owned(data.clone());
+                        match &data {
+                            DataDeletion::Failed { error } if !already_logged => {
+                                owner
+                                    .session_delete_failed_record(&task_id, mode, &operation, error)
+                                    .emit();
+                            }
+                            _ if data.removed() => {
+                                owner
+                                    .session_delete_finished_record(&task_id, mode, &operation)
+                                    .emit();
+                                owner.remove_retired_session_owned(&child, Some(&operation));
+                            }
+                            _ => {}
+                        }
+                        {
+                            let mut state = owner.state.lock().expect("Agent mutex poisoned");
+                            state.deleting_sessions.remove(&task_id);
+                            state.delete_tasks.remove(&task_id);
+                        }
+                        owner.changed.notify_waiters();
+                        owner.try_retire_empty_owned(Some(&operation));
                     }
-                    {
-                        let mut state = owner.state.lock().expect("Agent mutex poisoned");
-                        state.deleting_sessions.remove(&task_id);
-                        state.delete_tasks.remove(&task_id);
-                    }
-                    owner.changed.notify_waiters();
-                    owner.try_retire_empty_owned(Some(&operation));
-                }
-                .with_current_subscriber(),
-            );
+                    .with_current_subscriber(),
+                );
             state.delete_tasks.insert(id.clone(), task);
             Ok((receipt, diagnostics))
         })?;
@@ -117,17 +140,25 @@ impl AgentOwner {
         child: &Arc<SessionController>,
         close: bool,
         operation: &OperationId,
-    ) -> Result<DataDeletion, Fault> {
+    ) -> Result<DataDeletion, (Fault, bool)> {
         if close {
             child.begin_delete_close_owned();
         }
         if self.store().is_some() {
             self.clear_default_before_close(&child.id, operation)
-                .await?;
+                .await
+                .map_err(|fault| (fault, true))?;
         } else {
             self.clear_default_if(&child.id);
         }
-        child.delete_data_owned(Some(operation)).await
+        child
+            .delete_data_owned(Some(operation))
+            .await
+            .map_err(|fault| {
+                let logged = child.storage_mode() == StorageMode::Persistent
+                    && fault.kind() == Some(FaultKind::HostStorageUnavailable);
+                (fault, logged)
+            })
     }
 
     /// This is the Agent admission boundary, shared with create/start/default
@@ -194,14 +225,11 @@ impl AgentOwner {
                 }
             }
         }
+        let mode = state.info.mode;
         let diagnostic = (state.info.lifecycle != AgentLifecycle::Retiring).then(|| {
-            self.lifecycle_record(
-                "agent.retiring",
-                "retiring",
-                state.info.mode,
-                Some(operation.clone()),
-            )
+            self.lifecycle_record("agent.retiring", "retiring", mode, Some(operation.clone()))
         });
+        let delete_accepted = self.agent_delete_accepted_record(mode, scope, operation);
         state.deleting = true;
         state.info.lifecycle = AgentLifecycle::Retiring;
         self.enabled.store(false, Ordering::SeqCst);
@@ -216,6 +244,7 @@ impl AgentOwner {
         // crosses a child call. A Retiring receipt must not leave old Turn
         // capabilities or descendant scope admission live until a worker runs.
         let mut diagnostics = diagnostic.into_iter().collect::<Vec<_>>();
+        diagnostics.push(delete_accepted);
         if matches!(scope, AgentDeleteScope::Sessions { close: true, .. }) {
             for child in &children {
                 diagnostics.extend(child.fence_delete_close_owned(operation));
@@ -250,7 +279,7 @@ impl AgentOwner {
             });
         let mut state = self.state.lock().expect("Agent mutex poisoned");
         state.deleting = false;
-        let diagnostic = result.as_ref().ok().map(|_| {
+        let diagnostic = result.is_ok().then(|| {
             self.lifecycle_record(
                 "agent.retired",
                 "retired",
@@ -341,10 +370,22 @@ impl AgentOwner {
                             };
                         }
                         self.changed.notify_waiters();
-                        let data = self
-                            .delete_session_work(child, close, operation)
-                            .await
-                            .unwrap_or_else(|error| DataDeletion::Failed { error });
+                        let (data, already_logged) =
+                            match self.delete_session_work(child, close, operation).await {
+                                Ok(data) => (data, false),
+                                Err((error, logged)) => (DataDeletion::Failed { error }, logged),
+                            };
+                        if let DataDeletion::Failed { error } = &data
+                            && !already_logged
+                        {
+                            self.session_delete_failed_record(
+                                &child.id,
+                                child.storage_mode(),
+                                operation,
+                                error,
+                            )
+                            .emit();
+                        }
                         child.deletion_result_owned(data)
                     }
                     Err(error) => child.reclaimed_deletion_fact_owned().unwrap_or_else(|| {
@@ -384,10 +425,14 @@ impl AgentOwner {
                 || state.creating != 0
                 || !state.close_running.is_empty()
             {
-                return Err(Fault::new(
+                drop(state);
+                let fault = Fault::new(
                     FaultKind::AgentDeleteFailed,
                     "Agent still retains owned work or children",
-                ));
+                );
+                self.agent_delete_failed_record(mode, operation, &fault)
+                    .emit();
+                return Err(fault);
             }
             let mut tasks = std::mem::take(&mut state.create_tasks)
                 .into_values()

@@ -105,7 +105,7 @@ impl Host {
         caller: &CallerContext,
         request: NetworkSelectRequest,
     ) -> Result<NetworkSelectResult, Fault> {
-        self.access.accept_business(caller, || {
+        let result = self.access.accept_business(caller, || {
             let host = self.state.lock().expect("Host mutex poisoned");
             if host.lifecycle != HostLifecycle::Running {
                 return Err(Fault::new(
@@ -182,7 +182,9 @@ impl Host {
                 default_network,
                 effective_network,
             })
-        })
+        })?;
+        self.network_selected_record(&result).emit();
+        Ok(result)
     }
     /// The actual available declarations, in lexical tool-name order.
     pub fn tool_list(&self, caller: &CallerContext) -> Result<Vec<ToolSpec>, Fault> {
@@ -270,6 +272,8 @@ impl Host {
             true,
         )?;
         let receipt = self.reload_receipt(request.operation_id.clone(), result);
+        self.reload_started_record(Some(&request.operation_id), request.expected_revision)
+            .emit();
         let owner = Arc::clone(self);
         let store = self.store();
         runtime.spawn(async move {
@@ -302,6 +306,11 @@ impl Host {
                 .restart_changes(&loaded.host);
             if !fields.is_empty() {
                 drop(prepared);
+                let restart_record = owner.reload_restart_required_record(
+                    Some(&request.operation_id),
+                    request.expected_revision,
+                    &fields,
+                );
                 let mut state = owner
                     .configuration
                     .state
@@ -317,6 +326,7 @@ impl Host {
                     },
                 );
                 drop(state);
+                restart_record.emit();
                 owner.changed.notify_waiters();
                 return;
             }
@@ -373,7 +383,13 @@ impl Host {
             None,
             false,
         )?;
-        if matches!(result, HostReloadResult::RestartRequired { .. }) {
+        if let HostReloadResult::RestartRequired {
+            config_revision,
+            ref fields,
+        } = result
+        {
+            self.reload_restart_required_record(None, config_revision, fields)
+                .emit();
             return Ok(result);
         }
         let (sender, receiver) = oneshot::channel();
@@ -493,6 +509,7 @@ impl Host {
     }
 
     fn finish_configuration(&self, index: Option<&ReloadIndex>, result: HostReloadResult) {
+        let record = self.reload_settled_record(index.map(|(op, _)| op), &result);
         let mut state = self
             .configuration
             .state
@@ -501,6 +518,7 @@ impl Host {
         update_reload(&mut state, index, result);
         state.saving = false;
         drop(state);
+        crate::diagnostics::emit(record);
         self.changed.notify_waiters();
     }
 
@@ -523,12 +541,16 @@ impl Host {
             state.save_fault = Some(fault.clone());
             state.failed_candidate = candidate;
         }
+        let revision = state.snapshot.revision;
+        let record =
+            self.reload_failed_record(index.map(|(op, _)| op), revision, save_failed, &fault);
         let result = HostReloadResult::Failed {
-            config_revision: state.snapshot.revision,
+            config_revision: revision,
             error: fault,
         };
         update_reload(&mut state, index, result);
         drop(state);
+        record.emit();
         self.changed.notify_waiters();
     }
 

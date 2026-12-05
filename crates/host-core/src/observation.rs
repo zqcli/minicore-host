@@ -418,11 +418,15 @@ struct Registration {
     sender: mpsc::UnboundedSender<ObservationNotification>,
 }
 pub(crate) struct ObservationHub {
+    host_id: HostId,
+    incarnation: HostIncarnation,
     subscriptions: Mutex<BTreeMap<SubscriptionId, Registration>>,
 }
 impl ObservationHub {
-    pub(crate) fn new() -> Arc<Self> {
+    pub(crate) fn new(host_id: HostId, incarnation: HostIncarnation) -> Arc<Self> {
         Arc::new(Self {
+            host_id,
+            incarnation,
             subscriptions: Mutex::new(BTreeMap::new()),
         })
     }
@@ -508,18 +512,38 @@ impl ObservationHub {
     /// Called only when dispatch itself knows that this baseline is invalid.
     /// It is not a client RPC and does not infer loss from ordinary slow consumers.
     pub(crate) fn resync(&self, id: &SubscriptionId, fault: Fault) {
-        if let Some(entry) = self
+        let removed = self
             .subscriptions
             .lock()
             .expect("observation mutex poisoned")
-            .remove(id)
-        {
+            .remove(id);
+        if let Some(entry) = removed {
+            let record = crate::diagnostics::Record::new(
+                crate::diagnostics::event(
+                    tracing::Level::WARN,
+                    minicore_host_diagnostics::Scope::Host,
+                    "host.observation",
+                    "observation.resync_required",
+                    "Observation subscription ended and requires resync",
+                    &["subscription_id", "connection_number"],
+                ),
+                minicore_host_diagnostics::EventData::default()
+                    .context(minicore_host_diagnostics::Context {
+                        host_id: Some(self.host_id.clone()),
+                        host_incarnation: Some(self.incarnation.clone()),
+                        ..minicore_host_diagnostics::Context::default()
+                    })
+                    .fault(&fault)
+                    .attribute("subscription_id", id.as_str())
+                    .attribute("connection_number", entry.connection),
+            );
             let _ = entry
                 .sender
                 .send(ObservationNotification::ResyncRequired(ResyncRequired {
                     subscription_id: id.clone(),
                     fault,
                 }));
+            record.emit();
         }
     }
 }

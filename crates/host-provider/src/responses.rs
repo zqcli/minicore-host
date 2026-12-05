@@ -153,7 +153,7 @@ impl OpenAiResponsesModel {
                 deadline,
                 self.connection.provider_model.clone(),
             );
-            return first_stream(state).await;
+            return first_stream(state, diagnostic).await;
         }
         let context = ModelCallContext {
             deadline: deadline.into_std(),
@@ -172,7 +172,7 @@ impl OpenAiResponsesModel {
             deadline,
             self.connection.provider_model.clone(),
         );
-        first_stream(state).await
+        first_stream(state, diagnostic).await
     }
 }
 
@@ -184,11 +184,15 @@ fn with_scheme(endpoint: &reqwest::Url, scheme: &str) -> reqwest::Url {
     endpoint
 }
 
-async fn first_stream(state: stream::State) -> Result<ModelStream, ModelError> {
+async fn first_stream(
+    state: stream::State,
+    diagnostic: &mut diagnostics::Request,
+) -> Result<ModelStream, ModelError> {
     let (first, state) = stream::next(state)
         .await
         .ok_or_else(|| error::unknown(ModelErrorKind::IncompleteResponse))?;
     let first = first?;
+    diagnostic.observe_event(&first);
     Ok(Box::pin(
         futures_stream::once(async move { Ok(first) })
             .chain(futures_stream::unfold(state, stream::next)),
@@ -210,7 +214,24 @@ impl Model for OpenAiResponsesModel {
         context: ModelCallContext,
     ) -> ModelStartFuture<'a> {
         Box::pin(async move {
-            let mut diagnostic = diagnostics::Request::start(&context);
+            let mut diagnostic = diagnostics::Request::start(
+                &context,
+                diagnostics::RequestMetadata {
+                    api: "responses",
+                    stream_transport: if self.websocket_endpoint.is_some() {
+                        "wss"
+                    } else {
+                        "sse"
+                    },
+                    model: self.connection.descriptor.model_ref.as_str().to_owned(),
+                    provider: self
+                        .connection
+                        .usage_source
+                        .as_ref()
+                        .map(|source| source.provider.clone()),
+                    network: self.connection.outbound.name().map(str::to_owned),
+                },
+            );
             let span = diagnostic.span();
             let result = self
                 .start_request(request, context, &mut diagnostic)

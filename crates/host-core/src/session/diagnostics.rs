@@ -84,6 +84,19 @@ pub(crate) fn input(
     Record::new(spec, data)
 }
 
+pub(super) fn reasoning_name(preference: ReasoningPreference) -> &'static str {
+    match preference {
+        ReasoningPreference::Auto => "auto",
+        ReasoningPreference::Disabled => "disabled",
+        ReasoningPreference::Low => "low",
+        ReasoningPreference::Medium => "medium",
+        ReasoningPreference::High => "high",
+        ReasoningPreference::XHigh => "xhigh",
+        ReasoningPreference::Max => "max",
+        ReasoningPreference::Ultra => "ultra",
+    }
+}
+
 pub(super) fn turn_started(source: &TurnIdentity, info: &TurnInfo, revision: u64) -> Record {
     Record::new(
         event(
@@ -92,13 +105,41 @@ pub(super) fn turn_started(source: &TurnIdentity, info: &TurnInfo, revision: u64
             "turn.owner",
             "turn.started",
             "Turn bound to its selected execution resources",
-            &["phase", "controller_revision", "config_revision"],
+            &[
+                "phase",
+                "model",
+                "reasoning",
+                "tools_count",
+                "controller_revision",
+                "config_revision",
+            ],
         ),
         EventData::default()
             .context(turn_context(source))
             .attribute("phase", "starting")
+            .attribute("model", info.config.model.as_str())
+            .attribute("reasoning", reasoning_name(info.config.reasoning))
+            .attribute("tools_count", info.config.tools.len() as u64)
             .attribute("controller_revision", revision)
             .attribute("config_revision", info.config_revision),
+    )
+}
+
+pub(super) fn preparation_failed(context: Context, fault: &Fault, revision: u64) -> Record {
+    Record::new(
+        event(
+            Level::ERROR,
+            Scope::Session,
+            "session.controller",
+            "session.preparation_failed",
+            "Session Turn preparation failed unexpectedly; original business fault is retained",
+            &["phase", "controller_revision"],
+        ),
+        EventData::default()
+            .context(context)
+            .fault(fault)
+            .attribute("phase", "preparing")
+            .attribute("controller_revision", revision),
     )
 }
 
@@ -345,12 +386,51 @@ fn tool_context(source: &ToolCallIdentity) -> Context {
         ..turn_context(&source.turn)
     }
 }
+pub(super) fn tool_started(
+    source: &ToolCallIdentity,
+    state: &crate::observation::ToolCallStateData,
+) -> Record {
+    Record::new(
+        event(
+            Level::DEBUG,
+            Scope::Runtime,
+            "session.tools",
+            "tool.started",
+            "Tool execution started",
+            &["tool_name", "response_index", "runner_revision"],
+        ),
+        EventData::default()
+            .context(tool_context(source))
+            .attribute("tool_name", state.name.as_str())
+            .attribute("response_index", state.response_index)
+            .attribute("runner_revision", state.runner_revision),
+    )
+}
 pub(super) fn tool_finished(
     source: &ToolCallIdentity,
     state: &crate::observation::ToolCallStateData,
     outcome: minicore_host_runtime::tools::ToolResultOutcome,
+    duration_ms: Option<u64>,
 ) -> Record {
     use minicore_host_runtime::tools::ToolResultOutcome;
+    let mut data = EventData::default()
+        .context(tool_context(source))
+        .attribute("tool_name", state.name.as_str())
+        .attribute("response_index", state.response_index)
+        .attribute("runner_revision", state.runner_revision)
+        .attribute(
+            "outcome",
+            match outcome {
+                ToolResultOutcome::Success => "success",
+                ToolResultOutcome::Failed => "failed",
+                ToolResultOutcome::Denied => "denied",
+                ToolResultOutcome::Cancelled => "cancelled",
+                ToolResultOutcome::InputProvided => "input_provided",
+            },
+        );
+    if let Some(duration_ms) = duration_ms {
+        data = data.attribute("duration_ms", duration_ms);
+    }
     Record::new(
         event(
             Level::DEBUG,
@@ -358,23 +438,143 @@ pub(super) fn tool_finished(
             "session.tools",
             "tool.finished",
             "Original tool result and its actual owned cleanup are complete",
-            &["tool_name", "response_index", "runner_revision", "outcome"],
+            &[
+                "tool_name",
+                "response_index",
+                "runner_revision",
+                "outcome",
+                "duration_ms",
+            ],
+        ),
+        data,
+    )
+}
+
+pub(super) fn interaction_kind_name(request: &crate::InteractionRequestData) -> &'static str {
+    match request {
+        crate::InteractionRequestData::Approval { .. } => "approval",
+        crate::InteractionRequestData::ToolInput { .. } => "tool_input",
+    }
+}
+
+pub(super) fn interaction_requested(
+    source: &ToolCallIdentity,
+    pending: &crate::PendingInteractionData,
+) -> Record {
+    let mut data = EventData::default()
+        .context(tool_context(source))
+        .attribute("interaction_id", pending.interaction_id.as_str())
+        .attribute("tool_name", pending.name.as_str())
+        .attribute("kind", interaction_kind_name(&pending.request));
+    if let crate::InteractionRequestData::Approval { risk, .. } = &pending.request {
+        data = data.attribute(
+            "risk",
+            match risk {
+                crate::ApprovalRiskData::Low => "low",
+                crate::ApprovalRiskData::Medium => "medium",
+                crate::ApprovalRiskData::High => "high",
+            },
+        );
+    }
+    Record::new(
+        event(
+            Level::INFO,
+            Scope::Turn,
+            "session.interaction",
+            "interaction.requested",
+            "Turn is waiting for interactive user decision",
+            &["interaction_id", "tool_name", "kind", "risk"],
+        ),
+        data,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn interaction_resolved(
+    source: &ToolCallIdentity,
+    interaction_id: &InteractionId,
+    tool_name: &str,
+    kind: &'static str,
+    resolution: crate::InteractionResolution,
+    decision: Option<&'static str>,
+    duration_ms: Option<u64>,
+    operation: Option<&OperationId>,
+) -> Record {
+    let mut data = EventData::default()
+        .context(Context {
+            operation_id: operation.cloned(),
+            ..tool_context(source)
+        })
+        .attribute("interaction_id", interaction_id.as_str())
+        .attribute("tool_name", tool_name)
+        .attribute("kind", kind)
+        .attribute(
+            "resolution",
+            match resolution {
+                crate::InteractionResolution::Answered => "answered",
+                crate::InteractionResolution::Cancelled => "cancelled",
+                crate::InteractionResolution::Expired => "expired",
+                crate::InteractionResolution::Failed => "failed",
+            },
+        );
+    if let Some(decision) = decision {
+        data = data.attribute("decision", decision);
+    }
+    if let Some(duration_ms) = duration_ms {
+        data = data.attribute("duration_ms", duration_ms);
+    }
+    Record::new(
+        event(
+            Level::INFO,
+            Scope::Turn,
+            "session.interaction",
+            "interaction.resolved",
+            "Interactive decision settled",
+            &[
+                "interaction_id",
+                "tool_name",
+                "kind",
+                "resolution",
+                "decision",
+                "duration_ms",
+            ],
+        ),
+        data,
+    )
+}
+
+pub(super) fn turn_step_paused(source: &TurnIdentity, paused: bool, parent_paused: bool) -> Record {
+    Record::new(
+        event(
+            Level::DEBUG,
+            Scope::Turn,
+            "turn.owner",
+            "turn.step_paused",
+            "Turn paused at a safe step boundary",
+            &["paused", "parent_paused"],
         ),
         EventData::default()
-            .context(tool_context(source))
-            .attribute("tool_name", state.name.as_str())
-            .attribute("response_index", state.response_index)
-            .attribute("runner_revision", state.runner_revision)
-            .attribute(
-                "outcome",
-                match outcome {
-                    ToolResultOutcome::Success => "success",
-                    ToolResultOutcome::Failed => "failed",
-                    ToolResultOutcome::Denied => "denied",
-                    ToolResultOutcome::Cancelled => "cancelled",
-                    ToolResultOutcome::InputProvided => "input_provided",
-                },
-            ),
+            .context(turn_context(source))
+            .attribute("paused", paused)
+            .attribute("parent_paused", parent_paused),
+    )
+}
+
+pub(super) fn turn_step_resumed(source: &TurnIdentity, duration_ms: Option<u64>) -> Record {
+    let mut data = EventData::default().context(turn_context(source));
+    if let Some(duration_ms) = duration_ms {
+        data = data.attribute("duration_ms", duration_ms);
+    }
+    Record::new(
+        event(
+            Level::DEBUG,
+            Scope::Turn,
+            "turn.owner",
+            "turn.step_resumed",
+            "Turn resumed after step boundary pause",
+            &["duration_ms"],
+        ),
+        data,
     )
 }
 pub(super) fn process_exit(
@@ -441,5 +641,99 @@ pub(super) fn metadata_failed(
             .fault(fault)
             .attribute("phase", "metadata_save")
             .attribute("controller_revision", revision),
+    )
+}
+
+pub(super) fn session_updated(
+    source: &SessionIdentity,
+    operation: Option<&OperationId>,
+    mode: StorageMode,
+    info: &SessionInfo,
+    title_changed: bool,
+) -> Record {
+    Record::new(
+        event(
+            Level::INFO,
+            Scope::Session,
+            "session.metadata",
+            "session.updated",
+            "Session configuration or metadata committed",
+            &[
+                "mode",
+                "config_revision",
+                "model",
+                "reasoning",
+                "tools_count",
+                "title_changed",
+            ],
+        ),
+        EventData::default()
+            .context(Context {
+                operation_id: operation.cloned(),
+                ..diagnostic::session_context(source)
+            })
+            .attribute(
+                "mode",
+                match mode {
+                    StorageMode::Memory => "memory",
+                    StorageMode::Persistent => "persistent",
+                },
+            )
+            .attribute("config_revision", info.config_revision)
+            .attribute("model", info.config.model.as_str())
+            .attribute("reasoning", reasoning_name(info.config.reasoning))
+            .attribute("tools_count", info.config.tools.len() as u64)
+            .attribute("title_changed", title_changed),
+    )
+}
+
+pub(super) fn session_model_migrated(
+    source: &SessionIdentity,
+    from_model: &str,
+    to_model: &str,
+    reasoning: ReasoningPreference,
+    config_revision: u64,
+) -> Record {
+    Record::new(
+        event(
+            Level::WARN,
+            Scope::Session,
+            "session.metadata",
+            "session.model_migrated",
+            "Session migrated from removed model to Host fallback model",
+            &["from_model", "to_model", "reasoning", "config_revision"],
+        ),
+        EventData::default()
+            .context(diagnostic::session_context(source))
+            .attribute("from_model", from_model)
+            .attribute("to_model", to_model)
+            .attribute("reasoning", reasoning_name(reasoning))
+            .attribute("config_revision", config_revision),
+    )
+}
+
+pub(super) fn session_branch_selected(
+    source: &SessionIdentity,
+    target_turn_id: Option<&TurnId>,
+    edit_prompt: bool,
+    history_position: u64,
+) -> Record {
+    let mut data = EventData::default()
+        .context(diagnostic::session_context(source))
+        .attribute("edit_prompt", edit_prompt)
+        .attribute("history_position", history_position);
+    if let Some(turn_id) = target_turn_id {
+        data = data.attribute("target_turn_id", turn_id.as_str());
+    }
+    Record::new(
+        event(
+            Level::INFO,
+            Scope::Session,
+            "session.tree",
+            "session.branch_selected",
+            "Session active conversation branch switched",
+            &["target_turn_id", "edit_prompt", "history_position"],
+        ),
+        data,
     )
 }

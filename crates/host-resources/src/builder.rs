@@ -361,6 +361,7 @@ fn prepare_network(config: &HostConfig, name: &str) -> Result<OutboundTransport,
         connect_timeout,
         system_certs: true,
     })
+    .map(|transport| transport.with_name(name))
     .map_err(|err| invalid(format!("network {name}: {err}")))
 }
 

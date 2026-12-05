@@ -474,6 +474,23 @@ pub(crate) fn server_context(info: &ConnectionInfo) -> Context {
     }
 }
 
+pub(crate) fn frame_rejected(context: Context, rpc_code: i64, initialized: bool) {
+    EventSpec {
+        level: Level::WARN,
+        scope: Scope::Host,
+        component: "host.rpc",
+        event: "transport.frame_rejected",
+        message: "Malformed or invalid JSON-RPC frame rejected",
+        attributes: &["rpc_code", "initialized"],
+    }
+    .emit(|| {
+        EventData::default()
+            .context(context)
+            .attribute("rpc_code", rpc_code)
+            .attribute("initialized", initialized)
+    });
+}
+
 #[cfg(test)]
 #[path = "diagnostics_tests.rs"]
 mod tests;

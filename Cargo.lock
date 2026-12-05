@@ -994,6 +994,7 @@ version = "0.15.9"
 dependencies = [
  "futures-util",
  "minicore-host-core",
+ "minicore-host-diagnostics",
  "minicore-host-local-tools",
  "minicore-host-protocol",
  "minicore-host-runtime",
@@ -1002,6 +1003,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-util",
+ "tracing",
 ]
 
 [[package]]

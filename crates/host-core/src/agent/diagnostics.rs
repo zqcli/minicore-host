@@ -220,6 +220,238 @@ impl AgentOwner {
             data,
         )
     }
+
+    pub(super) fn recovery_item_failed_record(
+        &self,
+        session_id: &SessionId,
+        fault: &Fault,
+    ) -> Record {
+        Record::new(
+            event(
+                Level::ERROR,
+                Scope::Agent,
+                "agent.owner",
+                "agent.recovery_item_failed",
+                "Persisted Session record could not be loaded during Agent startup",
+                &["item_kind"],
+            ),
+            EventData::default()
+                .context(Context {
+                    session_id: Some(session_id.clone()),
+                    ..self.diagnostic_context()
+                })
+                .fault(fault)
+                .attribute("item_kind", "session"),
+        )
+    }
+
+    pub(super) fn session_close_failed_record(
+        &self,
+        session_id: &SessionId,
+        operation: Option<&OperationId>,
+        fault: &Fault,
+    ) -> Record {
+        Record::new(
+            event(
+                Level::ERROR,
+                Scope::Session,
+                "agent.owner",
+                "session.close_failed",
+                "Agent owner could not finish closing Session",
+                &["phase"],
+            ),
+            EventData::default()
+                .context(Context {
+                    session_id: Some(session_id.clone()),
+                    operation_id: operation.cloned(),
+                    ..self.diagnostic_context()
+                })
+                .fault(fault)
+                .attribute("phase", "close"),
+        )
+    }
+
+    pub(super) fn session_delete_accepted_record(
+        &self,
+        session_id: &SessionId,
+        mode: StorageMode,
+        close: bool,
+        operation: &OperationId,
+    ) -> Record {
+        Record::new(
+            event(
+                Level::INFO,
+                Scope::Session,
+                "agent.owner",
+                "session.delete_accepted",
+                "Agent owner accepted Session deletion",
+                &["mode", "close"],
+            ),
+            EventData::default()
+                .context(Context {
+                    session_id: Some(session_id.clone()),
+                    operation_id: Some(operation.clone()),
+                    ..self.diagnostic_context()
+                })
+                .attribute("mode", mode_name(mode))
+                .attribute("close", close),
+        )
+    }
+
+    pub(super) fn session_delete_finished_record(
+        &self,
+        session_id: &SessionId,
+        mode: StorageMode,
+        operation: &OperationId,
+    ) -> Record {
+        Record::new(
+            event(
+                Level::INFO,
+                Scope::Session,
+                "agent.owner",
+                "session.delete_finished",
+                "Agent owner completed Session deletion",
+                &["mode"],
+            ),
+            EventData::default()
+                .context(Context {
+                    session_id: Some(session_id.clone()),
+                    operation_id: Some(operation.clone()),
+                    ..self.diagnostic_context()
+                })
+                .attribute("mode", mode_name(mode)),
+        )
+    }
+
+    pub(super) fn session_delete_failed_record(
+        &self,
+        session_id: &SessionId,
+        mode: StorageMode,
+        operation: &OperationId,
+        fault: &Fault,
+    ) -> Record {
+        Record::new(
+            event(
+                Level::ERROR,
+                Scope::Session,
+                "agent.owner",
+                "session.delete_failed",
+                "Agent owner failed to delete Session",
+                &["mode"],
+            ),
+            EventData::default()
+                .context(Context {
+                    session_id: Some(session_id.clone()),
+                    operation_id: Some(operation.clone()),
+                    ..self.diagnostic_context()
+                })
+                .fault(fault)
+                .attribute("mode", mode_name(mode)),
+        )
+    }
+
+    pub(super) fn agent_delete_accepted_record(
+        &self,
+        mode: StorageMode,
+        scope: &AgentDeleteScope,
+        operation: &OperationId,
+    ) -> Record {
+        let (cascade, close, sessions_count) = match scope {
+            AgentDeleteScope::Empty {} => (false, false, 0u64),
+            AgentDeleteScope::Sessions { session_ids, close } => {
+                (true, *close, session_ids.len() as u64)
+            }
+        };
+        Record::new(
+            event(
+                Level::INFO,
+                Scope::Agent,
+                "agent.owner",
+                "agent.delete_accepted",
+                "Agent owner accepted Agent deletion",
+                &["mode", "cascade", "close", "sessions_count"],
+            ),
+            EventData::default()
+                .context(Context {
+                    operation_id: Some(operation.clone()),
+                    ..self.diagnostic_context()
+                })
+                .attribute("mode", mode_name(mode))
+                .attribute("cascade", cascade)
+                .attribute("close", close)
+                .attribute("sessions_count", sessions_count),
+        )
+    }
+
+    pub(super) fn agent_delete_failed_record(
+        &self,
+        mode: StorageMode,
+        operation: &OperationId,
+        fault: &Fault,
+    ) -> Record {
+        Record::new(
+            event(
+                Level::ERROR,
+                Scope::Agent,
+                "agent.owner",
+                "agent.delete_failed",
+                "Agent owner failed to delete Agent",
+                &["mode"],
+            ),
+            EventData::default()
+                .context(Context {
+                    operation_id: Some(operation.clone()),
+                    ..self.diagnostic_context()
+                })
+                .fault(fault)
+                .attribute("mode", mode_name(mode)),
+        )
+    }
+
+    pub(super) fn session_forked_record(
+        &self,
+        new_session_id: &SessionId,
+        origin_session_id: &SessionId,
+        origin_turn_id: Option<&TurnId>,
+        placement: SessionForkPlacement,
+        inherited_records: usize,
+        operation: &OperationId,
+    ) -> Record {
+        let mut data = EventData::default()
+            .context(Context {
+                session_id: Some(new_session_id.clone()),
+                operation_id: Some(operation.clone()),
+                ..self.diagnostic_context()
+            })
+            .attribute("origin_session_id", origin_session_id.as_str())
+            .attribute(
+                "placement",
+                match placement {
+                    SessionForkPlacement::Child => "child",
+                    SessionForkPlacement::Sibling => "sibling",
+                },
+            )
+            .attribute("inherited_records", inherited_records as u64);
+        if let Some(turn_id) = origin_turn_id {
+            data = data.attribute("origin_turn_id", turn_id.as_str());
+        }
+        Record::new(
+            event(
+                Level::INFO,
+                Scope::Session,
+                "agent.owner",
+                "session.forked",
+                "Agent owner forked Session from historical branch",
+                &[
+                    "origin_session_id",
+                    "origin_turn_id",
+                    "placement",
+                    "inherited_records",
+                ],
+            ),
+            data,
+        )
+    }
 }
 pub(super) fn mode_name(mode: StorageMode) -> &'static str {
     match mode {

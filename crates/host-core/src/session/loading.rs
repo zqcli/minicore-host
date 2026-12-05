@@ -119,6 +119,12 @@ impl SessionController {
                     "load_finished",
                     Some(&operation),
                 ));
+                records.extend(owner.pause_transition_record(
+                    &state,
+                    schedule,
+                    "load_finished",
+                    Some(&operation),
+                ));
                 records
             };
             diagnostic::emit(records);
@@ -248,17 +254,25 @@ impl SessionController {
                     self.publish(&mut state);
                 }
             }
-            let record = self.scheduling_record(
+            let reason = match kind {
+                SessionControlKind::Pause => "pause",
+                SessionControlKind::Resume => "resume",
+                SessionControlKind::Load => "load",
+                SessionControlKind::Unload => "unload",
+            };
+            let mut records = Vec::new();
+            records.extend(self.scheduling_record(
                 &state,
                 previous,
-                match kind {
-                    SessionControlKind::Pause => "pause",
-                    SessionControlKind::Resume => "resume",
-                    SessionControlKind::Load => "load",
-                    SessionControlKind::Unload => "unload",
-                },
+                reason,
                 Some(&request.operation_id),
-            );
+            ));
+            records.extend(self.pause_transition_record(
+                &state,
+                previous,
+                reason,
+                Some(&request.operation_id),
+            ));
             let receipt = SessionControlReceipt {
                 kind,
                 host_id: self.host_id.clone(),
@@ -269,7 +283,7 @@ impl SessionController {
                 result: Self::control_facts(&state),
             };
             Self::retain_control(&mut state, Receipt::SessionControl(receipt.clone()));
-            Ok((receipt, record))
+            Ok((receipt, records))
         })?;
         diagnostic::emit(record);
         if kind == SessionControlKind::Resume {

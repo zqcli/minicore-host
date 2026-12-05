@@ -97,17 +97,24 @@ impl AgentOwner {
                     session.publish_initial();
                 }
                 Err(fault) => {
+                    let record = owner.recovery_item_failed_record(&id, &fault);
                     owner
                         .state
                         .lock()
                         .expect("Agent mutex poisoned")
                         .load_failures
                         .insert(id, fault);
+                    record.emit();
                 }
             }
         }
         Ok(owner)
     }
+    pub(crate) fn recovery_counts_owned(&self) -> (usize, usize) {
+        let state = self.state.lock().expect("Agent mutex poisoned");
+        (state.sessions.len(), state.load_failures.len())
+    }
+
     pub(crate) fn from_record(
         record: AgentRecord,
         values: (String, AgentConfig),

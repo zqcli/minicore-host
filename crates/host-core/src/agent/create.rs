@@ -44,6 +44,11 @@ impl AgentOwner {
         let records = session
             .export_for_fork(caller, request.turn_id.clone())
             .await?;
+        let operation = request.operation_id.clone();
+        let placement = request.placement;
+        let origin_session_id = source.clone();
+        let origin_turn_id = request.turn_id.clone();
+        let records_len = records.len();
         let source = SessionRef {
             agent_id: self.id.clone(),
             session_id: source.clone(),
@@ -51,7 +56,7 @@ impl AgentOwner {
         let fork = SessionForkSeed {
             config: info.config,
             agent_revision: info.agent_config_revision,
-            tree_parent: match request.placement {
+            tree_parent: match placement {
                 SessionForkPlacement::Child => Some(source.clone()),
                 SessionForkPlacement::Sibling => info.tree_parent,
             },
@@ -62,7 +67,7 @@ impl AgentOwner {
             records,
         };
         let context = Context {
-            operation_id: Some(request.operation_id.clone()),
+            operation_id: Some(operation.clone()),
             ..self.diagnostic_context()
         };
         let mut span = Some(context.span());
@@ -89,14 +94,24 @@ impl AgentOwner {
         if let CreateStep::Failed { error } = receipt.result.steps.session {
             return Err(error);
         }
+        let session_id = receipt.session_id.ok_or_else(|| {
+            Fault::new(
+                FaultKind::AgentInternalUnexpected,
+                "Session copy finished without a Session",
+            )
+        })?;
+        self.session_forked_record(
+            &session_id,
+            &origin_session_id,
+            origin_turn_id.as_ref(),
+            placement,
+            records_len,
+            &operation,
+        )
+        .emit();
         Ok(SessionRef {
             agent_id: self.id.clone(),
-            session_id: receipt.session_id.ok_or_else(|| {
-                Fault::new(
-                    FaultKind::AgentInternalUnexpected,
-                    "Session copy finished without a Session",
-                )
-            })?,
+            session_id,
         })
     }
     pub(crate) fn begin_initial_creation(&self) {

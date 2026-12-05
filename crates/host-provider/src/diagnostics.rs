@@ -15,7 +15,15 @@ const STARTED: EventSpec = EventSpec {
     component: "provider.http",
     event: "model.transport_started",
     message: "Model transport attempt started",
-    attributes: &["loop_id", "request_index"],
+    attributes: &[
+        "loop_id",
+        "request_index",
+        "api",
+        "stream_transport",
+        "model",
+        "provider",
+        "network",
+    ],
 };
 const FINISHED: EventSpec = EventSpec {
     level: Level::DEBUG,
@@ -26,9 +34,16 @@ const FINISHED: EventSpec = EventSpec {
     attributes: &[
         "loop_id",
         "request_index",
+        "api",
+        "stream_transport",
+        "model",
+        "provider",
+        "network",
         "duration_ms",
+        "first_token_ms",
         "outcome",
         "upstream_status",
+        "upstream_request_id",
         "error_kind",
         "delivery",
         "retry_after_ms",
@@ -41,22 +56,36 @@ const FINISHED: EventSpec = EventSpec {
     ],
 };
 
+pub(super) struct RequestMetadata {
+    pub(super) api: &'static str,
+    pub(super) stream_transport: &'static str,
+    pub(super) model: String,
+    pub(super) provider: Option<String>,
+    pub(super) network: Option<String>,
+}
+
 pub(super) struct Request {
     loop_id: minicore_host_runtime::LoopId,
     request_index: u32,
+    metadata: RequestMetadata,
     started: Instant,
+    first_token_ms: Option<u64>,
     status: Option<u16>,
+    upstream_request_id: Option<String>,
     usage: Option<Usage>,
     finished: bool,
     span: tracing::Span,
 }
 impl Request {
-    pub(super) fn start(context: &ModelCallContext) -> Self {
+    pub(super) fn start(context: &ModelCallContext, metadata: RequestMetadata) -> Self {
         let request = Self {
             loop_id: context.loop_id,
             request_index: context.request_index,
+            metadata,
             started: Instant::now(),
+            first_token_ms: None,
             status: None,
+            upstream_request_id: None,
             usage: None,
             finished: false,
             span: Context::default().span(),
@@ -70,13 +99,41 @@ impl Request {
     fn data(&self) -> EventData {
         // A provider invocation may run standalone or in a spawned Runtime
         // task. Do not accidentally inherit an unrelated caller's Host span.
-        EventData::default()
+        let mut data = EventData::default()
             .context(Context::default())
             .attribute("loop_id", self.loop_id.to_string())
             .attribute("request_index", u64::from(self.request_index))
+            .attribute("api", self.metadata.api)
+            .attribute("stream_transport", self.metadata.stream_transport)
+            .attribute("model", self.metadata.model.as_str());
+        if let Some(provider) = &self.metadata.provider {
+            data = data.attribute("provider", provider.as_str());
+        }
+        if let Some(network) = &self.metadata.network {
+            data = data.attribute("network", network.as_str());
+        }
+        data
     }
-    pub(super) fn response(&mut self, status: u16) {
+    pub(super) fn response(&mut self, status: u16, request_id: Option<&str>) {
         self.status = Some(status);
+        if self.upstream_request_id.is_none()
+            && let Some(id) = request_id
+        {
+            self.upstream_request_id = Some(id.to_owned());
+        }
+    }
+    pub(super) fn observe_event(&mut self, event: &ModelEvent) {
+        if self.first_token_ms.is_none()
+            && matches!(
+                event,
+                ModelEvent::TextDelta { .. }
+                    | ModelEvent::ReasoningDelta { .. }
+                    | ModelEvent::ToolCallStart { .. }
+            )
+            && let Ok(ms) = u64::try_from(self.started.elapsed().as_millis())
+        {
+            self.first_token_ms = Some(ms);
+        }
     }
     fn finish(&mut self, outcome: &'static str, error: Option<&ModelError>) {
         if self.finished {
@@ -88,8 +145,14 @@ impl Request {
             if let Ok(duration) = u64::try_from(self.started.elapsed().as_millis()) {
                 data = data.attribute("duration_ms", duration);
             }
+            if let Some(first_token_ms) = self.first_token_ms {
+                data = data.attribute("first_token_ms", first_token_ms);
+            }
             if let Some(status) = self.status {
                 data = data.attribute("upstream_status", u64::from(status));
+            }
+            if let Some(request_id) = &self.upstream_request_id {
+                data = data.attribute("upstream_request_id", request_id.as_str());
             }
             if let Some(error) = error {
                 data = data.attribute("error_kind", kind(error.kind())).attribute(
@@ -163,6 +226,7 @@ impl Stream for ObservedStream {
             Poll::Ready(Some(Ok(ModelEvent::Finish { .. }))) => {
                 this.diagnostic.finish("stream_finished", None)
             }
+            Poll::Ready(Some(Ok(event))) => this.diagnostic.observe_event(event),
             Poll::Ready(Some(Err(error))) => this.diagnostic.failed(error),
             Poll::Ready(None) => this.diagnostic.finish("stream_ended", None),
             _ => {}

@@ -2477,13 +2477,13 @@ duration_ms 用单调时钟计算。attempt、retry_after_ms、next_step_len、n
 
 | 范围 | 事件与必要内容 |
 | --- | --- |
-| Host／Agent | 启动、停止、创建、回收与实际资源拒绝，记录身份、mode 和阶段 |
-| Session | 输入接受与绑定、实际队列、调度变化、关闭及历史读写失败，关联 message_id、turn_id 与 Controller revision |
-| Turn | started、取消认领、finalizing 问题、finished，关联 outcome、persistence、耗时与 Fault |
-| 模型与工具 | 有限重试、恢复、最终失败和调用完成摘要，模型记录实际尝试与用量；工具按原 turn_id、tool_call_id 记录工具名及退出状态 |
-| 消息与结果 | 接受、拒绝、调用错误或未获确认、结果移交，记录原操作与消息关联 |
+| Host／Agent／接入 | 启动与就绪、启动恢复单条失败、配置热重载、网络选路、连接开关与鉴权拒绝、操作控制权变更、创建/停止/删除与关闭失败、实际资源拒绝，记录身份、mode 和阶段 |
+| Session | 输入接受与绑定、实际队列、暂停/恢复状态迁移与调度变化、配置更新/派生/分支切换/模型迁移、关闭、准备失败及历史读写失败，关联 message_id、turn_id 与 Controller revision |
+| Turn 与交互 | started（含规范模型名、reasoning 与工具数）、步边界暂停/恢复、交互请求与结算、取消认领、finalizing 问题、finished，关联 outcome、persistence、耗时与 Fault |
+| 模型与工具 | 传输尝试（API、流方式、规范模型、provider、网络档位、首字耗时与 HTTP 响应头请求编号）、有限重试、恢复、最终失败和调用完成摘要；工具按原 turn_id、tool_call_id 记录启停、耗时及进程退出状态 |
+| 委派、观察与用量 | 委派启动/续派/结算/容量拒绝/临时会话 LRU 回收与等待（关联 delegation_name 与 delegated_by）、消息与结果移交、RPC 异常帧与订阅重同步、用量查询及保留落盘重试 |
 
-采用 host.started、agent.created、session.input_accepted、session.input_bound、session.scheduling_changed、model.retry_scheduled、turn.finished、session.history_write_failed、message.send_error、session.closed 等稳定名称。日志可描述与业务事件相同的事实，但不成为 events.subscribe 的新增通道，不复制完整业务事件对象。
+采用 host.started、host.ready、host.reload_applied、transport.connection_opened、agent.created、session.input_accepted、session.input_bound、session.paused、session.scheduling_changed、model.transport_finished、model.retry_scheduled、tool.started、interaction.requested、turn.finished、session.history_write_failed、delegation.started、delegation.settled、message.send_error、observation.resync_required、session.closed 等稳定名称。日志可描述与业务事件相同的事实，但不成为 events.subscribe 的新增通道，不复制完整业务事件对象。
 
 | 情况 | 级别 |
 | --- | --- |

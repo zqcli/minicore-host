@@ -18,6 +18,7 @@ pub(super) struct TurnObservation {
 }
 pub(super) struct InteractionRecord {
     pub(super) data: PendingInteractionData,
+    pub(super) started_at: Instant,
     pub(super) resolved: bool,
 }
 impl TurnObservation {
@@ -32,6 +33,7 @@ impl TurnObservation {
                     pending,
                     InteractionId::new().expect("Host interaction identity generation"),
                 ),
+                started_at: Instant::now(),
                 resolved: false,
             })
     }
@@ -59,6 +61,7 @@ impl Body {
 }
 pub(super) struct ToolRecord {
     history_record: Option<(u64, Timestamp)>,
+    pub(super) started_at: Option<Instant>,
     pub(super) data: ToolCallData,
     pub(super) output: BTreeMap<String, Body>,
     // The same cleanup-scoped admission held by the actual worker. Native
@@ -235,6 +238,7 @@ impl SessionController {
                                 let id = ToolCallId(call.tool_call_id().as_str().to_owned());
                                 let record = ToolRecord {
                                     history_record: None,
+                                    started_at: None,
                                     data: ToolCallData {
                                         state: ToolCallStateData {
                                             runner_revision: revision,
@@ -330,7 +334,11 @@ impl SessionController {
         record.data.state.state = ToolCallState::Finished;
         record.data.state.outcome = Some(result.outcome);
         record.data.state.runner_revision = revision;
-        let diagnostic = diagnostics::tool_finished(&source, &record.data.state, result.outcome);
+        let duration_ms = record
+            .started_at
+            .and_then(|started| u64::try_from(started.elapsed().as_millis()).ok());
+        let diagnostic =
+            diagnostics::tool_finished(&source, &record.data.state, result.outcome, duration_ms);
         self.access
             .observation
             .publish(ObservationEvent::State(StateEvent::Toolcall {
@@ -408,6 +416,7 @@ impl SessionController {
         active.info.phase = Some(TurnPhase::Model);
         active.info.model_retry = None;
         let loop_id = active.loop_id;
+        let model = active.info.config.model.as_str().to_owned();
         let source = self.turn_identity(&active.info);
         let channels = state
             .output
@@ -427,13 +436,14 @@ impl SessionController {
                 "session.runtime",
                 "model.started",
                 "Session issued a model request",
-                &["response_index", "loop_id", "request_index"],
+                &["response_index", "loop_id", "request_index", "model"],
             ),
             EventData::default()
                 .context(diagnostic::turn_context(&source))
                 .attribute("response_index", u64::from(request_index))
                 .attribute("loop_id", loop_id.to_string())
-                .attribute("request_index", u64::from(request_index)),
+                .attribute("request_index", u64::from(request_index))
+                .attribute("model", model.as_str()),
         )
         .emit();
         true
@@ -543,16 +553,18 @@ impl SessionController {
             .expect("runner revision exhausted");
         let revision = state.runner_revision;
         let output = state.output.entry(turn_id.clone()).or_default();
+        let mut started_record = None;
         match event {
             ToolBatchEvent::Started { call_id, .. } => {
                 let id = ToolCallId(call_id.as_str().to_owned());
                 if let Some(tool) = output.tools.get_mut(&id) {
+                    let tool_source = ToolCallIdentity {
+                        turn: source.clone(),
+                        tool_call_id: id.clone(),
+                    };
                     self.access.observation.publish(ObservationEvent::Activity(
                         ActivityEvent::ToolStarted {
-                            source: ToolCallIdentity {
-                                turn: source.clone(),
-                                tool_call_id: id.clone(),
-                            },
+                            source: tool_source.clone(),
                             data: ToolInvocationData {
                                 name: tool.data.state.name.clone(),
                                 arguments: tool.data.arguments.clone(),
@@ -562,14 +574,14 @@ impl SessionController {
                     if tool.data.state.state == ToolCallState::Finished {
                         return;
                     }
+                    tool.started_at.get_or_insert_with(Instant::now);
                     tool.data.state.state = ToolCallState::Running;
                     tool.data.state.runner_revision = revision;
+                    started_record =
+                        Some(diagnostics::tool_started(&tool_source, &tool.data.state));
                     self.access.observation.publish(ObservationEvent::State(
                         StateEvent::Toolcall {
-                            source: ToolCallIdentity {
-                                turn: source,
-                                tool_call_id: id,
-                            },
+                            source: tool_source,
                             data: tool.data.state.clone(),
                         },
                     ));
@@ -602,13 +614,16 @@ impl SessionController {
             // public finished. A progress event never settles the invocation.
             ToolBatchEvent::Finished { .. } => {}
         }
+        drop(state);
+        diagnostic::emit(started_record);
     }
     pub(super) fn observe_finished(
         &self,
         state: &mut SessionState,
         info: &TurnInfo,
         deadline_expired: bool,
-    ) {
+    ) -> Vec<Record> {
+        let mut records = Vec::new();
         // Finished is a new state transition, not another view of Finalizing.
         state.runner_revision = state
             .runner_revision
@@ -630,12 +645,24 @@ impl SessionController {
                 .filter(|record| !record.resolved)
             {
                 record.resolved = true;
+                let tool_source = ToolCallIdentity {
+                    turn: self.turn_identity(info),
+                    tool_call_id: record.data.tool_call_id.clone(),
+                };
+                let duration_ms = u64::try_from(record.started_at.elapsed().as_millis()).ok();
+                records.push(diagnostics::interaction_resolved(
+                    &tool_source,
+                    &record.data.interaction_id,
+                    &record.data.name,
+                    diagnostics::interaction_kind_name(&record.data.request),
+                    resolution,
+                    None,
+                    duration_ms,
+                    None,
+                ));
                 self.access.observation.publish(ObservationEvent::Activity(
                     ActivityEvent::InteractionResolved {
-                        source: ToolCallIdentity {
-                            turn: self.turn_identity(info),
-                            tool_call_id: record.data.tool_call_id.clone(),
-                        },
+                        source: tool_source,
                         interaction_id: record.data.interaction_id.clone(),
                         data: InteractionResolvedData { resolution },
                     },
@@ -670,6 +697,7 @@ impl SessionController {
                 source,
                 data,
             }));
+        records
     }
     pub(crate) fn observation_baseline(
         &self,

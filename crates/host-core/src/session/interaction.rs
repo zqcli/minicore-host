@@ -35,6 +35,7 @@ pub(super) struct PendingAnswer {
     request: minicore_host_runtime::interaction::PendingInteraction,
     reply: tokio::sync::oneshot::Sender<minicore_host_runtime::interaction::InteractionAnswer>,
     pub(super) data: crate::PendingInteractionData,
+    started_at: Instant,
 }
 pub(super) struct SessionToolHost {
     pub(super) session: Arc<SessionController>,
@@ -81,11 +82,18 @@ impl minicore_host_runtime::tools::ToolBatchHost for SessionToolHost {
             .or_default()
             .interaction(&pending);
         let data = record.data.clone();
+        let started_at = record.started_at;
+        let tool_source = ToolCallIdentity {
+            turn: source,
+            tool_call_id: data.tool_call_id.clone(),
+        };
+        let requested_record = diagnostics::interaction_requested(&tool_source, &data);
         let active = state.active.as_mut().expect("checked Turn");
         active.pending_interaction = Some(PendingAnswer {
             request: pending,
             reply,
             data: data.clone(),
+            started_at,
         });
         active.info.phase = Some(TurnPhase::WaitingForInput);
         self.session
@@ -93,15 +101,14 @@ impl minicore_host_runtime::tools::ToolBatchHost for SessionToolHost {
             .observation
             .publish(ObservationEvent::Activity(
                 ActivityEvent::InteractionRequested {
-                    source: ToolCallIdentity {
-                        turn: source,
-                        tool_call_id: data.tool_call_id,
-                    },
+                    source: tool_source,
                     interaction_id: data.interaction_id,
                     data: data.request,
                 },
             ));
         self.session.publish(&mut state);
+        drop(state);
+        requested_record.emit();
         Ok(())
     }
     fn finish_interaction(&self, id: minicore_host_runtime::InteractionId) {
@@ -133,7 +140,7 @@ impl SessionController {
         caller: &CallerContext,
         request: InteractionAnswerRequest<InteractionAnswerData>,
     ) -> Result<InteractionAnswerReceipt, Fault> {
-        self.access.accept(caller, || {
+        let (receipt, resolved_record) = self.access.accept(caller, || {
             let mut state = self.state.lock().expect("Session mutex poisoned");
             Self::available(&state)?;
             let active = state
@@ -165,6 +172,15 @@ impl SessionController {
                 .as_ref()
                 .filter(|pending| pending.data.interaction_id == request.interaction_id)
                 .ok_or_else(not_pending)?;
+            let decision = match &request.answer {
+                InteractionAnswerData::Approval {
+                    decision: ApprovalAnswer::AllowOnce,
+                } => Some("allow_once"),
+                InteractionAnswerData::Approval {
+                    decision: ApprovalAnswer::Deny,
+                } => Some("deny"),
+                InteractionAnswerData::ToolInput { .. } => Some("submitted"),
+            };
             let answer = request.answer.into_runtime();
             pending.request.validate_answer(&answer).map_err(|_| {
                 Fault::new(
@@ -181,6 +197,9 @@ impl SessionController {
                 .pending_interaction
                 .take()
                 .expect("checked slot");
+            let duration_ms = u64::try_from(pending.started_at.elapsed().as_millis()).ok();
+            let kind = diagnostics::interaction_kind_name(&pending.data.request);
+            let tool_name = pending.data.name.clone();
             pending.reply.send(answer).map_err(|_| not_pending())?;
             let record = state
                 .output
@@ -188,12 +207,23 @@ impl SessionController {
                 .and_then(|output| output.interactions.get_mut(&pending.request.interaction_id))
                 .expect("display record created with pending slot");
             record.resolved = true;
+            let tool_source = ToolCallIdentity {
+                turn: source.clone(),
+                tool_call_id: record.data.tool_call_id.clone(),
+            };
+            let resolved_record = diagnostics::interaction_resolved(
+                &tool_source,
+                &request.interaction_id,
+                &tool_name,
+                kind,
+                InteractionResolution::Answered,
+                decision,
+                duration_ms,
+                Some(&request.operation_id),
+            );
             self.access.observation.publish(ObservationEvent::Activity(
                 ActivityEvent::InteractionResolved {
-                    source: ToolCallIdentity {
-                        turn: source.clone(),
-                        tool_call_id: record.data.tool_call_id.clone(),
-                    },
+                    source: tool_source,
                     interaction_id: request.interaction_id.clone(),
                     data: InteractionResolvedData {
                         resolution: InteractionResolution::Answered,
@@ -216,8 +246,10 @@ impl SessionController {
             };
             Self::retain_control(&mut state, Receipt::InteractionAnswer(receipt.clone()));
             self.publish(&mut state);
-            Ok(receipt)
-        })
+            Ok((receipt, resolved_record))
+        })?;
+        resolved_record.emit();
+        Ok(receipt)
     }
 }
 fn not_pending() -> Fault {

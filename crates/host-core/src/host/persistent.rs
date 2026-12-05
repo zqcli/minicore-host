@@ -144,6 +144,7 @@ impl Host {
         owner
             .lifecycle_record("host.started", "running", StorageMode::Persistent, None)
             .emit();
+        owner.host_ready_record(StorageMode::Persistent).emit();
         Ok(owner)
     }
     pub(super) async fn load_persistent_agents_owned(
@@ -181,15 +182,21 @@ impl Host {
                     .await
                 }
             };
-            let mut state = self.state.lock().expect("Host mutex poisoned");
-            match result {
-                Ok(agent) => {
-                    state.agents.insert(id, agent);
+            let failed_record = {
+                let mut state = self.state.lock().expect("Host mutex poisoned");
+                match result {
+                    Ok(agent) => {
+                        state.agents.insert(id, agent);
+                        None
+                    }
+                    Err(fault) => {
+                        let record = self.recovery_item_failed_record(&id, &fault);
+                        state.load_failures.insert(id, fault);
+                        Some(record)
+                    }
                 }
-                Err(fault) => {
-                    state.load_failures.insert(id, fault);
-                }
-            }
+            };
+            crate::diagnostics::emit(failed_record);
         }
         Ok(())
     }

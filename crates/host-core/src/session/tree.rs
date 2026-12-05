@@ -236,7 +236,16 @@ impl SessionController {
                 SessionTreeSelectionData { selected, draft },
             )
         };
+        let edit_prompt = request.edit_prompt;
+        let position = record.position;
         self.persist_registered(binding, vec![record]).await?;
+        diagnostics::session_branch_selected(
+            &self.identity(),
+            result.selected.as_ref(),
+            edit_prompt,
+            position,
+        )
+        .emit();
         Ok(result)
     }
     pub(crate) async fn export_for_fork(

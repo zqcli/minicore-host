@@ -122,6 +122,8 @@ impl SessionController {
                         "configuration revision exhausted",
                     )
                 })?;
+                let from_model = state.info.config.model.as_str().to_owned();
+                let to_model = fallback.model.as_str().to_owned();
                 let mut config = state.info.config.clone();
                 config.model = fallback.model.clone();
                 config.reasoning = next_reasoning;
@@ -132,7 +134,13 @@ impl SessionController {
                     candidate.data.config_revision = next_revision;
                     let (sender, receiver) = oneshot::channel();
                     self.spawn_record_save(&mut state, candidate, sender, None);
-                    receiver
+                    (
+                        receiver,
+                        from_model,
+                        to_model,
+                        next_reasoning,
+                        next_revision,
+                    )
                 } else {
                     state.info.config = config;
                     state.info.config_revision = next_revision;
@@ -142,15 +150,33 @@ impl SessionController {
                         state.block_reason = None;
                     }
                     self.publish(&mut state);
+                    let migrated = diagnostics::session_model_migrated(
+                        &self.identity(),
+                        &from_model,
+                        &to_model,
+                        next_reasoning,
+                        next_revision,
+                    );
+                    drop(state);
+                    migrated.emit();
                     return Ok(());
                 }
             };
+        let (saved, from_model, to_model, next_reasoning, next_revision) = saved;
         saved.await.map_err(|_| {
             Fault::new(
                 FaultKind::SessionInternalUnexpected,
                 "metadata owner ended without a result",
             )
         })??;
+        diagnostics::session_model_migrated(
+            &self.identity(),
+            &from_model,
+            &to_model,
+            next_reasoning,
+            next_revision,
+        )
+        .emit();
         Ok(())
     }
     fn record(&self, state: &SessionState) -> SessionRecord {
@@ -272,8 +298,12 @@ impl SessionController {
                     "metadata completion does not match its original candidate and baseline",
                 ));
             }
-            let (updated, record) = match result {
+            let (updated, records) = match result {
                 Ok(_) => {
+                    let config_changed =
+                        candidate.data.config_revision != expected_baseline.data.config_revision;
+                    let title_changed = candidate.data.title != expected_baseline.data.title;
+                    let closing = candidate.data.closed.is_some();
                     state.record_base = Some(candidate.clone());
                     state.info.last_activity_at = state
                         .info
@@ -282,12 +312,12 @@ impl SessionController {
                     state.info.title = candidate.data.title;
                     state.info.config = candidate.data.effective_config;
                     state.info.config_revision = candidate.data.config_revision;
-                    if candidate.data.closed.is_some() {
+                    if closing {
                         state.lifecycle = SessionLifecycle::Closed;
                         state.residency = Residency::Unloaded;
                         state.load_id = None;
                     }
-                    if candidate.data.config_revision != expected_baseline.data.config_revision
+                    if config_changed
                         && state.block_reason.as_ref().is_some_and(|fault| {
                             matches!(
                                 fault.kind(),
@@ -308,7 +338,18 @@ impl SessionController {
                     self.checkpoint_activity_locked(&mut state);
                     self.finish_save_resume(&mut state);
                     self.publish(&mut state);
-                    (Ok(state.info.clone()), self.closed_record(&state, previous))
+                    let mut records = Vec::new();
+                    if config_changed && !closing {
+                        records.push(diagnostics::session_updated(
+                            &self.identity(),
+                            operation.as_ref(),
+                            state.info.mode,
+                            &state.info,
+                            title_changed,
+                        ));
+                    }
+                    records.extend(self.closed_record(&state, previous));
+                    (Ok(state.info.clone()), records)
                 }
                 Err(fault) => {
                     let work = state.record_work.as_mut().expect("original save retained");
@@ -324,7 +365,7 @@ impl SessionController {
                         &fault,
                         state.controller_revision,
                     );
-                    (Err(fault), Some(record))
+                    (Err(fault), vec![record])
                 }
             };
             let scheduling = self.scheduling_record(
@@ -333,7 +374,7 @@ impl SessionController {
                 "metadata_save_finished",
                 operation.as_ref(),
             );
-            (updated, record, scheduling)
+            (updated, records, scheduling)
         };
         diagnostic::emit(record);
         diagnostic::emit(scheduling);
@@ -439,7 +480,7 @@ impl SessionController {
             self.ensure_executor()?;
         }
         let (sender, receiver) = oneshot::channel();
-        let result = self.access.accept_execution(caller, || {
+        let (result, updated_record) = self.access.accept_execution(caller, || {
             let mut state = self.state.lock().expect("Session mutex poisoned");
             Self::open(&state)?;
             if state.info.config_revision != expected {
@@ -460,7 +501,9 @@ impl SessionController {
                     "configuration revision exhausted",
                 )
             })?;
+            let mut updated_record = None;
             if state.info.mode == StorageMode::Memory {
+                let title_changed = state.info.title != title;
                 state.info.config = config;
                 state.info.title = title;
                 state.info.config_revision = revision;
@@ -477,6 +520,13 @@ impl SessionController {
                     state.block_reason = None;
                 }
                 self.publish(&mut state);
+                updated_record = Some(diagnostics::session_updated(
+                    &self.identity(),
+                    operation.as_ref(),
+                    state.info.mode,
+                    &state.info,
+                    title_changed,
+                ));
                 let _ = sender.send(Ok(state.info.clone()));
             } else {
                 let mut record = self.record(&state);
@@ -485,8 +535,9 @@ impl SessionController {
                 record.data.config_revision = revision;
                 self.spawn_record_save(&mut state, record, sender, operation);
             }
-            Ok(accepted(&mut state))
+            Ok((accepted(&mut state), updated_record))
         })?;
+        diagnostic::emit(updated_record);
         self.wake();
         Ok((result, receiver))
     }

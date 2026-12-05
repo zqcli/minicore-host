@@ -111,6 +111,11 @@ pub(crate) async fn serve_frames(
                                 .and_then(|value| serde_json::from_value(value).ok());
                             (id, protocol_error(-32600, "Invalid Request"))
                         };
+                        let context = connection
+                            .as_ref()
+                            .map(|handle| diagnostics::server_context(handle.initial_info()))
+                            .unwrap_or_default();
+                        diagnostics::frame_rejected(context, error.code, connection.is_some());
                         queue_error(&outgoing, id, error)?;
                         continue;
                     }

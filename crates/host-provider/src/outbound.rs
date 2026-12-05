@@ -81,6 +81,7 @@ impl fmt::Debug for OutboundConfig {
 #[derive(Clone)]
 pub struct OutboundTransport {
     inner: Arc<OutboundInner>,
+    name: Option<Arc<str>>,
 }
 
 struct OutboundInner {
@@ -130,7 +131,18 @@ pub(crate) enum WsDialError {
 impl OutboundTransport {
     /// Build the default direct outbound profile using OS system roots + webpki roots.
     pub fn direct() -> Result<Self, ProviderConfigError> {
-        Self::new(OutboundConfig::default())
+        Ok(Self::new(OutboundConfig::default())?.with_name("direct"))
+    }
+
+    /// Attach the configured profile name (e.g. `"direct"` or `"corp"`) for
+    /// non-secret transport diagnostics.
+    pub fn with_name(mut self, name: impl Into<Arc<str>>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    pub(crate) fn name(&self) -> Option<&str> {
+        self.name.as_deref()
     }
 
     /// Validate proxy URL, `no_proxy` rules, and CA PEM certificates, and
@@ -185,6 +197,7 @@ impl OutboundTransport {
                 ws_proxy,
                 no_proxy,
             }),
+            name: None,
         })
     }
 

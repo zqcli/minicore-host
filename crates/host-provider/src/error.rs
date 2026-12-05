@@ -92,6 +92,10 @@ impl ResponseContext {
             .and_then(|value| self.text(value))
     }
 
+    pub(crate) fn request_id(&self) -> Option<&str> {
+        self.request_id.as_deref()
+    }
+
     pub(crate) fn record_request_id(&mut self, value: Option<&str>) {
         if self.request_id.is_none() {
             self.request_id = value.and_then(|value| self.text(value));

@@ -90,7 +90,11 @@ impl AgentOwner {
                 }
                 match child.reclaim_released_memory_owned() {
                     Ok(()) => self.remove_retired_session_owned(&child, Some(&operation)),
-                    Err(fault) => child.set_close_fault(fault),
+                    Err(fault) => {
+                        self.session_close_failed_record(id, Some(&operation), &fault)
+                            .emit();
+                        child.set_close_fault(fault);
+                    }
                 }
             }
             self.state
@@ -108,13 +112,23 @@ impl AgentOwner {
         let mut state = self.state.lock().expect("Agent mutex poisoned");
         let task = runtime.expect("persistent close runtime").spawn(
             async move {
+                let mut already_logged = false;
                 let result = async {
                     if persistent {
-                        owner.clear_default_before_close(&id, &operation).await?;
+                        if let Err(fault) = owner.clear_default_before_close(&id, &operation).await
+                        {
+                            already_logged = true;
+                            return Err(fault);
+                        }
                     } else {
                         owner.clear_default_if(&id);
                     }
-                    child.finish_close_owned(Some(&operation)).await?;
+                    if let Err(fault) = child.finish_close_owned(Some(&operation)).await {
+                        if persistent && fault.kind() == Some(FaultKind::HostStorageUnavailable) {
+                            already_logged = true;
+                        }
+                        return Err(fault);
+                    }
                     child.join_close_owned().await?;
                     if child.storage_mode() == StorageMode::Memory {
                         owner
@@ -130,6 +144,11 @@ impl AgentOwner {
                     state.close_running.remove(&id);
                 }
                 if let Err(fault) = result {
+                    if !already_logged {
+                        owner
+                            .session_close_failed_record(&id, Some(&operation), &fault)
+                            .emit();
+                    }
                     child.set_close_fault(fault);
                 }
                 owner.changed.notify_waiters();

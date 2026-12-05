@@ -38,7 +38,7 @@ use std::{
     fmt,
     fs::{File, OpenOptions},
     io,
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 use tracing::{Dispatch, Level};
 use tracing_subscriber::prelude::*;
@@ -159,4 +159,71 @@ fn prepare_writer<W: io::Write + Send + 'static>(
         Dispatch::new(tracing_subscriber::registry().with(layer)),
         guard,
     ))
+}
+
+/// Validate that a file diagnostic output path does not target Host business
+/// storage (`host.json`, `agents/`, `sessions/`, or `usage/` under `data_root`).
+///
+/// The returned error is a static summary that never includes configured paths.
+pub fn validate_file_output(data_root: &Path, path: &Path) -> Result<(), &'static str> {
+    let root = std::fs::canonicalize(data_root).map_err(|_| "cannot resolve Host data root")?;
+    let resolved = match std::fs::symlink_metadata(path) {
+        Ok(_) => std::fs::canonicalize(path).map_err(|_| "cannot resolve diagnostic output")?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let parent = path
+                .parent()
+                .ok_or("cannot resolve diagnostic output parent")?;
+            let name = path
+                .file_name()
+                .ok_or("cannot resolve diagnostic output file")?;
+            std::fs::canonicalize(parent)
+                .map_err(|_| "cannot resolve diagnostic output parent")?
+                .join(name)
+        }
+        Err(_) => return Err("cannot inspect diagnostic output"),
+    };
+    // HostStore owns host.json, agents, sessions, and usage indexes. A separate
+    // log file remains valid; diagnostics must never append to business records.
+    if resolved == root.join("host.json")
+        || resolved.starts_with(root.join("agents"))
+        || resolved.starts_with(root.join("sessions"))
+        || resolved.starts_with(root.join("usage"))
+    {
+        return Err("diagnostic output conflicts with Host business storage");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod output_validation_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_business_storage_including_usage_and_allows_separate_log_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::create_dir_all(root.join("agents")).unwrap();
+        std::fs::create_dir_all(root.join("sessions").join("s")).unwrap();
+        std::fs::create_dir_all(root.join("usage")).unwrap();
+        std::fs::create_dir_all(root.join("logs")).unwrap();
+        for forbidden in [
+            root.join("host.json"),
+            root.join("agents/a.json"),
+            root.join("sessions/s/history.jsonl"),
+            root.join("usage/index.json"),
+            root.join("usage/ephemeral.jsonl"),
+        ] {
+            assert_eq!(
+                validate_file_output(root, &forbidden),
+                Err("diagnostic output conflicts with Host business storage"),
+                "expected conflict for {forbidden:?}"
+            );
+        }
+        for allowed in [root.join("diagnostics.jsonl"), root.join("logs/host.log")] {
+            assert!(
+                validate_file_output(root, &allowed).is_ok(),
+                "expected allowed path for {allowed:?}"
+            );
+        }
+    }
 }

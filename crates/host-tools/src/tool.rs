@@ -78,7 +78,7 @@ impl AgentTool {
                 .map_err(Into::into),
             AgentAction::Send(request) => self.send(request, origin, context).await,
             AgentAction::Inspect(request) => self.inspect(request).await,
-            AgentAction::Wait(request) => self.wait(request, context).await,
+            AgentAction::Wait(request) => self.wait(request, &origin, context).await,
             AgentAction::Update(UpdateAction::Agent { target, changes }) => {
                 let snapshot = self.port.agent_snapshot(&target)?;
                 Ok(self
@@ -712,7 +712,12 @@ impl AgentTool {
             ..explicit
         })
     }
-    async fn wait(&self, request: WaitAction, context: ToolContext) -> Result<Value, ToolFailure> {
+    async fn wait(
+        &self,
+        request: WaitAction,
+        origin: &ToolCallRef,
+        context: ToolContext,
+    ) -> Result<Value, ToolFailure> {
         const DEFAULT_WAIT_TIMEOUT_MS: u64 = 60_000;
         let timeout_ms = request.timeout_ms.unwrap_or(DEFAULT_WAIT_TIMEOUT_MS);
         let business_deadline = Instant::now()
@@ -731,48 +736,85 @@ impl AgentTool {
         self.scopes
             .validate_wait_targets(&caller, resolved_targets.as_deref(), request.mode)?;
         let watch_children = resolved_targets.is_some() || request.mode == WaitMode::All;
-        if !watch_children {
+        let mode_str = match request.mode {
+            WaitMode::Any => "any",
+            WaitMode::All => "all",
+        };
+        let targets_count = resolved_targets.as_ref().map_or(0, Vec::len);
+        let started = Instant::now();
+        crate::diagnostics::delegation_wait_started(
+            self.port.source(),
+            origin,
+            mode_str,
+            targets_count,
+            watch_children,
+            timeout_ms,
+        );
+        let (wake_reason, outcome) = if !watch_children {
             tokio::select! {
                 biased;
-                _ = context.cancellation.cancelled() => Err(ToolFailure::Cancelled),
+                _ = context.cancellation.cancelled() => ("cancelled", Err(ToolFailure::Cancelled)),
                 _ = tokio::time::sleep_until(deadline.into()) => {
-                    if business_deadline <= context.deadline { Ok(json!({"status":"timed_out"})) }
-                    else { Err(ToolFailure::TimedOut) }
+                    if business_deadline <= context.deadline {
+                        ("timed_out", Ok(json!({"status":"timed_out"})))
+                    } else {
+                        ("deadline_exceeded", Err(ToolFailure::TimedOut))
+                    }
                 },
-                result = self.port.wait_input() => { result?; Ok(json!({"status":"input_available"})) }
+                result = self.port.wait_input() => match result {
+                    Ok(()) => ("input_available", Ok(json!({"status":"input_available"}))),
+                    Err(fault) => ("input_error", Err(fault.into())),
+                },
             }
         } else {
             let targets = resolved_targets.as_deref();
             let mode = request.mode;
             tokio::select! {
                 biased;
-                _ = context.cancellation.cancelled() => Err(ToolFailure::Cancelled),
+                _ = context.cancellation.cancelled() => ("cancelled", Err(ToolFailure::Cancelled)),
                 // User steer input ALWAYS wakes wait immediately, even in WaitMode::All.
-                result = self.port.wait_input() => {
-                    result?;
-                    Ok(json!({
-                        "status": "input_available",
-                        "children": self.scopes.children_summary(&caller, self.port.as_ref()),
-                    }))
-                }
-                status = self.scopes.wait_children(&caller, targets, mode) => {
+                result = self.port.wait_input() => match result {
+                    Ok(()) => (
+                        "input_available",
+                        Ok(json!({
+                            "status": "input_available",
+                            "children": self.scopes.children_summary(&caller, self.port.as_ref()),
+                        })),
+                    ),
+                    Err(fault) => ("input_error", Err(fault.into())),
+                },
+                status = self.scopes.wait_children(&caller, targets, mode) => (
+                    status,
                     Ok(json!({
                         "status": status,
                         "children": self.scopes.children_summary(&caller, self.port.as_ref()),
-                    }))
-                }
+                    })),
+                ),
                 _ = tokio::time::sleep_until(deadline.into()) => {
                     if business_deadline <= context.deadline {
-                        Ok(json!({
-                            "status": "timed_out",
-                            "children": self.scopes.children_summary(&caller, self.port.as_ref()),
-                        }))
+                        (
+                            "timed_out",
+                            Ok(json!({
+                                "status": "timed_out",
+                                "children": self.scopes.children_summary(&caller, self.port.as_ref()),
+                            })),
+                        )
                     } else {
-                        Err(ToolFailure::TimedOut)
+                        ("deadline_exceeded", Err(ToolFailure::TimedOut))
                     }
                 }
             }
-        }
+        };
+        crate::diagnostics::delegation_wait_finished(
+            self.port.source(),
+            origin,
+            mode_str,
+            targets_count,
+            watch_children,
+            wake_reason,
+            u64::try_from(started.elapsed().as_millis()).ok(),
+        );
+        outcome
     }
 }
 impl Tool for AgentTool {
