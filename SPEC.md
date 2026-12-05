@@ -1,5 +1,5 @@
 > - **Purpose**: Normative backend, object-ownership, execution, and protocol specification (single source of truth for Host semantics).
-> - **Baseline**: `0.15.8` (design `v4.11.22`) · **Updated**: `2026-12-04`
+> - **Baseline**: `0.15.9` (design `v4.11.22`) · **Updated**: `2026-12-05`
 > - **Update when**: Changing any protocol schema, ownership boundary, Turn/delegation/tree rule, persistence semantics, or acceptance invariant. Keep operational config details in `docs/guide.md`.
 
 **设计基线：v4.11.22｜2026-12-03。** Host 管理自身与直属对象，其他 Host 的连接与调用归工具。对象按直接归属标识，会话内操作复用已有 Session 调用上下文；普通消息正文仅为 text。异步委派采用 DSH 模式：启动工具返回受理事实后结束，子 Session 独立执行，最终结果作为新消息通知原直接父方。主会话与委派子会话遵循统一的权威运行生命周期状态 `SessionStatus`（`idle`／`running`／`waiting_input`／`paused`／`compacting`／`blocked`／`closing`／`closed`）与正交的 `last_outcome`（`completed`／`failed`／`cancelled`）：每轮 Turn 结束后会话回到 `idle` 并保留完整上下文，随时可接受后续消息；仅显式关闭（`closed`）或内存 LRU 回收（`released`）后不可再投递。SessionController 通过可复用的 `InputLanes` 抽象分别持有独立的 User 队列（`next_step` / `next_turn`）与 Agent 队列（`agent_next_step` / `agent_next_turn`），由既有任务唯一驱动完整 Turn，并保持人工优先消费顺序；同 workspace 的内部 Runtime 提供模型调用和工具执行原语。`MessageSource::Agent` 由 Host 权威补齐 `member`、`agent_name`、`role`、`relation` 与 `message_kind`，Agent 来源的 `Input context` 额外附带 `mode` 与 `received_at`。`AgentSummary` 与 `SessionSummary` 暴露 `role`、`status`、`last_outcome` 与双通道排队计数。模型响应结束、Turn 结束和子执行结束分别表达。核心流程保留明确的状态、交接与竞争边界；辅助接口首版提供实际对接所需的基本功能。回执、事件、状态、读取、持久记录、执行交接、配置、错误与交互共用已有身份和类型定义，各自表达对应事实。
@@ -151,7 +151,7 @@ Role 不承载模型、工具、工作目录、Host 地址、运行历史或权�
 
 普通请求实际选择内置 agent 工具时，在上述指令和 Workspace 之后、历史之前加入当前执行与协作上下文：顶层非委派会话包含 `host_id`、`agent_id`、`session_id`、`available_models` 与 `available_agents`（以 `agent` 为唯一模板选择器，文件声明 Agent 为 `key`、动态 Agent 为 `agent_id`，不按 UI 显示名匹配）；普通委派子会话（`allow_delegation:false`）不注入 `available_models` / `available_agents`，仅注入 `delegation`（`self`、`parent`、`allow_delegation`）与精简子代理协作/终态交接协议；获授直属派发权限的子会话（`allow_delegation:true`）还包含 `available_models` / `available_agents`。协作上下文在当前 Turn 首次准备模型请求时生成，同一 Turn 的后续 Step 原样复用；实时成员和状态由 `agent inspect`（`target.kind=team`）按需获取。这些均是后端生成的只读定位事实，不写入历史，不创建新的授权层；未选择内置 agent 的请求和仅做摘要的压缩请求不添加此块。
 
-mode 只规定数据是否持久化，不等同于“Turn 结束即销毁”。SessionRecord.parent 仅保留创建来源或历史关联，不承担恢复执行的作用。活动委派关联由工具适配层的根协作范围持有，包含原直接父 Session、实际子执行、任务消息和发起调用的引用；启动 ToolCall 返回后该关联可以继续存在，重启不从 parent 或历史重建它。
+mode 只规定数据是否持久化，不等同于“Turn 结束即销毁”。SessionRecord.parent 和 delegation_root 在首条委派消息实际受理时记录历史关联，供用量等历史查询使用；不改变 Session 归属，不承担恢复执行的作用。活动委派关联由工具适配层的根协作范围持有，包含原直接父 Session、实际子执行、任务消息和发起调用的引用；启动 ToolCall 返回后该关联可以继续存在，重启不从 parent 或历史重建它。
 
 当前 Turn、队列、暂停、取消令牌和连接句柄属于运行状态，不放入可复制的 AgentConfig。日志输出、目录、级别和轮转属于应用运行配置；访问密钥属于 Host 私有接入配置，均不进入 Agent／Session 默认值。
 
@@ -1259,7 +1259,7 @@ update.changes 至少包含一个允许修改的业务字段或元数据。省�
 
 显式指定 resource 的 create 不带 text 时只创建空对象。普通 send 只承诺消息投递；向本次已有委派追加输入时保留原直接父方、范围和通知责任，delegate:false 不撤销已有关系。对已结算但仍打开的成员，普通 `send(member)` 若来自原直接父方，则沿用同一 Session 续接新任务并向该父方交接结果；队友发送则仅为普通消息，不新建委派、不改父方、不自动交接。已进入另一协作范围的 Session 不可按旧成员回执投递。要把普通或空 Session 首次纳入本次委派，明确使用 delegate:true，且 target 必须是 kind=session 的实际 Session，不能使用 agent_default 猜测接收方。
 
-delegate:true 首次纳入 Session 时先核对委派权限，由工具完成范围登记与必要结果接收，再调用标准 message.send；准备失败不得先投递任务。与本次已有委派一致时沿原关系追加，不重复建立通知责任；已有其他父方或范围关系时不得覆盖。此标记不改变 SessionRecord.parent 的创建来源含义，也不改变对象所有者。
+delegate:true 首次纳入 Session 时先核对委派权限，由工具完成范围登记与必要结果接收，再调用标准 message.send；准备失败不得先投递任务。与本次已有委派一致时沿原关系追加，不重复建立通知责任；已有其他父方或范围关系时不得覆盖。只有首条委派消息实际受理且历史归属尚未记录，才将原直接父方及协作根写入现有会话元数据；失败、拒绝和后续委派不覆盖已记录归属。此标记不改变对象所有者，也不恢复重启前的活动委派。
 
 复用已有 Session 按本次任务消息和实际执行范围交接结果，旧输出、旧 final 或其他任务结束不能冒充本次完成。多个输入共同影响输出时保留真实共同范围，不承诺每条消息独占一份最终结果；不新增必须 idle 才能委派的通用限制。普通复用会话的存储与关闭策略保持原约定，不因 delegate:true 变成临时对象。
 
@@ -1556,7 +1556,7 @@ turn.cancel 先核对指定执行，仅成功认领取消时才执行附带的�
 | network.list | Q | 查询内置 `direct` 与用户已配置的命名出口网络配置及当前可用性（脱敏，不含凭据或宿主机绝对路径） |
 | network.select | C | 切换运行时提供商出口网络覆盖（指定单个提供商或省略 `provider` 批量覆盖全部提供商，传 `null` 恢复配置默认），不写入 Session 配置 |
 | tool.list | Q | 查询现有已注册工具，必要时按 Agent／Session 的配置查看启用集合 |
-| usage.query | Q | 查询跨会话及按根会话/单会话（`root_session`/`session`）筛选的 Token、消息、按工具统计、速率、模型、Key 环境变量配置与按天/按小时活跃用量统计（schema v2 增量索引 + 临时内存子任务账本，绝不暴露密钥明文） |
+| usage.query | Q | 查询跨会话及按根会话/单会话（`root_session`/`session`）筛选的 Token、消息、按工具统计、速率、模型、Key 环境变量配置与按天/按小时活跃用量统计（可重建增量索引 + 已回收 memory 会话用量账本；不保存标题、成员名或用户文本，只记录实际绑定的非敏感凭证来源） |
 | session.history.read | Q | 按范围读取活动或已保存历史 |
 | session.tree.get | Q | 查询会话的已结束回合树和当前选中的节点 |
 | session.tree.select | C | 切换当前会话的后续上下文路线，不删除或重跑旧回合 |

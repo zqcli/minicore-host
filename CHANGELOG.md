@@ -1,10 +1,17 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.15.8` · **Updated**: `2026-12-04`
+> - **Baseline**: `0.15.9` · **Updated**: `2026-12-05`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
+
+## 0.15.9 — 2026-12-05
+
+- Retain final memory Session usage on normal close and restart without including titles, member labels or conversation text in new ledger rows.
+- Rebuild the usage index from confirmed history and avoid recounting overlapping query results. A final retention write failure does not disable healthy usage queries.
+- Count reported ordinary, partial and compaction usage; distinguish known subtotals from complete totals and use the actual bound provider.
+- Associate a Session with its historical delegation only when it first accepts a delegated input.
 
 ## 0.15.8 — 2026-12-04
 

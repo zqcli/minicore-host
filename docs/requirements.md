@@ -1,7 +1,7 @@
 # Backend Requirements & Bug Tracker
 
 > - **Purpose**: Active feature roadmap and verified backend bugs owned by `minicore-host` (keep items version-free).
-> - **Baseline**: `0.15.8` · **Updated**: `2026-12-04`
+> - **Baseline**: `0.15.9` · **Updated**: `2026-12-05`
 > - **Update when**: Adding a new Host requirement or verified bug, moving status (`[ ]` / `[-]` / `[x]`), or closing completed work.
 > - **Cross-repo**: Terminal frontend → `../minicore-tui/docs/requirements.md` · Web frontend → `../minicore-web/AGENTS.md`
 > - **Status legend**: `[ ]` Planned · `[-]` In progress · `[x]` Completed
@@ -12,10 +12,10 @@
 
 ### Usage Accounting
 
-- [ ] **`H15` [P2] Isolate retained usage write failures from unrelated queries**
+- [x] **`H15` [P2] Isolate retained usage write failures from unrelated queries**
   - **Location**: `crates/host-core/src/host/usage.rs`, `crates/host-core/src/usage.rs`
   - **Problem**: A failed write while retaining a memory Session's usage can cause every later usage query on that Host to fail, including exact queries for unaffected Sessions.
-  - **Plan**: Keep unaffected queries usable, preserve confirmed retained entries, and define how failed appends and missing rows are reported before changing retry behavior. Do not infer a zero from a missing record.
+  - **Plan**: Normal retirement writes a frozen usage snapshot up to three times. A final failure logs the Host fault without blocking unrelated queries or claiming retained usage; ledger read faults still surface.
 
 ### Provider & Tool Observability
 
