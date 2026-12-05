@@ -38,4 +38,5 @@ mod terminal_claims;
 
 mod turn_driver;
 
+mod perf_baselines;
 mod tree;

@@ -725,16 +725,12 @@ impl AgentTool {
             .ok_or(ToolFailure::Invalid)?;
         let deadline = business_deadline.min(context.deadline);
         let caller = self.port.source().session.clone();
-        let resolved_targets = match (request.members.as_deref(), request.targets) {
-            (Some(members), None) => Some(self.scopes.resolve_wait_members(&caller, members)?),
-            (None, Some(targets)) => Some(targets),
-            (None, None) => None,
-            (Some(_), Some(_)) => {
-                return Err(invalid("specify either members or targets on wait, not both").into());
-            }
-        };
-        self.scopes
-            .validate_wait_targets(&caller, resolved_targets.as_deref(), request.mode)?;
+        let resolved_targets = self.scopes.resolve_wait(
+            &caller,
+            request.members.as_deref(),
+            request.targets.as_deref(),
+            request.mode,
+        )?;
         let watch_children = resolved_targets.is_some() || request.mode == WaitMode::All;
         let mode_str = match request.mode {
             WaitMode::Any => "any",

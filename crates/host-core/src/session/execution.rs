@@ -314,22 +314,9 @@ impl SessionController {
                 (batch, records, context)
             };
             diagnostic::emit(records);
-            let outcome = self
-                .run_turn(turn_id, batch, resources, compaction_prompts)
+            self.run_turn(turn_id, batch, resources, compaction_prompts)
                 .instrument(context.span())
                 .await;
-            if outcome == TurnOutcome::Failed {
-                let mut state = self.state.lock().expect("Session mutex poisoned");
-                let previous = state.lifecycle;
-                Self::finish_memory_close(&mut state);
-                state.driver_running = false;
-                self.publish(&mut state);
-                let closed = self.closed_record(&state, previous);
-                drop(state);
-                diagnostic::emit(closed);
-                self.handoff_delegation_owned();
-                return;
-            }
         }
     }
     pub(super) fn preparation_failed(&self, fault: Fault) {
@@ -375,7 +362,7 @@ impl SessionController {
         batch: Vec<QueuedInput>,
         resources: BoundResources,
         compaction_prompts: minicore_host_compaction::CompactionPrompts,
-    ) -> TurnOutcome {
+    ) {
         let records = {
             let mut state = self.state.lock().expect("Session mutex poisoned");
             let records = self.accept_bound_inputs(&mut state, batch);
@@ -403,7 +390,6 @@ impl SessionController {
             )
         });
         self.finish_turn(&turn_id, outcome, fault).await;
-        outcome
     }
 
     async fn run_steps(

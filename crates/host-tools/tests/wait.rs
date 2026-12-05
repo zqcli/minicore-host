@@ -138,3 +138,102 @@ async fn lead_waits_for_named_peers_without_waiting_for_itself() {
     assert_eq!(settled["children"]["running_count"], 0);
     assert_eq!(settled["children"]["idle_count"], 3);
 }
+
+#[tokio::test]
+async fn explicit_wait_targets_require_known_scope_membership_and_report_failed_outcomes() {
+    let scopes = ScopeManager::new();
+    let root_a = FixtureTurn::new();
+    let root_a_tool = AgentTool::new(root_a.port(), Arc::clone(&scopes));
+    let bogus = SessionRef {
+        agent_id: AgentId::new().unwrap(),
+        session_id: SessionId::new().unwrap(),
+    };
+
+    // 1. Without any delegation scope, explicit targets must fail instead of returning all_settled.
+    for mode in ["any", "all"] {
+        let rejected = invoke(
+            &root_a_tool,
+            json!({"action":"wait","mode":mode,"targets":[bogus],"timeout_ms":0}),
+        )
+        .await;
+        assert_eq!(
+            rejected["error"]["message"],
+            "no delegation scope exists for this session"
+        );
+    }
+
+    // 2. Establish two independent teams under the same ScopeManager.
+    let worker_a = created_session(
+        &invoke(
+            &root_a_tool,
+            json!({"action":"create","member":"alpha","text":"work a"}),
+        )
+        .await,
+    );
+    let root_b = root_a.for_session(session());
+    let root_b_tool = AgentTool::new(root_b.port(), Arc::clone(&scopes));
+    let worker_b = created_session(
+        &invoke(
+            &root_b_tool,
+            json!({"action":"create","member":"beta","text":"work b"}),
+        )
+        .await,
+    );
+    let alpha_tool = AgentTool::new(
+        root_a.for_session(worker_a.clone()).port(),
+        Arc::clone(&scopes),
+    );
+
+    // Typo ID, foreign-team member ID, and scope root ID must all be rejected.
+    for (label, tool, bad_target) in [
+        ("unknown id", &root_a_tool, &bogus),
+        ("foreign team id", &root_a_tool, &worker_b),
+        ("root session id", &alpha_tool, &root_a.source.session),
+    ] {
+        for mode in ["any", "all"] {
+            let rejected = invoke(
+                tool,
+                json!({"action":"wait","mode":mode,"targets":[bad_target],"timeout_ms":0}),
+            )
+            .await;
+            let message = rejected["error"]["message"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{label} ({mode}) must fail, got {rejected}"));
+            assert!(
+                message.contains("does not exist in this delegation scope"),
+                "{label} ({mode}): unexpected error {message}"
+            );
+        }
+    }
+
+    // 3. Settling with Failed still reports all_settled, while children carries last_outcome=failed.
+    let relation = root_a
+        .state
+        .relations
+        .lock()
+        .unwrap()
+        .get(&worker_a)
+        .cloned()
+        .unwrap();
+    relation
+        .sink
+        .handoff(completion(&relation.registration, TurnOutcome::Failed))
+        .unwrap();
+    released(&root_a.state, 1).await;
+
+    for selector in [json!({"members":["alpha"]}), json!({"targets":[worker_a]})] {
+        let mut args = json!({"action":"wait","mode":"all","timeout_ms":0});
+        args.as_object_mut()
+            .unwrap()
+            .extend(selector.as_object().unwrap().clone());
+        let settled = invoke(&root_a_tool, args).await;
+        assert_eq!(settled["status"], "all_settled");
+        let member = settled["children"]["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["member"] == "alpha")
+            .unwrap();
+        assert_eq!(member["last_outcome"], "failed");
+    }
+}

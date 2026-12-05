@@ -1,0 +1,472 @@
+//! Ignored micro-benchmarks and staged baselines for input binding (1k / 10k / 50k),
+//! request preparation + provenance projection, observation fan-out, and serial tool batching.
+//! Run with:
+//!   cargo test --release --locked -p minicore-host-core --lib perf_baselines -- --ignored --nocapture
+use super::*;
+use crate::control::ConnectionRegistry;
+use crate::observation::{ActivityEvent, ObservationEvent};
+use minicore_host_protocol::{ModelOutputIdentity, OutputDelta};
+use minicore_host_runtime::{
+    AssistantHistory, Text, UserHistory, UserMessageKind,
+    model::{AssistantPart, ModelFinishReason, ToolCall, Usage},
+    prompt::{PromptProvider, PromptRequest},
+    tools::{ToolBatchContext, ToolBatchEvent, ToolBatchHost, ToolBatchStop, run_tool_batch},
+};
+use std::time::{Duration, Instant};
+
+fn seed_session_with_messages(count: usize) -> (Fixture, MessageId) {
+    let fixture = setup(
+        Arc::new(Resources {
+            model: model(vec![]),
+            tools: ToolSet::default(),
+        }),
+        |inner| inner,
+    );
+    let duplicate_id = MessageId::new().unwrap();
+    {
+        let mut state = fixture.session.state.lock().unwrap();
+        state.history_loaded = true;
+        state.readable_history = Some(Vec::new());
+        state.messages.reserve(count + 4);
+        let now = Timestamp::now();
+        for i in 0..count {
+            let id = if i % 100 == 0 {
+                duplicate_id.clone()
+            } else {
+                MessageId::new().unwrap()
+            };
+            state.messages.push(MessageRecord {
+                delegations: Vec::new(),
+                received_at: now,
+                history_position: Some(i as u64),
+                input: MessageInput {
+                    message_id: id,
+                    mode: MessageMode::FollowUp,
+                    text: "historical input".into(),
+                    in_reply_to: None,
+                },
+                source: MessageSource::User,
+                queue: InputQueue::NextTurn,
+                order: i as u64,
+                binding: MessageBinding::Bound {
+                    turn_id: TurnId::new().unwrap(),
+                },
+            });
+        }
+        // Keep queue order monotonic past the seeded records.
+        for _ in 0..count {
+            let _ = state.user_inputs.alloc_order(InputQueue::NextTurn).unwrap();
+        }
+    }
+    (fixture, duplicate_id)
+}
+
+fn attach_active_turn(session: &Arc<SessionController>, turn_id: &TurnId) {
+    let binding = crate::PreparedTurnBinding::new(
+        session,
+        crate::TurnSource {
+            host_id: session.host_id.clone(),
+            host_incarnation: session.incarnation.clone(),
+            session: SessionRef {
+                agent_id: session.agent_id.clone(),
+                session_id: session.id.clone(),
+            },
+            turn: TurnRef {
+                session_id: session.id.clone(),
+                turn_id: turn_id.clone(),
+            },
+        },
+        &session.access,
+    );
+    let (activation, cleanup) = binding.activate();
+    let mut state = session.state.lock().unwrap();
+    let start_history = state.history.len();
+    let config = state.info.config.clone();
+    let descriptor = ModelDescriptor::new(
+        "test/model".parse().unwrap(),
+        128_000,
+        BTreeSet::from([ReasoningPreference::Auto]),
+        true,
+    )
+    .unwrap();
+    state.active = Some(ActiveTurn {
+        started_at: Instant::now(),
+        _activation: activation,
+        tool_cleanup: tool_cleanup::ToolCleanupWork::new(cleanup),
+        context_binding: crate::context::BoundContextConfiguration::new(&config, &descriptor),
+        usage_source: None,
+        info: TurnInfo {
+            id: turn_id.clone(),
+            session_id: session.id.clone(),
+            load_id: LoadId::new().unwrap(),
+            state: TurnState::Running,
+            config_revision: state.info.config_revision,
+            config,
+            outcome: None,
+            persistence: PersistenceState::NotApplicable,
+            requests: 0,
+            tool_rounds: 0,
+            phase: None,
+            model_retry: None,
+            model_attempts: Vec::new(),
+            fault: None,
+            persistence_fault: None,
+            cleanup_faults: Vec::new(),
+        },
+        loop_id: LoopId::new().unwrap(),
+        cancellation: CancellationToken::new(),
+        bound_inputs: Vec::new(),
+        start_history,
+        save_cursor: start_history,
+        partials: Vec::new(),
+        pending_partial: None,
+        deadline_expired: false,
+        partial_accepted: false,
+        terminal_accepted: false,
+        pending_interaction: None,
+    });
+}
+
+#[tokio::test]
+async fn duplicate_message_id_binding_updates_only_its_own_record_slot() {
+    let (fixture, duplicate_id) = seed_session_with_messages(8);
+    let turn_id = TurnId::new().unwrap();
+    attach_active_turn(&fixture.session, &turn_id);
+    let mut state = fixture.session.state.lock().unwrap();
+    let original_turn = match &state.messages[0].binding {
+        MessageBinding::Bound { turn_id } => turn_id.clone(),
+        other => panic!("expected seeded bound record, got {other:?}"),
+    };
+    let message = MessageInput {
+        message_id: duplicate_id.clone(),
+        mode: MessageMode::Steer,
+        text: "duplicate id new message".into(),
+        in_reply_to: None,
+    };
+    let runtime = UserInput::text(&message.text).unwrap();
+    let _ = fixture
+        .session
+        .accept_message_locked(&mut state, message, runtime, MessageSource::User)
+        .unwrap();
+    let new_slot = state.messages.len() - 1;
+    let batch = take_batch(&mut state, false, &turn_id);
+    assert_eq!(batch.len(), 1);
+    let records = fixture.session.accept_bound_inputs(&mut state, batch);
+    assert_eq!(records.len(), 1);
+    // Earlier duplicate-ID record must remain untouched.
+    assert!(matches!(
+        &state.messages[0].binding,
+        MessageBinding::Bound { turn_id } if *turn_id == original_turn
+    ));
+    assert_eq!(state.messages[0].history_position, Some(0));
+    // New slot must hold the new Turn binding and history position.
+    assert!(matches!(
+        &state.messages[new_slot].binding,
+        MessageBinding::Bound { turn_id: bound } if *bound == turn_id
+    ));
+    assert_eq!(state.messages[new_slot].history_position, Some(0));
+}
+
+#[tokio::test]
+#[ignore = "performance measurement; run with --release -- --ignored --nocapture"]
+async fn perf_input_binding_1k_10k_50k() {
+    const ITERS: usize = 200;
+    for &existing in &[1_000usize, 10_000, 50_000] {
+        let (fixture, _) = seed_session_with_messages(existing);
+        let turn_id = TurnId::new().unwrap();
+        attach_active_turn(&fixture.session, &turn_id);
+        let mut total_bind = Duration::ZERO;
+        {
+            let mut state = fixture.session.state.lock().unwrap();
+            for i in 0..ITERS {
+                let message = MessageInput {
+                    message_id: MessageId::new().unwrap(),
+                    mode: MessageMode::Steer,
+                    text: format!("bench steer message {i}"),
+                    in_reply_to: None,
+                };
+                let runtime = UserInput::text(&message.text).unwrap();
+                let _ = fixture
+                    .session
+                    .accept_message_locked(&mut state, message, runtime, MessageSource::User)
+                    .unwrap();
+                let started = Instant::now();
+                let batch = take_batch(&mut state, false, &turn_id);
+                let _records = fixture.session.accept_bound_inputs(&mut state, batch);
+                total_bind += started.elapsed();
+            }
+        }
+        let per_bind_us = total_bind.as_secs_f64() * 1_000_000.0 / (ITERS as f64);
+        println!(
+            "[perf_input_binding] existing={existing:>6} iters={ITERS} total_ms={:.3} per_bind_us={per_bind_us:.2}",
+            total_bind.as_secs_f64() * 1_000.0
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "performance baseline; run with --release -- --ignored --nocapture"]
+async fn perf_request_preparation_and_provenance_baseline() {
+    let provider = DefaultPromptProvider::new(Some(Text::new("Host framework instructions.")));
+    let descriptor = ModelDescriptor::new(
+        "test/model".parse().unwrap(),
+        128_000,
+        BTreeSet::from([ReasoningPreference::Auto]),
+        true,
+    )
+    .unwrap();
+    let loop_id = LoopId::new().unwrap();
+    let turn_id = TurnId::new().unwrap();
+    let now = Timestamp::now();
+    for &turns in &[25usize, 100, 250] {
+        let mut raw = Vec::with_capacity(turns * 2);
+        let mut provenance = input_provenance::InputProvenance::default();
+        for i in 0..turns {
+            let source = if i % 2 == 0 {
+                MessageSource::User
+            } else {
+                MessageSource::Agent {
+                    source: SessionRef {
+                        agent_id: AgentId::new().unwrap(),
+                        session_id: SessionId::new().unwrap(),
+                    },
+                    member: Some("worker-1".into()),
+                    agent_name: Some("Coder".into()),
+                    role: Some("engineer".into()),
+                    relation: Some(AgentMessageRelation::Child),
+                    message_kind: Some(AgentMessageKind::Result),
+                }
+            };
+            let user = UserHistory {
+                loop_id,
+                kind: UserMessageKind::Prompt,
+                input: UserInput::text(format!("Prompt turn {i}: {}", "x".repeat(200))).unwrap(),
+            };
+            let entry = HistoryEntry::Input {
+                received_at: now,
+                turn_id: turn_id.clone(),
+                message_id: MessageId::new().unwrap(),
+                source,
+                mode: MessageMode::Steer,
+                in_reply_to: None,
+                user: user.clone(),
+            };
+            provenance.record(raw.len(), &entry);
+            raw.push(HistoryItem::User(user));
+            raw.push(HistoryItem::Assistant(AssistantHistory {
+                loop_id,
+                request_index: i as u32,
+                model: "test/model".parse().unwrap(),
+                reasoning: ReasoningPreference::Auto,
+                content: vec![AssistantPart::Text(
+                    format!("Reply {i}: {}", "y".repeat(300)).into(),
+                )],
+                provider_replay: None,
+                finish_reason: ModelFinishReason::Stop,
+                usage: Usage::new(100, 50, 0),
+                timing: None,
+            }));
+        }
+        let view = minicore_host_runtime::HistoryView::new(&[], &raw);
+        let iters = 100usize;
+        let mut prepare_total = Duration::ZERO;
+        let mut provenance_total = Duration::ZERO;
+        let cancel = CancellationToken::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        for step in 0..iters {
+            let t0 = Instant::now();
+            let prompt = provider
+                .prepare(PromptRequest {
+                    loop_id,
+                    request_index: step as u32,
+                    history: view,
+                    model: &descriptor,
+                    reasoning: ReasoningPreference::Auto,
+                    tools: &[],
+                    cancellation: cancel.clone(),
+                    deadline,
+                })
+                .await
+                .unwrap();
+            prepare_total += t0.elapsed();
+            let t1 = Instant::now();
+            let _projected = provenance.project(view, prompt).unwrap();
+            provenance_total += t1.elapsed();
+        }
+        println!(
+            "[perf_request_prep] items={:>4} (user_msgs={:>3}) iters={iters} prepare_us={:.2} provenance_us={:.2}",
+            raw.len(),
+            turns,
+            prepare_total.as_secs_f64() * 1_000_000.0 / iters as f64,
+            provenance_total.as_secs_f64() * 1_000_000.0 / iters as f64,
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "performance baseline; run with --release -- --ignored --nocapture"]
+async fn perf_observation_fanout_baseline() {
+    let host_id = HostId::new().unwrap();
+    let incarnation = HostIncarnation::new().unwrap();
+    let agent_id = AgentId::new().unwrap();
+    let session_id = SessionId::new().unwrap();
+    let turn_id = TurnId::new().unwrap();
+    let load_id = LoadId::new().unwrap();
+    let event = ObservationEvent::Activity(ActivityEvent::ModelOutput {
+        source: ModelOutputIdentity {
+            turn: TurnIdentity {
+                session: SessionIdentity {
+                    host_id: host_id.clone(),
+                    host_incarnation: incarnation.clone(),
+                    agent_id: agent_id.clone(),
+                    session_id: session_id.clone(),
+                },
+                turn_id,
+                load_id: Some(load_id),
+            },
+            response_index: 0,
+        },
+        data: OutputDelta {
+            channel: "text".into(),
+            start: 128,
+            end: 150,
+            text: "streaming token chunk ".into(),
+        },
+    });
+    const EVENTS: usize = 10_000;
+    for &subs in &[1usize, 10, 50] {
+        let registry = ConnectionRegistry::new(host_id.clone(), incarnation.clone());
+        let conn = registry.connect().unwrap();
+        let caller = conn.caller();
+        let mut active = Vec::with_capacity(subs);
+        for _ in 0..subs {
+            active.push(
+                registry
+                    .observation
+                    .register(
+                        &caller,
+                        &registry,
+                        SubscribeRequest {
+                            scope: SubscriptionScope::Session {
+                                agent_id: agent_id.clone(),
+                                session_id: session_id.clone(),
+                            },
+                            categories: BTreeSet::from([EventCategory::Output]),
+                        },
+                    )
+                    .unwrap(),
+            );
+        }
+        let started = Instant::now();
+        for _ in 0..EVENTS {
+            registry.observation.publish(event.clone());
+        }
+        let elapsed = started.elapsed();
+        drop(active);
+        println!(
+            "[perf_observation_fanout] subs={subs:>2} events={EVENTS} total_ms={:.3} per_event_us={:.2}",
+            elapsed.as_secs_f64() * 1_000.0,
+            elapsed.as_secs_f64() * 1_000_000.0 / EVENTS as f64,
+        );
+    }
+}
+
+struct BenchReadTool {
+    spec: ToolSpec,
+    delay: Duration,
+}
+impl Tool for BenchReadTool {
+    fn spec(&self) -> &ToolSpec {
+        &self.spec
+    }
+    fn execute<'a>(&'a self, _: ToolInvocation, _: ToolContext) -> ToolFuture<'a> {
+        let delay = self.delay;
+        Box::pin(async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            Ok(ToolExecutionOutcome::Completed(
+                ToolOutput::new("ok").unwrap(),
+            ))
+        })
+    }
+}
+struct NoopBatchHost;
+impl ToolBatchHost for NoopBatchHost {
+    fn observe(&self, _: ToolBatchEvent) {}
+    fn request_interaction(
+        &self,
+        _: minicore_host_runtime::PendingInteraction,
+        _: tokio::sync::oneshot::Sender<minicore_host_runtime::InteractionAnswer>,
+    ) -> Result<(), ToolBatchStop> {
+        Ok(())
+    }
+    fn finish_interaction(&self, _: minicore_host_runtime::InteractionId) {}
+}
+
+#[tokio::test]
+#[ignore = "performance baseline; run with --release -- --ignored --nocapture"]
+async fn perf_tool_batch_serial_baseline() {
+    let host: Arc<dyn ToolBatchHost> = Arc::new(NoopBatchHost);
+    for (label, delay) in [
+        ("zero_io_4_calls", Duration::ZERO),
+        ("5ms_io_4_calls", Duration::from_millis(5)),
+    ] {
+        let mut builder = ToolSet::builder();
+        builder.register_arc(Arc::new(BenchReadTool {
+            spec: ToolSpec::new(
+                "bench_read".parse().unwrap(),
+                "bench read",
+                serde_json::json!({"type": "object"}),
+            )
+            .unwrap(),
+            delay,
+        }));
+        let execution = ExecutionConfig::new(
+            model(vec![]),
+            ReasoningPreference::Auto,
+            builder.build().unwrap(),
+            None,
+            Arc::new(DefaultPromptProvider::new(None)),
+        )
+        .unwrap();
+        let owned_calls: Vec<ToolCall> = (0..4)
+            .map(|i| {
+                ToolCall::new(
+                    format!("call-{i}").parse().unwrap(),
+                    "bench_read".parse().unwrap(),
+                    serde_json::json!({}),
+                    0,
+                )
+                .unwrap()
+            })
+            .collect();
+        let refs: Vec<&ToolCall> = owned_calls.iter().collect();
+        let iters = if delay.is_zero() { 500 } else { 10 };
+        let started = Instant::now();
+        for _ in 0..iters {
+            let report = run_tool_batch(
+                &execution,
+                &refs,
+                ToolBatchContext {
+                    loop_id: LoopId::new().unwrap(),
+                    request_index: 0,
+                    cancellation: CancellationToken::new(),
+                    deadline: None,
+                    policy_timeout: Duration::from_secs(5),
+                    tool_timeout: Duration::from_secs(5),
+                },
+                Arc::clone(&host),
+            )
+            .await;
+            assert!(report.stop.is_none());
+            assert_eq!(report.results.len(), 4);
+        }
+        let elapsed = started.elapsed();
+        println!(
+            "[perf_tool_batch] case={label:<16} iters={iters:>3} total_ms={:.3} per_batch_ms={:.3}",
+            elapsed.as_secs_f64() * 1_000.0,
+            elapsed.as_secs_f64() * 1_000.0 / iters as f64,
+        );
+    }
+}

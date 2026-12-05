@@ -65,7 +65,7 @@ Host 管 Agent，Agent 管自己的 Session，Agent 内部的 SessionController 
 
 13. **不设业务资源配额，仅保留防泄漏回收与安全护栏。** 不设执行名额、模型或工具调用额度、速率限流及消息／历史／正文／连接的字节或保留时长预算，不做容量预留或容量准入以阻断正常执行。仅允许对**已结束的瞬态内存残留**做有界防泄漏回收（如已完成 `memory` 子会话的全局 64 条 LRU 淘汰，绝不影响运行中任务），以及防失控安全护栏（如每个委派范围共用的活跃成员上限，仅在启动新委派时预留）。
 
-14. **配置按确定边界生效，运行期覆盖不写盘。** Agent 默认值只影响新建 Session（支持缺失模型回退与切换模型时应用目标 `default_reasoning`），已有 Session 显式更新，当前 Turn 保持配置与资源绑定；配置保持最小合理默认值，部分更新、显式清空与数组整体替换经整次校验和配置版本确认后提交，Host 实际变更含需重启项时整次不应用，密钥按成功发布边界生效。运行期动态覆盖（如 `remote` 监听地址覆盖、按 Provider 粒度的 `network.select`）即时生效且不改写磁盘配置。
+14. **配置按确定边界生效，运行期覆盖不写盘。** Agent 默认值只影响新建 Session（支持缺失模型回退与切换模型时应用目标 `default_reasoning`），已有 Session 显式更新，当前 Turn 保持配置与资源绑定；配置保持最小合理默认值，部分更新、显式清空与数组整体替换经整次校验和配置版本确认后提交，Host 实际变更含需重启项时整次不应用，密钥按成功发布边界生效。运行期动态覆盖（如 `remote` 监听地址覆盖、按 Provider 粒度的 `network.select`）不改写磁盘配置，对后续新绑定资源的 Turn 即时生效，已绑定的活动 Turn 继续沿用原绑定传输，不中途切换。
 
 15. **操作权绑定当前连接。** 可信本机入口建立连接上下文，网络入口先验证 Host 密钥；没有操作连接时，第一条完成认证或可信初始化的连接取得本 Host 全部业务操作权，保持到断线、认证失效或接入句柄关闭，其他有效连接只读查看。重连一律按新连接处理，不识别原客户端实例，不设置客户端粘滞、重连凭据或主动抢占；已接受的内部工作继续由原所有者收尾。
 
@@ -534,17 +534,18 @@ SessionController 位于 Agent 层内部，是本 Session 的业务权威，负�
 
 ## next-step、next-turn 与模型请求边界
 
-SessionController 持有两条独立队列：next-step 接收 steer，next-turn 接收 follow_up。每条队列内部按本目标实际接受顺序排列；两队列之间没有全局 FIFO，next-step 可以先于更早的 next-turn 消费。用户输入、同伴消息和子完成通知使用相同队列机制，不按来源另建优先队列。
+SessionController 通过同一 `InputLanes` 抽象分别持有 User 通道（`next_step` / `next_turn`）与 Agent 通道（`agent_next_step` / `agent_next_turn`）共四条独立队列：`steer` 入对应通道的 `next_step`，`follow_up` 入对应通道的 `next_turn`。每条队列内部按本目标实际接受顺序排列；队列之间不按全局 FIFO 交错，消费保持 `next_step` 优先于 `next_turn` 且人工优先于 Agent。
 
 | 输入或边界 | 消费规则 |
 | --- | --- |
-| follow_up | 立即接收入 next-turn；仅在新 Turn 绑定时取一个，不加入正在执行的 Turn |
-| steer | 立即接收入 next-step；本轮下一次允许的模型请求取当前已就绪的一批，可先于 next-turn；不修改已发出的请求 |
-| 无活动 Turn 且可调度 | 先取当前已就绪的 next-step，再取一个 next-turn，共同作为新 Turn 初始输入；只有 next-step 时也能启动 |
-| 模型形成正常结束候选 | 再检查可消费 next-step；有则原 Turn 继续，没有才结束，next-turn 留给下一 Turn |
+| follow_up | 立即接收入对应通道 `next_turn`；仅在新 Turn 绑定时消费，不加入正在执行的 Turn |
+| steer | 立即接收入对应通道 `next_step`；本轮下一次允许的模型请求按先全部 `user next_step`、再全部 `agent next_step` 取当前已就绪的一批，可先于 `next_turn`；不修改已发出的请求 |
+| 无活动 Turn 且可调度 | 先取当前已就绪的 `user next_step`（全部）与 `agent next_step`（全部）；再优先取 1 条 `user next_turn`；若上述均为空，则一次性合并取全部 `agent next_turn` 作为新 Turn 初始输入 |
+| 模型形成正常结束候选 | 再检查可消费的 `user/agent next_step`；有则原 Turn 继续，没有才结束，`next_turn` 留给下一 Turn |
+| 当前 Turn 失败或取消收尾后 | 原 Turn 按既定结果保存结清（不重跑已绑定输入），随后在同一调度边界重新核对四条队列；仅在未暂停、无存储/资源阻塞且未关闭时推进未绑定输入 |
 | 已进入 finalizing／finished | 后来输入只用于后续 Turn，不重新打开旧轮 |
 | 普通 ToolResult | 完成当前调用，按正常工具循环推进，不入上述队列 |
-| 控制和现有交互回答 | 进入直接管理入口或已有接收口，不依赖模型从两队列解释；手动压缩不进入 next-step／next-turn |
+| 控制和现有交互回答 | 进入直接管理入口或已有接收口，不依赖模型从消息队列解释；手动压缩不进入消息队列 |
 
 SessionController 在准备每个模型请求时，在短时串行边界检查队列、暂停与原执行身份并认领允许的消息；异步准备完成、请求正式交给模型调用原语前再核对可消费输入。普通 text 由 Session 记入标准历史，同时保留 MessageId、来源与顺序；每条已绑定输入只入历史和本次上下文一次。准备期间新认领的输入并入原请求，必要时更新请求投影；已发请求保持原样。Runtime 不回调取输入、不复制两队列或长期历史。取批次以当前已就绪条目为准，不新增等待窗口或容量上限。
 
@@ -1231,7 +1232,7 @@ settings 是创建时的配置输入；changes 是更新时的明确字段赋值
 | close_session | target:SessionRef | session.close 封闭接收并收尾，不隐式关闭独立后代范围 |
 | close_scope | 不接收 target 或范围编号 | 从可信调用上下文取得调用方实际持有的根范围，按范围规则收尾；仅是成员或没有持有资格时明确失败 |
 
-wait.timeout_ms 指本次工具等待的可选业务期限；省略时不另加工具层期限，仍服从已有执行期限与取消。它与普通接口默认 30000 ms 的回执等待分开，超时只结束本次等待，不取消子任务。wait 仅在当前 Session 有可消费 next-step 输入时报告输入可用，不消费消息，也不把唤醒等同于某个子方成功。
+wait.timeout_ms 指本次工具等待的可选业务期限；省略时默认采用 60000 ms（60 秒），并与已有执行期限取更早者，仍服从取消。它与普通接口默认 30000 ms 的回执等待分开，超时只结束本次等待，不取消子任务。显式传入 `members` 或 `targets` 共用同一套队内成员核对：仅承认本委派范围内活跃或确已结算的成员，不认识、跨团队或无法确认的目标直接报错，不误报已结算；`all_settled`／`child_settled` 只表示目标已结算，不等同于全部成功。wait 仅在当前 Session 有可消费 `next_step`（`steer`）输入时报告 `input_available`（`follow_up` 留给下一 Turn），不消费消息，也不把唤醒等同于某个子方成功。
 
 创建、投递、配置更新及对象控制复用实际基础接口的回执；inspect 返回对应查询事实，wait 和工具范围控制返回自身事实，不伪装成第 8 章不存在的公共方法回执。返回继续沿标准 ToolResult 编码，ID 与关联按既定结构各出现一次；不增加 stream 动作、wait_mode 或迟到旧 ToolResult。
 
@@ -1554,7 +1555,7 @@ turn.cancel 先核对指定执行，仅成功认领取消时才执行附带的�
 | provider.list | Q | 查询用户已配置的提供商只读描述（协议、流模式、超时、默认/当前出口网络与脱敏自定义 Header 数量） |
 | model.list | Q | 查询用户已配置、当前 Host 可提供的模型选项与必要描述 |
 | network.list | Q | 查询内置 `direct` 与用户已配置的命名出口网络配置及当前可用性（脱敏，不含凭据或宿主机绝对路径） |
-| network.select | C | 切换运行时提供商出口网络覆盖（指定单个提供商或省略 `provider` 批量覆盖全部提供商，传 `null` 恢复配置默认），不写入 Session 配置 |
+| network.select | C | 切换运行时提供商出口网络覆盖（指定单个提供商或省略 `provider` 批量覆盖全部提供商，传 `null` 恢复配置默认），不写入 Session 配置；对后续新绑定资源的 Turn 即时生效，不切换已绑定活动 Turn |
 | tool.list | Q | 查询现有已注册工具，必要时按 Agent／Session 的配置查看启用集合 |
 | usage.query | Q | 查询跨会话及按根会话/单会话（`root_session`/`session`）筛选的 Token、消息、按工具统计、速率、模型、Key 环境变量配置与按天/按小时活跃用量统计（可重建增量索引 + 已回收 memory 会话用量账本；不保存标题、成员名或用户文本，只记录实际绑定的非敏感凭证来源） |
 | session.history.read | Q | 按范围读取活动或已保存历史 |

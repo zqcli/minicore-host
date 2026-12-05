@@ -3,6 +3,9 @@ use super::*;
 
 #[derive(Clone)]
 pub(super) struct QueuedInput {
+    /// Stable slot in `SessionState::messages` while the Session is active
+    /// (`messages` is append-only until `reclaim_bodies()` on closed retirement).
+    pub(super) message_index: usize,
     pub(super) received_at: Timestamp,
     pub(super) message: MessageInput,
     pub(super) source: MessageSource,
@@ -243,7 +246,9 @@ impl SessionController {
         {
             state.info.first_user_preview = Some(first_user_preview(&message.text));
         }
+        let message_index = state.messages.len();
         let entry = QueuedInput {
+            message_index,
             delegations: delegations.clone(),
             received_at,
             message: message.clone(),
@@ -320,14 +325,21 @@ impl SessionController {
     }
 }
 
-pub(super) fn mark_message(state: &mut SessionState, input: &QueuedInput, binding: MessageBinding) {
+fn message_slot_mut<'a>(
+    messages: &'a mut [MessageRecord],
+    input: &QueuedInput,
+) -> Option<&'a mut MessageRecord> {
     let channel = input.source.channel();
-    if let Some(record) = state.messages.iter_mut().find(|record| {
+    messages.get_mut(input.message_index).filter(|record| {
         record.source.channel() == channel
             && record.input.message_id == input.message.message_id
             && record.queue == input.queue
             && record.order == input.order
-    }) {
+    })
+}
+
+pub(super) fn mark_message(state: &mut SessionState, input: &QueuedInput, binding: MessageBinding) {
+    if let Some(record) = message_slot_mut(&mut state.messages, input) {
         if matches!(binding, MessageBinding::Removed)
             && let Some(slot) = state.delegation.as_mut()
         {
@@ -396,10 +408,7 @@ impl SessionController {
         state: &mut SessionState,
         batch: Vec<QueuedInput>,
     ) -> Vec<Record> {
-        let bindings = batch
-            .iter()
-            .map(|input| (input.source.channel(), input.queue, input.order))
-            .collect::<Vec<_>>();
+        let mut bound_slots = Vec::with_capacity(batch.len());
         let active = state.active.as_ref().expect("owned Turn");
         let turn_id = active.info.id.clone();
         let loop_id = active.loop_id;
@@ -408,7 +417,10 @@ impl SessionController {
             state.active.as_mut().expect("owned Turn").info.persistence = PersistenceState::Pending;
         }
         for (index, input) in batch.into_iter().enumerate() {
+            let slot_index = input.message_index;
             let channel = input.source.channel();
+            let queue = input.queue;
+            let order = input.order;
             let user = minicore_host_runtime::UserHistory {
                 loop_id,
                 kind: if first && index == 0 {
@@ -444,24 +456,19 @@ impl SessionController {
                 .expect("loaded history")
                 .push(record.clone());
             state.tree.push(&record.entry).expect("accepted input");
-            if let Some(message) = state.messages.iter_mut().find(|message| {
+            if let Some(message) = state.messages.get_mut(slot_index).filter(|message| {
                 message.source.channel() == channel
-                    && message.queue == input.queue
-                    && message.order == input.order
+                    && message.queue == queue
+                    && message.order == order
             }) {
                 message.history_position = Some(position);
+                bound_slots.push(slot_index);
             }
         }
         let active = state.active.as_ref().expect("owned Turn");
-        bindings
-            .iter()
-            .filter_map(|(channel, queue, order)| {
-                state.messages.iter().find(|message| {
-                    message.source.channel() == *channel
-                        && &message.queue == queue
-                        && &message.order == order
-                })
-            })
+        bound_slots
+            .into_iter()
+            .filter_map(|index| state.messages.get(index))
             .map(|message| self.observe_message(state, message, Some(&active.info)))
             .collect()
     }

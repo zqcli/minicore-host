@@ -901,7 +901,7 @@ async fn setup_with_resources(
     (host, connection, target)
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn review_failed_model_must_pause_before_consuming_next_turn() {
+async fn failed_turn_advances_queued_follow_up_without_replaying_failed_input() {
     let (seen, mut received) = mpsc::unbounded_channel();
     let model = Arc::new(FailOnceModel {
         descriptor: ModelDescriptor::new(
@@ -920,35 +920,150 @@ async fn review_failed_model_must_pause_before_consuming_next_turn() {
     .await;
     let caller = connection.caller();
     host.pause(&caller, &target).unwrap();
-    send(
+    let first = send(
         &host,
         &caller,
         &target,
         MessageMode::FollowUp,
         "first failing task",
     );
+    let second = send(
+        &host,
+        &caller,
+        &target,
+        MessageMode::FollowUp,
+        "second queued follow-up",
+    );
+    host.resume(&caller, &target).unwrap();
+    let req1 = next_request(&mut received).await;
+    let req2 = next_request(&mut received).await;
+    assert!(
+        serde_json::to_string(req1.messages())
+            .unwrap()
+            .contains("first failing task")
+    );
+    assert!(
+        serde_json::to_string(req2.messages())
+            .unwrap()
+            .contains("second queued follow-up")
+    );
+    settled(&host, &caller, &target, 2).await;
+    assert_eq!(
+        model.calls.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "failed Turn must settle once and advance only queued follow-up without replaying the failed input"
+    );
+    let turns = host.turns(&caller, &target).unwrap();
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[0].outcome, Some(TurnOutcome::Failed));
+    assert_eq!(turns[1].outcome, Some(TurnOutcome::Completed));
+    assert!(matches!(
+        host.message(&caller, &target, &first.message_id).unwrap().binding,
+        MessageBinding::Bound { ref turn_id } if *turn_id == turns[0].id
+    ));
+    assert!(matches!(
+        host.message(&caller, &target, &second.message_id).unwrap().binding,
+        MessageBinding::Bound { ref turn_id } if *turn_id == turns[1].id
+    ));
+    assert_eq!(
+        host.session_state(&caller, &target).unwrap().data.lifecycle,
+        SessionLifecycle::Open
+    );
+    assert!(
+        host.input_list(&caller, &target)
+            .unwrap()
+            .next_turn
+            .is_empty()
+    );
+}
+
+struct GatedFailModel {
+    descriptor: ModelDescriptor,
+    calls: std::sync::atomic::AtomicUsize,
+    entered: tokio::sync::Semaphore,
+    release: tokio::sync::Semaphore,
+}
+impl Model for GatedFailModel {
+    fn descriptor(&self) -> &ModelDescriptor {
+        &self.descriptor
+    }
+    fn start<'a>(
+        &'a self,
+        _request: ModelRequest,
+        _context: ModelCallContext,
+    ) -> ModelStartFuture<'a> {
+        let first = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+        Box::pin(async move {
+            if first {
+                self.entered.add_permits(1);
+                self.release.acquire().await.unwrap().forget();
+                Ok(Box::pin(stream::iter([Ok(ModelEvent::text_delta("partial"))])) as ModelStream)
+            } else {
+                Ok(Box::pin(stream::iter([
+                    Ok(ModelEvent::text_delta("recovered")),
+                    Ok(ModelEvent::Finish {
+                        reason: ModelFinishReason::Stop,
+                    }),
+                ])) as ModelStream)
+            }
+        })
+    }
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_turn_respects_pause_before_advancing_queued_follow_up() {
+    let model = Arc::new(GatedFailModel {
+        descriptor: ModelDescriptor::new(
+            "test/model".parse().unwrap(),
+            128_000,
+            BTreeSet::from([RuntimeReasoning::Auto]),
+            true,
+        )
+        .unwrap(),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        entered: tokio::sync::Semaphore::new(0),
+        release: tokio::sync::Semaphore::new(0),
+    });
+    let (host, connection, target) = setup_with_resources(Arc::new(Resources {
+        model: model.clone(),
+    }))
+    .await;
+    let caller = connection.caller();
     send(
         &host,
         &caller,
         &target,
         MessageMode::FollowUp,
-        "must wait for resume",
+        "failing first",
     );
-    host.resume(&caller, &target).unwrap();
-    next_request(&mut received).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), model.entered.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    send(
+        &host,
+        &caller,
+        &target,
+        MessageMode::FollowUp,
+        "paused second",
+    );
+    host.pause(&caller, &target).unwrap();
+    model.release.add_permits(1);
     settled(&host, &caller, &target, 1).await;
-    assert_eq!(
-        model.calls.load(std::sync::atomic::Ordering::SeqCst),
-        1,
-        "failed Turn must stop the driver before consuming queued follow-up"
-    );
-    assert_eq!(
-        host.session_state(&caller, &target).unwrap().data.lifecycle,
-        SessionLifecycle::Open
-    );
+    assert_eq!(model.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert_eq!(
         host.input_list(&caller, &target).unwrap().next_turn.len(),
         1
+    );
+    // Explicit resume advances only the queued second message.
+    host.resume(&caller, &target).unwrap();
+    settled(&host, &caller, &target, 2).await;
+    assert_eq!(model.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert!(
+        host.input_list(&caller, &target)
+            .unwrap()
+            .next_turn
+            .is_empty()
     );
 }
 

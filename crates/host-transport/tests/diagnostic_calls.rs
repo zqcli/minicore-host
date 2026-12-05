@@ -146,8 +146,8 @@ async fn actual_typed_and_rpc_calls_keep_original_metadata_and_never_duplicate_t
 
     // A real owner task continues after its RPC wait times out. Logging
     // records the wait result, not a cancelled/failed Turn or automatic replay.
-    // The preceding real failed Turn correctly paused scheduling. Explicitly
-    // resume through the existing public control before the next test task.
+    // The preceding failed Turn returned to idle without pausing; explicit
+    // resume remains a valid idempotent control before the next test task.
     remote_session
         .resume(
             SessionControlRequest {
