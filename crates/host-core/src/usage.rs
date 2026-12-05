@@ -1653,6 +1653,8 @@ mod tests {
             duration_ms: Some(2_600),
         });
         ledger.record_retained(Some(dir.path()), eph).unwrap();
+        let retained_file = fs::read_to_string(dir.path().join("usage/ephemeral.jsonl")).unwrap();
+        assert!(!retained_file.contains("edge_audit"));
 
         // Reload cleanly from disk in a fresh ledger.
         let mut reloaded = UsageLedger::default();
@@ -1707,7 +1709,7 @@ mod tests {
         assert_eq!(tree.tokens.total, Some(7_950));
         assert!(tree.top_sessions.iter().any(|row| {
             row.session_id == eph_id
-                && row.member_name.as_deref() == Some("edge_audit")
+                && row.member_name.is_none()
                 && row.delegation_root.as_ref() == Some(&main_ref)
         }));
 
