@@ -40,8 +40,9 @@ pub use session_tree::*;
 mod types;
 mod usage;
 pub use usage::{
-    DailyUsageRow, KeyUsageRow, ModelUsageRow, SessionUsageRow, ToolUsageRow, UsageMessageTotals,
-    UsageQueryRequest, UsageQueryResult, UsageRangeKind, UsageRateTotals, UsageTokenTotals,
+    DailyUsageRow, KeyUsageRow, ModelUsageRow, SessionUsageRow, ToolUsageRow, UsageAmount,
+    UsageMessageTotals, UsageQueryRequest, UsageQueryResult, UsageRangeKind, UsageRateTotals,
+    UsageTokenTotals, UsageTotalCoverage,
 };
 
 pub use backend::{

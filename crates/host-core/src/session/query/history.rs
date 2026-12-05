@@ -27,7 +27,7 @@ impl HistoryItemData {
     }
     pub(in crate::session) fn from_entry(entry: &HistoryEntry) -> Option<Self> {
         match entry {
-            HistoryEntry::TreeSelected { .. } => None,
+            HistoryEntry::TreeSelected { .. } | HistoryEntry::UtilityUsage => None,
             HistoryEntry::Input {
                 received_at,
                 user,
@@ -477,7 +477,7 @@ impl std::io::Write for CacheByteBudget {
 }
 
 impl HistoryRecordData {
-    pub(crate) fn from_record(record: &HistoryRecord) -> Self {
+    pub(in crate::session) fn from_record(record: &HistoryRecord) -> Self {
         let response_index = match &record.entry {
             HistoryEntry::Runtime {
                 response_index,

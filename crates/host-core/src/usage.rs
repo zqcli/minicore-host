@@ -2,8 +2,8 @@
 //! (`usage/index.json`) and durable retained-session ledger
 //! (`usage/ephemeral.jsonl`).
 //!
-//! Security boundary: key attribution stores only `provider` + `api_key_env`
-//! variable names from Host configuration, never credential values.
+//! Security boundary: attribution identifies the model's actual credential
+//! source (if known), never its credential value.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
@@ -12,11 +12,12 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use minicore_host_protocol::{AgentId, SessionId, SessionRef, TurnOutcome};
-use minicore_host_runtime::model::Usage;
+use minicore_host_runtime::HistoryItem;
+use minicore_host_runtime::model::{ModelCredentialSource, ModelTiming, ModelUsageSource, Usage};
 use minicore_host_runtime::tools::ToolResultOutcome;
 use serde::{Deserialize, Serialize};
 
-use crate::{HistoryItemData, HistoryRecordData};
+use minicore_host_storage::{HistoryEntry, HistoryRecord, ProviderTokenParts};
 
 const INDEX_SCHEMA_VERSION: u32 = 3;
 const DEFAULT_TOP_SESSIONS_LIMIT: usize = 50;
@@ -115,12 +116,55 @@ impl Default for UsageQueryRequest {
     }
 }
 
+/// Whether a shown amount is only a known subtotal or has no reported value.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageTotalCoverage {
+    Partial,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct UsageAmount {
+    pub total: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_coverage: Option<UsageTotalCoverage>,
+}
+impl UsageAmount {
+    fn subtotal(total: Option<u64>) -> Self {
+        Self {
+            total,
+            total_coverage: Some(if total.is_some() {
+                UsageTotalCoverage::Partial
+            } else {
+                UsageTotalCoverage::Unknown
+            }),
+        }
+    }
+
+    fn add(&mut self, amount: Self) {
+        add_opt(&mut self.total, amount.total);
+        if self.total_coverage.is_some() || amount.total_coverage.is_some() {
+            self.total_coverage = Self::subtotal(self.total).total_coverage;
+        }
+    }
+
+    fn reported(self) -> Option<Self> {
+        (self.total.is_some() || self.total_coverage.is_some()).then_some(self)
+    }
+}
+
 /// Aggregated token & cache totals.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct UsageTokenTotals {
     pub total: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_coverage: Option<UsageTotalCoverage>,
     pub input: Option<u64>,
     pub output: Option<u64>,
+    /// Full generation count, including reasoning, if all relevant values are known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generated_output: Option<u64>,
     pub reasoning: Option<u64>,
     pub cache_read: Option<u64>,
     pub cache_write: Option<u64>,
@@ -149,6 +193,8 @@ pub struct DailyUsageRow {
     pub cache_read: u64,
     pub cache_write: u64,
     pub total: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_coverage: Option<UsageTotalCoverage>,
     pub requests: u64,
     pub sessions: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -166,6 +212,8 @@ pub struct ModelUsageRow {
     pub cache_read: u64,
     pub cache_write: u64,
     pub total: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_coverage: Option<UsageTotalCoverage>,
     pub cache_hit_pct: Option<f64>,
     pub sessions: u64,
 }
@@ -179,6 +227,8 @@ pub struct KeyUsageRow {
     pub api_key_env: Option<String>,
     pub requests: u64,
     pub total: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_coverage: Option<UsageTotalCoverage>,
     pub models: Vec<String>,
     pub sessions: u64,
     pub last_used_ms: i64,
@@ -215,6 +265,8 @@ pub struct SessionUsageRow {
     pub delegated_tasks: u64,
     pub requests: u64,
     pub total: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_coverage: Option<UsageTotalCoverage>,
     pub cache_hit_pct: Option<f64>,
     pub last_activity_ms: i64,
     pub ephemeral: bool,
@@ -234,7 +286,12 @@ pub struct UsageQueryResult {
     pub sessions_total: u64,
     pub main_sessions: u64,
     pub delegated_sessions: u64,
+    /// Ordinary complete model responses, excluding partials and utility calls.
     pub requests_total: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_usage: Option<UsageAmount>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_usage: Option<UsageAmount>,
     pub active_days: u64,
     pub current_streak: u64,
     pub longest_streak: u64,
@@ -245,6 +302,8 @@ pub struct UsageQueryResult {
     pub now_hour: u8,
     pub hourly_tokens: [u64; 24],
     pub today_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub today_total_coverage: Option<UsageTotalCoverage>,
     pub by_model: Vec<ModelUsageRow>,
     pub by_key: Vec<KeyUsageRow>,
     pub top_sessions: Vec<SessionUsageRow>,
@@ -256,15 +315,34 @@ pub struct UsageQueryResult {
     pub by_tool: Vec<ToolUsageRow>,
 }
 
-/// Compact per-request numeric record stored in `usage/index.json` and `usage/ephemeral.jsonl`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum UsageKind {
+    #[default]
+    Response,
+    Partial,
+    Compaction,
+}
+impl UsageKind {
+    fn is_response(&self) -> bool {
+        *self == Self::Response
+    }
+}
+
+/// Compact per-request numeric record stored in the index and retained ledger.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct StoredUsageRequest {
     pub position: u64,
     pub recorded_at_ms: i64,
     pub model: String,
-    pub provider: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub api_key_env: Option<String>,
+    source: Option<ModelUsageSource>,
+    #[serde(default, skip_serializing_if = "UsageKind::is_response")]
+    kind: UsageKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider_tokens: Option<ProviderTokenParts>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider_total: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -279,23 +357,132 @@ pub(crate) struct StoredUsageRequest {
     pub first_token_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
-    #[serde(default)]
-    pub aborted: bool,
 }
 
 impl StoredUsageRequest {
-    fn total_tokens(&self) -> Option<u64> {
-        sum_optional([
-            self.input,
-            self.output,
-            self.reasoning,
-            self.cache_read,
-            self.cache_write,
-        ])
+    fn from_native(
+        record: &HistoryRecord,
+        model: Option<&str>,
+        kind: UsageKind,
+        usage: Option<Usage>,
+        provider_tokens: Option<ProviderTokenParts>,
+        timing: Option<ModelTiming>,
+    ) -> Self {
+        let usage = usage.unwrap_or_default();
+        Self {
+            position: record.position,
+            recorded_at_ms: record.recorded_at.unix_milliseconds(),
+            model: model.unwrap_or("unknown").to_owned(),
+            source: record.usage_source.clone(),
+            kind,
+            provider_tokens,
+            provider_total: usage.provider_total_tokens(),
+            input: usage.input_tokens(),
+            output: usage.output_tokens(),
+            reasoning: usage.reasoning_tokens(),
+            cache_read: usage.cache_read_tokens(),
+            cache_write: usage.cache_write_tokens(),
+            first_token_ms: timing.and_then(|t| t.first_token_ms),
+            duration_ms: timing.and_then(|t| t.duration_ms),
+        }
+    }
+
+    fn prompt_tokens(&self) -> Option<u64> {
+        self.provider_tokens
+            .and_then(|parts| parts.input)
+            .or_else(|| {
+                self.input?
+                    .checked_add(self.cache_read?)?
+                    .checked_add(self.cache_write?)
+            })
+    }
+
+    fn generated_tokens(&self) -> Option<u64> {
+        self.provider_tokens
+            .and_then(|parts| parts.output)
+            .or_else(|| self.output?.checked_add(self.reasoning?))
+    }
+
+    fn amount(&self) -> UsageAmount {
+        let prompt = self.prompt_tokens();
+        let generated = self.generated_tokens();
+        if let Some(total) = self
+            .provider_total
+            .or_else(|| prompt?.checked_add(generated?))
+        {
+            return UsageAmount {
+                total: Some(total),
+                total_coverage: None,
+            };
+        }
+        // Gross counts replace the respective splits rather than being added
+        // to them. The absence of coverage is not a reported zero.
+        UsageAmount::subtotal(sum_optional([
+            prompt.or_else(|| sum_optional([self.input, self.cache_read, self.cache_write])),
+            generated.or_else(|| sum_optional([self.output, self.reasoning])),
+        ]))
+    }
+
+    fn provider(&self) -> &str {
+        self.source
+            .as_ref()
+            .map_or("unknown", |s| s.provider.as_str())
+    }
+
+    fn api_key_env(&self) -> Option<&str> {
+        match self.source.as_ref().map(|s| &s.credential) {
+            Some(ModelCredentialSource::Environment(name)) => Some(name),
+            _ => None,
+        }
     }
 
     fn key_profile(&self) -> String {
-        format_key_profile(&self.provider, self.api_key_env.as_deref())
+        let label = match self.source.as_ref().map(|s| &s.credential) {
+            Some(ModelCredentialSource::Environment(name)) => name,
+            Some(ModelCredentialSource::Inline) => "(inline)",
+            Some(ModelCredentialSource::External) => "(external)",
+            None => "(unknown)",
+        };
+        format!("{} · {label}", self.provider())
+    }
+}
+
+#[derive(Default)]
+struct ReportedSum {
+    total: Option<u64>,
+    incomplete: bool,
+}
+impl ReportedSum {
+    fn add(&mut self, amount: Option<u64>) {
+        self.incomplete |= amount.is_none();
+        add_opt(&mut self.total, amount);
+    }
+
+    fn complete(&self) -> Option<u64> {
+        self.total.filter(|_| !self.incomplete)
+    }
+}
+
+#[derive(Default)]
+struct CacheReadRatio {
+    prompt: u64,
+    read: u64,
+    incomplete: bool,
+}
+impl CacheReadRatio {
+    fn add(&mut self, r: &StoredUsageRequest) {
+        match (r.prompt_tokens(), r.cache_read) {
+            (Some(prompt), Some(read)) if read <= prompt => {
+                self.prompt = self.prompt.saturating_add(prompt);
+                self.read = self.read.saturating_add(read);
+            }
+            _ => self.incomplete = true,
+        }
+    }
+
+    fn pct(&self) -> Option<f64> {
+        (!self.incomplete && self.prompt > 0)
+            .then(|| (self.read as f64 / self.prompt as f64) * 100.0)
     }
 }
 
@@ -322,14 +509,11 @@ pub(crate) struct StoredSessionUsage {
     pub member_name: Option<String>,
     pub last_activity_ms: i64,
     pub scanned_records: usize,
-    pub llm_ok: u64,
-    pub llm_failed: u64,
     #[serde(default)]
     pub messages: UsageMessageTotals,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tools: BTreeMap<String, (u64, u64)>,
     pub requests: Vec<StoredUsageRequest>,
-    pub activity_timestamps_ms: Vec<i64>,
 }
 
 impl StoredSessionUsage {
@@ -359,91 +543,77 @@ impl StoredSessionUsage {
             member_name: None,
             last_activity_ms,
             scanned_records: 0,
-            llm_ok: 0,
-            llm_failed: 0,
             messages: UsageMessageTotals::default(),
             tools: BTreeMap::new(),
             requests: Vec::new(),
-            activity_timestamps_ms: Vec::new(),
         }
     }
 
-    pub(crate) fn ingest(
-        &mut self,
-        records: &[HistoryRecordData],
-        key_env_by_model: &HashMap<String, String>,
-    ) {
-        let mut seen_positions: BTreeSet<u64> = self.requests.iter().map(|r| r.position).collect();
+    pub(crate) fn ingest(&mut self, records: &[HistoryRecord]) {
         for record in records {
-            let ts_ms = record.recorded_at.unix_milliseconds();
-            self.activity_timestamps_ms.push(ts_ms);
-            if !record.delegations.is_empty() {
-                self.delegated_tasks = self
-                    .delegated_tasks
-                    .saturating_add(record.delegations.len() as u64);
-            }
-            match &record.item {
-                HistoryItemData::User { .. } => {
-                    self.messages.user += 1;
-                }
-                HistoryItemData::Assistant { response } => {
-                    if !seen_positions.insert(record.position) {
-                        continue;
-                    }
+            self.delegated_tasks = self
+                .delegated_tasks
+                .saturating_add(record.delegations.len() as u64);
+            match &record.entry {
+                HistoryEntry::Input { .. } => self.messages.user += 1,
+                HistoryEntry::Runtime {
+                    item: HistoryItem::Assistant(response),
+                    ..
+                } => {
                     self.messages.assistant += 1;
-                    self.llm_ok += 1;
-                    let model = response
-                        .model
-                        .as_ref()
-                        .map(|m| m.as_str().to_owned())
-                        .unwrap_or_else(|| self.default_model.clone());
-                    let provider = provider_of(&model).to_owned();
-                    let api_key_env = key_env_by_model
-                        .get(&model)
-                        .filter(|s| !s.is_empty())
-                        .cloned();
-                    self.requests.push(StoredUsageRequest {
-                        position: record.position,
-                        recorded_at_ms: ts_ms,
-                        model,
-                        provider,
-                        api_key_env,
-                        input: response.usage.input_tokens(),
-                        output: response.usage.output_tokens(),
-                        reasoning: response.usage.reasoning_tokens(),
-                        cache_read: response.usage.cache_read_tokens(),
-                        cache_write: response.usage.cache_write_tokens(),
-                        first_token_ms: response.timing.and_then(|t| t.first_token_ms),
-                        duration_ms: response.timing.and_then(|t| t.duration_ms),
-                        aborted: false,
-                    });
+                    self.requests.push(StoredUsageRequest::from_native(
+                        record,
+                        Some(response.model.as_str()),
+                        UsageKind::Response,
+                        Some(response.usage),
+                        record.provider_tokens,
+                        response.timing,
+                    ));
                 }
-                HistoryItemData::Partial { .. } => {
-                    self.messages.err += 1;
+                HistoryEntry::Partial { partial, .. } => {
+                    self.requests.push(StoredUsageRequest::from_native(
+                        record,
+                        record.usage_model.as_ref().map(|m| m.as_str()),
+                        UsageKind::Partial,
+                        partial.usage,
+                        record.provider_tokens,
+                        None,
+                    ));
                 }
-                HistoryItemData::ToolResult { name, result, .. } => {
-                    let stat = self.tools.entry(name.clone()).or_default();
+                HistoryEntry::Runtime {
+                    item: HistoryItem::ToolResult(result),
+                    ..
+                } => {
+                    let stat = self
+                        .tools
+                        .entry(result.tool_name.as_str().to_owned())
+                        .or_default();
                     stat.0 += 1;
                     if result.outcome == ToolResultOutcome::Success {
                         stat.1 += 1;
-                        self.messages.tool += 1;
-                    } else if result.outcome == ToolResultOutcome::Failed {
+                    }
+                    if result.outcome == ToolResultOutcome::Failed {
                         self.messages.err += 1;
                     } else {
                         self.messages.tool += 1;
                     }
                 }
-                HistoryItemData::TurnFinished { terminal } => {
-                    let retries: u64 = terminal
-                        .model_attempts
-                        .iter()
-                        .map(|a| u64::from(a.saturating_sub(1)))
-                        .sum();
-                    self.llm_failed += retries;
-                    if terminal.outcome == TurnOutcome::Failed {
-                        self.llm_failed += 1;
-                        self.messages.err += 1;
-                    }
+                HistoryEntry::TurnFinished {
+                    outcome: TurnOutcome::Failed,
+                    ..
+                } => self.messages.err += 1,
+                HistoryEntry::Compaction { .. } | HistoryEntry::UtilityUsage => {
+                    self.requests
+                        .extend(record.utility_usage.iter().map(|utility| {
+                            StoredUsageRequest::from_native(
+                                record,
+                                record.usage_model.as_ref().map(|m| m.as_str()),
+                                UsageKind::Compaction,
+                                utility.usage,
+                                utility.provider_tokens,
+                                None,
+                            )
+                        }));
                 }
                 _ => {}
             }
@@ -678,17 +848,6 @@ pub(crate) fn now_unix_ms() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
-pub(crate) fn provider_of(model: &str) -> &str {
-    model.split('/').next().unwrap_or("unknown")
-}
-
-pub(crate) fn format_key_profile(provider: &str, api_key_env: Option<&str>) -> String {
-    match api_key_env.filter(|s| !s.trim().is_empty()) {
-        Some(env) => format!("{provider} · {env}"),
-        None => format!("{provider} · (legacy / unconfigured)"),
-    }
-}
-
 fn sum_optional<const N: usize>(values: [Option<u64>; N]) -> Option<u64> {
     let mut any = false;
     let mut acc = 0u64;
@@ -774,15 +933,18 @@ pub(crate) fn aggregate_usage(
         }
     }
 
-    let mut total_input: Option<u64> = None;
-    let mut total_output: Option<u64> = None;
-    let mut total_reasoning: Option<u64> = None;
-    let mut total_cache_read: Option<u64> = None;
-    let mut total_cache_write: Option<u64> = None;
+    let mut total_input = ReportedSum::default();
+    let mut total_output = ReportedSum::default();
+    let mut total_generated = ReportedSum::default();
+    let mut total_reasoning = ReportedSum::default();
+    let mut total_cache_read = ReportedSum::default();
+    let mut total_cache_write = ReportedSum::default();
 
-    let mut matched_requests: Vec<&StoredUsageRequest> = Vec::new();
-    let mut llm_ok = 0u64;
-    let mut llm_failed = 0u64;
+    let mut matched_responses: Vec<&StoredUsageRequest> = Vec::new();
+    let mut overall = UsageAmount::default();
+    let mut partial = UsageAmount::default();
+    let mut compaction = UsageAmount::default();
+    let mut cache_ratio = CacheReadRatio::default();
 
     let mut main_sessions = 0u64;
     let mut delegated_sessions = 0u64;
@@ -795,15 +957,14 @@ pub(crate) fn aggregate_usage(
         reasoning: u64,
         cache_read: u64,
         cache_write: u64,
-        total: u64,
+        amount: UsageAmount,
         requests: u64,
         sessions: BTreeSet<String>,
         model_tokens: HashMap<String, u64>,
     }
     let mut daily_map: BTreeMap<i64, DayAcc> = BTreeMap::new();
     let mut hourly_tokens = [0u64; 24];
-    let mut today_tokens_sum = 0u64;
-    let mut today_has_tokens = false;
+    let mut today = UsageAmount::default();
 
     #[derive(Default)]
     struct ModelAcc {
@@ -813,7 +974,8 @@ pub(crate) fn aggregate_usage(
         reasoning: u64,
         cache_read: u64,
         cache_write: u64,
-        total: u64,
+        amount: UsageAmount,
+        cache_ratio: CacheReadRatio,
         sessions: BTreeSet<String>,
     }
     let mut model_map: HashMap<String, ModelAcc> = HashMap::new();
@@ -823,7 +985,7 @@ pub(crate) fn aggregate_usage(
         provider: String,
         api_key_env: Option<String>,
         requests: u64,
-        total: u64,
+        amount: UsageAmount,
         models: BTreeSet<String>,
         sessions: BTreeSet<String>,
         last_used_ms: i64,
@@ -850,9 +1012,8 @@ pub(crate) fn aggregate_usage(
         let s_key = UsageLedger::session_key(&s.agent_id, &s.session_id);
         let mut sess_matched_any = false;
         let mut sess_reqs = 0u64;
-        let mut sess_total = 0u64;
-        let mut sess_input = 0u64;
-        let mut sess_cache_read = 0u64;
+        let mut sess_amount = UsageAmount::default();
+        let mut sess_cache_ratio = CacheReadRatio::default();
         let mut sess_last_ms = 0i64;
         let mut sess_date_match = request.date.is_none();
         let mut sess_model_tokens: HashMap<&str, u64> = HashMap::new();
@@ -878,26 +1039,33 @@ pub(crate) fn aggregate_usage(
             }
 
             sess_matched_any = true;
-            sess_reqs += 1;
+            let response = u64::from(r.kind.is_response());
+            sess_reqs += response;
             sess_last_ms = sess_last_ms.max(r.recorded_at_ms);
-            matched_requests.push(r);
+            let amount = r.amount();
+            match r.kind {
+                UsageKind::Response => matched_responses.push(r),
+                UsageKind::Partial => partial.add(amount),
+                UsageKind::Compaction => compaction.add(amount),
+            }
+            overall.add(amount);
+            cache_ratio.add(r);
 
-            add_opt(&mut total_input, r.input);
-            add_opt(&mut total_output, r.output);
-            add_opt(&mut total_reasoning, r.reasoning);
-            add_opt(&mut total_cache_read, r.cache_read);
-            add_opt(&mut total_cache_write, r.cache_write);
+            total_input.add(r.input);
+            total_output.add(r.output);
+            total_generated.add(r.generated_tokens());
+            total_reasoning.add(r.reasoning);
+            total_cache_read.add(r.cache_read);
+            total_cache_write.add(r.cache_write);
 
             let inp = r.input.unwrap_or(0);
             let out = r.output.unwrap_or(0);
             let rsn = r.reasoning.unwrap_or(0);
             let cr = r.cache_read.unwrap_or(0);
             let cw = r.cache_write.unwrap_or(0);
-            let req_tok = r.total_tokens().unwrap_or(0);
-
-            sess_total = sess_total.saturating_add(req_tok);
-            sess_input = sess_input.saturating_add(inp);
-            sess_cache_read = sess_cache_read.saturating_add(cr);
+            let req_tok = amount.total.unwrap_or(0);
+            sess_amount.add(amount);
+            sess_cache_ratio.add(r);
             *sess_model_tokens.entry(r.model.as_str()).or_default() += req_tok;
 
             let date_str = format_date(r_y, r_m, r_d);
@@ -916,37 +1084,35 @@ pub(crate) fn aggregate_usage(
             day.reasoning = day.reasoning.saturating_add(rsn);
             day.cache_read = day.cache_read.saturating_add(cr);
             day.cache_write = day.cache_write.saturating_add(cw);
-            day.total = day.total.saturating_add(req_tok);
-            day.requests += 1;
+            day.amount.add(amount);
+            day.requests += response;
             day.sessions.insert(s_key.clone());
             *day.model_tokens.entry(r.model.clone()).or_default() += req_tok;
 
-            if r_days == today_days
-                && let Some(tok) = r.total_tokens()
-            {
-                hourly_tokens[usize::from(r_hour)] =
-                    hourly_tokens[usize::from(r_hour)].saturating_add(tok);
-                today_tokens_sum = today_tokens_sum.saturating_add(tok);
-                today_has_tokens = true;
+            if r_days == today_days {
+                let hour = &mut hourly_tokens[usize::from(r_hour)];
+                *hour = hour.saturating_add(req_tok);
+                today.add(amount);
             }
 
             let m_acc = model_map.entry(r.model.clone()).or_default();
-            m_acc.requests += 1;
+            m_acc.requests += response;
             m_acc.input = m_acc.input.saturating_add(inp);
             m_acc.output = m_acc.output.saturating_add(out);
             m_acc.reasoning = m_acc.reasoning.saturating_add(rsn);
             m_acc.cache_read = m_acc.cache_read.saturating_add(cr);
             m_acc.cache_write = m_acc.cache_write.saturating_add(cw);
-            m_acc.total = m_acc.total.saturating_add(req_tok);
+            m_acc.amount.add(amount);
+            m_acc.cache_ratio.add(r);
             m_acc.sessions.insert(s_key.clone());
 
             let k_acc = key_map.entry(kp).or_insert_with(|| KeyAcc {
-                provider: r.provider.clone(),
-                api_key_env: r.api_key_env.clone(),
+                provider: r.provider().to_owned(),
+                api_key_env: r.api_key_env().map(str::to_owned),
                 ..KeyAcc::default()
             });
-            k_acc.requests += 1;
-            k_acc.total = k_acc.total.saturating_add(req_tok);
+            k_acc.requests += response;
+            k_acc.amount.add(amount);
             k_acc.models.insert(r.model.clone());
             k_acc.sessions.insert(s_key.clone());
             k_acc.last_used_ms = k_acc.last_used_ms.max(r.recorded_at_ms);
@@ -976,21 +1142,12 @@ pub(crate) fn aggregate_usage(
             } else {
                 main_sessions += 1;
             }
-            if request.model.is_none() && request.key_profile.is_none() {
-                llm_ok += s.llm_ok.min(sess_reqs.max(s.llm_ok));
-                llm_failed += s.llm_failed;
-            } else {
-                llm_ok += sess_reqs;
-            }
             if sess_date_match && !s.deleted {
                 let primary_model = sess_model_tokens
                     .into_iter()
                     .max_by_key(|(_, tok)| *tok)
                     .map(|(m, _)| m.to_owned())
                     .unwrap_or_else(|| s.default_model.clone());
-                let cache_denom = sess_input.saturating_add(sess_cache_read);
-                let cache_hit_pct = (cache_denom > 0)
-                    .then(|| (sess_cache_read as f64 / cache_denom as f64) * 100.0);
                 session_rows.push(SessionUsageRow {
                     agent_id: s.agent_id.clone(),
                     session_id: s.session_id.clone(),
@@ -1000,8 +1157,9 @@ pub(crate) fn aggregate_usage(
                     is_delegated: s.is_delegated,
                     delegated_tasks: s.delegated_tasks,
                     requests: sess_reqs,
-                    total: sess_total,
-                    cache_hit_pct,
+                    total: sess_amount.total.unwrap_or(0),
+                    total_coverage: sess_amount.total_coverage,
+                    cache_hit_pct: sess_cache_ratio.pct(),
                     last_activity_ms: sess_last_ms.max(s.last_activity_ms),
                     ephemeral: s.ephemeral,
                     delegated_by: s.delegated_by.clone(),
@@ -1012,31 +1170,26 @@ pub(crate) fn aggregate_usage(
         }
     }
 
-    let total_tokens = sum_optional([
-        total_input,
-        total_output,
-        total_reasoning,
-        total_cache_read,
-        total_cache_write,
-    ]);
-    let cache_hit_pct = total_cache_read.and_then(|cr| {
-        let denom = total_input.unwrap_or(0).saturating_add(cr);
-        (denom > 0).then(|| (cr as f64 / denom as f64) * 100.0)
-    });
     let tokens = UsageTokenTotals {
-        total: total_tokens,
-        input: total_input,
-        output: total_output,
-        reasoning: total_reasoning,
-        cache_read: total_cache_read,
-        cache_write: total_cache_write,
-        cache_hit_pct,
+        total: overall.total,
+        total_coverage: overall.total_coverage,
+        input: total_input.complete(),
+        output: total_output.complete(),
+        generated_output: total_generated.complete(),
+        reasoning: total_reasoning.complete(),
+        cache_read: total_cache_read.complete(),
+        cache_write: total_cache_write.complete(),
+        cache_hit_pct: cache_ratio.pct(),
     };
 
-    let rates = compute_rates(&matched_requests, llm_ok, llm_failed);
+    let rates = compute_rates(&matched_responses);
 
     let active_days = daily_map.len() as u64;
-    let peak_day_tokens = daily_map.values().map(|d| d.total).max().unwrap_or(0);
+    let peak_day_tokens = daily_map
+        .values()
+        .filter_map(|d| d.amount.total)
+        .max()
+        .unwrap_or(0);
     let (current_streak, longest_streak) = compute_streaks(today_days, &daily_map);
 
     let daily: Vec<DailyUsageRow> = daily_map
@@ -1054,7 +1207,8 @@ pub(crate) fn aggregate_usage(
                 reasoning: d.reasoning,
                 cache_read: d.cache_read,
                 cache_write: d.cache_write,
-                total: d.total,
+                total: d.amount.total.unwrap_or(0),
+                total_coverage: d.amount.total_coverage,
                 requests: d.requests,
                 sessions: d.sessions.len() as u64,
                 top_model,
@@ -1064,20 +1218,18 @@ pub(crate) fn aggregate_usage(
 
     let mut by_model: Vec<ModelUsageRow> = model_map
         .into_iter()
-        .map(|(model, acc)| {
-            let denom = acc.input.saturating_add(acc.cache_read);
-            ModelUsageRow {
-                model,
-                requests: acc.requests,
-                input: acc.input,
-                output: acc.output,
-                reasoning: acc.reasoning,
-                cache_read: acc.cache_read,
-                cache_write: acc.cache_write,
-                total: acc.total,
-                cache_hit_pct: (denom > 0).then(|| (acc.cache_read as f64 / denom as f64) * 100.0),
-                sessions: acc.sessions.len() as u64,
-            }
+        .map(|(model, acc)| ModelUsageRow {
+            model,
+            requests: acc.requests,
+            input: acc.input,
+            output: acc.output,
+            reasoning: acc.reasoning,
+            cache_read: acc.cache_read,
+            cache_write: acc.cache_write,
+            total: acc.amount.total.unwrap_or(0),
+            total_coverage: acc.amount.total_coverage,
+            cache_hit_pct: acc.cache_ratio.pct(),
+            sessions: acc.sessions.len() as u64,
         })
         .collect();
     by_model.sort_by(|a, b| b.total.cmp(&a.total).then_with(|| a.model.cmp(&b.model)));
@@ -1089,7 +1241,8 @@ pub(crate) fn aggregate_usage(
             provider: acc.provider,
             api_key_env: acc.api_key_env,
             requests: acc.requests,
-            total: acc.total,
+            total: acc.amount.total.unwrap_or(0),
+            total_coverage: acc.amount.total_coverage,
             models: acc.models.into_iter().collect(),
             sessions: acc.sessions.len() as u64,
             last_used_ms: acc.last_used_ms,
@@ -1124,7 +1277,9 @@ pub(crate) fn aggregate_usage(
         sessions_total: main_sessions.saturating_add(delegated_sessions),
         main_sessions,
         delegated_sessions,
-        requests_total: matched_requests.len() as u64,
+        requests_total: matched_responses.len() as u64,
+        partial_usage: partial.reported(),
+        compaction_usage: compaction.reported(),
         active_days,
         current_streak,
         longest_streak,
@@ -1134,7 +1289,8 @@ pub(crate) fn aggregate_usage(
         today_label,
         now_hour,
         hourly_tokens,
-        today_tokens: today_has_tokens.then_some(today_tokens_sum),
+        today_tokens: today.total,
+        today_total_coverage: today.total_coverage,
         by_model,
         by_key,
         top_sessions: session_rows,
@@ -1145,23 +1301,14 @@ pub(crate) fn aggregate_usage(
     }
 }
 
-fn compute_rates(
-    requests: &[&StoredUsageRequest],
-    llm_ok: u64,
-    llm_failed: u64,
-) -> UsageRateTotals {
-    let denom = llm_ok.saturating_add(llm_failed);
-    let success_pct = (denom > 0).then(|| (llm_ok as f64 / denom as f64) * 100.0);
+fn compute_rates(requests: &[&StoredUsageRequest]) -> UsageRateTotals {
     if requests.is_empty() {
-        return UsageRateTotals {
-            success_pct,
-            ..UsageRateTotals::default()
-        };
+        return UsageRateTotals::default();
     }
 
     let mut active_minutes: BTreeSet<i64> = BTreeSet::new();
     let mut total_tok = 0u64;
-    let mut any_tok = false;
+    let mut complete_tokens = true;
     let mut timeline: Vec<(i64, u64)> = Vec::with_capacity(requests.len());
     let mut ttft_sum = 0f64;
     let mut ttft_n = 0u64;
@@ -1170,23 +1317,16 @@ fn compute_rates(
 
     for r in requests {
         active_minutes.insert(r.recorded_at_ms.div_euclid(60_000));
-        let tok = r.total_tokens().unwrap_or(0);
-        if r.total_tokens().is_some() {
-            any_tok = true;
-            total_tok = total_tok.saturating_add(tok);
-        }
+        let amount = r.amount();
+        let tok = amount.total.unwrap_or(0);
+        complete_tokens &= amount.total_coverage.is_none() && amount.total.is_some();
+        total_tok = total_tok.saturating_add(tok);
         timeline.push((r.recorded_at_ms, tok));
-        if let Some(ttft) = r.first_token_ms.or(r.duration_ms) {
+        if let Some(ttft) = r.first_token_ms {
             ttft_sum += ttft as f64;
             ttft_n += 1;
         }
-        let gen_out = r.output.or(r.reasoning).map(|_| {
-            r.output
-                .unwrap_or(0)
-                .saturating_add(r.reasoning.unwrap_or(0))
-        });
-        if !r.aborted
-            && let Some(out) = gen_out
+        if let Some(out) = r.generated_tokens()
             && out >= 10
             && let (Some(ft), Some(dur)) = (r.first_token_ms, r.duration_ms)
             && let Some(gen_ms) = dur.checked_sub(ft)
@@ -1217,9 +1357,9 @@ fn compute_rates(
     UsageRateTotals {
         active_rpm: (mins > 0.0).then(|| requests.len() as f64 / mins),
         peak_rpm: Some(peak_rpm),
-        active_tpm: (mins > 0.0 && any_tok).then(|| total_tok as f64 / mins),
-        peak_tpm: any_tok.then_some(peak_tpm),
-        success_pct,
+        active_tpm: (mins > 0.0 && complete_tokens).then(|| total_tok as f64 / mins),
+        peak_tpm: complete_tokens.then_some(peak_tpm),
+        success_pct: None,
         avg_ttft_ms: (ttft_n > 0).then(|| ttft_sum / ttft_n as f64),
         speed_tok_s: (speed_ms > 0).then(|| speed_tok as f64 / (speed_ms as f64 / 1_000.0)),
     }
@@ -1256,10 +1396,6 @@ fn compute_streaks<T>(today_days: i64, daily: &BTreeMap<i64, T>) -> (u64, u64) {
     (current, longest)
 }
 
-/// Helper keeping `Usage` import live for doc/test parity.
-#[allow(dead_code)]
-fn _usage_type_anchor(_: Usage) {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1275,6 +1411,106 @@ mod tests {
             true,
             0,
         )
+    }
+
+    #[test]
+    fn measured_totals_include_partial_and_utility_without_manufacturing_coverage() {
+        use minicore_host_protocol::TurnId;
+        use minicore_host_runtime::{
+            AssistantHistory, LoopId,
+            model::{ModelFinishReason, ModelPartial, ModelRef, ReasoningPreference},
+        };
+        use minicore_host_storage::UtilityUsageSample;
+
+        let mut session = retained_entry();
+        let sid = session.session_id.clone();
+        let turn_id = TurnId::new().unwrap();
+        let loop_id = LoopId::new().unwrap();
+        let model: ModelRef = "alias/model".parse().unwrap();
+        let actual_source = ModelUsageSource {
+            provider: "provider".into(),
+            credential: ModelCredentialSource::Environment("TEST_LABEL".into()),
+        };
+        let assistant = |position, usage, timing| {
+            let mut record = HistoryRecord::new(
+                sid.clone(),
+                position,
+                HistoryEntry::Runtime {
+                    turn_id: turn_id.clone(),
+                    response_index: 0,
+                    item: HistoryItem::Assistant(AssistantHistory {
+                        loop_id,
+                        request_index: 0,
+                        model: model.clone(),
+                        reasoning: ReasoningPreference::Auto,
+                        content: Vec::new(),
+                        provider_replay: None,
+                        finish_reason: ModelFinishReason::Stop,
+                        usage,
+                        timing,
+                    }),
+                },
+            );
+            record.usage_source = Some(actual_source.clone());
+            record
+        };
+        let ordinary = assistant(
+            0,
+            Usage::default()
+                .with_cache_read_tokens(Some(40))
+                .with_provider_total_tokens(Some(125)),
+            Some(ModelTiming {
+                first_token_ms: None,
+                duration_ms: Some(1600),
+            }),
+        );
+        let mut partial = HistoryRecord::new(
+            sid.clone(),
+            1,
+            HistoryEntry::Partial {
+                turn_id: turn_id.clone(),
+                loop_id,
+                response_index: 1,
+                partial: ModelPartial {
+                    request_index: 1,
+                    content: Vec::new(),
+                    incomplete_tool_calls: Vec::new(),
+                    usage: Some(Usage::default().with_provider_token_parts(Some(7), Some(0))),
+                    provider_replay: None,
+                },
+            },
+        );
+        partial.usage_model = Some(model.clone());
+        partial.usage_source = Some(actual_source.clone());
+        let mut utility = HistoryRecord::new(sid.clone(), 2, HistoryEntry::UtilityUsage);
+        utility.usage_model = Some(model.clone());
+        utility.usage_source = Some(actual_source.clone());
+        utility.utility_usage = vec![UtilityUsageSample::new(Some(
+            Usage::default().with_provider_token_parts(Some(2), Some(1)),
+        ))];
+        let wire = serde_json::to_vec(&[ordinary, partial, utility]).unwrap();
+        let native: Vec<HistoryRecord> = serde_json::from_slice(&wire).unwrap();
+        session.ingest(&native);
+        let query = |session: &StoredSessionUsage| {
+            aggregate_usage(&[session], &UsageQueryRequest::default(), now_unix_ms())
+        };
+        let result = query(&session);
+        assert_eq!(result.tokens.total, Some(135));
+        assert_eq!(result.tokens.total_coverage, None);
+        assert_eq!(result.tokens.cache_hit_pct, None);
+        assert_eq!(result.rates.avg_ttft_ms, None);
+        assert_eq!(result.requests_total, 1);
+        assert_eq!(result.partial_usage.unwrap().total, Some(7));
+        assert_eq!(result.compaction_usage.unwrap().total, Some(3));
+        assert_eq!(result.by_key[0].key_profile, "provider · TEST_LABEL");
+        session.ingest(&[assistant(3, Usage::default(), None)]);
+        let with_unknown = query(&session);
+        assert_eq!(with_unknown.tokens.total, Some(135));
+        assert_eq!(
+            with_unknown.tokens.total_coverage,
+            Some(UsageTotalCoverage::Partial)
+        );
+        assert_eq!(with_unknown.requests_total, 2);
     }
 
     #[test]
@@ -1336,13 +1572,17 @@ mod tests {
             false,
             1_795_860_000_000,
         );
-        main.llm_ok = 1;
         main.requests.push(StoredUsageRequest {
             position: 1,
             recorded_at_ms: 1_795_860_000_000,
             model: "cus-resp/gpt-6-luna".into(),
-            provider: "cus-resp".into(),
-            api_key_env: Some("CUS_RESP_API_KEY".into()),
+            source: Some(ModelUsageSource {
+                provider: "cus-resp".into(),
+                credential: ModelCredentialSource::Environment("CUS_RESP_API_KEY".into()),
+            }),
+            kind: UsageKind::Response,
+            provider_tokens: None,
+            provider_total: None,
             input: Some(1_000),
             output: Some(200),
             reasoning: Some(50),
@@ -1350,7 +1590,6 @@ mod tests {
             cache_write: Some(100),
             first_token_ms: Some(800),
             duration_ms: Some(3_800),
-            aborted: false,
         });
         ledger
             .persistent
@@ -1385,13 +1624,17 @@ mod tests {
             err: 0,
         };
         eph.tools.insert("bash".into(), (2, 2));
-        eph.llm_ok = 1;
         eph.requests.push(StoredUsageRequest {
             position: 1,
             recorded_at_ms: 1_795_860_010_000,
             model: "cus-resp/gpt-6-luna".into(),
-            provider: "cus-resp".into(),
-            api_key_env: Some("CUS_RESP_API_KEY".into()),
+            source: Some(ModelUsageSource {
+                provider: "cus-resp".into(),
+                credential: ModelCredentialSource::Environment("CUS_RESP_API_KEY".into()),
+            }),
+            kind: UsageKind::Response,
+            provider_tokens: None,
+            provider_total: None,
             input: Some(500),
             output: Some(100),
             reasoning: None,
@@ -1399,7 +1642,6 @@ mod tests {
             cache_write: None,
             first_token_ms: Some(600),
             duration_ms: Some(2_600),
-            aborted: false,
         });
         ledger.record_retained(Some(dir.path()), eph).unwrap();
 

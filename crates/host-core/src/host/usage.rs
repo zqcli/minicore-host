@@ -4,7 +4,6 @@ use crate::session::UsageHistoryDelta;
 use crate::usage::{
     StoredSessionUsage, UsageLedger, UsageQueryRequest, UsageQueryResult, now_unix_ms,
 };
-use minicore_host_storage::HistoryRecord;
 use std::collections::{BTreeSet, HashMap};
 
 impl Host {
@@ -316,7 +315,7 @@ fn merge_usage(entry: &mut StoredSessionUsage, update: UsageHistoryDelta) -> boo
     let start = update
         .records
         .partition_point(|r| r.position < entry.scanned_records as u64);
-    ingest_native(entry, &update.records[start..]);
+    entry.ingest(&update.records[start..]);
     entry.scanned_records = update.total_len;
     entry.last_activity_ms = entry.last_activity_ms.max(time);
     entry.title = update.info.title;
@@ -332,11 +331,6 @@ fn merge_usage(entry: &mut StoredSessionUsage, update: UsageHistoryDelta) -> boo
 }
 
 // Adapter to the base aggregation until the native fact collection is integrated.
-fn ingest_native(entry: &mut StoredSessionUsage, records: &[HistoryRecord]) {
-    let records: Vec<_> = records.iter().map(HistoryRecordData::from_record).collect();
-    entry.ingest(&records, &HashMap::new());
-}
-
 fn usage_storage_fault(error: std::io::Error) -> Fault {
     Fault::new(
         FaultKind::HostStorageUnavailable,
@@ -351,7 +345,7 @@ mod tests {
         LoopId, UserInput,
         history::{UserHistory, UserMessageKind},
     };
-    use minicore_host_storage::HistoryEntry;
+    use minicore_host_storage::{HistoryEntry, HistoryRecord};
 
     #[test]
     fn overlapping_native_snapshots_do_not_repeat_input_or_retreat_the_watermark() {
