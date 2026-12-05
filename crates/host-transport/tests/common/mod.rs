@@ -34,6 +34,7 @@ pub struct FixtureModel {
     pub started: Semaphore,
     pub finish: Arc<Semaphore>,
     pub calls: AtomicUsize,
+    pub usage: Mutex<Option<minicore_host_runtime::model::Usage>>,
 }
 impl Model for FixtureModel {
     fn descriptor(&self) -> &ModelDescriptor {
@@ -47,8 +48,12 @@ impl Model for FixtureModel {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.started.add_permits(1);
         let finish = Arc::clone(&self.finish);
+        let usage = *self.usage.lock().unwrap();
         Box::pin(async move {
-            let first = stream::iter([Ok(ModelEvent::text_delta("fixture output"))]);
+            let first = stream::iter(
+                std::iter::once(Ok(ModelEvent::text_delta("fixture output")))
+                    .chain(usage.map(|usage| Ok(ModelEvent::Usage { usage }))),
+            );
             let last = stream::once(async move {
                 finish.acquire_owned().await.unwrap().forget();
                 Ok(ModelEvent::Finish {
@@ -147,6 +152,7 @@ pub fn fixture() -> (Arc<Host>, Arc<FixtureResources>) {
         started: Semaphore::new(0),
         finish: Arc::new(Semaphore::new(0)),
         calls: AtomicUsize::new(0),
+        usage: Mutex::new(None),
     });
     let resources = Arc::new(FixtureResources {
         model,
