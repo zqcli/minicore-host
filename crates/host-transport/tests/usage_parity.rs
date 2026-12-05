@@ -42,9 +42,9 @@ async fn recorded_usage_is_identical_over_embedded_stdio_and_wss() {
             .usage_query(request.clone(), options(5_000))
             .await
             .unwrap();
-        assert_eq!(value(&result.tokens), value(&expected.tokens));
+        assert_eq!(result.tokens, expected.tokens);
         assert_eq!(result.requests_total, expected.requests_total);
-        assert_eq!(value(&result.by_model), value(&expected.by_model));
+        assert_eq!(result.by_model, expected.by_model);
     }
     wss_client.close();
     stdio_client.close();
