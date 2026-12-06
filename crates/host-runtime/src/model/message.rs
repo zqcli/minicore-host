@@ -1,4 +1,4 @@
-use super::{ModelValueError, ProviderReplay};
+use super::{ModelValueError, ProviderReplay, WebSearchCall};
 use crate::ids::ToolCallId;
 use crate::tools::{ToolName, ToolOutput, ToolResultOutcome};
 use crate::value::{normalize_model_text, valid_text};
@@ -12,6 +12,7 @@ pub enum AssistantPart {
     Text(Arc<str>),
     Reasoning(ReasoningContent),
     ToolCall(ToolCall),
+    WebSearch(WebSearchCall),
 }
 
 #[derive(Deserialize)]
@@ -25,6 +26,7 @@ enum AssistantPartWire {
     Text(Arc<str>),
     Reasoning(ReasoningContent),
     ToolCall(ToolCall),
+    WebSearch(WebSearchCall),
 }
 
 #[derive(Clone, Eq, PartialEq, Serialize)]
@@ -98,6 +100,10 @@ impl fmt::Debug for AssistantPart {
                 .debug_tuple("AssistantPart::ToolCall")
                 .field(call)
                 .finish(),
+            Self::WebSearch(call) => formatter
+                .debug_tuple("AssistantPart::WebSearch")
+                .field(call)
+                .finish(),
         }
     }
 }
@@ -155,14 +161,21 @@ impl AssistantPart {
                     Err(ModelValueError::InvalidText)
                 }
             }
-            Self::Reasoning(_) | Self::ToolCall(_) => Ok(()),
+            Self::Reasoning(_) | Self::ToolCall(_) | Self::WebSearch(_) => Ok(()),
         }
     }
 
     pub const fn as_tool_call(&self) -> Option<&ToolCall> {
         match self {
             Self::ToolCall(call) => Some(call),
-            Self::Text(_) | Self::Reasoning(_) => None,
+            Self::Text(_) | Self::Reasoning(_) | Self::WebSearch(_) => None,
+        }
+    }
+
+    pub const fn as_web_search(&self) -> Option<&WebSearchCall> {
+        match self {
+            Self::WebSearch(call) => Some(call),
+            Self::Text(_) | Self::Reasoning(_) | Self::ToolCall(_) => None,
         }
     }
 }
@@ -178,6 +191,7 @@ impl<'de> Deserialize<'de> for AssistantPart {
             }
             AssistantPartWire::Reasoning(reasoning) => Self::Reasoning(reasoning),
             AssistantPartWire::ToolCall(call) => Self::ToolCall(call),
+            AssistantPartWire::WebSearch(call) => Self::WebSearch(call),
         };
         value.validate().map_err(serde::de::Error::custom)?;
         Ok(value)

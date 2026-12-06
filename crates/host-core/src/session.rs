@@ -89,6 +89,7 @@ impl ActiveTurn {
     fn claim_terminal(&mut self, outcome: TurnOutcome, fault: Option<Fault>) -> bool {
         let newly_claimed = self.info.outcome.is_none();
         if newly_claimed {
+            let fault = fault.map(Fault::ensure_diagnostic_id);
             if self.info.state == TurnState::Cancelling {
                 self.info.outcome = Some(TurnOutcome::Cancelled);
                 self.info.cleanup_faults.extend(fault);

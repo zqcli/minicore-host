@@ -86,7 +86,7 @@ impl Tool for TestTool {
                 Action::Success => Ok(ToolExecutionOutcome::Completed(
                     ToolOutput::new("done").unwrap(),
                 )),
-                Action::Failed => Err(ToolError::Failed),
+                Action::Failed => Err(ToolError::Failed(None)),
                 Action::FailedWithOutput => Ok(ToolExecutionOutcome::Failed(
                     ToolOutput::new("missing required field `target`").unwrap(),
                 )),
@@ -452,7 +452,7 @@ async fn accepted_answer_is_retained_when_cancellation_wins_before_tool_executio
 async fn internal_tool_failures_stop_the_batch_and_preserve_failed_call_facts() {
     for (action, reason) in [
         (
-            Action::Error(ToolError::Internal),
+            Action::Error(ToolError::Internal(None)),
             "tool operation failed internally",
         ),
         (

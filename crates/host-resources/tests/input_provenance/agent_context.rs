@@ -347,8 +347,9 @@ async fn workspace_agents_md_scoping_prompt_concat_and_live_team_collaboration()
             .any(|msg| msg.contains("agent(inspect, target:{\"kind\":\"team\"})"))
     );
     assert!(api_sys1.iter().any(|msg| {
-        msg.contains("Avoid repeating content between agent(send) and your final Assistant reply")
-            && msg.contains("message_id")
+        msg.contains(
+            "Work quietly and deliver your complete result once in your final Assistant reply",
+        ) && msg.contains("Before delivering your final answer when you have delegated children")
     }));
 
     // auth-api calls wait() before Peer B even exists.

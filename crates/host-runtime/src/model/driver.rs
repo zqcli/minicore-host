@@ -14,7 +14,7 @@ use crate::value::Text;
 use super::port::{Model, ModelCallContext, ModelDescriptor};
 #[cfg(test)]
 use super::response::ModelEvent;
-use super::{DeliveryState, ModelError, ModelErrorKind};
+use super::{DeliveryState, ModelError, ModelErrorKind, WebSearchCall};
 use super::{ModelRequest, ModelResponse, ModelRetryProgress};
 
 mod assembler;
@@ -48,12 +48,14 @@ impl ModelDriverConfig {
 pub(crate) enum ModelDriverProgress {
     TextDelta(Text),
     ReasoningDelta(Text),
+    WebSearchUpdate(WebSearchCall),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ModelCallEvent {
     TextDelta(Text),
     ReasoningDelta(Text),
+    WebSearchUpdate(WebSearchCall),
     AttemptStarted(u8),
     RetryWaiting(ModelRetryProgress),
 }
@@ -159,6 +161,7 @@ impl<'a> ModelDriver<'a> {
             let event = match event {
                 ModelCallEvent::TextDelta(text) => ModelDriverProgress::TextDelta(text),
                 ModelCallEvent::ReasoningDelta(text) => ModelDriverProgress::ReasoningDelta(text),
+                ModelCallEvent::WebSearchUpdate(call) => ModelDriverProgress::WebSearchUpdate(call),
                 _ => return,
             };
             let _ = progress.send(event);
@@ -347,6 +350,9 @@ impl<'a> ModelDriver<'a> {
                                 }
                                 ModelDriverProgress::ReasoningDelta(text) => {
                                     ModelCallEvent::ReasoningDelta(text)
+                                }
+                                ModelDriverProgress::WebSearchUpdate(call) => {
+                                    ModelCallEvent::WebSearchUpdate(call)
                                 }
                             });
                             // Let cancellation and controls run between immediately ready deltas.

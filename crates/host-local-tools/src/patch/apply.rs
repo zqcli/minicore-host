@@ -169,7 +169,9 @@ fn apply_resolved_hunks(
         append_source_line(source_lines, &mut source_cursor, &mut builder)?;
     }
     if source_cursor != source_lines.len() {
-        return Err(PatchError::Control(ToolError::Internal));
+        return Err(PatchError::Control(ToolError::internal(
+            "patch applier cursor did not reach end of source",
+        )));
     }
     Ok(builder.value)
 }
@@ -245,9 +247,9 @@ fn append_source_line(
         "patch references line past end of file",
     ))?;
     builder.append(line.text, line.ending)?;
-    *cursor = cursor
-        .checked_add(1)
-        .ok_or(PatchError::Control(ToolError::Internal))?;
+    *cursor = cursor.checked_add(1).ok_or_else(|| {
+        PatchError::Control(ToolError::internal("patch source line cursor overflow"))
+    })?;
     Ok(())
 }
 
@@ -263,15 +265,15 @@ fn apply_patch_content(
             let line = matching_source_line(content, source, *cursor)?;
             let ending = content.context_new_ending.unwrap_or(line.ending);
             builder.append(line.text, ending)?;
-            *cursor = cursor
-                .checked_add(1)
-                .ok_or(PatchError::Control(ToolError::Internal))?;
+            *cursor = cursor.checked_add(1).ok_or_else(|| {
+                PatchError::Control(ToolError::internal("patch context line cursor overflow"))
+            })?;
         }
         PatchLineKind::Remove => {
             matching_source_line(content, source, *cursor)?;
-            *cursor = cursor
-                .checked_add(1)
-                .ok_or(PatchError::Control(ToolError::Internal))?;
+            *cursor = cursor.checked_add(1).ok_or_else(|| {
+                PatchError::Control(ToolError::internal("patch removal line cursor overflow"))
+            })?;
         }
         PatchLineKind::Add => {
             let ending = if content.new_no_newline {

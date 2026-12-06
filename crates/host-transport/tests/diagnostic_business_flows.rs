@@ -329,7 +329,7 @@ async fn phase1_diagnostics_cover_core_business_flows_without_leaking_private_co
         HeaderReply::tool_call(
             "call-wait-1",
             "agent",
-            json!({"action": "wait", "mode": "all", "timeout_ms": 5000}),
+            json!({"action": "wait", "timeout_ms": 5000}),
             None,
         ),
         HeaderReply::text(None),

@@ -1095,34 +1095,34 @@ async fn rejected_agent_send_is_failed_tool_without_failing_parent_turn() {
     );
 }
 
+async fn next_pair(
+    f: &mut Fixture,
+    first_session: &SessionRef,
+    second_session: &SessionRef,
+) -> (ModelCall, ModelCall) {
+    let mut first = None;
+    let mut second = None;
+    for _ in 0..2 {
+        let call = tokio::time::timeout(std::time::Duration::from_secs(5), f.calls.recv())
+            .await
+            .expect("actual owner must progress")
+            .unwrap();
+        if &call.source.session == first_session && first.is_none() {
+            first = Some(call);
+        } else if &call.source.session == second_session && second.is_none() {
+            second = Some(call);
+        } else {
+            panic!(
+                "unexpected concurrent call session: {:?}",
+                call.source.session
+            );
+        }
+    }
+    (first.unwrap(), second.unwrap())
+}
+
 #[tokio::test]
 async fn child_send_defaults_to_steer_while_explicit_follow_up_waits_for_next_turn() {
-    async fn next_pair(
-        f: &mut Fixture,
-        first_session: &SessionRef,
-        second_session: &SessionRef,
-    ) -> (ModelCall, ModelCall) {
-        let mut first = None;
-        let mut second = None;
-        for _ in 0..2 {
-            let call = tokio::time::timeout(std::time::Duration::from_secs(5), f.calls.recv())
-                .await
-                .expect("actual owner must progress")
-                .unwrap();
-            if &call.source.session == first_session && first.is_none() {
-                first = Some(call);
-            } else if &call.source.session == second_session && second.is_none() {
-                second = Some(call);
-            } else {
-                panic!(
-                    "unexpected concurrent call session: {:?}",
-                    call.source.session
-                );
-            }
-        }
-        (first.unwrap(), second.unwrap())
-    }
-
     let mut f = Fixture::new();
     let parent = f.agent().await;
     let child = f.agent().await;
@@ -1152,9 +1152,10 @@ async fn child_send_defaults_to_steer_while_explicit_follow_up_waits_for_next_tu
         "next-step"
     );
     assert_eq!(parent_woke.source.turn, root.source.turn);
+    assert_eq!(parent_woke.last_tool_result()["status"], "input_available");
     assert_eq!(
-        parent_woke.last_tool_result(),
-        json!({"status": "input_available"})
+        parent_woke.last_tool_result()["children"]["running_count"],
+        1
     );
     assert!(
         parent_woke
@@ -1200,28 +1201,32 @@ async fn child_send_defaults_to_steer_while_explicit_follow_up_waits_for_next_tu
     assert!(snap.next_step.is_empty());
     assert!(snap.next_turn.is_empty());
 
-    // Completion can continue the current Turn, but follow-up must remain queued.
+    // A terminal Stop answer completes the current Turn cleanly instead of being
+    // hijacked by queued agent_next_step inputs; the queued completion notification
+    // runs in the next Turn ahead of the explicit agent follow-up.
     parent_woke.complete("parent initial answer");
-    let parent_continued = f.next(&parent).await;
-    assert_eq!(parent_continued.source.turn, root.source.turn);
+    f.finished(&root.source).await;
+    let parent_agent_turn = f.next(&parent).await;
+    assert_ne!(parent_agent_turn.source.turn, root.source.turn);
     assert!(
-        !parent_continued
+        !parent_agent_turn
             .request
             .messages()
             .iter()
             .any(|msg| matches!(msg, ModelMessage::User(text) if text.contains("next-turn note")))
     );
     assert!(
-        parent_continued
+        parent_agent_turn
             .request
             .messages()
             .iter()
             .any(|msg| matches!(msg, ModelMessage::User(text) if text.contains("child done")))
     );
-    parent_continued.complete("parent final answer");
-    f.finished(&root.source).await;
+    parent_agent_turn.complete("parent final answer");
+    f.finished(&parent_agent_turn.source).await;
     let parent_followup = f.next(&parent).await;
     assert_ne!(parent_followup.source.turn, root.source.turn);
+    assert_ne!(parent_followup.source.turn, parent_agent_turn.source.turn);
     assert!(
         parent_followup
             .request
@@ -1602,4 +1607,91 @@ async fn team_inspect_uses_live_session_roles_for_root_child_and_parent() {
     let notified = f.next(&root).await;
     notified.complete("review received");
     f.finished(&notified.source).await;
+}
+
+#[tokio::test]
+async fn wait_stays_wakeable_by_agent_steer_and_settles_all_when_parent_resumes_waiting() {
+    let mut f = Fixture::new();
+    let parent = f.agent().await;
+
+    f.send(&parent, "run two workers in parallel");
+    let root = f.next(&parent).await;
+    root.tool(
+        "spawn-a",
+        json!({"action":"create", "member":"worker-a", "text":"task A"}),
+    );
+    let (parent_call, worker_a) = f.delegated_calls(&parent).await;
+    let worker_a_ref = worker_a.source.session.clone();
+
+    parent_call.tool(
+        "spawn-b",
+        json!({"action":"create", "member":"worker-b", "text":"task B"}),
+    );
+    let (parent_call, worker_b) = f.delegated_calls(&parent).await;
+
+    // Parent waits for all children; wait stays wakeable immediately on any steer
+    // so the parent can judge whether to answer a question or keep waiting.
+    parent_call.tool("wait-all-1", json!({"action":"wait", "timeout_ms":5000}));
+
+    worker_a.tool(
+        "ask-parent",
+        json!({"action":"send", "target":{"kind":"parent"}, "text":"need decision on schema"}),
+    );
+    let (parent_woke, worker_a) = next_pair(&mut f, &parent, &worker_a_ref).await;
+    assert_eq!(parent_woke.source.turn, root.source.turn);
+    assert_eq!(parent_woke.last_tool_result()["status"], "input_available");
+    assert!(
+        parent_woke.request.messages().iter().any(
+            |msg| matches!(msg, ModelMessage::User(t) if t.contains("need decision on schema"))
+        )
+    );
+
+    // Worker A waits for parent reply; parent answers and resumes waiting for all children.
+    worker_a.tool("worker-a-wait", json!({"action":"wait", "timeout_ms":5000}));
+    parent_woke.tool(
+        "reply-a",
+        json!({"action":"send", "target":{"kind":"member", "member":"worker-a"}, "text":"use schema v2"}),
+    );
+    let (parent_after_reply, worker_a_woke) = next_pair(&mut f, &parent, &worker_a_ref).await;
+    assert_eq!(
+        worker_a_woke.last_tool_result()["status"],
+        "input_available"
+    );
+    assert!(
+        worker_a_woke
+            .request
+            .messages()
+            .iter()
+            .any(|msg| matches!(msg, ModelMessage::User(t) if t.contains("use schema v2")))
+    );
+
+    parent_after_reply.tool("wait-all-2", json!({"action":"wait", "timeout_ms":5000}));
+    worker_a_woke.complete("worker A final");
+    f.finished(&worker_a_woke.source).await;
+    let parent_after_a = f.next(&parent).await;
+    assert_eq!(parent_after_a.source.turn, root.source.turn);
+    assert!(matches!(
+        parent_after_a.last_tool_result()["status"].as_str(),
+        Some("input_available" | "child_settled")
+    ));
+
+    // Parent observes worker B is still running and resumes wait until all settle.
+    parent_after_a.tool("wait-all-3", json!({"action":"wait", "timeout_ms":5000}));
+    worker_b.complete("worker B final");
+    f.finished(&worker_b.source).await;
+    let parent_after_all = f.next(&parent).await;
+    assert_eq!(parent_after_all.source.turn, root.source.turn);
+    assert!(matches!(
+        parent_after_all.last_tool_result()["status"].as_str(),
+        Some("all_settled" | "input_available")
+    ));
+    assert!(
+        parent_after_all
+            .request
+            .messages()
+            .iter()
+            .any(|msg| matches!(msg, ModelMessage::User(t) if t.contains("worker B final")))
+    );
+    parent_after_all.complete("both workers integrated");
+    f.finished(&root.source).await;
 }

@@ -14,7 +14,7 @@ pub(super) use compaction::{
     compaction_started, compaction_utilities,
 };
 use minicore_host_diagnostics::{Context, EventData, Scope};
-pub(super) use runtime::{model_reported, model_retry};
+pub(super) use runtime::{model_reported, model_retry, web_search_finished};
 pub(super) use scheduling::Schedule;
 use tracing::Level;
 
@@ -188,7 +188,33 @@ const TURN_ATTRIBUTES: &[&str] = &[
     "duration_ms",
     "requests",
     "tool_rounds",
+    "upstream_status",
+    "upstream_request_id",
+    "provider_type",
+    "provider_code",
+    "retry_after_ms",
 ];
+pub(super) fn attach_fault_metadata(mut data: EventData, fault: &Fault) -> EventData {
+    data = data.fault(fault);
+    if let Some(retry_after_ms) = fault.retry_after_ms() {
+        data = data.attribute("retry_after_ms", retry_after_ms);
+    }
+    if let Some(FaultDetails::Upstream(upstream)) = fault.details() {
+        if let Some(status) = upstream.http_status {
+            data = data.attribute("upstream_status", u64::from(status));
+        }
+        if let Some(request_id) = &upstream.request_id {
+            data = data.attribute("upstream_request_id", request_id.as_str());
+        }
+        if let Some(provider_type) = &upstream.provider_type {
+            data = data.attribute("provider_type", provider_type.as_str());
+        }
+        if let Some(provider_code) = &upstream.provider_code {
+            data = data.attribute("provider_code", provider_code.as_str());
+        }
+    }
+    data
+}
 fn turn_data(source: &TurnIdentity, info: &TurnInfo) -> EventData {
     let mut data = EventData::default()
         .context(turn_context(source))
@@ -206,7 +232,7 @@ fn turn_data(source: &TurnIdentity, info: &TurnInfo) -> EventData {
         );
     }
     if let Some(fault) = &info.fault {
-        data = data.fault(fault);
+        data = attach_fault_metadata(data, fault);
     }
     data
 }

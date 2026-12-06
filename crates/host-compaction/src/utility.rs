@@ -466,10 +466,14 @@ fn summary_text(
         Err(failure) => {
             // Adapter failures already carry the safe original reason and
             // source, including a real HTTP 408. Keep it intact; cancellation
-            // and local deadlines without a response retain the utility kind.
-            if failure.error().upstream().is_some()
-                && failure.error().kind() != ModelErrorKind::Cancelled
-            {
+            // and local deadlines (even mid-stream with a request_id) retain
+            // the utility kind instead of being treated as upstream rejections.
+            let has_upstream_rejection = failure.error().upstream().is_some_and(|source| {
+                source.http_status.is_some_and(|status| status >= 400)
+                    || source.provider_type.is_some()
+                    || source.provider_code.is_some()
+            });
+            if has_upstream_rejection && failure.error().kind() != ModelErrorKind::Cancelled {
                 return Err(CompactionError::Model(failure.into_error()));
             }
             return Err(match failure.error().kind() {

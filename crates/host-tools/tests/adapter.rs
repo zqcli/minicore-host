@@ -701,16 +701,10 @@ async fn f1_wait_mode_all_settles_with_summary_and_wakes_immediately_on_user_ste
         session_id: c2["session_id"].as_str().unwrap().parse().unwrap(),
     };
 
-    // H10: user steer wakes `wait(mode: "all")` immediately with children summary.
+    // H10: user steer wakes `wait` immediately with children summary.
     let waiter = tokio::spawn({
         let tool = Arc::clone(&root_tool);
-        async move {
-            invoke(
-                &tool,
-                json!({"action":"wait","mode":"all","timeout_ms":5000}),
-            )
-            .await
-        }
+        async move { invoke(&tool, json!({"action":"wait","timeout_ms":5000})).await }
     });
     tokio::task::yield_now().await;
     root.state.ready.store(true, Ordering::Release);
@@ -724,32 +718,50 @@ async fn f1_wait_mode_all_settles_with_summary_and_wakes_immediately_on_user_ste
     assert_eq!(steer_wake["children"]["idle_count"], 0);
     assert_eq!(steer_wake["children"]["closed_count"], 0);
 
-    // Clear steer and test `wait(mode: "all")` settling once both children finish.
+    // Clear steer: first child settlement wakes `wait` with `child_settled`,
+    // and resuming `wait` finishes with `all_settled` once the last child settles.
     root.state.ready.store(false, Ordering::Release);
-    let waiter_all = tokio::spawn({
+    let waiter_first = tokio::spawn({
         let tool = Arc::clone(&root_tool);
-        async move {
-            invoke(
-                &tool,
-                json!({"action":"wait","mode":"all","timeout_ms":5000}),
-            )
-            .await
-        }
+        async move { invoke(&tool, json!({"action":"wait","timeout_ms":5000})).await }
     });
     tokio::task::yield_now().await;
-    for child in [&r1, &r2] {
-        let rel = root
-            .state
-            .relations
-            .lock()
-            .unwrap()
-            .get(child)
-            .cloned()
-            .unwrap();
-        rel.sink
-            .handoff(completion(&rel.registration, TurnOutcome::Completed))
-            .unwrap();
-    }
+    let rel1 = root
+        .state
+        .relations
+        .lock()
+        .unwrap()
+        .get(&r1)
+        .cloned()
+        .unwrap();
+    rel1.sink
+        .handoff(completion(&rel1.registration, TurnOutcome::Completed))
+        .unwrap();
+    released(&root.state, 1).await;
+    let first_done = tokio::time::timeout(Duration::from_secs(1), waiter_first)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first_done["status"], "child_settled");
+    assert_eq!(first_done["children"]["running_count"], 1);
+    assert_eq!(first_done["children"]["idle_count"], 1);
+
+    let waiter_all = tokio::spawn({
+        let tool = Arc::clone(&root_tool);
+        async move { invoke(&tool, json!({"action":"wait","timeout_ms":5000})).await }
+    });
+    tokio::task::yield_now().await;
+    let rel2 = root
+        .state
+        .relations
+        .lock()
+        .unwrap()
+        .get(&r2)
+        .cloned()
+        .unwrap();
+    rel2.sink
+        .handoff(completion(&rel2.registration, TurnOutcome::Completed))
+        .unwrap();
     released(&root.state, 2).await;
     let all_done = tokio::time::timeout(Duration::from_secs(1), waiter_all)
         .await
@@ -1013,7 +1025,7 @@ async fn v01311_agent_selector_member_uniqueness_symmetry_and_cross_root_isolati
         async move {
             invoke(
                 tool.as_ref(),
-                json!({"action":"wait","members":["auth-api"],"mode":"all","timeout_ms":5000}),
+                json!({"action":"wait","members":["auth-api"],"timeout_ms":5000}),
             )
             .await
         }
@@ -1216,14 +1228,14 @@ async fn member_inspect_reports_state_and_send_continues_settled_member_seamless
     assert_eq!(resumed_inspect["state"], "running");
     assert_eq!(resumed_inspect["can_send"], true);
 
-    // 4. Wait(members:["reviewer"], mode:any) wakes cleanly when the continued
+    // 4. Wait(members:["reviewer"]) wakes cleanly when the continued
     //    run settles a second time.
     let wait_task = tokio::spawn({
         let tool = Arc::clone(&root_tool);
         async move {
             invoke(
                 tool.as_ref(),
-                json!({"action":"wait","members":["reviewer"],"mode":"any","timeout_ms":5000}),
+                json!({"action":"wait","members":["reviewer"],"timeout_ms":5000}),
             )
             .await
         }

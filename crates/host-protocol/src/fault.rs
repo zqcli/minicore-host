@@ -255,6 +255,16 @@ impl Fault {
         self.diagnostic_id = Some(diagnostic_id.into());
         self
     }
+    /// Attach a short correlation ID if none is present yet, preserving any
+    /// origin `diagnostic_id`. Never fails if system randomness is unavailable.
+    pub fn ensure_diagnostic_id(mut self) -> Self {
+        if self.diagnostic_id.is_none()
+            && let Ok(id) = crate::new_diagnostic_id()
+        {
+            self.diagnostic_id = Some(id);
+        }
+        self
+    }
     pub fn with_details(mut self, details: FaultDetails) -> Result<Self, ValidationError> {
         self.details = Some(Box::new(details));
         self.validate()?;

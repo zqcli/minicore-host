@@ -52,11 +52,72 @@ async fn hosted_search_keeps_native_sources_without_dispatching_a_local_tool() {
         ])
         .await;
         let model = provider_with_search(&fixture.endpoint, "fixture-responses-model", Some(live));
-        let report = call(model.as_ref(), request(true)).await;
+        let mut search_events = Vec::new();
+        let report = ModelDriver::new(
+            model.as_ref(),
+            ModelDriverConfig::new(Duration::from_secs(5), 1, Duration::from_millis(1)),
+        )
+        .unwrap()
+        .call(
+            request(true),
+            ModelCallParams {
+                loop_id: LoopId::new().unwrap(),
+                request_index: 0,
+                cancellation: CancellationToken::new(),
+                deadline: None,
+            },
+            &mut |event| {
+                if let ModelCallEvent::WebSearchUpdate(call) = event {
+                    search_events.push(call);
+                }
+            },
+        )
+        .await;
         let response = answer(&report);
         assert_eq!(response.finish_reason(), ModelFinishReason::Stop);
+        assert_eq!(
+            search_events
+                .iter()
+                .map(|call| (call.phase(), call.action().is_some()))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    minicore_host_runtime::model::WebSearchPhase::InProgress,
+                    false
+                ),
+                (
+                    minicore_host_runtime::model::WebSearchPhase::Searching,
+                    false
+                ),
+                (
+                    minicore_host_runtime::model::WebSearchPhase::Completed,
+                    false
+                ),
+                (
+                    minicore_host_runtime::model::WebSearchPhase::Completed,
+                    true
+                ),
+            ]
+        );
+        assert_eq!(response.parts().len(), 2);
+        let ws = response.parts()[0].as_web_search().unwrap();
+        assert_eq!(ws.id(), "ws_fixture");
+        assert_eq!(
+            ws.phase(),
+            minicore_host_runtime::model::WebSearchPhase::Completed
+        );
+        assert_eq!(
+            ws.action(),
+            Some(&minicore_host_runtime::model::WebSearchAction::Search {
+                query: Some("fixture agenda".into()),
+                queries: Vec::new(),
+                sources: vec![minicore_host_runtime::model::WebSearchSource::Url {
+                    url: "https://example.com/agenda".into(),
+                }],
+            })
+        );
         assert!(
-            matches!(response.parts(), [AssistantPart::Text(text)] if text.as_ref() == "Agenda")
+            matches!(&response.parts()[1], AssistantPart::Text(text) if text.as_ref() == "Agenda")
         );
         let replay = response.provider_replay().unwrap().payload();
         assert_eq!(replay["items"][0]["item"], search);
@@ -110,4 +171,119 @@ async fn explicit_off_overrides_the_model_search_default() {
         requests[0].body["include"],
         json!(["reasoning.encrypted_content"])
     );
+}
+
+#[tokio::test]
+async fn hosted_search_enriches_sources_on_completion_and_preserves_variants() {
+    use minicore_host_runtime::model::{WebSearchAction, WebSearchPhase, WebSearchSource};
+
+    let mut script = Script::new();
+    let done_search = json!({
+        "type":"web_search_call","id":"ws_1","status":"completed",
+        "action":{"type":"search","queries":["rust 2024","ratatui"]}
+    });
+    let final_search = json!({
+        "type":"web_search_call","id":"ws_1","status":"completed",
+        "action":{"type":"search","queries":["rust 2024","ratatui"],
+                  "sources":[{"type":"url","url":"https://doc.rust-lang.org"}]}
+    });
+    let open_page = json!({
+        "type":"web_search_call","id":"ws_2","status":"completed",
+        "action":{"type":"open_page","url":"https://doc.rust-lang.org"}
+    });
+    let find_in_page = json!({
+        "type":"web_search_call","id":"ws_3","status":"incomplete",
+        "action":{"type":"find_in_page","url":"https://doc.rust-lang.org","pattern":"edition"}
+    });
+    let failed_search = json!({
+        "type":"web_search_call","id":"ws_4","status":"failed"
+    });
+    script.events.extend([
+        json!({"type":"response.output_item.added","output_index":0,
+               "item":{"type":"web_search_call","id":"ws_1","status":"in_progress"}}),
+        json!({"type":"response.web_search_call.searching","output_index":0,"item_id":"ws_1"}),
+        json!({"type":"response.output_item.done","output_index":0,"item":done_search}),
+        json!({"type":"response.output_item.added","output_index":1,
+               "item":{"type":"web_search_call","id":"ws_2","status":"searching"}}),
+        json!({"type":"response.output_item.done","output_index":1,"item":open_page}),
+        json!({"type":"response.output_item.added","output_index":2,
+               "item":{"type":"web_search_call","id":"ws_3","status":"in_progress"}}),
+        json!({"type":"response.output_item.done","output_index":2,"item":find_in_page}),
+        json!({"type":"response.output_item.added","output_index":3,
+               "item":{"type":"web_search_call","id":"ws_4","status":"in_progress"}}),
+        json!({"type":"response.output_item.done","output_index":3,"item":failed_search}),
+    ]);
+    script
+        .output
+        .extend([final_search, open_page, find_in_page, failed_search]);
+    script.message("msg_after", Some("final_answer"), &["Synthesized."]);
+    script.finish(None);
+
+    let fixture = Fixture::start(vec![Reply::sse(script.body())]).await;
+    let model = provider_with_search(&fixture.endpoint, "fixture-responses-model", Some(true));
+    let mut updates = Vec::new();
+    let report = ModelDriver::new(
+        model.as_ref(),
+        ModelDriverConfig::new(Duration::from_secs(5), 1, Duration::from_millis(1)),
+    )
+    .unwrap()
+    .call(
+        request(false),
+        ModelCallParams {
+            loop_id: LoopId::new().unwrap(),
+            request_index: 0,
+            cancellation: CancellationToken::new(),
+            deadline: None,
+        },
+        &mut |event| {
+            if let ModelCallEvent::WebSearchUpdate(call) = event {
+                updates.push(call);
+            }
+        },
+    )
+    .await;
+    let response = answer(&report);
+    assert_eq!(response.finish_reason(), ModelFinishReason::Stop);
+    // Final enrichment for ws_1 arrives before Finish with sources attached.
+    let ws1_updates: Vec<_> = updates.iter().filter(|c| c.id() == "ws_1").collect();
+    assert_eq!(ws1_updates.len(), 4);
+    assert_eq!(
+        ws1_updates.last().unwrap().action(),
+        Some(&WebSearchAction::Search {
+            query: None,
+            queries: vec!["rust 2024".into(), "ratatui".into()],
+            sources: vec![WebSearchSource::Url {
+                url: "https://doc.rust-lang.org".into(),
+            }],
+        })
+    );
+    let parts = response.parts();
+    assert_eq!(parts.len(), 5);
+    assert_eq!(
+        parts[0].as_web_search().unwrap().action(),
+        ws1_updates.last().unwrap().action()
+    );
+    assert_eq!(
+        parts[1].as_web_search().unwrap().action(),
+        Some(&WebSearchAction::OpenPage {
+            url: Some("https://doc.rust-lang.org".into()),
+        })
+    );
+    assert_eq!(
+        parts[2].as_web_search().unwrap().phase(),
+        WebSearchPhase::Incomplete
+    );
+    assert_eq!(
+        parts[2].as_web_search().unwrap().action(),
+        Some(&WebSearchAction::FindInPage {
+            pattern: "edition".into(),
+            url: Some("https://doc.rust-lang.org".into()),
+        })
+    );
+    assert_eq!(
+        parts[3].as_web_search().unwrap().phase(),
+        WebSearchPhase::Failed
+    );
+    assert!(matches!(&parts[4], AssistantPart::Text(text) if text.as_ref() == "Synthesized."));
+    let _ = fixture.finish().await;
 }

@@ -1,5 +1,7 @@
 use super::message::{normalize_parts, validate_tool_call_order};
-use super::{AssistantPart, ModelValueError, ProviderReplay, Usage};
+use super::{
+    AssistantPart, ModelValueError, ProviderReplay, Usage, WebSearchAction, WebSearchPhase,
+};
 use crate::ids::ToolCallId;
 use crate::tools::ToolName;
 use crate::value::Text;
@@ -173,6 +175,12 @@ pub enum ModelEvent {
     ToolCallEnd {
         tool_call_id: ToolCallId,
     },
+    /// Live phase and action progress for a provider-hosted web search item.
+    WebSearchUpdate {
+        id: String,
+        phase: WebSearchPhase,
+        action: Option<WebSearchAction>,
+    },
     Usage {
         usage: Usage,
     },
@@ -237,6 +245,12 @@ impl fmt::Debug for ModelEvent {
             Self::ToolCallEnd { tool_call_id } => formatter
                 .debug_struct("ToolCallEnd")
                 .field("tool_call_id", tool_call_id)
+                .finish(),
+            Self::WebSearchUpdate { id, phase, action } => formatter
+                .debug_struct("WebSearchUpdate")
+                .field("id", id)
+                .field("phase", phase)
+                .field("action", action)
                 .finish(),
             Self::Usage { usage } => formatter.debug_tuple("Usage").field(usage).finish(),
             Self::ProviderReplay { replay } => formatter

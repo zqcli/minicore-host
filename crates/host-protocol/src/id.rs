@@ -5,6 +5,8 @@ use std::{fmt, str::FromStr};
 /// independent random bits; there are no type, parent, time, or device prefixes.
 pub const ID_ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
 pub const ID_LENGTH: usize = 20;
+/// Number of random alphabet symbols appended after `"d_"` in a `diagnostic_id`.
+pub const DIAGNOSTIC_ID_LENGTH: usize = 8;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct InvalidId;
@@ -30,6 +32,20 @@ pub fn new_id() -> Result<String, IdGenerationError> {
     let mut random = [0_u8; ID_LENGTH];
     getrandom::fill(&mut random).map_err(IdGenerationError)?;
     Ok(encode_random(random))
+}
+
+/// Generates a short fault correlation identifier (`d_` + 8 unbiased random
+/// symbols from [`ID_ALPHABET`], 40 bits of entropy) for `Fault.diagnostic_id`
+/// and `LogRecord.diagnostic_id`.
+pub fn new_diagnostic_id() -> Result<String, IdGenerationError> {
+    let mut random = [0_u8; DIAGNOSTIC_ID_LENGTH];
+    getrandom::fill(&mut random).map_err(IdGenerationError)?;
+    let mut out = String::with_capacity(2 + DIAGNOSTIC_ID_LENGTH);
+    out.push_str("d_");
+    for byte in random {
+        out.push(char::from(ID_ALPHABET[usize::from(byte & 31)]));
+    }
+    Ok(out)
 }
 
 fn encode_random(random: [u8; ID_LENGTH]) -> String {
@@ -132,5 +148,15 @@ mod tests {
             counts[index] += 1;
         }
         assert_eq!(counts, [8; 32]);
+    }
+
+    #[test]
+    fn diagnostic_id_uses_prefix_and_canonical_alphabet() {
+        let first = new_diagnostic_id().expect("diagnostic id");
+        let second = new_diagnostic_id().expect("diagnostic id");
+        assert_eq!(first.len(), 2 + DIAGNOSTIC_ID_LENGTH);
+        assert!(first.starts_with("d_"));
+        assert!(first[2..].bytes().all(|byte| ID_ALPHABET.contains(&byte)));
+        assert_ne!(first, second);
     }
 }

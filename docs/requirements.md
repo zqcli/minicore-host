@@ -1,7 +1,7 @@
 # Backend Requirements & Bug Tracker
 
 > - **Purpose**: Active feature roadmap and verified backend bugs owned by `minicore-host` (keep items version-free).
-> - **Baseline**: `0.15.9` · **Updated**: `2026-12-05`
+> - **Baseline**: `0.15.11` · **Updated**: `2026-12-06`
 > - **Update when**: Adding a new Host requirement or verified bug, moving status (`[ ]` / `[-]` / `[x]`), or closing completed work.
 > - **Cross-repo**: Terminal frontend → `../minicore-tui/docs/requirements.md` · Web frontend → `../minicore-web/AGENTS.md`
 > - **Status legend**: `[ ]` Planned · `[-]` In progress · `[x]` Completed
@@ -9,6 +9,28 @@
 ---
 
 ## Active Bugs & Improvements
+
+### Shutdown & Lifecycle
+
+- [ ] **`H17` [P2] Secondary internal error & diagnostic cleanup (`compaction`, `prompt`, `transport`, `config`)**
+  - **Location**: `crates/host-compaction/src/utility.rs`, `crates/host-runtime/src/{prompt.rs,model/error.rs,model/driver/*,tools/batch.rs}`, `crates/host-transport/src/{wss,operations,rpc/*}.rs`, `crates/host-config/src/{host,directory}.rs`, `crates/host-resources/src/{builder,approval}.rs`, `crates/host-tools/src/scope.rs`, `crates/host-storage/src/error.rs`, `crates/host-workspace/src/error.rs`, `crates/host-diagnostics/src/lib.rs`, `crates/host-app/src/{cli,diagnostics}.rs`
+  - **Problem**: Secondary internal boundaries still collapse or mislabel errors: compaction local request-build errors return `CompactionError::InvalidResponse`; prompt preparation 30s timeouts masquerade as `PromptError::Cancelled`; `batch.rs` formats `"tool failed: tool execution failed"` stutter and `"0s"` sub-second display; `ModelError::Display` prints raw Debug fields without `diagnostic.message()`; remote WSS/TLS/PEM loader errors drop HTTP upgrade status and `io::ErrorKind`; config/resource/startup diagnostics omit offending env var/model/tool names or swallow `InitError`; and several storage/workspace/diagnostic errors expose raw Rust `{:?}` formatting or swallow worker `JoinError` panic vs cancel distinction. (`ToolError` bounded detail preservation across `host-local-tools` / `host-tools` is already completed.)
+  - **Plan**: Clean up these secondary error boundaries without adding new `FaultKind` codes or leaking credentials/payloads: distinguish prompt timeouts from cancellations, map compaction request-build errors to configuration/request failure, preserve safe WSS/TLS/PEM/config identifiers, and replace remaining raw `{:?}` error strings.
+
+- [ ] **`H18` [P3] Evaluate dedicated `ContextOverflow` error code (`42xx`) for programmatic `/compact` guidance**
+  - **Location**: `crates/host-protocol/src/fault.rs`, `crates/host-core/src/session/execution.rs`, `docs/error-codes.md`
+  - **Problem**: `ModelErrorKind::ContextOverflow` currently maps to `4299 TURN_MODEL_UPSTREAM_UNCLASSIFIED`. Because clients may not parse `Fault.message` for control flow (`SPEC.md` §11), frontends cannot programmatically distinguish context-window overflow from generic upstream errors to offer a one-click `/compact` prompt.
+  - **Plan**: Keep `4299` until frontends commit to a dedicated context-overflow recovery affordance; if needed, evaluate introducing a minimal registered leaf (e.g. `4207`) and updating `docs/error-codes.md` and `SPEC.md` together.
+
+- [ ] **`H19` [P3] Evaluate slimming redundant `host-runtime` `DiagnosticCode` / `DiagnosticCategory` and `Fault.message` metadata double-write**
+  - **Location**: `crates/host-runtime/src/error.rs`, `crates/host-provider/src/error.rs`, `crates/host-core/src/session/execution.rs`
+  - **Problem**: `host-runtime`'s `DiagnosticCode` (14 variants) and `DiagnosticCategory` (7 variants) largely duplicate `ModelErrorKind` + `FaultKind` and are mostly discarded during `Fault` conversion. Separately, `host-provider` embeds `provider_type` / `provider_code` / `request_id` text lines inside `Fault.message` while also populating `FaultDetails::Upstream`, preserving readability in durable `TurnFinished.reason` at the cost of client-side deduplication heuristics.
+  - **Plan**: Evaluate pruning unused `DiagnosticCode` indirection internally, and revisit whether durable `TurnFinished` ever carries structured fault summary fields before removing embedded metadata lines from `Fault.message`.
+
+- [ ] **`H16` [P2] Graceful shutdown draining wake safeguard & structured blocker summary**
+  - **Location**: `crates/host-core/src/host/{shutdown,process}.rs`, `crates/host-core/src/session/retirement.rs`
+  - **Problem**: `HostProcessSnapshot` only exposes `lifecycle`, `shutdown_strategy`, and `shutdown_fault`, so during `HostLifecycle::Draining` frontends cannot display why shutdown is still waiting (active Turns, paused Sessions with queued input, pending interactions, or active saves). Additionally, if a schedulable Session ever retains queued input without an active driver when entering `draining`, `begin_host_shutdown_owned(false)` does not issue a defensive wake.
+  - **Plan**: Issue a defensive `wake()` on `begin_host_shutdown_owned(false)` when a Session is still schedulable with queued input and `driver_running == false`, and expose a compact read-only draining blocker summary on `HostProcessSnapshot` (active Turns, paused Sessions with queued input, pending interactions, pending saves) while strictly preserving the `SPEC.md` contract of never auto-forcing or silently discarding queued work (coordinated with `../minicore-tui/docs/requirements.md` `T19`).
 
 ### Usage Accounting
 
@@ -77,7 +99,7 @@
   - `create` guides `resource: "session"` (default `memory`) + inline initial `text` (`H8`, `H10`).
   - `send` adds `target: { kind: "parent" }` and blocks `agent_default` / cross-scope sends inside delegated scopes (`H7`).
   - `inspect` exposes compact default summaries + scope-wide `target: { kind: "team" }` (`H3`) and bounded terminal receipts (`lifecycle: "closed"`, `ephemeral_released: true`) for released `memory` children (`H2`).
-  - `wait` adds `mode: "any" | "all"` and `targets` while preserving user `Steer` wake-up priority (`H10`).
+  - `wait` uses minimal `(timeout_ms?, members?)` parameters and stays immediately wakeable on any `Steer` input or watched member settlement (`H10`).
   - `scope.rs` enforces the `host.json.max_active_team_members` shared cap (default 12, `H4`) and member spawn permission (`H9`), without per-Lead quotas.
 - [x] **`F2` [P1] Native `usage.query` aggregation engine & derived index** — Added read-only `usage.query` RPC, `HostClient::usage_query`, incremental `data_root/usage/index.json` and durable `data_root/usage/ephemeral.jsonl` with `by_model`, `by_key` (`provider · api_key_env` only, never secrets), `daily`, `hourly_tokens` and `top_sessions`.
 - [x] **Per-response telemetry** — Exposed `model` and wall-clock `timing` (`first_token_ms`, `duration_ms`) on `ModelResponseData`.

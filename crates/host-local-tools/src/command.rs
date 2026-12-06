@@ -26,9 +26,20 @@ pub(crate) async fn run(
     input: BashInput,
     context: ToolContext,
 ) -> crate::scope::OwnedOutcome {
-    if input.command.is_empty() || input.command.contains('\0') || input.timeout_seconds == Some(0)
-    {
-        return crate::scope::OwnedOutcome::settled(Err(ToolError::InvalidInvocation));
+    if input.command.is_empty() {
+        return crate::scope::OwnedOutcome::settled(Err(ToolError::invalid_invocation(
+            "command must not be empty",
+        )));
+    }
+    if input.command.contains('\0') {
+        return crate::scope::OwnedOutcome::settled(Err(ToolError::invalid_invocation(
+            "command must not contain NUL bytes",
+        )));
+    }
+    if input.timeout_seconds == Some(0) {
+        return crate::scope::OwnedOutcome::settled(Err(ToolError::invalid_invocation(
+            "timeout_seconds must be greater than 0",
+        )));
     }
     #[cfg(any(unix, windows))]
     {
@@ -139,7 +150,9 @@ mod native {
         let deadline = match input.timeout_seconds {
             Some(seconds) => Instant::now()
                 .checked_add(Duration::from_secs(seconds))
-                .ok_or(ToolError::InvalidInvocation)?
+                .ok_or_else(|| {
+                    ToolError::invalid_invocation("timeout_seconds exceeds supported duration")
+                })?
                 .min(context.deadline),
             None => context.deadline,
         };
@@ -348,13 +361,23 @@ mod native {
         // Keep the primary stop fact. Internal recording/cleanup failures are
         // independently retained in the owner callback or finalization result.
         if record_failed || handling_failed {
-            return Err(ToolError::Internal);
+            let mut reasons = result.cleanup_errors.clone();
+            if record_failed {
+                reasons.push("failed to record command execution output".to_owned());
+            }
+            return Err(if reasons.is_empty() {
+                ToolError::internal("command cleanup or recording failed")
+            } else {
+                ToolError::internal(reasons.join("; "))
+            });
         }
         match status {
             CommandStatus::Cancelled => Err(ToolError::Cancelled),
             // Output gathered before the deadline explains what the command was doing.
             CommandStatus::TimedOut => crate::failed(result.for_model_spilled(&id)),
-            CommandStatus::Failed => Err(ToolError::Internal),
+            CommandStatus::Failed => Err(ToolError::internal(
+                "command runner failed without a concrete exit status",
+            )),
             CommandStatus::Exited => completed(result.for_model_spilled(&id)),
         }
     }

@@ -166,10 +166,11 @@ fn body(events: &[Value]) -> String {
         .map(|(sequence, value)| {
             let mut value = value.clone();
             value["sequence_number"] = json!(sequence);
-            format!(
-                "event: {}\r\ndata: {value}\r\n\r\n",
-                value["type"].as_str().unwrap()
-            )
+            if let Some(kind) = value["type"].as_str() {
+                format!("event: {kind}\r\ndata: {value}\r\n\r\n")
+            } else {
+                format!("data: {value}\r\n\r\n")
+            }
         })
         .collect()
 }
@@ -633,7 +634,6 @@ async fn responses_rejects_duplicate_fields_and_mismatched_event_identity() {
         good.replacen("\"item_id\":\"msg_identity\"", "\"item_id\":\"wrong\"", 1),
         good.replacen("\"content_index\":0", "\"content_index\":1", 1),
         good.replacen("\"output_index\":0", "\"output_index\":2", 1),
-        good.replace("\"sequence_number\":3", "\"sequence_number\":2"),
         good.replacen("\"type\":\"output_text\"", "\"type\":\"output_image\"", 1),
         good.replacen("\"status\":\"completed\"", "\"status\":\"in_progress\"", 1),
     ];
@@ -1377,7 +1377,6 @@ async fn stream_fix_arguments_guards_and_json_validation() {
         "index",
         "duplicate",
         "late_delta",
-        "sequence",
         "item_snapshot",
         "terminal_snapshot",
         "eof",
@@ -1411,10 +1410,7 @@ async fn stream_fix_arguments_guards_and_json_validation() {
         if problem != "eof" {
             script.finish(None);
         }
-        let mut text = script.body();
-        if problem == "sequence" {
-            text = text.replace("\"sequence_number\":3", "\"sequence_number\":2");
-        }
+        let text = script.body();
         let fixture = Fixture::start(vec![Reply::sse(text)]).await;
         let report = call(provider(&fixture.endpoint).as_ref(), request(true)).await;
         assert_eq!(report.attempts, 1, "{problem}");

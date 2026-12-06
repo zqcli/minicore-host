@@ -718,30 +718,22 @@ impl AgentTool {
         origin: &ToolCallRef,
         context: ToolContext,
     ) -> Result<Value, ToolFailure> {
-        const DEFAULT_WAIT_TIMEOUT_MS: u64 = 60_000;
+        const DEFAULT_WAIT_TIMEOUT_MS: u64 = 300_000;
         let timeout_ms = request.timeout_ms.unwrap_or(DEFAULT_WAIT_TIMEOUT_MS);
         let business_deadline = Instant::now()
             .checked_add(Duration::from_millis(timeout_ms))
             .ok_or(ToolFailure::Invalid)?;
         let deadline = business_deadline.min(context.deadline);
         let caller = self.port.source().session.clone();
-        let resolved_targets = self.scopes.resolve_wait(
-            &caller,
-            request.members.as_deref(),
-            request.targets.as_deref(),
-            request.mode,
-        )?;
-        let watch_children = resolved_targets.is_some() || request.mode == WaitMode::All;
-        let mode_str = match request.mode {
-            WaitMode::Any => "any",
-            WaitMode::All => "all",
-        };
+        let resolved_targets = self
+            .scopes
+            .resolve_wait(&caller, request.members.as_deref())?;
+        let watch_children = resolved_targets.is_some() || self.scopes.is_root(&caller);
         let targets_count = resolved_targets.as_ref().map_or(0, Vec::len);
         let started = Instant::now();
         crate::diagnostics::delegation_wait_started(
             self.port.source(),
             origin,
-            mode_str,
             targets_count,
             watch_children,
             timeout_ms,
@@ -764,11 +756,11 @@ impl AgentTool {
             }
         } else {
             let targets = resolved_targets.as_deref();
-            let mode = request.mode;
             tokio::select! {
                 biased;
                 _ = context.cancellation.cancelled() => ("cancelled", Err(ToolFailure::Cancelled)),
-                // User steer input ALWAYS wakes wait immediately, even in WaitMode::All.
+                // Any consumable next-step steer (human or agent) wakes wait immediately
+                // so the model can judge whether to answer/handle it or keep waiting.
                 result = self.port.wait_input() => match result {
                     Ok(()) => (
                         "input_available",
@@ -779,7 +771,7 @@ impl AgentTool {
                     ),
                     Err(fault) => ("input_error", Err(fault.into())),
                 },
-                status = self.scopes.wait_children(&caller, targets, mode) => (
+                status = self.scopes.wait_children(&caller, targets) => (
                     status,
                     Ok(json!({
                         "status": status,
@@ -804,7 +796,6 @@ impl AgentTool {
         crate::diagnostics::delegation_wait_finished(
             self.port.source(),
             origin,
-            mode_str,
             targets_count,
             watch_children,
             wake_reason,
@@ -820,7 +811,9 @@ impl Tool for AgentTool {
     fn execute<'a>(&'a self, invocation: ToolInvocation, context: ToolContext) -> ToolFuture<'a> {
         Box::pin(async move {
             if invocation.tool_name() != self.spec.name() {
-                return Err(ToolError::InvalidInvocation);
+                return Err(ToolError::invalid_invocation(
+                    "tool invocation name does not match agent tool",
+                ));
             }
             if context.cancellation.is_cancelled() {
                 return Err(ToolError::Cancelled);
@@ -839,7 +832,9 @@ impl Tool for AgentTool {
                 Err(error) => {
                     let output =
                         ToolOutput::new(format!("invalid agent arguments: {}", error.message()))
-                            .map_err(|_| ToolError::Internal)?;
+                            .map_err(|_| {
+                                ToolError::internal("agent tool output failed validation")
+                            })?;
                     return Ok(ToolExecutionOutcome::Failed(output));
                 }
             };
@@ -854,7 +849,13 @@ impl Tool for AgentTool {
                 let owned = self.clone();
                 tokio::spawn(async move { owned.dispatch(action, origin, context).await })
                     .await
-                    .map_err(|_| ToolError::Internal)?
+                    .map_err(|err| {
+                        ToolError::internal(if err.is_panic() {
+                            "agent tool dispatch task panicked"
+                        } else {
+                            "agent tool dispatch task cancelled unexpectedly"
+                        })
+                    })?
             } else {
                 self.dispatch(action, origin, context).await
             };
@@ -863,11 +864,17 @@ impl Tool for AgentTool {
                 Err(ToolFailure::Fault(error)) => (json!({"error":error}), true),
                 Err(ToolFailure::Cancelled) => return Err(ToolError::Cancelled),
                 Err(ToolFailure::TimedOut) => return Err(ToolError::TimedOut),
-                Err(ToolFailure::Invalid) => return Err(ToolError::InvalidInvocation),
+                Err(ToolFailure::Invalid) => {
+                    return Err(ToolError::invalid_invocation(
+                        "agent tool action is invalid",
+                    ));
+                }
             };
-            let output =
-                ToolOutput::new(serde_json::to_string(&value).map_err(|_| ToolError::Internal)?)
-                    .map_err(|_| ToolError::Internal)?;
+            let output = ToolOutput::new(
+                serde_json::to_string(&value)
+                    .map_err(|_| ToolError::internal("failed to serialize agent tool result"))?,
+            )
+            .map_err(|_| ToolError::internal("agent tool output failed validation"))?;
             Ok(if failed {
                 ToolExecutionOutcome::Failed(output)
             } else {

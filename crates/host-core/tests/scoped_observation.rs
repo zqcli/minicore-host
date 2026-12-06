@@ -491,7 +491,7 @@ impl minicore_host_runtime::tools::Tool for InvocationIdentityProbe {
                 }
                 assert!(matches!(
                     self.inner.execute(altered, context.clone()).await,
-                    Err(minicore_host_runtime::tools::ToolError::Internal)
+                    Err(minicore_host_runtime::tools::ToolError::Internal(_))
                 ));
             }
             self.inner.execute(invocation, context).await

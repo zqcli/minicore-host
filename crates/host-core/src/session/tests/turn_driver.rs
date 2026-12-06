@@ -386,7 +386,7 @@ fn local_model_failures_do_not_claim_an_upstream_rejection() {
         (ModelErrorKind::Panicked, FaultKind::TurnInternalUnexpected),
         (
             ModelErrorKind::InvalidRequest,
-            FaultKind::TurnInternalUnexpected,
+            FaultKind::TurnModelRequestFailed,
         ),
         (ModelErrorKind::Timeout, FaultKind::TurnModelRequestFailed),
         (
@@ -423,7 +423,11 @@ async fn tool_internal_failure_finishes_the_turn_without_another_model_request()
             &self.0
         }
         fn execute<'a>(&'a self, _: ToolInvocation, _: ToolContext) -> ToolFuture<'a> {
-            Box::pin(async { Err(minicore_host_runtime::tools::ToolError::Internal) })
+            Box::pin(async {
+                Err(minicore_host_runtime::tools::ToolError::internal(
+                    "fixture cleanup pipe failed",
+                ))
+            })
         }
     }
     let mut tools = ToolSet::builder();
@@ -465,14 +469,133 @@ async fn tool_internal_failure_finishes_the_turn_without_another_model_request()
     let state = fixture.session.state.lock().unwrap();
     let result = &state.completed.values().next().unwrap().result;
     assert_eq!(result.info.outcome, Some(TurnOutcome::Failed));
-    assert_eq!(
-        result.info.fault.as_ref().unwrap().kind(),
-        Some(FaultKind::TurnInternalUnexpected)
+    let fault = result.info.fault.as_ref().unwrap();
+    assert_eq!(fault.kind(), Some(FaultKind::TurnInternalUnexpected));
+    assert!(
+        fault.message().contains("fixture cleanup pipe failed"),
+        "expected tool error detail in fault message: {}",
+        fault.message()
+    );
+    assert!(
+        fault
+            .diagnostic_id()
+            .is_some_and(|id| id.starts_with("d_") && id.len() == 10),
+        "expected generated diagnostic_id on Turn fault: {:?}",
+        fault.diagnostic_id()
     );
     assert_eq!(result.info.persistence, PersistenceState::Persisted);
     assert!(
         matches!(&result.history[..], [HistoryItem::User(_), HistoryItem::Assistant(_), HistoryItem::ToolResult(tool)]
         if tool.outcome == minicore_host_runtime::tools::ToolResultOutcome::Failed
-        && tool.output.content().as_str() == "tool operation failed internally")
+        && tool.output.content().as_str()
+            == "tool operation failed internally: fixture cleanup pipe failed")
     );
+}
+
+#[tokio::test]
+async fn hosted_web_search_streams_output_activity_and_persists_without_tool_rounds() {
+    use crate::observation::{ActivityEvent, ObservationEvent, ObservationNotification};
+    use minicore_host_runtime::model::{WebSearchAction, WebSearchPhase, WebSearchSource};
+
+    let enriched = WebSearchAction::Search {
+        query: Some("minicore specs".into()),
+        queries: Vec::new(),
+        sources: vec![WebSearchSource::Url {
+            url: "https://example.com/spec".into(),
+        }],
+    };
+    let fixture = setup(
+        Arc::new(Resources {
+            model: model(vec![vec![
+                ModelEvent::WebSearchUpdate {
+                    id: "ws_live".into(),
+                    phase: WebSearchPhase::InProgress,
+                    action: None,
+                },
+                ModelEvent::WebSearchUpdate {
+                    id: "ws_live".into(),
+                    phase: WebSearchPhase::Searching,
+                    action: None,
+                },
+                ModelEvent::WebSearchUpdate {
+                    id: "ws_live".into(),
+                    phase: WebSearchPhase::Completed,
+                    action: Some(enriched.clone()),
+                },
+                ModelEvent::text_delta("Verified from web."),
+                ModelEvent::Finish {
+                    reason: ModelFinishReason::Stop,
+                },
+            ]]),
+            tools: ToolSet::default(),
+        }),
+        |inner| inner,
+    );
+    let mut sub = fixture
+        .access
+        .observation
+        .register(
+            &fixture.connection.caller(),
+            &fixture.access,
+            SubscribeRequest {
+                scope: SubscriptionScope::Session {
+                    agent_id: fixture.session.agent_id.clone(),
+                    session_id: fixture.session.id.clone(),
+                },
+                categories: BTreeSet::from([EventCategory::Output, EventCategory::Completion]),
+            },
+        )
+        .unwrap();
+
+    send(&fixture, "check web search");
+    until(&fixture, |state| state.completed.len() == 1).await;
+
+    let mut phases = Vec::new();
+    let mut finished_has_search = false;
+    loop {
+        let Some(notification) = tokio::time::timeout(Duration::from_secs(3), sub.recv())
+            .await
+            .expect("observation event")
+            .unwrap()
+        else {
+            break;
+        };
+        if let ObservationNotification::Event(push) = notification {
+            match push.event {
+                ObservationEvent::Activity(ActivityEvent::WebSearch { data, .. }) => {
+                    assert_eq!(data.id, "ws_live");
+                    phases.push((data.phase, data.action));
+                }
+                ObservationEvent::Activity(ActivityEvent::ModelFinished { data, .. }) => {
+                    finished_has_search = data.result.content.iter().any(|part| {
+                        part.as_web_search().is_some_and(|call| {
+                            call.id() == "ws_live" && call.action() == Some(&enriched)
+                        })
+                    });
+                }
+                ObservationEvent::Activity(ActivityEvent::TurnFinished { .. }) => break,
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(
+        phases,
+        vec![
+            (WebSearchPhase::InProgress, None),
+            (WebSearchPhase::Searching, None),
+            (WebSearchPhase::Completed, Some(enriched.clone())),
+        ]
+    );
+    assert!(finished_has_search);
+
+    let state = fixture.session.state.lock().unwrap();
+    let result = &state.completed.values().next().unwrap().result;
+    assert_eq!(result.info.outcome, Some(TurnOutcome::Completed));
+    assert_eq!(result.info.tool_rounds, 0);
+    assert!(matches!(
+        &result.history[..],
+        [HistoryItem::User(_), HistoryItem::Assistant(assistant)]
+            if assistant.content.len() == 2
+                && assistant.content[0].as_web_search().is_some_and(|call| call.action() == Some(&enriched))
+    ));
 }

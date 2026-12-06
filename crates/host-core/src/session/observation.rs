@@ -14,7 +14,13 @@ pub(super) struct TurnObservation {
     terminal_state: Option<TurnStateData>,
     pub(super) interactions: BTreeMap<minicore_host_runtime::InteractionId, InteractionRecord>,
     pub(super) models: BTreeMap<u64, BTreeMap<String, Body>>,
+    pub(super) web_searches: BTreeMap<(u64, String), WebSearchObservation>,
     pub(super) tools: BTreeMap<ToolCallId, ToolRecord>,
+}
+pub(super) struct WebSearchObservation {
+    started_at: Instant,
+    finished_at: Option<Instant>,
+    finished_logged: bool,
 }
 pub(super) struct InteractionRecord {
     pub(super) data: PendingInteractionData,
@@ -266,6 +272,34 @@ impl SessionController {
                                 ));
                                 observation.tools.insert(id, record);
                             }
+                            AssistantPart::WebSearch(call) => {
+                                let entry = observation
+                                    .web_searches
+                                    .entry((response_index, call.id().to_owned()))
+                                    .or_insert_with(|| WebSearchObservation {
+                                        started_at: Instant::now(),
+                                        finished_at: None,
+                                        finished_logged: false,
+                                    });
+                                if !entry.finished_logged {
+                                    entry.finished_logged = true;
+                                    let finished_at =
+                                        entry.finished_at.unwrap_or_else(Instant::now);
+                                    let duration_ms = u64::try_from(
+                                        finished_at
+                                            .saturating_duration_since(entry.started_at)
+                                            .as_millis(),
+                                    )
+                                    .ok();
+                                    diagnostics.push(diagnostics::web_search_finished(
+                                        &source,
+                                        active.loop_id,
+                                        result.request_index,
+                                        call,
+                                        duration_ms,
+                                    ));
+                                }
+                            }
                         }
                     }
                     channels.entry("text".into()).or_default().complete(text);
@@ -480,6 +514,9 @@ impl SessionController {
                     && let Some(turn_output) = state.output.get_mut(turn_id)
                 {
                     turn_output.models.remove(&response_index);
+                    turn_output
+                        .web_searches
+                        .retain(|(index, _), _| *index != response_index);
                 }
                 self.publish(&mut state);
             }
@@ -529,6 +566,55 @@ impl SessionController {
                             start,
                             end: body.text.len() as u64,
                             text: delta.as_str().to_owned(),
+                        },
+                    },
+                ));
+            }
+            ModelCallEvent::WebSearchUpdate(call) => {
+                use minicore_host_runtime::model::WebSearchPhase;
+                let entry = state
+                    .output
+                    .entry(turn_id.clone())
+                    .or_default()
+                    .web_searches
+                    .entry((response_index, call.id().to_owned()))
+                    .or_insert_with(|| WebSearchObservation {
+                        started_at: Instant::now(),
+                        finished_at: None,
+                        finished_logged: false,
+                    });
+                if call.phase().is_terminal() {
+                    let finished_at = *entry.finished_at.get_or_insert_with(Instant::now);
+                    if !entry.finished_logged
+                        && (call.action().is_some() || call.phase() != WebSearchPhase::Completed)
+                    {
+                        entry.finished_logged = true;
+                        let duration_ms = u64::try_from(
+                            finished_at
+                                .saturating_duration_since(entry.started_at)
+                                .as_millis(),
+                        )
+                        .ok();
+                        diagnostic = Some(diagnostics::web_search_finished(
+                            &source,
+                            loop_id,
+                            request_index,
+                            &call,
+                            duration_ms,
+                        ));
+                    }
+                }
+                self.access.observation.publish(ObservationEvent::Activity(
+                    ActivityEvent::WebSearch {
+                        source: ModelOutputIdentity {
+                            turn: source,
+                            response_index,
+                        },
+                        data: WebSearchEventData {
+                            id: call.id().to_owned(),
+                            phase: call.phase(),
+                            action: call.action().cloned(),
+                            recorded_at: Timestamp::now(),
                         },
                     },
                 ));

@@ -110,6 +110,12 @@ pub(crate) fn group_data(
                         "type": "reasoning", "text": value.text(), "summary": value.summary(),
                         "opaque_artifacts_present": value.encrypted().is_some() || value.signature().is_some(),
                     }),
+                    AssistantPart::WebSearch(call) => json!({
+                        "type": "web_search",
+                        "id": call.id(),
+                        "phase": call.phase(),
+                        "action": call.action(),
+                    }),
                 }).collect();
                 json!({"type": "assistant", "loop_id": value.loop_id,
                     "request_index": value.request_index, "model": value.model,

@@ -1,10 +1,19 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.15.9` · **Updated**: `2026-12-05`
+> - **Baseline**: `0.15.12` · **Updated**: `2026-12-06`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
+
+## 0.15.12 — 2026-12-06
+
+- Add provider-hosted `web_search` (`model.web_search`, `AssistantPart::WebSearch`) end-to-end across protocol, runtime, provider, and session history.
+- Align OpenAI Responses (WSS & SSE) and Chat Completions SSE stream adapters with official OpenAI SDK and `pi` tolerances: remove redundant `sequence_number` enforcement, ignore unknown non-error events/delta fields, support `response.done`, EOF flush, keepalives, and trailing usage/finish chunks while keeping strict execution-safety boundaries.
+- Protect completed `Stop` final answers from being hijacked by queued `agent_next_step` inputs (only human steering continues the same Turn; queued agent steers run cleanly in the next Turn).
+- Simplify `agent(wait)` to `(timeout_ms?, members?)` with a 300s default timeout and uniform immediate wake-up on any consumable `steer` or watched member settlement; update `agent` tool guidance and `subagent.md` to check team completion before finalizing and let the Agent judge mid-wait wakeups autonomously.
+- Prevent usage-less interrupted/failed `Partial` records from poisoning `usage.query` totals, component breakdowns (`INPUT`/`OUTPUT`/`CACHE`), cache hit rate, or injecting phantom `unknown` models/keys.
+- Consolidate engineering rules in `docs/rules.md` and add `docs/error-codes.md` reference.
 
 ## 0.15.9 — 2026-12-05
 

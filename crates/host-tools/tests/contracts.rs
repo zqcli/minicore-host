@@ -98,9 +98,8 @@ fn valid_calls() -> Vec<Value> {
         json!({"action":"send","target":{"kind":"parent"},"text":"progress update"}),
         json!({"action":"send","target":{"kind":"member","member":"auth-ui"},"text":"schema update"}),
         json!({"action":"send","target":{"kind":"children"},"text":"broadcast update"}),
-        json!({"action":"wait","mode":"all","timeout_ms":5000}),
-        json!({"action":"wait","mode":"all","members":["auth-api","auth-ui"],"timeout_ms":5000}),
-        json!({"action":"wait","mode":"any","targets":[session()],"timeout_ms":5000}),
+        json!({"action":"wait","timeout_ms":5000}),
+        json!({"action":"wait","members":["auth-api","auth-ui"],"timeout_ms":5000}),
     ]
 }
 #[test]
@@ -159,7 +158,8 @@ fn branch_specific_fields_and_nullability_are_strict() {
         json!({"action":"send","target":{"kind":"children"},"text":"work","delegate":true}),
         json!({"action":"send","target":{"kind":"children"},"text":"work","in_reply_to":id()}),
         json!({"action":"send","target":{"kind":"session","agent_id":id(),"session_id":id()},"text":"work","member":"only-when-delegating"}),
-        json!({"action":"wait","members":["a"],"targets":[session()]}),
+        json!({"action":"wait","mode":"all"}),
+        json!({"action":"wait","targets":[session()]}),
         json!({"action":"wait","members":[]}),
         json!({"action":"control","operation":"cancel_session","target":{"member":"a","agent_id":id()}}),
         json!({"action":"update","resource":"agent","target":agent(),"changes":{}}),

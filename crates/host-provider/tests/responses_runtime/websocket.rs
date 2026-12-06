@@ -285,3 +285,191 @@ async fn default_sse_sends_a_post_without_probing_the_ws_endpoint() {
     assert!(requests[0].head.starts_with("POST /v1/responses HTTP/1.1"));
     assert_eq!(requests[0].body["stream"], true);
 }
+
+#[tokio::test]
+async fn websocket_ignores_unsequenced_codex_telemetry_and_keepalive_frames() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let model = ws_provider(
+        &format!("ws://{}/v1/responses", listener.local_addr().unwrap()),
+        None,
+    );
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        assert!(matches!(ws.next().await, Some(Ok(Message::Text(_)))));
+        for sideband in [
+            json!({"type":"codex.rate_limits","plan_type":"team","rate_limits":{"allowed":true}}),
+            json!({"type":"codex.response.metadata","headers":{"x-models-etag":"W/\"abc\""}}),
+            json!({"type":"keepalive"}),
+        ] {
+            ws.send(Message::Text(sideband.to_string().into()))
+                .await
+                .unwrap();
+        }
+        let mut script = Script::new();
+        script.message("msg_ws_oob", None, &["hello after sideband"]);
+        script.finish(None);
+        let len = script.events.len();
+        for (sequence, mut event) in script.events.into_iter().enumerate() {
+            if sequence == len - 1 {
+                ws.send(Message::Text(
+                    json!({"type":"responsesapi.websocket_timing","timing_metrics":{"pre_inference_ms":12.3}})
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+            }
+            event["sequence_number"] = json!(sequence);
+            ws.send(Message::Text(event.to_string().into()))
+                .await
+                .unwrap();
+        }
+    });
+    let report = call(&model, request(false)).await;
+    assert_eq!(report.attempts, 1);
+    assert!(
+        matches!(answer(&report).parts(), [AssistantPart::Text(text)] if text.as_ref() == "hello after sideband")
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn websocket_sideband_before_retriable_error_preserves_not_started_retry() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let model = ws_provider(
+        &format!("ws://{}/v1/responses", listener.local_addr().unwrap()),
+        None,
+    );
+    let server = tokio::spawn(async move {
+        // Attempt 1: sideband telemetry/keepalive followed by retriable error before response.created.
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        assert!(matches!(ws.next().await, Some(Ok(Message::Text(_)))));
+        ws.send(Message::Text(
+            json!({"type":"codex.rate_limits","plan_type":"team"})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        ws.send(Message::Text(
+            json!({"type":"keepalive"}).to_string().into(),
+        ))
+        .await
+        .unwrap();
+        ws.send(Message::Text(
+            json!({"type":"response.future_notice","payload":{"nested":true}})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        ws.send(Message::Text(json!({}).to_string().into()))
+            .await
+            .unwrap();
+        ws.send(Message::Text(
+            json!({"type":"error","code":"server_is_overloaded","message":"temporary overload"})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        // Attempt 2: clean completion.
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        assert!(matches!(ws.next().await, Some(Ok(Message::Text(_)))));
+        let mut script = Script::new();
+        script.message("msg_ws_ok", None, &["recovered after sideband"]);
+        script.finish(None);
+        for (sequence, mut event) in script.events.into_iter().enumerate() {
+            event["sequence_number"] = json!(sequence);
+            ws.send(Message::Text(event.to_string().into()))
+                .await
+                .unwrap();
+        }
+    });
+    let report = call_retrying(&model, request(false)).await;
+    assert_eq!(report.attempts, 2);
+    assert!(
+        matches!(answer(&report).parts(), [AssistantPart::Text(text)] if text.as_ref() == "recovered after sideband")
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn websocket_flat_error_without_sequence_number_maps_to_upstream_error() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let model = ws_provider(
+        &format!("ws://{}/v1/responses", listener.local_addr().unwrap()),
+        None,
+    );
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        assert!(matches!(ws.next().await, Some(Ok(Message::Text(_)))));
+        ws.send(Message::Text(
+            json!({
+                "type": "rate_limit_error",
+                "code": "rate_limit_exceeded",
+                "message": "too many requests on channel"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    });
+    let report = call(&model, request(false)).await;
+    let failure = report.outcome.unwrap_err();
+    assert_eq!(failure.error().kind(), ModelErrorKind::RateLimited);
+    assert!(
+        failure
+            .error()
+            .diagnostic()
+            .message()
+            .as_str()
+            .contains("too many requests on channel")
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn websocket_accepts_missing_or_non_monotonic_sequences_and_response_done() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let model = ws_provider(
+        &format!("ws://{}/v1/responses", listener.local_addr().unwrap()),
+        None,
+    );
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        assert!(matches!(ws.next().await, Some(Ok(Message::Text(_)))));
+        ws.send(Message::Text(
+            json!({"type":"heartbeat"}).to_string().into(),
+        ))
+        .await
+        .unwrap();
+        let mut script = Script::new();
+        script.message("msg_ws_pi", None, &["aligned ", "with pi"]);
+        script.finish(None);
+        // Use Codex's `response.done` terminal alias and non-monotonic/missing
+        // sequence_number values across frames.
+        script.events.last_mut().unwrap()["type"] = json!("response.done");
+        let sequences = [None, Some(0), Some(0), Some(5), Some(2), None, Some(1)];
+        for (index, mut event) in script.events.into_iter().enumerate() {
+            if let Some(seq) = sequences.get(index).copied().flatten() {
+                event["sequence_number"] = json!(seq);
+            }
+            ws.send(Message::Text(event.to_string().into()))
+                .await
+                .unwrap();
+        }
+    });
+    let report = call(&model, request(false)).await;
+    assert_eq!(report.attempts, 1);
+    assert!(
+        matches!(answer(&report).parts(), [AssistantPart::Text(text)] if text.as_ref() == "aligned with pi")
+    );
+    server.await.unwrap();
+}

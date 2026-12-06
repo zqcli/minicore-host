@@ -53,15 +53,20 @@ impl Scope {
         call: ToolCallId,
         work: impl Future<Output = OwnedOutcome> + Send + 'static,
     ) -> Result<oneshot::Receiver<ExecutionResult>, ToolError> {
-        let mut state = self.0.lock().map_err(|_| ToolError::Internal)?;
+        let mut state = self
+            .0
+            .lock()
+            .map_err(|_| ToolError::internal("local tool scope lock poisoned"))?;
         if state.completion.is_some() {
-            return Err(ToolError::Internal);
+            return Err(ToolError::internal(
+                "local tool scope is already finalizing",
+            ));
         }
         let (sender, receiver) = oneshot::channel();
         let worker = tokio::spawn(async move {
             let outcome = work.await;
             let status = (
-                outcome.result.as_ref().err().copied(),
+                outcome.result.as_ref().err().cloned(),
                 outcome.cleanup_confirmed,
             );
             let _ = sender.send(outcome.result);
@@ -88,7 +93,14 @@ impl Scope {
                     for (tool_call_id, worker) in workers {
                         let (error, cleanup_confirmed) = match worker.await {
                             Ok(result) => result,
-                            Err(_) => (Some(ToolError::Internal), false),
+                            Err(err) => (
+                                Some(ToolError::internal(if err.is_panic() {
+                                    "local tool worker panicked"
+                                } else {
+                                    "local tool worker cancelled unexpectedly"
+                                })),
+                                false,
+                            ),
                         };
                         results.push(LocalToolCompletion {
                             tool_call_id,
@@ -127,7 +139,12 @@ mod tests {
             .unwrap();
         assert!(result.await.is_err());
         let completions = scope.finish().await;
-        assert_eq!(completions[0].error, Some(ToolError::Internal));
+        assert!(
+            completions[0]
+                .error
+                .as_ref()
+                .is_some_and(ToolError::is_internal)
+        );
         assert!(!completions[0].cleanup_confirmed);
     }
 
@@ -136,12 +153,15 @@ mod tests {
         let scope = Scope::default();
         let result = scope
             .start("record-fixture".parse().unwrap(), async {
-                OwnedOutcome::settled(Err(ToolError::Internal))
+                OwnedOutcome::settled(Err(ToolError::Internal(None)))
             })
             .unwrap();
-        assert_eq!(result.await.unwrap().unwrap_err(), ToolError::Internal);
+        assert_eq!(
+            result.await.unwrap().unwrap_err(),
+            ToolError::Internal(None)
+        );
         let completions = scope.finish().await;
-        assert_eq!(completions[0].error, Some(ToolError::Internal));
+        assert_eq!(completions[0].error, Some(ToolError::Internal(None)));
         assert!(completions[0].cleanup_confirmed);
     }
 

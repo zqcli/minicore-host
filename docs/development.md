@@ -1,56 +1,21 @@
 # Development, Testing & Release Guide
 
-> - **Purpose**: Team engineering standards, quality gates, testing rules, native CI setup, and paired Host-TUI release packaging workflow.
-> - **Baseline**: `0.15.5` · **Updated**: `2026-12-04`
-> - **Update when**: Team workflow conventions, CI gates, test environment caveats, or release/packaging steps change.
+> - **Purpose**: Operational playbook for quality gates, test environment caveats, native CI setup, and paired Host-TUI release packaging. Engineering rules live in [docs/rules.md](rules.md).
+> - **Baseline**: `0.15.10` · **Updated**: `2026-12-06`
+> - **Update when**: Quality-gate commands, test environment caveats, CI jobs, or release/packaging steps change.
 
 ## Table of Contents
 
-- [Team engineering & handover standards](#team-engineering--handover-standards)
-- [Quality gates & testing rules](#quality-gates--testing-rules)
+- [Quality gates & test environment notes](#quality-gates--test-environment-notes)
 - [Native CI & platform prerequisites](#native-ci--platform-prerequisites)
 - [Release packaging & cross-repo pairing](#release-packaging--cross-repo-pairing)
 
 ---
 
-## Team engineering & handover standards
+> [!IMPORTANT]
+> All engineering, protocol, error-design, ownership, testing, Git, and documentation rules are consolidated in **[docs/rules.md](rules.md)**. This guide covers commands, environment caveats, CI, and release procedures only.
 
-All contributors and coding agents follow these working standards so handovers
-stay predictable across sessions and repositories:
-
-1. **Design first for non-trivial changes**: Before modifying protocol schemas,
-   persistence formats, configuration rules or ownership invariants, outline the
-   design trade-offs and confirm key decisions first.
-2. **Strict repository ownership (fix root causes, never work around)**:
-   Backend execution, protocol, storage and delegation bugs are fixed in
-   `minicore-host`. Frontends must never fabricate Host state or add local
-   workarounds. Leave unrelated sibling repositories untouched unless explicitly
-   in scope.
-3. **Protect persisted data without legacy schema shims**: Never corrupt or
-   silently rewrite valid persisted Sessions, while avoiding legacy config
-   aliases, deprecated wire variants or migration layers — reject unsupported
-   formats explicitly (see [SPEC.md](../SPEC.md) Rule 4).
-4. **Hard verification gate & clean builders**: Every change must pass
-   formatting, strict Clippy, workspace tests and strict rustdoc using
-   `--locked` before handoff or push. Document any check that could not run
-   (e.g. root-user permission tests) and clean temporary remote `target/`
-   artifacts after verification.
-5. **Controlled Git, paired releases & green CI**: Keep changes in the local
-   working tree until explicitly asked to commit, push or tag. Before pushing,
-   run `git fetch` to verify upstream has no newer commits. Commit subjects use
-   `type(scope): summary` (English, lowercase, imperative, no trailing period,
-   no co-author trailers); stage explicit paths and never force-push or commit
-   build outputs, temporary files or credentials. For cross-repo changes, land
-   and push `minicore-host` first, pin the exact commit SHA in `minicore-tui`,
-   and confirm all CI jobs pass across both repositories.
-6. **Progressive-disclosure docs kept in sync**: Keep `AGENTS.md` concise as
-   the navigation map, give every doc a `Purpose` / `Baseline` / `Updated` /
-   `Update when` header, omit version numbers from filenames, remove obsolete
-   archive/task docs, and update [SPEC.md](../SPEC.md), [docs/guide.md](guide.md),
-   [docs/architecture.md](architecture.md), [docs/requirements.md](requirements.md)
-   and [CHANGELOG.md](../CHANGELOG.md) in the same logical change.
-
-## Quality gates & testing rules
+## Quality gates & test environment notes
 
 Rust stable is selected in `rust-toolchain.toml`. Run `rustup update stable`
 to update an existing installation, then run the full local gate:
@@ -69,15 +34,12 @@ cargo test --workspace --doc --locked
 RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked
 ```
 
-### Testing rules
+### Test environment notes
 
-- **Real owners, named doubles**: Production behavior tests use real `Host`,
-  `AgentOwner`, `SessionController`, storage and `host-runtime` primitives.
-  Only model/HTTP/resource boundaries may use explicitly named controllable
-  doubles; never present fixture tests as live-provider or frontend validation.
-- **Synchronize with gates and events, not `sleep`**.
 - **Counting test cases**: Use `cargo test --workspace --all-targets --locked -- --list`;
   nested storage subprocess probe output is not an extra test case.
+- **macOS open-file limit**: Raise `ulimit -n 8192` before running the full
+  workspace test suite on macOS to avoid `EMFILE` (`Too many open files`).
 - **Running tests as `root` on Linux**: `owner_diagnostics::lifecycle::accepted_partial_creation_survives_dropped_wait_and_reports_actual_default_save_failure`
   relies on `chmod 0500` returning `PermissionDenied`, which Linux `root`
   bypasses (`CAP_DAC_OVERRIDE`). Run tests as a non-root user (as CI does), or

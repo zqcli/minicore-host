@@ -112,7 +112,10 @@ async fn patch_schema_requires_business_arguments_and_rejects_owner_spoofing() {
                 assert_eq!(result["status"], "failed");
                 assert!(!result.to_string().contains("spoof"));
             }
-            Err(error) => assert_eq!(error, ToolError::InvalidInvocation),
+            Err(error) => {
+                assert!(error.is_invalid_invocation());
+                assert!(error.detail().is_some());
+            }
         }
     }
     assert_eq!(fs::read(root.path().join("file")).unwrap(), b"old\n");
@@ -677,11 +680,16 @@ async fn owner_record_failure_is_internal_after_one_real_patch_without_rollback(
         arguments("file", "@@ -1 +1 @@\n-old\n+new\n"),
     )
     .await;
-    assert_eq!(result, Err(ToolError::Internal));
+    assert!(result.as_ref().is_err_and(ToolError::is_internal));
     assert_eq!(fs::read(root.path().join("file")).unwrap(), b"new\n");
     assert_eq!(records.0.load(Ordering::SeqCst), 1);
     let completions = tools.finish().await;
     assert_eq!(completions.len(), 1);
     assert!(completions[0].cleanup_confirmed);
-    assert_eq!(completions[0].error, Some(ToolError::Internal));
+    assert!(
+        completions[0]
+            .error
+            .as_ref()
+            .is_some_and(ToolError::is_internal)
+    );
 }

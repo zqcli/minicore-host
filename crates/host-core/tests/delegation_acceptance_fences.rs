@@ -5,11 +5,14 @@ use minicore_host_protocol::*;
 use minicore_host_runtime::{
     ExecutionConfig, ExecutionOptions,
     model::{
-        Model, ModelCallContext, ModelDescriptor, ModelEvent, ModelRequest, ModelStartFuture,
-        ModelStream, ReasoningPreference,
+        Model, ModelCallContext, ModelDescriptor, ModelEvent, ModelFinishReason, ModelRequest,
+        ModelStartFuture, ModelStream, ReasoningPreference,
     },
     prompt::DefaultPromptProvider,
-    tools::ToolSet,
+    tools::{
+        Tool, ToolContext, ToolExecutionOutcome, ToolFuture, ToolInvocation, ToolOutput, ToolSet,
+        ToolSpec,
+    },
 };
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use tokio::sync::mpsc;
@@ -44,6 +47,33 @@ impl Model for GatedModel {
         })
     }
 }
+struct PingTool {
+    spec: ToolSpec,
+}
+impl PingTool {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            spec: ToolSpec::new(
+                "ping".parse().unwrap(),
+                "fixture ping",
+                serde_json::json!({"type":"object"}),
+            )
+            .unwrap(),
+        })
+    }
+}
+impl Tool for PingTool {
+    fn spec(&self) -> &ToolSpec {
+        &self.spec
+    }
+    fn execute<'a>(&'a self, _: ToolInvocation, _: ToolContext) -> ToolFuture<'a> {
+        Box::pin(async move {
+            Ok(ToolExecutionOutcome::Completed(
+                ToolOutput::new(r#"{"ok":true}"#).unwrap(),
+            ))
+        })
+    }
+}
 struct Resources {
     model: Arc<GatedModel>,
     bindings: mpsc::UnboundedSender<PreparedTurnBinding>,
@@ -54,11 +84,13 @@ impl ResourceResolver for Resources {
     }
     fn resolve<'a>(&'a self, _: &'a SessionConfig) -> ResourceFuture<'a> {
         Box::pin(async move {
+            let mut tools = ToolSet::builder();
+            tools.register_arc(PingTool::new());
             Ok(BoundResources {
                 execution: ExecutionConfig::new(
                     self.model.clone(),
                     ReasoningPreference::Auto,
-                    ToolSet::default(),
+                    tools.build().unwrap(),
                     None,
                     Arc::new(DefaultPromptProvider::new(None)),
                 )
@@ -330,7 +362,28 @@ fn complete(call: &ModelCall, text: &str) {
     call.events.send(ModelEvent::text_delta(text)).unwrap();
     call.events
         .send(ModelEvent::Finish {
-            reason: minicore_host_runtime::model::ModelFinishReason::Stop,
+            reason: ModelFinishReason::Stop,
+        })
+        .unwrap();
+}
+fn call_ping(call: &ModelCall, text: &str) {
+    let id: minicore_host_runtime::ToolCallId = "ping-1".parse().unwrap();
+    call.events.send(ModelEvent::text_delta(text)).unwrap();
+    call.events
+        .send(ModelEvent::ToolCallStart {
+            tool_call_id: id.clone(),
+            tool_name: "ping".parse().unwrap(),
+        })
+        .unwrap();
+    call.events
+        .send(ModelEvent::tool_call_arguments_delta(id.clone(), "{}"))
+        .unwrap();
+    call.events
+        .send(ModelEvent::ToolCallEnd { tool_call_id: id })
+        .unwrap();
+    call.events
+        .send(ModelEvent::Finish {
+            reason: ModelFinishReason::ToolCalls,
         })
         .unwrap();
 }
@@ -355,7 +408,8 @@ async fn appended_steer_precedes_first_follow_up(remove_first: bool) {
     cap.send_delegated(&relation, first.clone()).unwrap();
     let supplemental = input(MessageMode::Steer);
     cap.send_delegated(&relation, supplemental.clone()).unwrap();
-    complete(&old_call, "old shared response");
+    // Mid-Turn tool round consumes agent_next_step into the active shared Turn.
+    call_ping(&old_call, "old shared response");
     let continuation = recv(&mut f.calls).await;
     assert!(
         matches!(f.host.message(&f.connection.caller(), &child, &supplemental.message_id).unwrap().binding,
@@ -455,6 +509,83 @@ async fn appended_steer_retains_shared_turn_before_first_follow_up() {
 #[tokio::test]
 async fn appended_steer_result_survives_removal_of_first_follow_up() {
     appended_steer_precedes_first_follow_up(true).await;
+}
+
+#[tokio::test]
+async fn stop_finish_protects_final_answer_from_agent_steer_and_runs_steer_in_next_turn() {
+    let mut f = Fixture::new().await;
+    let parent = f.agent(StorageMode::Memory).await;
+    let child = f.agent(StorageMode::Memory).await;
+    f.send(&parent, input(MessageMode::FollowUp));
+    let cap = recv(&mut f.bindings).await.capability();
+    let _parent_call = recv(&mut f.calls).await;
+    cap.prepare_scope(Arc::new(Hooks)).unwrap();
+
+    let unrelated = input(MessageMode::FollowUp);
+    f.send(&child, unrelated);
+    let old = recv(&mut f.bindings).await;
+    let old_call = recv(&mut f.calls).await;
+
+    let first = input(MessageMode::FollowUp);
+    let relation = registration(&cap, &child, &first);
+    let (sink, mut completions) = mpsc::unbounded_channel();
+    let permit = cap
+        .prepare_delegation(relation.clone(), Arc::new(Sink(sink)))
+        .unwrap();
+    cap.send_delegated(&relation, first.clone()).unwrap();
+    let supplemental = input(MessageMode::Steer);
+    cap.send_delegated(&relation, supplemental.clone()).unwrap();
+
+    // Terminal Stop finishes `old` cleanly without letting agent_next_step hijack it.
+    complete(&old_call, "old final answer");
+    let old_result = f
+        .host
+        .wait_turn(&f.connection.caller(), &child, &old.source().turn.turn_id)
+        .await
+        .unwrap();
+    assert_eq!(old_result.info.outcome, Some(TurnOutcome::Completed));
+
+    // Queued agent_next_step runs in its own next Turn ahead of agent_next_turn.
+    let steer_turn = recv(&mut f.bindings).await;
+    assert_ne!(steer_turn.source().turn, old.source().turn);
+    let steer_call = recv(&mut f.calls).await;
+    assert!(matches!(
+        f.host
+            .message(&f.connection.caller(), &child, &supplemental.message_id)
+            .unwrap()
+            .binding,
+        MessageBinding::Bound { turn_id } if turn_id == steer_turn.source().turn.turn_id
+    ));
+    assert!(matches!(
+        f.host
+            .message(&f.connection.caller(), &child, &first.message_id)
+            .unwrap()
+            .binding,
+        MessageBinding::Queued
+    ));
+    complete(&steer_call, "steer handled in dedicated turn");
+
+    let follow_turn = recv(&mut f.bindings).await;
+    assert_ne!(follow_turn.source().turn, steer_turn.source().turn);
+    let follow_call = recv(&mut f.calls).await;
+    complete(&follow_call, "follow-up handled next");
+
+    let completion = recv(&mut completions).await;
+    assert_eq!(completion.results.len(), 2);
+    assert_eq!(completion.inputs[0].turn, steer_turn.source().turn);
+    assert_eq!(completion.inputs[1].turn, follow_turn.source().turn);
+    let receipt = permit.notify(input(MessageMode::FollowUp)).await.unwrap();
+    permit
+        .release(DelegationDisposition::Notified(receipt))
+        .await
+        .unwrap();
+    f.host
+        .cancel_session(&f.connection.caller(), &parent, false)
+        .unwrap();
+    f.host
+        .wait_turn(&f.connection.caller(), &parent, &cap.source().turn.turn_id)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

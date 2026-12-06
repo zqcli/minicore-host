@@ -10,7 +10,10 @@ use serde_json::{Value, json};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::{error, sse::Frames};
+use crate::{
+    error,
+    sse::{self, Frames},
+};
 
 pub(crate) const REPLAY_FORMAT: &str = "minicore-host.openai-chat.v1";
 const PARTIAL_REPLAY_FORMAT: &str = "minicore-host.openai-chat.partial.v1";
@@ -22,6 +25,7 @@ pub(crate) struct State {
     pending_error: Option<ModelError>,
     cancellation: CancellationToken,
     deadline: Instant,
+    timeout_scope: error::TimeoutScope,
     done: bool,
     seen: bool,
     has_output: bool,
@@ -46,6 +50,7 @@ impl State {
         response: reqwest::Response,
         cancellation: CancellationToken,
         deadline: Instant,
+        timeout_scope: error::TimeoutScope,
         secrets: &std::sync::Arc<[String]>,
     ) -> Self {
         // Retain response metadata before bytes_stream consumes the response.
@@ -59,6 +64,7 @@ impl State {
             pending_error: None,
             cancellation,
             deadline,
+            timeout_scope,
             done: false,
             seen: false,
             has_output: false,
@@ -70,14 +76,17 @@ impl State {
         }
     }
 
-    fn malformed(&self) -> ModelError {
-        error::stream(ModelErrorKind::InvalidProviderResponse, self.seen)
+    fn malformed(&self, reason: &str) -> ModelError {
+        self.error_context.malformed_stream(reason, self.seen)
     }
 
     fn fail(&mut self, error: ModelError) -> Result<ModelEvent, ModelError> {
         let error = self.error_context.attach(error);
         self.pending.clear();
         self.done = true;
+        if let Some(usage) = self.usage.take() {
+            self.pending.push_back(ModelEvent::Usage { usage });
+        }
         // Runtime's typed ToolCallStart requires a valid, complete ID/name.
         // Preserve provider fragments that cannot form one in its existing
         // opaque partial metadata, never by inventing an executable call.
@@ -86,6 +95,10 @@ impl State {
             .map(|(index, tool)| json!({"index":index, "id_fragment":tool.id, "name_fragment":tool.name, "arguments_fragment":tool.arguments.as_deref().unwrap_or_default()}))
             .collect();
         if headers.is_empty() && self.finish.is_none() && self.raw_usage.is_none() {
+            if let Some(event) = self.pending.pop_front() {
+                self.pending_error = Some(error);
+                return Ok(event);
+            }
             return Err(error);
         }
         let mut metadata = json!({});
@@ -104,30 +117,44 @@ impl State {
                 Ok(ModelEvent::ProviderReplay { replay })
             }
             // Keep Runtime's JSON nesting and replay-format validation.
-            Err(_) => Err(error),
+            Err(_) => {
+                if let Some(event) = self.pending.pop_front() {
+                    self.pending_error = Some(error);
+                    return Ok(event);
+                }
+                Err(error)
+            }
         }
     }
 
-    fn handle(&mut self, frame: &[u8]) -> Result<(), ModelError> {
-        if frame == b"[DONE]" {
+    fn handle(&mut self, frame: &sse::Frame) -> Result<(), ModelError> {
+        if frame.event.as_deref() == Some("error") {
+            return Err(error::sse_error_event(
+                &frame.data,
+                self.seen,
+                &mut self.error_context,
+            ));
+        }
+        if frame.data.as_ref().trim_ascii() == b"[DONE]" {
             return self.complete();
         }
         // Ignored extension fields skip string decoding. Validate the entire
         // SSE payload's UTF-8 before the typed decoder skips those fields.
-        let frame = std::str::from_utf8(frame).map_err(|_| self.malformed())?;
+        let frame =
+            std::str::from_utf8(&frame.data).map_err(|_| self.malformed("non-UTF-8 SSE frame"))?;
         let chunk = match serde_json::from_str::<Chunk>(frame) {
             Ok(chunk) => chunk,
             Err(_) => {
                 // A structured rejection takes precedence over malformed normal
                 // fields. Decode only its envelope on this exceptional path;
                 // never retry the normal chunk through a permissive Value tree.
-                let envelope: ErrorEnvelope =
-                    serde_json::from_str(frame).map_err(|_| self.malformed())?;
+                let envelope: ErrorEnvelope = serde_json::from_str(frame)
+                    .map_err(|_| self.malformed("unparseable chat chunk JSON"))?;
                 self.error_context
                     .record_request_id(envelope.request_id.as_ref().and_then(Value::as_str));
                 return Err(match envelope.error {
                     Some(value) => error::provider(&value, self.seen, &self.error_context),
-                    None => self.malformed(),
+                    None => self.malformed("unrecognized chat error envelope"),
                 });
             }
         };
@@ -136,38 +163,32 @@ impl State {
         if let Some(value) = chunk.error {
             return Err(error::provider(&value, self.seen, &self.error_context));
         }
+        if self.response_id.is_none()
+            && let Some(id) = chunk.id
+            && !id.is_empty()
+        {
+            self.response_id = Some(id);
+        }
+        if let Some(usage) = chunk.usage {
+            self.raw_usage = Some(
+                serde_json::to_value(&usage)
+                    .map_err(|_| self.malformed("unserializable usage object"))?,
+            );
+            let usage = usage
+                .runtime()
+                .map_err(|_| self.malformed("invalid usage counters"))?;
+            self.usage = Some(usage);
+        }
+        if chunk.choices.is_empty() {
+            // Match OpenAI SDK and pi: ignore metadata/prompt-filter/usage-only
+            // chunks with empty `choices` without prematurely marking Started.
+            return Ok(());
+        }
         // Receiving a provider choice, including its role-only header, proves
         // the generation has started even before text reaches Runtime.
         self.seen = true;
-        if let Some(id) = chunk.id {
-            if id.is_empty()
-                || self
-                    .response_id
-                    .as_ref()
-                    .is_some_and(|previous| previous != &id)
-            {
-                return Err(self.malformed());
-            }
-            self.response_id = Some(id);
-        }
-        let reported_usage = chunk.usage.is_some();
-        if let Some(usage) = chunk.usage {
-            self.raw_usage = Some(serde_json::to_value(&usage).map_err(|_| self.malformed())?);
-            let usage = usage.runtime().map_err(|_| self.malformed())?;
-            if self.usage.replace(usage).is_some() {
-                return Err(self.malformed());
-            }
-            self.pending.push_back(ModelEvent::Usage { usage });
-        }
-        if chunk.choices.is_empty() {
-            // OpenAI's usage trailer is the only empty-choice data frame.
-            if self.finish.is_none() || !reported_usage {
-                return Err(self.malformed());
-            }
-            return Ok(());
-        }
-        if self.finish.is_some() || chunk.choices.len() != 1 {
-            return Err(self.malformed());
+        if chunk.choices.len() != 1 {
+            return Err(self.malformed("unexpected multiple choices in chat chunk"));
         }
         let choice = chunk.choices.into_iter().next().expect("one choice");
         if choice.index != 0
@@ -177,13 +198,63 @@ impl State {
                 .as_deref()
                 .is_some_and(|role| role != "assistant")
         {
-            return Err(self.malformed());
+            return Err(self.malformed("unexpected choice index or role"));
         }
-        if choice.delta.reasoning.is_some() && choice.delta.reasoning_content.is_some() {
-            return Err(self.malformed());
+        let has_delta_output = choice
+            .delta
+            .reasoning_content
+            .as_deref()
+            .is_some_and(|text| !text.is_empty())
+            || choice
+                .delta
+                .reasoning
+                .as_deref()
+                .is_some_and(|text| !text.is_empty())
+            || choice
+                .delta
+                .content
+                .as_deref()
+                .is_some_and(|text| !text.is_empty())
+            || choice
+                .delta
+                .refusal
+                .as_deref()
+                .is_some_and(|text| !text.is_empty())
+            || choice
+                .delta
+                .tool_calls
+                .as_ref()
+                .is_some_and(|tools| !tools.is_empty());
+        if self.finish.is_some() {
+            if has_delta_output {
+                return Err(self.malformed("unexpected output after finish_reason"));
+            }
+            if let Some(finish) = choice.finish_reason {
+                if finish.is_empty() || finish.chars().any(char::is_control) {
+                    return Err(self.malformed("invalid finish_reason"));
+                }
+                if self.finish.as_deref() != Some(finish.as_str()) {
+                    return Err(self.malformed("conflicting finish_reason after finish"));
+                }
+            }
+            return Ok(());
         }
-        if let Some(reasoning) = choice.delta.reasoning_content.or(choice.delta.reasoning) {
-            self.queue_text(&reasoning, true);
+        // Match pi: pick the first non-empty reasoning field when proxies echo
+        // both `reasoning_content` and `reasoning` in the same delta.
+        let reasoning = choice
+            .delta
+            .reasoning_content
+            .as_deref()
+            .filter(|text| !text.is_empty())
+            .or_else(|| {
+                choice
+                    .delta
+                    .reasoning
+                    .as_deref()
+                    .filter(|text| !text.is_empty())
+            });
+        if let Some(reasoning) = reasoning {
+            self.queue_text(reasoning, true);
         }
         if let Some(text) = choice.delta.content {
             self.queue_text(&text, false);
@@ -198,7 +269,7 @@ impl State {
         }
         if let Some(finish) = choice.finish_reason {
             if finish.is_empty() || finish.chars().any(char::is_control) {
-                return Err(self.malformed());
+                return Err(self.malformed("invalid finish_reason"));
             }
             self.finish = Some(finish);
         }
@@ -217,10 +288,11 @@ impl State {
     }
 
     fn tool_delta(&mut self, delta: ToolDelta) -> Result<(), ModelError> {
-        let index = usize::try_from(delta.index).map_err(|_| self.malformed())?;
+        let index =
+            usize::try_from(delta.index).map_err(|_| self.malformed("invalid tool_call index"))?;
         if index > self.tools.len() || delta.kind.as_deref().is_some_and(|kind| kind != "function")
         {
-            return Err(self.malformed());
+            return Err(self.malformed("out-of-order tool_call index or unsupported type"));
         }
         if index == self.tools.len() {
             self.tools.push(Tool {
@@ -239,7 +311,7 @@ impl State {
         if let Some(id) = delta.id {
             if tool.started {
                 if id != tool.id {
-                    return Err(self.malformed());
+                    return Err(self.malformed("mismatched tool_call id"));
                 }
             } else {
                 tool.id.push_str(&id);
@@ -248,7 +320,7 @@ impl State {
         if let Some(name) = function.name {
             if tool.started {
                 if name != tool.name {
-                    return Err(self.malformed());
+                    return Err(self.malformed("mismatched tool_call name"));
                 }
             } else {
                 tool.name.push_str(&name);
@@ -257,28 +329,28 @@ impl State {
         // These ceilings are Runtime's actual structural ToolCallId/ToolName
         // grammar, not Host execution quotas. Never truncate provider values.
         if tool.id.len() > 256 || tool.name.len() > 64 {
-            return Err(self.malformed());
+            return Err(self.malformed("tool_call id or name exceeds limit"));
         }
         if self.tools.iter().enumerate().any(|(other, tool)| {
             other != index && tool.id == self.tools[index].id && !tool.id.is_empty()
         }) {
-            return Err(self.malformed());
+            return Err(self.malformed("duplicate tool_call id"));
         }
         // Runtime assigns call_index by ToolCallStart order. Do not silently
         // reorder a provider's incomplete metadata across parallel calls.
         if self.tools[index].arguments.is_some()
             && self.tools[..index].iter().any(|tool| !tool.started)
         {
-            return Err(self.malformed());
+            return Err(self.malformed("tool_call arguments arrived before prior call started"));
         }
         let tool = &mut self.tools[index];
         if tool.arguments.is_some() {
             let id = ToolCallId::new(&tool.id)
-                .map_err(|_| error::stream(ModelErrorKind::InvalidProviderResponse, true))?;
+                .map_err(|_| self.error_context.malformed("invalid tool_call id", true))?;
             let name: ToolName = tool
                 .name
                 .parse()
-                .map_err(|_| error::stream(ModelErrorKind::InvalidProviderResponse, true))?;
+                .map_err(|_| self.error_context.malformed("invalid tool_call name", true))?;
             tool.started = true;
             self.has_output = true;
             self.pending.push_back(ModelEvent::ToolCallStart {
@@ -289,7 +361,7 @@ impl State {
         }
         if let Some(arguments) = arguments {
             let id = ToolCallId::new(&tool.id)
-                .map_err(|_| error::stream(ModelErrorKind::InvalidProviderResponse, true))?;
+                .map_err(|_| self.error_context.malformed("invalid tool_call id", true))?;
             self.pending
                 .push_back(ModelEvent::tool_call_arguments_delta(id, arguments));
         }
@@ -298,12 +370,15 @@ impl State {
 
     fn complete(&mut self) -> Result<(), ModelError> {
         if !self.has_output {
-            return Err(self.malformed());
+            return Err(self.malformed("stream finished without any output"));
         }
-        let raw = self
-            .finish
-            .as_deref()
-            .ok_or_else(|| error::stream(ModelErrorKind::IncompleteResponse, self.seen))?;
+        let raw = self.finish.as_deref().ok_or_else(|| {
+            error::stream_with_message(
+                ModelErrorKind::IncompleteResponse,
+                self.seen,
+                "stream ended with [DONE] before finish_reason",
+            )
+        })?;
         let reason = match raw {
             "stop" => ModelFinishReason::Stop,
             "tool_calls" => ModelFinishReason::ToolCalls,
@@ -315,10 +390,10 @@ impl State {
         if (!self.tools.is_empty() && reason != ModelFinishReason::ToolCalls)
             || (self.tools.is_empty() && reason == ModelFinishReason::ToolCalls)
         {
-            return Err(self.malformed());
+            return Err(self.malformed("finish_reason disagrees with tool_calls"));
         }
         if self.tools.iter().any(|tool| !tool.started) {
-            return Err(self.malformed());
+            return Err(self.malformed("incomplete tool_call header at [DONE]"));
         }
         // Preserve the provider's exact finish reason, including future reasons
         // that map to Runtime's Unknown. No endpoint or secret belongs here.
@@ -326,14 +401,19 @@ impl State {
         if let Some(usage) = self.raw_usage.take() {
             metadata["usage"] = usage;
         }
-        let replay = ProviderReplay::new(REPLAY_FORMAT, metadata).map_err(|_| self.malformed())?;
+        let replay = ProviderReplay::new(REPLAY_FORMAT, metadata)
+            .map_err(|_| self.malformed("invalid chat replay metadata"))?;
         self.pending
             .push_back(ModelEvent::ProviderReplay { replay });
+        if let Some(usage) = self.usage.take() {
+            self.pending.push_back(ModelEvent::Usage { usage });
+        }
         // Protocol metadata is already known, even if Runtime rejects an
         // argument object at End. Only the Driver can confirm a full response.
         for tool in &self.tools {
             self.pending.push_back(ModelEvent::ToolCallEnd {
-                tool_call_id: ToolCallId::new(&tool.id).map_err(|_| self.malformed())?,
+                tool_call_id: ToolCallId::new(&tool.id)
+                    .map_err(|_| self.malformed("invalid tool_call id at [DONE]"))?,
             });
         }
         self.pending.push_back(ModelEvent::Finish { reason });
@@ -357,13 +437,37 @@ pub(crate) async fn next(mut state: State) -> Option<(Result<ModelEvent, ModelEr
         }
         let frame = tokio::select! {
             biased;
-            _ = state.cancellation.cancelled() => Err(ModelErrorKind::Cancelled),
-            _ = tokio::time::sleep_until(state.deadline) => Err(ModelErrorKind::Timeout),
+            _ = state.cancellation.cancelled() => Err(error::FrameError::cancelled()),
+            _ = tokio::time::sleep_until(state.deadline) => Err(error::FrameError::timeout()),
             frame = state.frames.frame(&state.cancellation, state.deadline) => frame,
         };
         let result = match frame {
-            Ok(frame) => state.handle(&frame),
-            Err(kind) => Err(error::stream(kind, state.seen)),
+            Ok(Some(frame)) => state.handle(&frame),
+            Ok(None) => {
+                if state.finish.is_some() {
+                    // Match OpenAI SDK and pi: a clean EOF after a valid
+                    // `finish_reason` completes even if the server omits `[DONE]`.
+                    state.complete()
+                } else {
+                    Err(error::stream_with_message(
+                        ModelErrorKind::IncompleteResponse,
+                        state.seen,
+                        "model stream ended before completion",
+                    ))
+                }
+            }
+            Err(frame_error) => {
+                let message = match (frame_error.kind, frame_error.message) {
+                    (ModelErrorKind::Timeout, None) => state.timeout_scope.describe("model stream"),
+                    (_, Some(message)) => message,
+                    (kind, None) => error::describe_kind(kind).to_owned(),
+                };
+                Err(error::stream_with_message(
+                    frame_error.kind,
+                    state.seen,
+                    message,
+                ))
+            }
         };
         if let Err(error) = result {
             // Never fabricate Finish or partial tool end for an invalid frame.
@@ -374,6 +478,14 @@ pub(crate) async fn next(mut state: State) -> Option<(Result<ModelEvent, ModelEr
     }
 }
 
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Deserialize)]
 struct Chunk {
     request_id: Option<Value>,
@@ -381,6 +493,7 @@ struct Chunk {
     error: Option<Value>,
     #[serde(default)]
     id: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
     choices: Vec<Choice>,
     #[serde(default)]
     usage: Option<ProviderUsage>,
@@ -402,12 +515,12 @@ struct ErrorEnvelope {
 #[derive(Deserialize)]
 struct Choice {
     index: u32,
+    #[serde(default, deserialize_with = "null_as_default")]
     delta: Delta,
     #[serde(default)]
     finish_reason: Option<String>,
 }
 #[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Delta {
     #[serde(default)]
     role: Option<String>,
@@ -510,6 +623,7 @@ mod tests {
             pending_error: None,
             cancellation: CancellationToken::new(),
             deadline: Instant::now() + std::time::Duration::from_secs(60),
+            timeout_scope: error::TimeoutScope::ModelDeadline,
             done: false,
             seen: false,
             has_output: false,
@@ -554,7 +668,12 @@ mod tests {
             b"{\"choices\":false,\"error\":{\"code\":\"rate_limit_exceeded\"},\"extension\":\"\xff\"}".as_slice(),
         ] {
             let mut state = state(b"");
-            let error = state.handle(frame).unwrap_err();
+            let error = state
+                .handle(&sse::Frame {
+                    event: None,
+                    data: bytes::Bytes::from_static(frame),
+                })
+                .unwrap_err();
             assert_eq!(error.kind(), ModelErrorKind::InvalidProviderResponse);
             assert_eq!(error.delivery(), DeliveryState::Unknown);
             assert_eq!(*error.retry_hint(), RetryHint::Never);

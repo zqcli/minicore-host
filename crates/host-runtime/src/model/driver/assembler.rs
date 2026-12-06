@@ -6,9 +6,10 @@ use crate::ids::ToolCallId;
 use crate::tools::{ToolName, ToolSpec};
 use crate::value::{Text, normalize_model_text};
 
+use super::super::web_search::valid_web_search_id;
 use super::super::{
     AssistantPart, IncompleteToolCall, ModelFinishReason, ModelPartial, ModelResponse,
-    ReasoningContent, ToolCall, Usage,
+    ReasoningContent, ToolCall, Usage, WebSearchAction, WebSearchCall, WebSearchPhase,
 };
 use super::super::{ModelError, ModelErrorKind, ModelEvent};
 use super::ModelDriverProgress;
@@ -21,6 +22,7 @@ pub(super) struct Assembler<'a> {
     text_ended_with_cr: bool,
     reasoning_ended_with_cr: bool,
     tools: Vec<ToolAssembly>,
+    web_searches: Vec<WebSearchAssembly>,
     usage: Option<Usage>,
     provider_replay: Option<ProviderReplay>,
     finish_reason: Option<ModelFinishReason>,
@@ -32,6 +34,20 @@ enum PartSlot {
     Text,
     Reasoning,
     Tool(usize),
+    WebSearch(usize),
+}
+
+struct WebSearchAssembly {
+    id: String,
+    phase: WebSearchPhase,
+    action: Option<WebSearchAction>,
+}
+
+impl WebSearchAssembly {
+    fn to_call(&self) -> WebSearchCall {
+        WebSearchCall::new(self.id.clone(), self.phase, self.action.clone())
+            .expect("validated web search id")
+    }
 }
 
 struct ToolAssembly {
@@ -52,6 +68,7 @@ impl<'a> Assembler<'a> {
             text_ended_with_cr: false,
             reasoning_ended_with_cr: false,
             tools: Vec::new(),
+            web_searches: Vec::new(),
             usage: None,
             provider_replay: None,
             finish_reason: None,
@@ -184,6 +201,54 @@ impl<'a> Assembler<'a> {
                 tool.arguments_text = String::new();
                 Ok(None)
             }
+            ModelEvent::WebSearchUpdate { id, phase, action } => {
+                if !valid_web_search_id(&id) {
+                    return Err(assembler_error(
+                        ModelErrorKind::InvalidProviderResponse,
+                        "invalid model provider response (invalid web search id)",
+                    ));
+                }
+                if let Some(existing) = self.web_searches.iter_mut().find(|entry| entry.id == id) {
+                    if existing.phase.is_terminal() {
+                        if phase != existing.phase {
+                            return Err(assembler_error(
+                                ModelErrorKind::InvalidProviderResponse,
+                                "invalid model provider response (conflicting terminal web search phase)",
+                            ));
+                        }
+                    } else if existing.phase == WebSearchPhase::Searching
+                        && phase == WebSearchPhase::InProgress
+                    {
+                        return Err(assembler_error(
+                            ModelErrorKind::InvalidProviderResponse,
+                            "invalid model provider response (regressing web search phase)",
+                        ));
+                    }
+                    let phase_changed = existing.phase != phase;
+                    existing.phase = phase;
+                    let action_changed = match action {
+                        Some(next) if existing.action.as_ref() != Some(&next) => {
+                            existing.action = Some(next);
+                            true
+                        }
+                        _ => false,
+                    };
+                    if phase_changed || action_changed {
+                        Ok(Some(ModelDriverProgress::WebSearchUpdate(
+                            existing.to_call(),
+                        )))
+                    } else {
+                        Ok(None)
+                    }
+                } else {
+                    let index = self.web_searches.len();
+                    let entry = WebSearchAssembly { id, phase, action };
+                    let call = entry.to_call();
+                    self.web_searches.push(entry);
+                    self.slots.push(PartSlot::WebSearch(index));
+                    Ok(Some(ModelDriverProgress::WebSearchUpdate(call)))
+                }
+            }
             ModelEvent::Usage { usage } => {
                 if self.usage.replace(usage).is_some() {
                     self.usage = None;
@@ -208,6 +273,16 @@ impl<'a> Assembler<'a> {
                     return Err(assembler_error(
                         ModelErrorKind::InvalidProviderResponse,
                         "invalid model provider response (finish before tool call completed)",
+                    ));
+                }
+                if self
+                    .web_searches
+                    .iter()
+                    .any(|search| !search.phase.is_terminal())
+                {
+                    return Err(assembler_error(
+                        ModelErrorKind::InvalidProviderResponse,
+                        "invalid model provider response (finish before web search completed)",
                     ));
                 }
                 self.finish_reason = Some(reason);
@@ -280,6 +355,9 @@ impl<'a> Assembler<'a> {
                         .expect("Finish requires completed tools");
                     parts.push(AssistantPart::ToolCall(call));
                 }
+                PartSlot::WebSearch(index) => {
+                    parts.push(AssistantPart::WebSearch(self.web_searches[index].to_call()));
+                }
             }
         }
         ModelResponse::new_with_provider_replay(
@@ -327,6 +405,9 @@ impl<'a> Assembler<'a> {
                             arguments_text: std::mem::take(&mut tool.arguments_text),
                         }),
                     }
+                }
+                PartSlot::WebSearch(index) => {
+                    content.push(AssistantPart::WebSearch(self.web_searches[index].to_call()));
                 }
                 PartSlot::Text | PartSlot::Reasoning => {}
             }
@@ -427,5 +508,133 @@ mod tests {
             partial.content[0].as_tool_call().unwrap().arguments(),
             &expected
         );
+    }
+
+    #[test]
+    fn web_search_updates_assemble_enrich_and_survive_partial() {
+        use crate::model::WebSearchSource;
+
+        let mut assembler = Assembler::new(&[]);
+        assert!(matches!(
+            assembler
+                .push(ModelEvent::WebSearchUpdate {
+                    id: "ws_1".into(),
+                    phase: WebSearchPhase::InProgress,
+                    action: None,
+                })
+                .unwrap(),
+            Some(ModelDriverProgress::WebSearchUpdate(call))
+                if call.id() == "ws_1" && call.phase() == WebSearchPhase::InProgress
+        ));
+        // Duplicate phase with no new action is a quiet no-op.
+        assert_eq!(
+            assembler
+                .push(ModelEvent::WebSearchUpdate {
+                    id: "ws_1".into(),
+                    phase: WebSearchPhase::InProgress,
+                    action: None,
+                })
+                .unwrap(),
+            None
+        );
+        assert!(matches!(
+            assembler
+                .push(ModelEvent::WebSearchUpdate {
+                    id: "ws_1".into(),
+                    phase: WebSearchPhase::Searching,
+                    action: None,
+                })
+                .unwrap(),
+            Some(ModelDriverProgress::WebSearchUpdate(call))
+                if call.phase() == WebSearchPhase::Searching
+        ));
+        // Regressing from Searching back to InProgress fails cleanly.
+        assert_eq!(
+            assembler
+                .push(ModelEvent::WebSearchUpdate {
+                    id: "ws_1".into(),
+                    phase: WebSearchPhase::InProgress,
+                    action: None,
+                })
+                .unwrap_err()
+                .kind(),
+            ModelErrorKind::InvalidProviderResponse
+        );
+        let base_action = WebSearchAction::Search {
+            query: Some("rust ratatui".into()),
+            queries: Vec::new(),
+            sources: Vec::new(),
+        };
+        assert!(matches!(
+            assembler
+                .push(ModelEvent::WebSearchUpdate {
+                    id: "ws_1".into(),
+                    phase: WebSearchPhase::Completed,
+                    action: Some(base_action),
+                })
+                .unwrap(),
+            Some(ModelDriverProgress::WebSearchUpdate(call))
+                if call.phase() == WebSearchPhase::Completed
+        ));
+        // Terminal enrichment (e.g. sources on response.completed) updates in place.
+        let enriched = WebSearchAction::Search {
+            query: Some("rust ratatui".into()),
+            queries: Vec::new(),
+            sources: vec![WebSearchSource::Url {
+                url: "https://ratatui.rs".into(),
+            }],
+        };
+        assert!(matches!(
+            assembler
+                .push(ModelEvent::WebSearchUpdate {
+                    id: "ws_1".into(),
+                    phase: WebSearchPhase::Completed,
+                    action: Some(enriched.clone()),
+                })
+                .unwrap(),
+            Some(ModelDriverProgress::WebSearchUpdate(call))
+                if call.action() == Some(&enriched)
+        ));
+        assembler
+            .push(ModelEvent::text_delta("Found Ratatui."))
+            .unwrap();
+        assembler
+            .push(ModelEvent::Finish {
+                reason: ModelFinishReason::Stop,
+            })
+            .unwrap();
+        let response = assembler.finish().unwrap();
+        assert_eq!(response.parts().len(), 2);
+        let search = response.parts()[0].as_web_search().unwrap();
+        assert_eq!(search.id(), "ws_1");
+        assert_eq!(search.phase(), WebSearchPhase::Completed);
+        assert_eq!(search.action(), Some(&enriched));
+        assert!(
+            matches!(&response.parts()[1], AssistantPart::Text(t) if t.as_ref() == "Found Ratatui.")
+        );
+
+        // Interrupted search is retained in ModelPartial with its live phase.
+        let mut interrupted = Assembler::new(&[]);
+        interrupted
+            .push(ModelEvent::WebSearchUpdate {
+                id: "ws_live".into(),
+                phase: WebSearchPhase::Searching,
+                action: None,
+            })
+            .unwrap();
+        assert_eq!(
+            interrupted
+                .push(ModelEvent::Finish {
+                    reason: ModelFinishReason::Stop,
+                })
+                .unwrap_err()
+                .kind(),
+            ModelErrorKind::InvalidProviderResponse
+        );
+        let partial = interrupted.into_partial(2).unwrap();
+        assert_eq!(partial.content.len(), 1);
+        let retained = partial.content[0].as_web_search().unwrap();
+        assert_eq!(retained.id(), "ws_live");
+        assert_eq!(retained.phase(), WebSearchPhase::Searching);
     }
 }

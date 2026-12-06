@@ -175,14 +175,6 @@ pub enum InspectTarget {
     },
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WaitMode {
-    #[default]
-    Any,
-    All,
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InspectAction {
@@ -232,14 +224,6 @@ pub struct WaitAction {
         deserialize_with = "present"
     )]
     pub members: Option<Vec<String>>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "present"
-    )]
-    pub targets: Option<Vec<SessionRef>>,
-    #[serde(default)]
-    pub mode: WaitMode,
 }
 
 /// Target selector for `control` operations: either a delegation-scope `member`
@@ -434,11 +418,6 @@ impl AgentAction {
             }
             Self::Inspect(request) => request.validate(),
             Self::Wait(request) => {
-                if request.members.is_some() && request.targets.is_some() {
-                    return Err(invalid(
-                        "specify either members or targets on wait, not both",
-                    ));
-                }
                 if let Some(members) = &request.members {
                     if members.is_empty() {
                         return Err(invalid("wait members must not be empty when provided"));
@@ -446,9 +425,6 @@ impl AgentAction {
                     for member in members {
                         validate_member(member)?;
                     }
-                }
-                if request.targets.as_ref().is_some_and(Vec::is_empty) {
-                    return Err(invalid("wait targets must not be empty when provided"));
                 }
                 Ok(())
             }

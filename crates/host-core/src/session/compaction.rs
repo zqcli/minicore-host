@@ -713,6 +713,7 @@ impl SessionController {
         usage: &[engine::UtilityUsage],
         fault: Fault,
     ) -> Result<(history::SaveBinding, Vec<HistoryRecord>), Fault> {
+        let fault = fault.ensure_diagnostic_id();
         let mut state = self.state.lock().expect("Session mutex poisoned");
         let work = state
             .compaction
@@ -821,6 +822,7 @@ impl SessionController {
     }
 
     fn fail_compaction(&self, binding: &CompactionBinding, fault: Fault) {
+        let fault = fault.ensure_diagnostic_id();
         self.complete_compaction(
             binding,
             CompactionOutcome::Failed {
@@ -864,7 +866,13 @@ impl SessionController {
         let mut work = state.compaction.take().expect("checked work");
         work.activity.cancellation_requested |=
             work.cancellation.is_cancelled() && !work.committing();
-        if let CompactionOutcome::Failed { fault } = &result {
+        if let CompactionOutcome::Failed { fault } = &mut result {
+            *fault = fault.clone().ensure_diagnostic_id();
+            if let Err(err) = &mut completion
+                && err.diagnostic_id().is_none()
+            {
+                *err = fault.clone();
+            }
             Self::claim_compaction_failure(state, binding, fault, false);
         }
         if let CompactionBinding::Manual {

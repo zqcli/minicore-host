@@ -9,7 +9,8 @@ use serde_json::Value;
 pub(super) struct Event {
     #[serde(rename = "type")]
     pub kind: String,
-    pub sequence_number: Option<u64>,
+    #[serde(rename = "sequence_number")]
+    pub _sequence_number: Option<IgnoredAny>,
     pub response: Option<Response>,
     pub response_id: Option<String>,
     pub output_index: Option<usize>,
@@ -37,7 +38,7 @@ pub(super) struct ErrorEnvelope {
     #[serde(rename = "type")]
     pub kind: Option<String>,
     pub error: Option<Value>,
-    pub code: Option<String>,
+    pub code: Option<Value>,
     #[serde(rename = "response")]
     pub _response: Option<IgnoredAny>,
     #[serde(rename = "response_id")]

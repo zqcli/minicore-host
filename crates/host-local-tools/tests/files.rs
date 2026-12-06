@@ -452,14 +452,14 @@ async fn failed_owner_record_is_internal_and_does_not_undo_or_retry_write() {
         Arc::new(RejectEdits),
         Arc::new(InheritCommandEnvironment),
     );
-    assert_eq!(
+    assert!(
         invoke(
             &tools,
             "write",
             json!({"path":"file","content":"applied once"})
         )
-        .await,
-        Err(ToolError::Internal)
+        .await
+        .is_err_and(|error| error.is_internal() && error.detail().is_some())
     );
     assert_eq!(
         fs::read_to_string(root.path().join("file")).unwrap(),
@@ -467,16 +467,21 @@ async fn failed_owner_record_is_internal_and_does_not_undo_or_retry_write() {
     );
     let finished = tools.finish().await;
     assert_eq!(finished.len(), 1);
-    assert_eq!(finished[0].error, Some(ToolError::Internal));
+    assert!(
+        finished[0]
+            .error
+            .as_ref()
+            .is_some_and(|error| error.is_internal() && error.detail().is_some())
+    );
     assert!(finished[0].cleanup_confirmed);
-    assert_eq!(
+    assert!(
         invoke(
             &tools,
             "write",
             json!({"path":"file","content":"not admitted"})
         )
-        .await,
-        Err(ToolError::Internal)
+        .await
+        .is_err_and(|error| error.is_internal() && error.detail().is_some())
     );
     assert_eq!(
         fs::read_to_string(root.path().join("file")).unwrap(),

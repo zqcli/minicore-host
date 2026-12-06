@@ -65,6 +65,7 @@ fn event_name(event: &ModelEvent) -> &'static str {
         ModelEvent::ToolCallStart { .. } => "tool_call_start",
         ModelEvent::ToolCallArgumentsDelta { .. } => "tool_call_arguments_delta",
         ModelEvent::ToolCallEnd { .. } => "tool_call_end",
+        ModelEvent::WebSearchUpdate { .. } => "web_search_update",
         ModelEvent::Usage { .. } => "usage",
         ModelEvent::Finish { .. } => "finish",
         ModelEvent::ProviderReplay { .. } => "provider_replay",

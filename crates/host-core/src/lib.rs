@@ -69,4 +69,5 @@ pub use observation::{
     ModelResponseData, ObservationEvent, ObservationNotification, PendingInteractionData,
     StateEvent, ToolCallData, ToolCallState, ToolCallStateData, ToolFinishedData,
     ToolInvocationData, ToolProgressData, ToolResultData, TurnSnapshot, TurnStateData,
+    WebSearchEventData,
 };

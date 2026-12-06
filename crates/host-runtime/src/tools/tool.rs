@@ -198,8 +198,15 @@ impl ToolInvocation {
         tool_name: ToolName,
         arguments: Value,
     ) -> Result<Self, ToolError> {
-        if !arguments.is_object() || validate_json_nesting(&arguments).is_err() {
-            return Err(ToolError::InvalidInvocation);
+        if !arguments.is_object() {
+            return Err(ToolError::invalid_invocation(
+                "tool arguments must be a JSON object",
+            ));
+        }
+        if validate_json_nesting(&arguments).is_err() {
+            return Err(ToolError::invalid_invocation(
+                "tool arguments exceed maximum JSON nesting depth",
+            ));
         }
         Ok(Self {
             tool_call_id,

@@ -183,7 +183,7 @@ impl Tool for ProcessBundle {
         Box::pin(async move {
             self.capability
                 .check_active()
-                .map_err(|_| ToolError::Internal)?;
+                .map_err(|_| ToolError::Internal(None))?;
             let _dropped = FutureDropped(self.future_dropped.clone());
             if let Some(output) = ToolOutputSink::current() {
                 self.owned_output
@@ -232,7 +232,7 @@ impl Tool for ProcessBundle {
             });
             self.workers.lock().unwrap().push(worker);
             self.invoked.add_permits(1);
-            receiver.await.map_err(|_| ToolError::Internal)?;
+            receiver.await.map_err(|_| ToolError::Internal(None))?;
             Ok(ToolExecutionOutcome::Completed(
                 ToolOutput::new("child joined").unwrap(),
             ))

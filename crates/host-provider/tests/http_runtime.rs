@@ -415,11 +415,13 @@ async fn malformed_or_truncated_stream_never_becomes_success_or_retries() {
         "data: {invalid}\n\n".to_owned(),
         frame(json!({}), Some("stop")) + "data: [DONE]\n\n",
         frame(json!({"content":"partial"}), None),
-        frame(json!({"content":"partial"}), Some("stop")),
         frame(json!({"content":"partial"}), None) + "data: {invalid}\n\n",
         frame(json!({"audio":{"id":"unsupported"}}), Some("stop")) + "data: [DONE]\n\n",
         frame(json!({"content":"partial"}), Some("stop"))
-            + &frame(json!({}), Some("stop"))
+            + &frame(json!({"content":"late"}), None)
+            + "data: [DONE]\n\n",
+        frame(json!({"content":"partial"}), Some("stop"))
+            + &frame(json!({}), Some("length"))
             + "data: [DONE]\n\n",
     ];
     for body in cases {
@@ -1149,7 +1151,7 @@ async fn pre_cancelled_request_is_not_sent() {
 
 #[tokio::test]
 async fn usage_reported_before_truncation_remains_authoritative_partial_usage() {
-    let body = frame(json!({"content":"partial with counts"}), Some("stop"))
+    let body = frame(json!({"content":"partial with counts"}), None)
         + &format!(
             "data: {}\n\n",
             json!({"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}})
@@ -1164,6 +1166,90 @@ async fn usage_reported_before_truncation_remains_authoritative_partial_usage() 
             .unwrap()
             .provider_total_tokens(),
         Some(7)
+    );
+    assert_eq!(fixture.finish().await.len(), 1);
+}
+
+#[tokio::test]
+async fn chat_sse_aligns_with_openai_sdk_and_pi_stream_compat() {
+    // Attempt 1: Azure-style leading empty choices chunk followed by an
+    // `event: error` frame without wrapper still preserves NotStarted retry.
+    let retryable = Reply::Full {
+        status: 200,
+        content_type: "text/event-stream",
+        headers: "Retry-After-ms: 10\r\n".to_owned(),
+        body: concat!(
+            "data: {\"id\":\"\",\"choices\":[],\"prompt_filter_results\":[]}\n\n",
+            "data:\n\n",
+            "event: error\n",
+            "data: {\"code\":\"rate_limit_exceeded\",\"message\":\"temporary sse error\"}\n\n",
+        )
+        .to_owned(),
+        fragment: 0,
+    };
+    // Attempt 2: text/plain Content-Type, unknown delta fields, dual reasoning
+    // fields, empty/changing chunk IDs, multiple usage updates, repeated
+    // finish_reason, and clean EOF without `[DONE]` or trailing blank line.
+    let compat_body = concat!(
+        "data: {\"id\":\"\",\"choices\":[],\"prompt_filter_results\":[]}\n\n",
+        "data:   \n\n",
+        "data: {\"id\":\"chatcmpl_1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"plan\",\"reasoning\":\"plan\",\"function_call\":null,\"obfuscation\":\"xyz\",\"annotations\":[]}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1,\"total_tokens\":11}}\n\n",
+        "data: {\"id\":\"chatcmpl_proxy\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\",\"reasoning_details\":[]},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"id\":\"\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4,\"total_tokens\":14}}"
+    )
+    .to_owned();
+    let success = Reply::Full {
+        status: 200,
+        content_type: "text/plain; charset=utf-8",
+        headers: String::new(),
+        body: compat_body,
+        fragment: 0,
+    };
+    let fixture = Fixture::start(vec![retryable, success]).await;
+    let options = ExecutionOptions {
+        model_retry_attempts: 2,
+        ..call_options()
+    };
+    let report = call_with_options(provider(&fixture.endpoint), ToolSet::default(), options).await;
+    assert_eq!(report.attempts, 2);
+    let response = assistant(&report);
+    assert_eq!(response.finish_reason(), ModelFinishReason::Stop);
+    assert_eq!(
+        response.usage().and_then(|u| u.provider_total_tokens()),
+        Some(14)
+    );
+    assert!(matches!(
+        response.parts(),
+        [AssistantPart::Reasoning(reasoning), AssistantPart::Text(text)]
+            if reasoning.text() == Some("plan") && text.as_ref() == "done"
+    ));
+    assert_eq!(fixture.finish().await.len(), 2);
+
+    // HTTP 200 with application/json error body surfaces upstream error details.
+    let json_200_error = Reply::Full {
+        status: 200,
+        content_type: "application/json",
+        headers: String::new(),
+        body: json!({
+            "error": {
+                "type": "authentication_error",
+                "code": "invalid_api_key",
+                "message": "gateway 200 json error"
+            }
+        })
+        .to_string(),
+        fragment: 0,
+    };
+    let fixture = Fixture::start(vec![json_200_error]).await;
+    let report = call(provider(&fixture.endpoint), ToolSet::default()).await;
+    let err = failure(&report);
+    assert_eq!(err.kind(), ModelErrorKind::AuthRejected);
+    assert_eq!(err.delivery(), DeliveryState::NotStarted);
+    assert!(
+        err.diagnostic()
+            .message()
+            .as_str()
+            .contains("gateway 200 json error")
     );
     assert_eq!(fixture.finish().await.len(), 1);
 }

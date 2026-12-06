@@ -116,6 +116,14 @@ pub struct ToolInvocationData {
     pub arguments: serde_json::Value,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WebSearchEventData {
+    pub id: String,
+    pub phase: minicore_host_runtime::model::WebSearchPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<minicore_host_runtime::model::WebSearchAction>,
+    pub recorded_at: Timestamp,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ModelFinishedData {
     pub history_position: u64,
     pub recorded_at: Timestamp,
@@ -278,6 +286,12 @@ pub enum ActivityEvent {
         source: ModelOutputIdentity,
         data: OutputDelta,
     },
+    #[serde(rename = "model.web_search")]
+    WebSearch {
+        #[serde(flatten)]
+        source: ModelOutputIdentity,
+        data: WebSearchEventData,
+    },
     #[serde(rename = "toolcall.output.delta")]
     ToolOutput {
         #[serde(flatten)]
@@ -329,6 +343,7 @@ impl ObservationEvent {
             Self::State(_) => EventCategory::State,
             Self::Activity(
                 ActivityEvent::ModelOutput { .. }
+                | ActivityEvent::WebSearch { .. }
                 | ActivityEvent::ToolOutput { .. }
                 | ActivityEvent::ToolStarted { .. },
             ) => EventCategory::Output,
@@ -361,6 +376,7 @@ impl ObservationEvent {
             }
             Self::Activity(
                 ActivityEvent::ModelOutput { source, .. }
+                | ActivityEvent::WebSearch { source, .. }
                 | ActivityEvent::ModelFinished { source, .. },
             ) => (&source.turn.session, Some(&source.turn.turn_id)),
             Self::Activity(

@@ -64,7 +64,7 @@ fn split_crlf_matches_whole_text_in_each_channel_and_progress() {
                             assert!(!delta.is_empty());
                             reasoning.push_str(delta.as_str());
                         }
-                        None => {}
+                        Some(ModelDriverProgress::WebSearchUpdate(_)) | None => {}
                     }
                 }
                 if index == 0 {

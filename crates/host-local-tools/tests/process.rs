@@ -324,9 +324,22 @@ async fn owner_output_fault_is_internal_and_stops_and_joins_process() {
         Arc::new(BrokenOutput),
         Arc::new(InheritCommandEnvironment),
     );
-    assert_eq!(invoke(&tools,"bash",json!({"command":"echo $$ > leader.pid; printf once >> effects; printf trigger; exec sleep 30"})).await,Err(ToolError::Internal));
+    let err = invoke(
+        &tools,
+        "bash",
+        json!({"command":"echo $$ > leader.pid; printf once >> effects; printf trigger; exec sleep 30"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.is_internal());
+    assert!(err.detail().is_some());
     let done = tools.finish().await;
-    assert_eq!(done[0].error, Some(ToolError::Internal));
+    assert!(
+        done[0]
+            .error
+            .as_ref()
+            .is_some_and(|error| error.is_internal() && error.detail().is_some())
+    );
     assert!(done[0].cleanup_confirmed);
     #[cfg(unix)]
     gone(

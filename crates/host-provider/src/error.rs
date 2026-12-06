@@ -17,12 +17,119 @@ use minicore_host_runtime::{
 use serde_json::Value;
 use tokio::time::Instant as TokioInstant;
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum TimeoutScope {
+    ModelDeadline,
+    ProviderRequest(Duration),
+    Connect(Duration),
+}
+
+impl TimeoutScope {
+    pub(crate) fn for_request(
+        context_deadline: Instant,
+        request_timeout: Option<Duration>,
+    ) -> (TokioInstant, Self) {
+        let model_deadline = TokioInstant::from_std(context_deadline);
+        match request_timeout.and_then(|timeout| {
+            TokioInstant::now()
+                .checked_add(timeout)
+                .map(|deadline| (timeout, deadline))
+        }) {
+            Some((timeout, transport_deadline)) if transport_deadline < model_deadline => {
+                (transport_deadline, Self::ProviderRequest(timeout))
+            }
+            _ => (model_deadline, Self::ModelDeadline),
+        }
+    }
+
+    pub(crate) fn describe(self, phase: &str) -> String {
+        match self {
+            Self::ModelDeadline => format!("{phase} timed out (model deadline)"),
+            Self::ProviderRequest(duration) => format!(
+                "{phase} timed out after {} (provider request_timeout_ms)",
+                format_duration_compact(duration)
+            ),
+            Self::Connect(duration) => format!(
+                "{phase} timed out after {} (connect_timeout_ms)",
+                format_duration_compact(duration)
+            ),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct FrameError {
+    pub(crate) kind: ModelErrorKind,
+    pub(crate) message: Option<String>,
+}
+
+impl FrameError {
+    pub(crate) fn new(kind: ModelErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: Some(message.into()),
+        }
+    }
+
+    pub(crate) fn timeout() -> Self {
+        Self {
+            kind: ModelErrorKind::Timeout,
+            message: None,
+        }
+    }
+
+    pub(crate) fn cancelled() -> Self {
+        Self {
+            kind: ModelErrorKind::Cancelled,
+            message: Some("model stream cancelled".to_owned()),
+        }
+    }
+}
+
+pub(crate) fn format_duration_compact(duration: Duration) -> String {
+    let millis = duration.as_millis();
+    if millis == 0 {
+        "0ms".to_owned()
+    } else if millis.is_multiple_of(1000) {
+        format!("{}s", millis / 1000)
+    } else if millis < 10_000 {
+        format!("{millis}ms")
+    } else {
+        format!("{:.1}s", duration.as_secs_f64())
+    }
+}
+
+pub(crate) fn describe_kind(kind: ModelErrorKind) -> &'static str {
+    match kind {
+        ModelErrorKind::RateLimited => "rate limited",
+        ModelErrorKind::ProviderUnavailable => "service overloaded",
+        ModelErrorKind::QuotaExceeded => "quota exceeded",
+        ModelErrorKind::AuthMissing => "missing authentication credentials",
+        ModelErrorKind::AuthRejected => "authentication rejected",
+        ModelErrorKind::InvalidRequest => "invalid request",
+        ModelErrorKind::ContextOverflow => "context window exceeded",
+        ModelErrorKind::Timeout => "request timed out",
+        ModelErrorKind::Cancelled => "request cancelled",
+        ModelErrorKind::Unavailable => "provider unavailable",
+        ModelErrorKind::TransportUnavailable => "connection failed",
+        ModelErrorKind::RequestOutcomeUnknown => "connection closed before response completed",
+        ModelErrorKind::StreamInterrupted => "model stream interrupted",
+        ModelErrorKind::IncompleteResponse => "model stream ended before completion",
+        ModelErrorKind::InvalidProviderResponse => "malformed provider response",
+        ModelErrorKind::UnexpectedToolCall => "unexpected tool call",
+        ModelErrorKind::UpstreamUnclassified => "upstream error",
+        ModelErrorKind::Internal => "internal provider error",
+        ModelErrorKind::Panicked => "provider task panicked",
+    }
+}
+
 /// Response facts and the credentials bound to this exact attempt. This remains
 /// provider-private and is never serialized or exposed by Debug.
 pub(crate) struct ResponseContext {
     pub(crate) status: u16,
     pub(crate) retry_at: Option<Instant>,
     request_id: Option<String>,
+    plain_text_content_type: bool,
     secrets: Arc<[String]>,
 }
 
@@ -33,6 +140,7 @@ impl ResponseContext {
             status,
             retry_at: None,
             request_id: None,
+            plain_text_content_type: false,
             secrets: Arc::from([String::from("fixture-key")]),
         }
     }
@@ -46,10 +154,16 @@ impl ResponseContext {
         headers: &reqwest::header::HeaderMap,
         secrets: &Arc<[String]>,
     ) -> Self {
+        let plain_text_content_type = headers
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/plain"));
         let mut context = Self {
             status,
             retry_at: retry_after(headers),
             request_id: None,
+            plain_text_content_type,
             secrets: Arc::clone(secrets),
         };
         context.request_id = ["x-request-id", "request-id"]
@@ -92,6 +206,42 @@ impl ResponseContext {
             .and_then(|value| self.text(value))
     }
 
+    fn upstream_message(&self, value: Option<&Value>) -> Option<String> {
+        value
+            .and_then(Value::as_str)
+            .and_then(|value| self.text(value))
+            .or_else(|| self.field(value, "message"))
+            .or_else(|| self.field(value, "detail"))
+            .or_else(|| self.field(value, "error_description"))
+    }
+
+    fn plain_text_message(&self, body: &[u8]) -> Option<String> {
+        if !self.plain_text_content_type {
+            return None;
+        }
+        let raw = std::str::from_utf8(body).ok()?.trim();
+        if raw.is_empty() || raw.starts_with('{') || raw.starts_with('[') {
+            return None;
+        }
+        let prefix: String = raw.chars().take(128).collect();
+        let lower = prefix.to_ascii_lowercase();
+        if lower.starts_with("<!doctype")
+            || lower.starts_with("<html")
+            || lower.contains("<html")
+            || lower.contains("<head")
+            || lower.contains("<body")
+        {
+            return None;
+        }
+        let first_line = raw.lines().find(|line| !line.trim().is_empty())?.trim();
+        let bounded: String = first_line.chars().take(256).collect();
+        self.text(&bounded)
+    }
+
+    fn is_success_or_upgrade(&self) -> bool {
+        (200..300).contains(&self.status) || self.status == 101
+    }
+
     pub(crate) fn request_id(&self) -> Option<&str> {
         self.request_id.as_deref()
     }
@@ -103,7 +253,7 @@ impl ResponseContext {
     }
 
     fn diagnostic(&self, kind: ModelErrorKind, value: Option<&Value>) -> DiagnosticSummary {
-        self.diagnostic_with_message(kind, self.field(value, "message"), value)
+        self.diagnostic_with_message(kind, self.upstream_message(value), value)
     }
 
     fn diagnostic_with_message(
@@ -114,7 +264,7 @@ impl ResponseContext {
     ) -> DiagnosticSummary {
         let mut message = match message {
             Some(message) => format!("provider HTTP {}: {message}", self.status),
-            None => format!("provider HTTP {}: {kind:?}", self.status),
+            None => format!("provider HTTP {}: {}", self.status, describe_kind(kind)),
         };
         let details = self.details(value);
         for (name, value) in [
@@ -147,17 +297,55 @@ impl ResponseContext {
         }
     }
 
+    fn request_id_only_details(&self) -> Option<ModelUpstreamDetails> {
+        self.request_id
+            .as_ref()
+            .map(|request_id| ModelUpstreamDetails {
+                http_status: None,
+                retry_after: None,
+                provider_type: None,
+                provider_code: None,
+                request_id: Some(request_id.clone()),
+            })
+    }
+
     pub(crate) fn malformed(&self, reason: &str, seen: bool) -> ModelError {
         let delivery = if seen {
             DeliveryState::Started
         } else {
             DeliveryState::NotStarted
         };
-        let diagnostic = self.diagnostic_with_message(
-            ModelErrorKind::InvalidProviderResponse,
-            Some(format!("InvalidProviderResponse ({reason})")),
-            None,
-        );
+        self.malformed_with_delivery(reason, delivery)
+    }
+
+    pub(crate) fn malformed_stream(&self, reason: &str, seen: bool) -> ModelError {
+        let delivery = if seen {
+            DeliveryState::Started
+        } else {
+            DeliveryState::Unknown
+        };
+        self.malformed_with_delivery(reason, delivery)
+    }
+
+    fn malformed_with_delivery(&self, reason: &str, delivery: DeliveryState) -> ModelError {
+        let diagnostic = if self.is_success_or_upgrade() {
+            let mut message = format!("malformed provider response ({reason})");
+            if let Some(request_id) = &self.request_id {
+                message.push_str("\nrequest_id: ");
+                message.push_str(request_id);
+            }
+            diagnostic_message(
+                ModelErrorKind::InvalidProviderResponse,
+                Some(self.status),
+                Some(message),
+            )
+        } else {
+            self.diagnostic_with_message(
+                ModelErrorKind::InvalidProviderResponse,
+                Some(format!("malformed provider response ({reason})")),
+                None,
+            )
+        };
         ModelError::permanent(
             ModelErrorKind::InvalidProviderResponse,
             delivery,
@@ -168,19 +356,54 @@ impl ResponseContext {
 
     pub(crate) fn attach(&self, error: ModelError) -> ModelError {
         if error.upstream().is_some() {
-            error
-        } else {
-            let diagnostic = self.diagnostic(error.kind(), None);
-            let error = match *error.retry_hint() {
+            return error;
+        }
+        let kind = error.kind();
+        let existing = error.diagnostic().message().as_str();
+        // Never mask local/transport failures after a successful HTTP 200 or
+        // WebSocket 101 handshake as an upstream HTTP rejection.
+        if self.is_success_or_upgrade()
+            && matches!(
+                kind,
+                ModelErrorKind::Timeout
+                    | ModelErrorKind::Cancelled
+                    | ModelErrorKind::StreamInterrupted
+                    | ModelErrorKind::IncompleteResponse
+                    | ModelErrorKind::RequestOutcomeUnknown
+            )
+        {
+            let mut message = existing.to_owned();
+            if let Some(request_id) = &self.request_id
+                && !message.contains("request_id:")
+            {
+                message.push_str("\nrequest_id: ");
+                message.push_str(request_id);
+            }
+            let diagnostic = diagnostic_message(kind, None, Some(message));
+            let rebuilt = match *error.retry_hint() {
                 minicore_host_runtime::model::RetryHint::Never => {
-                    ModelError::permanent(error.kind(), error.delivery(), diagnostic)
+                    ModelError::permanent(kind, error.delivery(), diagnostic)
                 }
                 minicore_host_runtime::model::RetryHint::Retryable { retry_after } => {
-                    ModelError::not_started(error.kind(), retry_after, diagnostic)
+                    ModelError::not_started(kind, retry_after, diagnostic)
                 }
             };
-            error.with_upstream(self.details(None))
+            return match self.request_id_only_details() {
+                Some(details) => rebuilt.with_upstream(details),
+                None => rebuilt,
+            };
         }
+        let custom = (!existing.starts_with("provider request:")).then(|| existing.to_owned());
+        let diagnostic = self.diagnostic_with_message(kind, custom, None);
+        let rebuilt = match *error.retry_hint() {
+            minicore_host_runtime::model::RetryHint::Never => {
+                ModelError::permanent(kind, error.delivery(), diagnostic)
+            }
+            minicore_host_runtime::model::RetryHint::Retryable { retry_after } => {
+                ModelError::not_started(kind, retry_after, diagnostic)
+            }
+        };
+        rebuilt.with_upstream(self.details(None))
     }
 
     pub(crate) fn incomplete(&self, reason: Option<&str>, seen: bool) -> ModelError {
@@ -198,41 +421,124 @@ impl ResponseContext {
     }
 }
 
-pub(crate) fn local(kind: ModelErrorKind) -> ModelError {
-    ModelError::permanent(kind, DeliveryState::NotStarted, diagnostic(kind, None))
+pub(crate) fn local_with_message(kind: ModelErrorKind, message: impl Into<String>) -> ModelError {
+    ModelError::permanent(
+        kind,
+        DeliveryState::NotStarted,
+        diagnostic_message(kind, None, Some(message.into())),
+    )
 }
-pub(crate) fn unknown(kind: ModelErrorKind) -> ModelError {
-    ModelError::unknown(kind, diagnostic(kind, None))
+pub(crate) fn unknown_with_message(kind: ModelErrorKind, message: impl Into<String>) -> ModelError {
+    ModelError::unknown(kind, diagnostic_message(kind, None, Some(message.into())))
 }
-pub(crate) fn stream(kind: ModelErrorKind, seen: bool) -> ModelError {
+pub(crate) fn stream_with_message(
+    kind: ModelErrorKind,
+    seen: bool,
+    message: impl Into<String>,
+) -> ModelError {
+    let diagnostic = diagnostic_message(kind, None, Some(message.into()));
     if seen {
-        ModelError::started(kind, diagnostic(kind, None))
+        ModelError::started(kind, diagnostic)
     } else {
-        unknown(kind)
+        ModelError::unknown(kind, diagnostic)
     }
 }
-fn retryable(kind: ModelErrorKind, delay: Option<Duration>, status: Option<u16>) -> ModelError {
-    ModelError::not_started(kind, delay, diagnostic(kind, status))
+pub(crate) fn retryable_with_message(
+    kind: ModelErrorKind,
+    delay: Option<Duration>,
+    message: impl Into<String>,
+) -> ModelError {
+    ModelError::not_started(
+        kind,
+        delay,
+        diagnostic_message(kind, None, Some(message.into())),
+    )
 }
 
-pub(crate) fn connect_unavailable() -> ModelError {
-    retryable(ModelErrorKind::TransportUnavailable, None, None)
+pub(crate) fn connect_unavailable_with_message(message: impl Into<String>) -> ModelError {
+    retryable_with_message(ModelErrorKind::TransportUnavailable, None, message)
 }
 
-pub(crate) fn send(error: reqwest::Error) -> ModelError {
-    if error.is_builder() {
-        local(ModelErrorKind::InvalidRequest)
+pub(crate) fn classify_io_kind(kind: std::io::ErrorKind) -> Option<&'static str> {
+    use std::io::ErrorKind;
+    match kind {
+        ErrorKind::ConnectionRefused => Some("connection refused"),
+        ErrorKind::ConnectionReset => Some("connection reset"),
+        ErrorKind::ConnectionAborted => Some("connection aborted"),
+        ErrorKind::NotConnected => Some("socket not connected"),
+        ErrorKind::BrokenPipe => Some("broken pipe"),
+        ErrorKind::TimedOut => Some("timed out"),
+        ErrorKind::UnexpectedEof => Some("unexpected EOF"),
+        ErrorKind::HostUnreachable => Some("host unreachable"),
+        ErrorKind::NetworkUnreachable => Some("network unreachable"),
+        _ => None,
+    }
+}
+
+pub(crate) fn classify_reqwest_cause(error: &reqwest::Error) -> &'static str {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(current) = source {
+        if let Some(io) = current.downcast_ref::<std::io::Error>()
+            && let Some(label) = classify_io_kind(io.kind())
+        {
+            return label;
+        }
+        let display = current.to_string();
+        let lower = display.to_ascii_lowercase();
+        if lower.contains("tls")
+            || lower.contains("certificate")
+            || lower.contains("handshake")
+            || lower.contains("invalid peer")
+        {
+            return "TLS handshake failed";
+        }
+        if lower.contains("dns") || lower.contains("failed to lookup address") {
+            return "DNS resolution failed";
+        }
+        if lower.contains("proxy") || lower.contains("tunnel") {
+            return "proxy connection failed";
+        }
+        source = current.source();
+    }
+    if error.is_timeout() {
+        "timed out"
     } else if error.is_connect() {
-        connect_unavailable()
-    } else if error.is_timeout() {
-        unknown(ModelErrorKind::Timeout)
+        "connection failed"
     } else {
-        unknown(ModelErrorKind::RequestOutcomeUnknown)
+        "connection closed before response completed"
     }
 }
 
-fn diagnostic(kind: ModelErrorKind, status: Option<u16>) -> DiagnosticSummary {
-    diagnostic_message(kind, status, None)
+pub(crate) fn send(error: reqwest::Error, timeout_scope: TimeoutScope) -> ModelError {
+    if error.is_builder() {
+        local_with_message(
+            ModelErrorKind::InvalidRequest,
+            "failed to build HTTP request",
+        )
+    } else if error.is_connect() {
+        let cause = classify_reqwest_cause(&error);
+        let message = if cause == "connection failed" {
+            "connection failed".to_owned()
+        } else if cause.ends_with("failed") {
+            cause.to_owned()
+        } else {
+            format!("connection failed ({cause})")
+        };
+        connect_unavailable_with_message(message)
+    } else if error.is_timeout() {
+        unknown_with_message(
+            ModelErrorKind::Timeout,
+            timeout_scope.describe("model request"),
+        )
+    } else {
+        let cause = classify_reqwest_cause(&error);
+        let message = if cause == "connection closed before response completed" {
+            cause.to_owned()
+        } else {
+            format!("model request failed ({cause})")
+        };
+        unknown_with_message(ModelErrorKind::RequestOutcomeUnknown, message)
+    }
 }
 
 fn diagnostic_message(
@@ -254,8 +560,8 @@ fn diagnostic_message(
         _ => DiagnosticCode::ModelUnavailable,
     };
     let text = message.unwrap_or_else(|| match status {
-        Some(status) => format!("provider HTTP {status}: {kind:?}"),
-        None => format!("provider request: {kind:?}"),
+        Some(status) => format!("provider HTTP {status}: {}", describe_kind(kind)),
+        None => format!("provider request: {}", describe_kind(kind)),
     });
     DiagnosticSummary::new(code, DiagnosticCategory::Model, Text::new(text), false)
         .expect("static diagnostic is valid")
@@ -343,20 +649,55 @@ pub(crate) fn provider(value: &Value, seen: bool, context: &ResponseContext) -> 
     error.with_upstream(context.details(Some(value)))
 }
 
-pub(crate) async fn http(
+pub(crate) fn sse_error_event(
+    data: &[u8],
+    seen: bool,
+    context: &mut ResponseContext,
+) -> ModelError {
+    let Ok(text) = std::str::from_utf8(data) else {
+        return context.malformed_stream("non-UTF-8 SSE error frame", seen);
+    };
+    let trimmed = text.trim();
+    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+        context.record_request_id(value.get("request_id").and_then(Value::as_str));
+        let err_value = value
+            .get("error")
+            .filter(|inner| !inner.is_null())
+            .unwrap_or(&value);
+        return provider(err_value, seen, context);
+    }
+    let payload = if trimmed.is_empty() {
+        serde_json::json!({ "type": "error" })
+    } else {
+        serde_json::json!({ "type": "error", "message": trimmed })
+    };
+    provider(&payload, seen, context)
+}
+
+async fn read_body(
     response: reqwest::Response,
+    source: &ResponseContext,
     context: &ModelCallContext,
     deadline: TokioInstant,
-    secrets: &Arc<[String]>,
-) -> ModelError {
-    let source = ResponseContext::new(&response, secrets);
+) -> Result<Vec<u8>, ModelError> {
+    let status = source.status;
     let mut bytes = response.bytes_stream();
     let mut body = Vec::new();
     loop {
         let next = tokio::select! {
             biased;
-            _ = context.cancellation.cancelled() => return source.attach(unknown(ModelErrorKind::Cancelled)),
-            _ = tokio::time::sleep_until(deadline) => return source.attach(unknown(ModelErrorKind::Timeout)),
+            _ = context.cancellation.cancelled() => {
+                return Err(source.attach(unknown_with_message(
+                    ModelErrorKind::Cancelled,
+                    format!("cancelled while reading error response body (HTTP {status})"),
+                )));
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                return Err(source.attach(unknown_with_message(
+                    ModelErrorKind::Timeout,
+                    format!("timed out while reading error response body (HTTP {status})"),
+                )));
+            }
             next = bytes.next() => next,
         };
         match next {
@@ -364,13 +705,69 @@ pub(crate) async fn http(
                 body.extend_from_slice(&chunk);
             }
             Some(Err(error)) if error.is_timeout() => {
-                return source.attach(unknown(ModelErrorKind::Timeout));
+                return Err(source.attach(unknown_with_message(
+                    ModelErrorKind::Timeout,
+                    format!("timed out while reading error response body (HTTP {status})"),
+                )));
             }
-            Some(Err(_)) => return source.attach(unknown(ModelErrorKind::RequestOutcomeUnknown)),
-            None => break,
+            Some(Err(error)) => {
+                let cause = classify_reqwest_cause(&error);
+                return Err(source.attach(unknown_with_message(
+                    ModelErrorKind::RequestOutcomeUnknown,
+                    format!("connection lost while reading error response body ({cause})"),
+                )));
+            }
+            None => return Ok(body),
         }
     }
-    http_rejection(source, &body)
+}
+
+pub(crate) async fn http(
+    response: reqwest::Response,
+    context: &ModelCallContext,
+    deadline: TokioInstant,
+    secrets: &Arc<[String]>,
+) -> ModelError {
+    let source = ResponseContext::new(&response, secrets);
+    match read_body(response, &source, context, deadline).await {
+        Ok(body) => http_rejection(source, &body),
+        Err(error) => error,
+    }
+}
+
+/// Handle a `2xx` response with `application/json` (or `*+json`) when an SSE
+/// stream was requested: surface a structured upstream JSON error when present,
+/// otherwise reject cleanly as a non-streaming response.
+pub(crate) async fn http_json_success(
+    response: reqwest::Response,
+    context: &ModelCallContext,
+    deadline: TokioInstant,
+    secrets: &Arc<[String]>,
+) -> ModelError {
+    let mut source = ResponseContext::new(&response, secrets);
+    let body = match read_body(response, &source, context, deadline).await {
+        Ok(body) => body,
+        Err(error) => return error,
+    };
+    if let Ok(value) = serde_json::from_slice::<Value>(&body) {
+        source.record_request_id(value.get("request_id").and_then(Value::as_str));
+        if let Some(err_value) = value.get("error").filter(|inner| !inner.is_null()) {
+            return provider(err_value, false, &source);
+        }
+        let is_flat_error = value
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| {
+                kind == "error"
+                    || kind.ends_with("_error")
+                    || kind.ends_with(".error")
+                    || kind.ends_with(".failed")
+            });
+        if is_flat_error {
+            return provider(&value, false, &source);
+        }
+    }
+    source.malformed_stream("expected SSE stream, got application/json response", false)
 }
 
 pub(crate) fn http_rejection(mut source: ResponseContext, body: &[u8]) -> ModelError {
@@ -421,7 +818,20 @@ pub(crate) fn http_rejection(mut source: ResponseContext, body: &[u8]) -> ModelE
             false,
         ),
     };
-    let diagnostic = source.diagnostic(kind, value);
+    let message = source
+        .upstream_message(value)
+        .or_else(|| {
+            envelope
+                .as_ref()
+                .and_then(|root| source.upstream_message(Some(root)))
+        })
+        .or_else(|| {
+            envelope
+                .is_none()
+                .then(|| source.plain_text_message(body))
+                .flatten()
+        });
+    let diagnostic = source.diagnostic_with_message(kind, message, value);
     let error = if retry {
         ModelError::not_started(
             kind,
@@ -517,5 +927,86 @@ mod tests {
         assert!(retry_after(&headers).is_none());
         headers.insert("retry-after", "NaN".parse().unwrap());
         assert!(retry_after(&headers).is_none());
+    }
+
+    #[test]
+    fn attach_after_success_or_ws_upgrade_preserves_local_timeout_without_fake_http_status() {
+        for status in [200_u16, 101_u16] {
+            let mut ctx = ResponseContext::fixture(status);
+            ctx.record_request_id(Some("req-midstream"));
+            let local = stream_with_message(
+                ModelErrorKind::Timeout,
+                true,
+                TimeoutScope::ProviderRequest(Duration::from_secs(120)).describe("model stream"),
+            );
+            let attached = ctx.attach(local);
+            assert_eq!(attached.kind(), ModelErrorKind::Timeout);
+            assert_eq!(attached.delivery(), DeliveryState::Started);
+            let msg = attached.diagnostic().message().as_str();
+            assert!(
+                !msg.contains("provider HTTP 200") && !msg.contains("provider HTTP 101"),
+                "must not mask local timeout with HTTP {status}: {msg}"
+            );
+            assert!(
+                msg.contains("model stream timed out after 120s (provider request_timeout_ms)"),
+                "{msg}"
+            );
+            assert!(msg.contains("request_id: req-midstream"), "{msg}");
+            let upstream = attached.upstream().expect("request_id retained");
+            assert_eq!(upstream.http_status, None);
+            assert_eq!(upstream.request_id.as_deref(), Some("req-midstream"));
+        }
+    }
+
+    #[test]
+    fn http_rejection_passes_through_nonstandard_json_and_plain_text_with_redaction() {
+        let string_err = http_rejection(
+            ResponseContext::fixture(401),
+            br#"{"error":"bad key fixture-key"}"#,
+        );
+        assert_eq!(
+            string_err.diagnostic().message().as_str(),
+            "provider HTTP 401: bad key [REDACTED]"
+        );
+
+        let detail_err = http_rejection(
+            ResponseContext::fixture(422),
+            br#"{"detail":"unsupported model parameter"}"#,
+        );
+        assert_eq!(
+            detail_err.diagnostic().message().as_str(),
+            "provider HTTP 422: unsupported model parameter"
+        );
+
+        let mut plain_ctx = ResponseContext::fixture(502);
+        plain_ctx.plain_text_content_type = true;
+        let plain_err = http_rejection(
+            plain_ctx,
+            b"upstream connect error: fixture-key\nsecond line",
+        );
+        assert_eq!(
+            plain_err.diagnostic().message().as_str(),
+            "provider HTTP 502: upstream connect error: [REDACTED]"
+        );
+
+        let mut html_ctx = ResponseContext::fixture(502);
+        html_ctx.plain_text_content_type = true;
+        let html_err = http_rejection(
+            html_ctx,
+            b"<html><head><title>502 Bad Gateway</title></head><body>oops</body></html>",
+        );
+        assert_eq!(
+            html_err.diagnostic().message().as_str(),
+            "provider HTTP 502: upstream error"
+        );
+
+        let raw_json_err = http_rejection(
+            ResponseContext::fixture(429),
+            b"{\"error\":{\"message\":\"broken json",
+        );
+        assert_eq!(
+            raw_json_err.diagnostic().message().as_str(),
+            "provider HTTP 429: rate limited"
+        );
     }
 }

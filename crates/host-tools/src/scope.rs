@@ -1082,108 +1082,64 @@ impl ScopeManager {
     /// caller's delegation scope before polling input so a pending steer cannot hide
     /// an invalid or self-referential wait. Both selectors share the exact same scope
     /// membership check: active members are watched, confirmed settled members return
-    /// immediately, and unknown / cross-scope / root targets are rejected instead of
-    /// being misreported as settled.
+    /// Resolves and validates explicit `wait` member handles against the caller's
+    /// delegation scope before blocking. Unknown, cross-scope, root, or self
+    /// targets are rejected instead of being misreported as settled.
     pub(crate) fn resolve_wait(
         &self,
         caller: &SessionRef,
         member_names: Option<&[String]>,
-        explicit_targets: Option<&[SessionRef]>,
-        mode: WaitMode,
     ) -> Result<Option<Vec<SessionRef>>, Fault> {
-        match (member_names, explicit_targets) {
-            (Some(_), Some(_)) => Err(invalid(
-                "specify either members or targets on wait, not both",
-            )),
-            (None, None) => {
-                if mode == WaitMode::All
-                    && self
-                        .state
-                        .lock()
-                        .expect("scope registry poisoned")
-                        .member_scope(caller)
-                        .is_some()
-                {
-                    return Err(invalid(
-                        "delegated members must specify members or targets for wait(mode:all)",
-                    ));
-                }
-                Ok(None)
+        let Some(member_names) = member_names else {
+            return Ok(None);
+        };
+        let scope = {
+            let registry = self.state.lock().expect("scope registry poisoned");
+            registry
+                .member_scope(caller)
+                .or_else(|| registry.roots.get(caller).cloned())
+        };
+        let Some(scope) = scope else {
+            return Err(invalid("no delegation scope exists for this session"));
+        };
+        let members = scope.members.lock().expect("scope members poisoned");
+        let settled = scope.settled.lock().expect("scope settled poisoned");
+        let mut resolved = Vec::with_capacity(member_names.len());
+        for name in member_names {
+            let target = members
+                .values()
+                .find(|entry| entry.registration.name.as_deref() == Some(name.as_str()))
+                .map(|entry| entry.registration.child.clone())
+                .or_else(|| {
+                    settled
+                        .iter()
+                        .rev()
+                        .find(|entry| entry.member.as_deref() == Some(name.as_str()))
+                        .map(|entry| SessionRef {
+                            agent_id: entry.agent_id.clone(),
+                            session_id: entry.session_id.clone(),
+                        })
+                });
+            let Some(target) = target else {
+                let known = known_member_names(&members, &settled);
+                return Err(unknown_scope_member_fault(&known));
+            };
+            if &target == caller {
+                return Err(invalid("wait targets must not include the calling session"));
             }
-            (Some(member_names), None) => {
-                let scope = {
-                    let registry = self.state.lock().expect("scope registry poisoned");
-                    registry
-                        .member_scope(caller)
-                        .or_else(|| registry.roots.get(caller).cloned())
-                };
-                let Some(scope) = scope else {
-                    return Err(invalid("no delegation scope exists for this session"));
-                };
-                let members = scope.members.lock().expect("scope members poisoned");
-                let settled = scope.settled.lock().expect("scope settled poisoned");
-                let mut resolved = Vec::with_capacity(member_names.len());
-                for name in member_names {
-                    let target = members
-                        .values()
-                        .find(|entry| entry.registration.name.as_deref() == Some(name.as_str()))
-                        .map(|entry| entry.registration.child.clone())
-                        .or_else(|| {
-                            settled
-                                .iter()
-                                .rev()
-                                .find(|entry| entry.member.as_deref() == Some(name.as_str()))
-                                .map(|entry| SessionRef {
-                                    agent_id: entry.agent_id.clone(),
-                                    session_id: entry.session_id.clone(),
-                                })
-                        });
-                    let Some(target) = target else {
-                        let known = known_member_names(&members, &settled);
-                        return Err(unknown_scope_member_fault(&known));
-                    };
-                    if &target == caller {
-                        return Err(invalid("wait targets must not include the calling session"));
-                    }
-                    if !resolved.contains(&target) {
-                        resolved.push(target);
-                    }
-                }
-                Ok(Some(resolved))
-            }
-            (None, Some(targets)) => {
-                if targets.contains(caller) {
-                    return Err(invalid("wait targets must not include the calling session"));
-                }
-                let scope = {
-                    let registry = self.state.lock().expect("scope registry poisoned");
-                    registry
-                        .member_scope(caller)
-                        .or_else(|| registry.roots.get(caller).cloned())
-                };
-                let Some(scope) = scope else {
-                    return Err(invalid("no delegation scope exists for this session"));
-                };
-                let members = scope.members.lock().expect("scope members poisoned");
-                let settled = scope.settled.lock().expect("scope settled poisoned");
-                let mut resolved = Vec::with_capacity(targets.len());
-                for target in targets {
-                    let known_in_scope = members.contains_key(target)
-                        || settled.iter().any(|entry| {
-                            entry.agent_id == target.agent_id
-                                && entry.session_id == target.session_id
-                        });
-                    if !known_in_scope {
-                        let known = known_member_names(&members, &settled);
-                        return Err(unknown_scope_member_fault(&known));
-                    }
-                    if !resolved.contains(target) {
-                        resolved.push(target.clone());
-                    }
-                }
-                Ok(Some(resolved))
+            if !resolved.contains(&target) {
+                resolved.push(target);
             }
         }
+        Ok(Some(resolved))
+    }
+
+    pub(crate) fn is_root(&self, caller: &SessionRef) -> bool {
+        self.state
+            .lock()
+            .expect("scope registry poisoned")
+            .roots
+            .contains_key(caller)
     }
 
     /// Resolves a `control` `SessionSelector` (`{ member }` or `{ agent_id, session_id }`).
@@ -1498,14 +1454,14 @@ impl ScopeManager {
         }))
     }
 
-    /// Waits for watched delegated children in the caller's scope (`H10`).
-    /// Callers must validate explicit targets through `resolve_wait` first; with
-    /// no scope and no explicit targets, there are no children to wait on.
+    /// Waits for watched delegated members in the caller's scope (`H10`).
+    /// Returns `"all_settled"` when every watched member (or the root's whole
+    /// scope) has settled, or `"child_settled"` as soon as any previously
+    /// running watched member finishes.
     pub(crate) async fn wait_children(
         &self,
         caller: &SessionRef,
         targets: Option<&[SessionRef]>,
-        mode: WaitMode,
     ) -> &'static str {
         let scope = {
             let registry = self.state.lock().expect("scope registry poisoned");
@@ -1516,10 +1472,16 @@ impl ScopeManager {
         let Some(scope) = scope else {
             return "all_settled";
         };
-        // Snapshot the monotonic settled sequence so WaitMode::Any wakes on the
-        // next completion even when an already-settled member is continued and
-        // settles again.
         let initial_settled_seq = scope.settled_seq.load(Ordering::Acquire);
+        let initially_running: Vec<SessionRef> = targets
+            .map(|list| {
+                let members = scope.members.lock().expect("scope members poisoned");
+                list.iter()
+                    .filter(|t| members.contains_key(*t))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
         loop {
             let notified = scope.state_changed.notified();
             tokio::pin!(notified);
@@ -1529,24 +1491,25 @@ impl ScopeManager {
                 let members = scope.members.lock().expect("scope members poisoned");
                 match targets {
                     Some(list) => {
-                        let any_settled = list.iter().any(|t| !members.contains_key(t));
-                        let all_settled = list.iter().all(|t| !members.contains_key(t));
-                        match mode {
-                            WaitMode::All if all_settled => Some("all_settled"),
-                            WaitMode::Any if any_settled => Some("child_settled"),
-                            _ => None,
-                        }
-                    }
-                    None => match mode {
-                        WaitMode::All if members.is_empty() => Some("all_settled"),
-                        WaitMode::Any
-                            if scope.settled_seq.load(Ordering::Acquire) > initial_settled_seq =>
+                        if list.iter().all(|t| !members.contains_key(t)) {
+                            Some("all_settled")
+                        } else if scope.settled_seq.load(Ordering::Acquire) > initial_settled_seq
+                            && initially_running.iter().any(|t| !members.contains_key(t))
                         {
                             Some("child_settled")
+                        } else {
+                            None
                         }
-                        WaitMode::Any if members.is_empty() => Some("all_settled"),
-                        _ => None,
-                    },
+                    }
+                    None => {
+                        if members.is_empty() {
+                            Some("all_settled")
+                        } else if scope.settled_seq.load(Ordering::Acquire) > initial_settled_seq {
+                            Some("child_settled")
+                        } else {
+                            None
+                        }
+                    }
                 }
             };
             if let Some(status) = done_status {

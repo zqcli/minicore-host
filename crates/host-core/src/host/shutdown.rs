@@ -207,7 +207,8 @@ impl Host {
                     let fault = Fault::new(
                         FaultKind::HostInternalUnexpected,
                         "memory retirement owner did not join cleanly",
-                    );
+                    )
+                    .ensure_diagnostic_id();
                     self.state
                         .lock()
                         .expect("Host mutex poisoned")
@@ -226,6 +227,7 @@ impl Host {
                     }
                 }
                 if let Some(error) = failure {
+                    let error = error.ensure_diagnostic_id();
                     self.state
                         .lock()
                         .expect("Host mutex poisoned")

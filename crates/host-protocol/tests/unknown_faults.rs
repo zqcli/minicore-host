@@ -84,3 +84,65 @@ fn unknown_faults_survive_nested_partial_creation_receipts() {
     assert_eq!(decoded, receipt);
     assert_eq!(serde_json::to_value(decoded).unwrap(), wire);
 }
+
+#[test]
+fn ensure_diagnostic_id_attaches_missing_id_and_preserves_existing_id() {
+    let generated =
+        Fault::new(FaultKind::TurnModelRequestFailed, "local timeout").ensure_diagnostic_id();
+    let id = generated.diagnostic_id().expect("generated diagnostic_id");
+    assert!(id.starts_with("d_"));
+    assert_eq!(id.len(), 2 + DIAGNOSTIC_ID_LENGTH);
+
+    let preserved = Fault::new(FaultKind::TurnModelRequestFailed, "local timeout")
+        .with_diagnostic_id("origin-diag-id")
+        .ensure_diagnostic_id();
+    assert_eq!(preserved.diagnostic_id(), Some("origin-diag-id"));
+}
+
+#[test]
+fn error_codes_doc_matches_fault_registry() {
+    use std::collections::BTreeSet;
+    let doc_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("docs")
+        .join("error-codes.md");
+    let content = std::fs::read_to_string(&doc_path)
+        .unwrap_or_else(|err| panic!("failed to read {}: {err}", doc_path.display()));
+    let mut registered = BTreeSet::new();
+    for kind in FAULT_KINDS {
+        let code = kind.code();
+        let name = kind.type_name();
+        registered.insert((code, name.to_owned()));
+        let row_prefix = format!("| `{code}` | `{name}` |");
+        assert!(
+            content.contains(&row_prefix),
+            "docs/error-codes.md is missing registered fault row `{row_prefix}`"
+        );
+    }
+    let mut documented = BTreeSet::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("| `") else {
+            continue;
+        };
+        let Some((code_str, rest)) = rest.split_once("` | `") else {
+            continue;
+        };
+        let Some((name, _)) = rest.split_once("` |") else {
+            continue;
+        };
+        if code_str.len() == 4
+            && let Ok(code) = code_str.parse::<u16>()
+        {
+            assert!(
+                documented.insert((code, name.to_owned())),
+                "duplicate fault row in docs/error-codes.md: {code} {name}"
+            );
+        }
+    }
+    assert_eq!(
+        documented, registered,
+        "docs/error-codes.md fault rows drifted from FAULT_KINDS in crates/host-protocol/src/fault.rs"
+    );
+}

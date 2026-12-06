@@ -77,8 +77,15 @@ through a generic JSON object; error payload classification keeps its existing r
 The whole frame must be valid UTF-8. Unused extension fields follow serde's
 skip behavior; fields used by the adapter keep their typed validation.
 
-Chat Completions requires both a provider `finish_reason` and SSE `[DONE]`. EOF,
-malformed frames, mismatched indices and unsupported content fail explicitly.
+Chat Completions requires a provider `finish_reason` and completes either on SSE
+`[DONE]` or on a clean EOF after `finish_reason` (matching the OpenAI SDK and
+`pi`). The shared SSE framer flushes a trailing event lacking a final blank line
+at EOF, skips empty/whitespace-only `data:` keepalives, and routes `event: error`
+payloads through upstream error classification. Unknown `delta` fields,
+metadata/prompt-filter chunks with empty `choices`, updated `usage` chunks, and
+redundant `reasoning` / `reasoning_content` pairs are accepted cleanly, while
+EOF without `finish_reason`, malformed frames, mismatched indices and empty
+output fail explicitly.
 Runtime alone accumulates raw tool arguments and parses their JSON object at
 tool end; it does not repair control characters or incomplete JSON. The adapter
 never retains a second cumulative argument buffer after a tool starts, and never
@@ -151,17 +158,20 @@ is emitted. Actual search results and URL citations are retained in provider
 replay metadata, not synthesized into assistant text.
 
 Supported output consists of assistant text/refusal messages, reasoning text and
-summary parts, function calls, and provider-managed web searches. The adapter checks event sequence, output and
+summary parts, function calls, and provider-managed web searches. The adapter checks output and
 content indices, item identities, call IDs, lifecycle transitions and repeated
 completion snapshots. It retains only byte counts and streaming SHA-256 evidence
 for handed-off text and arguments. It does not keep a second cumulative body or
 parse a completed argument object. A disagreeing snapshot fails rather than
 appending a suffix or replacing already observed output.
 
-`response.metadata` is accepted as an advisory extension only after the response
-has started and when its `response_id` matches the active response. Normal event
-sequence and error checks still apply. Its payload is not retained and cannot
-complete a response or authorize a tool. Other unknown event types still fail.
+Matching the OpenAI SDK and `pi`, `sequence_number` is not enforced for ordering
+or presence over ordered TCP streams, and unrecognized non-error events (such as
+keepalive/heartbeat frames, `codex.*`/`responsesapi.*` telemetry, or future
+extension events) are ignored without marking delivery `Started`, completing a
+response, or authorizing a tool. `response.metadata` is still checked against
+the active `response_id` when emitted, and error envelopes are always classified
+as upstream failures.
 
 Distinct nonempty reasoning parts/items are separated by one LF when neither
 side already supplies CR or LF. Same-part chunks concatenate; empty parts and
@@ -169,7 +179,7 @@ repeated completion snapshots add no separator. Done-only reasoning follows the
 same rule. The emitted checksum covers these canonical line breaks, while raw
 part fingerprints and original replay items retain the provider's content.
 
-Only a valid `response.completed` terminal can complete the protocol. A failed
+Only a valid `response.completed` (or Codex `response.done`) terminal can complete the protocol. A failed
 or incomplete response, error event, `[DONE]` without a Responses completion,
 malformed event, interruption or EOF returns a failure with actual partial data.
 `response.created` already establishes Started delivery, even before visible

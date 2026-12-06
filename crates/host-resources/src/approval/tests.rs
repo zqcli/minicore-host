@@ -155,10 +155,7 @@ async fn all_valid_agent_branches_are_classified_from_the_dispatch_parser() {
         (json!({"action":"control","operation":"close_scope"}), false),
         (json!({"action":"inspect"}), true),
         (json!({"action":"wait"}), true),
-        (
-            json!({"action":"wait","members":["child-1"],"mode":"all"}),
-            true,
-        ),
+        (json!({"action":"wait","members":["child-1"]}), true),
         (json!({"action":"wait","timeout_ms":0}), true),
     ];
     for target in [

@@ -287,7 +287,6 @@ pub(crate) fn delegation_scope_close_failed(
 pub(crate) fn delegation_wait_started(
     source: &ToolSource,
     origin: &ToolCallRef,
-    mode: &'static str,
     targets_count: usize,
     watch_children: bool,
     timeout_ms: u64,
@@ -298,7 +297,7 @@ pub(crate) fn delegation_wait_started(
         component: "agent.delegation",
         event: "delegation.wait_started",
         message: "Agent wait tool started waiting",
-        attributes: &["mode", "targets_count", "watch_children", "timeout_ms"],
+        attributes: &["targets_count", "watch_children", "timeout_ms"],
     }
     .emit(|| {
         EventData::default()
@@ -311,18 +310,15 @@ pub(crate) fn delegation_wait_started(
                 tool_call_id: Some(origin.tool_call_id.clone()),
                 ..Context::default()
             })
-            .attribute("mode", mode)
             .attribute("targets_count", targets_count as u64)
             .attribute("watch_children", watch_children)
             .attribute("timeout_ms", timeout_ms)
     });
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn delegation_wait_finished(
     source: &ToolSource,
     origin: &ToolCallRef,
-    mode: &'static str,
     targets_count: usize,
     watch_children: bool,
     wake_reason: &'static str,
@@ -335,7 +331,6 @@ pub(crate) fn delegation_wait_finished(
         event: "delegation.wait_finished",
         message: "Agent wait tool finished waiting",
         attributes: &[
-            "mode",
             "targets_count",
             "watch_children",
             "wake_reason",
@@ -353,7 +348,6 @@ pub(crate) fn delegation_wait_finished(
                 tool_call_id: Some(origin.tool_call_id.clone()),
                 ..Context::default()
             })
-            .attribute("mode", mode)
             .attribute("targets_count", targets_count as u64)
             .attribute("watch_children", watch_children)
             .attribute("wake_reason", wake_reason);

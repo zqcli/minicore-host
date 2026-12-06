@@ -89,10 +89,17 @@ pub(crate) fn encode(
     descriptor: &ModelDescriptor,
     request: &ModelRequest,
 ) -> Result<Vec<u8>, ModelError> {
-    if !descriptor.supports_reasoning(request.reasoning())
-        || (!descriptor.supports_tools && !request.tools().is_empty())
-    {
-        return Err(error::local(ModelErrorKind::InvalidRequest));
+    if !descriptor.supports_reasoning(request.reasoning()) {
+        return Err(error::local_with_message(
+            ModelErrorKind::InvalidRequest,
+            "model does not support the requested reasoning preference",
+        ));
+    }
+    if !descriptor.supports_tools && !request.tools().is_empty() {
+        return Err(error::local_with_message(
+            ModelErrorKind::InvalidRequest,
+            "model does not support tool calls",
+        ));
     }
     let messages = request
         .messages()
@@ -134,7 +141,12 @@ pub(crate) fn encode(
         max_completion_tokens: request.limits().max_output_tokens(),
         reasoning_effort,
     })
-    .map_err(|_| error::local(ModelErrorKind::InvalidRequest))
+    .map_err(|_| {
+        error::local_with_message(
+            ModelErrorKind::InvalidRequest,
+            "failed to serialize Chat Completions request",
+        )
+    })
 }
 
 fn message(message: &ModelMessage) -> Result<Message<'_>, ModelError> {
@@ -167,7 +179,10 @@ fn message(message: &ModelMessage) -> Result<Message<'_>, ModelError> {
                             || object.get("usage").is_some_and(|usage| !usage.is_object())
                     }))
             {
-                return Err(error::local(ModelErrorKind::InvalidRequest));
+                return Err(error::local_with_message(
+                    ModelErrorKind::InvalidRequest,
+                    "incompatible provider replay format for Chat Completions",
+                ));
             }
             assistant(parts)
         }
@@ -188,7 +203,10 @@ fn assistant(parts: &[AssistantPart]) -> Result<Message<'_>, ModelError> {
                 {
                     // Chat's reasoning_content cannot represent these without
                     // changing their meaning. Require a compatible adapter.
-                    return Err(error::local(ModelErrorKind::InvalidRequest));
+                    return Err(error::local_with_message(
+                        ModelErrorKind::InvalidRequest,
+                        "Chat Completions cannot replay encrypted, signed, or summarized reasoning",
+                    ));
                 }
                 if let Some(value) = value.text() {
                     append(&mut reasoning, value);
@@ -199,10 +217,16 @@ fn assistant(parts: &[AssistantPart]) -> Result<Message<'_>, ModelError> {
                 kind: "function",
                 function: FunctionCall {
                     name: call.name().as_str(),
-                    arguments: serde_json::to_string(call.arguments())
-                        .map_err(|_| error::local(ModelErrorKind::InvalidRequest))?,
+                    arguments: serde_json::to_string(call.arguments()).map_err(|_| {
+                        error::local_with_message(
+                            ModelErrorKind::InvalidRequest,
+                            "failed to serialize tool call arguments",
+                        )
+                    })?,
                 },
             }),
+            // Chat Completions has no native hosted web search replay item.
+            AssistantPart::WebSearch(_) => {}
         }
     }
     Ok(Message::Assistant {

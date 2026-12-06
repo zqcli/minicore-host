@@ -231,9 +231,11 @@ impl Tool for OutputTool {
                 .binding
                 .session
                 .upgrade()
-                .ok_or(ToolError::Internal)?
+                .ok_or_else(|| ToolError::internal("owning session was dropped"))?
                 .tool_output_sink(&self.binding, &invocation)
-                .ok_or(ToolError::Internal)?;
+                .ok_or_else(|| {
+                    ToolError::internal("tool output sink is unavailable for active turn")
+                })?;
             let _end = EndOutput(Arc::clone(&sink.live));
             CURRENT_OUTPUT
                 .scope(sink, self.tool.execute(invocation, context))

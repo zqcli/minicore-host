@@ -1,6 +1,8 @@
 //! Actual Runtime retry boundaries and returned request facts only.
 use super::*;
-use minicore_host_runtime::model::{ModelFinishReason, ModelRetryProgress, RetryHint, Usage};
+use minicore_host_runtime::model::{
+    ModelFinishReason, ModelRetryProgress, RetryHint, Usage, WebSearchCall,
+};
 
 pub(in crate::session) fn model_retry(
     source: &TurnIdentity,
@@ -174,4 +176,56 @@ pub(in crate::session) fn model_reported(
         ));
     }
     records
+}
+
+const WEB_SEARCH_ATTRIBUTES: &[&str] = &[
+    "loop_id",
+    "request_index",
+    "response_index",
+    "search_id",
+    "action_kind",
+    "status",
+    "source_count",
+    "duration_ms",
+];
+
+/// Safe metadata-only diagnostic for one provider-hosted web search call.
+/// Never logs raw search queries, URLs, or page-find patterns.
+pub(in crate::session) fn web_search_finished(
+    source: &TurnIdentity,
+    loop_id: LoopId,
+    request_index: u32,
+    call: &WebSearchCall,
+    duration_ms: Option<u64>,
+) -> Record {
+    let mut data = EventData::default()
+        .context(turn_context(source))
+        .attribute("loop_id", loop_id.to_string())
+        .attribute("request_index", u64::from(request_index))
+        .attribute("response_index", u64::from(request_index))
+        .attribute("search_id", call.id())
+        .attribute(
+            "action_kind",
+            call.action().map_or("unknown", |action| action.kind()),
+        )
+        .attribute("status", call.phase().as_str())
+        .attribute(
+            "source_count",
+            call.action()
+                .map_or(0, |action| action.source_count() as u64),
+        );
+    if let Some(duration_ms) = duration_ms {
+        data = data.attribute("duration_ms", duration_ms);
+    }
+    Record::new(
+        event(
+            Level::DEBUG,
+            Scope::Runtime,
+            "session.runtime",
+            "web_search.finished",
+            "Provider-hosted web search reached a terminal phase",
+            WEB_SEARCH_ATTRIBUTES,
+        ),
+        data,
+    )
 }

@@ -1,7 +1,7 @@
 # minicore-host
 
 > - **Purpose**: Human landing page, quickstart, and top-level documentation index for `minicore-host`.
-> - **Baseline**: `0.15.5` · **Updated**: `2026-12-04`
+> - **Baseline**: `0.15.10` · **Updated**: `2026-12-06`
 > - **Update when**: Quickstart commands, core capabilities, or top-level doc links change. Keep detailed config/approval rules in `docs/guide.md`.
 
 Multi-agent, multi-session Host backend workspace for MiniCore. The workspace
@@ -28,10 +28,12 @@ Prefer `"$ENV_VAR"` credential references instead of literal keys.
 
 | Document | Purpose |
 |---|---|
+| [docs/rules.md](docs/rules.md) | Authoritative engineering, protocol, error-design, testing & Git rules |
 | [SPEC.md](SPEC.md) | Complete normative backend specification |
+| [docs/error-codes.md](docs/error-codes.md) | Complete `1xxx–4xxx` error code registry, `FaultDetails`, `CallError` & `diagnostic_id` guide |
 | [docs/guide.md](docs/guide.md) | JSON config directory, providers/models, `default_model` fallback & tool approval |
 | [docs/architecture.md](docs/architecture.md) | Ownership tree, crate layering, lock boundaries & invariants |
-| [docs/development.md](docs/development.md) | Engineering standards, testing, native CI & release packaging |
+| [docs/development.md](docs/development.md) | Quality gates, test environment caveats, native CI & release packaging |
 | [docs/requirements.md](docs/requirements.md) | Active backend feature roadmap & bug tracker |
 | [CHANGELOG.md](CHANGELOG.md) | Versioned release history |
 | [crates/host-app/README.md](crates/host-app/README.md) | Standalone executable CLI guide |

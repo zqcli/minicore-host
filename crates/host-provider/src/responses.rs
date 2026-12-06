@@ -7,7 +7,6 @@ use minicore_host_runtime::model::{
     Model, ModelCallContext, ModelDescriptor, ModelError, ModelErrorKind, ModelRequest,
     ModelStartFuture, ModelStream, ModelUsageSource,
 };
-use tokio::time::Instant as TokioInstant;
 use tracing::Instrument;
 
 use crate::{
@@ -108,18 +107,19 @@ impl OpenAiResponsesModel {
         diagnostic: &mut diagnostics::Request,
     ) -> Result<ModelStream, ModelError> {
         if context.cancellation.is_cancelled() {
-            return Err(error::local(ModelErrorKind::Cancelled));
+            return Err(error::local_with_message(
+                ModelErrorKind::Cancelled,
+                "model request cancelled",
+            ));
         }
         if Instant::now() >= context.deadline {
-            return Err(error::local(ModelErrorKind::Timeout));
+            return Err(error::local_with_message(
+                ModelErrorKind::Timeout,
+                error::TimeoutScope::ModelDeadline.describe("model request"),
+            ));
         }
-        let deadline = TokioInstant::from_std(context.deadline);
-        let deadline = self
-            .request_timeout
-            .and_then(|timeout| TokioInstant::now().checked_add(timeout))
-            .map_or(deadline, |transport_deadline| {
-                deadline.min(transport_deadline)
-            });
+        let (deadline, timeout_scope) =
+            error::TimeoutScope::for_request(context.deadline, self.request_timeout);
         use minicore_host_runtime::model::WebSearchMode;
         let search = match request.web_search() {
             None => self.web_search,
@@ -143,6 +143,7 @@ impl OpenAiResponsesModel {
                 encode(true)?,
                 &context,
                 deadline,
+                timeout_scope,
                 diagnostic,
             )
             .await?;
@@ -151,6 +152,7 @@ impl OpenAiResponsesModel {
                 error_context,
                 context.cancellation.clone(),
                 deadline,
+                timeout_scope,
                 self.connection.provider_model.clone(),
             );
             return first_stream(state, diagnostic).await;
@@ -161,7 +163,7 @@ impl OpenAiResponsesModel {
         };
         let response = self
             .connection
-            .send(encode(false)?, &context, diagnostic)
+            .send(encode(false)?, &context, timeout_scope, diagnostic)
             .await?;
         let error_context = error::ResponseContext::new(&response, &self.connection.secrets);
         let source = stream::Source::sse(response);
@@ -170,6 +172,7 @@ impl OpenAiResponsesModel {
             error_context,
             context.cancellation,
             deadline,
+            timeout_scope,
             self.connection.provider_model.clone(),
         );
         first_stream(state, diagnostic).await
@@ -188,9 +191,12 @@ async fn first_stream(
     state: stream::State,
     diagnostic: &mut diagnostics::Request,
 ) -> Result<ModelStream, ModelError> {
-    let (first, state) = stream::next(state)
-        .await
-        .ok_or_else(|| error::unknown(ModelErrorKind::IncompleteResponse))?;
+    let (first, state) = stream::next(state).await.ok_or_else(|| {
+        error::unknown_with_message(
+            ModelErrorKind::IncompleteResponse,
+            "model stream ended before emitting any events",
+        )
+    })?;
     let first = first?;
     diagnostic.observe_event(&first);
     Ok(Box::pin(

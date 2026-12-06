@@ -1,7 +1,7 @@
 # Architecture
 
 > - **Purpose**: Workspace module overview, direct ownership hierarchy, crate layering, concurrency boundaries, and core execution invariants.
-> - **Baseline**: `0.15.6` · **Updated**: `2026-12-04`
+> - **Baseline**: `0.15.11` · **Updated**: `2026-12-06`
 > - **Update when**: Adding/splitting crates or major modules, changing lock/ownership boundaries, storage schema, or execution/compaction/usage architecture.
 
 ## Table of Contents
@@ -22,7 +22,7 @@ High-level map of the workspace crates, key internal modules, and tooling script
 
 | Area / Crate | Key modules & files | Role |
 |---|---|---|
-| [`crates/host-protocol`](../crates/host-protocol/README.md) | `id.rs`, `rpc.rs`, `ownership.rs`, `message.rs`, `session_tree.rs`, `interaction.rs`, `compaction.rs`, `config.rs`, `fault.rs` | Canonical IDs, snapshots, RPC wire schemas (incl. paged tree & fork), receipts and fault contracts |
+| [`crates/host-protocol`](../crates/host-protocol/README.md) | `id.rs`, `rpc.rs`, `ownership.rs`, `message.rs`, `session_tree.rs`, `interaction.rs`, `compaction.rs`, `config.rs`, `fault.rs` | Canonical IDs, snapshots, RPC wire schemas (incl. paged tree & fork), receipts and fault contracts ([error codes](error-codes.md)) |
 | [`crates/host-runtime`](../crates/host-runtime/README.md) | `execution.rs`, `model/`, `tools/`, `history.rs`, `prompt.rs`, `interaction.rs` | Stateless model/tool execution primitives (no Host owner deps) |
 | [`crates/host-config`](../crates/host-config/README.md) | `directory.rs`, `host.rs`, `provider_file.rs`, `paths.rs`, `scaffold.rs` | `host.json`, `agents/*.json`, `roles/*.json` parsing, `default_model` fallback & scaffolding |
 | [`crates/host-storage`](../crates/host-storage/README.md) | `filesystem.rs`, `journal/`, `tree.rs`, `tree_index.rs`, `objects.rs`, `records.rs`, `compaction.rs`, `strict_json.rs` | Schema v3 atomic JSON/JSONL persistence, demand-paged tree index and exclusive OS data-root leases |
@@ -116,8 +116,9 @@ Consult each crate's `crates/<crate>/README.md` for module-level contracts and
   - `inspect(target: { kind: "team" })` returns active and settled scope members;
     released `memory` children retain bounded terminal receipts
     (`lifecycle: "closed"`, `ephemeral_released: true`).
-  - `wait(mode: "any" | "all", targets)` blocks cleanly while preserving
-    immediate wake-up priority for user `Steer` inputs.
+  - `wait(timeout_ms?, members?)` blocks cleanly and wakes immediately on any
+    consumable `Steer` input (human or agent), watched member settlement, or
+    timeout while returning live `children` summaries.
   - Each root scope enforces a single Host `max_active_team_members` ceiling
     (default 12). Authorized Leads share that pool with the root; the scope
     reserves capacity before creation or admission and reports it in team
@@ -152,3 +153,6 @@ delegation-tree aggregation:
   profile labels.
 - Tool approval (`ask` / `read_only` / `auto`) controls Host-trusted built-in
   and statically registered tools; it is not an OS sandbox.
+- Public faults (`1xxx–4xxx`), `CallError` client provenance, and zero-body
+  `host.log` metadata correlation (`diagnostic_id`) are documented in
+  [docs/error-codes.md](error-codes.md).

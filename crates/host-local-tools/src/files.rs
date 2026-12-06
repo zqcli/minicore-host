@@ -230,7 +230,13 @@ pub(crate) async fn read(
     let result =
         tokio::task::spawn_blocking(move || read_sync(&binding.workspace, input, &context))
             .await
-            .map_err(|_| ToolError::Internal)?;
+            .map_err(|err| {
+                ToolError::internal(if err.is_panic() {
+                    "file read worker panicked"
+                } else {
+                    "file read worker cancelled unexpectedly"
+                })
+            })?;
     match result {
         Ok(value) => completed(value),
         Err(error) => error.result(),
@@ -344,8 +350,13 @@ pub(crate) async fn edit(
     input: EditInput,
     context: ToolContext,
 ) -> Result<ToolExecutionOutcome, ToolError> {
-    if input.old_text.is_empty() || input.old_text.contains('\0') || input.new_text.contains('\0') {
-        return Err(ToolError::InvalidInvocation);
+    if input.old_text.is_empty() {
+        return Err(ToolError::invalid_invocation("old_text must not be empty"));
+    }
+    if input.old_text.contains('\0') || input.new_text.contains('\0') {
+        return Err(ToolError::invalid_invocation(
+            "edit text must not contain NUL bytes",
+        ));
     }
     mutate(binding, id, Mutation::Edit(input), context).await
 }
@@ -356,7 +367,9 @@ pub(crate) async fn write(
     context: ToolContext,
 ) -> Result<ToolExecutionOutcome, ToolError> {
     if input.content.contains('\0') {
-        return Err(ToolError::InvalidInvocation);
+        return Err(ToolError::invalid_invocation(
+            "content must not contain NUL bytes",
+        ));
     }
     mutate(binding, id, Mutation::Write(input), context).await
 }
@@ -366,8 +379,13 @@ pub(crate) async fn apply_patch(
     input: PatchInput,
     context: ToolContext,
 ) -> Result<ToolExecutionOutcome, ToolError> {
-    if input.patch.is_empty() || input.patch.contains('\0') {
-        return Err(ToolError::InvalidInvocation);
+    if input.patch.is_empty() {
+        return Err(ToolError::invalid_invocation("patch must not be empty"));
+    }
+    if input.patch.contains('\0') {
+        return Err(ToolError::invalid_invocation(
+            "patch must not contain NUL bytes",
+        ));
     }
     mutate(binding, id, Mutation::Patch(input), context).await
 }
@@ -406,7 +424,13 @@ async fn mutate(
         mutate_sync(&binding, &id, input, &context)
     })
     .await
-    .map_err(|_| ToolError::Internal)?
+    .map_err(|err| {
+        ToolError::internal(if err.is_panic() {
+            "file mutation worker panicked"
+        } else {
+            "file mutation worker cancelled unexpectedly"
+        })
+    })?
 }
 
 struct WriteTarget {
@@ -713,7 +737,7 @@ fn mutate_sync(
                 },
             },
         )
-        .map_err(|_| ToolError::Internal)?;
+        .map_err(|_| ToolError::internal("failed to record captured file edit"))?;
     match result {
         Ok(value) => completed(value),
         Err(Failure::Control(error)) => Err(error),

@@ -124,8 +124,16 @@ pub(crate) type BoxStream = Box<dyn AsyncStream>;
 
 pub(crate) enum WsDialError {
     Http(Box<tokio_tungstenite::tungstenite::http::Response<Option<Vec<u8>>>>),
-    Tls,
-    Transport,
+    Tls(&'static str),
+    Transport(String),
+}
+
+fn io_transport_error(prefix: &str, error: &io::Error) -> WsDialError {
+    let message = match crate::error::classify_io_kind(error.kind()) {
+        Some(detail) => format!("{prefix} ({detail})"),
+        None => prefix.to_owned(),
+    };
+    WsDialError::Transport(message)
 }
 
 impl OutboundTransport {
@@ -239,13 +247,17 @@ impl OutboundTransport {
     ) -> Result<(WebSocketStream<BoxStream>, Response), WsDialError> {
         let host = endpoint
             .host_str()
-            .ok_or(WsDialError::Transport)?
+            .ok_or_else(|| WsDialError::Transport("WebSocket URL is missing host".into()))?
             .trim_matches(['[', ']'])
             .to_owned();
         let default_port = match endpoint.scheme() {
             "wss" => 443,
             "ws" => 80,
-            _ => return Err(WsDialError::Transport),
+            _ => {
+                return Err(WsDialError::Transport(
+                    "unsupported WebSocket URL scheme".into(),
+                ));
+            }
         };
         let port = endpoint.port().unwrap_or(default_port);
 
@@ -256,18 +268,19 @@ impl OutboundTransport {
             _ => {
                 let tcp = TcpStream::connect((host.as_str(), port))
                     .await
-                    .map_err(|_| WsDialError::Transport)?;
+                    .map_err(|error| io_transport_error("WebSocket TCP connect failed", &error))?;
                 let _ = tcp.set_nodelay(true);
                 Box::new(tcp) as BoxStream
             }
         };
 
         let stream: BoxStream = if endpoint.scheme() == "wss" {
-            let server_name = ServerName::try_from(host).map_err(|_| WsDialError::Tls)?;
+            let server_name = ServerName::try_from(host)
+                .map_err(|_| WsDialError::Tls("invalid TLS server name"))?;
             let tls = TlsConnector::from(Arc::clone(&self.inner.ws_tls))
                 .connect(server_name, stream)
                 .await
-                .map_err(|_| WsDialError::Tls)?;
+                .map_err(|_| WsDialError::Tls("WebSocket TLS handshake failed"))?;
             Box::new(tls)
         } else {
             stream
@@ -277,8 +290,9 @@ impl OutboundTransport {
             .await
             .map_err(|error| match error {
                 WsError::Http(response) => WsDialError::Http(response),
-                WsError::Tls(_) => WsDialError::Tls,
-                _ => WsDialError::Transport,
+                WsError::Tls(_) => WsDialError::Tls("WebSocket TLS handshake failed"),
+                WsError::Io(io) => io_transport_error("WebSocket handshake failed", &io),
+                _ => WsDialError::Transport("WebSocket handshake failed".into()),
             })
     }
 }
@@ -383,18 +397,18 @@ async fn dial_via_proxy(
 ) -> Result<BoxStream, WsDialError> {
     let tcp = TcpStream::connect((proxy.host.as_str(), proxy.port))
         .await
-        .map_err(|_| WsDialError::Transport)?;
+        .map_err(|error| io_transport_error("proxy TCP connect failed", &error))?;
     let _ = tcp.set_nodelay(true);
 
     match proxy.scheme {
         ProxyScheme::Http => http_connect(Box::new(tcp), proxy, target_host, target_port).await,
         ProxyScheme::Https => {
-            let server_name =
-                ServerName::try_from(proxy.host.clone()).map_err(|_| WsDialError::Tls)?;
+            let server_name = ServerName::try_from(proxy.host.clone())
+                .map_err(|_| WsDialError::Tls("invalid proxy TLS server name"))?;
             let tls = TlsConnector::from(Arc::clone(tls_config))
                 .connect(server_name, tcp)
                 .await
-                .map_err(|_| WsDialError::Tls)?;
+                .map_err(|_| WsDialError::Tls("proxy TLS handshake failed"))?;
             http_connect(Box::new(tls), proxy, target_host, target_port).await
         }
         ProxyScheme::Socks5 => socks5_connect(tcp, proxy, target_host, target_port, false).await,
@@ -423,8 +437,11 @@ async fn http_connect(
     stream
         .write_all(req.as_bytes())
         .await
-        .map_err(|_| WsDialError::Transport)?;
-    stream.flush().await.map_err(|_| WsDialError::Transport)?;
+        .map_err(|error| io_transport_error("HTTP proxy CONNECT write failed", &error))?;
+    stream
+        .flush()
+        .await
+        .map_err(|error| io_transport_error("HTTP proxy CONNECT flush failed", &error))?;
 
     const MAX_CONNECT_HEADER_BYTES: usize = 16 * 1024;
     let mut buf = Vec::with_capacity(256);
@@ -434,28 +451,40 @@ async fn http_connect(
             break pos;
         }
         if buf.len() >= MAX_CONNECT_HEADER_BYTES {
-            return Err(WsDialError::Transport);
+            return Err(WsDialError::Transport(
+                "HTTP proxy CONNECT response headers exceeded limit".into(),
+            ));
         }
         let read = stream
             .read(&mut chunk)
             .await
-            .map_err(|_| WsDialError::Transport)?;
+            .map_err(|error| io_transport_error("HTTP proxy CONNECT read failed", &error))?;
         if read == 0 {
-            return Err(WsDialError::Transport);
+            return Err(WsDialError::Transport(
+                "HTTP proxy closed connection during CONNECT".into(),
+            ));
         }
         buf.extend_from_slice(&chunk[..read]);
     };
 
     let header_bytes = &buf[..header_end];
-    let header_str = std::str::from_utf8(header_bytes).map_err(|_| WsDialError::Transport)?;
-    let status_line = header_str.lines().next().ok_or(WsDialError::Transport)?;
+    let header_str = std::str::from_utf8(header_bytes).map_err(|_| {
+        WsDialError::Transport("HTTP proxy CONNECT returned non-UTF-8 headers".into())
+    })?;
+    let status_line = header_str.lines().next().ok_or_else(|| {
+        WsDialError::Transport("HTTP proxy CONNECT returned empty response".into())
+    })?;
     let status_code = status_line
         .split_whitespace()
         .nth(1)
         .and_then(|s| s.parse::<u16>().ok())
-        .ok_or(WsDialError::Transport)?;
+        .ok_or_else(|| {
+            WsDialError::Transport("HTTP proxy CONNECT returned malformed status line".into())
+        })?;
     if !(200..300).contains(&status_code) {
-        return Err(WsDialError::Transport);
+        return Err(WsDialError::Transport(format!(
+            "HTTP proxy CONNECT rejected (HTTP {status_code})"
+        )));
     }
 
     let trailing = buf[header_end + 4..].to_vec();
@@ -534,43 +563,63 @@ async fn socks5_connect(
     stream
         .write_all(greeting)
         .await
-        .map_err(|_| WsDialError::Transport)?;
-    stream.flush().await.map_err(|_| WsDialError::Transport)?;
+        .map_err(|error| io_transport_error("SOCKS5 proxy handshake write failed", &error))?;
+    stream
+        .flush()
+        .await
+        .map_err(|error| io_transport_error("SOCKS5 proxy handshake flush failed", &error))?;
 
     let mut method_reply = [0_u8; 2];
     stream
         .read_exact(&mut method_reply)
         .await
-        .map_err(|_| WsDialError::Transport)?;
+        .map_err(|error| io_transport_error("SOCKS5 proxy handshake read failed", &error))?;
     if method_reply[0] != 0x05 {
-        return Err(WsDialError::Transport);
+        return Err(WsDialError::Transport(
+            "SOCKS5 proxy returned unsupported version".into(),
+        ));
     }
     match method_reply[1] {
         0x00 => {}
         0x02 => {
-            let (user, pass) = proxy.auth.as_ref().ok_or(WsDialError::Transport)?;
+            let (user, pass) = proxy.auth.as_ref().ok_or_else(|| {
+                WsDialError::Transport("SOCKS5 proxy requires authentication".into())
+            })?;
             let mut auth_req = Vec::with_capacity(3 + user.len() + pass.len());
             auth_req.push(0x01);
-            auth_req.push(u8::try_from(user.len()).map_err(|_| WsDialError::Transport)?);
+            auth_req.push(u8::try_from(user.len()).map_err(|_| {
+                WsDialError::Transport("SOCKS5 proxy username exceeds protocol limit".into())
+            })?);
             auth_req.extend_from_slice(user.as_bytes());
-            auth_req.push(u8::try_from(pass.len()).map_err(|_| WsDialError::Transport)?);
+            auth_req.push(u8::try_from(pass.len()).map_err(|_| {
+                WsDialError::Transport("SOCKS5 proxy password exceeds protocol limit".into())
+            })?);
             auth_req.extend_from_slice(pass.as_bytes());
             stream
                 .write_all(&auth_req)
                 .await
-                .map_err(|_| WsDialError::Transport)?;
-            stream.flush().await.map_err(|_| WsDialError::Transport)?;
+                .map_err(|error| io_transport_error("SOCKS5 proxy auth write failed", &error))?;
+            stream
+                .flush()
+                .await
+                .map_err(|error| io_transport_error("SOCKS5 proxy auth flush failed", &error))?;
 
             let mut auth_reply = [0_u8; 2];
             stream
                 .read_exact(&mut auth_reply)
                 .await
-                .map_err(|_| WsDialError::Transport)?;
+                .map_err(|error| io_transport_error("SOCKS5 proxy auth read failed", &error))?;
             if auth_reply != [0x01, 0x00] {
-                return Err(WsDialError::Transport);
+                return Err(WsDialError::Transport(
+                    "SOCKS5 proxy authentication failed".into(),
+                ));
             }
         }
-        _ => return Err(WsDialError::Transport),
+        method => {
+            return Err(WsDialError::Transport(format!(
+                "SOCKS5 proxy rejected auth methods (method 0x{method:02x})"
+            )));
+        }
     }
 
     let mut connect_req = Vec::with_capacity(32);
@@ -578,16 +627,18 @@ async fn socks5_connect(
     if let Ok(ip) = target_host.parse::<IpAddr>() {
         append_socks_ip(&mut connect_req, ip);
     } else if remote_dns {
-        let len = u8::try_from(target_host.len()).map_err(|_| WsDialError::Transport)?;
+        let len = u8::try_from(target_host.len()).map_err(|_| {
+            WsDialError::Transport("SOCKS5 target hostname exceeds protocol limit".into())
+        })?;
         connect_req.push(0x03);
         connect_req.push(len);
         connect_req.extend_from_slice(target_host.as_bytes());
     } else {
         let resolved = tokio::net::lookup_host((target_host, target_port))
             .await
-            .map_err(|_| WsDialError::Transport)?
+            .map_err(|error| io_transport_error("DNS resolution failed", &error))?
             .next()
-            .ok_or(WsDialError::Transport)?;
+            .ok_or_else(|| WsDialError::Transport("DNS resolution returned no addresses".into()))?;
         append_socks_ip(&mut connect_req, resolved.ip());
     }
     connect_req.extend_from_slice(&target_port.to_be_bytes());
@@ -595,16 +646,27 @@ async fn socks5_connect(
     stream
         .write_all(&connect_req)
         .await
-        .map_err(|_| WsDialError::Transport)?;
-    stream.flush().await.map_err(|_| WsDialError::Transport)?;
+        .map_err(|error| io_transport_error("SOCKS5 proxy connect write failed", &error))?;
+    stream
+        .flush()
+        .await
+        .map_err(|error| io_transport_error("SOCKS5 proxy connect flush failed", &error))?;
 
     let mut header = [0_u8; 4];
     stream
         .read_exact(&mut header)
         .await
-        .map_err(|_| WsDialError::Transport)?;
-    if header[0] != 0x05 || header[1] != 0x00 {
-        return Err(WsDialError::Transport);
+        .map_err(|error| io_transport_error("SOCKS5 proxy connect read failed", &error))?;
+    if header[0] != 0x05 {
+        return Err(WsDialError::Transport(
+            "SOCKS5 proxy returned unsupported reply version".into(),
+        ));
+    }
+    if header[1] != 0x00 {
+        return Err(WsDialError::Transport(format!(
+            "SOCKS5 proxy rejected connection (code 0x{:02x})",
+            header[1]
+        )));
     }
     match header[3] {
         0x01 => {
@@ -612,28 +674,32 @@ async fn socks5_connect(
             stream
                 .read_exact(&mut tail)
                 .await
-                .map_err(|_| WsDialError::Transport)?;
+                .map_err(|error| io_transport_error("SOCKS5 proxy reply read failed", &error))?;
         }
         0x04 => {
             let mut tail = [0_u8; 18];
             stream
                 .read_exact(&mut tail)
                 .await
-                .map_err(|_| WsDialError::Transport)?;
+                .map_err(|error| io_transport_error("SOCKS5 proxy reply read failed", &error))?;
         }
         0x03 => {
             let mut len = [0_u8; 1];
             stream
                 .read_exact(&mut len)
                 .await
-                .map_err(|_| WsDialError::Transport)?;
+                .map_err(|error| io_transport_error("SOCKS5 proxy reply read failed", &error))?;
             let mut tail = vec![0_u8; usize::from(len[0]) + 2];
             stream
                 .read_exact(&mut tail)
                 .await
-                .map_err(|_| WsDialError::Transport)?;
+                .map_err(|error| io_transport_error("SOCKS5 proxy reply read failed", &error))?;
         }
-        _ => return Err(WsDialError::Transport),
+        _ => {
+            return Err(WsDialError::Transport(
+                "SOCKS5 proxy returned unsupported address type".into(),
+            ));
+        }
     }
 
     Ok(Box::new(stream))

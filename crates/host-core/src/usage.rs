@@ -387,6 +387,22 @@ impl StoredUsageRequest {
         }
     }
 
+    fn has_reported_usage(&self) -> bool {
+        self.provider_total.is_some()
+            || self
+                .provider_tokens
+                .is_some_and(|parts| parts.input.is_some() || parts.output.is_some())
+            || self.input.is_some()
+            || self.output.is_some()
+            || self.reasoning.is_some()
+            || self.cache_read.is_some()
+            || self.cache_write.is_some()
+    }
+
+    fn counts_in_usage(&self) -> bool {
+        self.kind.is_response() || self.has_reported_usage()
+    }
+
     fn prompt_tokens(&self) -> Option<u64> {
         self.provider_tokens
             .and_then(|parts| parts.input)
@@ -453,8 +469,13 @@ struct ReportedSum {
     incomplete: bool,
 }
 impl ReportedSum {
-    fn add(&mut self, amount: Option<u64>) {
-        self.incomplete |= amount.is_none();
+    /// Accumulates an optional metric. Ordinary responses enforce completeness
+    /// so unreported components stay distinct from zero; partial/compaction
+    /// records contribute any reported counts without poisoning ordinary totals.
+    fn add(&mut self, amount: Option<u64>, require_complete: bool) {
+        if require_complete {
+            self.incomplete |= amount.is_none();
+        }
         add_opt(&mut self.total, amount);
     }
 
@@ -476,7 +497,8 @@ impl CacheReadRatio {
                 self.prompt = self.prompt.saturating_add(prompt);
                 self.read = self.read.saturating_add(read);
             }
-            _ => self.incomplete = true,
+            _ if r.kind.is_response() => self.incomplete = true,
+            _ => {}
         }
     }
 
@@ -578,14 +600,17 @@ impl StoredSessionUsage {
                     ));
                 }
                 HistoryEntry::Partial { partial, .. } => {
-                    self.requests.push(StoredUsageRequest::from_native(
+                    let req = StoredUsageRequest::from_native(
                         record,
                         record.usage_model.as_ref().map(|m| m.as_str()),
                         UsageKind::Partial,
                         partial.usage,
                         record.provider_tokens,
                         None,
-                    ));
+                    );
+                    if req.has_reported_usage() {
+                        self.requests.push(req);
+                    }
                 }
                 HistoryEntry::Runtime {
                     item: HistoryItem::ToolResult(result),
@@ -610,17 +635,22 @@ impl StoredSessionUsage {
                     ..
                 } => self.messages.err += 1,
                 HistoryEntry::Compaction { .. } | HistoryEntry::UtilityUsage => {
-                    self.requests
-                        .extend(record.utility_usage.iter().map(|utility| {
-                            StoredUsageRequest::from_native(
-                                record,
-                                record.usage_model.as_ref().map(|m| m.as_str()),
-                                UsageKind::Compaction,
-                                utility.usage,
-                                utility.provider_tokens,
-                                None,
-                            )
-                        }));
+                    self.requests.extend(
+                        record
+                            .utility_usage
+                            .iter()
+                            .map(|utility| {
+                                StoredUsageRequest::from_native(
+                                    record,
+                                    record.usage_model.as_ref().map(|m| m.as_str()),
+                                    UsageKind::Compaction,
+                                    utility.usage,
+                                    utility.provider_tokens,
+                                    None,
+                                )
+                            })
+                            .filter(StoredUsageRequest::has_reported_usage),
+                    );
                 }
                 _ => {}
             }
@@ -957,7 +987,7 @@ pub(crate) fn aggregate_usage(
     let mut available_models = BTreeSet::new();
     let mut available_keys = BTreeSet::new();
     for s in sessions {
-        for r in &s.requests {
+        for r in s.requests.iter().filter(|r| r.counts_in_usage()) {
             available_models.insert(r.model.clone());
             available_keys.insert(r.key_profile());
         }
@@ -1048,7 +1078,7 @@ pub(crate) fn aggregate_usage(
         let mut sess_date_match = request.date.is_none();
         let mut sess_model_tokens: HashMap<&str, u64> = HashMap::new();
 
-        for r in &s.requests {
+        for r in s.requests.iter().filter(|r| r.counts_in_usage()) {
             let (r_days, r_y, r_m, r_d, r_hour) =
                 local_parts(r.recorded_at_ms, request.tz_offset_minutes);
             if min_day.is_some_and(|min| r_days < min) {
@@ -1081,12 +1111,13 @@ pub(crate) fn aggregate_usage(
             overall.add(amount);
             cache_ratio.add(r);
 
-            total_input.add(r.input);
-            total_output.add(r.output);
-            total_generated.add(r.generated_tokens());
-            total_reasoning.add(r.reasoning);
-            total_cache_read.add(r.cache_read);
-            total_cache_write.add(r.cache_write);
+            let is_response = r.kind.is_response();
+            total_input.add(r.input, is_response);
+            total_output.add(r.output, is_response);
+            total_generated.add(r.generated_tokens(), is_response);
+            total_reasoning.add(r.reasoning, is_response);
+            total_cache_read.add(r.cache_read, is_response);
+            total_cache_write.add(r.cache_write, is_response);
 
             let inp = r.input.unwrap_or(0);
             let out = r.output.unwrap_or(0);
@@ -1541,6 +1572,146 @@ mod tests {
             Some(UsageTotalCoverage::Partial)
         );
         assert_eq!(with_unknown.requests_total, 2);
+    }
+
+    #[test]
+    fn usage_less_partials_do_not_poison_totals_breakdowns_or_models() {
+        use minicore_host_protocol::TurnId;
+        use minicore_host_runtime::{
+            AssistantHistory, LoopId,
+            model::{ModelFinishReason, ModelPartial, ModelRef, ReasoningPreference},
+        };
+
+        let mut session = retained_entry();
+        let sid = session.session_id.clone();
+        let turn_id = TurnId::new().unwrap();
+        let loop_id = LoopId::new().unwrap();
+        let model: ModelRef = "cus-resp/gpt-6-luna".parse().unwrap();
+        let actual_source = ModelUsageSource {
+            provider: "cus-resp".into(),
+            credential: ModelCredentialSource::Inline,
+        };
+        let mut response = HistoryRecord::new(
+            sid.clone(),
+            0,
+            HistoryEntry::Runtime {
+                turn_id: turn_id.clone(),
+                response_index: 0,
+                item: HistoryItem::Assistant(AssistantHistory {
+                    loop_id,
+                    request_index: 0,
+                    model: model.clone(),
+                    reasoning: ReasoningPreference::Auto,
+                    content: Vec::new(),
+                    provider_replay: None,
+                    finish_reason: ModelFinishReason::Stop,
+                    usage: Usage::new(6_000, 300, 100)
+                        .with_cache_read_tokens(Some(4_000))
+                        .with_cache_write_tokens(Some(0))
+                        .with_provider_total_tokens(Some(10_400)),
+                    timing: None,
+                }),
+            },
+        );
+        response.usage_source = Some(actual_source.clone());
+
+        // Interrupted partial without upstream usage (e.g. stream timeout / Esc cancel).
+        let empty_partial = HistoryRecord::new(
+            sid.clone(),
+            1,
+            HistoryEntry::Partial {
+                turn_id: turn_id.clone(),
+                loop_id,
+                response_index: 1,
+                partial: ModelPartial {
+                    request_index: 1,
+                    content: Vec::new(),
+                    incomplete_tool_calls: Vec::new(),
+                    usage: None,
+                    provider_replay: None,
+                },
+            },
+        );
+        session.ingest(&[response, empty_partial]);
+        assert_eq!(
+            session.requests.len(),
+            1,
+            "usage-less partial should not be ingested into the usage ledger"
+        );
+
+        // Also simulate an older cached index.json already containing a usage-less partial.
+        session.requests.push(StoredUsageRequest {
+            position: 17,
+            recorded_at_ms: now_unix_ms(),
+            model: "unknown".into(),
+            source: None,
+            kind: UsageKind::Partial,
+            provider_tokens: None,
+            provider_total: None,
+            input: None,
+            output: None,
+            reasoning: None,
+            cache_read: None,
+            cache_write: None,
+            first_token_ms: None,
+            duration_ms: None,
+        });
+
+        let clean = aggregate_usage(&[&session], &UsageQueryRequest::default(), now_unix_ms());
+        assert_eq!(clean.tokens.total, Some(10_400));
+        assert_eq!(clean.tokens.total_coverage, None);
+        assert_eq!(clean.tokens.input, Some(6_000));
+        assert_eq!(clean.tokens.output, Some(300));
+        assert_eq!(clean.tokens.generated_output, Some(400));
+        assert_eq!(clean.tokens.cache_read, Some(4_000));
+        assert!((clean.tokens.cache_hit_pct.unwrap() - 40.0).abs() < 1e-6);
+        assert_eq!(clean.partial_usage, None);
+        assert!(!clean.available_models.iter().any(|m| m == "unknown"));
+        assert!(!clean.by_model.iter().any(|m| m.model == "unknown"));
+        assert!(
+            !clean
+                .by_key
+                .iter()
+                .any(|k| k.key_profile.contains("unknown"))
+        );
+
+        // A partial that DID report upstream usage appears in partial_usage without
+        // wiping out ordinary response INPUT / OUTPUT / CACHE breakdowns.
+        let mut metered_partial = HistoryRecord::new(
+            sid,
+            2,
+            HistoryEntry::Partial {
+                turn_id,
+                loop_id,
+                response_index: 2,
+                partial: ModelPartial {
+                    request_index: 2,
+                    content: Vec::new(),
+                    incomplete_tool_calls: Vec::new(),
+                    usage: Some(Usage::default().with_provider_token_parts(Some(10), Some(5))),
+                    provider_replay: None,
+                },
+            },
+        );
+        metered_partial.usage_model = Some(model);
+        metered_partial.usage_source = Some(actual_source);
+        session.ingest(&[metered_partial]);
+
+        let with_metered =
+            aggregate_usage(&[&session], &UsageQueryRequest::default(), now_unix_ms());
+        assert_eq!(with_metered.tokens.total, Some(10_415));
+        assert_eq!(with_metered.tokens.total_coverage, None);
+        assert_eq!(with_metered.tokens.input, Some(6_000));
+        assert_eq!(with_metered.tokens.generated_output, Some(405));
+        assert_eq!(with_metered.tokens.cache_read, Some(4_000));
+        assert!((with_metered.tokens.cache_hit_pct.unwrap() - 40.0).abs() < 1e-6);
+        assert_eq!(
+            with_metered.partial_usage,
+            Some(UsageAmount {
+                total: Some(15),
+                total_coverage: None,
+            })
+        );
     }
 
     #[test]

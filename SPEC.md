@@ -1,5 +1,5 @@
 > - **Purpose**: Normative backend, object-ownership, execution, and protocol specification (single source of truth for Host semantics).
-> - **Baseline**: `0.15.9` (design `v4.11.22`) · **Updated**: `2026-12-05`
+> - **Baseline**: `0.15.11` (design `v4.11.22`) · **Updated**: `2026-12-06`
 > - **Update when**: Changing any protocol schema, ownership boundary, Turn/delegation/tree rule, persistence semantics, or acceptance invariant. Keep operational config details in `docs/guide.md`.
 
 **设计基线：v4.11.22｜2026-12-03。** Host 管理自身与直属对象，其他 Host 的连接与调用归工具。对象按直接归属标识，会话内操作复用已有 Session 调用上下文；普通消息正文仅为 text。异步委派采用 DSH 模式：启动工具返回受理事实后结束，子 Session 独立执行，最终结果作为新消息通知原直接父方。主会话与委派子会话遵循统一的权威运行生命周期状态 `SessionStatus`（`idle`／`running`／`waiting_input`／`paused`／`compacting`／`blocked`／`closing`／`closed`）与正交的 `last_outcome`（`completed`／`failed`／`cancelled`）：每轮 Turn 结束后会话回到 `idle` 并保留完整上下文，随时可接受后续消息；仅显式关闭（`closed`）或内存 LRU 回收（`released`）后不可再投递。SessionController 通过可复用的 `InputLanes` 抽象分别持有独立的 User 队列（`next_step` / `next_turn`）与 Agent 队列（`agent_next_step` / `agent_next_turn`），由既有任务唯一驱动完整 Turn，并保持人工优先消费顺序；同 workspace 的内部 Runtime 提供模型调用和工具执行原语。`MessageSource::Agent` 由 Host 权威补齐 `member`、`agent_name`、`role`、`relation` 与 `message_kind`，Agent 来源的 `Input context` 额外附带 `mode` 与 `received_at`。`AgentSummary` 与 `SessionSummary` 暴露 `role`、`status`、`last_outcome` 与双通道排队计数。模型响应结束、Turn 结束和子执行结束分别表达。核心流程保留明确的状态、交接与竞争边界；辅助接口首版提供实际对接所需的基本功能。回执、事件、状态、读取、持久记录、执行交接、配置、错误与交互共用已有身份和类型定义，各自表达对应事实。
@@ -541,7 +541,7 @@ SessionController 通过同一 `InputLanes` 抽象分别持有 User 通道（`ne
 | follow_up | 立即接收入对应通道 `next_turn`；仅在新 Turn 绑定时消费，不加入正在执行的 Turn |
 | steer | 立即接收入对应通道 `next_step`；本轮下一次允许的模型请求按先全部 `user next_step`、再全部 `agent next_step` 取当前已就绪的一批，可先于 `next_turn`；不修改已发出的请求 |
 | 无活动 Turn 且可调度 | 先取当前已就绪的 `user next_step`（全部）与 `agent next_step`（全部）；再优先取 1 条 `user next_turn`；若上述均为空，则一次性合并取全部 `agent next_turn` 作为新 Turn 初始输入 |
-| 模型形成正常结束候选 | 再检查可消费的 `user/agent next_step`；有则原 Turn 继续，没有才结束，`next_turn` 留给下一 Turn |
+| 模型形成正常结束候选 | 仅检查可消费的 `user next_step`；有则原 Turn 继续（同时带出就绪的 `agent next_step`）；若只有 `agent next_step`，则当前 Turn 正常结束以保护已产出的最终答复，`agent next_step` 紧接着驱动下一 Turn（优先于 `next_turn`） |
 | 当前 Turn 失败或取消收尾后 | 原 Turn 按既定结果保存结清（不重跑已绑定输入），随后在同一调度边界重新核对四条队列；仅在未暂停、无存储/资源阻塞且未关闭时推进未绑定输入 |
 | 已进入 finalizing／finished | 后来输入只用于后续 Turn，不重新打开旧轮 |
 | 普通 ToolResult | 完成当前调用，按正常工具循环推进，不入上述队列 |
@@ -596,7 +596,7 @@ Provider 在协议结束条件成立后，先交出实际结束原因和用量�
 
 Responses 适配使用显式完整输入、`store=false` 与必要的原生推理重放数据，不依赖 `previous_response_id` 或提供方持有的隐式会话。渠道省略 `stream` 或使用 `"stream":"sse"` 时直接使用 HTTP/SSE（`stream=true`）；只有 `"stream":"wss"` 才为每次请求尝试新 WebSocket 并发送 `response.create`。失败不切换传输；如果普通模型请求符合重试条件，在同一配置的传输上重试。明文只允许字面回环地址。两种传输共享 Responses 解码、终态和错误规则，不影响 Host 接入层的 JSON-RPC WSS。
 
-`web_search` 是 Responses 模型的可选设置：省略关闭，`live` 允许上游实时联网，`cached` 禁止上游外部访问。Session 配置可以用 `off`、`live` 或 `cached` 覆盖选定模型的默认值；省略时继承模型默认值，已绑定的 Turn 不受后续配置变更影响。内部摘要压缩不启用搜索。上游在原模型请求内执行搜索，Provider 保留其返回的搜索项、来源及 URL 引用，不生成本地 ToolCall 或独立搜索接口。
+`web_search` 是 Responses 模型的可选设置：省略关闭，`live` 允许上游实时联网，`cached` 禁止上游外部访问。Session 配置可以用 `off`、`live` 或 `cached` 覆盖选定模型的默认值；省略时继承模型默认值，已绑定的 Turn 不受后续配置变更影响。内部摘要压缩不启用搜索。上游在原模型请求内执行搜索，Provider 保留其返回的搜索项、来源及 URL 引用，并通过 `model.web_search` 活动事件实时上报搜索阶段与动作变化、在 `AssistantPart::WebSearch` 中持久留存最终记录，不生成本地 ToolCall 或增加 `tool_rounds`。
 
 保留文字、思考摘要、原工具调用 ID、真实 usage、消息 phase 与完成推理项中的必要原生元数据，包括提供方实际返回的加密推理内容；构造后续请求时复用原生身份与顺序，不把展示文本伪装成加密推理记录。凭证与 endpoint 仍只在 Host 私有装配中使用。
 
@@ -1204,12 +1204,12 @@ Host 运行环境的装配代码登记可用工具模块，复用同一声明供
 | create，resource=session | 无 | agent（配置 key 或 20 位 AgentId）省略时为调用方 Agent；member、mode、settings、text；带 text 时必须提供 member 且 mode 默认 memory，不带 text 时取所属 Agent；未覆盖设置见下文委派继承 |
 | send | target、text | target 支持 `parent`、`member`、`children`、`session`；mode 默认 steer，可显式选择 follow_up；follow_up 不进入活动 Turn，实时协作或回复本轮 wait 应使用 steer；delegate 默认 false；in_reply_to 可引用实际消息 |
 | inspect | 无 | target 省略时为调用方当前 Session，显式提供时按下表定位；include_output 默认 false；include_config 默认 false，仅用于 Agent／Session／Parent／Member；正文读取范围和分页复用既有基本结构 |
-| wait | 无额外必填业务参数 | timeout_ms、members／targets、mode（any／all） |
+| wait | 无额外必填业务参数 | timeout_ms、members |
 | control | operation，以及该分支要求的目标 | keep_inbox 仅用于取消分支，默认 false |
 | update，resource=agent | target:AgentRef、changes | changes 允许 name 及下述业务配置字段；不接受 mode、归属或默认 Session 指针 |
 | update，resource=session | target:SessionRef、changes | changes 允许 title 及下述业务配置字段；不接受 mode、归属或 Agent 默认值修改 |
 
-省略 resource 的 create 必须携带有效首条 text 与当前会话协作域活跃期唯一的短句柄 `member`（`^[A-Za-z0-9][A-Za-z0-9._-]{0,59}$`），不把缺少任务的简写解释为空对象创建；可通过 `agent` 模板选择器（文件 `key` 或 20 位 `AgentId`）指定目标 Agent。`member` 同时写入 `DelegationAssociation.name` 与子会话标题；不同主会话的协作域完全隔离，允许使用相同的 `member`，同一主会话内前序 `member` 结算后也可复用。`send` 与 `inspect` 均对称支持协作域目标 `kind=parent`（向上单发/单查）、`kind=member`（按 `member` 单发/单查与同伴互发/互查）；`send` 另有 `kind=children`（父方对活跃直属子成员群发广播）与显式 `session` 目标；`inspect` 的协作域群查统一使用 `kind=team`（按需查询完整实时协作域花名册、成员运行态与待处理队列，而 `[System 4]` 保持 Turn 内静态不变以保护上游 Prefix Prompt Cache），并保留 `agent`／`session`／`turn`／`toolcall` 精确 ID 目标。`wait` 支持 `members` 列表（以及 `targets` 与 `mode:all`），`control` 的 `cancel_turn`/`cancel_session`/`close_session` 同时支持 `{member}` 与 `{agent_id,session_id}`。启动新委派时可用的顶层参数 `allow_delegation` 见下文。
+省略 resource 的 create 必须携带有效首条 text 与当前会话协作域活跃期唯一的短句柄 `member`（`^[A-Za-z0-9][A-Za-z0-9._-]{0,59}$`），不把缺少任务的简写解释为空对象创建；可通过 `agent` 模板选择器（文件 `key` 或 20 位 `AgentId`）指定目标 Agent。`member` 同时写入 `DelegationAssociation.name` 与子会话标题；不同主会话的协作域完全隔离，允许使用相同的 `member`，同一主会话内前序 `member` 结算后也可复用。`send` 与 `inspect` 均对称支持协作域目标 `kind=parent`（向上单发/单查）、`kind=member`（按 `member` 单发/单查与同伴互发/互查）；`send` 另有 `kind=children`（父方对活跃直属子成员群发广播）与显式 `session` 目标；`inspect` 的协作域群查统一使用 `kind=team`（按需查询完整实时协作域花名册、成员运行态与待处理队列，而 `[System 4]` 保持 Turn 内静态不变以保护上游 Prefix Prompt Cache），并保留 `agent`／`session`／`turn`／`toolcall` 精确 ID 目标。`wait` 仅接受可选的 `timeout_ms` 与 `members` 列表，`control` 的 `cancel_turn`/`cancel_session`/`close_session` 同时支持 `{member}` 与 `{agent_id,session_id}`。启动新委派时可用的顶层参数 `allow_delegation` 见下文。
 
 settings 是创建时的配置输入；changes 是更新时的明确字段赋值，两者复用相同业务字段的值类型。配置字段包括 role、model、reasoning、web_search、tools、workspace、execution：role 复用完整 Role，model 等复用当前资源引用与参数类型，web_search 可取 `live`/`cached`/`off`（委派省略时若目标模型所属提供商协议支持托管联网则继承调用方配置，否则自动省略继承项），execution 仅开放现有执行和压缩配置中允许修改的字段（含 approval、model_timeout_ms、tool_timeout_ms、model_retry_base_delay_ms、compaction），不接受任意内部配置。Agent 分支将 role 放入 AgentConfig.role，其余配置放入 session_defaults；Session 分支映射为本 Session 的创建覆盖或有效配置更新。name／title 是元数据，分别由所属对象处理。
 
@@ -1232,7 +1232,7 @@ settings 是创建时的配置输入；changes 是更新时的明确字段赋值
 | close_session | target:SessionRef | session.close 封闭接收并收尾，不隐式关闭独立后代范围 |
 | close_scope | 不接收 target 或范围编号 | 从可信调用上下文取得调用方实际持有的根范围，按范围规则收尾；仅是成员或没有持有资格时明确失败 |
 
-wait.timeout_ms 指本次工具等待的可选业务期限；省略时默认采用 60000 ms（60 秒），并与已有执行期限取更早者，仍服从取消。它与普通接口默认 30000 ms 的回执等待分开，超时只结束本次等待，不取消子任务。显式传入 `members` 或 `targets` 共用同一套队内成员核对：仅承认本委派范围内活跃或确已结算的成员，不认识、跨团队或无法确认的目标直接报错，不误报已结算；`all_settled`／`child_settled` 只表示目标已结算，不等同于全部成功。wait 仅在当前 Session 有可消费 `next_step`（`steer`）输入时报告 `input_available`（`follow_up` 留给下一 Turn），不消费消息，也不把唤醒等同于某个子方成功。
+wait.timeout_ms 指本次工具等待的可选业务期限；省略时默认采用 300000 ms（5 分钟），并与已有执行期限取更早者，仍服从取消。它与普通接口默认 30000 ms 的回执等待分开，超时只结束本次等待，不取消子任务。显式传入 `members` 时执行队内成员核对：仅承认本委派范围内活跃或确已结算的成员，不认识、跨团队或调用方自身直接报错，不误报已结算；省略 `members` 时，根会话同时监听当前委派域，非根成员仅等待可消费输入。只要当前 Session 有可消费的 `next_step`（`steer`，包括人工或 Agent）输入，wait 立即报告 `input_available`（`follow_up` 留给下一 Turn）；关注的成员中任一原先运行中的成员结算时报告 `child_settled`，全部已结算时报告 `all_settled`（不等同于全部成功），并附带 `children` 状态快照。wait 不消费消息，被唤醒后是立即答复处理还是继续 wait，交由 Agent 自主判断。
 
 创建、投递、配置更新及对象控制复用实际基础接口的回执；inspect 返回对应查询事实，wait 和工具范围控制返回自身事实，不伪装成第 8 章不存在的公共方法回执。返回继续沿标准 ToolResult 编码，ID 与关联按既定结构各出现一次；不增加 stream 动作、wait_mode 或迟到旧 ToolResult。
 
@@ -1784,7 +1784,7 @@ type OutputDelta = {
 | 订阅类别 | 已确认的事件 kind | 主要事实 |
 | --- | --- | --- |
 | state | host.state、session.state、turn.state、toolcall.state | 对应对象的完整适用状态；turn.state 包含 model_retry |
-| output | model.output.delta、toolcall.output.delta | 对应来源和通道的新增输出 |
+| output | model.output.delta、model.web_search、toolcall.started、toolcall.output.delta | 对应来源和通道的新增输出，以及模型托管联网搜索阶段/动作更新与本地工具开始 |
 | completion | model.response.finished、toolcall.finished、turn.finished、session.closed | 各自完成事实及该类型实际结果 |
 | message | message.accepted、message.bound | 接受及绑定事实、实际队列和适用关联 |
 | interaction | interaction.requested、interaction.resolved | 原交互请求及实际结算事实 |
@@ -2248,7 +2248,7 @@ type、code、message 必需；message 供阅读，不用于程序分支。回�
 
 错误域按失败操作的语义归属判断，不按模块目录、途经路由层或日志 scope 判断。单个 Session 保存失败属于 SESSION_HISTORY_WRITE_FAILED；公共存储依赖不可用才属于 HOST_STORAGE_UNAVAILABLE。HOST_ 类型也不自动意味着停止整个 Host。
 
-以下保留当前错误登记表；其他确有不同处理或诊断价值的叶子在工程规格中补齐，已发布的映射不得重新赋予其他含义。
+以下保留核心代表错误登记表；全部已登记叶子码（`1xxx–4xxx`）、`FaultDetails` 结构约束、端侧 `CallError` 映射与新增维护规则见 [docs/error-codes.md](docs/error-codes.md)，已发布的映射不得重新赋予其他含义。
 
 | code | type | 使用范围 |
 | --- | --- | --- |

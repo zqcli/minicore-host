@@ -487,11 +487,11 @@ async fn run_tool_port(
         PortCallOutcome::Returned(Err(ToolError::Cancelled)) => {
             ToolPort::End(ToolBatchStop::Cancelled)
         }
-        PortCallOutcome::Returned(Err(error @ (ToolError::Internal | ToolError::Panicked))) => {
+        PortCallOutcome::Returned(Err(error @ (ToolError::Internal(_) | ToolError::Panicked))) => {
             ToolPort::End(internal_failure(error.to_string()))
         }
         PortCallOutcome::Returned(Err(
-            error @ (ToolError::Failed | ToolError::TimedOut | ToolError::InvalidInvocation),
+            error @ (ToolError::Failed(_) | ToolError::TimedOut | ToolError::InvalidInvocation(_)),
         )) => ToolPort::Failed(format!("tool failed: {error}")),
         PortCallOutcome::DeadlineExceeded(DeadlineSource::Port) => ToolPort::Failed(format!(
             "tool failed: no result within the {}s tool timeout",

@@ -484,6 +484,42 @@ fn estimate_message(message: &ModelMessage) -> Result<u64, CompactionError> {
                             0
                         }
                     }
+                    AssistantPart::WebSearch(call) => {
+                        use minicore_host_runtime::model::WebSearchAction;
+                        let mut tokens = estimate_text_tokens(call.id());
+                        if let Some(action) = call.action() {
+                            match action {
+                                WebSearchAction::Search {
+                                    query,
+                                    queries,
+                                    sources,
+                                } => {
+                                    if let Some(query) = query {
+                                        tokens = tokens.saturating_add(estimate_text_tokens(query));
+                                    }
+                                    for query in queries {
+                                        tokens = tokens.saturating_add(estimate_text_tokens(query));
+                                    }
+                                    for source in sources {
+                                        tokens = tokens
+                                            .saturating_add(estimate_text_tokens(source.url()));
+                                    }
+                                }
+                                WebSearchAction::OpenPage { url } => {
+                                    if let Some(url) = url {
+                                        tokens = tokens.saturating_add(estimate_text_tokens(url));
+                                    }
+                                }
+                                WebSearchAction::FindInPage { pattern, url } => {
+                                    tokens = tokens.saturating_add(estimate_text_tokens(pattern));
+                                    if let Some(url) = url {
+                                        tokens = tokens.saturating_add(estimate_text_tokens(url));
+                                    }
+                                }
+                            }
+                        }
+                        tokens
+                    }
                 };
                 sum = sum.saturating_add(part_tokens);
             }

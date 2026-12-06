@@ -320,6 +320,7 @@ impl SessionController {
         }
     }
     pub(super) fn preparation_failed(&self, fault: Fault) {
+        let fault = fault.ensure_diagnostic_id();
         let mut state = self.state.lock().expect("Session mutex poisoned");
         let schedule = diagnostics::Schedule::capture(&state);
         let previous = state.lifecycle;
@@ -546,7 +547,7 @@ impl SessionController {
                                 );
                             }
                         }
-                        ModelCallEvent::RetryWaiting(_) => {}
+                        ModelCallEvent::RetryWaiting(_) | ModelCallEvent::WebSearchUpdate(_) => {}
                     }
                     self.observe_model_call(turn_id, request_index, event)
                 })
@@ -667,7 +668,12 @@ impl SessionController {
                     let mut state = self.state.lock().expect("Session mutex poisoned");
                     if self.stop_turn_locked(&mut state, turn_id, options.deadline) {
                         (false, Vec::new())
-                    } else if self.schedulable(&state) && state.has_any_next_step() {
+                    } else if self.schedulable(&state) && state.user_inputs.has_next_step() {
+                        // Only human user steering continues a Turn that has already
+                        // produced a terminal Stop answer. Queued agent/child steers
+                        // remain in `agent_inputs.next_step` so this Turn completes
+                        // with its final answer intact and the driver starts the next
+                        // Turn immediately.
                         let batch = take_batch(&mut state, false, turn_id);
                         let records = self.accept_bound_inputs(&mut state, batch);
                         self.publish(&mut state);
@@ -986,6 +992,16 @@ impl SessionController {
     }
 }
 
+fn has_upstream_rejection(
+    upstream: Option<&minicore_host_runtime::model::ModelUpstreamDetails>,
+) -> bool {
+    upstream.is_some_and(|source| {
+        source.http_status.is_some_and(|status| status >= 400)
+            || source.provider_type.is_some()
+            || source.provider_code.is_some()
+    })
+}
+
 pub(super) fn runtime_model_fault(error: &minicore_host_runtime::model::ModelError) -> Fault {
     use minicore_host_runtime::model::ModelErrorKind;
     let kind = match error.kind() {
@@ -1001,7 +1017,7 @@ pub(super) fn runtime_model_fault(error: &minicore_host_runtime::model::ModelErr
         }
         ModelErrorKind::InvalidRequest if error.upstream().is_none() => {
             return Fault::new(
-                FaultKind::TurnInternalUnexpected,
+                FaultKind::TurnModelRequestFailed,
                 error.diagnostic().message().as_str(),
             );
         }
@@ -1010,7 +1026,7 @@ pub(super) fn runtime_model_fault(error: &minicore_host_runtime::model::ModelErr
         | ModelErrorKind::TransportUnavailable
         | ModelErrorKind::Cancelled => FaultKind::TurnModelRequestFailed,
         ModelErrorKind::Timeout | ModelErrorKind::RequestOutcomeUnknown => {
-            if error.upstream().is_some() {
+            if has_upstream_rejection(error.upstream()) {
                 FaultKind::TurnModelUpstreamUnclassified
             } else {
                 FaultKind::TurnModelRequestFailed

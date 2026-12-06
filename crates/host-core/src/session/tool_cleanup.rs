@@ -68,8 +68,9 @@ impl SessionController {
                     ))
                 });
             match result {
-                Ok(faults) => issues.extend(faults),
+                Ok(faults) => issues.extend(faults.into_iter().map(Fault::ensure_diagnostic_id)),
                 Err(fault) => {
+                    let fault = fault.ensure_diagnostic_id();
                     unconfirmed.get_or_insert_with(|| fault.clone());
                     issues.push(fault);
                 }

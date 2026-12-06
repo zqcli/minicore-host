@@ -317,21 +317,23 @@ impl SessionController {
             }
             _ => {}
         }
-        let result = result.and_then(|persistence| {
-            if persistence
-                == match self.backend.mode() {
-                    StorageMode::Persistent => PersistenceState::Persisted,
-                    StorageMode::Memory => PersistenceState::NotApplicable,
+        let result = result
+            .and_then(|persistence| {
+                if persistence
+                    == match self.backend.mode() {
+                        StorageMode::Persistent => PersistenceState::Persisted,
+                        StorageMode::Memory => PersistenceState::NotApplicable,
+                    }
+                {
+                    Ok(persistence)
+                } else {
+                    Err(Fault::new(
+                        FaultKind::SessionHistoryWriteFailed,
+                        "history backend did not confirm the required save",
+                    ))
                 }
-            {
-                Ok(persistence)
-            } else {
-                Err(Fault::new(
-                    FaultKind::SessionHistoryWriteFailed,
-                    "history backend did not confirm the required save",
-                ))
-            }
-        });
+            })
+            .map_err(Fault::ensure_diagnostic_id);
         let previous = diagnostics::Schedule::capture(&state);
         match &result {
             Ok(_) => {

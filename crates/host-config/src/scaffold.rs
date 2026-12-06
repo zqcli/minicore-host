@@ -70,7 +70,7 @@ pub fn create_config_directory(
                 api: ProviderApi::ChatCompletions,
                 api_key: "$MINICORE_MODEL_KEY".into(),
                 stream: None,
-                request_timeout_ms: Some(120_000),
+                request_timeout_ms: None,
                 network: None,
                 headers: None,
             },

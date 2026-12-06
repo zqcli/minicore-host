@@ -8,6 +8,7 @@ mod request;
 mod response;
 mod retry;
 mod usage;
+mod web_search;
 
 pub use error::{
     DeliveryState, ModelError, ModelErrorKind, ModelUpstreamDetails, ModelValueError, RetryHint,
@@ -24,6 +25,7 @@ pub use response::{
 };
 pub use retry::ModelRetryProgress;
 pub use usage::{ModelCredentialSource, ModelTiming, ModelUsageSource, Usage};
+pub use web_search::{WebSearchAction, WebSearchCall, WebSearchPhase, WebSearchSource};
 
 pub(crate) use driver::{MAX_MODEL_CALL_TIMEOUT, MAX_MODEL_RETRY_DELAY};
 pub use driver::{

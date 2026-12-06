@@ -15,7 +15,7 @@ use minicore_host_runtime::{
         ModelStartFuture, ModelStream, ReasoningPreference,
     },
     prompt::DefaultPromptProvider,
-    tools::{ToolContext, ToolError, ToolInvocation},
+    tools::{ToolContext, ToolInvocation},
 };
 use minicore_host_tools::*;
 use minicore_host_workspace::{FileSnapshot, Workspace};
@@ -266,7 +266,8 @@ impl ResourceResolver for Resources {
                     )
                     .await
                     .unwrap_err();
-                assert_eq!(error, ToolError::Internal);
+                assert!(error.is_internal());
+                assert!(error.detail().is_some());
                 return Err(Fault::new(
                     FaultKind::SessionResourceMissing,
                     "explicit rejected registry fixture",

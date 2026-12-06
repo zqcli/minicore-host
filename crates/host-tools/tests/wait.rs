@@ -18,7 +18,7 @@ fn created_session(created: &Value) -> SessionRef {
 }
 
 #[tokio::test]
-async fn delegated_wait_rejects_self_but_preserves_unscoped_any() {
+async fn delegated_wait_rejects_self_and_preserves_unscoped_wait() {
     let root = FixtureTurn::new();
     let scopes = ScopeManager::new();
     let root_tool = AgentTool::new(root.port(), Arc::clone(&scopes));
@@ -32,35 +32,24 @@ async fn delegated_wait_rejects_self_but_preserves_unscoped_any() {
 
     // Validation must happen before even an already-pending steer can wake wait.
     root.state.ready.store(true, Ordering::Release);
-    let unscoped = invoke(
+    let rejected = invoke(
         &lead_tool,
-        json!({"action":"wait","mode":"all","timeout_ms":0}),
+        json!({"action":"wait","members":["lead"],"timeout_ms":0}),
     )
     .await;
     assert_eq!(
-        unscoped["error"]["message"],
-        "delegated members must specify members or targets for wait(mode:all)"
+        rejected["error"]["message"],
+        "wait targets must not include the calling session"
     );
-    for mode in ["any", "all"] {
-        for selector in [json!({"members":["lead"]}), json!({"targets":[lead]})] {
-            let mut args = json!({"action":"wait","mode":mode,"timeout_ms":0});
-            args.as_object_mut()
-                .unwrap()
-                .extend(selector.as_object().unwrap().clone());
-            let rejected = invoke(&lead_tool, args).await;
-            assert_eq!(
-                rejected["error"]["message"],
-                "wait targets must not include the calling session"
-            );
-        }
-    }
-    let any = invoke(&lead_tool, json!({"action":"wait"})).await;
-    assert_eq!(any, json!({"status":"input_available"}));
+
+    // Delegated member calling bare wait waits for input cleanly.
+    let woke = invoke(&lead_tool, json!({"action":"wait"})).await;
+    assert_eq!(woke, json!({"status":"input_available"}));
     assert!(root.state.ready.load(Ordering::Acquire));
 }
 
 #[tokio::test]
-async fn lead_waits_for_named_peers_without_waiting_for_itself() {
+async fn lead_waits_for_named_peers_and_root_waits_for_scope() {
     let root = FixtureTurn::new();
     let scopes = ScopeManager::new();
     let root_tool = AgentTool::new(root.port(), Arc::clone(&scopes));
@@ -75,50 +64,73 @@ async fn lead_waits_for_named_peers_without_waiting_for_itself() {
         ));
     }
     let lead_tool = AgentTool::new(root.for_session(sessions[0].clone()).port(), scopes);
-    let wait = invoke(
+
+    // First wait on two running peers wakes on worker-1 with child_settled.
+    let wait1 = invoke(
         &lead_tool,
-        json!({"action":"wait","mode":"all","members":["worker-1","worker-2"]}),
+        json!({"action":"wait","members":["worker-1","worker-2"]}),
     );
-    tokio::pin!(wait);
-    assert!(futures_util::poll!(&mut wait).is_pending());
-    for (index, worker) in sessions[1..].iter().enumerate() {
-        let relation = root
-            .state
-            .relations
-            .lock()
-            .unwrap()
-            .get(worker)
-            .cloned()
-            .unwrap();
-        relation
-            .sink
-            .handoff(completion(&relation.registration, TurnOutcome::Completed))
-            .unwrap();
-        released(&root.state, index + 1).await;
-        if index == 0 {
-            assert!(futures_util::poll!(&mut wait).is_pending());
-        }
-    }
-    let settled = tokio::time::timeout(Duration::from_secs(1), wait)
+    tokio::pin!(wait1);
+    assert!(futures_util::poll!(&mut wait1).is_pending());
+    let rel1 = root
+        .state
+        .relations
+        .lock()
+        .unwrap()
+        .get(&sessions[1])
+        .cloned()
+        .unwrap();
+    rel1.sink
+        .handoff(completion(&rel1.registration, TurnOutcome::Completed))
+        .unwrap();
+    released(&root.state, 1).await;
+    let first = tokio::time::timeout(Duration::from_secs(1), wait1)
+        .await
+        .unwrap();
+    assert_eq!(first["status"], "child_settled");
+    assert_eq!(first["children"]["running_count"], 2);
+    assert_eq!(first["children"]["idle_count"], 1);
+
+    // Waiting on the same list again does NOT spin-loop on already-settled worker-1,
+    // and resolves with all_settled once worker-2 finishes.
+    let wait2 = invoke(
+        &lead_tool,
+        json!({"action":"wait","members":["worker-1","worker-2"]}),
+    );
+    tokio::pin!(wait2);
+    assert!(futures_util::poll!(&mut wait2).is_pending());
+    let rel2 = root
+        .state
+        .relations
+        .lock()
+        .unwrap()
+        .get(&sessions[2])
+        .cloned()
+        .unwrap();
+    rel2.sink
+        .handoff(completion(&rel2.registration, TurnOutcome::Completed))
+        .unwrap();
+    released(&root.state, 2).await;
+    let settled = tokio::time::timeout(Duration::from_secs(1), wait2)
         .await
         .unwrap();
     assert_eq!(settled["status"], "all_settled");
     assert_eq!(settled["children"]["running_count"], 1);
     assert_eq!(settled["children"]["idle_count"], 2);
 
-    // Explicit SessionRefs use the same wait path, including already-settled peers.
-    let settled_targets = invoke(
+    // Calling wait again after both peers settled returns all_settled immediately.
+    let already_settled = invoke(
         &lead_tool,
-        json!({"action":"wait","mode":"all","targets":sessions[1..]}),
+        json!({"action":"wait","members":["worker-1","worker-2"]}),
     )
     .await;
-    assert_eq!(settled_targets["status"], "all_settled");
+    assert_eq!(already_settled["status"], "all_settled");
 
-    // Root's unscoped all still waits for Lead as well as the workers.
-    let root_wait = invoke(&root_tool, json!({"action":"wait","mode":"all"}));
+    // Root's bare wait watches the remaining active lead and settles with all_settled.
+    let root_wait = invoke(&root_tool, json!({"action":"wait"}));
     tokio::pin!(root_wait);
     assert!(futures_util::poll!(&mut root_wait).is_pending());
-    let relation = root
+    let rel0 = root
         .state
         .relations
         .lock()
@@ -126,9 +138,8 @@ async fn lead_waits_for_named_peers_without_waiting_for_itself() {
         .get(&sessions[0])
         .cloned()
         .unwrap();
-    relation
-        .sink
-        .handoff(completion(&relation.registration, TurnOutcome::Completed))
+    rel0.sink
+        .handoff(completion(&rel0.registration, TurnOutcome::Completed))
         .unwrap();
     released(&root.state, 3).await;
     let settled = tokio::time::timeout(Duration::from_secs(1), root_wait)
@@ -140,27 +151,21 @@ async fn lead_waits_for_named_peers_without_waiting_for_itself() {
 }
 
 #[tokio::test]
-async fn explicit_wait_targets_require_known_scope_membership_and_report_failed_outcomes() {
+async fn explicit_wait_members_require_known_scope_membership_and_report_failed_outcomes() {
     let scopes = ScopeManager::new();
     let root_a = FixtureTurn::new();
     let root_a_tool = AgentTool::new(root_a.port(), Arc::clone(&scopes));
-    let bogus = SessionRef {
-        agent_id: AgentId::new().unwrap(),
-        session_id: SessionId::new().unwrap(),
-    };
 
-    // 1. Without any delegation scope, explicit targets must fail instead of returning all_settled.
-    for mode in ["any", "all"] {
-        let rejected = invoke(
-            &root_a_tool,
-            json!({"action":"wait","mode":mode,"targets":[bogus],"timeout_ms":0}),
-        )
-        .await;
-        assert_eq!(
-            rejected["error"]["message"],
-            "no delegation scope exists for this session"
-        );
-    }
+    // 1. Without any delegation scope, explicit members must fail instead of returning all_settled.
+    let rejected = invoke(
+        &root_a_tool,
+        json!({"action":"wait","members":["ghost"],"timeout_ms":0}),
+    )
+    .await;
+    assert_eq!(
+        rejected["error"]["message"],
+        "no delegation scope exists for this session"
+    );
 
     // 2. Establish two independent teams under the same ScopeManager.
     let worker_a = created_session(
@@ -172,38 +177,28 @@ async fn explicit_wait_targets_require_known_scope_membership_and_report_failed_
     );
     let root_b = root_a.for_session(session());
     let root_b_tool = AgentTool::new(root_b.port(), Arc::clone(&scopes));
-    let worker_b = created_session(
+    let _worker_b = created_session(
         &invoke(
             &root_b_tool,
             json!({"action":"create","member":"beta","text":"work b"}),
         )
         .await,
     );
-    let alpha_tool = AgentTool::new(
-        root_a.for_session(worker_a.clone()).port(),
-        Arc::clone(&scopes),
-    );
 
-    // Typo ID, foreign-team member ID, and scope root ID must all be rejected.
-    for (label, tool, bad_target) in [
-        ("unknown id", &root_a_tool, &bogus),
-        ("foreign team id", &root_a_tool, &worker_b),
-        ("root session id", &alpha_tool, &root_a.source.session),
-    ] {
-        for mode in ["any", "all"] {
-            let rejected = invoke(
-                tool,
-                json!({"action":"wait","mode":mode,"targets":[bad_target],"timeout_ms":0}),
-            )
-            .await;
-            let message = rejected["error"]["message"]
-                .as_str()
-                .unwrap_or_else(|| panic!("{label} ({mode}) must fail, got {rejected}"));
-            assert!(
-                message.contains("does not exist in this delegation scope"),
-                "{label} ({mode}): unexpected error {message}"
-            );
-        }
+    // Unknown member and foreign-team member must both be rejected.
+    for (label, bad_member) in [("unknown member", "ghost"), ("foreign team member", "beta")] {
+        let rejected = invoke(
+            &root_a_tool,
+            json!({"action":"wait","members":[bad_member],"timeout_ms":0}),
+        )
+        .await;
+        let message = rejected["error"]["message"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{label} must fail, got {rejected}"));
+        assert!(
+            message.contains("does not exist in this delegation scope"),
+            "{label}: unexpected error {message}"
+        );
     }
 
     // 3. Settling with Failed still reports all_settled, while children carries last_outcome=failed.
@@ -221,19 +216,17 @@ async fn explicit_wait_targets_require_known_scope_membership_and_report_failed_
         .unwrap();
     released(&root_a.state, 1).await;
 
-    for selector in [json!({"members":["alpha"]}), json!({"targets":[worker_a]})] {
-        let mut args = json!({"action":"wait","mode":"all","timeout_ms":0});
-        args.as_object_mut()
-            .unwrap()
-            .extend(selector.as_object().unwrap().clone());
-        let settled = invoke(&root_a_tool, args).await;
-        assert_eq!(settled["status"], "all_settled");
-        let member = settled["children"]["members"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|entry| entry["member"] == "alpha")
-            .unwrap();
-        assert_eq!(member["last_outcome"], "failed");
-    }
+    let settled = invoke(
+        &root_a_tool,
+        json!({"action":"wait","members":["alpha"],"timeout_ms":0}),
+    )
+    .await;
+    assert_eq!(settled["status"], "all_settled");
+    let member = settled["children"]["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["member"] == "alpha")
+        .unwrap();
+    assert_eq!(member["last_outcome"], "failed");
 }

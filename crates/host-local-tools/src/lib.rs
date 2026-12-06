@@ -93,7 +93,9 @@ impl Tool for LocalTool {
             } = invocation;
             let prepared = (|| {
                 if &tool_name != self.spec.name() {
-                    return Err(Err(ToolError::InvalidInvocation));
+                    return Err(Err(ToolError::invalid_invocation(
+                        "tool invocation name does not match bound tool",
+                    )));
                 }
                 check(&context).map_err(Err)?;
                 Action::parse(self.spec.name().as_str(), arguments).map_err(|message| {
@@ -108,7 +110,7 @@ impl Tool for LocalTool {
                     self.binding
                         .sink
                         .complete(&id, true)
-                        .map_err(|_| ToolError::Internal)?;
+                        .map_err(|_| ToolError::internal("failed to record tool completion"))?;
                     return result;
                 }
             };
@@ -138,7 +140,7 @@ impl Tool for LocalTool {
                     .complete(&completed_id, outcome.cleanup_confirmed)
                     .is_err()
                 {
-                    outcome.result = Err(ToolError::Internal);
+                    outcome.result = Err(ToolError::internal("failed to record tool completion"));
                 }
                 outcome
             });
@@ -148,11 +150,13 @@ impl Tool for LocalTool {
                     self.binding
                         .sink
                         .complete(&rejected_id, true)
-                        .map_err(|_| ToolError::Internal)?;
+                        .map_err(|_| ToolError::internal("failed to record tool completion"))?;
                     return Err(error);
                 }
             };
-            completion.await.map_err(|_| ToolError::Internal)?
+            completion
+                .await
+                .map_err(|_| ToolError::internal("local tool worker dropped without result"))?
         })
     }
 }
@@ -219,9 +223,10 @@ fn check(context: &ToolContext) -> Result<(), ToolError> {
 }
 
 fn completed(value: impl serde::Serialize) -> Result<ToolExecutionOutcome, ToolError> {
-    let text = serde_json::to_string(&value).map_err(|_| ToolError::Internal)?;
+    let text = serde_json::to_string(&value)
+        .map_err(|_| ToolError::internal("failed to serialize tool result"))?;
     Ok(ToolExecutionOutcome::Completed(
-        ToolOutput::new(text).map_err(|_| ToolError::Internal)?,
+        ToolOutput::new(text).map_err(|_| ToolError::internal("tool output failed validation"))?,
     ))
 }
 
@@ -236,8 +241,9 @@ fn rejected(code: &str, message: impl AsRef<str>) -> Result<ToolExecutionOutcome
 }
 
 fn failed(value: impl serde::Serialize) -> Result<ToolExecutionOutcome, ToolError> {
-    let text = serde_json::to_string(&value).map_err(|_| ToolError::Internal)?;
+    let text = serde_json::to_string(&value)
+        .map_err(|_| ToolError::internal("failed to serialize failed tool result"))?;
     Ok(ToolExecutionOutcome::Failed(
-        ToolOutput::new(text).map_err(|_| ToolError::Internal)?,
+        ToolOutput::new(text).map_err(|_| ToolError::internal("tool output failed validation"))?,
     ))
 }

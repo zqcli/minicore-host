@@ -93,14 +93,14 @@ impl Tool for BoundLocalTool {
         Box::pin(async move {
             self.capability
                 .check_active()
-                .map_err(|_| ToolError::Internal)?;
+                .map_err(|_| ToolError::internal("turn capability is no longer active"))?;
             let output = ToolOutputSink::current()
-                .ok_or(ToolError::Internal)?
+                .ok_or_else(|| ToolError::internal("missing active tool output sink"))?
                 .retain_owned()
-                .map_err(|_| ToolError::Internal)?;
+                .map_err(|_| ToolError::internal("failed to retain tool output sink"))?;
             self.sink
                 .begin(&invocation, output)
-                .map_err(|_| ToolError::Internal)?;
+                .map_err(|_| ToolError::internal("failed to register tool invocation"))?;
             self.tool.execute(invocation, context).await
         })
     }
@@ -111,25 +111,33 @@ impl TurnToolCleanup for LocalCleanup {
         Box::pin(async move {
             let completions = self.0.finish().await;
             if let Some(completion) = completions.iter().find(|result| !result.cleanup_confirmed) {
-                return Err(Fault::new(
-                    FaultKind::TurnInternalUnexpected,
-                    format!(
+                let message = match completion.error.as_ref().and_then(ToolError::detail) {
+                    Some(detail) => format!(
+                        "tool call {} did not confirm actual worker cleanup: {detail}",
+                        completion.tool_call_id
+                    ),
+                    None => format!(
                         "tool call {} did not confirm actual worker cleanup",
                         completion.tool_call_id
                     ),
-                ));
+                };
+                return Err(Fault::new(FaultKind::TurnInternalUnexpected, message));
             }
             Ok(completions
                 .iter()
-                .filter(|result| result.error == Some(ToolError::Internal))
+                .filter(|result| result.error.as_ref().is_some_and(ToolError::is_internal))
                 .map(|result| {
-                    Fault::new(
-                        FaultKind::TurnInternalUnexpected,
-                        format!(
+                    let message = match result.error.as_ref().and_then(ToolError::detail) {
+                        Some(detail) => format!(
+                            "tool call {} returned an internal fault after actual cleanup: {detail}",
+                            result.tool_call_id
+                        ),
+                        None => format!(
                             "tool call {} returned an internal fault after actual cleanup",
                             result.tool_call_id
                         ),
-                    )
+                    };
+                    Fault::new(FaultKind::TurnInternalUnexpected, message)
                 })
                 .collect())
         })

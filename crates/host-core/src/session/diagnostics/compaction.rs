@@ -21,6 +21,11 @@ const ATTRIBUTES: &[&str] = &[
     "before_tokens",
     "after_tokens",
     "duration_ms",
+    "upstream_status",
+    "upstream_request_id",
+    "provider_type",
+    "provider_code",
+    "retry_after_ms",
 ];
 
 pub(in crate::session) fn compaction_context(
@@ -116,7 +121,7 @@ fn data(
                     Some(change)
                 }
                 CompactionOutcome::Failed { fault } => {
-                    data = data.fault(fault);
+                    data = attach_fault_metadata(data, fault);
                     None
                 }
                 _ => None,

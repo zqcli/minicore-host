@@ -53,10 +53,12 @@ root exports, validation, or the direct owners of business state.
   and acceptance facts only for a succeeded message step. Progress queries may
   contain pending/running; `validate_call_return()` rejects them in ordinary
   creation-call returns.
-- Fault type/code pairs and explicit classification are registered centrally.
-  Details are typed and limited to relevant branches. Retry hints are not retry
-  permission. `CallError` preserves client-side timeout/connection/protocol
-  provenance rather than manufacturing server facts.
+- Fault type/code pairs and explicit classification are registered centrally in
+  `src/fault.rs` and cataloged in [docs/error-codes.md](../../docs/error-codes.md)
+  (kept in sync by `tests/unknown_faults.rs`). Details are typed and limited to
+  relevant branches. Retry hints are not retry permission. `CallError` preserves
+  client-side timeout/connection/protocol provenance rather than manufacturing
+  server facts.
 - `UpstreamDetails` preserves safe provider type/code, HTTP status and request ID
   on registered model, interrupted-stream and compaction failure branches.
   The safe readable reason stays in `Fault.message`, including concise source

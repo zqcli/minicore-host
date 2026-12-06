@@ -120,8 +120,8 @@ struct Definition<'a> {
     strict: bool,
 }
 
-fn invalid() -> ModelError {
-    error::local(ModelErrorKind::InvalidRequest)
+fn invalid(reason: &'static str) -> ModelError {
+    error::local_with_message(ModelErrorKind::InvalidRequest, reason)
 }
 
 pub(super) fn encode(
@@ -131,10 +131,13 @@ pub(super) fn encode(
     websocket: bool,
     web_search: Option<bool>,
 ) -> Result<Vec<u8>, ModelError> {
-    if !descriptor.supports_reasoning(request.reasoning())
-        || (!descriptor.supports_tools && !request.tools().is_empty())
-    {
-        return Err(invalid());
+    if !descriptor.supports_reasoning(request.reasoning()) {
+        return Err(invalid(
+            "model does not support the requested reasoning preference",
+        ));
+    }
+    if !descriptor.supports_tools && !request.tools().is_empty() {
+        return Err(invalid("model does not support tool calls"));
     }
     let mut input = Vec::new();
     for message in request.messages() {
@@ -168,10 +171,12 @@ pub(super) fn encode(
             } => {
                 if let Some(provider_replay) = provider_replay {
                     if provider_replay.format() != replay::FORMAT {
-                        return Err(invalid());
+                        return Err(invalid(
+                            "incompatible provider replay format for Responses API",
+                        ));
                     }
-                    let replay =
-                        Replay::deserialize(provider_replay.payload()).map_err(|_| invalid())?;
+                    let replay = Replay::deserialize(provider_replay.payload())
+                        .map_err(|_| invalid("corrupted Responses provider replay metadata"))?;
                     input.extend(project(model, parts, replay)?);
                     continue;
                 }
@@ -193,7 +198,13 @@ pub(super) fn encode(
                         }
                         // Native reasoning requires its actual item identity. Never
                         // discard it or manufacture a reasoning ID from display text.
-                        AssistantPart::Reasoning(_) => return Err(invalid()),
+                        AssistantPart::Reasoning(_) => {
+                            return Err(invalid(
+                                "Responses API cannot replay reasoning without native replay metadata",
+                            ));
+                        }
+                        // Provider-hosted web search items replay natively via `provider_replay`.
+                        AssistantPart::WebSearch(_) => {}
                     }
                 }
             }
@@ -248,7 +259,7 @@ pub(super) fn encode(
         reasoning: (effort.is_some() || summary.is_some()).then_some(Reasoning { effort, summary }),
         tools,
     };
-    serde_json::to_vec(&body).map_err(|_| invalid())
+    serde_json::to_vec(&body).map_err(|_| invalid("failed to serialize Responses API request"))
 }
 
 fn call_input(call: &ToolCall, id: Option<String>) -> Result<Call<'_>, ModelError> {
@@ -258,7 +269,8 @@ fn call_input(call: &ToolCall, id: Option<String>) -> Result<Call<'_>, ModelErro
         id,
         call_id: call.tool_call_id().as_str(),
         name: call.name().as_str(),
-        arguments: serde_json::to_string(call.arguments()).map_err(|_| invalid())?,
+        arguments: serde_json::to_string(call.arguments())
+            .map_err(|_| invalid("failed to serialize tool call arguments"))?,
     })
 }
 
@@ -275,22 +287,28 @@ impl<'a> CanonicalText<'a> {
         }
     }
     fn push(&mut self, text: &'a str) -> Result<(), ModelError> {
-        self.fingerprint.push(text).map_err(|_| invalid())?;
+        self.fingerprint
+            .push(text)
+            .map_err(|_| invalid("Responses replay text exceeded length bounds"))?;
         self.parts.push(text);
         Ok(())
     }
     fn slice(&self, range: TextRange) -> Result<Cow<'a, str>, ModelError> {
         if range.start >= range.end || range.end > self.fingerprint.bytes {
-            return Err(invalid());
+            return Err(invalid("Responses replay text range out of bounds"));
         }
         let mut offset: usize = 0;
         let mut result = Cow::Borrowed("");
         for text in &self.parts {
-            let end = offset.checked_add(text.len()).ok_or_else(invalid)?;
+            let end = offset
+                .checked_add(text.len())
+                .ok_or_else(|| invalid("Responses replay text offset overflow"))?;
             if range.start < end && range.end > offset {
                 let start = range.start.saturating_sub(offset);
                 let finish = range.end.min(end) - offset;
-                let value = text.get(start..finish).ok_or_else(invalid)?;
+                let value = text
+                    .get(start..finish)
+                    .ok_or_else(|| invalid("Responses replay text range not on UTF-8 boundary"))?;
                 if result.is_empty() {
                     result = Cow::Borrowed(value);
                 } else {
@@ -318,7 +336,9 @@ fn project<'a>(
         || replay.incomplete_tool_header.is_some()
         || replay.items.is_empty()
     {
-        return Err(invalid());
+        return Err(invalid(
+            "Responses replay metadata is incomplete or invalid",
+        ));
     }
     let mut text = CanonicalText::new();
     let mut reasoning = CanonicalText::new();
@@ -331,19 +351,23 @@ fn project<'a>(
                     || value.encrypted().is_some()
                     || value.signature().is_some()
                 {
-                    return Err(invalid());
+                    return Err(invalid(
+                        "Responses replay reasoning part has unexpected auxiliary fields",
+                    ));
                 }
                 if let Some(value) = value.text() {
                     reasoning.push(value)?;
                 }
             }
             AssistantPart::ToolCall(call) => calls.push(call),
+            // Hosted web search items replay via `ReplayItem::WebSearch`.
+            AssistantPart::WebSearch(_) => {}
         }
     }
     if text.fingerprint.checksum() != replay.text
         || reasoning.fingerprint.checksum() != replay.reasoning
     {
-        return Err(invalid());
+        return Err(invalid("Responses replay checksum does not match history"));
     }
     let mut ids = BTreeSet::new();
     let mut used_ranges = Vec::new();
@@ -357,7 +381,7 @@ fn project<'a>(
                     || !wire::valid_phase(phase.as_deref())
                     || content.is_empty()
                 {
-                    return Err(invalid());
+                    return Err(invalid("Responses replay message item is invalid"));
                 }
                 let mut projected = Vec::new();
                 for part in content {
@@ -377,7 +401,7 @@ fn project<'a>(
                             annotations: [],
                         },
                         "refusal" => Content::Refusal { refusal: value },
-                        _ => return Err(invalid()),
+                        _ => return Err(invalid("Responses replay content part kind is invalid")),
                     });
                 }
                 input.push(Input::Message(Message {
@@ -391,26 +415,30 @@ fn project<'a>(
             }
             ReplayItem::FunctionCall { id, call_id, name } => {
                 if !wire::valid_id(&id) || !ids.insert(id.clone()) {
-                    return Err(invalid());
+                    return Err(invalid("Responses replay function_call id is invalid"));
                 }
-                let call = calls.get(call_index).ok_or_else(invalid)?;
+                let call = calls
+                    .get(call_index)
+                    .ok_or_else(|| invalid("Responses replay function_call count mismatch"))?;
                 if call.tool_call_id().as_str() != call_id || call.name().as_str() != name {
-                    return Err(invalid());
+                    return Err(invalid("Responses replay function_call metadata mismatch"));
                 }
                 input.push(Input::Call(call_input(call, Some(id))?));
                 call_index += 1;
             }
             ReplayItem::WebSearch { item } => {
-                wire::validate_web_search(&item).map_err(|_| invalid())?;
+                wire::validate_web_search(&item)
+                    .map_err(|_| invalid("Responses replay web_search item is invalid"))?;
                 if !ids.insert(item.id.clone()) {
-                    return Err(invalid());
+                    return Err(invalid("Responses replay contains duplicate item id"));
                 }
                 input.push(Input::Native(item));
             }
             ReplayItem::Reasoning { item } => {
-                wire::validate_reasoning(&item).map_err(|_| invalid())?;
+                wire::validate_reasoning(&item)
+                    .map_err(|_| invalid("Responses replay reasoning item is invalid"))?;
                 if !ids.insert(item.id.clone()) {
-                    return Err(invalid());
+                    return Err(invalid("Responses replay contains duplicate item id"));
                 }
                 input.push(Input::Native(item));
             }
@@ -420,12 +448,14 @@ fn project<'a>(
     let mut end = 0;
     for range in used_ranges {
         if range.start != end {
-            return Err(invalid());
+            return Err(invalid("Responses replay text ranges are not contiguous"));
         }
         end = range.end;
     }
     if end != text.fingerprint.bytes || call_index != calls.len() {
-        return Err(invalid());
+        return Err(invalid(
+            "Responses replay does not cover all assistant parts",
+        ));
     }
     // Validate the original native replay against canonical history before
     // dropping model-bound metadata. Model identity is only the configured

@@ -1,7 +1,7 @@
 # AGENTS.md
 
 > - **Purpose**: AI agent entry point and progressive-disclosure navigation map for `minicore-host`.
-> - **Baseline**: `0.15.5` · **Updated**: `2026-12-04`
+> - **Baseline**: `0.15.10` · **Updated**: `2026-12-06`
 > - **Update when**: Workspace crate layout, quality-gate commands, doc routes, or non-negotiable rules change. Current package version lives in `Cargo.toml`.
 
 `minicore-host` is the Rust 2024 multi-agent, multi-session backend workspace
@@ -41,11 +41,13 @@ WSS/stdio transports. Current package version and Rust toolchain live in
 
 | When working on... | Read |
 |---|---|
+| Engineering, protocol, error-design, testing & Git rules (read before non-trivial work) | [docs/rules.md](docs/rules.md) |
 | Quick start, workspace summary & human overview | [README.md](README.md) |
 | Normative execution, ownership or protocol semantics | [SPEC.md](SPEC.md) + relevant `crates/<crate>/README.md` |
+| Error codes (`1xxx–4xxx`), `FaultDetails`, `CallError` & `diagnostic_id` | [docs/error-codes.md](docs/error-codes.md) |
 | Project module overview, ownership tree, lock boundaries & invariants | [docs/architecture.md](docs/architecture.md) ([Module overview](docs/architecture.md#module-overview)) |
 | JSON config directory, `default_model` fallback, tool approval | [docs/guide.md](docs/guide.md) |
-| Dev standards, testing rules, CI gates, packaging & release | [docs/development.md](docs/development.md) |
+| Quality-gate commands, CI setup, platform prerequisites & release packaging | [docs/development.md](docs/development.md) |
 | Planned features, roadmap and verified backend bugs | [docs/requirements.md](docs/requirements.md) |
 | Release history | [CHANGELOG.md](CHANGELOG.md) |
 
@@ -60,16 +62,10 @@ Fix backend defects here; never work around Host faults in a frontend. For
 cross-repo changes, land and verify `minicore-host` first, then pin the pushed
 commit SHA in `minicore-tui/Cargo.toml` (see [docs/development.md](docs/development.md)).
 
-## Non-Negotiable Rules
+## Hard Red Lines (Full Rules: [docs/rules.md](docs/rules.md))
 
-- Keep direct ownership (`Host -> Agent -> SessionController`); never hold owner
-  state locks across I/O or child calls. Accepted work must outlive a caller's wait.
-- Keep `host-runtime` free of Host owner dependencies; always use `--locked` and
-  preserve pinned dependency revisions.
-- No fake success, implicit retries, compatibility shims or secret values in logs,
-  RPC responses, fixtures or examples (use `"$ENV_VAR"` in examples).
-- Develop on `dev` / topic branches; do not commit, push or tag unless explicitly
-  requested. Commit subjects use `type(scope): summary` (English, imperative, no
-  trailing period, no co-author trailers); stage explicit paths and never force-push.
-- Whenever you modify a document, refresh its header `Baseline` and `Updated`
-  date in the same change.
+- Follow [docs/rules.md](docs/rules.md) for all engineering, protocol-benchmarking, error-design, ownership and verification rules.
+- Always use `--locked`; keep `host-runtime` free of Host owner dependencies; never hold owner state locks across I/O or child calls.
+- No fake success, implicit retries, legacy compatibility shims, or real credentials in code, logs, RPC responses, fixtures, or examples (use `"$ENV_VAR"`).
+- Do not commit, push, or tag unless explicitly requested (`type(scope): summary`, stage explicit paths, never force-push).
+- Update [docs/error-codes.md](docs/error-codes.md) in the same change as any `FaultKind` / `FaultDetails` / `CallError` change, and refresh `Baseline` and `Updated` headers on any edited doc.

@@ -84,8 +84,8 @@ async fn metadata_requires_matching_started_response() {
 }
 
 #[tokio::test]
-async fn metadata_requires_increasing_sequence() {
-    for problem in ["missing", "duplicate", "regressed"] {
+async fn metadata_ignores_missing_duplicate_and_regressed_sequence_numbers() {
+    for problem in ["missing", "all_missing", "duplicate", "regressed", "zero"] {
         let mut script = script();
         script.events.insert(script.events.len() - 1, metadata());
         let frames: Vec<_> = script
@@ -93,20 +93,41 @@ async fn metadata_requires_increasing_sequence() {
             .into_iter()
             .enumerate()
             .map(|(index, mut event)| {
-                event["sequence_number"] = json!(index);
-                if event["type"] == "response.metadata" {
-                    match problem {
-                        "missing" => {
-                            event.as_object_mut().unwrap().remove("sequence_number");
+                match problem {
+                    "all_missing" => {
+                        event.as_object_mut().unwrap().remove("sequence_number");
+                    }
+                    "zero" => {
+                        event["sequence_number"] = json!(0);
+                    }
+                    _ => {
+                        event["sequence_number"] = json!(index);
+                        if event["type"] == "response.metadata" {
+                            match problem {
+                                "missing" => {
+                                    event.as_object_mut().unwrap().remove("sequence_number");
+                                }
+                                "duplicate" => event["sequence_number"] = json!(index - 1),
+                                _ => event["sequence_number"] = json!(0),
+                            }
                         }
-                        "duplicate" => event["sequence_number"] = json!(index - 1),
-                        _ => event["sequence_number"] = json!(0),
                     }
                 }
                 format!("data: {event}\n\n")
             })
             .collect();
-        rejected(frames.join(""), ModelErrorKind::InvalidProviderResponse).await;
+        let fixture = Fixture::start(vec![Reply::sse(frames.join(""))]).await;
+        let report = call(provider(&fixture.endpoint).as_ref(), request(true)).await;
+        let response = report.outcome.expect(problem);
+        assert_eq!(
+            response
+                .parts()
+                .iter()
+                .filter(|part| part.as_tool_call().is_some())
+                .count(),
+            1
+        );
+        assert_eq!(fixture.finish().await.len(), 1);
     }
 }
 
@@ -144,14 +165,22 @@ async fn metadata_preserves_failed_and_incomplete_terminals() {
 }
 
 #[tokio::test]
-async fn metadata_preserves_unknown_events_and_terminal_conflict_rejections() {
-    for case in ["unknown", "changed_args", "empty_output"] {
+async fn unknown_non_error_events_are_ignored_and_terminal_conflicts_still_fail() {
+    for unknown in [
+        json!({"type":"response.unknown_fixture","response_id":"resp_fixture","delta":{"nested":true}}),
+        json!({"type":"response.queued","response":{"id":"resp_fixture","status":"queued"}}),
+        json!({"type":"keepalive","message":"ok"}),
+        json!({"type":"heartbeat"}),
+        json!({"ping":true}),
+    ] {
         let mut script = script();
-        let mut event = metadata();
-        if case == "unknown" {
-            event["type"] = json!("response.unknown_fixture");
-        }
-        script.events.insert(script.events.len() - 1, event);
+        script.events.insert(script.events.len() - 1, unknown);
+        successful(script).await;
+    }
+
+    for case in ["changed_args", "empty_output"] {
+        let mut script = script();
+        script.events.insert(script.events.len() - 1, metadata());
         if case == "changed_args" {
             script.events.last_mut().unwrap()["response"]["output"][1]["arguments"] = json!("{}");
         }
@@ -179,4 +208,56 @@ async fn metadata_does_not_mask_top_level_error_or_duplicate_identity() {
         "\"response_id\":\"resp_fixture\",\"response_id\":\"resp_fixture\"",
     );
     rejected(raw, ModelErrorKind::InvalidProviderResponse).await;
+}
+
+#[tokio::test]
+async fn responses_sse_handles_named_error_empty_keepalive_and_eof_without_blank_line() {
+    let named_error = Reply::Full {
+        status: 200,
+        content_type: "text/event-stream",
+        headers: String::new(),
+        body: concat!(
+            "data:\n\n",
+            "event: error\n",
+            "data: {\"code\":\"invalid_api_key\",\"message\":\"named sse error\"}\n\n",
+        )
+        .to_owned(),
+        fragment: 0,
+    };
+    let fixture = Fixture::start(vec![named_error]).await;
+    let report = call(provider(&fixture.endpoint).as_ref(), request(false)).await;
+    let err = report.outcome.unwrap_err();
+    assert_eq!(err.error().kind(), ModelErrorKind::AuthRejected);
+    assert!(
+        err.error()
+            .diagnostic()
+            .message()
+            .as_str()
+            .contains("named sse error")
+    );
+    assert_eq!(fixture.finish().await.len(), 1);
+
+    // Strip the final blank line and send text/plain Content-Type with an
+    // empty `data:` keepalive ahead of `response.created`.
+    let script = script();
+    let raw = format!("data:\n\n{}", script.body().trim_end_matches(['\r', '\n']));
+    let reply = Reply::Full {
+        status: 200,
+        content_type: "text/plain",
+        headers: String::new(),
+        body: raw,
+        fragment: 0,
+    };
+    let fixture = Fixture::start(vec![reply]).await;
+    let report = call(provider(&fixture.endpoint).as_ref(), request(true)).await;
+    let response = report.outcome.unwrap();
+    assert_eq!(
+        response
+            .parts()
+            .iter()
+            .filter(|part| part.as_tool_call().is_some())
+            .count(),
+        1
+    );
+    assert_eq!(fixture.finish().await.len(), 1);
 }
