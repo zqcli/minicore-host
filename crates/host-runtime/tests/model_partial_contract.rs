@@ -110,6 +110,7 @@ fn context(index: u32, cancellation: CancellationToken, after: Duration) -> Mode
         request_index: index,
         cancellation,
         deadline: Some((tokio::time::Instant::now() + after).into_std()),
+        session_id: None,
     }
 }
 fn text_success() -> Behavior {

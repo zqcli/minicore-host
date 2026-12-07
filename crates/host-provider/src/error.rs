@@ -125,6 +125,7 @@ pub(crate) fn describe_kind(kind: ModelErrorKind) -> &'static str {
 
 /// Response facts and the credentials bound to this exact attempt. This remains
 /// provider-private and is never serialized or exposed by Debug.
+#[derive(Clone)]
 pub(crate) struct ResponseContext {
     pub(crate) status: u16,
     pub(crate) retry_at: Option<Instant>,

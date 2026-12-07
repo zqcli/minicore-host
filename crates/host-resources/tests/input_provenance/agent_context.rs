@@ -344,12 +344,11 @@ async fn workspace_agents_md_scoping_prompt_concat_and_live_team_collaboration()
     assert!(
         api_sys1
             .iter()
-            .any(|msg| msg.contains("agent(inspect, target:{\"kind\":\"team\"})"))
+            .any(|msg| msg.contains("agent(inspect)") && msg.contains("{\"kind\":\"team\"}"))
     );
     assert!(api_sys1.iter().any(|msg| {
-        msg.contains(
-            "Work quietly and deliver your complete result once in your final Assistant reply",
-        ) && msg.contains("Before delivering your final answer when you have delegated children")
+        msg.contains("Host automatically hands off ONLY your final Assistant reply to your direct parent")
+            && msg.contains("results from your children are handed off to you rather than automatically to your parent")
     }));
 
     // auth-api calls wait() before Peer B even exists.

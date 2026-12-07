@@ -102,6 +102,7 @@ fn context(cancellation: CancellationToken, deadline_after: Duration) -> ModelCa
         request_index: 0,
         cancellation,
         deadline: Some(Instant::now() + deadline_after),
+        session_id: None,
     }
 }
 

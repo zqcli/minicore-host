@@ -1,4 +1,5 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use futures_util::{FutureExt, StreamExt};
@@ -75,6 +76,9 @@ pub struct ModelCallParams {
     pub cancellation: CancellationToken,
     /// The actual enclosing execution deadline, when one was configured.
     pub deadline: Option<Instant>,
+    /// Optional opaque affinity key (typically the owning Session ID) for
+    /// provider cache routing and connection reuse.
+    pub session_id: Option<Arc<str>>,
 }
 
 type Observer<'a> = &'a mut (dyn FnMut(ModelCallEvent) + Send);
@@ -191,12 +195,13 @@ impl<'a> ModelDriver<'a> {
         let mut attempt = 0;
         loop {
             precheck(&params.cancellation, deadline.tokio(), deadline.source())?;
-            let attempt_context = ModelCallContext::new(
-                params.loop_id,
-                params.request_index,
-                params.cancellation.child_token(),
-                deadline.standard(),
-            );
+            let attempt_context = ModelCallContext {
+                loop_id: params.loop_id,
+                request_index: params.request_index,
+                cancellation: params.cancellation.child_token(),
+                deadline: deadline.standard(),
+                session_id: params.session_id.clone(),
+            };
             let _attempt_cancel = attempt_context.cancellation.clone().drop_guard();
             let start = catch_unwind(AssertUnwindSafe(|| {
                 self.model.start(request.clone(), attempt_context.clone())

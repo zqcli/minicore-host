@@ -71,6 +71,11 @@ pub struct ModelCallContext {
     pub cancellation: CancellationToken,
     /// The effective deadline of this actual provider attempt, set by the model driver.
     pub deadline: Instant,
+    /// Optional opaque affinity key (typically the owning Session ID) used by
+    /// providers for prompt cache routing, session affinity headers, and
+    /// per-session transport reuse. `None` opts out of cache/connection affinity
+    /// (for example one-off utility/compaction requests).
+    pub session_id: Option<Arc<str>>,
 }
 
 impl ModelCallContext {
@@ -85,7 +90,13 @@ impl ModelCallContext {
             request_index,
             cancellation,
             deadline,
+            session_id: None,
         }
+    }
+
+    pub fn with_session_id(mut self, session_id: impl Into<Arc<str>>) -> Self {
+        self.session_id = Some(session_id.into());
+        self
     }
 }
 
@@ -97,6 +108,7 @@ impl fmt::Debug for ModelCallContext {
             .field("request_index", &self.request_index)
             .field("cancelled", &self.cancellation.is_cancelled())
             .field("deadline", &self.deadline)
+            .field("session_id", &self.session_id)
             .finish()
     }
 }

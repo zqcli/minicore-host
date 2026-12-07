@@ -30,6 +30,8 @@ struct Request<'a> {
     max_output_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning: Option<Reasoning>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_cache_key: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -130,6 +132,7 @@ pub(super) fn encode(
     request: &ModelRequest,
     websocket: bool,
     web_search: Option<bool>,
+    prompt_cache_key: Option<&str>,
 ) -> Result<Vec<u8>, ModelError> {
     if !descriptor.supports_reasoning(request.reasoning()) {
         return Err(invalid(
@@ -257,6 +260,7 @@ pub(super) fn encode(
         include,
         max_output_tokens: request.limits().max_output_tokens(),
         reasoning: (effort.is_some() || summary.is_some()).then_some(Reasoning { effort, summary }),
+        prompt_cache_key,
         tools,
     };
     serde_json::to_vec(&body).map_err(|_| invalid("failed to serialize Responses API request"))

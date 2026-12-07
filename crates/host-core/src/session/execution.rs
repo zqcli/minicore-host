@@ -527,6 +527,7 @@ impl SessionController {
                 request_index,
                 cancellation: cancellation.clone(),
                 deadline: options.deadline.map(tokio::time::Instant::into_std),
+                session_id: Some(Arc::from(self.id.as_str())),
             };
             let mut attempt_started_at: Option<tokio::time::Instant> = None;
             let mut first_token_ms: Option<u64> = None;

@@ -98,6 +98,7 @@ async fn run_once(model: &dyn Model) -> minicore_host_runtime::model::ModelCallR
             request_index: 0,
             cancellation: CancellationToken::new(),
             deadline: None,
+            session_id: None,
         },
         &mut |_| {},
     )

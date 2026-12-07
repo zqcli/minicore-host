@@ -71,7 +71,8 @@ fn chat_request_preserves_multipart_history_and_exact_optional_fields() {
     )
     .unwrap();
     let actual: Value =
-        serde_json::from_slice(&encode("fixture-model", &descriptor(), &request).unwrap()).unwrap();
+        serde_json::from_slice(&encode("fixture-model", &descriptor(), &request, None).unwrap())
+            .unwrap();
     assert_eq!(
         actual,
         json!({
@@ -125,7 +126,7 @@ fn unsupported_replay_and_opaque_reasoning_remain_invalid_requests() {
         )
         .unwrap();
         assert_eq!(
-            encode("fixture-model", &descriptor(), &request)
+            encode("fixture-model", &descriptor(), &request, None)
                 .unwrap_err()
                 .kind(),
             ModelErrorKind::InvalidRequest
@@ -147,7 +148,7 @@ fn unsupported_replay_and_opaque_reasoning_remain_invalid_requests() {
         )
         .unwrap();
         assert_eq!(
-            encode("fixture-model", &descriptor(), &request)
+            encode("fixture-model", &descriptor(), &request, None)
                 .unwrap_err()
                 .kind(),
             ModelErrorKind::InvalidRequest

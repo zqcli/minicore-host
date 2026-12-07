@@ -25,7 +25,7 @@ use crate::{
 
 pub(super) enum Source {
     Sse(Frames),
-    WebSocket(Box<super::websocket::Socket>),
+    WebSocket(Box<super::websocket::SocketLease>),
 }
 
 impl Source {
@@ -33,8 +33,20 @@ impl Source {
         Self::Sse(Frames::new(Box::pin(response.bytes_stream())))
     }
 
-    pub(super) fn websocket(socket: super::websocket::Socket) -> Self {
-        Self::WebSocket(Box::new(socket))
+    pub(super) fn websocket(lease: super::websocket::SocketLease) -> Self {
+        Self::WebSocket(Box::new(lease))
+    }
+
+    fn release_clean(&mut self) {
+        if let Self::WebSocket(lease) = self {
+            lease.return_to_pool();
+        }
+    }
+
+    fn discard(&mut self) {
+        if let Self::WebSocket(lease) = self {
+            lease.discard();
+        }
     }
 
     async fn frame(
@@ -44,9 +56,17 @@ impl Source {
     ) -> Result<Option<sse::Frame>, error::FrameError> {
         match self {
             Self::Sse(frames) => frames.frame(cancellation, deadline).await,
-            Self::WebSocket(socket) => super::websocket::frame(socket)
-                .await
-                .map(|data| Some(sse::Frame { event: None, data })),
+            Self::WebSocket(lease) => {
+                let Some(socket) = lease.socket_mut() else {
+                    return Err(error::FrameError::new(
+                        ModelErrorKind::IncompleteResponse,
+                        "WebSocket already released",
+                    ));
+                };
+                super::websocket::frame(socket)
+                    .await
+                    .map(|data| Some(sse::Frame { event: None, data }))
+            }
         }
     }
 }
@@ -1164,6 +1184,9 @@ impl State {
         }
         self.pending.push_back(ModelEvent::Finish { reason });
         self.done = true;
+        // Return a cleanly completed WebSocket to the session pool immediately
+        // so back-to-back turns observe the idle socket without racing drop().
+        self.source.release_clean();
         Ok(())
     }
 
@@ -1215,6 +1238,7 @@ impl State {
         let failure = self.error_context.attach(failure);
         self.pending.clear();
         self.done = true;
+        self.source.discard();
         if (self.seen || self.usage.is_some() || self.incomplete_tool_header.is_some())
             && let Ok(replay) = self.take_replay(replay::PARTIAL_FORMAT)
         {

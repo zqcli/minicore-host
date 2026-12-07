@@ -111,6 +111,7 @@ async fn call_cancelable(
                 request_index: 0,
                 cancellation,
                 deadline: options.deadline.map(Into::into),
+                session_id: None,
             },
             &mut |_| {},
         )
@@ -275,6 +276,7 @@ async fn tool_exchange(
         request_index: 0,
         cancellation: CancellationToken::new(),
         deadline: Some(Instant::now() + Duration::from_secs(3)),
+        session_id: None,
     };
     let first = driver
         .call(initial.clone(), context.clone(), &mut |_| {})
@@ -870,6 +872,7 @@ async fn cancellation_after_partial_output_closes_transport_and_has_no_assistant
                     request_index: 0,
                     cancellation: token,
                     deadline: None,
+                    session_id: None,
                 },
                 &mut |event| {
                     let _ = events.send(event);
@@ -2341,4 +2344,37 @@ async fn transient_http_retry_after_is_preserved_without_claiming_safe_delivery(
             assert_eq!(fixture.finish().await.len(), 1);
         }
     }
+}
+
+#[tokio::test]
+async fn chat_sse_sends_session_affinity_headers_and_omits_cache_key_on_non_openai_endpoint() {
+    let fixture = Fixture::start(vec![Reply::sse(final_text("ok"))]).await;
+    let model = provider(&fixture.endpoint);
+    let driver = ModelDriver::new(
+        model.as_ref(),
+        ModelDriverConfig::new(Duration::from_secs(5), 1, Duration::from_millis(1)),
+    )
+    .unwrap();
+    let report = driver
+        .call(
+            full_request(&ToolSet::default()),
+            ModelCallParams {
+                loop_id: LoopId::new().unwrap(),
+                request_index: 0,
+                cancellation: CancellationToken::new(),
+                deadline: None,
+                session_id: Some(Arc::from("sess_chat_affinity")),
+            },
+            &mut |_| {},
+        )
+        .await;
+    assert!(report.outcome.is_ok());
+    let requests = fixture.finish().await;
+    assert_eq!(requests.len(), 1);
+    let head = requests[0].head.to_ascii_lowercase();
+    assert!(head.contains("session-id: sess_chat_affinity\r\n"));
+    assert!(head.contains("x-client-request-id: sess_chat_affinity\r\n"));
+    assert!(head.contains("x-session-affinity: sess_chat_affinity\r\n"));
+    // Non-api.openai.com Chat Completions endpoints omit prompt_cache_key (matching pi).
+    assert!(requests[0].body.get("prompt_cache_key").is_none());
 }

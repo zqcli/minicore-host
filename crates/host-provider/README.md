@@ -133,8 +133,8 @@ metadata; failed requests never authorize unfinished tools.
 
 ## Responses
 
-`OpenAiResponsesModel` uses HTTP SSE by default. To use a fresh WebSocket
-per request, set `OpenAiResponsesConfig::use_websocket` in Rust or the
+`OpenAiResponsesModel` uses HTTP SSE by default. To use Responses over
+WebSockets, set `OpenAiResponsesConfig::use_websocket` in Rust or the
 [provider's `stream`](../../docs/guide.md#providers--models) to `wss`
 in `host.json`. Plain HTTP/WS is limited to numeric loopback. This is the
 outbound model stream, not the inbound Host/TUI/Web transport.
@@ -143,11 +143,39 @@ The configured transport is strict. WS failures never send an SSE request;
 Runtime may retry an eligible ordinary failure on the same transport only.
 Both paths share the decoder, cancellation and one absolute deadline.
 
-SSE sends `stream: true`; WS sends `type: "response.create"` on a socket
-scoped to one invocation. Both send full `input`, `store: false`,
-`truncation: disabled`, and `include: ["reasoning.encrypted_content"]`. It never
-uses `previous_response_id` or a provider-side conversation. An output limit is
-sent only when supplied by Runtime. Declared function schemas are forwarded
+When a caller provides `ModelCallContext::session_id` (populated with the
+owning Session ID for ordinary Turns and omitted for one-off compaction calls,
+matching `pi`), requests align with `pi`'s caching and affinity conventions:
+
+- **Responses (SSE & WSS)**: send `prompt_cache_key` clamped to 64 Unicode
+  scalar values (`OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH`) and attach `session-id`
+  and `x-client-request-id` headers on both SSE POSTs and WebSocket handshakes
+  (or `x-session-id` on `openrouter.ai`; when `session_id` is absent on WSS,
+  the handshake falls back to `loop_id` for `session-id` / `x-client-request-id`
+  without pooling). Explicit `CustomHeaders` always override defaults.
+- **Chat Completions (SSE)**: attach `session-id`, `x-client-request-id`, and
+  `x-session-affinity` (or `x-session-id` on `openrouter.ai`) when `session_id`
+  is present, and send `prompt_cache_key` in the JSON body only on
+  `api.openai.com` endpoints so strict third-party Chat proxies are unaffected.
+- **Per-session WSS connection reuse**: matching `pi`'s
+  `openai-codex-responses.ts` lifecycle, `OpenAiResponsesModel` maintains a
+  per-session WebSocket pool (5-minute idle TTL, 45-minute max age to avoid
+  OpenAI's 60-minute forced close, ephemeral socket fallback if the session's
+  primary socket is busy, pre-send non-blocking liveness probe for idle server
+  Close/Ping frames, and immediate eviction on any error, cancellation,
+  timeout, or mid-stream drop). `with_outbound` creates an isolated pool so
+  sockets are never shared across distinct outbound profiles.
+
+SSE sends `stream: true`; WS sends `type: "response.create"` over the session's
+pooled socket (or an ephemeral socket when no `session_id` is provided). Both
+send full `input`, `store: false`, `truncation: disabled`, and
+`include: ["reasoning.encrypted_content"]`. Unlike `pi`'s optional
+`previous_response_id` delta mode, MiniCore intentionally keeps stateless full
+`input` over the reused WSS connection: live single-account benchmarks confirm
+identical prefix cache hit rates and latency while keeping Host history as the
+single source of truth without provider-internal retry loops or proxy
+incompatibilities. An output limit is sent only when supplied by Runtime.
+Declared function schemas are forwarded
 without silently enabling strict schema conversion. Configured reasoning effort
 is forwarded; reasoning-capable descriptors also request an automatic summary.
 

@@ -1,6 +1,6 @@
 //! Stateless Responses adapter with shared event semantics for HTTP/SSE and WebSocket.
 
-use std::{fmt, time::Instant};
+use std::{fmt, sync::Arc, time::Instant};
 
 use futures_util::{StreamExt, stream as futures_stream};
 use minicore_host_runtime::model::{
@@ -23,6 +23,7 @@ mod wire;
 pub struct OpenAiResponsesModel {
     connection: OpenAiChatModel,
     websocket_endpoint: Option<reqwest::Url>,
+    websocket_pool: Arc<websocket::SessionPool>,
     request_timeout: Option<std::time::Duration>,
     web_search: Option<bool>,
 }
@@ -68,6 +69,7 @@ impl OpenAiResponsesModel {
         Ok(Self {
             connection,
             websocket_endpoint,
+            websocket_pool: Arc::new(websocket::SessionPool::new()),
             request_timeout,
             web_search,
         })
@@ -95,6 +97,8 @@ impl OpenAiResponsesModel {
         Ok(Self {
             connection: self.connection.with_outbound(outbound)?,
             websocket_endpoint: self.websocket_endpoint.clone(),
+            // Never share pooled sockets across distinct outbound transports.
+            websocket_pool: Arc::new(websocket::SessionPool::new()),
             request_timeout: self.request_timeout,
             web_search: self.web_search,
         })
@@ -127,6 +131,7 @@ impl OpenAiResponsesModel {
             Some(WebSearchMode::Live) => Some(true),
             Some(WebSearchMode::Cached) => Some(false),
         };
+        let prompt_cache_key = crate::clamp_prompt_cache_key(context.session_id.as_deref());
         let encode = |websocket| {
             request::encode(
                 &self.connection.provider_model,
@@ -134,10 +139,12 @@ impl OpenAiResponsesModel {
                 &request,
                 websocket,
                 search,
+                prompt_cache_key,
             )
         };
         if let Some(endpoint) = &self.websocket_endpoint {
-            let (socket, error_context) = websocket::start(
+            let lease = websocket::start(
+                &self.websocket_pool,
                 &self.connection,
                 endpoint,
                 encode(true)?,
@@ -147,8 +154,9 @@ impl OpenAiResponsesModel {
                 diagnostic,
             )
             .await?;
+            let error_context = lease.error_context().clone();
             let state = stream::State::new(
-                stream::Source::websocket(socket),
+                stream::Source::websocket(lease),
                 error_context,
                 context.cancellation.clone(),
                 deadline,
@@ -157,13 +165,14 @@ impl OpenAiResponsesModel {
             );
             return first_stream(state, diagnostic).await;
         }
+        let body = encode(false)?;
         let context = ModelCallContext {
             deadline: deadline.into_std(),
             ..context
         };
         let response = self
             .connection
-            .send(encode(false)?, &context, timeout_scope, diagnostic)
+            .send(body, &context, timeout_scope, diagnostic, false)
             .await?;
         let error_context = error::ResponseContext::new(&response, &self.connection.secrets);
         let source = stream::Source::sse(response);

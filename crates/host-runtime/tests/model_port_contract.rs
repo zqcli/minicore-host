@@ -191,10 +191,14 @@ fn call_context_is_zero_based_exact_and_owner_neutral() {
         request_index,
         cancellation: token,
         deadline: actual_deadline,
+        session_id,
     } = &context;
     assert_eq!(*actual_loop, loop_id());
     assert_eq!(*request_index, 0);
     assert_eq!(*actual_deadline, deadline);
+    assert!(session_id.is_none());
+    let with_session = context.clone().with_session_id("sess_fixture");
+    assert_eq!(with_session.session_id.as_deref(), Some("sess_fixture"));
     cancellation.cancel();
     assert!(token.is_cancelled());
     let debug = format!("{context:?}");

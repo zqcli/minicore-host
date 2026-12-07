@@ -65,6 +65,7 @@ async fn hosted_search_keeps_native_sources_without_dispatching_a_local_tool() {
                 request_index: 0,
                 cancellation: CancellationToken::new(),
                 deadline: None,
+                session_id: None,
             },
             &mut |event| {
                 if let ModelCallEvent::WebSearchUpdate(call) = event {
@@ -234,6 +235,7 @@ async fn hosted_search_enriches_sources_on_completion_and_preserves_variants() {
             request_index: 0,
             cancellation: CancellationToken::new(),
             deadline: None,
+            session_id: None,
         },
         &mut |event| {
             if let ModelCallEvent::WebSearchUpdate(call) = event {

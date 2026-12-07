@@ -137,6 +137,7 @@ async fn runtime_pairs_agent_acceptance_with_actual_upstream_call_id() {
         request_index: 0,
         cancellation: Default::default(),
         deadline: Some(Instant::now() + Duration::from_secs(5)),
+        session_id: None,
     };
     let driver = ModelDriver::new(
         model.as_ref(),

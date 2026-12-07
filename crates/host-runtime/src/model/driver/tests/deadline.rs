@@ -84,6 +84,7 @@ async fn absent_outer_deadline_uses_the_configured_maximum_model_budget_and_port
                     request_index: 0,
                     cancellation: CancellationToken::new(),
                     deadline: None,
+                    session_id: None,
                 },
                 &mut |_| {},
             )
@@ -138,6 +139,7 @@ async fn retries_without_an_outer_deadline_share_the_original_model_deadline() {
                     request_index: 0,
                     cancellation: CancellationToken::new(),
                     deadline: None,
+                    session_id: None,
                 },
                 &mut |_| {},
             )

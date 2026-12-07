@@ -149,6 +149,7 @@ async fn call_with_attempts(
             request_index: 0,
             cancellation,
             deadline: None,
+            session_id: None,
         },
         &mut |_| {},
     )
@@ -881,6 +882,7 @@ async fn responses_cancellation_and_deadline_drop_real_stream_and_keep_partial()
                     request_index: 0,
                     cancellation: token,
                     deadline: None,
+                    session_id: None,
                 },
                 &mut |event| {
                     if matches!(event, ModelCallEvent::TextDelta(_)) {
@@ -1830,4 +1832,94 @@ async fn responses_incomplete_reasoning_is_invalid_in_complete_replay() {
         ModelErrorKind::InvalidRequest
     );
     assert_eq!(fixture.finish().await.len(), 1);
+}
+
+#[tokio::test]
+async fn responses_sse_sends_prompt_cache_key_and_session_headers_with_custom_override() {
+    let mut script = Script::new();
+    script.message("msg_sse_cache", None, &["cached"]);
+    script.finish(None);
+    let sse_body = script.body();
+    let fixture = Fixture::start(vec![
+        Reply::sse(sse_body.clone()),
+        Reply::sse(sse_body.clone()),
+        Reply::sse(sse_body),
+    ])
+    .await;
+    let model = provider(&fixture.endpoint);
+    let long_session = format!("sess_{}", "z".repeat(80));
+    let expected_key = &long_session[..64];
+
+    // 1. With session_id: clamped prompt_cache_key + session-id + x-client-request-id.
+    let report = ModelDriver::new(
+        model.as_ref(),
+        ModelDriverConfig::new(Duration::from_secs(5), 1, Duration::from_millis(1)),
+    )
+    .unwrap()
+    .call(
+        request(false),
+        ModelCallParams {
+            loop_id: LoopId::new().unwrap(),
+            request_index: 0,
+            cancellation: CancellationToken::new(),
+            deadline: None,
+            session_id: Some(Arc::from(long_session.as_str())),
+        },
+        &mut |_| {},
+    )
+    .await;
+    assert!(report.outcome.is_ok());
+
+    // 2. Without session_id (e.g. compaction): omit prompt_cache_key and session headers.
+    let no_session = call(model.as_ref(), request(false)).await;
+    assert!(no_session.outcome.is_ok());
+
+    // 3. Explicit custom headers override defaults without duplicates.
+    let mut override_config = provider_config(&fixture.endpoint, "fixture-responses-model", None);
+    override_config
+        .headers
+        .insert("session-id", "explicit-override", false)
+        .unwrap();
+    let override_model = OpenAiResponsesModel::new(
+        override_config,
+        SecretApiKey::new("fixture-not-a-real-key").unwrap(),
+    )
+    .unwrap();
+    let overridden = ModelDriver::new(
+        &override_model,
+        ModelDriverConfig::new(Duration::from_secs(5), 1, Duration::from_millis(1)),
+    )
+    .unwrap()
+    .call(
+        request(false),
+        ModelCallParams {
+            loop_id: LoopId::new().unwrap(),
+            request_index: 0,
+            cancellation: CancellationToken::new(),
+            deadline: None,
+            session_id: Some(Arc::from("sess-from-context")),
+        },
+        &mut |_| {},
+    )
+    .await;
+    assert!(overridden.outcome.is_ok());
+
+    let requests = fixture.finish().await;
+    assert_eq!(requests.len(), 3);
+
+    let r0_head = requests[0].head.to_ascii_lowercase();
+    assert!(r0_head.contains(&format!("session-id: {expected_key}\r\n")));
+    assert!(r0_head.contains(&format!("x-client-request-id: {expected_key}\r\n")));
+    assert_eq!(requests[0].body["prompt_cache_key"], expected_key);
+
+    let r1_head = requests[1].head.to_ascii_lowercase();
+    assert!(!r1_head.contains("session-id:"));
+    assert!(!r1_head.contains("x-client-request-id:"));
+    assert!(requests[1].body.get("prompt_cache_key").is_none());
+
+    let r2_head = requests[2].head.to_ascii_lowercase();
+    assert_eq!(r2_head.matches("session-id:").count(), 1);
+    assert!(r2_head.contains("session-id: explicit-override\r\n"));
+    assert!(r2_head.contains("x-client-request-id: sess-from-context\r\n"));
+    assert_eq!(requests[2].body["prompt_cache_key"], "sess-from-context");
 }

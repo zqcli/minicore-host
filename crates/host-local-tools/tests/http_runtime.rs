@@ -101,6 +101,7 @@ async fn production_http_provider_round_trip_executes_real_files_and_shell() {
                     request_index: index as u32,
                     cancellation: context.cancellation.clone(),
                     deadline: Some(Instant::now() + Duration::from_secs(10)),
+                    session_id: None,
                 },
                 &mut |_| {},
             )

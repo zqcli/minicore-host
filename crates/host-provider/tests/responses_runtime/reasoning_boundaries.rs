@@ -74,6 +74,7 @@ async fn observed_call(model: &dyn Model) -> (ModelCallReport, String) {
             request_index: 0,
             cancellation: CancellationToken::new(),
             deadline: None,
+            session_id: None,
         },
         &mut |event| {
             if let ModelCallEvent::ReasoningDelta(delta) = event {

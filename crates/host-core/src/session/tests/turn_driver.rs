@@ -108,6 +108,7 @@ impl PromptProvider for GatedPrompt {
 struct CapturingModel {
     inner: Arc<FixtureModel>,
     requests: Mutex<Vec<ModelRequest>>,
+    session_ids: Mutex<Vec<Option<Arc<str>>>>,
 }
 impl Model for CapturingModel {
     fn descriptor(&self) -> &ModelDescriptor {
@@ -119,6 +120,10 @@ impl Model for CapturingModel {
         context: ModelCallContext,
     ) -> ModelStartFuture<'a> {
         self.requests.lock().unwrap().push(request.clone());
+        self.session_ids
+            .lock()
+            .unwrap()
+            .push(context.session_id.clone());
         self.inner.start(request, context)
     }
 }
@@ -150,6 +155,7 @@ fn fixture() -> (Fixture, Arc<CapturingModel>, Arc<GatedPrompt>) {
     let model = Arc::new(CapturingModel {
         inner: model(vec![final_events("done")]),
         requests: Mutex::new(Vec::new()),
+        session_ids: Mutex::new(Vec::new()),
     });
     let prompt = Arc::new(GatedPrompt {
         calls: AtomicUsize::new(0),
@@ -212,6 +218,11 @@ async fn steering_during_preparation_preserves_duplicate_ids_order_and_deadline(
     assert_eq!(boundaries[0], boundaries[1]);
     let requests = model.requests.lock().unwrap();
     assert_eq!(requests.len(), 1);
+    let session_ids = model.session_ids.lock().unwrap();
+    assert_eq!(
+        session_ids.as_slice(),
+        &[Some(Arc::from(fixture.session.id.as_str()))]
+    );
     let messages = requests[0]
         .messages()
         .iter()
@@ -349,6 +360,7 @@ async fn prompt_panics_cancel_retained_child_and_do_not_start_model() {
         let model = Arc::new(CapturingModel {
             inner: model(vec![]),
             requests: Mutex::new(Vec::new()),
+            session_ids: Mutex::new(Vec::new()),
         });
         let prompt = Arc::new(PanickingPrompt {
             on_poll,

@@ -28,9 +28,69 @@ use minicore_host_runtime::model::{
     Model, ModelCallContext, ModelDescriptor, ModelError, ModelErrorKind, ModelRequest,
     ModelStartFuture, ModelStream, ModelUsageSource,
 };
-use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue};
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use tokio::time::Instant as TokioInstant;
 use tracing::Instrument;
+
+/// OpenAI caps `prompt_cache_key` at 64 Unicode characters (matching `pi`'s
+/// `OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH`).
+pub(crate) const OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH: usize = 64;
+
+const HEADER_SESSION_ID: HeaderName = HeaderName::from_static("session-id");
+const HEADER_CLIENT_REQUEST_ID: HeaderName = HeaderName::from_static("x-client-request-id");
+const HEADER_SESSION_AFFINITY: HeaderName = HeaderName::from_static("x-session-affinity");
+const HEADER_OPENROUTER_SESSION_ID: HeaderName = HeaderName::from_static("x-session-id");
+
+/// Clamp a caller-supplied session key to OpenAI's 64-character `prompt_cache_key`
+/// limit without heap allocation. Empty/whitespace-only keys are treated as absent.
+pub(crate) fn clamp_prompt_cache_key(session_id: Option<&str>) -> Option<&str> {
+    let key = session_id.filter(|value| !value.trim().is_empty())?;
+    match key.char_indices().nth(OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH) {
+        Some((end, _)) => Some(&key[..end]),
+        None => Some(key),
+    }
+}
+
+pub(crate) fn is_openrouter_endpoint(endpoint: &reqwest::Url) -> bool {
+    endpoint.host_str().is_some_and(|host| {
+        host.eq_ignore_ascii_case("openrouter.ai")
+            || host.to_ascii_lowercase().ends_with(".openrouter.ai")
+    })
+}
+
+pub(crate) fn is_openai_endpoint(endpoint: &reqwest::Url) -> bool {
+    endpoint
+        .host_str()
+        .is_some_and(|host| host.eq_ignore_ascii_case("api.openai.com"))
+}
+
+/// Apply `pi`-aligned session affinity headers before user `custom_headers` so
+/// explicit user headers always win.
+pub(crate) fn apply_session_headers(
+    headers: &mut HeaderMap,
+    endpoint: &reqwest::Url,
+    session_key: Option<&str>,
+    fallback_request_id: Option<&str>,
+    include_chat_affinity: bool,
+) {
+    if is_openrouter_endpoint(endpoint) {
+        if let Some(value) = session_key.and_then(|key| HeaderValue::from_str(key).ok()) {
+            headers.insert(HEADER_OPENROUTER_SESSION_ID, value);
+        }
+        return;
+    }
+    let Some(value) = session_key
+        .or(fallback_request_id)
+        .and_then(|id| HeaderValue::from_str(id).ok())
+    else {
+        return;
+    };
+    headers.insert(HEADER_SESSION_ID, value.clone());
+    headers.insert(HEADER_CLIENT_REQUEST_ID, value.clone());
+    if include_chat_affinity && session_key.is_some() {
+        headers.insert(HEADER_SESSION_AFFINITY, value);
+    }
+}
 
 /// Immutable, shareable OpenAI-compatible Chat Completions client.
 ///
@@ -144,8 +204,18 @@ impl OpenAiChatModel {
             deadline: deadline.into_std(),
             ..context
         };
-        let body = request::encode(&self.provider_model, &self.descriptor, &request)?;
-        let response = self.send(body, &context, timeout_scope, diagnostic).await?;
+        let prompt_cache_key = is_openai_endpoint(&self.endpoint)
+            .then(|| clamp_prompt_cache_key(context.session_id.as_deref()))
+            .flatten();
+        let body = request::encode(
+            &self.provider_model,
+            &self.descriptor,
+            &request,
+            prompt_cache_key,
+        )?;
+        let response = self
+            .send(body, &context, timeout_scope, diagnostic, true)
+            .await?;
         let state = stream::State::new(
             response,
             context.cancellation,
@@ -177,22 +247,36 @@ impl OpenAiChatModel {
         context: &ModelCallContext,
         timeout_scope: error::TimeoutScope,
         diagnostic: &mut diagnostics::Request,
+        include_chat_affinity: bool,
     ) -> Result<reqwest::Response, ModelError> {
-        let mut builder = self
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, self.authorization.clone());
+        headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let session_key = clamp_prompt_cache_key(context.session_id.as_deref());
+        apply_session_headers(
+            &mut headers,
+            &self.endpoint,
+            session_key,
+            None,
+            include_chat_affinity,
+        );
+        // Apply user custom headers last so explicit overrides win (matching `pi`).
+        for (name, value) in self.custom_headers.iter() {
+            headers.insert(name.clone(), value.clone());
+        }
+        let http_request = self
             .client
             .post(self.endpoint.clone())
-            .header(AUTHORIZATION, self.authorization.clone())
-            .header(ACCEPT, "text/event-stream")
-            .header(CONTENT_TYPE, "application/json");
-        for (name, value) in self.custom_headers.iter() {
-            builder = builder.header(name.clone(), value.clone());
-        }
-        let http_request = builder.body(body).build().map_err(|_| {
-            error::local_with_message(
-                ModelErrorKind::InvalidRequest,
-                "failed to build HTTP request",
-            )
-        })?;
+            .headers(headers)
+            .body(body)
+            .build()
+            .map_err(|_| {
+                error::local_with_message(
+                    ModelErrorKind::InvalidRequest,
+                    "failed to build HTTP request",
+                )
+            })?;
         let deadline = TokioInstant::from_std(context.deadline);
         let response = tokio::select! {
             biased;
@@ -274,5 +358,58 @@ impl Model for OpenAiChatModel {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod affinity_tests {
+    use super::*;
+
+    #[test]
+    fn clamp_prompt_cache_key_trims_empty_and_caps_unicode_scalars_at_64() {
+        assert_eq!(clamp_prompt_cache_key(None), None);
+        assert_eq!(clamp_prompt_cache_key(Some("")), None);
+        assert_eq!(clamp_prompt_cache_key(Some("   \t\n")), None);
+        assert_eq!(
+            clamp_prompt_cache_key(Some("n4qwj4zjwpt0eypt362d")),
+            Some("n4qwj4zjwpt0eypt362d")
+        );
+        let exact = "a".repeat(64);
+        assert_eq!(clamp_prompt_cache_key(Some(&exact)), Some(exact.as_str()));
+        let long_ascii = "x".repeat(80);
+        assert_eq!(
+            clamp_prompt_cache_key(Some(&long_ascii)),
+            Some(&long_ascii[..64])
+        );
+        let long_unicode = "测".repeat(70);
+        let clamped = clamp_prompt_cache_key(Some(&long_unicode)).unwrap();
+        assert_eq!(clamped.chars().count(), 64);
+    }
+
+    #[test]
+    fn session_headers_match_pi_for_standard_chat_and_openrouter_endpoints() {
+        let standard = reqwest::Url::parse("https://api.openai.com/v1/responses").unwrap();
+        assert!(is_openai_endpoint(&standard));
+        assert!(!is_openrouter_endpoint(&standard));
+        let mut headers = HeaderMap::new();
+        apply_session_headers(&mut headers, &standard, Some("sess-1"), None, false);
+        assert_eq!(headers["session-id"], "sess-1");
+        assert_eq!(headers["x-client-request-id"], "sess-1");
+        assert!(headers.get("x-session-affinity").is_none());
+
+        let mut chat_headers = HeaderMap::new();
+        apply_session_headers(&mut chat_headers, &standard, Some("sess-1"), None, true);
+        assert_eq!(chat_headers["session-id"], "sess-1");
+        assert_eq!(chat_headers["x-client-request-id"], "sess-1");
+        assert_eq!(chat_headers["x-session-affinity"], "sess-1");
+
+        let openrouter = reqwest::Url::parse("https://openrouter.ai/api/v1/responses").unwrap();
+        assert!(!is_openai_endpoint(&openrouter));
+        assert!(is_openrouter_endpoint(&openrouter));
+        let mut or_headers = HeaderMap::new();
+        apply_session_headers(&mut or_headers, &openrouter, Some("sess-2"), None, true);
+        assert_eq!(or_headers["x-session-id"], "sess-2");
+        assert!(or_headers.get("session-id").is_none());
+        assert!(or_headers.get("x-client-request-id").is_none());
     }
 }

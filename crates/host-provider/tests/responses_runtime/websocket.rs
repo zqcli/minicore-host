@@ -473,3 +473,289 @@ async fn websocket_accepts_missing_or_non_monotonic_sequences_and_response_done(
     );
     server.await.unwrap();
 }
+
+async fn call_session(
+    model: &dyn Model,
+    request: ModelRequest,
+    session_id: &str,
+) -> ModelCallReport {
+    ModelDriver::new(
+        model,
+        ModelDriverConfig::new(Duration::from_secs(5), 1, Duration::from_millis(1)),
+    )
+    .unwrap()
+    .call(
+        request,
+        ModelCallParams {
+            loop_id: LoopId::new().unwrap(),
+            request_index: 0,
+            cancellation: CancellationToken::new(),
+            deadline: None,
+            session_id: Some(Arc::from(session_id)),
+        },
+        &mut |_| {},
+    )
+    .await
+}
+
+async fn send_script(
+    ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    id: &str,
+    text: &str,
+) {
+    let mut script = Script::new();
+    script.message(id, None, &[text]);
+    script.finish(None);
+    for (sequence, mut event) in script.events.into_iter().enumerate() {
+        event["sequence_number"] = json!(sequence);
+        ws.send(Message::Text(event.to_string().into()))
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn websocket_reuses_session_socket_and_sends_prompt_cache_key_and_headers() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let long_session = format!("sess_{}", "a".repeat(80));
+    let expected_key = long_session[..64].to_owned();
+    let expected_hdr = expected_key.clone();
+    let model = ws_provider(
+        &format!("ws://{}/v1/responses", listener.local_addr().unwrap()),
+        None,
+    );
+    let server = tokio::spawn(async move {
+        // Exactly ONE TCP/WebSocket accept serves BOTH back-to-back requests.
+        let (tcp, _) = listener.accept().await.unwrap();
+        #[allow(clippy::result_large_err)]
+        let mut ws = accept_hdr_async(tcp, move |req: &Request, response: Response| {
+            assert_eq!(req.headers()["session-id"], expected_hdr.as_str());
+            assert_eq!(req.headers()["x-client-request-id"], expected_hdr.as_str());
+            Ok(response)
+        })
+        .await
+        .unwrap();
+        for (index, reply_text) in ["turn 1", "turn 2"].into_iter().enumerate() {
+            let frame = ws.next().await.unwrap().unwrap();
+            let body: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+            assert_eq!(body["type"], "response.create");
+            assert_eq!(body["prompt_cache_key"], expected_key);
+            assert_eq!(body["store"], false);
+            assert!(body.get("previous_response_id").is_none());
+            send_script(&mut ws, &format!("msg_{index}"), reply_text).await;
+        }
+    });
+    let first = call_session(&model, request(false), &long_session).await;
+    assert!(
+        matches!(answer(&first).parts(), [AssistantPart::Text(text)] if text.as_ref() == "turn 1")
+    );
+    let second = call_session(&model, request(false), &long_session).await;
+    assert!(
+        matches!(answer(&second).parts(), [AssistantPart::Text(text)] if text.as_ref() == "turn 2")
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn websocket_custom_headers_override_default_session_headers() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = provider_config(
+        &format!("ws://{}/v1/responses", listener.local_addr().unwrap()),
+        "fixture-responses-model",
+        None,
+    );
+    config.use_websocket = true;
+    config
+        .headers
+        .insert("session-id", "custom-session-override", false)
+        .unwrap();
+    config
+        .headers
+        .insert("x-client-request-id", "custom-req-override", false)
+        .unwrap();
+    let model =
+        OpenAiResponsesModel::new(config, SecretApiKey::new("fixture-not-a-real-key").unwrap())
+            .unwrap();
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        #[allow(clippy::result_large_err)]
+        let mut ws = accept_hdr_async(tcp, |req: &Request, response: Response| {
+            let session_headers: Vec<_> = req.headers().get_all("session-id").iter().collect();
+            assert_eq!(session_headers, vec!["custom-session-override"]);
+            let client_headers: Vec<_> = req
+                .headers()
+                .get_all("x-client-request-id")
+                .iter()
+                .collect();
+            assert_eq!(client_headers, vec!["custom-req-override"]);
+            Ok(response)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(ws.next().await, Some(Ok(Message::Text(_)))));
+        send_script(&mut ws, "msg_custom", "ok").await;
+    });
+    let report = call_session(&model, request(false), "sess-default").await;
+    assert!(
+        matches!(answer(&report).parts(), [AssistantPart::Text(text)] if text.as_ref() == "ok")
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn websocket_isolates_sessions_and_uses_ephemeral_socket_when_busy() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let model = Arc::new(ws_provider(
+        &format!("ws://{}/v1/responses", listener.local_addr().unwrap()),
+        None,
+    ));
+    let first_received = Arc::new(Notify::new());
+    let release_first = Arc::new(Notify::new());
+    let first_received_srv = Arc::clone(&first_received);
+    let release_first_srv = Arc::clone(&release_first);
+    let server = tokio::spawn(async move {
+        // Socket 1: Session A primary (held busy while concurrent requests run).
+        let (tcp1, _) = listener.accept().await.unwrap();
+        let mut ws1 = tokio_tungstenite::accept_async(tcp1).await.unwrap();
+        let frame1 = ws1.next().await.unwrap().unwrap();
+        let body1: Value = serde_json::from_str(frame1.to_text().unwrap()).unwrap();
+        assert_eq!(body1["prompt_cache_key"], "sess-A");
+        first_received_srv.notify_one();
+
+        // Socket 2: concurrent Session A request uses an ephemeral socket.
+        let (tcp2, _) = listener.accept().await.unwrap();
+        let mut ws2 = tokio_tungstenite::accept_async(tcp2).await.unwrap();
+        let frame2 = ws2.next().await.unwrap().unwrap();
+        let body2: Value = serde_json::from_str(frame2.to_text().unwrap()).unwrap();
+        assert_eq!(body2["prompt_cache_key"], "sess-A");
+        send_script(&mut ws2, "msg_ephemeral", "ephemeral").await;
+
+        // Socket 3: distinct Session B gets its own socket.
+        let (tcp3, _) = listener.accept().await.unwrap();
+        let mut ws3 = tokio_tungstenite::accept_async(tcp3).await.unwrap();
+        let frame3 = ws3.next().await.unwrap().unwrap();
+        let body3: Value = serde_json::from_str(frame3.to_text().unwrap()).unwrap();
+        assert_eq!(body3["prompt_cache_key"], "sess-B");
+        send_script(&mut ws3, "msg_b", "from B").await;
+
+        // Now complete Socket 1 and assert Session A reuses Socket 1 next.
+        release_first_srv.notified().await;
+        send_script(&mut ws1, "msg_a1", "from A1").await;
+        let frame4 = ws1.next().await.unwrap().unwrap();
+        let body4: Value = serde_json::from_str(frame4.to_text().unwrap()).unwrap();
+        assert_eq!(body4["prompt_cache_key"], "sess-A");
+        send_script(&mut ws1, "msg_a2", "from A2").await;
+    });
+
+    let model_a1 = Arc::clone(&model);
+    let a1_task =
+        tokio::spawn(
+            async move { call_session(model_a1.as_ref(), request(false), "sess-A").await },
+        );
+    first_received.notified().await;
+
+    let a_concurrent = call_session(model.as_ref(), request(false), "sess-A").await;
+    assert!(
+        matches!(answer(&a_concurrent).parts(), [AssistantPart::Text(t)] if t.as_ref() == "ephemeral")
+    );
+
+    let b = call_session(model.as_ref(), request(false), "sess-B").await;
+    assert!(matches!(answer(&b).parts(), [AssistantPart::Text(t)] if t.as_ref() == "from B"));
+
+    release_first.notify_one();
+    let a1 = a1_task.await.unwrap();
+    assert!(matches!(answer(&a1).parts(), [AssistantPart::Text(t)] if t.as_ref() == "from A1"));
+
+    let a2 = call_session(model.as_ref(), request(false), "sess-A").await;
+    assert!(matches!(answer(&a2).parts(), [AssistantPart::Text(t)] if t.as_ref() == "from A2"));
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn websocket_evicts_failed_socket_and_recovers_on_idle_server_close() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let model = ws_provider(
+        &format!("ws://{}/v1/responses", listener.local_addr().unwrap()),
+        None,
+    );
+    let idle_closed = Arc::new(Notify::new());
+    let idle_closed_srv = Arc::clone(&idle_closed);
+    let server = tokio::spawn(async move {
+        // Socket 1 fails mid-stream -> must NOT be returned to pool.
+        let (tcp1, _) = listener.accept().await.unwrap();
+        let mut ws1 = tokio_tungstenite::accept_async(tcp1).await.unwrap();
+        assert!(matches!(ws1.next().await, Some(Ok(Message::Text(_)))));
+        let mut partial = Script::new();
+        partial.message("msg_partial", None, &["cut"]);
+        for (seq, mut ev) in partial.events.into_iter().enumerate() {
+            ev["sequence_number"] = json!(seq);
+            ws1.send(Message::Text(ev.to_string().into()))
+                .await
+                .unwrap();
+        }
+        ws1.close(None).await.unwrap();
+
+        // Socket 2 completes cleanly (returned to pool), then server closes it while idle.
+        let (tcp2, _) = listener.accept().await.unwrap();
+        let mut ws2 = tokio_tungstenite::accept_async(tcp2).await.unwrap();
+        assert!(matches!(ws2.next().await, Some(Ok(Message::Text(_)))));
+        send_script(&mut ws2, "msg_ok", "healthy").await;
+        ws2.close(None).await.unwrap();
+        drop(ws2);
+        idle_closed_srv.notify_one();
+
+        // Socket 3 must be dialed automatically on attempt 1 after pre-send probe detects EOF/Close.
+        let (tcp3, _) = listener.accept().await.unwrap();
+        let mut ws3 = tokio_tungstenite::accept_async(tcp3).await.unwrap();
+        assert!(matches!(ws3.next().await, Some(Ok(Message::Text(_)))));
+        send_script(&mut ws3, "msg_recovered", "fresh after idle close").await;
+    });
+
+    let failed = call_session(&model, request(false), "sess-recover").await;
+    assert_eq!(
+        failed.outcome.unwrap_err().error().kind(),
+        ModelErrorKind::IncompleteResponse
+    );
+
+    let healthy = call_session(&model, request(false), "sess-recover").await;
+    assert!(
+        matches!(answer(&healthy).parts(), [AssistantPart::Text(t)] if t.as_ref() == "healthy")
+    );
+
+    idle_closed.notified().await;
+    // Allow loopback Close/FIN to arrive in the kernel receive buffer.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let recovered = call_session(&model, request(false), "sess-recover").await;
+    assert_eq!(recovered.attempts, 1);
+    assert!(
+        matches!(answer(&recovered).parts(), [AssistantPart::Text(t)] if t.as_ref() == "fresh after idle close")
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn websocket_with_outbound_uses_isolated_session_pool() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let model_a = ws_provider(
+        &format!("ws://{}/v1/responses", listener.local_addr().unwrap()),
+        None,
+    );
+    let model_b = model_a
+        .with_outbound(minicore_host_provider::OutboundTransport::direct().unwrap())
+        .unwrap();
+    let server = tokio::spawn(async move {
+        // Two distinct TCP accepts prove model_b never reuses model_a's socket.
+        for label in ["from A", "from B"] {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            assert!(matches!(ws.next().await, Some(Ok(Message::Text(_)))));
+            send_script(&mut ws, "msg_iso", label).await;
+        }
+    });
+    let r1 = call_session(&model_a, request(false), "shared-sess").await;
+    assert!(matches!(answer(&r1).parts(), [AssistantPart::Text(t)] if t.as_ref() == "from A"));
+    let r2 = call_session(&model_b, request(false), "shared-sess").await;
+    assert!(matches!(answer(&r2).parts(), [AssistantPart::Text(t)] if t.as_ref() == "from B"));
+    server.await.unwrap();
+}

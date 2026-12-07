@@ -439,6 +439,7 @@ async fn call_model(
                 request_index: context.request_index,
                 cancellation: context.cancellation,
                 deadline: Some(context.deadline),
+                session_id: context.session_id,
             },
             &mut |_| {},
         )

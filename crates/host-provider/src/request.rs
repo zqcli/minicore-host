@@ -27,6 +27,8 @@ struct Request<'a> {
     max_completion_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_cache_key: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -88,6 +90,7 @@ pub(crate) fn encode(
     model: &str,
     descriptor: &ModelDescriptor,
     request: &ModelRequest,
+    prompt_cache_key: Option<&str>,
 ) -> Result<Vec<u8>, ModelError> {
     if !descriptor.supports_reasoning(request.reasoning()) {
         return Err(error::local_with_message(
@@ -140,6 +143,7 @@ pub(crate) fn encode(
         // No adapter-owned token quota. Only forward an explicit Runtime value.
         max_completion_tokens: request.limits().max_output_tokens(),
         reasoning_effort,
+        prompt_cache_key,
     })
     .map_err(|_| {
         error::local_with_message(

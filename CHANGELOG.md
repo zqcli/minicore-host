@@ -1,10 +1,17 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.15.12` · **Updated**: `2026-12-06`
+> - **Baseline**: `0.16.0` · **Updated**: `2026-12-07`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
+
+## 0.16.0 — 2026-12-07
+
+- Propagate the owning Session ID (`ModelCallContext::session_id` / `ModelCallParams::session_id`) from ordinary Session turns to provider adapters while leaving one-off compaction summaries uncached, matching `pi`.
+- Align all outbound model requests with `pi`'s prompt-cache and session-affinity headers: send `prompt_cache_key` (clamped to 64 Unicode chars) on Responses SSE/WSS (and `api.openai.com` Chat Completions SSE) and attach `session-id` and `x-client-request-id` on both Responses WSS handshakes and SSE POST requests (plus `x-session-affinity` on Chat Completions SSE and `x-session-id` on OpenRouter), with explicit `custom_headers` taking precedence.
+- Add per-session persistent WebSocket connection reuse in `OpenAiResponsesModel` (5-minute idle TTL, 45-minute max age, ephemeral fallback when busy, pre-send liveness probe for idle Close/Ping frames, immediate eviction on error/cancel/drop, and isolated pools per `with_outbound`) while preserving stateless full-`input` Host history truth.
+- Refine `agent` tool description (neutral mechanics, 6 explicit parent/child dispatch patterns, and concise action reference without scenario bias) and `subagent.md` (subagent identity, lifecycle, and collaboration capabilities without prescribing task execution details).
 
 ## 0.15.12 — 2026-12-06
 

@@ -1,5 +1,5 @@
 > - **Purpose**: Normative backend, object-ownership, execution, and protocol specification (single source of truth for Host semantics).
-> - **Baseline**: `0.15.11` (design `v4.11.22`) · **Updated**: `2026-12-06`
+> - **Baseline**: `0.16.0` (design `v4.11.22`) · **Updated**: `2026-12-07`
 > - **Update when**: Changing any protocol schema, ownership boundary, Turn/delegation/tree rule, persistence semantics, or acceptance invariant. Keep operational config details in `docs/guide.md`.
 
 **设计基线：v4.11.22｜2026-12-03。** Host 管理自身与直属对象，其他 Host 的连接与调用归工具。对象按直接归属标识，会话内操作复用已有 Session 调用上下文；普通消息正文仅为 text。异步委派采用 DSH 模式：启动工具返回受理事实后结束，子 Session 独立执行，最终结果作为新消息通知原直接父方。主会话与委派子会话遵循统一的权威运行生命周期状态 `SessionStatus`（`idle`／`running`／`waiting_input`／`paused`／`compacting`／`blocked`／`closing`／`closed`）与正交的 `last_outcome`（`completed`／`failed`／`cancelled`）：每轮 Turn 结束后会话回到 `idle` 并保留完整上下文，随时可接受后续消息；仅显式关闭（`closed`）或内存 LRU 回收（`released`）后不可再投递。SessionController 通过可复用的 `InputLanes` 抽象分别持有独立的 User 队列（`next_step` / `next_turn`）与 Agent 队列（`agent_next_step` / `agent_next_turn`），由既有任务唯一驱动完整 Turn，并保持人工优先消费顺序；同 workspace 的内部 Runtime 提供模型调用和工具执行原语。`MessageSource::Agent` 由 Host 权威补齐 `member`、`agent_name`、`role`、`relation` 与 `message_kind`，Agent 来源的 `Input context` 额外附带 `mode` 与 `received_at`。`AgentSummary` 与 `SessionSummary` 暴露 `role`、`status`、`last_outcome` 与双通道排队计数。模型响应结束、Turn 结束和子执行结束分别表达。核心流程保留明确的状态、交接与竞争边界；辅助接口首版提供实际对接所需的基本功能。回执、事件、状态、读取、持久记录、执行交接、配置、错误与交互共用已有身份和类型定义，各自表达对应事实。
@@ -594,7 +594,7 @@ Provider 在协议结束条件成立后，先交出实际结束原因和用量�
 
 ### Responses 提供方
 
-Responses 适配使用显式完整输入、`store=false` 与必要的原生推理重放数据，不依赖 `previous_response_id` 或提供方持有的隐式会话。渠道省略 `stream` 或使用 `"stream":"sse"` 时直接使用 HTTP/SSE（`stream=true`）；只有 `"stream":"wss"` 才为每次请求尝试新 WebSocket 并发送 `response.create`。失败不切换传输；如果普通模型请求符合重试条件，在同一配置的传输上重试。明文只允许字面回环地址。两种传输共享 Responses 解码、终态和错误规则，不影响 Host 接入层的 JSON-RPC WSS。
+Responses 适配使用显式完整输入、`store=false` 与必要的原生推理重放数据，不依赖 `previous_response_id` 或提供方持有的隐式会话。普通 Turn 通过 `ModelCallContext.session_id` 传递所属 Session ID（截断至 64 字符，一次性摘要压缩省略），在 Responses（SSE 与 WSS）请求体发送 `prompt_cache_key`，并在 SSE 请求与 WSS 握手附带 `session-id` 和 `x-client-request-id` 请求头（`openrouter.ai` 使用 `x-session-id`；用户自定义请求头优先级更高；Chat Completions SSE 同步附带会话亲和请求头，且仅在 `api.openai.com` 发送 `prompt_cache_key`）。渠道省略 `stream` 或使用 `"stream":"sse"` 时直接使用 HTTP/SSE（`stream=true`）；`"stream":"wss"` 在同 Session 内复用长连接 WebSocket 池（5 分钟空闲过期、45 分钟最大连接寿命、并发占用时退化为临时连接、发送前非阻塞探活、出错/取消/中断即驱逐关闭，无 `session_id` 时使用临时连接）并发送 `response.create`。失败不切换传输；如果普通模型请求符合重试条件，在同一配置的传输上重试。明文只允许字面回环地址。两种传输共享 Responses 解码、终态和错误规则，不影响 Host 接入层的 JSON-RPC WSS。
 
 `web_search` 是 Responses 模型的可选设置：省略关闭，`live` 允许上游实时联网，`cached` 禁止上游外部访问。Session 配置可以用 `off`、`live` 或 `cached` 覆盖选定模型的默认值；省略时继承模型默认值，已绑定的 Turn 不受后续配置变更影响。内部摘要压缩不启用搜索。上游在原模型请求内执行搜索，Provider 保留其返回的搜索项、来源及 URL 引用，并通过 `model.web_search` 活动事件实时上报搜索阶段与动作变化、在 `AssistantPart::WebSearch` 中持久留存最终记录，不生成本地 ToolCall 或增加 `tool_rounds`。
 

@@ -89,6 +89,7 @@ async fn run(model: Arc<dyn Model>) -> (LoopId, ModelCallReport) {
         request_index: 0,
         cancellation: CancellationToken::new(),
         deadline: None,
+        session_id: None,
     };
     let id = context.loop_id;
     let report = tokio::time::timeout(
