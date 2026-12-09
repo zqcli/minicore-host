@@ -3,19 +3,32 @@
 //! compaction receives only model resources, declarations and a frozen prompt.
 use crate::{
     approval,
-    prompt::{BoundPrompt, load_workspace_agents_md},
+    prompt::{
+        BoundPrompt, build_external_harness_prompt, build_mcp_agent_context_note,
+        load_workspace_agents_md,
+    },
     workspaces::WorkspaceBindings,
 };
-use minicore_host_core::{
-    BoundCompactionResources, BoundResources, CompactionPrompts, CompactionResourceFuture,
-    HostPrompts, PreparedTurnBinding, ResourceFuture, ResourceResolver, ToolOutputBinding,
+use minicore_host_acp::{
+    AgyHarnessConfig, AgyHarnessRunner, AgyQuotaReader, AgySessionManager, resolve_agy_launch,
 };
-use minicore_host_protocol::{Fault, FaultKind, ModelRef, ReasoningPreference, SessionConfig};
+use minicore_host_core::{
+    BoundCompactionResources, BoundHarnessResources, BoundResources, CompactionPrompts,
+    CompactionResourceFuture, HarnessResourceFuture, HostPrompts, PreparedTurnBinding,
+    QuotaAgentTarget, QuotaQueryFuture, ResourceFuture, ResourceResolver, ToolOutputBinding,
+    UsageQuotaRequest,
+};
+use minicore_host_protocol::{
+    AgentSource, Fault, FaultKind, ModelRef, ReasoningPreference, SessionConfig, SessionId,
+};
 use minicore_host_provider::{OpenAiChatModel, OpenAiResponsesModel, OutboundTransport};
 use minicore_host_runtime::{
     ExecutionConfig, ExecutionOptions,
-    model::{Model, ReasoningPreference as RuntimeReasoning},
-    tools::ToolSet,
+    model::{
+        Model, ModelCredentialSource, ModelDescriptor, ModelUsageSource,
+        ReasoningPreference as RuntimeReasoning,
+    },
+    tools::{ToolSet, ToolSpec},
 };
 use minicore_host_tools::{BoundLocalTools, CoreTurnPort, ToolRegistry};
 use minicore_host_workspace::Workspace;
@@ -29,18 +42,40 @@ use std::{
 pub(super) enum PreparedModel {
     Chat(Arc<OpenAiChatModel>),
     Responses(Arc<OpenAiResponsesModel>),
+    Agy {
+        descriptor: ModelDescriptor,
+        provider: String,
+        provider_model: String,
+    },
 }
 impl PreparedModel {
-    fn as_model(&self) -> Arc<dyn Model> {
+    fn required_agent_source(&self) -> Option<AgentSource> {
         match self {
-            Self::Chat(model) => Arc::clone(model) as Arc<dyn Model>,
-            Self::Responses(model) => Arc::clone(model) as Arc<dyn Model>,
+            Self::Chat(_) | Self::Responses(_) => None,
+            Self::Agy { .. } => Some(AgentSource::Agy),
         }
     }
-    fn descriptor(&self) -> &minicore_host_runtime::model::ModelDescriptor {
+    fn as_model(&self) -> Result<Arc<dyn Model>, Fault> {
+        match self {
+            Self::Chat(model) => Ok(Arc::clone(model) as Arc<dyn Model>),
+            Self::Responses(model) => Ok(Arc::clone(model) as Arc<dyn Model>),
+            Self::Agy {
+                descriptor,
+                provider,
+                ..
+            } => Err(session_invalid(format!(
+                "model {} uses external harness provider {:?} and requires an agent with source {:?}",
+                descriptor.model_ref,
+                provider,
+                AgentSource::Agy.as_str()
+            ))),
+        }
+    }
+    fn descriptor(&self) -> &ModelDescriptor {
         match self {
             Self::Chat(model) => model.descriptor(),
             Self::Responses(model) => model.descriptor(),
+            Self::Agy { descriptor, .. } => descriptor,
         }
     }
     fn with_outbound(&self, outbound: OutboundTransport) -> Result<Arc<dyn Model>, Fault> {
@@ -53,6 +88,7 @@ impl PreparedModel {
                 .with_outbound(outbound)
                 .map(|client| Arc::new(client) as Arc<dyn Model>)
                 .map_err(|err| session_invalid(format!("network override failed: {err}"))),
+            Self::Agy { .. } => self.as_model(),
         }
     }
 }
@@ -69,6 +105,8 @@ pub(super) struct ProductionResources {
     pub(super) enabled: std::collections::BTreeSet<String>,
     pub(super) prompts: HostPrompts,
     pub(super) model_retries: u8,
+    pub(super) agy_sessions: AgySessionManager,
+    pub(super) agy_quota: AgyQuotaReader,
 }
 impl ProductionResources {
     fn active_override_for(&self, model: &ModelRef) -> Option<String> {
@@ -86,14 +124,14 @@ impl ProductionResources {
             .get(&config.model)
             .ok_or_else(|| missing(format!("model {} is not configured", config.model)))?;
         let Some(network) = self.active_override_for(&config.model) else {
-            return Ok(base.as_model());
+            return base.as_model();
         };
         if self
             .default_networks
             .get(&config.model)
             .is_some_and(|default| default == &network)
         {
-            return Ok(base.as_model());
+            return base.as_model();
         }
         let transport = match self.networks.get(&network) {
             Some(Ok(transport)) => transport.clone(),
@@ -233,8 +271,167 @@ impl ProductionResources {
             .map_err(|error| session_invalid(error.to_string()))?;
         Ok(BoundResources { execution, options })
     }
+
+    async fn prepare_harness_turn(
+        &self,
+        config: &SessionConfig,
+        binding: PreparedTurnBinding,
+    ) -> Result<Option<BoundHarnessResources>, Fault> {
+        if config.source.is_native() {
+            return Ok(None);
+        }
+        self.validate(config)?;
+        let (descriptor, provider, provider_model) = match self.models.get(&config.model) {
+            Some(PreparedModel::Agy {
+                descriptor,
+                provider,
+                provider_model,
+            }) => (descriptor.clone(), provider.clone(), provider_model.clone()),
+            _ => {
+                return Err(session_invalid(format!(
+                    "agy agent requires a model backed by an agy provider (got {})",
+                    config.model
+                )));
+            }
+        };
+
+        let workspace = match &config.workspace {
+            Some(selection) => Some(self.workspaces.bind(selection).await?),
+            None => None,
+        };
+        let workspace_cwd = match &workspace {
+            Some(ws) => ws.root().to_path_buf(),
+            None => std::env::current_dir().map_err(|err| {
+                session_invalid(format!("failed to determine working directory: {err}"))
+            })?,
+        };
+
+        let agent_context_params = self.tools.builtin_agent_scopes().and_then(|scopes| {
+            config
+                .tools
+                .iter()
+                .any(|tool| tool.name == "agent")
+                .then(|| {
+                    let models: Vec<String> =
+                        self.models.keys().map(|m| m.as_str().to_owned()).collect();
+                    (
+                        binding.source().clone(),
+                        models,
+                        binding.capability(),
+                        scopes,
+                    )
+                })
+        });
+
+        let selected = if config.tools.is_empty() {
+            ToolSet::default()
+        } else {
+            let port = CoreTurnPort::prepared(binding.clone());
+            if self.tools.requires_local(&config.tools) {
+                let local = BoundLocalTools::production(
+                    binding,
+                    workspace
+                        .as_ref()
+                        .expect("validated local workspace")
+                        .as_ref()
+                        .clone(),
+                )?;
+                self.tools.bind_with_local(&config.tools, port, &local)?
+            } else {
+                self.tools.bind(&config.tools, port)?
+            }
+        };
+
+        // Build MCP tool declarations lazily once the Turn capability is active,
+        // appending concise agent directory metadata ONLY onto the MCP `agent`
+        // tool description (never onto the external harness system prompt).
+        let base_specs: Vec<ToolSpec> = selected.specs().to_vec();
+        let mcp_specs_builder: Arc<dyn Fn() -> Vec<ToolSpec> + Send + Sync> = Arc::new(move || {
+            let note = agent_context_params
+                .as_ref()
+                .map(|(source, models, capability, scopes)| {
+                    build_mcp_agent_context_note(source, models, capability, scopes)
+                });
+            base_specs
+                .iter()
+                .map(|spec| {
+                    if spec.name().as_str() == "agent"
+                        && let Some(note) = &note
+                    {
+                        let combined = format!("{}{}", spec.description().as_str(), note);
+                        ToolSpec::new(spec.name().clone(), combined, spec.input_schema().clone())
+                            .unwrap_or_else(|_| spec.clone())
+                    } else {
+                        spec.clone()
+                    }
+                })
+                .collect()
+        });
+
+        // Non-native prompt assembly: strictly `host` + non-empty `role` + non-empty `instructions`.
+        let system_prompt_append = build_external_harness_prompt(
+            &self.prompts.host,
+            &config.role.instructions,
+            &config.instructions,
+        );
+
+        let launch = resolve_agy_launch(config.harness.as_deref())?;
+        let usage_source = ModelUsageSource {
+            provider,
+            credential: ModelCredentialSource::Profile(launch.profile_name),
+        };
+
+        let settings = &config.execution;
+        let options = ExecutionOptions {
+            model_timeout: Duration::from_millis(settings.model_timeout_ms),
+            tool_timeout: Duration::from_millis(settings.tool_timeout_ms),
+            model_retry_attempts: self.model_retries + 1,
+            model_retry_base_delay: Duration::from_millis(settings.model_retry_base_delay_ms),
+            ..ExecutionOptions::default()
+        };
+        options
+            .validate()
+            .map_err(|error| session_invalid(error.to_string()))?;
+
+        let runner = Arc::new(AgyHarnessRunner::new(
+            self.agy_sessions.clone(),
+            AgyHarnessConfig {
+                descriptor,
+                provider_model,
+                reasoning: config.reasoning,
+                approval: config.execution.approval,
+                harness: config.harness.as_deref().cloned(),
+                workspace_cwd,
+                system_prompt_append,
+                usage_source,
+                tools: selected,
+                mcp_specs_builder,
+                tool_timeout: options.tool_timeout,
+                model_timeout: options.model_timeout,
+            },
+        ));
+        Ok(Some(BoundHarnessResources { runner, options }))
+    }
 }
 impl ResourceResolver for ProductionResources {
+    fn resolve_for_harness<'a>(
+        &'a self,
+        config: &'a SessionConfig,
+        binding: PreparedTurnBinding,
+    ) -> HarnessResourceFuture<'a> {
+        Box::pin(async move { self.prepare_harness_turn(config, binding).await })
+    }
+    fn close_external_session(&self, session_id: &SessionId) {
+        self.agy_sessions.close_session(session_id);
+    }
+    fn query_quota<'a>(
+        &'a self,
+        request: UsageQuotaRequest,
+        targets: Vec<QuotaAgentTarget>,
+    ) -> QuotaQueryFuture<'a> {
+        let reader = self.agy_quota.clone();
+        Box::pin(async move { reader.query(request, targets).await })
+    }
     fn bind_tool_output(
         &self,
         execution: &ExecutionConfig,
@@ -299,6 +496,22 @@ impl ResourceResolver for ProductionResources {
                 ))
             }
         })?;
+        match (config.source, model.required_agent_source()) {
+            (AgentSource::Native, Some(required)) => {
+                return Err(session_invalid(format!(
+                    "model {} requires an agent with source {:?} and cannot be used with native agents",
+                    config.model,
+                    required.as_str()
+                )));
+            }
+            (source, required) if !source.is_native() && required != Some(source) => {
+                return Err(session_invalid(format!(
+                    "{} agent requires a model backed by a {} provider (got {})",
+                    source, source, config.model
+                )));
+            }
+            _ => {}
+        }
         if !model
             .descriptor()
             .supports_reasoning(reasoning(config.reasoning))
@@ -438,6 +651,8 @@ mod tests {
             enabled: sorted.iter().map(|name| (*name).into()).collect(),
             prompts: HostPrompts::default(),
             model_retries: 1,
+            agy_sessions: AgySessionManager::new(),
+            agy_quota: AgyQuotaReader::new(),
         });
         let mut expected = None;
         for names in [
@@ -582,6 +797,8 @@ mod tests {
             enabled: Default::default(),
             prompts: HostPrompts::default(),
             model_retries: 1,
+            agy_sessions: AgySessionManager::new(),
+            agy_quota: AgyQuotaReader::new(),
         });
 
         let session_a1 = SessionConfig {

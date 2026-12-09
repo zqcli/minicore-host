@@ -15,6 +15,7 @@ mod deletion;
 mod diagnostics;
 mod discovery;
 mod execution;
+mod harness;
 mod history;
 mod input;
 mod input_provenance;
@@ -190,6 +191,8 @@ struct SessionState {
     scope_cleanup_pending: bool,
     delegation: Option<collaboration::DelegationSlot>,
     handoff_pending: bool,
+    external_session: Option<ExternalSessionRef>,
+    external_context: Option<ExternalContextSnapshot>,
 }
 impl SessionState {
     fn lanes_mut(&mut self, channel: InputChannel) -> &mut InputLanes {
@@ -352,6 +355,8 @@ impl SessionController {
             scope_cleanup_pending: false,
             delegation: None,
             handoff_pending: false,
+            external_session: None,
+            external_context: None,
         };
         let snapshot = Self::make_snapshot(&state, &host_id, &incarnation, &agent_id, &id);
         let (snapshots, _) = watch::channel(snapshot);

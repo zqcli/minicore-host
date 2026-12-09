@@ -105,15 +105,21 @@ impl SessionController {
             .validate()
             .map_err(|e| Fault::new(FaultKind::SessionHistoryCursorInvalid, e.to_string()))?;
         let window = self.history_cursor(request.cursor.as_deref(), request.direction)?;
-        let retained = self.access.read(caller, || {
+        let (retained, source) = self.access.read(caller, || {
             self.ensure_visible()?;
             let mut state = self.state.lock().expect("Session mutex poisoned");
             // Unload retains accepted content, including unconfirmed saves.
             // Readability is independent of Runtime residency and persistence.
             if let Some(history) = &state.readable_history {
                 return self
-                    .history_page(history, &state.tree, window, request)
-                    .map(Some);
+                    .history_page(
+                        history,
+                        &state.tree,
+                        state.info.config.source,
+                        window,
+                        request,
+                    )
+                    .map(|page| (Some(page), state.info.config.source));
             }
             // Only a continuation can reuse a validated fixed window. A fresh
             // query must still read/validate the current file and capture its tail.
@@ -127,10 +133,10 @@ impl SessionController {
                 if page.0.data.next_cursor.is_none() {
                     state.cold_history = None;
                 }
-                return Ok(Some(page));
+                return Ok((Some(page), state.info.config.source));
             }
             state.cold_history = None;
-            Ok(None)
+            Ok((None, state.info.config.source))
         })?;
         if let Some(page) = retained {
             return Ok(page);
@@ -173,7 +179,7 @@ impl SessionController {
         diagnostic::emit(record);
         let mut content = cold.and_then(|entries| {
             entries
-                .map(|entries| self.cold_history_page(&entries, window, request))
+                .map(|entries| self.cold_history_page(&entries, source, window, request))
                 .transpose()
         });
         loop {
@@ -189,7 +195,13 @@ impl SessionController {
                     // The owner may already have accepted newer, unconfirmed
                     // records. Never replace them with a cold opening snapshot.
                     return self
-                        .history_page(history, &state.tree, window, request)
+                        .history_page(
+                            history,
+                            &state.tree,
+                            state.info.config.source,
+                            window,
+                            request,
+                        )
                         .map(Some);
                 }
                 Self::available(&state)?;
@@ -224,6 +236,7 @@ impl SessionController {
     fn cold_history_page(
         &self,
         history: &[HistoryRecord],
+        source: AgentSource,
         window: Option<HistoryWindow>,
         request: &HistoryReadRequest,
     ) -> Result<
@@ -243,7 +256,7 @@ impl SessionController {
         let upper = cursor.upper;
         let items = tree.route()[range.clone()]
             .iter()
-            .map(|&index| route_record(&history[index], &tree))
+            .map(|&index| route_record(&history[index], &tree, source))
             .collect();
         let page = self.history_snapshot(items, cursor)?;
         let cache = page.0.data.next_cursor.as_ref().and_then(|_| {
@@ -254,6 +267,7 @@ impl SessionController {
                 range.end,
                 upper,
                 request.direction,
+                source,
             )
         });
         Ok((page, cache, tree))
@@ -279,13 +293,14 @@ impl SessionController {
         &self,
         history: &[HistoryRecord],
         tree: &minicore_host_storage::HistoryTree,
+        source: AgentSource,
         window: Option<HistoryWindow>,
         request: &HistoryReadRequest,
     ) -> Result<HistoryReadPage, Fault> {
         let cursor = self.history_range(tree.route().len(), tree.generation(), window, request)?;
         let items = tree.route()[cursor.range.clone()]
             .iter()
-            .map(|&index| route_record(&history[index], tree))
+            .map(|&index| route_record(&history[index], tree, source))
             .collect();
         self.history_snapshot(items, cursor)
     }
@@ -426,6 +441,7 @@ impl ColdHistoryCache {
         end: usize,
         upper: usize,
         direction: HistoryDirection,
+        source: AgentSource,
     ) -> Option<Self> {
         let backward = direction == HistoryDirection::Backward;
         let count = if backward { end } else { upper - start }.min(Self::MAX_RECORDS);
@@ -443,7 +459,7 @@ impl ColdHistoryCache {
             if serde_json::to_writer(&mut budget, record).is_err() {
                 break;
             }
-            items.push(route_record(record, tree));
+            items.push(route_record(record, tree, source));
         }
         if items.is_empty() {
             return None;
@@ -477,7 +493,7 @@ impl std::io::Write for CacheByteBudget {
 }
 
 impl HistoryRecordData {
-    pub(in crate::session) fn from_record(record: &HistoryRecord) -> Self {
+    pub(in crate::session) fn from_record(record: &HistoryRecord, source: AgentSource) -> Self {
         let response_index = match &record.entry {
             HistoryEntry::Runtime {
                 response_index,
@@ -487,14 +503,18 @@ impl HistoryRecordData {
             | HistoryEntry::Partial { response_index, .. } => Some(u64::from(*response_index)),
             _ => None,
         };
+        let mut item = HistoryItemData::from_entry(&record.entry)
+            .expect("every native record has a public projection");
+        if let HistoryItemData::Assistant { response } = &mut item {
+            response.apply_recorded_usage(record.provider_tokens, source);
+        }
         Self {
             position: record.position,
             recorded_at: record.recorded_at,
             turn_id: record.entry.turn_id().cloned(),
             response_index,
             delegations: record.delegations.clone(),
-            item: HistoryItemData::from_entry(&record.entry)
-                .expect("every native record has a public projection"),
+            item,
         }
     }
 }
@@ -625,8 +645,9 @@ mod tests;
 fn route_record(
     record: &HistoryRecord,
     tree: &minicore_host_storage::HistoryTree,
+    source: AgentSource,
 ) -> HistoryRecordData {
-    let mut row = HistoryRecordData::from_record(record);
+    let mut row = HistoryRecordData::from_record(record, source);
     row.position = tree.position(record.position as usize) as u64;
     if let HistoryItemData::Compaction {
         source_position, ..

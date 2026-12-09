@@ -282,7 +282,7 @@ async fn task055_native_legacy_rows_are_not_assigned_adjacent_known_input_facts(
         .as_ref()
         .unwrap()
         .iter()
-        .map(HistoryRecordData::from_record)
+        .map(|record| HistoryRecordData::from_record(record, AgentSource::Native))
         .collect::<Vec<_>>();
     for position in [0, 2] {
         let expected = serde_json::json!({"kind":"user", "text":"same text"});

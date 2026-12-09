@@ -181,6 +181,8 @@ pub(super) fn setup(
                 parent: None,
                 delegation_root: None,
                 closed: None,
+                external_session: None,
+                external_context: None,
             },
         ))
         .unwrap();

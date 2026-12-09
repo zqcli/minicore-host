@@ -106,6 +106,15 @@ impl SessionController {
     ) -> Result<CompactReceipt, Fault> {
         self.ensure_executor()?;
         let info = self.info(caller)?;
+        if !info.config.source.is_native() {
+            return Err(Fault::new(
+                FaultKind::SessionConfigInvalid,
+                format!(
+                    "compaction is managed internally by external harness `{}`",
+                    info.config.source
+                ),
+            ));
+        }
         let resolver = self.resources_owned()?;
         let compaction_prompts = resolver.compaction_prompts();
         let preparation = resolver.resolve_for_compaction(info.config.clone());

@@ -40,9 +40,10 @@ pub use session_tree::*;
 mod types;
 mod usage;
 pub use usage::{
-    DailyUsageRow, KeyUsageRow, ModelUsageRow, SessionUsageRow, ToolUsageRow, UsageAmount,
-    UsageMessageTotals, UsageQueryRequest, UsageQueryResult, UsageRangeKind, UsageRateTotals,
-    UsageTokenTotals, UsageTotalCoverage,
+    DailyUsageRow, KeyUsageRow, ModelUsageRow, QuotaAgentTarget, QuotaBucketRow, QuotaGroupRow,
+    QuotaProfileRow, QuotaStatus, SessionUsageRow, ToolUsageRow, UsageAmount, UsageMessageTotals,
+    UsageQueryRequest, UsageQueryResult, UsageQuotaRequest, UsageQuotaResult, UsageRangeKind,
+    UsageRateTotals, UsageTokenTotals, UsageTotalCoverage,
 };
 
 pub use backend::{
@@ -53,8 +54,9 @@ mod resources;
 pub use control::{CallerContext, ConnectionHandle, NetworkStatus};
 pub use host::{Host, HostProcessControl, HostProcessSnapshot, WorkspaceSnapshot};
 pub use resources::{
-    BoundCompactionResources, BoundResources, CompactionResourceFuture, ResourceFuture,
-    ResourceResolver,
+    BoundCompactionResources, BoundHarnessResources, BoundResources, CompactionResourceFuture,
+    HarnessResourceFuture, HarnessRunner, HarnessTurnRequest, HarnessTurnSink, QuotaQueryFuture,
+    ResourceFuture, ResourceResolver,
 };
 pub use session::{
     ApprovalAnswer, InteractionAnswerData, SessionSubscription, ToolOutputBinding, ToolOutputLease,

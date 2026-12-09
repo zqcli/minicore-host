@@ -168,7 +168,11 @@ impl ToolOutputLease {
             .get_mut(&self.source().tool_call_id)
             .unwrap();
         let diagnostic = session.publish_tool_finished(self.source().clone(), record, revision);
+        let transitioned = diagnostic.is_some();
         drop(state);
+        if transitioned {
+            session.changed.notify_waiters();
+        }
         diagnostic::emit(diagnostic);
         Ok(())
     }
@@ -261,6 +265,7 @@ impl SessionController {
         // Complete assistant history establishes the invocation before its real
         // tool starts. Check the full arguments exactly once when minting this
         // context, never on a chunk callback or a sink/worker-lease clone.
+        let is_native = active.info.config.source.is_native();
         let record = state
             .output
             .get(&binding.turn_id)?
@@ -269,7 +274,7 @@ impl SessionController {
             .filter(|record| {
                 record.data.result.is_none()
                     && record.data.state.name == invocation.tool_name.as_str()
-                    && record.data.arguments == invocation.arguments
+                    && (!is_native || record.data.arguments == invocation.arguments)
                     && record
                         .owned_output
                         .as_ref()

@@ -53,7 +53,14 @@ impl SessionController {
         if let Some(result) = self.retained_result_snapshot(caller, id)? {
             return Ok(result);
         }
-        let data = project_saved(id, &saved?)?;
+        let source = self
+            .state
+            .lock()
+            .expect("Session mutex poisoned")
+            .info
+            .config
+            .source;
+        let data = project_saved(id, &saved?, source)?;
         // Projection does not hold any admission guard. Validate again before
         // exposing a possibly large result, including races during projection.
         if let Some(result) = self.retained_result_snapshot(caller, id)? {
@@ -70,10 +77,14 @@ impl SessionController {
     }
 }
 
-fn project_saved(id: &TurnId, records: &[HistoryRecord]) -> Result<TurnResultData, Fault> {
+fn project_saved(
+    id: &TurnId,
+    records: &[HistoryRecord],
+    source: AgentSource,
+) -> Result<TurnResultData, Fault> {
     let rows = records
         .iter()
-        .map(HistoryRecordData::from_record)
+        .map(|record| HistoryRecordData::from_record(record, source))
         .collect::<Vec<_>>();
     let (history, partials, terminal) = project_records(id, &rows);
     Ok(TurnResultData {

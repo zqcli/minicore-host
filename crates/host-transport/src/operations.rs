@@ -6,7 +6,7 @@ use minicore_host_core::{
     SessionHistorySnapshot, SessionInfo, SessionListPage, SessionListRequest, SessionSnapshot,
     SessionTreeSelectionSnapshot, SessionTreeSnapshot, ToolCallSnapshot, ToolTextSnapshot,
     TurnDetailsSnapshot, TurnListSnapshot, TurnResultSnapshot, UsageQueryRequest, UsageQueryResult,
-    WorkspaceSnapshot,
+    UsageQuotaRequest, UsageQuotaResult, WorkspaceSnapshot,
 };
 use minicore_host_protocol::*;
 use minicore_host_runtime::tools::ToolSpec;
@@ -234,6 +234,7 @@ operations! {
     ListNetworks, NetworkList, Empty => Vec<NetworkDescription>, |h, c, _p| { h.network_list(&c) };
     SelectNetwork, NetworkSelect, NetworkSelectRequest => NetworkSelectResult, |h, c, p| { h.network_select(&c, p) };
     QueryUsage, UsageQuery, UsageQueryRequest => UsageQueryResult, |h, c, p| { h.usage_query(&c, p).await };
+    QueryUsageQuota, UsageQuota, UsageQuotaRequest => UsageQuotaResult, |h, c, p| { h.usage_quota(&c, p).await };
     WorkspaceRoots, WorkspaceRoots, Empty => DirectoryRoots, |h, c, _p| { h.workspace_roots(&c) };
     WorkspaceList, WorkspaceList, DirectoryListRequest => DirectoryListResult, |h, c, p| { h.workspace_list(&c, p).await };
     WorkspaceMkdir, WorkspaceMkdir, DirectoryMkdirRequest => DirectoryMkdirReceipt, |h, c, p| { h.workspace_mkdir(&c, p).await };

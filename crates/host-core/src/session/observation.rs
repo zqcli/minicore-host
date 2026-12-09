@@ -66,7 +66,7 @@ impl Body {
     }
 }
 pub(super) struct ToolRecord {
-    history_record: Option<(u64, Timestamp)>,
+    pub(super) history_record: Option<(u64, Timestamp)>,
     pub(super) started_at: Option<Instant>,
     pub(super) data: ToolCallData,
     pub(super) output: BTreeMap<String, Body>,
@@ -109,6 +109,8 @@ impl SessionController {
             fault: info.fault.clone(),
             persistence_fault: info.persistence_fault.clone(),
             cleanup_faults: info.cleanup_faults.clone(),
+            context_used_tokens: info.context_used_tokens,
+            context_window_tokens: info.context_window_tokens,
         }
     }
     pub(super) fn retained_turn_state(state: &SessionState, info: &TurnInfo) -> TurnStateData {
@@ -242,35 +244,39 @@ impl SessionController {
                             }
                             AssistantPart::ToolCall(call) => {
                                 let id = ToolCallId(call.tool_call_id().as_str().to_owned());
-                                let record = ToolRecord {
-                                    history_record: None,
-                                    started_at: None,
-                                    data: ToolCallData {
-                                        state: ToolCallStateData {
-                                            runner_revision: revision,
-                                            response_index,
-                                            name: call.name().as_str().to_owned(),
-                                            state: ToolCallState::Pending,
-                                            progress: None,
-                                            delegations: Vec::new(),
-                                            outcome: None,
+                                if let std::collections::btree_map::Entry::Vacant(slot) =
+                                    observation.tools.entry(id.clone())
+                                {
+                                    let record = ToolRecord {
+                                        history_record: None,
+                                        started_at: None,
+                                        data: ToolCallData {
+                                            state: ToolCallStateData {
+                                                runner_revision: revision,
+                                                response_index,
+                                                name: call.name().as_str().to_owned(),
+                                                state: ToolCallState::Pending,
+                                                progress: None,
+                                                delegations: Vec::new(),
+                                                outcome: None,
+                                            },
+                                            arguments: call.arguments().clone(),
+                                            result: None,
                                         },
-                                        arguments: call.arguments().clone(),
-                                        result: None,
-                                    },
-                                    output: BTreeMap::new(),
-                                    owned_output: None,
-                                };
-                                self.access.observation.publish(ObservationEvent::State(
-                                    StateEvent::Toolcall {
-                                        source: ToolCallIdentity {
-                                            turn: source.clone(),
-                                            tool_call_id: id.clone(),
+                                        output: BTreeMap::new(),
+                                        owned_output: None,
+                                    };
+                                    self.access.observation.publish(ObservationEvent::State(
+                                        StateEvent::Toolcall {
+                                            source: ToolCallIdentity {
+                                                turn: source.clone(),
+                                                tool_call_id: id,
+                                            },
+                                            data: record.data.state.clone(),
                                         },
-                                        data: record.data.state.clone(),
-                                    },
-                                ));
-                                observation.tools.insert(id, record);
+                                    ));
+                                    slot.insert(record);
+                                }
                             }
                             AssistantPart::WebSearch(call) => {
                                 let entry = observation
@@ -307,6 +313,8 @@ impl SessionController {
                         .entry("reasoning".into())
                         .or_default()
                         .complete(reasoning);
+                    let mut response: crate::ModelResponseData = result.into();
+                    response.apply_recorded_usage(native.provider_tokens, state.info.config.source);
                     self.access.observation.publish(ObservationEvent::Activity(
                         ActivityEvent::ModelFinished {
                             source: ModelOutputIdentity {
@@ -317,7 +325,7 @@ impl SessionController {
                                 history_position: state.tree.position(native.position as usize)
                                     as u64,
                                 recorded_at: native.recorded_at,
-                                result: result.into(),
+                                result: response,
                                 output_positions: positions(channels),
                             },
                         },

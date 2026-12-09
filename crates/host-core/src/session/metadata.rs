@@ -19,6 +19,14 @@ impl SessionRecordWork {
         baseline.data.last_outcome = self.candidate.data.last_outcome;
         baseline.data.parent = self.candidate.data.parent.clone();
         baseline.data.delegation_root = self.candidate.data.delegation_root.clone();
+        baseline.data.external_session = self.candidate.data.external_session.clone();
+        baseline.data.external_context = self.candidate.data.external_context.clone();
+        if !baseline.data.effective_config.source.is_native()
+            && baseline.data.title.is_none()
+            && self.candidate.data.title.is_some()
+        {
+            baseline.data.title = self.candidate.data.title.clone();
+        }
         baseline == self.candidate
     }
 }
@@ -45,6 +53,9 @@ impl SessionController {
                     && base.data.last_outcome == state.last_outcome
                     && base.data.parent == state.info.delegated_by
                     && base.data.delegation_root == state.info.delegation_root
+                    && base.data.external_session == state.external_session
+                    && base.data.external_context == state.external_context
+                    && base.data.title == state.info.title
             })
         {
             return;
@@ -81,6 +92,7 @@ impl SessionController {
             {
                 let mut state = self.state.lock().expect("Session mutex poisoned");
                 if state.lifecycle != SessionLifecycle::Open
+                    || !state.info.config.source.is_native()
                     || state.deleting
                     || state.releasing
                     || state.released
@@ -130,6 +142,7 @@ impl SessionController {
                 config.web_search = next_web_search;
                 if state.info.mode == StorageMode::Persistent {
                     let mut candidate = self.record(&state);
+                    candidate.data.external_context = None;
                     candidate.data.effective_config = config;
                     candidate.data.config_revision = next_revision;
                     let (sender, receiver) = oneshot::channel();
@@ -142,6 +155,7 @@ impl SessionController {
                         next_revision,
                     )
                 } else {
+                    state.external_context = None;
                     state.info.config = config;
                     state.info.config_revision = next_revision;
                     if state.block_reason.as_ref().is_some_and(|fault| {
@@ -191,6 +205,8 @@ impl SessionController {
         record.data.last_outcome = state.last_outcome;
         record.data.parent = state.info.delegated_by.clone();
         record.data.delegation_root = state.info.delegation_root.clone();
+        record.data.external_session = state.external_session.clone();
+        record.data.external_context = state.external_context.clone();
         record.data.config_revision = state.info.config_revision;
         record.data.effective_config = state.info.config.clone();
         record
@@ -309,7 +325,12 @@ impl SessionController {
                         .info
                         .last_activity_at
                         .max(candidate.data.last_activity_at);
-                    state.info.title = candidate.data.title;
+                    if title_changed {
+                        state.info.title = candidate.data.title;
+                    }
+                    if state.info.config.model != candidate.data.effective_config.model {
+                        state.external_context = None;
+                    }
                     state.info.config = candidate.data.effective_config;
                     state.info.config_revision = candidate.data.config_revision;
                     if closing {
@@ -504,6 +525,9 @@ impl SessionController {
             let mut updated_record = None;
             if state.info.mode == StorageMode::Memory {
                 let title_changed = state.info.title != title;
+                if state.info.config.model != config.model {
+                    state.external_context = None;
+                }
                 state.info.config = config;
                 state.info.title = title;
                 state.info.config_revision = revision;
@@ -530,6 +554,9 @@ impl SessionController {
                 let _ = sender.send(Ok(state.info.clone()));
             } else {
                 let mut record = self.record(&state);
+                if state.info.config.model != config.model {
+                    record.data.external_context = None;
+                }
                 record.data.effective_config = config;
                 record.data.title = title;
                 record.data.config_revision = revision;
@@ -752,6 +779,8 @@ mod activity_tests {
                 parent: None,
                 delegation_root: None,
                 closed: None,
+                external_session: None,
+                external_context: None,
             },
         );
         store.create(&record).unwrap();

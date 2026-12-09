@@ -129,7 +129,8 @@ impl SessionController {
                     .iter()
                     .filter(|record| record.entry.turn_id() == Some(id))
                     .map(|record| {
-                        let mut row = HistoryRecordData::from_record(record);
+                        let mut row =
+                            HistoryRecordData::from_record(record, result.info.config.source);
                         row.position = state.tree.position(record.position as usize) as u64;
                         row
                     })

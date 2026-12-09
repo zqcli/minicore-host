@@ -93,6 +93,8 @@ fn failed_initial_history_sync_keeps_reserved_id_without_publishing_or_recreatin
             parent: None,
             delegation_root: None,
             closed: None,
+            external_session: None,
+            external_context: None,
         },
     );
     let history = session.canonical_path().join("history.jsonl");
@@ -163,6 +165,8 @@ fn partial_explicit_delete_can_continue_while_closed_ownership_record_remains() 
                 closed: Some(SessionClosure {
                     reason: "explicit".into(),
                 }),
+                external_session: None,
+                external_context: None,
             },
         ))
         .unwrap();

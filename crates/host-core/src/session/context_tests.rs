@@ -2,8 +2,13 @@
 //! routing is exercised separately in tests/session_context.rs. The gated
 //! backend wraps the real journal, including its original-range reconciliation.
 use super::*;
-use crate::backend::{JournalHistory, TestAppendFault};
+use crate::{
+    BoundHarnessResources, HarnessResourceFuture, HarnessRunner, HarnessTurnRequest,
+    PreparedTurnBinding,
+    backend::{JournalHistory, TestAppendFault},
+};
 use minicore_host_runtime::{
+    AssistantHistory,
     model::{
         Model, ModelCallContext, ModelDescriptor, ModelEvent, ModelFinishReason, ModelMessage,
         ModelRequest, ModelStartFuture, ModelStream, ReasoningPreference as RuntimeReasoning,
@@ -21,6 +26,7 @@ struct ScriptedModel {
     descriptor: ModelDescriptor,
     ordinary: AtomicUsize,
     utility: AtomicUsize,
+    external_turns: AtomicUsize,
 }
 impl Model for ScriptedModel {
     fn descriptor(&self) -> &ModelDescriptor {
@@ -49,6 +55,59 @@ impl Model for ScriptedModel {
         })
     }
 }
+fn reported_response(loop_id: LoopId, prompt_tokens: u64) -> HistoryItem {
+    HistoryItem::Assistant(AssistantHistory {
+        loop_id,
+        request_index: 0,
+        model: "test/model".parse().unwrap(),
+        reasoning: RuntimeReasoning::Auto,
+        content: vec![minicore_host_runtime::model::AssistantPart::Text(
+            Arc::from("ok"),
+        )],
+        provider_replay: None,
+        finish_reason: ModelFinishReason::Stop,
+        usage: Usage::new(10, 4, 0).with_provider_token_parts(Some(prompt_tokens), Some(5)),
+        timing: None,
+    })
+}
+
+impl HarnessRunner for ScriptedModel {
+    fn descriptor(&self) -> &ModelDescriptor {
+        &self.descriptor
+    }
+    fn usage_source(&self) -> Option<&minicore_host_runtime::model::ModelUsageSource> {
+        None
+    }
+    fn run_turn(
+        self: Arc<Self>,
+        request: HarnessTurnRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<(), Fault>> + Send>> {
+        Box::pin(async move {
+            let sink = request.sink;
+            sink.record_external_session(ExternalSessionRef {
+                harness: AgentSource::Agy,
+                session_id: "fixture-external-session".into(),
+            });
+            sink.begin_model_step(0);
+            match self.external_turns.fetch_add(1, Ordering::SeqCst) {
+                0 => {}
+                1 => {
+                    sink.report_external_title("Fixture External Title".into());
+                    sink.report_context_usage(278_862, Some(512_000));
+                }
+                2 => {
+                    // Both reports arrive before the metadata task can complete.
+                    sink.report_context_usage(1, Some(512_000));
+                    sink.report_context_usage(0, Some(512_000));
+                }
+                _ => unreachable!("unexpected fixture Turn"),
+            }
+            sink.commit_history_items(vec![reported_response(request.loop_id, 1_820_000)])
+                .await
+        })
+    }
+}
+
 struct Resources(Arc<ScriptedModel>);
 impl ResourceResolver for Resources {
     fn validate(&self, _: &SessionConfig) -> Result<(), Fault> {
@@ -67,6 +126,18 @@ impl ResourceResolver for Resources {
                 .unwrap(),
                 options: ExecutionOptions::default(),
             })
+        })
+    }
+    fn resolve_for_harness<'a>(
+        &'a self,
+        _: &'a SessionConfig,
+        _: PreparedTurnBinding,
+    ) -> HarnessResourceFuture<'a> {
+        Box::pin(async {
+            Ok(Some(BoundHarnessResources {
+                runner: self.0.clone(),
+                options: ExecutionOptions::default(),
+            }))
         })
     }
 }
@@ -113,6 +184,10 @@ struct Fixture {
     store: SessionStore,
 }
 fn fixture() -> Fixture {
+    fixture_for(AgentSource::Native)
+}
+
+fn fixture_for(source: AgentSource) -> Fixture {
     let directory = tempfile::tempdir().unwrap();
     let root = DataRoot::acquire(directory.path()).unwrap();
     let host_id = HostId::new().unwrap();
@@ -128,7 +203,10 @@ fn fixture() -> Fixture {
     let connection = access.connect().unwrap();
     let agent_id = AgentId::new().unwrap();
     let agent = host.agent(agent_id.clone(), StorageMode::Persistent);
-    let mut config = AgentConfig::default();
+    let mut config = AgentConfig {
+        source,
+        ..AgentConfig::default()
+    };
     config.session_defaults.model = "test/model".parse().unwrap();
     config.session_defaults.execution.compaction = CompactionSettings {
         enabled: false,
@@ -172,6 +250,8 @@ fn fixture() -> Fixture {
             parent: None,
             delegation_root: None,
             closed: None,
+            external_session: None,
+            external_context: None,
         },
     );
     store.create(&record).unwrap();
@@ -185,6 +265,7 @@ fn fixture() -> Fixture {
         .unwrap(),
         ordinary: AtomicUsize::new(0),
         utility: AtomicUsize::new(0),
+        external_turns: AtomicUsize::new(0),
     });
     let backend = Arc::new(GatedJournal {
         inner: Arc::new(JournalHistory::new(store.clone())),
@@ -442,4 +523,214 @@ async fn compaction_candidate_is_not_a_committed_projection_during_pending_or_fa
     );
     assert_eq!(fixture.model.utility.load(Ordering::SeqCst), utilities);
     assert_eq!(fixture.model.ordinary.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn compacted_native_suffix_is_not_current_occupancy_until_a_new_request() {
+    let fixture = fixture();
+    let state = fixture.session.state.lock().unwrap();
+    let summary = minicore_host_runtime::SummaryHistory {
+        content: Text::new("summary of the covered prefix"),
+    };
+    let mut raw = vec![
+        HistoryItem::Summary(summary.clone()),
+        reported_response(LoopId::new().unwrap(), 400),
+    ];
+    let history = context_history(2, &raw, AgentSource::Native, "test/model", None);
+    let occupancy = context_occupancy(&state, None, "test/model", Some(&history));
+    assert_eq!(occupancy.source, ContextOccupancySource::LastRequest);
+    assert_eq!(occupancy.used_tokens, Some(400));
+
+    let projection = ProjectionAtSource {
+        marker: minicore_host_storage::CompactionProjection::new(2, 1, summary),
+        source_items: 2,
+    };
+    let history = context_history(
+        3,
+        &raw,
+        AgentSource::Native,
+        "test/model",
+        Some(&projection),
+    );
+    let latest = history.latest_response.as_ref().unwrap();
+    assert!(!latest.covered_by_compaction);
+    assert!(!latest.valid_for_current_context);
+    let occupancy = context_occupancy(&state, None, "test/model", Some(&history));
+    assert_eq!(occupancy.source, ContextOccupancySource::Unknown);
+    assert_eq!(occupancy.used_tokens, None);
+
+    raw.push(reported_response(LoopId::new().unwrap(), 250));
+    let history = context_history(
+        4,
+        &raw,
+        AgentSource::Native,
+        "test/model",
+        Some(&projection),
+    );
+    assert!(
+        history
+            .latest_response
+            .as_ref()
+            .unwrap()
+            .valid_for_current_context
+    );
+    let occupancy = context_occupancy(&state, None, "test/model", Some(&history));
+    assert_eq!(occupancy.source, ContextOccupancySource::LastRequest);
+    assert_eq!(occupancy.used_tokens, Some(250));
+}
+
+#[tokio::test]
+async fn external_occupancy_uses_only_reports_and_survives_reopen_until_model_change() {
+    let fixture = fixture_for(AgentSource::Agy);
+    let caller = fixture.connection.caller();
+    for (index, expected) in [None, Some(278_862), Some(0)].into_iter().enumerate() {
+        send(&fixture);
+        let settled = until(&fixture, |context| {
+            context.data.active_turn.is_none()
+                && context
+                    .data
+                    .history
+                    .as_ref()
+                    .is_some_and(|history| history.raw_items == 2 * (index as u64 + 1))
+        })
+        .await;
+        assert_eq!(settled.data.source, AgentSource::Agy);
+        let latest = settled.data.history.unwrap().latest_response.unwrap();
+        assert_eq!(latest.prompt_tokens, Some(1_820_000));
+        assert_eq!(latest.scope, UsageScope::TurnAggregate);
+        assert!(!latest.valid_for_current_context);
+        let occupancy = settled.data.occupancy.unwrap();
+        assert_eq!(occupancy.used_tokens, expected);
+        assert_eq!(occupancy.window_tokens, expected.map(|_| 512_000));
+        assert_eq!(
+            occupancy.source,
+            if expected.is_some() {
+                ContextOccupancySource::ExternalReported
+            } else {
+                ContextOccupancySource::Unknown
+            }
+        );
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            fixture.session.wait_quiescent_owned(),
+        )
+        .await
+        .unwrap();
+        let saved = fixture.store.load().unwrap();
+        if index >= 1 {
+            assert_eq!(saved.data.title.as_deref(), Some("Fixture External Title"));
+        }
+        assert_eq!(
+            saved
+                .data
+                .external_context
+                .map(|snapshot| snapshot.used_tokens),
+            expected
+        );
+    }
+
+    let fault = fixture
+        .session
+        .tree_select(
+            &caller,
+            SessionTreeSelectRequest {
+                turn_id: None,
+                edit_prompt: false,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(fault.kind(), Some(FaultKind::SessionConfigInvalid));
+
+    let Fixture {
+        _directory,
+        connection,
+        session,
+        backend,
+        model: _model,
+        store,
+    } = fixture;
+    let host_id = session.host_id.clone();
+    let incarnation = session.incarnation.clone();
+    let access = session.access.clone();
+    let resources = session.resources_owned().unwrap();
+    session.begin_host_shutdown_owned(true);
+    tokio::time::timeout(Duration::from_secs(5), session.wait_quiescent_owned())
+        .await
+        .unwrap();
+    session.release_host_resources_owned().await.unwrap();
+    drop(session);
+    drop(backend);
+    let reopened = SessionController::from_record(
+        store.load().unwrap(),
+        store.clone(),
+        host_id,
+        incarnation,
+        access,
+        resources,
+        Arc::new(AtomicBool::new(true)),
+        true,
+    );
+    let _keep = (&_directory, &connection);
+    let cold = reopened.context(&caller).await.unwrap();
+    assert!(cold.data.history.is_none());
+    assert_eq!(
+        cold.data.occupancy.unwrap(),
+        ContextOccupancy {
+            used_tokens: Some(0),
+            window_tokens: Some(512_000),
+            source: ContextOccupancySource::ExternalReported,
+        }
+    );
+    let page = reopened
+        .history_read(
+            &caller,
+            &HistoryReadRequest {
+                cursor: None,
+                limit: 32,
+                direction: HistoryDirection::Forward,
+            },
+        )
+        .await
+        .unwrap();
+    let responses = page
+        .data
+        .items
+        .iter()
+        .filter_map(|row| match &row.item {
+            crate::HistoryItemData::Assistant { response } => Some(response),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(responses.len(), 3);
+    for response in responses {
+        assert_eq!(response.usage_scope, UsageScope::TurnAggregate);
+        assert_eq!(response.prompt_tokens, Some(1_820_000));
+        assert_eq!(response.generated_tokens, Some(5));
+    }
+
+    let history_path = store.canonical_path().join("history.jsonl");
+    let history_before = read_history_bytes(&history_path).unwrap();
+    let mut config = reopened.info(&caller).unwrap().config;
+    config.model = "test/other-model".parse().unwrap();
+    reopened
+        .update_candidate_async(&caller, cold.data.config_revision, config, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        reopened
+            .context(&caller)
+            .await
+            .unwrap()
+            .data
+            .occupancy
+            .unwrap(),
+        ContextOccupancy {
+            used_tokens: None,
+            window_tokens: None,
+            source: ContextOccupancySource::Unknown,
+        }
+    );
+    assert!(store.load().unwrap().data.external_context.is_none());
+    assert_eq!(read_history_bytes(history_path).unwrap(), history_before);
 }

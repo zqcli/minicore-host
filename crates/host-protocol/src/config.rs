@@ -1,6 +1,10 @@
 use crate::{ValidationError, invalid, validated_dto};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::{collections::BTreeSet, fmt, str::FromStr};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    str::FromStr,
+};
 
 /// Preserves Runtime's full reference string, including provider/namespace.
 /// The 256-byte grammar restriction is inherited from Runtime, not a Host quota.
@@ -259,7 +263,145 @@ fn validate_session_fields(
     Ok(())
 }
 
+/// Execution backend source for an Agent/Session.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentSource {
+    #[default]
+    Native,
+    Agy,
+}
+impl AgentSource {
+    /// Whether this source executes via MiniCore's native model/tool loop.
+    pub const fn is_native(&self) -> bool {
+        matches!(self, Self::Native)
+    }
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::Agy => "agy",
+        }
+    }
+}
+impl fmt::Display for AgentSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Policy governing whether an external harness may invoke its own built-in tools.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuiltinToolsPolicy {
+    /// Disable/block external harness built-in tools so MiniCore MCP tools are used exclusively.
+    #[default]
+    Deny,
+    /// Allow external harness built-in tools alongside MiniCore MCP tools.
+    Allow,
+}
+impl BuiltinToolsPolicy {
+    pub const fn is_default(&self) -> bool {
+        matches!(self, Self::Deny)
+    }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Configuration for a non-native external agent harness (e.g., `source: "agy"`).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HarnessConfig {
+    /// Optional isolated profile root directory (e.g., `"~/.local/share/agy-profiles/account2"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_dir: Option<String>,
+    /// Optional relative app-data directory under `--gemini-dir` (defaults to `"antigravity-cli"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_data_dir: Option<String>,
+    /// Optional executable path or binary name (defaults to `"agy"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// Extra CLI arguments appended to the harness launch command.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// Extra environment variables (supports `"$ENV_VAR"` references).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    /// Optional ACP authentication method ID (defaults to `"oauth-personal"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_method: Option<String>,
+    /// Whether to include the external harness's default customizations (defaults to `false`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub include_default_customizations: bool,
+    /// Whether to deny or allow external harness built-in tools (defaults to `deny`).
+    #[serde(default, skip_serializing_if = "BuiltinToolsPolicy::is_default")]
+    pub builtin_tools: BuiltinToolsPolicy,
+    /// Optional explicit custom agent name overriding the generated minimal bridge agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+}
+impl HarnessConfig {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if let Some(value) = &self.profile_dir {
+            nonblank(value, "harness profile_dir")?;
+        }
+        if let Some(value) = &self.app_data_dir {
+            nonblank(value, "harness app_data_dir")?;
+            if value.contains(['/', '\\']) || value == "." || value == ".." {
+                return Err(invalid(
+                    "harness app_data_dir must be a single relative directory name",
+                ));
+            }
+        }
+        if let Some(value) = &self.command {
+            nonblank(value, "harness command")?;
+        }
+        for arg in &self.args {
+            if arg.contains('\0') {
+                return Err(invalid("harness args must not contain NUL"));
+            }
+        }
+        for (key, value) in &self.env {
+            nonblank(key, "harness env key")?;
+            if key.contains('=') || value.contains('\0') {
+                return Err(invalid("harness env entry contains invalid characters"));
+            }
+        }
+        if let Some(value) = &self.auth_method {
+            nonblank(value, "harness auth_method")?;
+        }
+        if let Some(value) = &self.agent {
+            nonblank(value, "harness agent")?;
+        }
+        Ok(())
+    }
+}
+
+/// Durable reference to an external harness conversation/session ID for resume.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalSessionRef {
+    pub harness: AgentSource,
+    pub session_id: String,
+}
+
+/// Latest context occupancy reported for an external conversation and model.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalContextSnapshot {
+    pub model: ModelRef,
+    pub external_session_id: String,
+    pub used_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_tokens: Option<u64>,
+}
+
 validated_dto!(#[derive(Default)] AgentConfig, AgentConfigWire, "AgentConfigWire" {
+    #[serde(default, skip_serializing_if = "AgentSource::is_native")]
+    source: AgentSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    harness: Option<Box<HarnessConfig>>,
     role: Role,
     #[serde(default)]
     instructions: String,
@@ -267,13 +409,29 @@ validated_dto!(#[derive(Default)] AgentConfig, AgentConfigWire, "AgentConfigWire
 });
 impl AgentConfig {
     pub fn validate(&self) -> Result<(), ValidationError> {
+        if self.source.is_native() && self.harness.is_some() {
+            return Err(invalid(
+                "harness configuration is only allowed for non-native agent sources",
+            ));
+        }
+        if let Some(harness) = &self.harness {
+            harness.validate()?;
+        }
         self.role.validate()?;
         self.session_defaults.validate()
     }
     /// Build a complete independent candidate. A failed candidate leaves the
     /// original untouched; ownership/version/resource checks remain with owner.
     pub fn apply_patch(&self, patch: &AgentConfigPatch) -> Result<Self, ValidationError> {
+        let source = patch.source.unwrap_or(self.source);
+        let harness = match &patch.harness {
+            NullablePatch::Unchanged => self.harness.clone(),
+            NullablePatch::Set(value) => Some(Box::new(value.clone())),
+            NullablePatch::Clear => None,
+        };
         let candidate = Self {
+            source,
+            harness,
             role: patch.role.clone().unwrap_or_else(|| self.role.clone()),
             instructions: patch
                 .instructions
@@ -290,6 +448,10 @@ impl AgentConfig {
 }
 
 validated_dto!(SessionConfig, SessionConfigWire, "SessionConfigWire" {
+    #[serde(default, skip_serializing_if = "AgentSource::is_native")]
+    source: AgentSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    harness: Option<Box<HarnessConfig>>,
     role: Role,
     #[serde(default)]
     instructions: String,
@@ -310,6 +472,14 @@ impl Default for SessionConfig {
 }
 impl SessionConfig {
     pub fn validate(&self) -> Result<(), ValidationError> {
+        if self.source.is_native() && self.harness.is_some() {
+            return Err(invalid(
+                "harness configuration is only allowed for non-native session sources",
+            ));
+        }
+        if let Some(harness) = &self.harness {
+            harness.validate()?;
+        }
         self.role.validate()?;
         validate_session_fields(&self.execution, &self.tools, self.workspace.as_ref())
     }
@@ -320,6 +490,8 @@ impl SessionConfig {
         agent.validate()?;
         let defaults = &agent.session_defaults;
         Self {
+            source: agent.source,
+            harness: agent.harness.clone(),
             role: agent.role.clone(),
             instructions: agent.instructions.clone(),
             model: defaults.model.clone(),
@@ -499,6 +671,14 @@ pub struct AgentConfigPatch {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "present"
     )]
+    pub source: Option<AgentSource>,
+    #[serde(default, skip_serializing_if = "NullablePatch::is_unchanged")]
+    pub harness: NullablePatch<HarnessConfig>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
     pub role: Option<Role>,
     #[serde(
         default,
@@ -515,7 +695,11 @@ pub struct AgentConfigPatch {
 }
 impl AgentConfigPatch {
     pub fn is_empty(&self) -> bool {
-        self.role.is_none() && self.instructions.is_none() && self.session_defaults.is_none()
+        self.source.is_none()
+            && self.harness.is_unchanged()
+            && self.role.is_none()
+            && self.instructions.is_none()
+            && self.session_defaults.is_none()
     }
 }
 

@@ -128,6 +128,12 @@ impl SessionController {
         let (done, finished) = tokio::sync::oneshot::channel();
         self.access.accept(caller, || {
             let mut state = self.state.lock().expect("Session mutex poisoned");
+            if !state.info.config.source.is_native() {
+                return Err(Fault::new(
+                    FaultKind::SessionConfigInvalid,
+                    "branch selection is not supported for external harness sessions",
+                ));
+            }
             tree_idle(&state)?;
             state.preparing = true;
             let owner = Arc::clone(self);

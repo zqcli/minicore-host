@@ -278,6 +278,82 @@ pub struct SessionUsageRow {
     pub member_name: Option<String>,
 }
 
+/// Parameters for the read-only on-demand `usage.quota` Host operation.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UsageQuotaRequest {
+    /// Bypass the short Host-side TTL cache and re-probe configured profiles.
+    #[serde(default)]
+    pub force: bool,
+    /// Optional profile name filter (e.g., `"default"`, `"account2"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+}
+
+/// Probe status for a single external harness profile.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaStatus {
+    Ok,
+    Unavailable,
+    Error,
+}
+
+/// One quota window bucket (e.g., 5-hour or weekly remaining fraction).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QuotaBucketRow {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<String>,
+    /// Remaining quota percentage in `[0.0, 100.0]`.
+    pub remaining_pct: f64,
+    /// RFC3339 UTC timestamp when this quota bucket resets, if active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<String>,
+}
+
+/// Logical model group sharing a set of quota buckets.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QuotaGroupRow {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub buckets: Vec<QuotaBucketRow>,
+}
+
+/// Quota snapshot for one deduplicated external harness profile.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QuotaProfileRow {
+    pub source: minicore_host_protocol::AgentSource,
+    pub profile: String,
+    #[serde(default)]
+    pub agents: Vec<String>,
+    pub status: QuotaStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub groups: Vec<QuotaGroupRow>,
+}
+
+/// Structured snapshot returned by `usage.quota`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsageQuotaResult {
+    #[serde(default)]
+    pub profiles: Vec<QuotaProfileRow>,
+}
+
+/// Non-secret agent/profile target passed by Host to `ResourceResolver::query_quota`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QuotaAgentTarget {
+    pub agent_name: String,
+    pub source: minicore_host_protocol::AgentSource,
+    pub harness: Option<minicore_host_protocol::HarnessConfig>,
+}
+
 /// Full structured snapshot returned by `usage.query`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct UsageQueryResult {
@@ -399,7 +475,24 @@ impl StoredUsageRequest {
             || self.cache_write.is_some()
     }
 
+    fn is_zero_placeholder(&self) -> bool {
+        self.provider_total == Some(0)
+            && self.provider_tokens
+                == Some(ProviderTokenParts {
+                    input: Some(0),
+                    output: Some(0),
+                })
+            && self.input == Some(0)
+            && self.output == Some(0)
+            && self.reasoning == Some(0)
+            && self.cache_read == Some(0)
+            && self.cache_write == Some(0)
+    }
+
     fn counts_in_usage(&self) -> bool {
+        if self.is_zero_placeholder() {
+            return false;
+        }
         self.kind.is_response() || self.has_reported_usage()
     }
 
@@ -452,11 +545,19 @@ impl StoredUsageRequest {
         }
     }
 
+    fn has_single_request_timing(&self) -> bool {
+        !matches!(
+            self.source.as_ref().map(|s| &s.credential),
+            Some(ModelCredentialSource::Profile(_))
+        )
+    }
+
     fn key_profile(&self) -> String {
         let label = match self.source.as_ref().map(|s| &s.credential) {
             Some(ModelCredentialSource::Environment(name)) => name,
             Some(ModelCredentialSource::Inline) => "(inline)",
             Some(ModelCredentialSource::External) => "(external)",
+            Some(ModelCredentialSource::Profile(name)) => name,
             None => "(unknown)",
         };
         format!("{} · {label}", self.provider())
@@ -1383,18 +1484,20 @@ fn compute_rates(requests: &[&StoredUsageRequest]) -> UsageRateTotals {
         complete_tokens &= amount.total_coverage.is_none() && amount.total.is_some();
         total_tok = total_tok.saturating_add(tok);
         timeline.push((r.recorded_at_ms, tok));
-        if let Some(ttft) = r.first_token_ms {
-            ttft_sum += ttft as f64;
-            ttft_n += 1;
-        }
-        if let Some(out) = r.generated_tokens()
-            && out >= 10
-            && let (Some(ft), Some(dur)) = (r.first_token_ms, r.duration_ms)
-            && let Some(gen_ms) = dur.checked_sub(ft)
-            && gen_ms > 0
-        {
-            speed_tok = speed_tok.saturating_add(out);
-            speed_ms = speed_ms.saturating_add(gen_ms);
+        if r.has_single_request_timing() {
+            if let Some(ttft) = r.first_token_ms {
+                ttft_sum += ttft as f64;
+                ttft_n += 1;
+            }
+            if let Some(out) = r.generated_tokens()
+                && out >= 10
+                && let (Some(ft), Some(dur)) = (r.first_token_ms, r.duration_ms)
+                && let Some(gen_ms) = dur.checked_sub(ft)
+                && gen_ms > 0
+            {
+                speed_tok = speed_tok.saturating_add(out);
+                speed_ms = speed_ms.saturating_add(gen_ms);
+            }
         }
     }
 
@@ -1920,5 +2023,78 @@ mod tests {
         assert_eq!(single_child.tokens.total, Some(2_600));
         assert_eq!(single_child.by_tool[0].name, "bash");
         assert_eq!(single_child.messages.user, 1);
+    }
+
+    #[test]
+    fn zero_placeholder_acp_waves_do_not_inflate_requests_or_rpm() {
+        let placeholder = StoredUsageRequest {
+            position: 1,
+            recorded_at_ms: 1_795_860_000_000,
+            model: "gemini-4-hydrogen".into(),
+            source: None,
+            kind: UsageKind::Response,
+            provider_tokens: Some(ProviderTokenParts {
+                input: Some(0),
+                output: Some(0),
+            }),
+            provider_total: Some(0),
+            input: Some(0),
+            output: Some(0),
+            reasoning: Some(0),
+            cache_read: Some(0),
+            cache_write: Some(0),
+            first_token_ms: None,
+            duration_ms: None,
+        };
+        let metered = StoredUsageRequest {
+            position: 2,
+            recorded_at_ms: 1_795_860_005_000,
+            model: "gemini-4-hydrogen".into(),
+            source: None,
+            kind: UsageKind::Response,
+            provider_tokens: Some(ProviderTokenParts {
+                input: Some(10_000),
+                output: Some(500),
+            }),
+            provider_total: Some(10_500),
+            input: Some(1_000),
+            output: Some(300),
+            reasoning: Some(200),
+            cache_read: Some(9_000),
+            cache_write: Some(0),
+            first_token_ms: None,
+            duration_ms: None,
+        };
+        assert!(!placeholder.counts_in_usage());
+        assert!(metered.counts_in_usage());
+    }
+
+    #[test]
+    fn external_profile_requests_do_not_pollute_speed_or_ttft_rates() {
+        let external = StoredUsageRequest {
+            position: 1,
+            recorded_at_ms: 1_795_860_000_000,
+            model: "gemini-4-neon".into(),
+            source: Some(ModelUsageSource {
+                provider: "agy".into(),
+                credential: ModelCredentialSource::Profile("default".into()),
+            }),
+            kind: UsageKind::Response,
+            provider_tokens: Some(ProviderTokenParts {
+                input: Some(10_000),
+                output: Some(1_000),
+            }),
+            provider_total: Some(11_000),
+            input: Some(1_000),
+            output: Some(500),
+            reasoning: Some(500),
+            cache_read: Some(9_000),
+            cache_write: Some(0),
+            first_token_ms: Some(2_000),
+            duration_ms: Some(12_000),
+        };
+        let rates = compute_rates(&[&external]);
+        assert_eq!(rates.avg_ttft_ms, None);
+        assert_eq!(rates.speed_tok_s, None);
     }
 }

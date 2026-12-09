@@ -505,6 +505,8 @@ impl AgentOwner {
                     effective_config: prepared.config,
                     parent: None,
                     delegation_root: None,
+                    external_session: None,
+                    external_context: None,
                     closed: None,
                 },
             );

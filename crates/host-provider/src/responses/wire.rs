@@ -189,24 +189,52 @@ pub(super) enum SearchSource {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
+pub(super) enum UrlCitationKind {
+    UrlCitation,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(super) struct UrlCitationAnnotation {
+    #[serde(rename = "type")]
+    pub kind: UrlCitationKind,
+    pub start_index: usize,
+    pub end_index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(untagged)]
 pub(super) enum Annotation {
-    UrlCitation {
-        start_index: usize,
-        end_index: usize,
-        title: String,
-        url: String,
-    },
+    UrlCitation(UrlCitationAnnotation),
+    /// Preserves other Responses API annotation variants (e.g. `file_citation`,
+    /// `container_file_citation`, `file_path`, or provider-extended citations)
+    /// verbatim for replay without aborting streaming turns.
+    Other(serde_json::Map<String, Value>),
 }
 
 impl Annotation {
     pub fn valid(&self) -> bool {
         match self {
-            Self::UrlCitation {
-                start_index,
-                end_index,
-                ..
-            } => start_index <= end_index,
+            Self::UrlCitation(citation) => citation.start_index <= citation.end_index,
+            Self::Other(map) => {
+                let has_kind = map
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|kind| !kind.is_empty());
+                if !has_kind {
+                    return false;
+                }
+                match (
+                    map.get("start_index").and_then(Value::as_u64),
+                    map.get("end_index").and_then(Value::as_u64),
+                ) {
+                    (Some(start), Some(end)) => start <= end,
+                    _ => true,
+                }
+            }
         }
     }
 }

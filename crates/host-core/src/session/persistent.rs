@@ -57,6 +57,8 @@ impl SessionController {
             .delegation_root
             .clone()
             .or_else(|| record.data.parent.clone());
+        state.external_session = record.data.external_session.clone();
+        state.external_context = record.data.external_context.clone();
         if let Some(closed) = &record.data.closed {
             state.end_reason = Some(closed.reason.clone());
             state.lifecycle = SessionLifecycle::Closed;

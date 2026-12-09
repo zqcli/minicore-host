@@ -3,7 +3,11 @@ use crate::{
     HostConfig, HostPrompts, LogSettings, NetworkProfile, RemoteSettings, invalid,
     provider_file::{self, ModelFile, ProviderFile},
 };
-use minicore_host_protocol::{AgentConfig, Fault, ModelRef, Role, SessionDefaults, ToolBinding};
+use minicore_host_protocol::{
+    AgentConfig, AgentSource, ApprovalMode, CompactionSettings, ExecutionSettings, Fault,
+    HarnessConfig, ModelRef, ReasoningPreference, Role, SessionDefaults, ToolBinding,
+    WebSearchMode, WorkspaceRef,
+};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -74,11 +78,92 @@ pub(crate) struct HostFile {
     pub(crate) remote: RemoteSettings,
     pub(crate) logging: LogSettings,
 }
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct AgentExecutionFile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) approval: Option<ApprovalMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) model_timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) tool_timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) model_retry_base_delay_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) compaction: Option<CompactionSettings>,
+}
+impl AgentExecutionFile {
+    fn into_settings(self, source: AgentSource) -> ExecutionSettings {
+        let defaults = ExecutionSettings::default();
+        ExecutionSettings {
+            approval: self.approval.unwrap_or(if source.is_native() {
+                ApprovalMode::Ask
+            } else {
+                ApprovalMode::Auto
+            }),
+            model_timeout_ms: self.model_timeout_ms.unwrap_or(defaults.model_timeout_ms),
+            tool_timeout_ms: self.tool_timeout_ms.unwrap_or(defaults.tool_timeout_ms),
+            model_retry_base_delay_ms: self
+                .model_retry_base_delay_ms
+                .unwrap_or(defaults.model_retry_base_delay_ms),
+            compaction: self.compaction.unwrap_or(defaults.compaction),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AgentSessionDefaultsFile {
+    pub(crate) model: ModelRef,
+    #[serde(default)]
+    pub(crate) reasoning: ReasoningPreference,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) web_search: Option<WebSearchMode>,
+    #[serde(default)]
+    pub(crate) tools: Vec<ToolBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) workspace: Option<WorkspaceRef>,
+    #[serde(default)]
+    pub(crate) execution: AgentExecutionFile,
+}
+impl AgentSessionDefaultsFile {
+    pub(crate) fn from_defaults(defaults: SessionDefaults) -> Self {
+        Self {
+            model: defaults.model,
+            reasoning: defaults.reasoning,
+            web_search: defaults.web_search,
+            tools: defaults.tools,
+            workspace: defaults.workspace,
+            execution: AgentExecutionFile {
+                approval: Some(defaults.execution.approval),
+                model_timeout_ms: Some(defaults.execution.model_timeout_ms),
+                tool_timeout_ms: Some(defaults.execution.tool_timeout_ms),
+                model_retry_base_delay_ms: Some(defaults.execution.model_retry_base_delay_ms),
+                compaction: Some(defaults.execution.compaction),
+            },
+        }
+    }
+    fn into_defaults(self, source: AgentSource) -> SessionDefaults {
+        SessionDefaults {
+            model: self.model,
+            reasoning: self.reasoning,
+            web_search: self.web_search,
+            tools: self.tools,
+            workspace: self.workspace,
+            execution: self.execution.into_settings(source),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AgentFile {
     pub(crate) key: String,
     pub(crate) name: String,
+    #[serde(default, skip_serializing_if = "AgentSource::is_native")]
+    pub(crate) source: AgentSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) harness: Option<HarnessConfig>,
     pub(crate) role: String,
     #[serde(
         default,
@@ -92,7 +177,7 @@ pub(crate) struct AgentFile {
         skip_serializing_if = "Option::is_none"
     )]
     pub(crate) instructions_file: Option<String>,
-    pub(crate) session_defaults: SessionDefaults,
+    pub(crate) session_defaults: AgentSessionDefaultsFile,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -278,7 +363,55 @@ pub fn load_config_directory(root: impl AsRef<Path>) -> Result<LoadedConfigurati
                     .display()
             ))
         })?;
+        let session_defaults = file.session_defaults.into_defaults(file.source);
+        if !file.source.is_native() {
+            let model_entry = host
+                .models
+                .iter()
+                .find(|entry| entry.model == session_defaults.model)
+                .ok_or_else(|| {
+                    file_error(
+                        &path,
+                        "validate Agent configuration",
+                        format!(
+                            "{} agent {:?} references unconfigured model {}",
+                            file.source, file.key, session_defaults.model
+                        ),
+                    )
+                })?;
+            let provider = host.provider_for(model_entry);
+            if !provider.is_some_and(|p| p.api.compatible_with_source(file.source)) {
+                return Err(file_error(
+                    &path,
+                    "validate Agent configuration",
+                    format!(
+                        "{} agent {:?} model {} must use a compatible {} provider",
+                        file.source, file.key, session_defaults.model, file.source
+                    ),
+                ));
+            }
+        } else if let Some(model_entry) = host
+            .models
+            .iter()
+            .find(|entry| entry.model == session_defaults.model)
+            && let Some(required) = host
+                .provider_for(model_entry)
+                .and_then(|p| p.api.required_agent_source())
+        {
+            return Err(file_error(
+                &path,
+                "validate Agent configuration",
+                format!(
+                    "native agent {:?} cannot use model {} (requires agent source {:?})",
+                    file.key,
+                    session_defaults.model,
+                    required.as_str()
+                ),
+            ));
+        }
         let config = AgentConfig {
+            source: file.source,
+            harness: file.harness.map(Box::new),
             role: role.clone(),
             instructions: resolve_instructions(
                 &directory,
@@ -286,7 +419,7 @@ pub fn load_config_directory(root: impl AsRef<Path>) -> Result<LoadedConfigurati
                 file.instructions,
                 file.instructions_file,
             )?,
-            session_defaults: file.session_defaults,
+            session_defaults,
         };
         config
             .validate()

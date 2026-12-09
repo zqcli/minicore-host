@@ -4,7 +4,7 @@ use crate::{diagnostics::Correlation, operations::*};
 use minicore_host_core::{
     AgentDetails, AgentListPage, AgentListRequest, AgentSummary, HostConfigSnapshot, HostInfo,
     ModelDescription, NetworkDescription, ProviderDescription, SessionListPage, SessionListRequest,
-    SessionSummary, UsageQueryRequest, UsageQueryResult,
+    SessionSummary, UsageQueryRequest, UsageQueryResult, UsageQuotaRequest, UsageQuotaResult,
 };
 use minicore_host_protocol::*;
 use minicore_host_runtime::tools::ToolSpec;
@@ -85,6 +85,17 @@ impl HostClient {
     ) -> Result<UsageQueryResult, CallError> {
         self.call(QueryUsage(request), options, |_| Correlation::default())
             .await
+    }
+    /// On-demand account quota query for configured external harness profiles.
+    pub async fn usage_quota(
+        &self,
+        request: UsageQuotaRequest,
+        options: CallOptions,
+    ) -> Result<UsageQuotaResult, CallError> {
+        self.call(QueryUsageQuota(request), options, |_| {
+            Correlation::default()
+        })
+        .await
     }
     pub async fn workspace_roots(&self, options: CallOptions) -> Result<DirectoryRoots, CallError> {
         self.call(WorkspaceRoots(Empty {}), options, |_| {

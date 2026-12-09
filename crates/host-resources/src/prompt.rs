@@ -280,6 +280,73 @@ fn build_agent_context_messages(
     messages
 }
 
+/// Minimal system prompt assembled for non-native external harnesses (`!source.is_native()`).
+/// Includes only non-empty `host`, `role.instructions`, and `agent.instructions`;
+/// never injects `AGENTS.md`, `subagent.md`, or compaction prompts.
+pub(super) fn build_external_harness_prompt(
+    framework: &str,
+    role: &str,
+    instructions: &str,
+) -> String {
+    let mut sections = Vec::with_capacity(3);
+    for section in [framework, role, instructions] {
+        let trimmed = section.trim();
+        if !trimmed.is_empty() {
+            sections.push(trimmed);
+        }
+    }
+    sections.join("\n\n")
+}
+
+/// Compact runtime agent-directory JSON appended ONLY to the MCP `agent` tool's
+/// description (never to the external harness's system prompt), enabling
+/// multi-agent `create` / `send` / `wait` discovery without `subagent.md`.
+pub(super) fn build_mcp_agent_context_note(
+    source: &TurnSource,
+    models: &[String],
+    capability: &TurnCapability,
+    scopes: &ScopeManager,
+) -> String {
+    let infos = capability.agent_infos().unwrap_or_default();
+    let self_agent = infos
+        .iter()
+        .find(|info| info.id == source.session.agent_id)
+        .map(agent_selector)
+        .unwrap_or_else(|| source.session.agent_id.as_str().to_owned());
+    let delegation = scopes.member_prompt_snapshot(&source.session);
+    let include_catalog = delegation
+        .as_ref()
+        .is_none_or(|snapshot| snapshot.allow_delegation);
+    let available_agents = if include_catalog {
+        available_agents_json(&infos, &source.session.agent_id)
+    } else {
+        Vec::new()
+    };
+
+    let mut payload = serde_json::Map::new();
+    payload.insert("host_id".into(), json!(source.host_id));
+    payload.insert("agent_id".into(), json!(source.session.agent_id));
+    payload.insert("session_id".into(), json!(source.session.session_id));
+    if include_catalog {
+        payload.insert("available_models".into(), json!(models));
+        payload.insert("available_agents".into(), Value::Array(available_agents));
+    }
+    if let Some(snapshot) = delegation {
+        payload.insert(
+            "delegation".into(),
+            json!({
+                "self": {
+                    "member": snapshot.self_member,
+                    "agent": self_agent,
+                },
+                "parent": { "kind": "parent" },
+                "allow_delegation": snapshot.allow_delegation,
+            }),
+        );
+    }
+    format!("\n\n{CONTEXT_PREFIX}{}", Value::Object(payload))
+}
+
 impl PromptProvider for BoundPrompt {
     fn prepare<'a>(&'a self, request: PromptRequest<'a>) -> PromptFuture<'a> {
         Box::pin(async move {

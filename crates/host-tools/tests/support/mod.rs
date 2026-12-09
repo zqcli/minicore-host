@@ -615,6 +615,8 @@ pub fn completion(
         fault: None,
         persistence_fault: None,
         cleanup_faults: Vec::new(),
+        context_used_tokens: None,
+        context_window_tokens: None,
     };
     DelegationCompletion {
         results: vec![minicore_host_core::TurnResult {

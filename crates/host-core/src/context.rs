@@ -29,6 +29,11 @@ pub struct SessionContextData {
     pub config_revision: ConfigRevision,
     pub model: ModelRef,
     #[serde(default)]
+    pub source: AgentSource,
+    /// Source-aware occupancy; the owner reports unavailable counts as absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occupancy: Option<ContextOccupancy>,
+    #[serde(default)]
     pub reasoning: ReasoningPreference,
     pub compaction_settings: CompactionSettings,
     pub active_turn: Option<ContextTurnBinding>,
@@ -45,6 +50,42 @@ pub struct SessionContextData {
     pub compaction: Option<CompactionActivity>,
     pub history_save: ContextHistorySave,
     pub block_reason: Option<Fault>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageScope {
+    #[default]
+    SingleRequest,
+    TurnAggregate,
+    Unknown,
+}
+
+impl UsageScope {
+    pub(crate) fn for_source(source: AgentSource) -> Self {
+        if source.is_native() {
+            Self::SingleRequest
+        } else {
+            Self::TurnAggregate
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextOccupancySource {
+    ExternalReported,
+    LastRequest,
+    Unknown,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ContextOccupancy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_tokens: Option<u64>,
+    pub source: ContextOccupancySource,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -68,6 +109,12 @@ pub struct ContextTurnBinding {
     pub reasoning: ReasoningPreference,
     /// Captured at Turn admission and unchanged through internal continuations.
     pub compaction_settings: CompactionSettings,
+    /// Live context occupancy reported mid-Turn by an external harness (e.g. ACP `usage_update`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_used_tokens: Option<u64>,
+    /// Context window size reported mid-Turn by an external harness alongside `context_used_tokens`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window_tokens: Option<u64>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -130,6 +177,16 @@ pub struct ContextResponseUsage {
     pub raw_item_index: u64,
     pub model: minicore_host_runtime::model::ModelRef,
     pub covered_by_compaction: bool,
+    /// Whether this response was recorded before the latest compaction boundary
+    /// (`raw_item_index < projection.source_items`), including responses kept in
+    /// the preserved post-summary suffix.
+    #[serde(default)]
+    pub predates_compaction: bool,
+    #[serde(default)]
+    pub scope: UsageScope,
+    /// Whether this request belongs to the active model and projection.
+    #[serde(default)]
+    pub valid_for_current_context: bool,
     /// Runtime preserves absent provider fields as None. No counters are
     /// inferred from text length, combined, or copied from utility calls.
     pub usage: Usage,
@@ -139,6 +196,23 @@ pub struct ContextResponseUsage {
     /// Full reported generated output, including reasoning.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generated_tokens: Option<u64>,
+}
+
+pub(crate) fn usage_prompt_tokens(usage: &Usage) -> Option<u64> {
+    usage.provider_input_tokens().or_else(|| {
+        usage
+            .input_tokens()?
+            .checked_add(usage.cache_read_tokens()?)?
+            .checked_add(usage.cache_write_tokens()?)
+    })
+}
+
+pub(crate) fn usage_generated_tokens(usage: &Usage) -> Option<u64> {
+    usage.provider_output_tokens().or_else(|| {
+        usage
+            .output_tokens()?
+            .checked_add(usage.reasoning_tokens()?)
+    })
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

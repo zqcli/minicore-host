@@ -25,7 +25,7 @@ pub fn agent_tool_spec() -> ToolSpec {
                 "- `create`: nonblank `text` starts a delegated child Session (defaults: your Agent, `memory` mode) and requires a unique short `member` handle (`[A-Za-z0-9._-]`). Explicit `resource:\"session\"` without `text` creates an empty non-delegated Session (omit `member`). `resource:\"agent\"` requires `name` and `mode` (optional `from_agent`, `settings`, `text`).\n",
                 "- `send`: targets `{kind:\"parent\"}`, `{kind:\"member\",member}` (parent -> idle open member starts a new delegation; peer sends are ordinary messages), `{kind:\"children\"}` (broadcast to active direct children), or `{kind:\"session\",agent_id,session_id}` (`delegate:true` requires `member`). Optional `in_reply_to` (non-broadcast). `mode:\"steer\"` (default: next-step / wakes `wait` / starts Turn if idle) or `mode:\"follow_up\"` (next Turn; does not wake current `wait`).\n",
                 "- `inspect`: omit target for self; `{kind:\"team\"}` returns a live snapshot of all scope members + `delegation_capacity`; also supports `{kind:\"parent\"}`, `{kind:\"member\",member}`, and explicit IDs (`agent`, `session`, `turn`, `toolcall`) with optional `include_output:true` and `history_page`.\n",
-                "- `wait`: blocks without consuming input; wakes on consumable `steer` (`input_available`), watched member settlement (`all_settled`; inspect `children.members` outcomes—settlement does not imply success), or timeout (default `300000`ms). Omit `members` for input (and active delegations when root), or pass `members:[...]` (never self).\n",
+                "- `wait`: blocks without consuming input; wakes on consumable `steer` (`input_available`), watched member settlement (`all_settled`; inspect `children.members` outcomes—settlement does not imply success), or timeout (default/max `120000`ms). Omit `members` for input (and active delegations when root), or pass `members:[...]` (never self).\n",
                 "- `update`: modifies an existing Agent or Session (`resource`, `target`, `changes`).\n",
                 "- `control`: `cancel_turn`, `cancel_session`, `close_session` (target `{member}` or `{agent_id,session_id}`), or `close_scope` (root)."
             ),
@@ -202,7 +202,7 @@ fn schema() -> Value {
         branch(
             "wait",
             json!({
-                "timeout_ms":{"type":"integer","minimum":0},
+                "timeout_ms":{"type":"integer","minimum":0,"maximum":120000},
                 "members":{"type":"array","minItems":1,"items":reference("member_name")}
             }),
             &[],

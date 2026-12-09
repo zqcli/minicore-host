@@ -314,6 +314,40 @@ impl ResourceResolver for ConfigurationOwner {
         let snapshot = self.snapshot();
         Box::pin(self.resolved(snapshot, config, Some(binding)))
     }
+    fn resolve_for_harness<'a>(
+        &'a self,
+        config: &'a SessionConfig,
+        binding: PreparedTurnBinding,
+    ) -> crate::HarnessResourceFuture<'a> {
+        let snapshot = self.snapshot();
+        Box::pin(async move {
+            let resources = Self::resources(&snapshot)?;
+            let result = resources.resolve_for_harness(config, binding).await?;
+            if self.snapshot().revision != snapshot.revision {
+                return Err(Fault::new(
+                    FaultKind::SessionConfigConflict,
+                    "Host resources changed during Turn preparation",
+                ));
+            }
+            Ok(result)
+        })
+    }
+    fn close_external_session(&self, session_id: &SessionId) {
+        if let Ok(resources) = Self::resources(&self.snapshot()) {
+            resources.close_external_session(session_id);
+        }
+    }
+    fn query_quota<'a>(
+        &'a self,
+        request: crate::UsageQuotaRequest,
+        targets: Vec<crate::QuotaAgentTarget>,
+    ) -> crate::QuotaQueryFuture<'a> {
+        let snapshot = self.snapshot();
+        Box::pin(async move {
+            let resources = Self::resources(&snapshot)?;
+            resources.query_quota(request, targets).await
+        })
+    }
 }
 pub(crate) fn invalid(message: impl Into<String>) -> Fault {
     Fault::new(FaultKind::HostConfigInvalid, message)

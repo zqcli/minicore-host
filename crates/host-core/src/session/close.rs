@@ -30,6 +30,9 @@ impl SessionController {
         operation: OperationId,
     ) -> Result<(SessionCloseReceipt, Option<CancellationToken>, Vec<Record>), Fault> {
         self.start_scope_cleanup_owned();
+        if let Ok(resolver) = self.resources_owned() {
+            resolver.close_external_session(&self.id);
+        }
         let mut state = self.state.lock().expect("Session mutex poisoned");
         Self::available(&state)?;
         let previous = state.lifecycle;

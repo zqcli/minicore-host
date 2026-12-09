@@ -1,5 +1,5 @@
 > - **Purpose**: Normative backend, object-ownership, execution, and protocol specification (single source of truth for Host semantics).
-> - **Baseline**: `0.16.0` (design `v4.11.22`) · **Updated**: `2026-12-07`
+> - **Baseline**: `0.16.2` (design `v4.11.22`) · **Updated**: `2026-12-09`
 > - **Update when**: Changing any protocol schema, ownership boundary, Turn/delegation/tree rule, persistence semantics, or acceptance invariant. Keep operational config details in `docs/guide.md`.
 
 **设计基线：v4.11.22｜2026-12-03。** Host 管理自身与直属对象，其他 Host 的连接与调用归工具。对象按直接归属标识，会话内操作复用已有 Session 调用上下文；普通消息正文仅为 text。异步委派采用 DSH 模式：启动工具返回受理事实后结束，子 Session 独立执行，最终结果作为新消息通知原直接父方。主会话与委派子会话遵循统一的权威运行生命周期状态 `SessionStatus`（`idle`／`running`／`waiting_input`／`paused`／`compacting`／`blocked`／`closing`／`closed`）与正交的 `last_outcome`（`completed`／`failed`／`cancelled`）：每轮 Turn 结束后会话回到 `idle` 并保留完整上下文，随时可接受后续消息；仅显式关闭（`closed`）或内存 LRU 回收（`released`）后不可再投递。SessionController 通过可复用的 `InputLanes` 抽象分别持有独立的 User 队列（`next_step` / `next_turn`）与 Agent 队列（`agent_next_step` / `agent_next_turn`），由既有任务唯一驱动完整 Turn，并保持人工优先消费顺序；同 workspace 的内部 Runtime 提供模型调用和工具执行原语。`MessageSource::Agent` 由 Host 权威补齐 `member`、`agent_name`、`role`、`relation` 与 `message_kind`，Agent 来源的 `Input context` 额外附带 `mode` 与 `received_at`。`AgentSummary` 与 `SessionSummary` 暴露 `role`、`status`、`last_outcome` 与双通道排队计数。模型响应结束、Turn 结束和子执行结束分别表达。核心流程保留明确的状态、交接与竞争边界；辅助接口首版提供实际对接所需的基本功能。回执、事件、状态、读取、持久记录、执行交接、配置、错误与交互共用已有身份和类型定义，各自表达对应事实。
@@ -1558,11 +1558,12 @@ turn.cancel 先核对指定执行，仅成功认领取消时才执行附带的�
 | network.select | C | 切换运行时提供商出口网络覆盖（指定单个提供商或省略 `provider` 批量覆盖全部提供商，传 `null` 恢复配置默认），不写入 Session 配置；对后续新绑定资源的 Turn 即时生效，不切换已绑定活动 Turn |
 | tool.list | Q | 查询现有已注册工具，必要时按 Agent／Session 的配置查看启用集合 |
 | usage.query | Q | 查询跨会话及按根会话/单会话（`root_session`/`session`）筛选的 Token、消息、按工具统计、速率、模型、Key 环境变量配置与按天/按小时活跃用量统计（可重建增量索引 + 已回收 memory 会话用量账本；不保存标题、成员名或用户文本，只记录实际绑定的非敏感凭证来源） |
+| usage.quota | Q | 按需查询外部 Agent harness（如 Antigravity `agy`）各去重 profile 的账号剩余配额与重置时间（带短时 TTL 缓存与 `force` 强制刷新，绝不后台定时轮询） |
 | session.history.read | Q | 按范围读取活动或已保存历史 |
 | session.tree.get | Q | 查询会话的已结束回合树和当前选中的节点 |
 | session.tree.select | C | 切换当前会话的后续上下文路线，不删除或重跑旧回合 |
 | session.fork | C | 复制选定路线到新的独立会话；placement 选择子级或同级 |
-| session.context | Q | 上下文用量、压缩与相关执行信息 |
+| session.context | Q | 上下文权威占用（`occupancy` 及来源 `external_reported`／`last_request`／`unknown`）、带作用域（`single_request`／`turn_aggregate`／`unknown`）的最近响应计数、压缩与相关执行信息 |
 | session.compact | C | 以 operation_id 关联本次手动压缩，空闲时直接开始；已有活动 Turn、启动或压缩工作时返回忙碌，不进入消息队列 |
 | session.compact.cancel | C | 以 target_operation_id 指定原手动压缩；取消请求使用独立 operation_id，不清消息队列，不改投后来的压缩 |
 | workspace.roots | Q | 读取当前 Host 显式配置且已规范化的可选目录根，不要求 Session |
@@ -1587,7 +1588,7 @@ tool.list 描述可选或已启用工具，toolcall.* 描述一次实际执行�
 - 记录按原有物理顺序追加。普通旧会话自然形成线性路线；选择旧的已结束回合（或根）不删除、反做或重新执行后续回合。活动回合和未结算的会话工作不允许切换路线。
 - `session.tree.get` 按完成顺序分页（`offset`、`limit`，最多 256 个节点），返回实际起点 `start_offset`、父节点、深度、短预览和选中节点。省略 `offset` 时返回包含当前选中节点的一页。既有节点的序位不因新回合而改变。客户端按导航请求读取其他页，不要求预取完整树。
 - 持久化会话的树浏览使用可重建的派生索引，不以索引作为正文、续聊、Fork 或 Duplicate 的数据来源。缺失或与当前历史不匹配的索引从权威历史重建。模型上下文和普通历史查询使用当前路线；历史分页不混入切换后的路线。
-- `session.tree.select` 由操作连接发起。选择用户提示时，选择该回合之前的路线并返回原提示词作为草稿，不接受或投递一条新消息。
+- `session.tree.select` 由操作连接发起，仅适用于原生（`Native`）会话；外部 harness 会话（如 `agy`）返回配置无效错误。选择用户提示时，选择该回合之前的路线并返回原提示词作为草稿，不接受或投递一条新消息。
 - `session.fork` 从选定的已结束回合复制该路线到独立 Session。子级派生挂在来源会话下，同级派生保留来源会话的树形父级；来源引用和树形父级独立于委派关系。已复制历史不计入新用量，也不恢复旧工具副作用、待审批、排队输入或委派资格。没有回滚工作区或创建 Git 分支的语义。
 
 ### 目录选择与文件引用

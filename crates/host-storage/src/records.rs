@@ -1,8 +1,9 @@
 use crate::StorageError;
 use minicore_host_protocol::{
-    AgentConfig, AgentConfigurationSource, AgentId, ConfigRevision, DelegationAssociation, HostId,
-    MessageId, MessageMode, MessageSource, SessionConfig, SessionForkOrigin, SessionId, SessionRef,
-    StorageMode, Timestamp, TurnId, TurnOutcome,
+    AgentConfig, AgentConfigurationSource, AgentId, ConfigRevision, DelegationAssociation,
+    ExternalContextSnapshot, ExternalSessionRef, HostId, MessageId, MessageMode, MessageSource,
+    SessionConfig, SessionForkOrigin, SessionId, SessionRef, StorageMode, Timestamp, TurnId,
+    TurnOutcome,
 };
 use minicore_host_runtime::{
     LoopId,
@@ -258,6 +259,11 @@ pub struct SessionData {
     /// Historical root Session of the first accepted delegation scope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegation_root: Option<SessionRef>,
+    /// External harness conversation identity for resume across restarts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_session: Option<ExternalSessionRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_context: Option<ExternalContextSnapshot>,
     /// Persist only a committed close, never a runtime closing transition.
     pub closed: Option<SessionClosure>,
 }

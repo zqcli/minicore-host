@@ -1,13 +1,70 @@
 //! Public Turn scheduling and Runtime orchestration owned by this Session.
 use super::*;
 
+pub(super) enum PreparedTurnResources {
+    Native(BoundResources, minicore_host_compaction::CompactionPrompts),
+    Harness(crate::BoundHarnessResources),
+}
+
+impl PreparedTurnResources {
+    fn descriptor(&self) -> &minicore_host_runtime::model::ModelDescriptor {
+        match self {
+            Self::Native(bound, _) => bound.execution.descriptor(),
+            Self::Harness(bound) => bound.runner.descriptor(),
+        }
+    }
+
+    fn usage_source(&self) -> Option<minicore_host_runtime::model::ModelUsageSource> {
+        match self {
+            Self::Native(bound, _) => bound.execution.model().usage_source().cloned(),
+            Self::Harness(bound) => bound.runner.usage_source().cloned(),
+        }
+    }
+}
+
 impl SessionController {
     pub(super) async fn prepare_resources(
         &self,
         config: &SessionConfig,
         binding: crate::PreparedTurnBinding,
-    ) -> Result<(BoundResources, minicore_host_compaction::CompactionPrompts), Fault> {
+    ) -> Result<PreparedTurnResources, Fault> {
         let resources = self.resources_owned()?;
+        if !config.source.is_native() {
+            let preparation = resources.resolve_for_harness(config, binding);
+            tokio::pin!(preparation);
+            loop {
+                let changed = self.changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                {
+                    let state = self.state.lock().expect("Session mutex poisoned");
+                    if state.deleting {
+                        return Err(Fault::new(
+                            FaultKind::SessionLifecycleClosing,
+                            "Session deletion fenced unfinished Turn preparation",
+                        ));
+                    }
+                    if state.host_stopping || !self.access.execution_allowed_owned() {
+                        return Err(Fault::new(
+                            FaultKind::HostLifecycleUnavailable,
+                            "Host stopped before resource preparation completed",
+                        ));
+                    }
+                }
+                tokio::select! {
+                    result = &mut preparation => {
+                        return match result? {
+                            Some(bound) => Ok(PreparedTurnResources::Harness(bound)),
+                            None => Err(Fault::new(
+                                FaultKind::SessionResourceMissing,
+                                format!("external harness source `{}` is not enabled on this Host", config.source),
+                            )),
+                        };
+                    }
+                    _ = changed => {}
+                }
+            }
+        }
         let compaction_prompts = resources.compaction_prompts();
         let preparation = resources.resolve_for_turn(config, binding);
         tokio::pin!(preparation);
@@ -31,7 +88,7 @@ impl SessionController {
                 }
             }
             tokio::select! {
-                result = &mut preparation => return result.map(|bound| (bound, compaction_prompts)),
+                result = &mut preparation => return result.map(|bound| PreparedTurnResources::Native(bound, compaction_prompts)),
                 _ = changed => {}
             }
         }
@@ -189,7 +246,7 @@ impl SessionController {
                             "resource preparation panicked; accepted inputs remain queued",
                         ))
                     });
-            let (resources, compaction_prompts) = match resources {
+            let resources = match resources {
                 Ok(resources) => resources,
                 Err(fault) => {
                     let mut state = self.state.lock().expect("Session mutex poisoned");
@@ -223,7 +280,7 @@ impl SessionController {
             };
             let context_binding = crate::context::BoundContextConfiguration::new(
                 &preparation.0,
-                resources.execution.descriptor(),
+                resources.descriptor(),
             );
             let load_id = match LoadId::new() {
                 Ok(id) => id,
@@ -265,7 +322,7 @@ impl SessionController {
                     _activation: activation,
                     tool_cleanup: tool_cleanup::ToolCleanupWork::new(cleanup),
                     context_binding,
-                    usage_source: resources.execution.model().usage_source().cloned(),
+                    usage_source: resources.usage_source(),
                     info: TurnInfo {
                         id: turn_id.clone(),
                         session_id: self.id.clone(),
@@ -287,6 +344,8 @@ impl SessionController {
                         fault: None,
                         persistence_fault: None,
                         cleanup_faults: Vec::new(),
+                        context_used_tokens: None,
+                        context_window_tokens: None,
                     },
                     loop_id,
                     cancellation: CancellationToken::new(),
@@ -314,7 +373,7 @@ impl SessionController {
                 (batch, records, context)
             };
             diagnostic::emit(records);
-            self.run_turn(turn_id, batch, resources, compaction_prompts)
+            self.run_turn(turn_id, batch, resources)
                 .instrument(context.span())
                 .await;
         }
@@ -361,9 +420,13 @@ impl SessionController {
         self: &Arc<Self>,
         turn_id: TurnId,
         batch: Vec<QueuedInput>,
-        resources: BoundResources,
-        compaction_prompts: minicore_host_compaction::CompactionPrompts,
+        resources: PreparedTurnResources,
     ) {
+        let initial_prompt = if matches!(resources, PreparedTurnResources::Harness(_)) {
+            super::harness::format_harness_input_batch(&batch)
+        } else {
+            String::new()
+        };
         let records = {
             let mut state = self.state.lock().expect("Session mutex poisoned");
             let records = self.accept_bound_inputs(&mut state, batch);
@@ -378,9 +441,18 @@ impl SessionController {
                 .collect::<Vec<_>>()
         };
         diagnostic::emit(records);
-        let result = AssertUnwindSafe(self.run_steps(&turn_id, resources, compaction_prompts))
-            .catch_unwind()
-            .await;
+        let result = match resources {
+            PreparedTurnResources::Native(bound, compaction_prompts) => {
+                AssertUnwindSafe(self.run_steps(&turn_id, bound, compaction_prompts))
+                    .catch_unwind()
+                    .await
+            }
+            PreparedTurnResources::Harness(bound) => {
+                AssertUnwindSafe(self.run_harness_steps(&turn_id, bound, initial_prompt))
+                    .catch_unwind()
+                    .await
+            }
+        };
         let (outcome, fault) = result.unwrap_or_else(|_| {
             (
                 TurnOutcome::Failed,
@@ -802,7 +874,11 @@ impl SessionController {
             active.info.outcome.is_some()
         }
     }
-    fn turn_stopped(&self, turn_id: &TurnId, deadline: Option<tokio::time::Instant>) -> bool {
+    pub(super) fn turn_stopped(
+        &self,
+        turn_id: &TurnId,
+        deadline: Option<tokio::time::Instant>,
+    ) -> bool {
         let mut state = self.state.lock().expect("Session mutex poisoned");
         let stopped = self.stop_turn_locked(&mut state, turn_id, deadline);
         if stopped {
@@ -820,7 +896,7 @@ impl SessionController {
     /// is set, waking immediately on resume, cancel, Session close, Agent stop, Host
     /// stop, or Turn deadline. Returns `true` when execution may proceed, `false` when
     /// the Turn has been stopped.
-    async fn wait_while_paused(
+    pub(super) async fn wait_while_paused(
         &self,
         turn_id: &TurnId,
         deadline: Option<tokio::time::Instant>,

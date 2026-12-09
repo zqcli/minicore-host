@@ -12,8 +12,10 @@ use std::{collections::BTreeMap, sync::Arc};
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ProviderFile {
+    #[serde(default)]
     pub(crate) baseurl: String,
     pub(crate) api: ProviderApi,
+    #[serde(default)]
     pub(crate) api_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) stream: Option<ResponsesStream>,
@@ -75,24 +77,35 @@ pub(crate) fn expand(
 
     let mut sanitized_providers = BTreeMap::new();
     for (name, provider) in providers {
-        let env = match provider.api_key.strip_prefix('$') {
-            Some(env_name) if is_valid_env_identifier(env_name) => env_name.to_owned(),
-            Some(_) => {
+        let env = if provider.api.is_external_harness() {
+            if !provider.api_key.is_empty() {
                 return Err(invalid(format!(
-                    "provider {name:?} has an invalid API key environment reference"
+                    "provider {name:?}: external harness provider does not accept api_key"
                 )));
             }
-            None if !provider.api_key.is_empty()
-                && provider.api_key.bytes().all(|b| (0x21..=0x7e).contains(&b)) =>
-            {
-                secrets
-                    .insert_provider_key(name.clone(), Arc::<str>::from(provider.api_key.as_str()));
-                String::new()
-            }
-            None => {
-                return Err(invalid(format!(
-                    "provider {name:?} has an invalid API key literal"
-                )));
+            String::new()
+        } else {
+            match provider.api_key.strip_prefix('$') {
+                Some(env_name) if is_valid_env_identifier(env_name) => env_name.to_owned(),
+                Some(_) => {
+                    return Err(invalid(format!(
+                        "provider {name:?} has an invalid API key environment reference"
+                    )));
+                }
+                None if !provider.api_key.is_empty()
+                    && provider.api_key.bytes().all(|b| (0x21..=0x7e).contains(&b)) =>
+                {
+                    secrets.insert_provider_key(
+                        name.clone(),
+                        Arc::<str>::from(provider.api_key.as_str()),
+                    );
+                    String::new()
+                }
+                None => {
+                    return Err(invalid(format!(
+                        "provider {name:?} has an invalid API key literal"
+                    )));
+                }
             }
         };
         let mut headers = Vec::new();

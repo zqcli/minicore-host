@@ -32,6 +32,8 @@ fn retained() -> TurnResultSnapshot {
                 fault: None,
                 persistence_fault: None,
                 cleanup_faults: Vec::new(),
+                context_used_tokens: None,
+                context_window_tokens: None,
             }),
             config: Some(SessionConfig::default()),
             saved_terminal: None,

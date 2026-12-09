@@ -5,6 +5,7 @@ use crate::{
     resolver::{PreparedModel, ProductionResources, reasoning},
     workspaces::WorkspaceBindings,
 };
+use minicore_host_acp::{AgyQuotaReader, AgySessionManager};
 use minicore_host_core::{
     DIRECT_NETWORK, DollarValue, HeaderStringSource, HeaderValueSource, HostConfig,
     HostConfigurationFuture, HostConfigurationPreparer, PreparedHostConfiguration, ProviderApi,
@@ -25,6 +26,8 @@ use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 pub struct HostResourceBuilder {
     tools: Arc<ToolRegistry>,
     workspaces: Arc<WorkspaceBindings>,
+    agy_sessions: AgySessionManager,
+    agy_quota: AgyQuotaReader,
 }
 /// Explicit private inputs, for embedding and isolated tests. Never serialized.
 pub struct HostCredentials {
@@ -37,15 +40,18 @@ impl std::fmt::Debug for HostCredentials {
     }
 }
 
-struct PreparedProvider {
-    api: ProviderApi,
-    endpoint: String,
-    key: SecretApiKey,
-    headers: CustomHeaders,
-    transport: OutboundTransport,
-    network_name: String,
-    request_timeout: Option<Duration>,
-    use_websocket: bool,
+enum PreparedProvider {
+    Http {
+        api: ProviderApi,
+        endpoint: String,
+        key: SecretApiKey,
+        headers: CustomHeaders,
+        transport: OutboundTransport,
+        network_name: String,
+        request_timeout: Option<Duration>,
+        use_websocket: bool,
+    },
+    Agy,
 }
 
 impl HostResourceBuilder {
@@ -53,6 +59,8 @@ impl HostResourceBuilder {
         Self {
             tools,
             workspaces: Arc::default(),
+            agy_sessions: AgySessionManager::new(),
+            agy_quota: AgyQuotaReader::new(),
         }
     }
     pub fn builtins() -> Result<Self, Fault> {
@@ -68,6 +76,9 @@ impl HostResourceBuilder {
         let mut provider_keys = BTreeMap::new();
         let mut credential_sources = BTreeMap::new();
         for (name, provider) in &config.providers {
+            if provider.api.is_external_harness() {
+                continue;
+            }
             let (key, credential) = match config.inline_secrets.provider_key(name) {
                 Some(value) => (SecretApiKey::new(value), ModelCredentialSource::Inline),
                 None => (
@@ -121,6 +132,8 @@ impl HostResourceBuilder {
         let tools = Arc::clone(&self.tools);
         let preparer = Arc::new(self.clone());
         let workspaces = Arc::clone(&self.workspaces);
+        let agy_sessions = self.agy_sessions.clone();
+        let agy_quota = self.agy_quota.clone();
         tokio::task::spawn_blocking(move || {
             let mut selected_specs = Vec::new();
             for selection in &config.tools {
@@ -139,6 +152,10 @@ impl HostResourceBuilder {
             );
             let mut prepared_providers = BTreeMap::new();
             for (name, provider) in &config.providers {
+                if provider.api == ProviderApi::Agy {
+                    prepared_providers.insert(name.as_str(), PreparedProvider::Agy);
+                    continue;
+                }
                 let key = credentials
                     .provider_keys
                     .remove(name)
@@ -159,7 +176,7 @@ impl HostResourceBuilder {
                 let headers = prepare_provider_headers(&config, name, provider)?;
                 prepared_providers.insert(
                     name.as_str(),
-                    PreparedProvider {
+                    PreparedProvider::Http {
                         api: provider.api,
                         endpoint,
                         key,
@@ -211,45 +228,84 @@ impl HostResourceBuilder {
                         .cloned()
                         .unwrap_or(ModelCredentialSource::External),
                 };
-                let model = match provider.api {
-                    ProviderApi::ChatCompletions => {
+                let (model, network_name) = match provider {
+                    PreparedProvider::Agy => (
+                        PreparedModel::Agy {
+                            descriptor,
+                            provider: settings.provider.clone(),
+                            provider_model: settings.provider_model.clone(),
+                        },
+                        DIRECT_NETWORK.to_owned(),
+                    ),
+                    PreparedProvider::Http {
+                        api: ProviderApi::ChatCompletions,
+                        endpoint,
+                        key,
+                        headers,
+                        transport,
+                        network_name,
+                        request_timeout,
+                        ..
+                    } => {
                         let mut connection = OpenAiChatConfig::new(
-                            provider.endpoint.clone(),
+                            endpoint.clone(),
                             settings.provider_model.clone(),
                             descriptor,
                         );
-                        connection.request_timeout = provider.request_timeout;
-                        connection.outbound = Some(provider.transport.clone());
-                        connection.headers = provider.headers.clone();
-                        OpenAiChatModel::new(connection, provider.key.clone()).map(|model| {
-                            PreparedModel::Chat(Arc::new(model.with_usage_source(usage_source)))
-                        })
+                        connection.request_timeout = *request_timeout;
+                        connection.outbound = Some(transport.clone());
+                        connection.headers = headers.clone();
+                        let built = OpenAiChatModel::new(connection, key.clone())
+                            .map(|model| {
+                                PreparedModel::Chat(Arc::new(model.with_usage_source(usage_source)))
+                            })
+                            .map_err(|error| {
+                                invalid(format!("model {}: {error}", settings.model))
+                            })?;
+                        (built, network_name.clone())
                     }
-                    ProviderApi::Responses => {
+                    PreparedProvider::Http {
+                        api: ProviderApi::Responses,
+                        endpoint,
+                        key,
+                        headers,
+                        transport,
+                        network_name,
+                        request_timeout,
+                        use_websocket,
+                    } => {
                         let mut connection = OpenAiResponsesConfig::new(
-                            provider.endpoint.clone(),
+                            endpoint.clone(),
                             settings.provider_model.clone(),
                             descriptor,
                         );
-                        connection.request_timeout = provider.request_timeout;
-                        connection.use_websocket = provider.use_websocket;
+                        connection.request_timeout = *request_timeout;
+                        connection.use_websocket = *use_websocket;
                         connection.web_search = match settings.web_search {
                             Some(WebSearchMode::Live) => Some(true),
                             Some(WebSearchMode::Cached) => Some(false),
                             Some(WebSearchMode::Off) | None => None,
                         };
-                        connection.outbound = Some(provider.transport.clone());
-                        connection.headers = provider.headers.clone();
-                        OpenAiResponsesModel::new(connection, provider.key.clone()).map(|model| {
-                            PreparedModel::Responses(Arc::new(
-                                model.with_usage_source(usage_source),
-                            ))
-                        })
+                        connection.outbound = Some(transport.clone());
+                        connection.headers = headers.clone();
+                        let built = OpenAiResponsesModel::new(connection, key.clone())
+                            .map(|model| {
+                                PreparedModel::Responses(Arc::new(
+                                    model.with_usage_source(usage_source),
+                                ))
+                            })
+                            .map_err(|error| {
+                                invalid(format!("model {}: {error}", settings.model))
+                            })?;
+                        (built, network_name.clone())
                     }
-                }
-                .map_err(|error| invalid(format!("model {}: {error}", settings.model)))?;
+                    PreparedProvider::Http {
+                        api: ProviderApi::Agy,
+                        ..
+                    } => unreachable!("agy providers use PreparedProvider::Agy"),
+                };
                 model_providers.insert(settings.model.clone(), settings.provider.clone());
-                default_networks.insert(settings.model.clone(), provider.network_name.clone());
+                default_networks.insert(settings.model.clone(), network_name);
                 models.insert(settings.model.clone(), model);
             }
             // Prepare all declared network profiles so runtime `network.select`
@@ -280,6 +336,8 @@ impl HostResourceBuilder {
                 enabled: config.tools.iter().map(|tool| tool.name.clone()).collect(),
                 prompts: config.prompts.clone(),
                 model_retries: config.model_retries,
+                agy_sessions,
+                agy_quota,
             });
             PreparedHostConfiguration::new(config, resources, selected_specs, access_key)
                 .map(|candidate| candidate.with_preparer(preparer))

@@ -289,3 +289,70 @@ async fn hosted_search_enriches_sources_on_completion_and_preserves_variants() {
     assert!(matches!(&parts[4], AssistantPart::Text(text) if text.as_ref() == "Synthesized."));
     let _ = fixture.finish().await;
 }
+
+#[tokio::test]
+async fn responses_accepts_extended_and_indexless_output_text_annotations() {
+    let mut script = Script::new();
+    let file_citation = json!({
+        "type": "file_citation",
+        "file_id": "file_abc123",
+        "filename": "report.pdf",
+        "index": 4
+    });
+    let untitled_url = json!({
+        "type": "url_citation",
+        "url": "https://example.com/spec",
+        "start_index": 0,
+        "end_index": 4
+    });
+    script.message("msg_ann", Some("final_answer"), &["Spec"]);
+    let text_done = script
+        .events
+        .iter()
+        .position(|event| event["type"] == "response.output_text.done")
+        .unwrap();
+    script.events.insert(
+        text_done,
+        json!({
+            "type": "response.output_text.annotation.added",
+            "output_index": 0,
+            "item_id": "msg_ann",
+            "content_index": 0,
+            "annotation_index": 0,
+            "annotation": file_citation
+        }),
+    );
+    script.events.insert(
+        text_done + 1,
+        json!({
+            "type": "response.output_text.annotation.added",
+            "output_index": 0,
+            "item_id": "msg_ann",
+            "content_index": 0,
+            "annotation": untitled_url
+        }),
+    );
+    let expected = json!([file_citation, untitled_url]);
+    for event in &mut script.events {
+        match event["type"].as_str() {
+            Some("response.content_part.done") => {
+                event["part"]["annotations"] = expected.clone();
+            }
+            Some("response.output_item.done") if event["output_index"] == 0 => {
+                event["item"]["content"][0]["annotations"] = expected.clone();
+            }
+            _ => {}
+        }
+    }
+    script.output[0]["content"][0]["annotations"] = expected.clone();
+    script.finish(None);
+
+    let fixture = Fixture::start(vec![Reply::sse(script.body())]).await;
+    let model = provider(&fixture.endpoint);
+    let report = call(model.as_ref(), request(false)).await;
+    let response = answer(&report);
+    assert_eq!(response.finish_reason(), ModelFinishReason::Stop);
+    let replay = response.provider_replay().unwrap().payload();
+    assert_eq!(replay["items"][0]["content"][0]["annotations"], expected);
+    let _ = fixture.finish().await;
+}

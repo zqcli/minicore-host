@@ -92,6 +92,7 @@ methods! {
     NetworkSelect, "network.select", Command, Operate;
     ToolList, "tool.list", Query, Read;
     UsageQuery, "usage.query", Query, Read;
+    UsageQuota, "usage.quota", Query, Read;
     SessionHistoryRead, "session.history.read", Query, Read;
     SessionTreeGet, "session.tree.get", Query, Read;
     SessionTreeSelect, "session.tree.select", Command, Operate;

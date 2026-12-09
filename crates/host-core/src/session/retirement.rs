@@ -120,6 +120,9 @@ impl SessionController {
     /// This is resource retirement, not business close and not an acknowledgement
     /// shortcut. The direct Agent calls it only after its accepted shutdown fence.
     pub(crate) async fn release_host_resources_owned(self: &Arc<Self>) -> Result<(), Fault> {
+        if let Ok(resolver) = self.resources_owned() {
+            resolver.close_external_session(&self.id);
+        }
         self.release_resources(false).await?;
         // A failed explicit delete can retain only its actual storage locator
         // after execution/history resources were already released. Controlled

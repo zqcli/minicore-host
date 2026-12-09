@@ -285,6 +285,8 @@ pub fn agent_config_from_settings(
     let session = SessionConfig::from_agent(source, &SessionOverrides(settings.clone()))
         .map_err(|error| Fault::new(FaultKind::AgentConfigInvalid, error.to_string()))?;
     Ok(AgentConfig {
+        source: session.source,
+        harness: session.harness,
         role: session.role,
         instructions: session.instructions,
         session_defaults: SessionDefaults {

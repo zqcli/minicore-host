@@ -280,32 +280,57 @@ impl HostConfig {
             if name.is_empty() || name.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
                 return Err(invalid(format!("provider name {name:?} is invalid")));
             }
-            if provider.endpoint().is_none() {
-                return Err(invalid(format!("provider {name} has an invalid baseurl")));
-            }
-            if provider.stream.is_some() && !provider.api.supports_stream_transport() {
-                return Err(invalid(format!(
-                    "provider {name}: stream requires a provider protocol that supports selectable stream transport"
-                )));
-            }
-            if provider.request_timeout_ms == Some(0) {
-                return Err(invalid(format!(
-                    "provider {name} has an invalid request timeout"
-                )));
-            }
-            if let Some(network) = &provider.network
-                && network != DIRECT_NETWORK
-                && !self.network.contains_key(network)
-            {
-                return Err(invalid(format!(
-                    "provider {name} references unknown network profile {network:?}"
-                )));
-            }
-            for header in &provider.headers {
-                header.validate(&self.inline_secrets)?;
-            }
-            if self.inline_secrets.provider_key(name).is_none() {
-                environment_name(&provider.api_key_env)?;
+            if provider.api.is_external_harness() {
+                if !provider.baseurl.trim().is_empty() {
+                    return Err(invalid(format!(
+                        "provider {name}: external harness provider does not use baseurl"
+                    )));
+                }
+                if !provider.api_key_env.is_empty()
+                    || self.inline_secrets.provider_key(name).is_some()
+                {
+                    return Err(invalid(format!(
+                        "provider {name}: external harness provider does not use api_key"
+                    )));
+                }
+                if provider.stream.is_some() {
+                    return Err(invalid(format!(
+                        "provider {name}: external harness provider does not use stream"
+                    )));
+                }
+                if !provider.headers.is_empty() {
+                    return Err(invalid(format!(
+                        "provider {name}: external harness provider does not use headers"
+                    )));
+                }
+            } else {
+                if provider.endpoint().is_none() {
+                    return Err(invalid(format!("provider {name} has an invalid baseurl")));
+                }
+                if provider.stream.is_some() && !provider.api.supports_stream_transport() {
+                    return Err(invalid(format!(
+                        "provider {name}: stream requires a provider protocol that supports selectable stream transport"
+                    )));
+                }
+                if provider.request_timeout_ms == Some(0) {
+                    return Err(invalid(format!(
+                        "provider {name} has an invalid request timeout"
+                    )));
+                }
+                if let Some(network) = &provider.network
+                    && network != DIRECT_NETWORK
+                    && !self.network.contains_key(network)
+                {
+                    return Err(invalid(format!(
+                        "provider {name} references unknown network profile {network:?}"
+                    )));
+                }
+                for header in &provider.headers {
+                    header.validate(&self.inline_secrets)?;
+                }
+                if self.inline_secrets.provider_key(name).is_none() {
+                    environment_name(&provider.api_key_env)?;
+                }
             }
         }
         let mut models = BTreeSet::new();
@@ -531,12 +556,22 @@ impl HostConfig {
     /// 1. `self.default_model` (if configured)
     /// 2. The first configured model in `self.models`
     pub fn resolve_fallback_model(&self) -> Option<&ModelSettings> {
+        let is_native_compatible = |entry: &&ModelSettings| {
+            self.provider_for(entry)
+                .is_none_or(|provider| provider.api.compatible_with_source(AgentSource::Native))
+        };
         if let Some(target) = &self.default_model
-            && let Some(found) = self.models.iter().find(|m| &m.model == target)
+            && let Some(found) = self
+                .models
+                .iter()
+                .find(|m| &m.model == target && is_native_compatible(m))
         {
             return Some(found);
         }
-        self.models.first()
+        self.models
+            .iter()
+            .find(is_native_compatible)
+            .or_else(|| self.models.first())
     }
 }
 
@@ -546,8 +581,36 @@ impl HostConfig {
 pub enum ProviderApi {
     ChatCompletions,
     Responses,
+    /// Local Antigravity CLI ACP harness (`agy acp`).
+    Agy,
 }
 impl ProviderApi {
+    /// External harness `AgentSource` required by this provider protocol, or
+    /// `None` for standard native HTTP LLM APIs.
+    pub const fn required_agent_source(self) -> Option<AgentSource> {
+        match self {
+            Self::ChatCompletions | Self::Responses => None,
+            Self::Agy => Some(AgentSource::Agy),
+        }
+    }
+    /// Whether an agent with `source` may select and execute models backed by
+    /// this provider protocol.
+    ///
+    /// - `AgentSource::Native` accepts only native HTTP LLM providers
+    ///   (`required_agent_source() == None`) and rejects any harness-specific
+    ///   provider (such as `agy` or future external harnesses).
+    /// - A specific external harness `AgentSource` accepts only providers
+    ///   targeting that same harness source.
+    pub const fn compatible_with_source(self, source: AgentSource) -> bool {
+        matches!(
+            (self.required_agent_source(), source),
+            (None, AgentSource::Native) | (Some(AgentSource::Agy), AgentSource::Agy)
+        )
+    }
+    /// Whether this wire protocol represents a local external agent harness rather than an HTTP LLM API.
+    pub const fn is_external_harness(self) -> bool {
+        self.required_agent_source().is_some()
+    }
     /// Whether this wire protocol supports provider-hosted web search.
     pub const fn supports_web_search(self) -> bool {
         matches!(self, Self::Responses)
@@ -560,6 +623,9 @@ impl ProviderApi {
 
 /// Computes the concrete request endpoint URL for a provider `baseurl` and `api`.
 pub fn provider_endpoint(base: &str, api: ProviderApi) -> Option<String> {
+    if api.is_external_harness() {
+        return None;
+    }
     let mut url = url::Url::parse(base).ok()?;
     let allowed = match url.scheme() {
         "https" => true,
@@ -584,6 +650,7 @@ pub fn provider_endpoint(base: &str, api: ProviderApi) -> Option<String> {
     match api {
         ProviderApi::ChatCompletions => segments.extend(["chat", "completions"]),
         ProviderApi::Responses => segments.push("responses"),
+        ProviderApi::Agy => return None,
     };
     drop(segments);
     Some(url.into())
@@ -687,8 +754,10 @@ pub enum HeaderValueSource {
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderSettings {
+    #[serde(default)]
     pub baseurl: String,
     pub api: ProviderApi,
+    #[serde(default)]
     pub api_key_env: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream: Option<ResponsesStream>,

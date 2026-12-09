@@ -718,8 +718,12 @@ impl AgentTool {
         origin: &ToolCallRef,
         context: ToolContext,
     ) -> Result<Value, ToolFailure> {
-        const DEFAULT_WAIT_TIMEOUT_MS: u64 = 300_000;
-        let timeout_ms = request.timeout_ms.unwrap_or(DEFAULT_WAIT_TIMEOUT_MS);
+        const DEFAULT_WAIT_TIMEOUT_MS: u64 = 120_000;
+        const MAX_WAIT_TIMEOUT_MS: u64 = 120_000;
+        let timeout_ms = request
+            .timeout_ms
+            .unwrap_or(DEFAULT_WAIT_TIMEOUT_MS)
+            .min(MAX_WAIT_TIMEOUT_MS);
         let business_deadline = Instant::now()
             .checked_add(Duration::from_millis(timeout_ms))
             .ok_or(ToolFailure::Invalid)?;

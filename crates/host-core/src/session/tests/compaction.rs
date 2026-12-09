@@ -1901,7 +1901,7 @@ async fn automatic_compaction_preserves_bound_input_positions_through_save_and_r
             assert_eq!(rows[3].position, 3);
             assert_eq!(state.history_position, 5);
             assert_eq!(state.active.as_ref().unwrap().save_cursor, 3);
-            HistoryRecordData::from_record(&rows[3])
+            HistoryRecordData::from_record(&rows[3], AgentSource::Native)
         };
         backend.release.add_permits(1);
         let pending_marker = if fails {
@@ -1916,7 +1916,11 @@ async fn automatic_compaction_preserves_bound_input_positions_through_save_and_r
             let disk = records(&fixture);
             assert_eq!(disk.len(), 5);
             assert_eq!(
-                serde_json::to_value(HistoryRecordData::from_record(&disk[3])).unwrap(),
+                serde_json::to_value(HistoryRecordData::from_record(
+                    &disk[3],
+                    AgentSource::Native
+                ))
+                .unwrap(),
                 serde_json::to_value(&original_input).unwrap()
             );
             {
@@ -1959,7 +1963,7 @@ async fn automatic_compaction_preserves_bound_input_positions_through_save_and_r
         let disk = records(&fixture);
         let projected = disk
             .iter()
-            .map(HistoryRecordData::from_record)
+            .map(|record| HistoryRecordData::from_record(record, AgentSource::Native))
             .collect::<Vec<_>>();
         assert_eq!(
             serde_json::to_value(&rows).unwrap(),

@@ -112,6 +112,8 @@ fn attach_active_turn(session: &Arc<SessionController>, turn_id: &TurnId) {
             fault: None,
             persistence_fault: None,
             cleanup_faults: Vec::new(),
+            context_used_tokens: None,
+            context_window_tokens: None,
         },
         loop_id: LoopId::new().unwrap(),
         cancellation: CancellationToken::new(),

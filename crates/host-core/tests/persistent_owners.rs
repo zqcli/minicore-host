@@ -80,6 +80,8 @@ fn seed(path: &Path) -> (HostId, AgentId, Vec<SessionId>) {
                     parent: None,
                     delegation_root: None,
                     closed: None,
+                    external_session: None,
+                    external_context: None,
                 },
             ))
             .unwrap();
@@ -1938,6 +1940,7 @@ async fn review_create_check_selected_config_version_is_not_reread() {
                 role: Some(next),
                 instructions: None,
                 session_defaults: None,
+                ..Default::default()
             },
         )
         .await;

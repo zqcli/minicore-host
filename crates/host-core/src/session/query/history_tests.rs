@@ -190,6 +190,8 @@ fn setup(wrap: impl FnOnce(Arc<JournalHistory>) -> Arc<dyn HistoryBackend>) -> F
                 parent: None,
                 delegation_root: None,
                 closed: None,
+                external_session: None,
+                external_context: None,
             },
         ))
         .unwrap();
@@ -719,7 +721,7 @@ async fn cold_pages_keep_public_positions_and_input_provenance_across_noncontent
         .unwrap()
         .records
         .iter()
-        .map(HistoryRecordData::from_record)
+        .map(|record| HistoryRecordData::from_record(record, AgentSource::Native))
         .collect::<Vec<_>>();
     assert_eq!(expected.len(), 8);
     assert!(matches!(&expected[1].item, HistoryItemData::User {

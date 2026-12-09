@@ -188,6 +188,8 @@ fn fixture(rounds: usize, persistent: bool) -> Fixture {
                     parent: None,
                     delegation_root: None,
                     closed: None,
+                    external_session: None,
+                    external_context: None,
                 },
             ))
             .unwrap();

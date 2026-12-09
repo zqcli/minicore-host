@@ -743,14 +743,19 @@ impl State {
         let part_index = Self::part_index(&event, false)?;
         let part = self.parts(index, false)?.get_mut(part_index).ok_or(())?;
         let annotation = event.annotation.ok_or(())?;
-        if part.kind != "output_text"
-            || part.done
-            || event.annotation_index != Some(part.annotations.len())
-            || !annotation.valid()
-        {
+        if part.kind != "output_text" || part.done || !annotation.valid() {
             return Err(());
         }
-        part.annotations.push(annotation);
+        match event.annotation_index {
+            Some(idx) if idx == part.annotations.len() => part.annotations.push(annotation),
+            Some(idx) if idx < part.annotations.len() => {
+                if part.annotations[idx] != annotation {
+                    return Err(());
+                }
+            }
+            None => part.annotations.push(annotation),
+            _ => return Err(()),
+        }
         Ok(())
     }
 

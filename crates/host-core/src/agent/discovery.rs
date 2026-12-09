@@ -10,6 +10,7 @@ impl AgentOwner {
                 id: info.id.clone(),
                 host_id: info.host_id.clone(),
                 name: info.name.clone(),
+                source: info.config.source,
                 role: info.config.role.name.clone(),
                 mode: info.mode,
                 lifecycle: info.lifecycle,

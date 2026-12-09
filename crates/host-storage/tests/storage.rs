@@ -106,6 +106,8 @@ impl Fixture {
                     parent: None,
                     delegation_root: None,
                     closed: None,
+                    external_session: None,
+                    external_context: None,
                 },
             ))
             .unwrap();
@@ -336,6 +338,8 @@ fn memory_records_create_no_files_and_cannot_open_a_journal() {
                 parent: None,
                 delegation_root: None,
                 closed: None,
+                external_session: None,
+                external_context: None,
             },
         ))
         .unwrap();
@@ -1312,6 +1316,8 @@ fn broken_default_session_does_not_block_agent_record_or_healthy_sibling_initial
                 parent: None,
                 delegation_root: None,
                 closed: None,
+                external_session: None,
+                external_context: None,
             },
         ))
         .unwrap();
@@ -1364,6 +1370,8 @@ fn create_sibling_session(agent: &AgentStore) -> SessionStore {
                 parent: None,
                 delegation_root: None,
                 closed: None,
+                external_session: None,
+                external_context: None,
             },
         ))
         .unwrap();

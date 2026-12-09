@@ -103,6 +103,8 @@ impl RecoveryFixture {
                     parent: None,
                     delegation_root: None,
                     closed: None,
+                    external_session: None,
+                    external_context: None,
                 },
             );
             store.create(&record).unwrap();

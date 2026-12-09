@@ -3,11 +3,13 @@ use crate::{
     DEFAULT_MAX_ACTIVE_TEAM_MEMBERS, LogOutput, LogSettings, ProviderApi, RemoteSettings,
     default_coding_role_prompt, default_compaction_continuation_prompt, default_compaction_prompt,
     default_subagent_prompt,
-    directory::{AgentFile, HostFile, HostPromptsFile, RoleFile, file_error},
+    directory::{
+        AgentFile, AgentSessionDefaultsFile, HostFile, HostPromptsFile, RoleFile, file_error,
+    },
     invalid,
     provider_file::{ModelFile, ProviderFile},
 };
-use minicore_host_protocol::{Fault, SessionDefaults, ToolBinding, WorkspaceRef};
+use minicore_host_protocol::{AgentSource, Fault, SessionDefaults, ToolBinding, WorkspaceRef};
 use std::{
     collections::BTreeMap,
     io::Write,
@@ -107,15 +109,17 @@ pub fn create_config_directory(
     let agent = AgentFile {
         key: "assistant".into(),
         name: "Assistant".into(),
+        source: AgentSource::Native,
+        harness: None,
         role: "coding".into(),
         instructions: None,
         instructions_file: None,
-        session_defaults: SessionDefaults {
+        session_defaults: AgentSessionDefaultsFile::from_defaults(SessionDefaults {
             model,
             tools,
             workspace: Some(WorkspaceRef { path: workspace }),
             ..SessionDefaults::default()
-        },
+        }),
     };
     let mut created = Vec::new();
     for (path, text) in [

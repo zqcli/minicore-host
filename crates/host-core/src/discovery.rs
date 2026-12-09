@@ -69,6 +69,8 @@ pub struct AgentSummary {
     pub host_id: HostId,
     pub name: String,
     #[serde(default)]
+    pub source: AgentSource,
+    #[serde(default)]
     pub role: String,
     pub mode: StorageMode,
     pub lifecycle: AgentLifecycle,

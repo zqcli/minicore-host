@@ -463,9 +463,12 @@ impl SessionStore {
         let dir = self.directory(false)?;
         let old = self.load()?;
         check_revision(old.data.config_revision, record.data.config_revision)?;
+        let first_external_title = !old.data.effective_config.source.is_native()
+            && old.data.title.is_none()
+            && record.data.title.is_some();
         if old.data.config_revision == record.data.config_revision
             && (old.data.effective_config != record.data.effective_config
-                || old.data.title != record.data.title)
+                || (!first_external_title && old.data.title != record.data.title))
         {
             return Err(StorageError::InvalidObject {
                 reason: "configuration changed without a new revision".into(),

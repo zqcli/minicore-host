@@ -2,7 +2,8 @@
 use super::*;
 use crate::session::UsageHistoryDelta;
 use crate::usage::{
-    StoredSessionUsage, UsageLedger, UsageQueryRequest, UsageQueryResult, now_unix_ms,
+    StoredSessionUsage, UsageLedger, UsageQueryRequest, UsageQueryResult, UsageQuotaRequest,
+    UsageQuotaResult, now_unix_ms,
 };
 use std::collections::{BTreeSet, HashMap};
 
@@ -348,6 +349,28 @@ impl Host {
         )
         .emit();
         Ok(result)
+    }
+
+    /// On-demand external harness quota snapshot across configured non-native
+    /// Agent profiles (e.g., Antigravity `agy usage --json`). Zero idle polling.
+    pub async fn usage_quota(
+        &self,
+        caller: &CallerContext,
+        request: UsageQuotaRequest,
+    ) -> Result<UsageQuotaResult, Fault> {
+        let targets: Vec<crate::QuotaAgentTarget> = self.access.read(caller, || {
+            let state = self.state.lock().expect("Host mutex poisoned");
+            Ok(state
+                .agents
+                .values()
+                .filter_map(|agent| agent.quota_target_owned())
+                .collect())
+        })?;
+        if targets.is_empty() {
+            return Ok(UsageQuotaResult::default());
+        }
+        let resources = self.resources_owned()?;
+        resources.query_quota(request, targets).await
     }
 }
 

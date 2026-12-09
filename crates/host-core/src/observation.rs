@@ -1,8 +1,10 @@
 //! Connection-bound dispatch. Source owners retain bodies; this facility never does.
+use crate::context::{UsageScope, usage_generated_tokens, usage_prompt_tokens};
 use crate::control::{CallerContext, ConnectionRegistry};
 use crate::types::*;
 use minicore_host_protocol::*;
 use minicore_host_runtime::{AssistantHistory, ToolResultHistory};
+use minicore_host_storage::ProviderTokenParts;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, Weak};
@@ -37,6 +39,12 @@ pub struct TurnStateData {
     pub persistence_fault: Option<Fault>,
     #[serde(default)]
     pub cleanup_faults: Vec<Fault>,
+    /// Live context occupancy reported mid-Turn by an external harness (e.g. ACP `usage_update`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_used_tokens: Option<u64>,
+    /// Context window size reported mid-Turn by an external harness alongside `context_used_tokens`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window_tokens: Option<u64>,
 }
 /// The same atomic Turn identity and state used by subscription baselines.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -83,6 +91,12 @@ pub struct ModelResponseData {
     pub content: Vec<minicore_host_runtime::model::AssistantPart>,
     pub finish_reason: minicore_host_runtime::model::ModelFinishReason,
     pub usage: minicore_host_runtime::model::Usage,
+    #[serde(default)]
+    pub usage_scope: UsageScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generated_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timing: Option<minicore_host_runtime::model::ModelTiming>,
 }
@@ -93,7 +107,26 @@ impl From<&AssistantHistory> for ModelResponseData {
             content: value.content.clone(),
             finish_reason: value.finish_reason,
             usage: value.usage,
+            usage_scope: UsageScope::SingleRequest,
+            prompt_tokens: usage_prompt_tokens(&value.usage),
+            generated_tokens: usage_generated_tokens(&value.usage),
             timing: value.timing,
+        }
+    }
+}
+impl ModelResponseData {
+    pub(crate) fn apply_recorded_usage(
+        &mut self,
+        provider_tokens: Option<ProviderTokenParts>,
+        source: AgentSource,
+    ) {
+        self.usage_scope = UsageScope::for_source(source);
+        if let Some(parts) = provider_tokens {
+            let usage = self
+                .usage
+                .with_provider_token_parts(parts.input, parts.output);
+            self.prompt_tokens = usage_prompt_tokens(&usage);
+            self.generated_tokens = usage_generated_tokens(&usage);
         }
     }
 }
@@ -631,6 +664,9 @@ mod telemetry_tests {
             Some("fixture/sonnet")
         );
         assert_eq!(data.timing, history.timing);
+        assert_eq!(data.usage_scope, UsageScope::SingleRequest);
+        assert_eq!(data.prompt_tokens, None);
+        assert_eq!(data.generated_tokens, Some(50));
 
         let legacy: ModelResponseData = serde_json::from_value(serde_json::json!({
             "content": [],
@@ -640,5 +676,8 @@ mod telemetry_tests {
         .unwrap();
         assert_eq!(legacy.model, None);
         assert_eq!(legacy.timing, None);
+        assert_eq!(legacy.usage_scope, UsageScope::SingleRequest);
+        assert_eq!(legacy.prompt_tokens, None);
+        assert_eq!(legacy.generated_tokens, None);
     }
 }

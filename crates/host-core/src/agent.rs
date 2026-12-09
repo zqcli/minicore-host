@@ -70,6 +70,17 @@ impl AgentOwner {
             .name
             .clone()
     }
+    pub(crate) fn quota_target_owned(&self) -> Option<crate::QuotaAgentTarget> {
+        let state = self.state.lock().expect("Agent mutex poisoned");
+        if state.info.config.source.is_native() {
+            return None;
+        }
+        Some(crate::QuotaAgentTarget {
+            agent_name: state.info.name.clone(),
+            source: state.info.config.source,
+            harness: state.info.config.harness.as_deref().cloned(),
+        })
+    }
     pub(crate) fn new(
         id: AgentId,
         host_id: HostId,
