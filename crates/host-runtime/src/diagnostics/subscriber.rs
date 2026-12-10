@@ -19,14 +19,16 @@ thread_local! {
 struct CaptureGuard(Option<Option<Vec<u8>>>);
 impl Drop for CaptureGuard {
     fn drop(&mut self) {
-        CAPTURED_RECORD.with(|slot| *slot.borrow_mut() = self.0.take());
+        CAPTURED_RECORD.with(|slot| {
+            slot.replace(self.0.take());
+        });
     }
 }
 
 /// Captures the serialized JSON record emitted on the current thread during `f`.
 /// Production paths never install a capture slot, paying only one TLS check.
 pub fn capture_emitted_record<R>(f: impl FnOnce() -> R) -> (R, Option<Vec<u8>>) {
-    let prev = CAPTURED_RECORD.with(|slot| slot.borrow_mut().replace(Some(None)));
+    let prev = CAPTURED_RECORD.with(|slot| slot.replace(Some(None)));
     let _guard = CaptureGuard(prev);
     let out = f();
     let captured = CAPTURED_RECORD.with(|s| s.borrow_mut().as_mut().and_then(Option::take));
