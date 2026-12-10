@@ -61,14 +61,17 @@ if len(sys.argv) >= 2 and sys.argv[1] == "usage":
 # Mode 2: `agy acp ...`
 log_path = os.environ.get("MOCK_AGY_LOG")
 write_lock = threading.Lock()
+log_lock = threading.Lock()
 pending_responses = {}
 pending_lock = threading.Lock()
 
 def log_event(obj):
     if not log_path:
         return
-    with open(log_path, "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(obj) + "\n")
+    with log_lock:
+        with open(log_path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(obj) + "\n")
+            fh.flush()
 
 def send_msg(obj):
     line = json.dumps(obj, separators=(",", ":")) + "\n"
@@ -90,8 +93,9 @@ def send_request_to_client(req_id, method, params):
 def mcp_post(url, headers, payload, allow_error=False):
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with urllib.request.urlopen(req, timeout=10.0) as resp:
+        with opener.open(req, timeout=10.0) as resp:
             ctype = resp.headers.get("Content-Type", "")
             body = resp.read().decode("utf-8")
             if "text/event-stream" in ctype:
@@ -254,6 +258,7 @@ def handle_prompt(msg_id, params):
                         },
                     },
                 })
+            log_event({"event": "waiting_for_steer"})
             got = state["steer_event"].wait(timeout=8.0)
             steered = "; ".join(state["steer_texts"]) if got else "NO_STEER"
             reply_id = state["steer_msg_id"] if state["steer_msg_id"] is not None else msg_id
@@ -465,7 +470,10 @@ def handle_prompt(msg_id, params):
     finally:
         state["turn_active"] = False
 
-for raw in sys.stdin:
+while True:
+    raw = sys.stdin.readline()
+    if not raw:
+        break
     raw = raw.strip()
     if not raw:
         continue
@@ -535,6 +543,7 @@ for raw in sys.stdin:
         threading.Thread(target=handle_prompt, args=(msg_id, params), daemon=True).start()
     elif method == "session/close":
         send_msg({"jsonrpc": "2.0", "id": msg_id, "result": {}})
+        break
     elif method == "session/cancel":
         pass
     elif msg_id is not None:
@@ -689,7 +698,68 @@ async fn settled(
     target: &SessionRef,
     count: usize,
 ) -> Vec<TurnInfo> {
-    crate::support::settled_turn_infos(host, caller, target, count).await
+    let mut states = host.session_states(caller, target).unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let history = crate::support::all_history(host, caller, target)
+                .await
+                .unwrap();
+            let state = states.snapshot().unwrap().data;
+            let finished_ids: Vec<TurnId> = history
+                .iter()
+                .filter_map(|row| match &row.item {
+                    HistoryItemData::TurnFinished { .. } => row.turn_id.clone(),
+                    _ => None,
+                })
+                .collect();
+            if finished_ids.len() >= count && state.active_turn_id.is_none() {
+                let mut infos = Vec::new();
+                let mut active_race = false;
+                for turn_id in finished_ids {
+                    let Ok(snap) = host.turn_result_snapshot(caller, target, &turn_id).await else {
+                        active_race = true;
+                        break;
+                    };
+                    let Some(state) = snap.data.info else {
+                        continue;
+                    };
+                    infos.push(TurnInfo {
+                        id: snap.source.turn_id,
+                        session_id: snap.source.session.session_id,
+                        load_id: snap.source.load_id.expect("live Turn LoadId"),
+                        state: state.state,
+                        config_revision: state.config_revision,
+                        config: snap.data.config.expect("live Turn config"),
+                        outcome: state.outcome,
+                        requests: state.requests,
+                        tool_rounds: state.tool_rounds,
+                        phase: state.phase,
+                        model_retry: state.model_retry,
+                        model_attempts: state.model_attempts,
+                        fault: state.fault,
+                        cleanup_faults: state.cleanup_faults,
+                        context_used_tokens: state.context_used_tokens,
+                        context_window_tokens: state.context_window_tokens,
+                    });
+                }
+                if !active_race && infos.len() >= count {
+                    return infos;
+                }
+                if active_race {
+                    tokio::task::yield_now().await;
+                    continue;
+                }
+            }
+            states.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "timed out waiting for {count} settled AGY turns; session_state={:?}",
+            host.session_state(caller, target)
+        )
+    })
 }
 
 fn empty_credentials() -> HostCredentials {
@@ -1048,7 +1118,23 @@ async fn agy_acp_end_to_end_streaming_mcp_tools_usage_prompt_isolation_and_quota
     };
     host.send(&caller, SendMessage::new(msg3, target.clone()))
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let ready = fs::read_to_string(&log_path).ok().is_some_and(|text| {
+                text.lines().any(|line| {
+                    serde_json::from_str::<Value>(line)
+                        .ok()
+                        .is_some_and(|e| e["event"] == "waiting_for_steer")
+                })
+            });
+            if ready {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("mock agy must enter waiting_for_steer before steer message is sent");
     let steer_msg = MessageInput {
         message_id: MessageId::new().unwrap(),
         mode: MessageMode::Steer,
