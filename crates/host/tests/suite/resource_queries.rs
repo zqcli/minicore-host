@@ -507,7 +507,20 @@ async fn known_resource_references_execute_real_http_without_prior_list_queries(
             .unwrap();
         let request = resources.provider.request().await;
         assert_eq!(request["model"], "configured-chat");
-        let turn = crate::common::running(&session).await;
+        let turn = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let data = session.state(options()).await.unwrap().data;
+                if let Some(id) = data.active_turn_id {
+                    return id;
+                }
+                if let Some(last) = data.last_result {
+                    return last.turn_id;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         let result = wait_turn(&session, &turn, options()).await.unwrap();
         assert_eq!(
             result.data.info.as_ref().unwrap().outcome,

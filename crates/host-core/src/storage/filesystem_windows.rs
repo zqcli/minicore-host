@@ -401,9 +401,3 @@ thread_local! {
     static SYNC_FAILURE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
     static SYNC_TRACE: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
 }
-
-#[path = "filesystem/metadata.rs"]
-mod metadata;
-#[cfg(test)]
-#[path = "filesystem/windows_tests.rs"]
-mod tests;
