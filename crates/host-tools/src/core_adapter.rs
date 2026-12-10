@@ -197,6 +197,9 @@ impl TurnPort for CoreTurnPort {
         entries.sort_by(|left, right| left.agent.cmp(&right.agent));
         Ok(entries)
     }
+    fn available_models(&self) -> Result<Vec<String>, Fault> {
+        self.capability.available_models()
+    }
     fn model_supports_web_search(&self, model: &ModelRef) -> Result<bool, Fault> {
         self.capability.model_supports_web_search(model)
     }

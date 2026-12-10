@@ -32,6 +32,7 @@ pub(crate) struct AgentOwner {
     resources: Mutex<Option<Arc<dyn ResourceResolver>>>,
     state: Mutex<AgentState>,
     pub(crate) enabled: Arc<AtomicBool>,
+    pub(crate) agent_prompts: crate::session::SharedAgentPrompts,
     store: Mutex<Option<AgentStore>>,
     changed: Arc<tokio::sync::Notify>,
     root_lease: Mutex<Option<Arc<dyn Send + Sync>>>,
@@ -97,6 +98,10 @@ impl AgentOwner {
             access,
             resources: Mutex::new(Some(resources)),
             enabled: Arc::new(AtomicBool::new(true)),
+            agent_prompts: Arc::new(Mutex::new((
+                config.role.clone(),
+                config.instructions.clone(),
+            ))),
             store: Mutex::new(None),
             root_lease: Mutex::new(None),
             changed: Arc::new(tokio::sync::Notify::new()),

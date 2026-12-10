@@ -23,6 +23,9 @@ pub type HarnessResourceFuture<'a> =
 pub type QuotaQueryFuture<'a> =
     Pin<Box<dyn Future<Output = Result<UsageQuotaResult, Fault>> + Send + 'a>>;
 
+pub type PromptRefreshFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Option<Arc<dyn PromptProvider>>, Fault>> + Send + 'a>>;
+
 /// Real-time execution callbacks exposed by `SessionController` to an active
 /// external harness Turn.
 pub trait HarnessTurnSink: Send + Sync + 'static {
@@ -142,6 +145,19 @@ pub trait ResourceResolver: Send + Sync + 'static {
     }
     /// Release any live external harness session associated with `session_id`.
     fn close_external_session(&self, _session_id: &SessionId) {}
+    /// Invalidate any cached system-prompt prefix bound to `session_id` so the
+    /// next model request reassembles a fresh prefix from current configuration.
+    fn invalidate_session_prefix(&self, _session_id: &SessionId) {}
+    /// Rebuild a fresh `PromptProvider` for an active Turn (typically right
+    /// after mid-Turn automatic compaction commits) using the latest published
+    /// Host configuration and Session configuration.
+    fn refresh_turn_prompt<'a>(
+        &'a self,
+        _config: &'a SessionConfig,
+        _binding: PreparedTurnBinding,
+    ) -> PromptRefreshFuture<'a> {
+        Box::pin(async { Ok(None) })
+    }
     /// On-demand account quota query for external harness profiles (`usage.quota`).
     fn query_quota<'a>(
         &'a self,

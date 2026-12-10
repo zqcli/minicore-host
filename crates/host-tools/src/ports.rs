@@ -65,6 +65,9 @@ pub trait TurnPort: Send + Sync + 'static {
     fn available_agents(&self) -> Result<Vec<AvailableAgentEntry>, Fault> {
         Ok(Vec::new())
     }
+    fn available_models(&self) -> Result<Vec<String>, Fault> {
+        Ok(Vec::new())
+    }
     fn model_supports_web_search(&self, _model: &ModelRef) -> Result<bool, Fault> {
         Ok(true)
     }

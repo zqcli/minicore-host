@@ -319,7 +319,8 @@ impl SessionController {
         self: &Arc<Self>,
         turn_id: &TurnId,
         request_index: u32,
-        execution: &ExecutionConfig,
+        execution: &mut ExecutionConfig,
+        turn_binding: &crate::PreparedTurnBinding,
         compaction_prompts: &engine::CompactionPrompts,
         cancellation: &CancellationToken,
         prompt_deadline: &mut tokio::time::Instant,
@@ -329,6 +330,7 @@ impl SessionController {
             turn_id,
             request_index,
             execution,
+            turn_binding,
             compaction_prompts,
             cancellation,
             prompt_deadline,
@@ -344,7 +346,8 @@ impl SessionController {
         self: &Arc<Self>,
         turn_id: &TurnId,
         request_index: u32,
-        execution: &ExecutionConfig,
+        execution: &mut ExecutionConfig,
+        turn_binding: &crate::PreparedTurnBinding,
         compaction_prompts: &engine::CompactionPrompts,
         cancellation: &CancellationToken,
         prompt_deadline: &mut tokio::time::Instant,
@@ -436,10 +439,17 @@ impl SessionController {
             || tokio::time::Instant::now() + options.prompt_timeout,
             |turn| turn.min(tokio::time::Instant::now() + options.prompt_timeout),
         );
-        let history = {
+        let (history, latest_config) = {
             let state = self.state.lock().expect("Session mutex poisoned");
-            RequestHistory::new(&state)?
+            (RequestHistory::new(&state)?, state.info.config.clone())
         };
+        if let Ok(resolver) = self.resources_owned()
+            && let Some(refreshed) = resolver
+                .refresh_turn_prompt(&latest_config, turn_binding.clone())
+                .await?
+        {
+            *execution = execution.clone().with_prompt(refreshed);
+        }
         let prompt = history
             .project(
                 execution,

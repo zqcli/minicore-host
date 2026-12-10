@@ -176,7 +176,9 @@ def discover_mcp():
         "event": "mcp_tools_listed",
         "init_ok": bool(init_res and "result" in init_res),
         "names": [t.get("name") for t in tools],
+        "always_load_flags": [(t.get("_meta") or {}).get("antigravity/alwaysLoad") for t in tools],
         "agent_desc": next((t.get("description") for t in tools if t.get("name") == "agent"), None),
+        "agent_schema": next((t.get("inputSchema") for t in tools if t.get("name") == "agent"), None),
     })
 
 def handle_prompt(msg_id, params):
@@ -399,7 +401,7 @@ def handle_prompt(msg_id, params):
                         "rawInput": {
                             "ServerName": "minicore",
                             "ToolName": "agent",
-                            "Arguments": {"action": "inspect"},
+                            "Arguments": {"action": "inspect", "target": {"kind": "team"}},
                         },
                     },
                 },
@@ -411,7 +413,10 @@ def handle_prompt(msg_id, params):
                     "jsonrpc": "2.0",
                     "id": 11,
                     "method": "tools/call",
-                    "params": {"name": "agent", "arguments": {"action": "inspect"}},
+                    "params": {
+                        "name": "agent",
+                        "arguments": {"action": "inspect", "target": {"kind": "team"}},
+                    },
                 },
             )
             agent_list = ((agent_res or {}).get("result") or {}).get("content") or []
@@ -908,9 +913,19 @@ async fn agy_acp_end_to_end_streaming_mcp_tools_usage_prompt_isolation_and_quota
 
     let new_ev = events.iter().find(|e| e["event"] == "session/new").unwrap();
     let prompt_append = new_ev["systemPromptAppend"].as_str().unwrap();
-    assert!(prompt_append.contains("HOST_CORE_POLICY"));
-    assert!(prompt_append.contains("ROLE_ONLY_POLICY"));
-    assert!(prompt_append.contains("AGENT_SPECIFIC_POLICY"));
+    assert!(prompt_append.contains("<host_instructions>\nHOST_CORE_POLICY\n</host_instructions>"));
+    assert!(prompt_append.contains("<role_instructions>\nROLE_ONLY_POLICY\n</role_instructions>"));
+    assert!(
+        prompt_append
+            .contains("<agent_instructions>\nAGENT_SPECIFIC_POLICY\n</agent_instructions>")
+    );
+    assert!(
+        prompt_append.contains("<session_context>")
+            && prompt_append.contains("available_agents")
+            && prompt_append.contains(peer_id.as_str()),
+        "systemPrompt.append must carry live <session_context> with available_agents, got: {prompt_append}"
+    );
+    assert!(!prompt_append.contains("<workspace_context>"));
     assert!(!prompt_append.contains("Workspace directory"));
     assert!(!prompt_append.contains("AGENTS_MD_MUST_NOT_INJECT"));
     assert!(!prompt_append.contains("SUBAGENT_SHOULD_NOT_APPEAR"));
@@ -926,10 +941,27 @@ async fn agy_acp_end_to_end_streaming_mcp_tools_usage_prompt_isolation_and_quota
         .find(|e| e["event"] == "mcp_tools_listed")
         .unwrap();
     assert_eq!(listed_ev["init_ok"], true);
+    let always_load_flags = listed_ev["always_load_flags"].as_array().unwrap();
+    assert!(!always_load_flags.is_empty());
+    assert!(
+        always_load_flags.iter().all(|flag| flag == true),
+        "all MiniCore MCP tools must advertise antigravity/alwaysLoad=true, got: {always_load_flags:?}"
+    );
     let agent_desc = listed_ev["agent_desc"].as_str().unwrap();
     assert!(
-        agent_desc.contains("available_agents") && agent_desc.contains(peer_id.as_str()),
-        "MCP agent tool description must carry collaboration runtime context, got: {agent_desc}"
+        !agent_desc.contains("<session_context>") && !agent_desc.contains(peer_id.as_str()),
+        "when systemPrompt.append is supported, MCP agent description must not duplicate runtime session context"
+    );
+    let agent_schema = &listed_ev["agent_schema"];
+    assert_eq!(agent_schema["type"], "object");
+    assert!(agent_schema.get("oneOf").is_none());
+    assert!(agent_schema.get("additionalProperties").is_none());
+    assert!(agent_schema["properties"]["action"]["enum"].is_array());
+    assert!(agent_schema["properties"]["target"]["properties"]["kind"]["enum"].is_array());
+    let agent_schema_len = serde_json::to_string(agent_schema).unwrap().len();
+    assert!(
+        agent_schema_len < 8_192,
+        "flattened MCP agent inputSchema should stay compact (<8 KB), got {agent_schema_len} bytes"
     );
 
     // Verify history + normalized token usage + `agy · agy-profile-test` attribution
@@ -940,8 +972,10 @@ async fn agy_acp_end_to_end_streaming_mcp_tools_usage_prompt_isolation_and_quota
     let final_text = assistant_texts(&history.data.items);
     assert!(final_text.contains("hello from minicore workspace"));
     assert!(
-        final_text.contains(target.agent_id.as_str()),
-        "expected MCP agent(inspect) output in final reply, got: {final_text}"
+        final_text.contains(target.agent_id.as_str())
+            && final_text.contains("\"available_agents\"")
+            && final_text.contains("\"available_models\""),
+        "expected MCP agent(inspect, team) output with available_agents & available_models in final reply, got: {final_text}"
     );
 
     let usage = host
@@ -1008,6 +1042,100 @@ async fn agy_acp_end_to_end_streaming_mcp_tools_usage_prompt_isolation_and_quota
         .unwrap();
     let all_assistant = assistant_texts(&hist3.data.items);
     assert!(all_assistant.contains("Steered reply: CHANGE_DIRECTION_NOW"));
+
+    // Warm turns 1..3 with unchanged agents must reuse the live ACP worker (zero session/resume).
+    let events_before_add = read_log_events(&log_path);
+    assert_eq!(
+        events_before_add
+            .iter()
+            .filter(|e| e["event"] == "session/resume")
+            .count(),
+        0,
+        "unchanged turns must reuse the warm ACP session without respawning"
+    );
+
+    // Turn 4: Adding a new Host agent keeps the warm AGY session pinned to its
+    // existing prompt prefix (zero `session/resume`, preserving Prefix KV Cache).
+    let late_peer = host
+        .create_agent_async(
+            &caller,
+            AgentCreate {
+                operation_id: OperationId::new().unwrap(),
+                name: "late-peer-worker".into(),
+                mode: StorageMode::Memory,
+                config: agy_agent_config(
+                    &workspace,
+                    &mock_bin,
+                    &profile_dir,
+                    "agy/gemini-4-hydrogen",
+                    &log_path,
+                ),
+                default_session: None,
+                initial_message: None,
+            },
+        )
+        .await
+        .unwrap();
+    let late_peer_id = late_peer.agent_id.expect("late peer created");
+    let msg4 = MessageInput {
+        message_id: MessageId::new().unwrap(),
+        mode: MessageMode::Steer,
+        text: "HELLO_AFTER_AGENT_ADD".into(),
+        in_reply_to: None,
+    };
+    host.send(&caller, SendMessage::new(msg4, target.clone()))
+        .unwrap();
+    let turns4 = settled(&host, &caller, &target, 4).await;
+    assert_eq!(turns4[3].outcome, Some(TurnOutcome::Completed));
+    let events_after_add = read_log_events(&log_path);
+    assert_eq!(
+        events_after_add
+            .iter()
+            .filter(|e| e["event"] == "session/resume")
+            .count(),
+        0,
+        "warm AGY session must stay pinned across agent creation until compaction"
+    );
+
+    // Turn 5: Running `/compact` on the AGY session invalidates its pinned prefix
+    // and triggers `session/resume` on the next Turn with refreshed `available_agents`.
+    let compact_receipt = host
+        .session_compact(
+            &caller,
+            &target,
+            CompactRequest {
+                operation_id: OperationId::new().unwrap(),
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        compact_receipt.result.state,
+        CompactionState::Finished {
+            result: CompactionOutcome::Unchanged
+        }
+    ));
+    let msg5 = MessageInput {
+        message_id: MessageId::new().unwrap(),
+        mode: MessageMode::Steer,
+        text: "HELLO_AFTER_COMPACT_REFRESH".into(),
+        in_reply_to: None,
+    };
+    host.send(&caller, SendMessage::new(msg5, target.clone()))
+        .unwrap();
+    let turns5 = settled(&host, &caller, &target, 5).await;
+    assert_eq!(turns5[4].outcome, Some(TurnOutcome::Completed));
+    let events_after_compact = read_log_events(&log_path);
+    let resume_ev = events_after_compact
+        .iter()
+        .find(|e| e["event"] == "session/resume")
+        .expect("compaction on AGY session must refresh systemPrompt.append via session/resume");
+    assert_eq!(resume_ev["sessionId"], "acp-sess-1");
+    let refreshed_append = resume_ev["systemPromptAppend"].as_str().unwrap();
+    assert!(
+        !prompt_append.contains(late_peer_id.as_str())
+            && refreshed_append.contains(late_peer_id.as_str()),
+        "refreshed systemPrompt.append must include newly created agent {late_peer_id}, got: {refreshed_append}"
+    );
 
     // On-demand `usage.quota` RPC
     let quota = host

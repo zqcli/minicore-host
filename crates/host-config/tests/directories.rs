@@ -397,7 +397,7 @@ fn scaffold_is_native_explicit_and_does_not_replace_existing_files() {
         assert!(root.path().join(rel).is_file(), "missing {rel}");
     }
     let loaded = load_config_directory(root.path()).unwrap();
-    assert!(loaded.host.prompts.host.is_empty());
+    assert_eq!(loaded.host.prompts.host.trim(), default_host_prompt());
     assert_eq!(
         loaded.host.prompts.effective_subagent().trim(),
         default_subagent_prompt()

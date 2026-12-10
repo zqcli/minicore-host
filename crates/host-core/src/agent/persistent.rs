@@ -77,6 +77,7 @@ impl AgentOwner {
             let loaded = disk(FaultKind::SessionHistoryLoadFailed, move || source.load()).await;
             match loaded {
                 Ok(record) => {
+                    let sync_agent_prompts = record.data.parent.is_none();
                     let session = SessionController::from_record(
                         record,
                         child_store,
@@ -88,6 +89,11 @@ impl AgentOwner {
                         true, // Old edit snapshots were not durable.
                     )
                     .notify_parent_on_change(Arc::clone(&owner.changed));
+                    session.attach_agent_prompts(
+                        Arc::clone(&owner.agent_prompts),
+                        sync_agent_prompts,
+                        sync_agent_prompts,
+                    );
                     owner
                         .state
                         .lock()
@@ -132,6 +138,10 @@ impl AgentOwner {
             access,
             resources: Mutex::new(Some(resources)),
             enabled: Arc::new(AtomicBool::new(true)),
+            agent_prompts: Arc::new(Mutex::new((
+                values.1.role.clone(),
+                values.1.instructions.clone(),
+            ))),
             store: Mutex::new(Some(store)),
             root_lease: Mutex::new(Some(root_lease)),
             changed: Arc::new(tokio::sync::Notify::new()),

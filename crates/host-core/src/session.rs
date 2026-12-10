@@ -193,6 +193,8 @@ struct SessionState {
     handoff_pending: bool,
     external_session: Option<ExternalSessionRef>,
     external_context: Option<ExternalContextSnapshot>,
+    sync_role_on_compaction: bool,
+    sync_instructions_on_compaction: bool,
 }
 impl SessionState {
     fn lanes_mut(&mut self, channel: InputChannel) -> &mut InputLanes {
@@ -218,6 +220,8 @@ impl SessionState {
     }
 }
 
+pub(crate) type SharedAgentPrompts = Arc<Mutex<(Role, String)>>;
+
 pub(crate) struct SessionController {
     pub(crate) id: SessionId,
     pub(crate) agent_id: AgentId,
@@ -225,6 +229,7 @@ pub(crate) struct SessionController {
     incarnation: HostIncarnation,
     access: Arc<ConnectionRegistry>,
     resources: Mutex<Option<Arc<dyn ResourceResolver>>>,
+    agent_prompts: Mutex<Option<SharedAgentPrompts>>,
     backend: Arc<dyn HistoryBackend>,
     state: Mutex<SessionState>,
     store: Mutex<Option<SessionStore>>,
@@ -357,6 +362,8 @@ impl SessionController {
             handoff_pending: false,
             external_session: None,
             external_context: None,
+            sync_role_on_compaction: false,
+            sync_instructions_on_compaction: false,
         };
         let snapshot = Self::make_snapshot(&state, &host_id, &incarnation, &agent_id, &id);
         let (snapshots, _) = watch::channel(snapshot);
@@ -367,6 +374,7 @@ impl SessionController {
             incarnation,
             access,
             resources: Mutex::new(Some(resources)),
+            agent_prompts: Mutex::new(None),
             backend,
             store: Mutex::new(None),
             root_lease: Mutex::new(None),

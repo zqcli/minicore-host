@@ -130,12 +130,16 @@ pub fn is_minicore_mcp_permission(request: &Value) -> bool {
 }
 
 fn normalize_arguments(value: Value) -> Value {
-    if value.is_object() {
-        value
-    } else if value.is_null() {
-        json!({})
-    } else {
-        json!({ "input": value })
+    match value {
+        Value::Object(mut map) => {
+            // AGY injects a synthetic `toolSummary` field into eager MCP tool
+            // calls and strips it before forwarding to `tools/call`. Remove it
+            // here so argument correlation and tool cards match native payloads.
+            map.remove("toolSummary");
+            Value::Object(map)
+        }
+        Value::Null => json!({}),
+        other => json!({ "input": other }),
     }
 }
 
@@ -1078,6 +1082,43 @@ mod tests {
         assert!(
             !result.output.content().as_str().trim().is_empty(),
             "synthesized tool failure must explain why it failed"
+        );
+    }
+
+    #[test]
+    fn unwrap_eager_mcp_tool_call_strips_synthetic_tool_summary() {
+        let update = json!({
+            "name": "mcp_minicore_agent",
+            "title": "Run mcp_minicore_agent",
+            "rawInput": {
+                "action": "inspect",
+                "target": { "kind": "team" },
+                "toolSummary": "Inspect team status"
+            }
+        });
+        let norm = unwrap_acp_tool_call(&update);
+        assert!(norm.is_minicore_mcp);
+        assert_eq!(norm.tool_name, "agent");
+        assert_eq!(
+            norm.arguments,
+            json!({ "action": "inspect", "target": { "kind": "team" } })
+        );
+
+        let title_only = json!({
+            "title": "Run mcp_minicore_edit",
+            "rawInput": {
+                "path": "src/lib.rs",
+                "old_text": "a",
+                "new_text": "b",
+                "toolSummary": "Edit lib.rs"
+            }
+        });
+        let norm2 = unwrap_acp_tool_call(&title_only);
+        assert!(norm2.is_minicore_mcp);
+        assert_eq!(norm2.tool_name, "edit");
+        assert_eq!(
+            norm2.arguments,
+            json!({ "path": "src/lib.rs", "old_text": "a", "new_text": "b" })
         );
     }
 }

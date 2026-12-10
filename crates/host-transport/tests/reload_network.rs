@@ -334,23 +334,30 @@ async fn canonical_wss_rotation_keeps_an_accepted_http_turn_and_next_turn_binds_
             .unwrap()
             .contains("B finished")
     );
+    // The existing Session switches to the rotated provider/model while keeping
+    // its pinned prompt prefix (`FRAMEWORK A`) across `host.reload` until compaction.
     for (body, model, framework) in [
         (&first_request, "provider-A", "FRAMEWORK A"),
-        (&second_request, "provider-B", "FRAMEWORK B"),
+        (&second_request, "provider-B", "FRAMEWORK A"),
     ] {
         assert_eq!(body["model"], model);
         let messages = body["messages"].as_array().unwrap();
         assert_eq!(
             messages
                 .iter()
-                .filter(|message| message["content"] == framework)
+                .filter(|message| {
+                    message["content"].as_str().is_some_and(|s| {
+                        s.starts_with(&format!("<host_instructions>\n{framework}\n"))
+                    })
+                })
                 .count(),
             1
         );
         assert_eq!(
             messages
                 .iter()
-                .filter(|message| message["content"] == "ROLE A")
+                .filter(|message| message["content"]
+                    == "<role_instructions>\nROLE A\n</role_instructions>")
                 .count(),
             1
         );

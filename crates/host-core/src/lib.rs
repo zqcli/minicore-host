@@ -55,8 +55,8 @@ pub use control::{CallerContext, ConnectionHandle, NetworkStatus};
 pub use host::{Host, HostProcessControl, HostProcessSnapshot, WorkspaceSnapshot};
 pub use resources::{
     BoundCompactionResources, BoundHarnessResources, BoundResources, CompactionResourceFuture,
-    HarnessResourceFuture, HarnessRunner, HarnessTurnRequest, HarnessTurnSink, QuotaQueryFuture,
-    ResourceFuture, ResourceResolver,
+    HarnessResourceFuture, HarnessRunner, HarnessTurnRequest, HarnessTurnSink, PromptRefreshFuture,
+    QuotaQueryFuture, ResourceFuture, ResourceResolver,
 };
 pub use session::{
     ApprovalAnswer, InteractionAnswerData, SessionSubscription, ToolOutputBinding, ToolOutputLease,

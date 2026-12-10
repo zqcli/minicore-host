@@ -133,11 +133,18 @@ impl InputProvenance {
         items: minicore_host_runtime::HistoryView<'_>,
         mut prompt: PreparedPrompt,
     ) -> Result<PreparedPrompt, PromptError> {
-        let offset = prompt
-            .messages
-            .len()
-            .checked_sub(items.len())
-            .ok_or(PromptError::InvalidHistory)?;
+        let offset = if let Some(indices) = &prompt.history_indices {
+            if indices.len() != items.len() {
+                return Err(PromptError::InvalidHistory);
+            }
+            0
+        } else {
+            prompt
+                .messages
+                .len()
+                .checked_sub(items.len())
+                .ok_or(PromptError::InvalidHistory)?
+        };
         for (position, context) in &self.0 {
             let item = if *position < items.base().len() {
                 items.base().get(*position)
@@ -147,7 +154,15 @@ impl InputProvenance {
             let Some(HistoryItem::User(user)) = item else {
                 return Err(PromptError::InvalidHistory);
             };
-            let message = &mut prompt.messages[offset + position];
+            let msg_idx = if let Some(indices) = &prompt.history_indices {
+                *indices.get(*position).ok_or(PromptError::InvalidHistory)?
+            } else {
+                offset + *position
+            };
+            let message = prompt
+                .messages
+                .get_mut(msg_idx)
+                .ok_or(PromptError::InvalidHistory)?;
             let ModelMessage::User(text) = message else {
                 return Err(PromptError::InvalidHistory);
             };

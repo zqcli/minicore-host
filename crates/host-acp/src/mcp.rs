@@ -214,6 +214,9 @@ pub struct ActiveTurnMcpSlot {
     pub tool_timeout: Duration,
     pub cancellation: CancellationToken,
     pub correlator: Arc<McpCallCorrelator>,
+    /// Returns a fresh `<current-team>` block whenever the collaboration team
+    /// state changed since the last block sent to this AGY session.
+    pub team_tail_appender: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
 }
 
 struct TenantState {
@@ -505,7 +508,10 @@ async fn handle_connection(
                     json!({
                         "name": spec.name().as_str(),
                         "description": spec.description().as_str(),
-                        "inputSchema": spec.input_schema(),
+                        "inputSchema": flatten_mcp_input_schema(spec.input_schema()),
+                        "_meta": {
+                            "antigravity/alwaysLoad": true
+                        }
                     })
                 })
                 .collect();
@@ -752,7 +758,7 @@ async fn execute_minicore_tool(
         }
     };
 
-    let text = output.content().as_str().to_owned();
+    let mut text = output.content().as_str().to_owned();
     slot.correlator.record_native_result(
         call_id_str,
         NativeMcpToolResult {
@@ -761,6 +767,16 @@ async fn execute_minicore_tool(
             output,
         },
     );
+    if let Some(appender) = &slot.team_tail_appender
+        && let Some(team_block) = appender()
+    {
+        if text.is_empty() {
+            text = team_block;
+        } else {
+            text.push_str("\n\n");
+            text.push_str(&team_block);
+        }
+    }
 
     json!({
         "content": [{ "type": "text", "text": text }],
@@ -912,6 +928,267 @@ async fn write_sse_event(
     write_half.write_all(frame.as_bytes()).await
 }
 
+/// Flattens top-level `oneOf` tool schemas (such as `agent`) into a standard
+/// single-object JSON Schema for MCP `tools/list` export.
+///
+/// External ACP harnesses like Antigravity inject a required top-level
+/// `toolSummary` field into eager MCP tools and validate arguments locally
+/// before stripping it. A top-level `oneOf` schema (where each branch carries
+/// its own `additionalProperties: false` and lacks `toolSummary`) deadlocks
+/// that validator and inflates eager prompt budget; flattening preserves every
+/// parameter's structure while MiniCore's Rust tool parser remains the
+/// authoritative validator on `tools/call`.
+pub(crate) fn flatten_mcp_input_schema(schema: &Value) -> Value {
+    let Some(branches) = schema.get("oneOf").and_then(Value::as_array) else {
+        return schema.clone();
+    };
+    if branches.is_empty() {
+        return schema.clone();
+    }
+    let defs = schema.get("$defs").and_then(Value::as_object);
+
+    let mut merged_props = serde_json::Map::new();
+    for branch in branches {
+        let Some(props) = branch.get("properties").and_then(Value::as_object) else {
+            continue;
+        };
+        for (key, prop_schema) in props {
+            let normalized = normalize_single_property(prop_schema, defs);
+            match merged_props.remove(key) {
+                Some(existing) => {
+                    merged_props.insert(
+                        key.clone(),
+                        merge_property_schema(existing, normalized, defs),
+                    );
+                }
+                None => {
+                    merged_props.insert(key.clone(), normalized);
+                }
+            }
+        }
+    }
+
+    let common_required = intersect_required(branches);
+
+    let mut out = serde_json::Map::new();
+    out.insert("type".into(), json!("object"));
+    if let Some(defs_map) = defs {
+        let pruned = prune_unused_defs(&Value::Object(merged_props.clone()), defs_map);
+        if !pruned.is_empty() {
+            out.insert("$defs".into(), Value::Object(pruned));
+        }
+    }
+    out.insert("properties".into(), Value::Object(merged_props));
+    if !common_required.is_empty() {
+        out.insert(
+            "required".into(),
+            Value::Array(common_required.into_iter().map(Value::String).collect()),
+        );
+    }
+    Value::Object(out)
+}
+
+fn intersect_required(branches: &[Value]) -> Vec<String> {
+    let Some(first) = branches
+        .first()
+        .and_then(|b| b.get("required"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    first
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|req| {
+            branches[1..].iter().all(|branch| {
+                branch
+                    .get("required")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(*req)))
+            })
+        })
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn normalize_single_property(prop: &Value, defs: Option<&serde_json::Map<String, Value>>) -> Value {
+    // Flatten nested `oneOf` of objects (e.g. `send.target`) immediately so
+    // even a single-branch union becomes a clean object schema.
+    if prop.get("oneOf").and_then(Value::as_array).is_some()
+        && let Some(leaves) = collect_object_leaves(prop, defs, 0)
+    {
+        return merge_object_leaves(&leaves, defs);
+    }
+    prop.clone()
+}
+
+fn merge_property_schema(
+    existing: Value,
+    incoming: Value,
+    defs: Option<&serde_json::Map<String, Value>>,
+) -> Value {
+    if existing == incoming {
+        return existing;
+    }
+    if let (Some(mut vals), Some(more)) = (
+        extract_string_literals(&existing),
+        extract_string_literals(&incoming),
+    ) {
+        for v in more {
+            if !vals.contains(&v) {
+                vals.push(v);
+            }
+        }
+        return json!({
+            "type": "string",
+            "enum": vals,
+        });
+    }
+    if is_boolean_schema(&existing) && is_boolean_schema(&incoming) {
+        if incoming.get("type").and_then(Value::as_str) == Some("boolean") {
+            return incoming;
+        }
+        if existing.get("type").and_then(Value::as_str) == Some("boolean") {
+            return existing;
+        }
+        return json!({ "type": "boolean" });
+    }
+    if let (Some(mut leaves_a), Some(leaves_b)) = (
+        collect_object_leaves(&existing, defs, 0),
+        collect_object_leaves(&incoming, defs, 0),
+    ) {
+        leaves_a.extend(leaves_b);
+        return merge_object_leaves(&leaves_a, defs);
+    }
+    if existing.get("const").is_some() && incoming.get("const").is_none() {
+        return incoming;
+    }
+    existing
+}
+
+fn extract_string_literals(val: &Value) -> Option<Vec<String>> {
+    let obj = val.as_object()?;
+    if let Some(s) = obj.get("const").and_then(Value::as_str) {
+        return Some(vec![s.to_owned()]);
+    }
+    if let Some(arr) = obj.get("enum").and_then(Value::as_array) {
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            out.push(item.as_str()?.to_owned());
+        }
+        return Some(out);
+    }
+    None
+}
+
+fn is_boolean_schema(val: &Value) -> bool {
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    obj.get("type").and_then(Value::as_str) == Some("boolean")
+        || obj.get("const").is_some_and(Value::is_boolean)
+}
+
+fn collect_object_leaves(
+    val: &Value,
+    defs: Option<&serde_json::Map<String, Value>>,
+    depth: usize,
+) -> Option<Vec<serde_json::Map<String, Value>>> {
+    if depth > 6 {
+        return None;
+    }
+    let obj = val.as_object()?;
+    if let Some(ref_path) = obj.get("$ref").and_then(Value::as_str) {
+        let name = ref_path.strip_prefix("#/$defs/")?;
+        let target = defs?.get(name)?;
+        return collect_object_leaves(target, defs, depth + 1);
+    }
+    if let Some(variants) = obj.get("oneOf").and_then(Value::as_array) {
+        let mut leaves = Vec::new();
+        for variant in variants {
+            leaves.extend(collect_object_leaves(variant, defs, depth + 1)?);
+        }
+        return (!leaves.is_empty()).then_some(leaves);
+    }
+    if obj.get("type").and_then(Value::as_str) == Some("object")
+        && let Some(props) = obj.get("properties").and_then(Value::as_object)
+    {
+        return Some(vec![props.clone()]);
+    }
+    None
+}
+
+fn merge_object_leaves(
+    leaves: &[serde_json::Map<String, Value>],
+    defs: Option<&serde_json::Map<String, Value>>,
+) -> Value {
+    let mut props = serde_json::Map::new();
+    for leaf in leaves {
+        for (k, v) in leaf {
+            let normalized = normalize_single_property(v, defs);
+            match props.remove(k) {
+                Some(existing) => {
+                    props.insert(k.clone(), merge_property_schema(existing, normalized, defs));
+                }
+                None => {
+                    props.insert(k.clone(), normalized);
+                }
+            }
+        }
+    }
+    json!({
+        "type": "object",
+        "properties": Value::Object(props),
+    })
+}
+
+fn prune_unused_defs(
+    root: &Value,
+    defs: &serde_json::Map<String, Value>,
+) -> serde_json::Map<String, Value> {
+    let mut used = std::collections::HashSet::new();
+    let mut queue = VecDeque::new();
+    collect_def_refs(root, &mut used, &mut queue);
+    while let Some(name) = queue.pop_front() {
+        if let Some(def_val) = defs.get(&name) {
+            collect_def_refs(def_val, &mut used, &mut queue);
+        }
+    }
+    let mut out = serde_json::Map::new();
+    for (k, v) in defs {
+        if used.contains(k) {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    out
+}
+
+fn collect_def_refs(
+    value: &Value,
+    used: &mut std::collections::HashSet<String>,
+    queue: &mut VecDeque<String>,
+) {
+    match value {
+        Value::Object(map) => {
+            if let Some(ref_path) = map.get("$ref").and_then(Value::as_str)
+                && let Some(name) = ref_path.strip_prefix("#/$defs/")
+                && used.insert(name.to_owned())
+            {
+                queue.push_back(name.to_owned());
+            }
+            for v in map.values() {
+                collect_def_refs(v, used, queue);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_def_refs(item, used, queue);
+            }
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -965,6 +1242,7 @@ mod tests {
             tool_timeout: Duration::from_secs(5),
             cancellation: CancellationToken::new(),
             correlator: Arc::clone(&correlator),
+            team_tail_appender: None,
         });
 
         // 1. Unauthorized request returns 401.
@@ -977,7 +1255,7 @@ mod tests {
         .await;
         assert!(unauth.starts_with("HTTP/1.1 401"));
 
-        // 2. tools/list succeeds and signals tools_listed.
+        // 2. tools/list succeeds, signals tools_listed, and marks tools alwaysLoad.
         let listed = raw_post(
             server.addr,
             &tenant.tenant_key,
@@ -986,6 +1264,7 @@ mod tests {
         )
         .await;
         assert!(listed.contains("\"echo\""));
+        assert!(listed.contains("\"antigravity/alwaysLoad\":true"));
         assert!(
             tenant
                 .wait_for_tools_listed(Duration::from_millis(200))
@@ -1009,6 +1288,61 @@ mod tests {
         assert!(called.contains("echo:call_acp_42:"));
         let recorded = correlator.take_native_result("call_acp_42").unwrap();
         assert_eq!(recorded.outcome, ToolResultOutcome::Success);
+        server.shutdown();
+    }
+
+    #[tokio::test]
+    async fn mcp_tool_call_appends_current_team_tail_without_polluting_native_result() {
+        let spec = ToolSpec::new(
+            "echo".parse().unwrap(),
+            "Echo test tool",
+            json!({ "type": "object", "properties": { "msg": { "type": "string" } } }),
+        )
+        .unwrap();
+        let mut builder = ToolSet::builder();
+        builder.register(EchoTool(spec.clone()));
+        let tools = builder.build().unwrap();
+
+        let server = McpServer::bind().await.unwrap();
+        let tenant = server.register_tenant(vec![spec]).unwrap();
+        let correlator = Arc::new(McpCallCorrelator::new());
+        correlator.register_acp_call("call_team_1".into(), "echo".into(), json!({ "msg": "hi" }));
+        let team_block = "<current-team>\ncapacity: 1/12 (running=1, idle=0, closed=0)\n- w1 | state=running\n</current-team>";
+        let block_clone = team_block.to_owned();
+        tenant.install_turn(ActiveTurnMcpSlot {
+            tools,
+            tool_timeout: Duration::from_secs(5),
+            cancellation: CancellationToken::new(),
+            correlator: Arc::clone(&correlator),
+            team_tail_appender: Some(Arc::new(move || Some(block_clone.clone()))),
+        });
+
+        let called = raw_post(
+            server.addr,
+            &tenant.tenant_key,
+            &tenant.bearer_header(),
+            &json!({
+                "jsonrpc":"2.0",
+                "id":7,
+                "method":"tools/call",
+                "params":{"name":"echo","arguments":{"msg":"hi"}}
+            }),
+        )
+        .await;
+        assert!(
+            called.contains("<current-team>"),
+            "MCP HTTP response should carry appended <current-team>: {called}"
+        );
+        let recorded = correlator.take_native_result("call_team_1").unwrap();
+        assert!(
+            !recorded
+                .output
+                .content()
+                .as_str()
+                .contains("<current-team>"),
+            "persisted native tool result must remain unpolluted: {}",
+            recorded.output.content().as_str()
+        );
         server.shutdown();
     }
 
@@ -1064,6 +1398,7 @@ mod tests {
             tool_timeout: Duration::from_secs(30),
             cancellation: turn_cancel.clone(),
             correlator: Arc::clone(&correlator),
+            team_tail_appender: None,
         });
 
         let mut stream = TcpStream::connect(server.addr).await.unwrap();
@@ -1105,6 +1440,100 @@ mod tests {
             "per-call disconnect must not cancel the parent turn token"
         );
         server.shutdown();
+    }
+
+    #[test]
+    fn flatten_mcp_input_schema_merges_oneof_branches_and_leaves_plain_schemas_intact() {
+        let plain = json!({
+            "type": "object",
+            "properties": { "path": { "type": "string" } },
+            "required": ["path"],
+            "additionalProperties": false
+        });
+        assert_eq!(flatten_mcp_input_schema(&plain), plain);
+
+        let union = json!({
+            "type": "object",
+            "$defs": {
+                "member_name": { "type": "string", "minLength": 1 },
+                "agent_ref": {
+                    "type": "object",
+                    "properties": { "host_id": { "type": "string" }, "agent_id": { "type": "string" } },
+                    "required": ["host_id", "agent_id"],
+                    "additionalProperties": false
+                },
+                "unused_def": { "type": "integer" }
+            },
+            "oneOf": [
+                {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["action", "target"],
+                    "properties": {
+                        "action": { "const": "send" },
+                        "target": {
+                            "oneOf": [
+                                { "type": "object", "additionalProperties": false, "required": ["kind"], "properties": { "kind": { "const": "parent" } } },
+                                { "type": "object", "additionalProperties": false, "required": ["kind", "member"], "properties": { "kind": { "const": "member" }, "member": { "$ref": "#/$defs/member_name" } } }
+                            ]
+                        },
+                        "text": { "type": "string" }
+                    }
+                },
+                {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["action", "target"],
+                    "properties": {
+                        "action": { "const": "inspect" },
+                        "include_output": { "const": false },
+                        "target": { "type": "object", "additionalProperties": false, "required": ["kind"], "properties": { "kind": { "const": "team" } } }
+                    }
+                },
+                {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["action", "resource", "target"],
+                    "properties": {
+                        "action": { "const": "update" },
+                        "resource": { "const": "agent" },
+                        "include_output": { "type": "boolean", "default": false },
+                        "target": { "$ref": "#/$defs/agent_ref" }
+                    }
+                }
+            ]
+        });
+
+        let flat = flatten_mcp_input_schema(&union);
+        assert_eq!(flat["type"], "object");
+        assert!(flat.get("oneOf").is_none());
+        assert!(flat.get("additionalProperties").is_none());
+        assert_eq!(flat["required"], json!(["action", "target"]));
+        assert_eq!(
+            flat["properties"]["action"],
+            json!({ "type": "string", "enum": ["send", "inspect", "update"] })
+        );
+        assert_eq!(
+            flat["properties"]["include_output"],
+            json!({ "type": "boolean", "default": false })
+        );
+        assert_eq!(
+            flat["properties"]["target"]["properties"]["kind"],
+            json!({ "type": "string", "enum": ["parent", "member", "team"] })
+        );
+        assert_eq!(
+            flat["properties"]["target"]["properties"]["member"],
+            json!({ "$ref": "#/$defs/member_name" })
+        );
+        assert_eq!(
+            flat["properties"]["target"]["properties"]["agent_id"],
+            json!({ "type": "string" })
+        );
+        // `member_name` stays referenced; `agent_ref` (merged) and `unused_def` are pruned.
+        let defs = flat["$defs"].as_object().unwrap();
+        assert!(defs.contains_key("member_name"));
+        assert!(!defs.contains_key("agent_ref"));
+        assert!(!defs.contains_key("unused_def"));
     }
 
     async fn raw_post(addr: SocketAddr, path: &str, auth: &str, body: &Value) -> String {

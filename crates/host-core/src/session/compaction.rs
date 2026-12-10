@@ -107,13 +107,72 @@ impl SessionController {
         self.ensure_executor()?;
         let info = self.info(caller)?;
         if !info.config.source.is_native() {
-            return Err(Fault::new(
-                FaultKind::SessionConfigInvalid,
-                format!(
-                    "compaction is managed internally by external harness `{}`",
-                    info.config.source
-                ),
-            ));
+            return self.access.accept_business(caller, || {
+                let mut state = self.state.lock().expect("Session mutex poisoned");
+                Self::open(&state)?;
+                self.access.ensure_execution_owned()?;
+                if state.host_draining || !state.agent_enabled.load(Ordering::SeqCst) {
+                    return Err(Fault::new(
+                        FaultKind::AgentLifecycleUnavailable,
+                        "Session is not accepting utility work",
+                    ));
+                }
+                if state.active.is_some()
+                    || state.preparing
+                    || state.compaction.is_some()
+                    || state.history_work.is_some()
+                {
+                    return Err(Fault::new(
+                        FaultKind::SessionBusy,
+                        "Session owns execution, preparation or compaction",
+                    ));
+                }
+                if let Some(fault) = &state.block_reason {
+                    return Err(fault.clone());
+                }
+                if state.info.config_revision != info.config_revision {
+                    return Err(Fault::new(
+                        FaultKind::SessionConfigConflict,
+                        "Session configuration changed before compaction admission",
+                    ));
+                }
+                self.refresh_prompts_after_compaction_locked(&mut state);
+                let receipt_index = state
+                    .controls
+                    .get(&request.operation_id)
+                    .map_or(0, Vec::len);
+                let outcome = CompactionOutcome::Unchanged;
+                let activity = CompactionActivity {
+                    source: CompactionSource::Manual {
+                        operation_id: request.operation_id.clone(),
+                    },
+                    state: CompactionState::Finished {
+                        result: outcome.clone(),
+                    },
+                    cancellation_requested: false,
+                    utility_usage: Vec::new(),
+                };
+                state.finished_manual_compactions.insert(
+                    (request.operation_id.clone(), receipt_index),
+                    FinishedManualCompaction {
+                        outcome,
+                        cancellation_requested: false,
+                    },
+                );
+                state.last_compaction = Some(activity.clone());
+                self.publish(&mut state);
+                let receipt = CompactReceipt {
+                    kind: CompactKind::Compact,
+                    host_id: self.host_id.clone(),
+                    host_incarnation: self.incarnation.clone(),
+                    operation_id: request.operation_id,
+                    agent_id: self.agent_id.clone(),
+                    session_id: self.id.clone(),
+                    result: Self::compact_facts(&state, &activity),
+                };
+                Self::retain_control(&mut state, Receipt::Compact(receipt.clone()));
+                Ok(receipt)
+            });
         }
         let resolver = self.resources_owned()?;
         let compaction_prompts = resolver.compaction_prompts();
@@ -641,7 +700,7 @@ impl SessionController {
         Ok((save, records))
     }
     pub(super) fn settle_compaction_save(
-        &self,
+        self: &Arc<Self>,
         state: &mut SessionState,
         binding: &CompactionBinding,
         result: &Result<PersistenceState, Fault>,
@@ -789,7 +848,7 @@ impl SessionController {
     }
 
     pub(super) fn settle_compaction_usage_save(
-        &self,
+        self: &Arc<Self>,
         state: &mut SessionState,
         binding: &CompactionBinding,
         result: &Result<PersistenceState, Fault>,
@@ -830,7 +889,7 @@ impl SessionController {
         }
     }
 
-    fn fail_compaction(&self, binding: &CompactionBinding, fault: Fault) {
+    fn fail_compaction(self: &Arc<Self>, binding: &CompactionBinding, fault: Fault) {
         let fault = fault.ensure_diagnostic_id();
         self.complete_compaction(
             binding,
@@ -841,7 +900,7 @@ impl SessionController {
         );
     }
     fn complete_compaction(
-        &self,
+        self: &Arc<Self>,
         binding: &CompactionBinding,
         result: CompactionOutcome,
         completion: Result<(), Fault>,
@@ -852,7 +911,7 @@ impl SessionController {
         diagnostic::emit(records);
     }
     fn complete_compaction_locked(
-        &self,
+        self: &Arc<Self>,
         state: &mut SessionState,
         binding: &CompactionBinding,
         mut result: CompactionOutcome,
@@ -897,6 +956,12 @@ impl SessionController {
                     cancellation_requested: work.activity.cancellation_requested,
                 },
             );
+        }
+        let should_refresh_prompts = matches!(result, CompactionOutcome::Compacted { .. })
+            || (matches!(binding, CompactionBinding::Manual { .. })
+                && matches!(result, CompactionOutcome::Unchanged));
+        if should_refresh_prompts {
+            self.refresh_prompts_after_compaction_locked(state);
         }
         work.activity.state = CompactionState::Finished { result };
         let record = diagnostics::compaction_finished(

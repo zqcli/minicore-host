@@ -1147,7 +1147,7 @@ async fn compaction_automatic_af_rebuild_uses_new_projection_and_preserves_queue
     assert_eq!(normal.len(), 1);
     assert_eq!(normal[0].2.request_index, 0);
     let json = serde_json::to_string(&normal[0].1).unwrap();
-    assert!(json.contains("Conversation summary:"));
+    assert!(json.contains("<compaction-summary>"));
     assert!(json.contains("A/F new instruction verbatim"));
     assert!(json.contains("initial fresh input"));
     assert_eq!(markers(&fixture), 1);
@@ -1275,7 +1275,7 @@ async fn automatic_compaction_only_anchors_to_usage_from_the_current_projection(
             .collect::<Vec<_>>();
         assert_eq!(normal.len(), 2, "both ordinary requests must run");
         let first = serde_json::to_string(&normal[0].1).unwrap();
-        assert!(first.contains("Conversation summary:"));
+        assert!(first.contains("<compaction-summary>"));
         assert!(first.contains("team directive"));
         assert!(first.contains("old recent answer"));
     }

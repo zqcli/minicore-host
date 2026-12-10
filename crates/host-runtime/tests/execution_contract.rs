@@ -109,7 +109,10 @@ impl PromptProvider for CapturingPrompt {
             if messages.is_empty() {
                 return Err(PromptError::EmptyPrompt);
             }
-            Ok(PreparedPrompt { messages })
+            Ok(PreparedPrompt {
+                messages,
+                history_indices: None,
+            })
         })
     }
 }

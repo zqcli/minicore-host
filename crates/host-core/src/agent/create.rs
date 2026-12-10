@@ -21,11 +21,15 @@ struct PreparedSession {
     mode: StorageMode,
     config: SessionConfig,
     agent_revision: ConfigRevision,
+    sync_role_on_compaction: bool,
+    sync_instructions_on_compaction: bool,
     fork: Option<SessionForkSeed>,
 }
 struct SessionForkSeed {
     config: SessionConfig,
     agent_revision: ConfigRevision,
+    sync_role_on_compaction: bool,
+    sync_instructions_on_compaction: bool,
     tree_parent: Option<SessionRef>,
     origin: SessionForkOrigin,
     records: Vec<HistoryRecord>,
@@ -53,9 +57,13 @@ impl AgentOwner {
             agent_id: self.id.clone(),
             session_id: source.clone(),
         };
+        let (sync_role_on_compaction, sync_instructions_on_compaction) =
+            session.compaction_prompt_sync_flags();
         let fork = SessionForkSeed {
             config: info.config,
             agent_revision: info.agent_config_revision,
+            sync_role_on_compaction,
+            sync_instructions_on_compaction,
             tree_parent: match placement {
                 SessionForkPlacement::Child => Some(source.clone()),
                 SessionForkPlacement::Sibling => info.tree_parent,
@@ -320,13 +328,20 @@ impl AgentOwner {
             .mode
             .session_mode(options.mode)
             .map_err(|error| Fault::new(FaultKind::AgentConfigInvalid, error.to_string()))?;
-        let config = match &fork {
-            Some(fork) => fork.config.clone(),
-            None => SessionConfig::from_agent(
-                &state.info.config,
-                &options.overrides.unwrap_or_default(),
-            )
-            .map_err(|error| Fault::new(FaultKind::SessionConfigInvalid, error.to_string()))?,
+        let overrides = options.overrides.unwrap_or_default();
+        let (config, sync_role_on_compaction, sync_instructions_on_compaction) = match &fork {
+            Some(fork) => (
+                fork.config.clone(),
+                fork.sync_role_on_compaction,
+                fork.sync_instructions_on_compaction,
+            ),
+            None => (
+                SessionConfig::from_agent(&state.info.config, &overrides).map_err(|error| {
+                    Fault::new(FaultKind::SessionConfigInvalid, error.to_string())
+                })?,
+                overrides.0.role.is_none(),
+                overrides.0.instructions.is_none(),
+            ),
         };
         let prepared = PreparedSession {
             configuration_creation,
@@ -336,6 +351,8 @@ impl AgentOwner {
             agent_revision: fork
                 .as_ref()
                 .map_or(state.info.config_revision, |seed| seed.agent_revision),
+            sync_role_on_compaction,
+            sync_instructions_on_compaction,
             fork,
         };
         let initial = SessionCreateReceipt {
@@ -555,6 +572,11 @@ impl AgentOwner {
             .hold_root(self.root_lease())
             .notify_parent_on_change(Arc::clone(&self.changed));
         session.set_source_revision(prepared.agent_revision);
+        session.attach_agent_prompts(
+            Arc::clone(&self.agent_prompts),
+            prepared.sync_role_on_compaction,
+            prepared.sync_instructions_on_compaction,
+        );
         if !self.access.execution_allowed_owned() {
             session.begin_host_shutdown_owned(true);
         }

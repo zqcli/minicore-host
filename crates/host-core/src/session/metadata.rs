@@ -8,11 +8,15 @@ pub(super) struct SessionRecordWork {
     candidate: SessionRecord,
     baseline: SessionRecord,
     operation: Option<OperationId>,
+    background: bool,
     pub(super) running: bool,
     pub(super) fault: Option<Fault>,
 }
 impl SessionRecordWork {
     pub(super) fn activity_only(&self) -> bool {
+        if self.background {
+            return true;
+        }
         let mut baseline = self.baseline.clone();
         baseline.data.last_activity_at = self.candidate.data.last_activity_at;
         baseline.data.first_user_preview = self.candidate.data.first_user_preview.clone();
@@ -56,6 +60,8 @@ impl SessionController {
                     && base.data.external_session == state.external_session
                     && base.data.external_context == state.external_context
                     && base.data.title == state.info.title
+                    && base.data.config_revision == state.info.config_revision
+                    && base.data.effective_config == state.info.config
             })
         {
             return;
@@ -63,7 +69,77 @@ impl SessionController {
         let candidate = self.record(state);
         let (sender, receiver) = oneshot::channel();
         drop(receiver);
-        self.spawn_record_save(state, candidate, sender, None);
+        self.spawn_record_save_inner(state, candidate, sender, None, true);
+    }
+    pub(crate) fn attach_agent_prompts(
+        &self,
+        prompts: SharedAgentPrompts,
+        sync_role: bool,
+        sync_instructions: bool,
+    ) {
+        *self
+            .agent_prompts
+            .lock()
+            .expect("Session agent_prompts mutex poisoned") = Some(prompts);
+        let mut state = self.state.lock().expect("Session mutex poisoned");
+        state.sync_role_on_compaction = sync_role;
+        state.sync_instructions_on_compaction = sync_instructions;
+    }
+    pub(crate) fn compaction_prompt_sync_flags(&self) -> (bool, bool) {
+        let state = self.state.lock().expect("Session mutex poisoned");
+        (
+            state.sync_role_on_compaction,
+            state.sync_instructions_on_compaction,
+        )
+    }
+    /// Refreshes this Session's bound prompt configuration after compaction
+    /// commits: syncs the owning Agent's latest `role` and `instructions` for
+    /// non-overridden fields and invalidates the Session's pinned prompt prefix
+    /// so the next model request reassembles from current Host/Agent state.
+    pub(super) fn refresh_prompts_after_compaction_locked(
+        self: &Arc<Self>,
+        state: &mut SessionState,
+    ) {
+        if let Some(shared) = self
+            .agent_prompts
+            .lock()
+            .expect("Session agent_prompts mutex poisoned")
+            .clone()
+            && !state
+                .record_work
+                .as_ref()
+                .is_some_and(|work| !work.activity_only())
+        {
+            let (latest_role, latest_instructions) =
+                shared.lock().expect("Agent prompts mutex poisoned").clone();
+            let mut next = state.info.config.clone();
+            if state.sync_role_on_compaction {
+                next.role = latest_role;
+            }
+            if state.sync_instructions_on_compaction {
+                next.instructions = latest_instructions;
+            }
+            if next != state.info.config {
+                let should_bump = match state.info.mode {
+                    StorageMode::Memory => true,
+                    StorageMode::Persistent => state.record_base.as_ref().is_some_and(|base| {
+                        base.data.config_revision == state.info.config_revision
+                    }),
+                };
+                if should_bump && let Some(next_rev) = state.info.config_revision.checked_add(1) {
+                    state.info.config_revision = next_rev;
+                }
+                state.info.config = next.clone();
+                if let Some(active) = state.active.as_mut() {
+                    active.info.config = next;
+                    active.info.config_revision = state.info.config_revision;
+                }
+                self.checkpoint_activity_locked(state);
+            }
+        }
+        if let Ok(resolver) = self.resources_owned() {
+            resolver.invalidate_session_prefix(&self.id);
+        }
     }
     pub(crate) fn set_source_revision(&self, revision: ConfigRevision) {
         self.state
@@ -244,6 +320,16 @@ impl SessionController {
         sender: oneshot::Sender<Result<SessionInfo, Fault>>,
         operation: Option<OperationId>,
     ) {
+        self.spawn_record_save_inner(state, candidate, sender, operation, false);
+    }
+    fn spawn_record_save_inner(
+        self: &Arc<Self>,
+        state: &mut SessionState,
+        candidate: SessionRecord,
+        sender: oneshot::Sender<Result<SessionInfo, Fault>>,
+        operation: Option<OperationId>,
+        background: bool,
+    ) {
         let baseline = state
             .record_work
             .as_ref()
@@ -256,8 +342,13 @@ impl SessionController {
             .record_work
             .as_ref()
             .map_or(operation, |work| work.operation.clone());
+        let background = state
+            .record_work
+            .as_ref()
+            .map_or(background, |work| work.background);
         state.record_work = Some(SessionRecordWork {
             operation,
+            background,
             candidate: candidate.clone(),
             baseline,
             running: true,
@@ -328,11 +419,15 @@ impl SessionController {
                     if title_changed {
                         state.info.title = candidate.data.title;
                     }
-                    if state.info.config.model != candidate.data.effective_config.model {
-                        state.external_context = None;
+                    if config_changed
+                        || candidate.data.config_revision >= state.info.config_revision
+                    {
+                        if state.info.config.model != candidate.data.effective_config.model {
+                            state.external_context = None;
+                        }
+                        state.info.config = candidate.data.effective_config;
+                        state.info.config_revision = candidate.data.config_revision;
                     }
-                    state.info.config = candidate.data.effective_config;
-                    state.info.config_revision = candidate.data.config_revision;
                     if closing {
                         state.lifecycle = SessionLifecycle::Closed;
                         state.residency = Residency::Unloaded;
@@ -461,6 +556,7 @@ impl SessionController {
             });
             state.record_work = Some(SessionRecordWork {
                 operation: operation.cloned(),
+                background: false,
                 baseline: state.record_base.clone().expect("metadata baseline"),
                 candidate: candidate.clone(),
                 running: true,
@@ -523,6 +619,12 @@ impl SessionController {
                 )
             })?;
             let mut updated_record = None;
+            if state.info.config.role != config.role {
+                state.sync_role_on_compaction = false;
+            }
+            if state.info.config.instructions != config.instructions {
+                state.sync_instructions_on_compaction = false;
+            }
             if state.info.mode == StorageMode::Memory {
                 let title_changed = state.info.title != title;
                 if state.info.config.model != config.model {
@@ -668,6 +770,8 @@ impl SessionController {
                     "configuration validation task ended unexpectedly",
                 )
             })??;
+        let role_overridden = request.changes.config.role.is_some();
+        let instructions_overridden = request.changes.config.instructions.is_some();
         let (receipt, _) = self
             .accept_prepared_update_candidate_async(
                 caller,
@@ -676,6 +780,12 @@ impl SessionController {
                 title,
                 Some(request.operation_id.clone()),
                 |state| {
+                    if role_overridden {
+                        state.sync_role_on_compaction = false;
+                    }
+                    if instructions_overridden {
+                        state.sync_instructions_on_compaction = false;
+                    }
                     let result = if state.record_work.is_some() {
                         MetadataUpdateResult::Saving {
                             config_revision: state.info.config_revision,
@@ -939,6 +1049,7 @@ mod activity_tests {
                 candidate: candidate.clone(),
                 baseline: state.record_base.clone().unwrap(),
                 operation: None,
+                background: false,
                 running: true,
                 fault: None,
             });

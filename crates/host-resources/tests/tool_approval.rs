@@ -114,11 +114,7 @@ async fn external_scenario(name: &str, mode: ApprovalMode, decision: ApprovalAns
     send(&host, &caller, &target, "call registered fixture");
     let first = server.request().await;
     assert_eq!(first["tools"][0]["function"]["name"], name);
-    assert!(
-        !first
-            .to_string()
-            .contains("Current session context (data for explicit agent targets")
-    );
+    assert!(!first.to_string().contains("<session_context>"));
     if mode == ApprovalMode::Ask {
         let snapshot = pending(&host, &caller, &target).await;
         assert_eq!(executions.load(Ordering::Acquire), 0);

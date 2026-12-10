@@ -780,7 +780,7 @@ async fn shared_range_with_real_tools(end: End) {
         .filter_map(|message| {
             if let ModelMessage::User(text) = message {
                 let (context, original) = input_context::decode(text);
-                if original.starts_with("[delegation result]") {
+                if original.starts_with("<delegation-result ") {
                     assert!(matches!(
                         &context.source,
                         MessageSource::Agent {
@@ -802,7 +802,7 @@ async fn shared_range_with_real_tools(end: End) {
         .next()
         .expect("one actual final notification");
     assert!(
-        notice.contains(&format!("session={}", child.session_id)),
+        notice.contains(&format!("session=\"{}\"", child.session_id)),
         "missing session header: {notice}"
     );
     let completed = f
@@ -829,26 +829,26 @@ async fn shared_range_with_real_tools(end: End) {
         End::Complete | End::RemoveFirst => {
             assert!(
                 notice.starts_with(&format!(
-                    "[delegation result] outcome=completed session={}",
+                    "<delegation-result outcome=\"completed\" session=\"{}\">",
                     child.session_id
                 )),
                 "unexpected header: {notice}"
             );
             assert!(
-                notice.ends_with("\n\nactual supplemental answer"),
+                notice.ends_with("\nactual supplemental answer\n</delegation-result>"),
                 "expected raw answer body: {notice}"
             );
         }
         End::Cancel => assert!(
             notice.starts_with(&format!(
-                "[delegation result] outcome=cancelled session={}",
+                "<delegation-result outcome=\"cancelled\" session=\"{}\">",
                 child.session_id
             )),
             "unexpected cancelled header: {notice}"
         ),
         End::Fail => assert!(
             notice.starts_with(&format!(
-                "[delegation result] outcome=failed session={}",
+                "<delegation-result outcome=\"failed\" session=\"{}\">",
                 child.session_id
             )),
             "unexpected failed header: {notice}"

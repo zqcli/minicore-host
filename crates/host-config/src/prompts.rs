@@ -5,6 +5,7 @@ use std::sync::OnceLock;
 
 use crate::invalid;
 
+const RAW_HOST_PROMPT: &str = include_str!("../prompts/host.md");
 const RAW_SUBAGENT_PROMPT: &str = include_str!("../prompts/subagent.md");
 const RAW_COMPACTION_PROMPT: &str = include_str!("../prompts/compaction.md");
 const RAW_COMPACTION_CONTINUATION_PROMPT: &str =
@@ -18,6 +19,12 @@ fn normalize_default_template(slot: &'static OnceLock<String>, raw: &'static str
             .to_owned()
     })
     .as_str()
+}
+
+/// Built-in default Host prompt written by configuration scaffolding.
+pub fn default_host_prompt() -> &'static str {
+    static TEXT: OnceLock<String> = OnceLock::new();
+    normalize_default_template(&TEXT, RAW_HOST_PROMPT)
 }
 
 /// Built-in default delegated subagent collaboration protocol prompt.

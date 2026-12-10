@@ -160,6 +160,14 @@ impl ExecutionConfig {
         self
     }
 
+    /// Replaces the Turn's prompt provider (for example, immediately after
+    /// mid-Turn automatic compaction commits) while retaining all other
+    /// validated execution resources.
+    pub fn with_prompt(mut self, prompt: Arc<dyn PromptProvider>) -> Self {
+        self.prompt = prompt;
+        self
+    }
+
     pub fn request(&self, messages: Vec<ModelMessage>) -> Result<ModelRequest, ModelValueError> {
         ModelRequest::with_validated_tools(
             messages,

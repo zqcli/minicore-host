@@ -1334,14 +1334,20 @@ impl ScopeManager {
 
     /// Complete live collaboration-scope snapshot for `inspect({ target: { kind: "team" } })`,
     /// unifying root and all delegated members under the same lifecycle (`state`,
-    /// `last_outcome`, `can_send`, `pending_inbox`). Calling this appends a normal
-    /// `ToolResult` at the tail and never perturbs the static System prompt prefix.
+    /// `last_outcome`, `can_send`, `pending_inbox`) together with live `available_agents`
+    /// and mandatory `available_models`. Calling this appends a normal `ToolResult` at
+    /// the tail and never perturbs the static System prompt prefix.
     pub(crate) fn team_summary(
         &self,
         caller: &SessionRef,
         port: &dyn TurnPort,
     ) -> Result<serde_json::Value, Fault> {
-        let agents = available_agent_lookup(port);
+        let available_agents = port.available_agents().unwrap_or_default();
+        let available_models = port.available_models().unwrap_or_default();
+        let agents: HashMap<AgentId, String> = available_agents
+            .iter()
+            .map(|entry| (entry.agent_id.clone(), entry.agent.clone()))
+            .collect();
         let agent_name = |agent_id: &AgentId| -> String {
             agents
                 .get(agent_id)
@@ -1387,6 +1393,8 @@ impl ScopeManager {
                 "idle_count": counts.idle,
                 "closed_count": counts.closed,
                 "members": [root_entry],
+                "available_agents": available_agents,
+                "available_models": available_models,
             }));
         };
         active_members.sort_by_key(|m| (m.depth, m.started_at_ms));
@@ -1451,7 +1459,113 @@ impl ScopeManager {
             "idle_count": counts.idle,
             "closed_count": counts.closed,
             "members": members,
+            "available_agents": available_agents,
+            "available_models": available_models,
         }))
+    }
+
+    /// Renders a compact `<current-team>` runtime block listing every delegated
+    /// subagent in the caller's collaboration scope (regardless of `running`,
+    /// `idle`, or `closed` state). Returns `None` until at least one subagent
+    /// exists in the scope so single-agent sessions pay zero overhead.
+    pub fn render_current_team_block(
+        &self,
+        caller: &SessionRef,
+        port: &dyn TurnPort,
+    ) -> Option<String> {
+        let limit = port.max_active_team_members().ok()?;
+        let (scope, mut active_members, used) = {
+            let registry = self.state.lock().expect("scope registry poisoned");
+            let scope = registry
+                .member_scope(caller)
+                .or_else(|| registry.roots.get(caller).cloned())?;
+            let active_members: Vec<_> = scope
+                .members
+                .lock()
+                .expect("scope members poisoned")
+                .values()
+                .cloned()
+                .collect();
+            let used = registry.pending_count(&scope.root) + active_members.len();
+            (scope, active_members, used)
+        };
+        active_members.sort_by_key(|m| (m.depth, m.started_at_ms));
+        let active_refs: HashSet<(AgentId, SessionId)> = active_members
+            .iter()
+            .map(|m| {
+                (
+                    m.registration.child.agent_id.clone(),
+                    m.registration.child.session_id.clone(),
+                )
+            })
+            .collect();
+        let settled_members: Vec<SettledMember> = scope
+            .settled
+            .lock()
+            .expect("scope settled poisoned")
+            .iter()
+            .filter(|entry| {
+                !active_refs.contains(&(entry.agent_id.clone(), entry.session_id.clone()))
+            })
+            .cloned()
+            .collect();
+        if active_members.is_empty() && settled_members.is_empty() {
+            return None;
+        }
+        let agents = available_agent_lookup(port);
+        let (members, _) = project_scope_members(
+            &scope.root,
+            caller,
+            &active_members,
+            &settled_members,
+            port,
+            &agents,
+            true,
+        );
+        // `members[0]` is the scope root; emit all delegated subagents (index 1..)
+        // regardless of state so both root and child members observe the full team.
+        let subagents = members.get(1..).unwrap_or(&[]);
+        if subagents.is_empty() {
+            return None;
+        }
+        let counts = ScopeCounts::from_members(subagents);
+        let mut lines = Vec::with_capacity(subagents.len() + 3);
+        lines.push("<current-team>".to_owned());
+        lines.push(format!(
+            "capacity: {used}/{} (running={}, idle={}, closed={})",
+            limit.get(),
+            counts.running,
+            counts.idle,
+            counts.closed
+        ));
+        for entry in subagents {
+            let member = entry["member"].as_str().unwrap_or("unknown");
+            let agent = entry["agent"].as_str().unwrap_or("unknown");
+            let state = entry["state"].as_str().unwrap_or("unknown");
+            let parent = entry["parent_member"].as_str().unwrap_or("root");
+            let can_send = entry["can_send"].as_bool().unwrap_or(false);
+            let mut parts = vec![
+                format!("- {member}"),
+                format!("agent={agent}"),
+                format!("state={state}"),
+            ];
+            if let Some(outcome) = entry["last_outcome"].as_str() {
+                parts.push(format!("last_outcome={outcome}"));
+            }
+            parts.push(format!("parent={parent}"));
+            parts.push(format!("can_send={can_send}"));
+            if entry["self"].as_bool() == Some(true) {
+                parts.push("self=true".to_owned());
+            }
+            let steer = entry["pending_inbox"]["steer"].as_u64().unwrap_or(0);
+            let follow_up = entry["pending_inbox"]["follow_up"].as_u64().unwrap_or(0);
+            if steer > 0 || follow_up > 0 {
+                parts.push(format!("pending_inbox=steer:{steer},follow_up:{follow_up}"));
+            }
+            lines.push(parts.join(" | "));
+        }
+        lines.push("</current-team>".to_owned());
+        Some(lines.join("\n"))
     }
 
     /// Waits for watched delegated members in the caller's scope (`H10`).
@@ -2341,17 +2455,19 @@ fn notification_text(
     completion: &DelegationCompletion,
 ) -> Result<String, Fault> {
     use minicore_host_runtime::{HistoryItem, model::AssistantPart};
-    // Deliver a compact, unescaped result header + raw Markdown body instead of
-    // duplicating Input context identity, empty arrays, and double-escaped JSON.
-    let mut header = String::from("[delegation result]");
+    // Deliver a structured `<delegation-result ...>` XML envelope with raw
+    // Markdown body so the model distinguishes child handoffs from user input
+    // without double-escaped JSON.
+    let mut header = String::from("<delegation-result");
     if let Some(member) = registration
         .name
         .as_deref()
         .map(str::trim)
         .filter(|member| !member.is_empty())
     {
-        header.push_str(" member=");
+        header.push_str(" member=\"");
         header.push_str(member);
+        header.push('"');
     }
     let last = completion.results.last();
     if let Some(result) = last {
@@ -2361,20 +2477,22 @@ fn notification_text(
             Some(TurnOutcome::Cancelled) => "cancelled",
             None => "ended",
         };
-        header.push_str(" outcome=");
+        header.push_str(" outcome=\"");
         header.push_str(outcome);
+        header.push('"');
     } else {
-        header.push_str(" status=not_executed");
+        header.push_str(" status=\"not_executed\"");
     }
-    header.push_str(" session=");
+    header.push_str(" session=\"");
     header.push_str(registration.child.session_id.as_str());
+    header.push_str("\">");
 
-    let mut lines = vec![header];
+    let mut meta_lines = Vec::new();
     if let Some(fault) = last.and_then(|r| r.info.fault.as_ref()) {
-        lines.push(format!("fault: {}", fault.message()));
+        meta_lines.push(format!("fault: {}", fault.message()));
     }
     if let Some(fault) = last.and_then(|r| r.info.persistence_fault.as_ref()) {
-        lines.push(format!("persistence_fault: {}", fault.message()));
+        meta_lines.push(format!("persistence_fault: {}", fault.message()));
     }
     if !completion.discarded_inputs.is_empty() {
         let ids: Vec<&str> = completion
@@ -2382,7 +2500,7 @@ fn notification_text(
             .iter()
             .map(MessageId::as_str)
             .collect();
-        lines.push(format!("discarded_inputs: {}", ids.join(", ")));
+        meta_lines.push(format!("discarded_inputs: {}", ids.join(", ")));
     }
 
     let mut body_sections: Vec<String> = Vec::new();
@@ -2428,10 +2546,15 @@ fn notification_text(
         }
     }
 
-    let mut text = lines.join("\n");
-    if !body_sections.is_empty() {
-        text.push_str("\n\n");
-        text.push_str(&body_sections.join("\n\n---\n\n"));
+    let mut out = header;
+    if !meta_lines.is_empty() {
+        out.push('\n');
+        out.push_str(&meta_lines.join("\n"));
     }
-    Ok(text)
+    if !body_sections.is_empty() {
+        out.push_str(if meta_lines.is_empty() { "\n" } else { "\n\n" });
+        out.push_str(&body_sections.join("\n\n---\n\n"));
+    }
+    out.push_str("\n</delegation-result>");
+    Ok(out)
 }

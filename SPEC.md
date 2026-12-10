@@ -1,5 +1,5 @@
 > - **Purpose**: Normative backend, object-ownership, execution, and protocol specification (single source of truth for Host semantics).
-> - **Baseline**: `0.16.4` (design `v4.11.22`) · **Updated**: `2026-12-09`
+> - **Baseline**: `0.16.7` (design `v4.11.22`) · **Updated**: `2026-12-09`
 > - **Update when**: Changing any protocol schema, ownership boundary, Turn/delegation/tree rule, persistence semantics, or acceptance invariant. Keep operational config details in `docs/guide.md`.
 
 **设计基线：v4.11.22｜2026-12-03。** Host 管理自身与直属对象，其他 Host 的连接与调用归工具。对象按直接归属标识，会话内操作复用已有 Session 调用上下文；普通消息正文仅为 text。异步委派采用 DSH 模式：启动工具返回受理事实后结束，子 Session 独立执行，最终结果作为新消息通知原直接父方。主会话与委派子会话遵循统一的权威运行生命周期状态 `SessionStatus`（`idle`／`running`／`waiting_input`／`paused`／`compacting`／`blocked`／`closing`／`closed`）与正交的 `last_outcome`（`completed`／`failed`／`cancelled`）：每轮 Turn 结束后会话回到 `idle` 并保留完整上下文，随时可接受后续消息；仅显式关闭（`closed`）或内存 LRU 回收（`released`）后不可再投递。SessionController 通过可复用的 `InputLanes` 抽象分别持有独立的 User 队列（`next_step` / `next_turn`）与 Agent 队列（`agent_next_step` / `agent_next_turn`），由既有任务唯一驱动完整 Turn，并保持人工优先消费顺序；同 workspace 的内部 Runtime 提供模型调用和工具执行原语。`MessageSource::Agent` 由 Host 权威补齐 `member`、`agent_name`、`role`、`relation` 与 `message_kind`，Agent 来源的 `Input context` 额外附带 `mode` 与 `received_at`。`AgentSummary` 与 `SessionSummary` 暴露 `role`、`status`、`last_outcome` 与双通道排队计数。模型响应结束、Turn 结束和子执行结束分别表达。核心流程保留明确的状态、交接与竞争边界；辅助接口首版提供实际对接所需的基本功能。回执、事件、状态、读取、持久记录、执行交接、配置、错误与交互共用已有身份和类型定义，各自表达对应事实。
@@ -55,7 +55,7 @@ Host 管 Agent，Agent 管自己的 Session，Agent 内部的 SessionController 
 
 9. **平等同构委派，薄封装通用能力。** 内部按直接归属分工，对外按使用意图组合标准能力：`agent` 工具薄封装创建、配置更新、投递、查询、等待、观察与控制，一次 `create` 可带首条文本消息；工具适配层的运行期委派范围复用 Session／Message／ToolCall 引用，不新增公开 Task 实体、Host 子任务调度表或专属传输协议。所有委派节点平等同构，仅由直接委派边定义协作关系；活动成员须由根方明确授予直属派发权限，不得向下转授；协作域内统一采用父指定的会话内唯一 `member` 与稳定 `ID` 寻址，支持 `parent`／`children`／`member` 正交单发、群发与互发。
 
-10. **提示词前缀缓存友好，职责正交分层。** System prompt 前缀须跨轮保持稳定以命中 KV 缓存：动态运行时状态（如变化的团队成员与状态）通过按需只读工具（`agent inspect`）获取，不写入系统提示词。若每 Step 都更新系统前缀中的状态，上游可复用的 Token 前缀可能在变化处截断，增加重复计算。`Role`（与模型无关的角色定义）与 `Agent`（面向具体模型能力差异的指令）提示词正交拼接、互不覆盖；子代理按职责瘦身（不注入工作区 `AGENTS.md`）。协作礼仪与汇报约束靠提示词引导，身份、执行与生命周期由实际所有者落实，不在内核硬编码拦截。
+10. **提示词前缀缓存友好，职责正交分层。** System prompt 前缀按**静态配置与边界稳定内容**组织并以 `snake_case` 标签分层（`<host_instructions>`、`<role_instructions>`、`<agent_instructions>`、`<workspace_context>`、`<workspace_instructions source="AGENTS.md">`、`<session_context>`、`<subagent_protocol>`），跨轮保持稳定以命中 KV 缓存；配置信息（如 `available_agents`、`available_models`）归属静态前缀，新建会话在 `host.reload` 或重启后立即生效，已有会话在内存中固定既有前缀不因 `host.reload` 破坏缓存，并在下一次压缩（自动压缩或手动 `/compact`）完成后同步所属 Agent 最新角色／指令（不覆盖会话级显式 `session.update`）并重新组装新版前缀。动态运行态事实（如变化中的团队成员列表 `<current-team>`、子委派结果 `<delegation-result ...>`、压缩摘要 `<compaction-summary>` 与续跑提示 `<compaction-resume>`、未结算历史工具记录 `<historical-tool-call>`）采用 `kebab-case` 标签仅在请求尾部只追加（append-only）、永不回改历史前缀，其协议说明写入可见模板 `prompts/host.md`，并配合按需只读工具（`agent(inspect, target:{"kind":"team"})`）拉取实时成员与可用 Agent／模型目录。`Role`（与模型无关的角色定义）与 `Agent`（面向具体模型能力差异的指令）提示词正交拼接、互不覆盖；子代理按职责瘦身（不注入工作区 `AGENTS.md`）。协作礼仪与汇报约束靠提示词引导，身份、执行与生命周期由实际所有者落实，不在内核硬编码拦截。
 
 11. **临时执行传出结果，观察不参与结算。** `memory` 子方不保存自身 JSONL，Host 不代存结果正文；启动 ToolResult 只记录启动事实，最终结果由委派范围整理为新文本消息按实际接收顺序通知主方，不补写旧 ToolResult，必要数据交出后子方不等待主方落盘、模型阅读或 UI 确认。共享事件设施分发真实状态与流式输出，父模型不逐片接收子流正文；订阅、展示与断线均不决定业务结算或回收，读取只指向实际仍存在的数据。
 
@@ -1726,7 +1726,7 @@ type SessionStateEvent = SessionSnapshot & { kind: "session.state" };
 
 先核对当前入口对应的 Host 身份与权威运行编号。Controller 所属字段只在同一 Host、incarnation、SessionRef 内比较 controller_revision，该版本跨 Runner 重载连续；Runner 所属字段只在原 LoadId 内比较 runner_revision。两组字段分别判断，不能用一个较新版本覆盖全部状态，也不能因一组未变化而丢弃另一组有效更新；不同运行或驻留重新取得权威基线。完整状态允许合并中间版本，revision 跳号本身不表示数据缺口，也不因此补读或重新订阅。Session 已进入 T2 不使 T1 的真实终态失效，终态仍按原对象关联接收。正文位置属于各自输出来源，不能用状态 revision 代替；依赖当前驻留的读取另核对 LoadId，最终结果绑定实际所有者与原 ToolCall 或输入身份。
 
-`SessionStateData` 与 `SessionSummary` 共同暴露 Host 权威的 `status: SessionStatus` 与 `last_outcome: Option<TurnOutcome>`；协作范围快照 `agent(inspect, target:{kind:"team"})` 与 `wait.children` 统一使用单一 `members` 数组及 `running_count`／`idle_count`／`closed_count`（其中 `team.inspect` 同时包含 `depth: 0` 的 `root` 与全部委派成员，每个条目均携带 `state`、`last_outcome`、`can_send` 与 `pending_inbox`）。客户端直接消费该权威状态，不各自拼装互不一致的状态机。Host／Agent 汇总只引用必要摘要，不复制整份状态，也不以一个 busy 标志代替任务事实。实例回收后，仅在原元信息仍存在时可查询真实终态；Session 关闭事实与 Agent 退役事实分别表达，不新增含义不明的 Session retired 状态。
+`SessionStateData` 与 `SessionSummary` 共同暴露 Host 权威的 `status: SessionStatus` 与 `last_outcome: Option<TurnOutcome>`；协作范围快照 `agent(inspect, target:{kind:"team"})` 与 `wait.children` 统一使用单一 `members` 数组及 `running_count`／`idle_count`／`closed_count`（其中 `team.inspect` 同时包含 `depth: 0` 的 `root` 与全部委派成员，每个条目均携带 `state`、`last_outcome`、`can_send` 与 `pending_inbox`，并必选返回实时 `available_agents` 与 `available_models` 列表）。客户端直接消费该权威状态，不各自拼装互不一致的状态机。Host／Agent 汇总只引用必要摘要，不复制整份状态，也不以一个 busy 标志代替任务事实。实例回收后，仅在原元信息仍存在时可查询真实终态；Session 关闭事实与 Agent 退役事实分别表达，不新增含义不明的 Session retired 状态。
 
 ### 模型重试进度
 

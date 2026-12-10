@@ -286,7 +286,7 @@ impl SessionController {
         binding
     }
     pub(super) fn settle_save(
-        &self,
+        self: &Arc<Self>,
         binding: &SaveBinding,
         result: Result<PersistenceState, Fault>,
     ) -> Result<(), Fault> {

@@ -514,7 +514,7 @@ async fn run_host_delegation(create_agent: bool, delete_persistent: bool, delete
         .iter()
         .find_map(|item| match item {
             HistoryItem::User(input)
-                if input.input.as_text().starts_with("[delegation result]") =>
+                if input.input.as_text().starts_with("<delegation-result ") =>
             {
                 Some(input.input.as_text().to_owned())
             }
@@ -522,12 +522,15 @@ async fn run_host_delegation(create_agent: bool, delete_persistent: bool, delete
         })
         .unwrap();
     assert!(
-        notification.starts_with("[delegation result] ")
-            && notification.contains(&format!("outcome=completed session={}", child.session_id)),
-        "unexpected compact notification: {notification}"
+        notification.starts_with("<delegation-result ")
+            && notification.contains(&format!(
+                "outcome=\"completed\" session=\"{}\"",
+                child.session_id
+            )),
+        "unexpected XML delegation notification: {notification}"
     );
     assert!(
-        notification.ends_with("\n\nactual child result"),
+        notification.ends_with("\nactual child result\n</delegation-result>"),
         "expected raw unescaped body: {notification}"
     );
     let original = host

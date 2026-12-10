@@ -35,10 +35,10 @@ async fn instant_completion_is_owned_before_start_call_returns_and_delivered_onc
     let text = &notifications[0].1.text;
     assert!(
         text.starts_with(&format!(
-            "[delegation result] outcome=completed session={}",
+            "<delegation-result outcome=\"completed\" session=\"{}\">",
             child.session_id
         )),
-        "unexpected compact notification: {text}"
+        "unexpected XML delegation notification: {text}"
     );
     assert!(!text.contains("\"history\""));
     drop(notifications);
@@ -95,10 +95,10 @@ async fn old_turn_without_task_input_cannot_deliver_a_result() {
     let text = &notifications[0].1.text;
     assert!(
         text.starts_with(&format!(
-            "[delegation result] outcome=failed session={}",
+            "<delegation-result outcome=\"failed\" session=\"{}\">",
             child.session_id
         )),
-        "unexpected compact notification: {text}"
+        "unexpected XML delegation notification: {text}"
     );
 }
 #[tokio::test]
@@ -528,7 +528,7 @@ async fn explicitly_discarded_unconsumed_task_never_fabricates_a_turn_result() {
     let body = &messages[0].1.text;
     assert!(
         body.starts_with(&format!(
-            "[delegation result] status=not_executed session={}",
+            "<delegation-result status=\"not_executed\" session=\"{}\">",
             child.session_id
         )),
         "unexpected not_executed notification: {body}"
@@ -639,7 +639,7 @@ async fn cancellation_after_real_input_binding_does_not_report_not_executed() {
     let text = &notifications[0].1.text;
     assert!(
         text.starts_with(&format!(
-            "[delegation result] outcome=cancelled session={}",
+            "<delegation-result outcome=\"cancelled\" session=\"{}\">",
             child.session_id
         )),
         "unexpected cancelled notification: {text}"
@@ -842,6 +842,59 @@ async fn global_lru_evicts_oldest_idle_temporary_child_respecting_touch_and_acti
             "newest child_d must remain retained"
         );
     }
+}
+
+#[tokio::test]
+async fn render_current_team_block_activates_only_after_delegation_and_tracks_all_states() {
+    let port = FixtureTurn::new();
+    let scopes = ScopeManager::new();
+    let caller = port.source.session.clone();
+    // Single-agent session before any delegation -> None (zero overhead).
+    assert!(
+        scopes
+            .render_current_team_block(&caller, port.as_ref())
+            .is_none()
+    );
+
+    let child = session();
+    scopes
+        .send(
+            port.port(),
+            origin(&port),
+            child.clone(),
+            input(),
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    let running_block = scopes
+        .render_current_team_block(&caller, port.as_ref())
+        .expect("block activates once a subagent is spawned");
+    assert!(running_block.starts_with("<current-team>\n"));
+    assert!(running_block.contains("running=1, idle=0, closed=0"));
+    assert!(running_block.contains("state=running"));
+    assert!(running_block.ends_with("\n</current-team>"));
+
+    // Settle the child -> still listed with its final outcome & updated counts.
+    let relation = port
+        .state
+        .relations
+        .lock()
+        .unwrap()
+        .get(&child)
+        .cloned()
+        .unwrap();
+    relation
+        .sink
+        .handoff(completion(&relation.registration, TurnOutcome::Completed))
+        .unwrap();
+    released(&port.state, 1).await;
+    let settled_block = scopes
+        .render_current_team_block(&caller, port.as_ref())
+        .expect("settled subagents remain visible in <current-team>");
+    assert_ne!(settled_block, running_block);
+    assert!(settled_block.contains("last_outcome=completed"));
 }
 
 async fn wait_for_event(state: &FixtureState, expected: &str) {

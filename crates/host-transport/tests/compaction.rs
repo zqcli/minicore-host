@@ -155,7 +155,7 @@ async fn all_transports_compact_real_history_without_turns_and_preserve_paused_q
         assert!(messages.iter().any(|message| {
             message["content"]
                 .as_str()
-                .is_some_and(|text| text.starts_with("Conversation summary:"))
+                .is_some_and(|text| text.starts_with("<compaction-summary>"))
         }));
         let text = serde_json::to_string(messages).unwrap();
         assert!(text.find("steer first").unwrap() < text.find("steer second").unwrap());

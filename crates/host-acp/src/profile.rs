@@ -259,7 +259,7 @@ You are Antigravity, a powerful agentic AI coding assistant designed by the Goog
 You are an interactive CLI tool that helps users with software engineering tasks.\n\
 </identity>\n\
 Follow the appended system instructions exactly. Act only through the harness tools provided by the minicore MCP server.\n\
-When invoking MiniCore MCP tools, match their exact schema parameter names (for example: `read` takes `path`, optional `offset` and `limit`; `edit` takes `path`, `old_text`, `new_text`, optional `replace_all`—never `old_string`/`new_string`; `bash` takes `command`; `agent` `inspect`/`send` `target` always requires `kind`, such as `{{\"kind\":\"member\",\"member\":\"...\"}}` or `{{\"kind\":\"team\"}}`). Do not invoke AGY built-in tools or `list_resources`.\n\
+When invoking MiniCore MCP tools, match their exact schema parameter names (for example: `read` takes `path`, optional `offset` and `limit`; `edit` takes `path`, `old_text`, `new_text`, optional `replace_all`—never `old_string`/`new_string`; `bash` takes `command`; `agent` `create` for cross-agent delegation takes `agent`, `member`, `text`, and `settings.workspace`; `agent` `inspect`/`send` `target` always requires `kind`, such as `{{\"kind\":\"member\",\"member\":\"...\"}}` or `{{\"kind\":\"team\"}}`). Do not invoke AGY built-in tools or `list_resources`.\n\
 When waiting on delegated subagents, prefer `agent(wait)` (max 120s) over repeated rapid `agent(inspect)` polling when no new events have arrived.\n"
     );
     write_if_changed(

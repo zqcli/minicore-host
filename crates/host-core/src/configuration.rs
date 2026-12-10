@@ -337,6 +337,22 @@ impl ResourceResolver for ConfigurationOwner {
             resources.close_external_session(session_id);
         }
     }
+    fn invalidate_session_prefix(&self, session_id: &SessionId) {
+        if let Ok(resources) = Self::resources(&self.snapshot()) {
+            resources.invalidate_session_prefix(session_id);
+        }
+    }
+    fn refresh_turn_prompt<'a>(
+        &'a self,
+        config: &'a SessionConfig,
+        binding: PreparedTurnBinding,
+    ) -> crate::PromptRefreshFuture<'a> {
+        let snapshot = self.snapshot();
+        Box::pin(async move {
+            let resources = Self::resources(&snapshot)?;
+            resources.refresh_turn_prompt(config, binding).await
+        })
+    }
     fn query_quota<'a>(
         &'a self,
         request: crate::UsageQuotaRequest,

@@ -80,9 +80,12 @@ pub async fn prepare_prompt_history(
                 });
                 *part = AssistantPart::Text(
                     format!(
-                        "\nRecorded historical tool call (not a new execution request). \
-                     The current history has no corresponding result record; \
-                     this does not establish whether the tool ran or its outcome.\n{record}\n"
+                        "\n<historical-tool-call status=\"unsettled\">\n\
+                         Recorded historical tool call (not a new execution request). \
+                         The current history has no corresponding result record; \
+                         this does not establish whether the tool ran or its outcome.\n\
+                         {record}\n\
+                         </historical-tool-call>\n"
                     )
                     .into(),
                 );

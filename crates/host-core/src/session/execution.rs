@@ -373,7 +373,7 @@ impl SessionController {
                 (batch, records, context)
             };
             diagnostic::emit(records);
-            self.run_turn(turn_id, batch, resources)
+            self.run_turn(turn_id, batch, resources, binding)
                 .instrument(context.span())
                 .await;
         }
@@ -421,6 +421,7 @@ impl SessionController {
         turn_id: TurnId,
         batch: Vec<QueuedInput>,
         resources: PreparedTurnResources,
+        binding: crate::PreparedTurnBinding,
     ) {
         let initial_prompt = if matches!(resources, PreparedTurnResources::Harness(_)) {
             super::harness::format_harness_input_batch(&batch)
@@ -443,7 +444,7 @@ impl SessionController {
         diagnostic::emit(records);
         let result = match resources {
             PreparedTurnResources::Native(bound, compaction_prompts) => {
-                AssertUnwindSafe(self.run_steps(&turn_id, bound, compaction_prompts))
+                AssertUnwindSafe(self.run_steps(&turn_id, bound, compaction_prompts, binding))
                     .catch_unwind()
                     .await
             }
@@ -470,12 +471,13 @@ impl SessionController {
         turn_id: &TurnId,
         resources: BoundResources,
         compaction_prompts: minicore_host_compaction::CompactionPrompts,
+        binding: crate::PreparedTurnBinding,
     ) -> (TurnOutcome, Option<Fault>) {
         use minicore_host_runtime::model::{
             AssistantPart, ModelCallParams, ModelDriver, ModelDriverConfig, ModelFinishReason,
         };
         use minicore_host_runtime::tools::{ToolBatchContext, ToolBatchStop, run_tool_batch};
-        let execution = match self.resources_owned().map(|resolver| {
+        let mut execution = match self.resources_owned().map(|resolver| {
             let execution = resolver.bind_tool_output(
                 &resources.execution,
                 ToolOutputBinding::new(self, turn_id.clone()),
@@ -495,8 +497,9 @@ impl SessionController {
             );
         }
         let options = &resources.options;
+        let model = Arc::clone(execution.model());
         let driver = match ModelDriver::new(
-            execution.model().as_ref(),
+            model.as_ref(),
             ModelDriverConfig::new(
                 options.model_timeout,
                 options.model_retry_attempts,
@@ -548,7 +551,8 @@ impl SessionController {
                     .prepare_request(
                         turn_id,
                         request_index,
-                        &execution,
+                        &mut execution,
+                        &binding,
                         &compaction_prompts,
                         &cancellation,
                         &mut prompt_deadline,

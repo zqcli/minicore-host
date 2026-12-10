@@ -158,7 +158,7 @@ async fn corrected_workspace_continues(mode: StorageMode) {
     );
     assert_single_input(&request, &id, "keep workspace input");
     let workspace_context = format!(
-        "Workspace directory: {}",
+        "<workspace_context>\nWorkspace directory: {}\n</workspace_context>",
         std::fs::canonicalize(directory.path()).unwrap().display()
     );
     assert!(

@@ -378,9 +378,10 @@ async fn old_turn_resources_after_reload(network_operator: bool) {
     settled(&host, &caller, &target, 1).await;
     assert_eq!(calls.load(Ordering::Acquire), 1);
     let workspace_context = format!(
-        "Workspace directory: {}",
+        "<workspace_context>\nWorkspace directory: {}\n</workspace_context>",
         std::fs::canonicalize(directory.path()).unwrap().display()
     );
+    let role_agent_a = "<role_instructions>\nROLE A\n</role_instructions>\n\n<agent_instructions>\nAGENT A\n</agent_instructions>";
     for body in [&first, &second] {
         assert_eq!(body["model"], "provider-A");
         assert_eq!(body["tools"].as_array().unwrap().len(), 1);
@@ -389,25 +390,32 @@ async fn old_turn_resources_after_reload(network_operator: bool) {
         assert_eq!(
             messages
                 .iter()
-                .filter(|m| m["content"] == "FRAMEWORK A")
+                .filter(|m| {
+                    m["content"]
+                        .as_str()
+                        .is_some_and(|s| s.starts_with("<host_instructions>\nFRAMEWORK A\n"))
+                })
                 .count(),
             1
         );
         assert_eq!(
             messages
                 .iter()
-                .filter(|m| m["content"] == "ROLE A\n\nAGENT A")
+                .filter(|m| m["content"] == role_agent_a)
                 .count(),
             1
         );
-        for (message, expected) in messages.iter().zip([
-            "FRAMEWORK A",
-            "ROLE A\n\nAGENT A",
-            workspace_context.as_str(),
-        ]) {
-            assert_eq!(message["role"], "system");
-            assert_eq!(message["content"], expected);
-        }
+        assert_eq!(messages[0]["role"], "system");
+        assert!(
+            messages[0]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("<host_instructions>\nFRAMEWORK A\n")
+        );
+        assert_eq!(messages[1]["role"], "system");
+        assert_eq!(messages[1]["content"], role_agent_a);
+        assert_eq!(messages[2]["role"], "system");
+        assert_eq!(messages[2]["content"], workspace_context.as_str());
         assert_eq!(messages[3]["role"], "user");
         assert!(
             messages
@@ -428,28 +436,36 @@ async fn old_turn_resources_after_reload(network_operator: bool) {
     assert_eq!(third["model"], "provider-B");
     assert!(third.get("tools").is_none() || third["tools"].as_array().is_some_and(Vec::is_empty));
     let messages = third["messages"].as_array().unwrap();
+    let role_agent_b = "<role_instructions>\nROLE B\n</role_instructions>\n\n<agent_instructions>\nAGENT B\n</agent_instructions>";
     assert_eq!(
         messages
             .iter()
-            .filter(|m| m["content"] == "FRAMEWORK B")
+            .filter(|m| {
+                m["content"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("<host_instructions>\nFRAMEWORK B\n"))
+            })
             .count(),
         1
     );
     assert_eq!(
         messages
             .iter()
-            .filter(|m| m["content"] == "ROLE B\n\nAGENT B")
+            .filter(|m| m["content"] == role_agent_b)
             .count(),
         1
     );
-    for (message, expected) in messages.iter().zip([
-        "FRAMEWORK B",
-        "ROLE B\n\nAGENT B",
-        workspace_context.as_str(),
-    ]) {
-        assert_eq!(message["role"], "system");
-        assert_eq!(message["content"], expected);
-    }
+    assert_eq!(messages[0]["role"], "system");
+    assert!(
+        messages[0]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("<host_instructions>\nFRAMEWORK B\n")
+    );
+    assert_eq!(messages[1]["role"], "system");
+    assert_eq!(messages[1]["content"], role_agent_b);
+    assert_eq!(messages[2]["role"], "system");
+    assert_eq!(messages[2]["content"], workspace_context.as_str());
     assert!(messages.iter().any(|m| m["content"] == "A finished"));
     assert!(
         !host

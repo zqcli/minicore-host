@@ -46,6 +46,11 @@ pub struct PromptRequest<'a> {
 #[derive(Clone, Debug)]
 pub struct PreparedPrompt {
     pub messages: Vec<ModelMessage>,
+    /// Optional explicit mapping from each `HistoryView` index (`0..history.len()`)
+    /// to its exact index in `messages` when append-only runtime blocks (such as
+    /// `<current-team>`) are interleaved after history items. When `None`,
+    /// `messages` ends with the 1-to-1 projection of `history`.
+    pub history_indices: Option<Vec<usize>>,
 }
 
 pub type PromptFuture<'a> =
@@ -133,7 +138,10 @@ impl PromptProvider for DefaultPromptProvider {
             if messages.is_empty() {
                 return Err(PromptError::EmptyPrompt);
             }
-            Ok(PreparedPrompt { messages })
+            Ok(PreparedPrompt {
+                messages,
+                history_indices: None,
+            })
         })
     }
 }
@@ -149,11 +157,12 @@ fn assistant_message(
     )
 }
 
-/// Fixed leading text of a projected summary; always preserved verbatim.
-const SUMMARY_PREFIX: &str = "Conversation summary:\n";
-
+/// Fixed XML-style framing of a projected summary; always preserved verbatim.
 fn summary_message(
     summary: &crate::history::SummaryHistory,
 ) -> Result<ModelMessage, crate::model::ModelValueError> {
-    ModelMessage::system(format!("{SUMMARY_PREFIX}{}", summary.content.as_str()))
+    ModelMessage::system(format!(
+        "<compaction-summary>\n{}\n</compaction-summary>",
+        summary.content.as_str()
+    ))
 }

@@ -2,6 +2,7 @@
 //! One builder shares the compiled tool registry and weak Workspace bindings
 //! across reloads; only explicitly configured credential sources are read.
 use crate::{
+    prompt::{SessionPrefixCache, TeamTailRegistry},
     resolver::{PreparedModel, ProductionResources, reasoning},
     workspaces::WorkspaceBindings,
 };
@@ -28,6 +29,8 @@ pub struct HostResourceBuilder {
     workspaces: Arc<WorkspaceBindings>,
     agy_sessions: AgySessionManager,
     agy_quota: AgyQuotaReader,
+    team_tails: TeamTailRegistry,
+    session_prefixes: SessionPrefixCache,
 }
 /// Explicit private inputs, for embedding and isolated tests. Never serialized.
 pub struct HostCredentials {
@@ -61,6 +64,8 @@ impl HostResourceBuilder {
             workspaces: Arc::default(),
             agy_sessions: AgySessionManager::new(),
             agy_quota: AgyQuotaReader::new(),
+            team_tails: TeamTailRegistry::default(),
+            session_prefixes: SessionPrefixCache::default(),
         }
     }
     pub fn builtins() -> Result<Self, Fault> {
@@ -134,6 +139,8 @@ impl HostResourceBuilder {
         let workspaces = Arc::clone(&self.workspaces);
         let agy_sessions = self.agy_sessions.clone();
         let agy_quota = self.agy_quota.clone();
+        let team_tails = self.team_tails.clone();
+        let session_prefixes = self.session_prefixes.clone();
         tokio::task::spawn_blocking(move || {
             let mut selected_specs = Vec::new();
             for selection in &config.tools {
@@ -338,6 +345,8 @@ impl HostResourceBuilder {
                 model_retries: config.model_retries,
                 agy_sessions,
                 agy_quota,
+                team_tails,
+                session_prefixes,
             });
             PreparedHostConfiguration::new(config, resources, selected_specs, access_key)
                 .map(|candidate| candidate.with_preparer(preparer))

@@ -311,9 +311,21 @@ impl HarnessTurnSink for SessionHarnessSink {
     fn report_context_usage(&self, used_tokens: u64, window_tokens: Option<u64>) {
         let mut state = self.session.state.lock().expect("Session mutex poisoned");
         let state = &mut *state;
+        let prev_used = state
+            .external_context
+            .as_ref()
+            .map(|snap| snap.used_tokens)
+            .or_else(|| {
+                state
+                    .active
+                    .as_ref()
+                    .filter(|a| a.info.id == self.turn_id)
+                    .and_then(|a| a.info.context_used_tokens)
+            });
         let Some(active) = state.active.as_mut().filter(|a| a.info.id == self.turn_id) else {
             return;
         };
+        let same_model = active.info.config.model == state.info.config.model;
         let window = window_tokens
             .filter(|&w| w > 0)
             .or(active.info.context_window_tokens);
@@ -322,10 +334,13 @@ impl HarnessTurnSink for SessionHarnessSink {
         active.info.context_used_tokens = Some(used_tokens);
         active.info.context_window_tokens = window;
         let mut snapshot_changed = false;
+        let upstream_compacted = same_model
+            && state.external_session.is_some()
+            && prev_used.is_some_and(|prev| {
+                prev >= 40_000 && used_tokens > 0 && used_tokens <= prev * 65 / 100
+            });
         // An older active Turn must not restore a snapshot invalidated by a model change.
-        if active.info.config.model == state.info.config.model
-            && let Some(reference) = &state.external_session
-        {
+        if same_model && let Some(reference) = &state.external_session {
             let snapshot = ExternalContextSnapshot {
                 model: active
                     .context_binding
@@ -344,7 +359,10 @@ impl HarnessTurnSink for SessionHarnessSink {
                 self.session.checkpoint_activity_locked(state);
             }
         }
-        if live_changed || snapshot_changed {
+        if upstream_compacted {
+            self.session.refresh_prompts_after_compaction_locked(state);
+        }
+        if live_changed || snapshot_changed || upstream_compacted {
             self.session.publish(state);
         }
     }

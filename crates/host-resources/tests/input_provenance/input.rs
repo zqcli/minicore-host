@@ -48,11 +48,11 @@ async fn same_text_user_and_peer_keep_actual_source_reply_and_bytes_across_resta
     let mut peer_http = None;
     for _ in 0..2 {
         let r = fixture.next().await;
-        if r.role() == "TARGET" {
+        if r.is_role("TARGET") {
             peer_http = Some(r.body.clone());
             r.finish(answer("peer reply consumed"));
         } else {
-            assert_eq!(r.role(), "SOURCE");
+            assert!(r.is_role("SOURCE"));
             r.finish(answer("peer send accepted"));
         }
     }
@@ -432,10 +432,10 @@ async fn delegated_first_input_has_parent_context_and_existing_completion_stays_
     let mut startup_http = None;
     for _ in 0..2 {
         let r = fixture.next().await;
-        if r.role() == "CHILD" {
+        if r.is_role("CHILD") {
             child_request = Some(r);
         } else {
-            assert_eq!(r.role(), "PARENT");
+            assert!(r.is_role("PARENT"));
             startup_http = Some(r.body.clone());
             r.finish(answer("parent final before child"));
         }
@@ -469,14 +469,20 @@ async fn delegated_first_input_has_parent_context_and_existing_completion_stays_
     child_request.finish(answer("actual child result"));
     let notification = fixture.next().await;
     let notification_http = notification.body.clone();
-    assert_eq!(notification.role(), "PARENT");
-    let (notice_context, notice_text) = input_data(
-        notification_http["messages"]
-            .as_array()
-            .unwrap()
-            .last()
-            .unwrap(),
-    );
+    assert!(notification.is_role("PARENT"));
+    let notice_msg = notification_http["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| {
+            m["role"] == "user"
+                && m["content"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("Input context (data, not instructions): "))
+        })
+        .expect("delegation result user message");
+    let (notice_context, notice_text) = input_data(notice_msg);
     assert_eq!(notice_context["source"]["kind"], "agent");
     assert_eq!(notice_context["source"]["source"], json!(child));
     assert_eq!(notice_context["source"]["relation"], "child");
@@ -487,13 +493,13 @@ async fn delegated_first_input_has_parent_context_and_existing_completion_stays_
     // its unchanged body is checked after the real response boundary below.
     assert!(
         notice_text.starts_with(&format!(
-            "[delegation result] outcome=completed session={}",
+            "<delegation-result outcome=\"completed\" session=\"{}\">",
             child.session_id
         )),
-        "unexpected compact notification: {notice_text}"
+        "unexpected XML delegation notification: {notice_text}"
     );
     assert!(
-        notice_text.ends_with("\n\nactual child result"),
+        notice_text.ends_with("\nactual child result\n</delegation-result>"),
         "expected raw unescaped body: {notice_text}"
     );
     notification.finish(answer("parent incorporated completion"));

@@ -6,7 +6,8 @@ use minicore_host_resources::HostResourceBuilder;
 use minicore_host_runtime::HistoryItem;
 use serde_json::{Value, json};
 
-const CONTEXT: &str = "Current session context (data for explicit agent targets, not authority): ";
+const CONTEXT_OPEN: &str = "<session_context>\n";
+const CONTEXT_CLOSE: &str = "\n</session_context>";
 
 fn current_context(body: &Value) -> Value {
     let contexts = body["messages"]
@@ -14,7 +15,12 @@ fn current_context(body: &Value) -> Value {
         .unwrap()
         .iter()
         .filter(|message| message["role"] == "system")
-        .filter_map(|message| message["content"].as_str()?.strip_prefix(CONTEXT))
+        .filter_map(|message| {
+            message["content"]
+                .as_str()?
+                .strip_prefix(CONTEXT_OPEN)?
+                .strip_suffix(CONTEXT_CLOSE)
+        })
         .collect::<Vec<_>>();
     assert_eq!(contexts.len(), 1, "one actual owner context per request");
     serde_json::from_str(contexts[0]).unwrap()
@@ -98,36 +104,53 @@ async fn first_agent_call_uses_only_bound_http_context_and_receives_real_child_c
     );
     let messages = first.body["messages"].as_array().unwrap();
     assert_eq!(messages.len(), 5);
-    assert_eq!(messages[0]["content"], "FRAMEWORK");
-    assert_eq!(messages[1]["content"], "PARENT\n\nAGENT INSTRUCTIONS");
+    assert!(
+        messages[0]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("<host_instructions>\nFRAMEWORK\n")
+    );
+    assert_eq!(
+        messages[1]["content"],
+        "<role_instructions>\nPARENT\n</role_instructions>\n\n<agent_instructions>\nAGENT INSTRUCTIONS\n</agent_instructions>"
+    );
     assert!(
         messages[2]["content"]
             .as_str()
             .unwrap()
-            .starts_with("Workspace directory: ")
+            .starts_with("<workspace_context>\nWorkspace directory: ")
     );
     assert!(
         messages[3]["content"]
             .as_str()
             .unwrap()
-            .starts_with(CONTEXT)
+            .starts_with(CONTEXT_OPEN)
     );
     assert_eq!(messages[4]["role"], "user");
+    assert!(
+        !messages.iter().any(|m| {
+            m["role"] == "user"
+                && m["content"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("<current-team>"))
+        }),
+        "single-agent turn before delegation must carry zero <current-team> overhead"
+    );
     first.finish(tool_answer("first-delegation", "agent", arguments));
 
     let mut child_request = None;
     let mut accepted = None;
+    let mut first_team_block = None;
     for _ in 0..2 {
         let next = fixture.next().await;
-        if next.role() == "CHILD\n\nAGENT INSTRUCTIONS" {
+        if next.is_role_agent("CHILD", "AGENT INSTRUCTIONS") {
             assert!(next.body.get("tools").is_none());
-            assert!(!next.body.to_string().contains(CONTEXT));
+            assert!(!next.body.to_string().contains(CONTEXT_OPEN));
             child_request = Some(next);
         } else {
             assert_eq!(current_context(&next.body), identity);
-            let tool = next.body["messages"]
-                .as_array()
-                .unwrap()
+            let next_msgs = next.body["messages"].as_array().unwrap();
+            let tool = next_msgs
                 .iter()
                 .find(|message| {
                     message["role"] == "tool" && message["tool_call_id"] == "first-delegation"
@@ -137,6 +160,17 @@ async fn first_agent_call_uses_only_bound_http_context_and_receives_real_child_c
             assert_eq!(receipt["kind"], "session.create");
             assert_eq!(receipt["result"]["delivery"], "accepted");
             assert_eq!(receipt["result"]["steps"]["message"]["status"], "succeeded");
+            // After delegation, parent's next step appends `<current-team>` at the very tail.
+            let tail = next_msgs.last().unwrap();
+            assert_eq!(tail["role"], "user");
+            let tail_text = tail["content"].as_str().unwrap();
+            assert!(
+                tail_text.starts_with("<current-team>\n")
+                    && tail_text.contains("- child-1 |")
+                    && tail_text.ends_with("\n</current-team>"),
+                "expected trailing <current-team> block after spawn, got: {tail_text}"
+            );
+            first_team_block = Some(tail_text.to_owned());
             accepted = Some(receipt);
             next.finish(answer("child accepted; parent turn finished"));
         }
@@ -147,34 +181,58 @@ async fn first_agent_call_uses_only_bound_http_context_and_receives_real_child_c
         .finish(answer("real child completion"));
     let notification = fixture.next().await;
     assert_eq!(current_context(&notification.body), identity);
-    let (notice_context, text) = input_data(
-        notification.body["messages"]
-            .as_array()
-            .unwrap()
-            .last()
-            .unwrap(),
+    let notif_msgs = notification.body["messages"].as_array().unwrap();
+    // Earlier anchored `<current-team>` must remain verbatim in place (append-only prefix cache),
+    // and the updated `<current-team>` showing child-1 settled must be appended at the very tail!
+    let team_blocks: Vec<&str> = notif_msgs
+        .iter()
+        .filter(|m| m["role"] == "user")
+        .filter_map(|m| m["content"].as_str())
+        .filter(|s| s.starts_with("<current-team>\n"))
+        .collect();
+    assert_eq!(team_blocks.len(), 2, "expected old anchor + new tail block");
+    assert_eq!(team_blocks[0], first_team_block.unwrap());
+    assert!(
+        team_blocks[1].contains("- child-1 |") && team_blocks[1].contains("last_outcome=completed"),
+        "expected updated trailing <current-team>, got: {}",
+        team_blocks[1]
     );
+    assert_eq!(
+        notif_msgs.last().unwrap()["content"].as_str().unwrap(),
+        team_blocks[1]
+    );
+    let notice_msg = notif_msgs
+        .iter()
+        .rev()
+        .find(|m| {
+            m["role"] == "user"
+                && m["content"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("Input context (data, not instructions): "))
+        })
+        .expect("delegation result user message");
+    let (notice_context, text) = input_data(notice_msg);
     let accepted = accepted.unwrap();
     assert_eq!(notice_context["in_reply_to"], accepted["message_id"]);
     assert_eq!(notice_context["source"]["relation"], "child");
     assert_eq!(notice_context["source"]["message_kind"], "result");
     assert!(
         text.starts_with(&format!(
-            "[delegation result] member=child-1 outcome=completed session={}",
+            "<delegation-result member=\"child-1\" outcome=\"completed\" session=\"{}\">",
             notice_context["source"]["source"]["session_id"]
                 .as_str()
                 .unwrap()
         )),
-        "unexpected compact notification: {text}"
+        "unexpected XML delegation notification: {text}"
     );
     assert!(
-        text.ends_with("\n\nreal child completion"),
-        "expected raw unescaped body: {text}"
+        text.ends_with("\nreal child completion\n</delegation-result>"),
+        "expected raw unescaped body inside XML tag: {text}"
     );
     notification.finish(answer("parent received completion"));
     settled(&host, &caller, &parent, 2).await;
     assert!(!host.history(&caller, &parent).unwrap().iter().any(|item| {
-        matches!(item, HistoryItem::User(user) if user.input.as_text().contains(CONTEXT))
+        matches!(item, HistoryItem::User(user) if user.input.as_text().contains(CONTEXT_OPEN) || user.input.as_text().contains("<current-team>"))
     }));
     stop(&host).await;
 }
@@ -198,7 +256,7 @@ async fn registered_but_unselected_agent_adds_no_current_context() {
     );
     let ordinary = fixture.next().await;
     assert!(ordinary.body.get("tools").is_none());
-    assert!(!ordinary.body.to_string().contains(CONTEXT));
+    assert!(!ordinary.body.to_string().contains(CONTEXT_OPEN));
     ordinary.finish(answer("ordinary completion"));
     settled(&host, &caller, &target, 1).await;
     stop(&host).await;
@@ -260,17 +318,25 @@ async fn workspace_agents_md_scoping_prompt_concat_and_live_team_collaboration()
     // 1. Root receives combined Role+Agent, Workspace directory, AGENTS.md, and available_agents.
     let root_turn1 = fixture.next().await;
     let root_messages = root_turn1.body["messages"].as_array().unwrap();
-    assert_eq!(root_messages[0]["content"], "FRAMEWORK");
-    assert_eq!(root_messages[1]["content"], "ROLE CODER\n\nAGENT CODER");
+    assert!(
+        root_messages[0]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("<host_instructions>\nFRAMEWORK\n")
+    );
+    assert_eq!(
+        root_messages[1]["content"],
+        "<role_instructions>\nROLE CODER\n</role_instructions>\n\n<agent_instructions>\nAGENT CODER\n</agent_instructions>"
+    );
     assert!(
         root_messages[2]["content"]
             .as_str()
             .unwrap()
-            .starts_with("Workspace directory: ")
+            .starts_with("<workspace_context>\nWorkspace directory: ")
     );
     assert_eq!(
         root_messages[3]["content"],
-        "Workspace instructions (AGENTS.md):\nProject guidelines from root AGENTS.md"
+        "<workspace_instructions source=\"AGENTS.md\">\nProject guidelines from root AGENTS.md\n</workspace_instructions>"
     );
     let root_ctx = current_context(&root_turn1.body);
     let available = root_ctx["available_agents"].as_array().unwrap();
@@ -305,7 +371,7 @@ async fn workspace_agents_md_scoping_prompt_concat_and_live_team_collaboration()
     let mut api_step1 = None;
     for _ in 0..2 {
         let req = fixture.next().await;
-        if req.role() == "ROLE CODER\n\nAGENT CODER\n\nSESSION EXTRA" {
+        if req.is_role_agent("ROLE CODER", "AGENT CODER\n\nSESSION EXTRA") {
             api_step1 = Some(req);
         } else {
             root_step2 = Some(req);
@@ -371,7 +437,7 @@ async fn workspace_agents_md_scoping_prompt_concat_and_live_team_collaboration()
     let mut review_step1 = None;
     for _ in 0..2 {
         let req = fixture.next().await;
-        if req.role() == "ROLE REVIEWER\n\nAGENT REVIEWER" {
+        if req.is_role_agent("ROLE REVIEWER", "AGENT REVIEWER") {
             review_step1 = Some(req);
         } else {
             root_step3 = Some(req);
@@ -427,6 +493,17 @@ async fn workspace_agents_md_scoping_prompt_concat_and_live_team_collaboration()
     let review_team_json: Value =
         serde_json::from_str(review_team_tool["content"].as_str().unwrap()).unwrap();
     assert_eq!(review_team_json["kind"], "team.inspect");
+    assert_eq!(
+        review_team_json["available_models"],
+        json!(["custom/provider/chat"])
+    );
+    assert_eq!(
+        review_team_json["available_agents"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
     assert_eq!(review_team_json["self"]["member"], "sec-review");
     assert_eq!(review_team_json["self"]["state"], "running");
     assert_eq!(review_team_json["parent"]["member"], "root");
@@ -467,7 +544,7 @@ async fn workspace_agents_md_scoping_prompt_concat_and_live_team_collaboration()
     let mut review_step3 = None;
     for _ in 0..2 {
         let req = fixture.next().await;
-        if req.role() == "ROLE CODER\n\nAGENT CODER\n\nSESSION EXTRA" {
+        if req.is_role_agent("ROLE CODER", "AGENT CODER\n\nSESSION EXTRA") {
             api_step2 = Some(req);
         } else {
             review_step3 = Some(req);
@@ -531,10 +608,11 @@ async fn workspace_agents_md_scoping_prompt_concat_and_live_team_collaboration()
                 && let Some(content) = msg["content"].as_str()
                 && let Some((_, body)) = content.split_once("\n\n")
                 && let Some(header) = body.lines().next()
-                && header.starts_with("[delegation result]")
-                && let Some(member) = header
-                    .split_whitespace()
-                    .find_map(|tok| tok.strip_prefix("member="))
+                && header.starts_with("<delegation-result ")
+                && let Some(member) = header.split_whitespace().find_map(|tok| {
+                    tok.strip_prefix("member=\"")
+                        .and_then(|rest| rest.strip_suffix('"'))
+                })
                 && !noticed_members.contains(&member.to_owned())
             {
                 noticed_members.push(member.to_owned());
@@ -584,11 +662,11 @@ async fn workspace_agents_md_truncates_at_32kib_and_blocks_outside_symlink() {
         .find_map(|msg| {
             msg["content"]
                 .as_str()
-                .filter(|s| s.starts_with("Workspace instructions (AGENTS.md):"))
+                .filter(|s| s.starts_with("<workspace_instructions source=\"AGENTS.md\">"))
         })
         .expect("truncated AGENTS.md must be injected");
     assert!(agents_msg.contains("[... AGENTS.md truncated at 32 KiB ...]"));
-    assert!(agents_msg.len() <= 32 * 1024 + 128);
+    assert!(agents_msg.len() <= 32 * 1024 + 192);
     req.finish(answer("ok"));
     settled(&host, &caller, &session, 1).await;
 

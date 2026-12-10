@@ -206,12 +206,20 @@ async fn http_manual_compaction_uses_real_model_prompt_specs_without_a_turn_or_t
         Receipt::CompactCancel(cancel)
     );
     let messages = next["messages"].as_array().unwrap();
-    assert_eq!(messages[0]["content"], "FRAMEWORK A");
-    assert_eq!(messages[1]["content"], "ROLE A\n\nAGENT A");
+    assert!(
+        messages[0]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("<host_instructions>\nFRAMEWORK A\n")
+    );
+    assert_eq!(
+        messages[1]["content"],
+        "<role_instructions>\nROLE A\n</role_instructions>\n\n<agent_instructions>\nAGENT A\n</agent_instructions>"
+    );
     assert!(messages.iter().any(|message| {
         message["content"]
             .as_str()
-            .is_some_and(|text| text.starts_with("Conversation summary:"))
+            .is_some_and(|text| text.starts_with("<compaction-summary>"))
     }));
     assert_eq!(next["tools"][0]["function"]["name"], "probe");
     assert_eq!(next["tools"][1]["function"]["name"], "z_probe");
@@ -280,7 +288,7 @@ async fn http_automatic_compaction_runs_at_real_prompt_boundary_and_usage_stays_
             .iter()
             .any(|message| message["content"]
                 .as_str()
-                .is_some_and(|text| text.starts_with("Conversation summary:")))
+                .is_some_and(|text| text.starts_with("<compaction-summary>")))
     );
     let turns = host.turns(&caller, &target).unwrap();
     assert_eq!(turns.len(), 3);

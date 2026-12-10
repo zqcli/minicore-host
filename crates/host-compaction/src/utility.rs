@@ -33,6 +33,15 @@ fn normalize_default_template(raw: &str) -> String {
         .to_owned()
 }
 
+fn wrap_compaction_resume(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("<compaction-resume>") && trimmed.ends_with("</compaction-resume>") {
+        trimmed.to_owned()
+    } else {
+        format!("<compaction-resume>\n{trimmed}\n</compaction-resume>")
+    }
+}
+
 /// Prompt templates used when generating a compaction summary and optional
 /// mid-turn continuation note.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -224,19 +233,18 @@ async fn generate_inner(
     let base_summary = previous.ok_or(CompactionError::InvalidHistory)?;
     let continuation = mid_turn_continuation(plan);
     let mut summary = base_summary.clone();
+    let continuation_block = wrap_compaction_resume(&prompts.continuation);
     match continuation {
         Some(Some(instruction)) => {
             summary.content = Text::new(format!(
-                "{}\n\n## Latest active instruction (verbatim)\n{instruction}\n\n{}",
+                "{}\n\n## Latest active instruction (verbatim)\n{instruction}\n\n{continuation_block}",
                 base_summary.content.as_str(),
-                prompts.continuation,
             ));
         }
         Some(None) => {
             summary.content = Text::new(format!(
-                "{}\n\n{}",
+                "{}\n\n{continuation_block}",
                 base_summary.content.as_str(),
-                prompts.continuation,
             ));
         }
         None => {}
@@ -247,9 +255,8 @@ async fn generate_inner(
     // fall back to the structured summary + continuation note before failing.
     if after_estimated >= plan.original_estimated_tokens && matches!(continuation, Some(Some(_))) {
         summary.content = Text::new(format!(
-            "{}\n\n{}",
+            "{}\n\n{continuation_block}",
             base_summary.content.as_str(),
-            prompts.continuation,
         ));
         request = plan.project(&summary)?;
         after_estimated = estimate_request_tokens(&request)?;

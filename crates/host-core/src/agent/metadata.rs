@@ -450,6 +450,13 @@ impl AgentOwner {
                     state.info.configuration_source = candidate.data.configuration.source();
                     state.info.name = runtime.name;
                     state.info.config = runtime.config;
+                    *self
+                        .agent_prompts
+                        .lock()
+                        .expect("Agent prompts mutex poisoned") = (
+                        state.info.config.role.clone(),
+                        state.info.config.instructions.clone(),
+                    );
                     state.info.config_revision = candidate.data.config_revision;
                     state.info.default_session_id = runtime.default_session_id;
                     state.info.metadata_fault = None;
@@ -627,6 +634,13 @@ impl AgentOwner {
             })?;
             let diagnostic = if state.info.mode == StorageMode::Memory {
                 state.info = candidate;
+                *self
+                    .agent_prompts
+                    .lock()
+                    .expect("Agent prompts mutex poisoned") = (
+                    state.info.config.role.clone(),
+                    state.info.config.instructions.clone(),
+                );
                 self.changed.notify_waiters();
                 let _ = sender.send(Ok(state.info.clone()));
                 self.metadata_result_record(context, &state.info, None)

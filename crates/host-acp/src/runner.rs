@@ -41,12 +41,17 @@ pub struct AgyHarnessConfig {
     pub approval: ApprovalMode,
     pub harness: Option<HarnessConfig>,
     pub workspace_cwd: PathBuf,
-    pub system_prompt_append: String,
+    /// Builds `systemPrompt.append` lazily once the Turn capability is active so
+    /// live `available_agents` and delegation snapshots reflect current Host state.
+    pub system_prompt_append_builder: Arc<dyn Fn() -> String + Send + Sync>,
+    /// Renders the latest `<current-team>` block once subagents exist in scope.
+    pub team_snapshot_provider: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
     pub usage_source: ModelUsageSource,
     pub tools: ToolSet,
-    /// Builds MCP tool declarations once the Turn capability is active (so
-    /// dynamic collaboration metadata reflects live Host agents).
-    pub mcp_specs_builder: Arc<dyn Fn() -> Vec<ToolSpec> + Send + Sync>,
+    /// Builds MCP tool declarations once the Turn capability is active. The `bool`
+    /// argument requests appending the fallback agent-directory note onto the MCP
+    /// `agent` description when the harness does not advertise `systemPrompt.append`.
+    pub mcp_specs_builder: Arc<dyn Fn(bool) -> Vec<ToolSpec> + Send + Sync>,
     pub tool_timeout: Duration,
     pub model_timeout: Duration,
 }
@@ -57,6 +62,8 @@ struct LiveAgySession {
     config_options: Vec<AcpConfigOption>,
     tenant: McpTenantHandle,
     launch_fingerprint: String,
+    supports_system_prompt_append: bool,
+    last_team_snapshot: Arc<Mutex<Option<String>>>,
 }
 
 type SessionSlot = Arc<AsyncMutex<Option<LiveAgySession>>>;
@@ -172,32 +179,39 @@ impl AgyHarnessRunner {
                 })??;
         }
 
-        let launch_fingerprint = format!(
-            "{}|{:?}|{}|{}",
-            launch.command,
-            launch.args,
-            launch.gemini_dir.display(),
-            self.config.workspace_cwd.display()
-        );
-
         let slot = self.manager.session_slot(&request.session_id);
         let mut live_guard = slot.lock().await;
 
-        let mcp_tool_specs = (self.config.mcp_specs_builder)();
+        let system_prompt_append = (self.config.system_prompt_append_builder)();
+        let mcp_tool_specs = (self.config.mcp_specs_builder)(false);
+        let launch_fingerprint = build_launch_fingerprint(
+            &launch,
+            &self.config.workspace_cwd,
+            &system_prompt_append,
+            &mcp_tool_specs,
+        );
 
         let needs_spawn = live_guard.as_ref().is_none_or(|live| {
             !live.client.is_alive() || live.launch_fingerprint != launch_fingerprint
         });
         if needs_spawn {
-            if let Some(old) = live_guard.take() {
+            let previous_acp_session_id = if let Some(old) = live_guard.take() {
+                let prev_id = old.acp_session_id.clone();
                 old.client.session_close(&old.acp_session_id).await;
                 old.client.shutdown().await;
-            }
+                Some(prev_id)
+            } else {
+                None
+            };
+            let effective_resume_id = previous_acp_session_id
+                .as_deref()
+                .or(request.resume_session_id.as_deref());
             let opened = self
                 .open_session(
                     &launch,
                     launch_fingerprint,
-                    request.resume_session_id.as_deref(),
+                    effective_resume_id,
+                    &system_prompt_append,
                     &mcp_tool_specs,
                 )
                 .await?;
@@ -209,7 +223,12 @@ impl AgyHarnessRunner {
         }
 
         let live = live_guard.as_mut().expect("live AGY session initialized");
-        live.tenant.update_specs(mcp_tool_specs);
+        let active_specs = if live.supports_system_prompt_append {
+            mcp_tool_specs
+        } else {
+            (self.config.mcp_specs_builder)(true)
+        };
+        live.tenant.update_specs(active_specs);
 
         // Enforce requested model and reasoning strictly (zero fallback!).
         apply_model_and_reasoning_strict(
@@ -223,11 +242,26 @@ impl AgyHarnessRunner {
 
         let correlator = Arc::new(McpCallCorrelator::new());
         let bound_tools = self.tools.lock().expect("tools mutex poisoned").clone();
+        let team_tail_appender: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>> =
+            self.config.team_snapshot_provider.as_ref().map(|provider| {
+                let provider = Arc::clone(provider);
+                let last_sent = Arc::clone(&live.last_team_snapshot);
+                Arc::new(move || {
+                    let current = provider()?;
+                    let mut guard = last_sent.lock().expect("last_team_snapshot mutex poisoned");
+                    if guard.as_deref() == Some(current.as_str()) {
+                        return None;
+                    }
+                    *guard = Some(current.clone());
+                    Some(current)
+                }) as Arc<dyn Fn() -> Option<String> + Send + Sync>
+            });
         live.tenant.install_turn(ActiveTurnMcpSlot {
             tools: bound_tools,
             tool_timeout: self.config.tool_timeout,
             cancellation: request.cancellation.clone(),
             correlator: Arc::clone(&correlator),
+            team_tail_appender: team_tail_appender.clone(),
         });
 
         struct ClearTurnGuard<'a>(&'a McpTenantHandle);
@@ -274,6 +308,7 @@ impl AgyHarnessRunner {
                 &live.client,
                 &live.acp_session_id,
                 &request.prompt_text,
+                team_tail_appender.as_deref(),
                 timeout,
                 &mut in_flight_prompts,
                 &mut prompt_seq,
@@ -306,6 +341,7 @@ impl AgyHarnessRunner {
                                             &live.client,
                                             &live.acp_session_id,
                                             &steer_text,
+                                            team_tail_appender.as_deref(),
                                             timeout,
                                             &mut in_flight_prompts,
                                             &mut prompt_seq,
@@ -343,6 +379,7 @@ impl AgyHarnessRunner {
                                     &live.client,
                                     &live.acp_session_id,
                                     &steer_text,
+                                    team_tail_appender.as_deref(),
                                     timeout,
                                     &mut in_flight_prompts,
                                     &mut prompt_seq,
@@ -395,6 +432,7 @@ impl AgyHarnessRunner {
                                     &live.client,
                                     &live.acp_session_id,
                                     &pending.join("\n\n"),
+                                    team_tail_appender.as_deref(),
                                     timeout,
                                     &mut in_flight_prompts,
                                     &mut prompt_seq,
@@ -458,6 +496,7 @@ impl AgyHarnessRunner {
         launch: &AgyLaunchSpec,
         launch_fingerprint: String,
         resume_session_id: Option<&str>,
+        system_prompt_append: &str,
         mcp_tool_specs: &[ToolSpec],
     ) -> Result<LiveAgySession, Fault> {
         let mcp_server = self.manager.ensure_mcp_server().await?;
@@ -480,6 +519,13 @@ impl AgyHarnessRunner {
             }
         };
 
+        let supports_system_prompt_append = init.supports_system_prompt_append();
+        if !supports_system_prompt_append && !mcp_tool_specs.is_empty() {
+            // Harness does not support `systemPrompt.append`; fall back to
+            // embedding the runtime agent-directory note in MCP `agent` tool docs.
+            tenant.update_specs((self.config.mcp_specs_builder)(true));
+        }
+
         let mcp_servers = if mcp_tool_specs.is_empty() {
             Vec::new()
         } else if !init.supports_http_mcp() {
@@ -491,13 +537,11 @@ impl AgyHarnessRunner {
         } else {
             vec![tenant.mcp_server_entry()]
         };
-        let meta = if !self.config.system_prompt_append.trim().is_empty()
-            && init.supports_system_prompt_append()
-        {
+        let meta = if !system_prompt_append.trim().is_empty() && supports_system_prompt_append {
             Some(json!({
                 "antigravity": {
                     "systemPrompt": {
-                        "append": self.config.system_prompt_append
+                        "append": system_prompt_append
                     }
                 }
             }))
@@ -556,20 +600,31 @@ impl AgyHarnessRunner {
             config_options: opened.config_options,
             tenant,
             launch_fingerprint,
+            supports_system_prompt_append,
+            last_team_snapshot: Arc::new(Mutex::new(None)),
         })
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn spawn_prompt_waiter(
     client: &AcpClient,
     session_id: &str,
     prompt_text: &str,
+    team_tail_appender: Option<&(dyn Fn() -> Option<String> + Send + Sync)>,
     timeout: Duration,
     in_flight: &mut usize,
     prompt_seq: &mut u64,
     prompt_done_tx: &mpsc::UnboundedSender<(u64, Result<AcpPromptResult, Fault>)>,
 ) -> Result<(), Fault> {
-    let pending = client.start_session_prompt(session_id, prompt_text).await?;
+    let effective_prompt = match team_tail_appender.and_then(|f| f()) {
+        Some(block) if prompt_text.is_empty() => block,
+        Some(block) => format!("{prompt_text}\n\n{block}"),
+        None => prompt_text.to_owned(),
+    };
+    let pending = client
+        .start_session_prompt(session_id, &effective_prompt)
+        .await?;
     *prompt_seq += 1;
     *in_flight += 1;
     let seq = *prompt_seq;
@@ -579,6 +634,60 @@ async fn spawn_prompt_waiter(
         let _ = tx.send((seq, res));
     });
     Ok(())
+}
+
+fn build_launch_fingerprint(
+    launch: &AgyLaunchSpec,
+    workspace_cwd: &Path,
+    system_prompt_append: &str,
+    mcp_tool_specs: &[ToolSpec],
+) -> String {
+    let mut hash = Fnv1a64::new();
+    hash.write_str(system_prompt_append);
+    hash.write_u64(mcp_tool_specs.len() as u64);
+    for spec in mcp_tool_specs {
+        hash.write_str(spec.name().as_str());
+        hash.write_str(spec.description().as_str());
+        if let Ok(schema_json) = serde_json::to_string(spec.input_schema()) {
+            hash.write_str(&schema_json);
+        }
+    }
+    format!(
+        "{}|{:?}|{}|{}|{:016x}",
+        launch.command,
+        launch.args,
+        launch.gemini_dir.display(),
+        workspace_cwd.display(),
+        hash.finish()
+    )
+}
+
+struct Fnv1a64(u64);
+
+impl Fnv1a64 {
+    fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+
+    fn write_u64(&mut self, v: u64) {
+        self.write_bytes(&v.to_le_bytes());
+    }
+
+    fn write_str(&mut self, s: &str) {
+        self.write_u64(s.len() as u64);
+        self.write_bytes(s.as_bytes());
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
 }
 
 fn select_prompt_result(
@@ -1048,5 +1157,38 @@ mod tests {
                 "{message}"
             );
         }
+    }
+
+    #[test]
+    fn launch_fingerprint_tracks_prompt_and_tool_spec_changes() {
+        let home = PathBuf::from("/tmp/fp-home");
+        let cwd = PathBuf::from("/tmp/fp-ws");
+        let launch = crate::profile::resolve_agy_launch_with_home(None, &home).unwrap();
+        let read_spec = ToolSpec::new(
+            "read".parse().unwrap(),
+            "read file",
+            json!({"type":"object"}),
+        )
+        .unwrap();
+        let edit_spec = ToolSpec::new(
+            "edit".parse().unwrap(),
+            "edit file",
+            json!({"type":"object"}),
+        )
+        .unwrap();
+
+        let fp1 =
+            build_launch_fingerprint(&launch, &cwd, "prompt-v1", std::slice::from_ref(&read_spec));
+        let fp1_same =
+            build_launch_fingerprint(&launch, &cwd, "prompt-v1", std::slice::from_ref(&read_spec));
+        assert_eq!(fp1, fp1_same);
+
+        let fp_prompt_changed =
+            build_launch_fingerprint(&launch, &cwd, "prompt-v2", std::slice::from_ref(&read_spec));
+        assert_ne!(fp1, fp_prompt_changed);
+
+        let fp_tools_changed =
+            build_launch_fingerprint(&launch, &cwd, "prompt-v1", &[read_spec, edit_spec]);
+        assert_ne!(fp1, fp_tools_changed);
     }
 }

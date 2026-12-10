@@ -4,8 +4,9 @@
 use crate::{
     approval,
     prompt::{
-        BoundPrompt, build_external_harness_prompt, build_mcp_agent_context_note,
-        load_workspace_agents_md,
+        BoundPrompt, PrefixConfigKey, SessionPrefixCache, TeamTailRegistry,
+        build_external_harness_agent_context, build_external_harness_prompt,
+        build_mcp_agent_context_note, load_workspace_agents_md,
     },
     workspaces::WorkspaceBindings,
 };
@@ -15,8 +16,8 @@ use minicore_host_acp::{
 use minicore_host_core::{
     BoundCompactionResources, BoundHarnessResources, BoundResources, CompactionPrompts,
     CompactionResourceFuture, HarnessResourceFuture, HostPrompts, PreparedTurnBinding,
-    QuotaAgentTarget, QuotaQueryFuture, ResourceFuture, ResourceResolver, ToolOutputBinding,
-    UsageQuotaRequest,
+    PromptRefreshFuture, QuotaAgentTarget, QuotaQueryFuture, ResourceFuture, ResourceResolver,
+    ToolOutputBinding, UsageQuotaRequest,
 };
 use minicore_host_protocol::{
     AgentSource, Fault, FaultKind, ModelRef, ReasoningPreference, SessionConfig, SessionId,
@@ -107,6 +108,8 @@ pub(super) struct ProductionResources {
     pub(super) model_retries: u8,
     pub(super) agy_sessions: AgySessionManager,
     pub(super) agy_quota: AgyQuotaReader,
+    pub(super) team_tails: TeamTailRegistry,
+    pub(super) session_prefixes: SessionPrefixCache,
 }
 impl ProductionResources {
     fn active_override_for(&self, model: &ModelRef) -> Option<String> {
@@ -159,6 +162,108 @@ impl ProductionResources {
             .expect("model variants mutex poisoned");
         Ok(Arc::clone(cache.entry(key).or_insert(built)))
     }
+    async fn build_native_prompt(
+        &self,
+        config: &SessionConfig,
+        binding: Option<&PreparedTurnBinding>,
+        workspace: Option<Arc<Workspace>>,
+        use_cache: bool,
+    ) -> (
+        BoundPrompt,
+        Option<(
+            SessionId,
+            PrefixConfigKey,
+            Vec<minicore_host_runtime::model::ModelMessage>,
+        )>,
+    ) {
+        let is_delegated = binding.is_some_and(PreparedTurnBinding::is_delegated);
+        let agent_binding = binding.and_then(|binding| {
+            let scopes = self.tools.builtin_agent_scopes()?;
+            config
+                .tools
+                .iter()
+                .any(|tool| tool.name == "agent")
+                .then(|| (binding.source().clone(), binding.capability(), scopes))
+        });
+        let team_tail_port: Option<Arc<dyn minicore_host_tools::TurnPort>> = binding
+            .filter(|_| agent_binding.is_some())
+            .map(|b| CoreTurnPort::prepared(b.clone()) as Arc<dyn minicore_host_tools::TurnPort>);
+        let pin_target = binding.map(|b| {
+            (
+                b.source().session.session_id.clone(),
+                PrefixConfigKey::from_config(config),
+            )
+        });
+        let workspace_root = workspace
+            .as_ref()
+            .map(|workspace| workspace.root().to_path_buf());
+        let (mut prompt, pending_pin) = if let Some((session_id, key)) = pin_target.as_ref() {
+            if !use_cache {
+                self.session_prefixes.invalidate(session_id);
+            }
+            if use_cache
+                && let Some(pinned) = self.session_prefixes.get_native_prefix(session_id, key)
+            {
+                (BoundPrompt::from_prefix(pinned, workspace), None)
+            } else {
+                let workspace_agents_md = if !is_delegated {
+                    if let Some(root) = &workspace_root {
+                        load_workspace_agents_md(root.clone()).await
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let built = BoundPrompt::new(
+                    &self.prompts.host,
+                    &config.role.instructions,
+                    &config.instructions,
+                    workspace,
+                )
+                .with_workspace_agents_md(workspace_agents_md);
+                let pin = Some((session_id.clone(), key.clone(), built.prefix().to_vec()));
+                (built, pin)
+            }
+        } else {
+            let built = BoundPrompt::new(
+                &self.prompts.host,
+                &config.role.instructions,
+                &config.instructions,
+                workspace,
+            );
+            (built, None)
+        };
+        if let Some((source, capability, scopes)) = agent_binding {
+            let models: Vec<String> = self
+                .models
+                .keys()
+                .map(|model| model.as_str().to_owned())
+                .collect();
+            let tail_session = source.session.clone();
+            let tail_scopes = Arc::clone(&scopes);
+            let mut context = crate::prompt::AgentPromptContext::new(
+                source,
+                models,
+                capability,
+                scopes,
+                Arc::from(self.prompts.effective_subagent()),
+            );
+            if let Some((session_id, key)) = pin_target {
+                context = context.with_prefix_pin(self.session_prefixes.clone(), session_id, key);
+            }
+            prompt = prompt.with_agent_context(context);
+            if let Some(tail_port) = team_tail_port {
+                let session_id = tail_session.session_id.clone();
+                let snapshot: Arc<dyn Fn() -> Option<String> + Send + Sync> = Arc::new(move || {
+                    tail_scopes.render_current_team_block(&tail_session, tail_port.as_ref())
+                });
+                prompt = prompt.with_team_tail(session_id, self.team_tails.clone(), snapshot);
+            }
+        }
+        (prompt, pending_pin)
+    }
+
     async fn prepare_turn(
         &self,
         config: &SessionConfig,
@@ -169,18 +274,13 @@ impl ProductionResources {
             Some(selection) => Some(self.workspaces.bind(selection).await?),
             None => None,
         };
-        let is_delegated = binding
+        let workspace_root = workspace
             .as_ref()
-            .is_some_and(PreparedTurnBinding::is_delegated);
-        let agent_binding = binding.as_ref().and_then(|binding| {
-            let scopes = self.tools.builtin_agent_scopes()?;
-            config
-                .tools
-                .iter()
-                .any(|tool| tool.name == "agent")
-                .then(|| (binding.source().clone(), binding.capability(), scopes))
-        });
-        let has_turn_binding = binding.is_some();
+            .map(|workspace| workspace.root().to_path_buf());
+        let (prompt, pending_pin) = self
+            .build_native_prompt(config, binding.as_ref(), workspace.clone(), true)
+            .await;
+
         let selected = if config.tools.is_empty() {
             ToolSet::default()
         } else {
@@ -202,39 +302,6 @@ impl ProductionResources {
                 self.tools.bind(&config.tools, port)?
             }
         };
-        let workspace_root = workspace
-            .as_ref()
-            .map(|workspace| workspace.root().to_path_buf());
-        let workspace_agents_md = if has_turn_binding && !is_delegated {
-            if let Some(root) = &workspace_root {
-                load_workspace_agents_md(root.clone()).await
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let mut prompt = BoundPrompt::new(
-            &self.prompts.host,
-            &config.role.instructions,
-            &config.instructions,
-            workspace,
-        )
-        .with_workspace_agents_md(workspace_agents_md);
-        if let Some((source, capability, scopes)) = agent_binding {
-            let models: Vec<String> = self
-                .models
-                .keys()
-                .map(|model| model.as_str().to_owned())
-                .collect();
-            prompt = prompt.with_agent_context(crate::prompt::AgentPromptContext::new(
-                source,
-                models,
-                capability,
-                scopes,
-                Arc::from(self.prompts.effective_subagent()),
-            ));
-        }
         let model = self.resolve_model(config)?;
         let execution = ExecutionConfig::new(
             model,
@@ -269,6 +336,10 @@ impl ProductionResources {
         options
             .validate()
             .map_err(|error| session_invalid(error.to_string()))?;
+        if let Some((session_id, key, prefix)) = pending_pin {
+            self.session_prefixes
+                .set_native_prefix(session_id, key, prefix);
+        }
         Ok(BoundResources { execution, options })
     }
 
@@ -306,6 +377,7 @@ impl ProductionResources {
             })?,
         };
 
+        let harness_session_id = binding.source().session.session_id.clone();
         let agent_context_params = self.tools.builtin_agent_scopes().and_then(|scopes| {
             config
                 .tools
@@ -322,6 +394,17 @@ impl ProductionResources {
                     )
                 })
         });
+
+        let harness_team_snapshot: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>> =
+            agent_context_params.as_ref().map(|(source, _, _, scopes)| {
+                let tail_session = source.session.clone();
+                let tail_scopes = Arc::clone(scopes);
+                let tail_port: Arc<dyn minicore_host_tools::TurnPort> =
+                    CoreTurnPort::prepared(binding.clone());
+                Arc::new(move || {
+                    tail_scopes.render_current_team_block(&tail_session, tail_port.as_ref())
+                }) as Arc<dyn Fn() -> Option<String> + Send + Sync>
+            });
 
         let selected = if config.tools.is_empty() {
             ToolSet::default()
@@ -342,38 +425,86 @@ impl ProductionResources {
             }
         };
 
-        // Build MCP tool declarations lazily once the Turn capability is active,
-        // appending concise agent directory metadata ONLY onto the MCP `agent`
-        // tool description (never onto the external harness system prompt).
+        // Build MCP tool declarations lazily once the Turn capability is active.
+        // When the harness supports `systemPrompt.append`, collaboration context
+        // lives in the system prompt instead of duplicating 2 KB inside `agent`'s
+        // MCP description; harnesses without `systemPrompt.append` fall back to
+        // appending the context note onto the MCP `agent` tool description.
         let base_specs: Vec<ToolSpec> = selected.specs().to_vec();
-        let mcp_specs_builder: Arc<dyn Fn() -> Vec<ToolSpec> + Send + Sync> = Arc::new(move || {
-            let note = agent_context_params
-                .as_ref()
-                .map(|(source, models, capability, scopes)| {
-                    build_mcp_agent_context_note(source, models, capability, scopes)
-                });
-            base_specs
-                .iter()
-                .map(|spec| {
-                    if spec.name().as_str() == "agent"
-                        && let Some(note) = &note
-                    {
-                        let combined = format!("{}{}", spec.description().as_str(), note);
-                        ToolSpec::new(spec.name().clone(), combined, spec.input_schema().clone())
+        let mcp_context_params = agent_context_params.clone();
+        let mcp_specs_builder: Arc<dyn Fn(bool) -> Vec<ToolSpec> + Send + Sync> =
+            Arc::new(move |include_agent_context| {
+                let note = if include_agent_context {
+                    mcp_context_params
+                        .as_ref()
+                        .map(|(source, models, capability, scopes)| {
+                            build_mcp_agent_context_note(source, models, capability, scopes)
+                        })
+                } else {
+                    None
+                };
+                base_specs
+                    .iter()
+                    .map(|spec| {
+                        if spec.name().as_str() == "agent"
+                            && let Some(note) = &note
+                        {
+                            let combined = format!("{}{}", spec.description().as_str(), note);
+                            ToolSpec::new(
+                                spec.name().clone(),
+                                combined,
+                                spec.input_schema().clone(),
+                            )
                             .unwrap_or_else(|_| spec.clone())
-                    } else {
-                        spec.clone()
-                    }
-                })
-                .collect()
-        });
+                        } else {
+                            spec.clone()
+                        }
+                    })
+                    .collect()
+            });
 
-        // Non-native prompt assembly: strictly `host` + non-empty `role` + non-empty `instructions`.
-        let system_prompt_append = build_external_harness_prompt(
-            &self.prompts.host,
-            &config.role.instructions,
-            &config.instructions,
-        );
+        // Non-native prompt assembly evaluated lazily once Turn capability is active:
+        // `host` + non-empty `role` + non-empty `instructions` + live `available_agents`
+        // (and child `delegation` + `subagent` protocol only when delegated).
+        // Existing Sessions reuse their pinned prefix across reloads until compaction.
+        let host_prompt = self.prompts.host.clone();
+        let role_prompt = config.role.instructions.clone();
+        let agent_instructions = config.instructions.clone();
+        let subagent_prompt = self.prompts.effective_subagent().to_owned();
+        let session_prefixes = self.session_prefixes.clone();
+        let prefix_key = PrefixConfigKey::from_config(config);
+        let system_prompt_append_builder: Arc<dyn Fn() -> String + Send + Sync> =
+            Arc::new(move || {
+                if let Some(cached) =
+                    session_prefixes.get_external(&harness_session_id, &prefix_key)
+                {
+                    return cached;
+                }
+                let agent_ctx =
+                    agent_context_params
+                        .as_ref()
+                        .map(|(source, models, capability, scopes)| {
+                            build_external_harness_agent_context(
+                                source,
+                                models,
+                                capability,
+                                scopes,
+                                &subagent_prompt,
+                            )
+                        });
+                let built = build_external_harness_prompt(
+                    &host_prompt,
+                    &role_prompt,
+                    &agent_instructions,
+                    agent_ctx.as_deref(),
+                );
+                session_prefixes.set_external(
+                    harness_session_id.clone(),
+                    prefix_key.clone(),
+                    built.clone(),
+                );
+                built
+            });
 
         let launch = resolve_agy_launch(config.harness.as_deref())?;
         let usage_source = ModelUsageSource {
@@ -402,7 +533,8 @@ impl ProductionResources {
                 approval: config.execution.approval,
                 harness: config.harness.as_deref().cloned(),
                 workspace_cwd,
-                system_prompt_append,
+                system_prompt_append_builder,
+                team_snapshot_provider: harness_team_snapshot,
                 usage_source,
                 tools: selected,
                 mcp_specs_builder,
@@ -423,6 +555,36 @@ impl ResourceResolver for ProductionResources {
     }
     fn close_external_session(&self, session_id: &SessionId) {
         self.agy_sessions.close_session(session_id);
+        self.session_prefixes.invalidate(session_id);
+        self.team_tails.remove(session_id);
+    }
+    fn invalidate_session_prefix(&self, session_id: &SessionId) {
+        self.session_prefixes.invalidate(session_id);
+    }
+    fn refresh_turn_prompt<'a>(
+        &'a self,
+        config: &'a SessionConfig,
+        binding: PreparedTurnBinding,
+    ) -> PromptRefreshFuture<'a> {
+        Box::pin(async move {
+            if !config.source.is_native() {
+                return Ok(None);
+            }
+            let workspace = match &config.workspace {
+                Some(selection) => Some(self.workspaces.bind(selection).await?),
+                None => None,
+            };
+            let (prompt, pending_pin) = self
+                .build_native_prompt(config, Some(&binding), workspace, false)
+                .await;
+            if let Some((session_id, key, prefix)) = pending_pin {
+                self.session_prefixes
+                    .set_native_prefix(session_id, key, prefix);
+            }
+            Ok(Some(
+                Arc::new(prompt) as Arc<dyn minicore_host_runtime::prompt::PromptProvider>
+            ))
+        })
     }
     fn query_quota<'a>(
         &'a self,
@@ -653,6 +815,8 @@ mod tests {
             model_retries: 1,
             agy_sessions: AgySessionManager::new(),
             agy_quota: AgyQuotaReader::new(),
+            team_tails: TeamTailRegistry::default(),
+            session_prefixes: SessionPrefixCache::default(),
         });
         let mut expected = None;
         for names in [
@@ -799,6 +963,8 @@ mod tests {
             model_retries: 1,
             agy_sessions: AgySessionManager::new(),
             agy_quota: AgyQuotaReader::new(),
+            team_tails: TeamTailRegistry::default(),
+            session_prefixes: SessionPrefixCache::default(),
         });
 
         let session_a1 = SessionConfig {

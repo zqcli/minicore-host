@@ -211,7 +211,8 @@ async fn publication_scenario() {
     );
     let new_request = server.request().await;
     assert_eq!(new_request["model"], "provider-B");
-    assert!(new_request.to_string().contains("FRAMEWORK B"));
+    assert!(new_request.to_string().contains("FRAMEWORK A"));
+    assert!(!new_request.to_string().contains("FRAMEWORK B"));
     server.request().await;
     let finished = settled(&host, &caller, &target, 2).await;
     assert!(

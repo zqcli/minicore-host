@@ -67,12 +67,12 @@ async fn peer_history(
     let mut peer_http = None;
     for _ in 0..2 {
         let request = fixture.next().await;
-        if request.role() == "TARGET" {
+        if request.is_role("TARGET") {
             assert_fixed(&request.body, "TARGET");
             peer_http = Some(request.body.clone());
             request.finish(answer(&"retained last answer ".repeat(130)));
         } else {
-            assert_eq!(request.role(), "SOURCE");
+            assert!(request.is_role("SOURCE"));
             request.finish(answer("peer facts sent"));
         }
     }
@@ -197,7 +197,7 @@ async fn manual_utility_and_uncovered_inputs_keep_provenance_and_persistent_mark
     assert_fixed(&normal.body, "TARGET");
     assert_eq!(
         normal.body["messages"][2],
-        json!({"role": "system", "content": "Conversation summary:\nFixture summary of prior conversation."})
+        json!({"role": "system", "content": "<compaction-summary>\nFixture summary of prior conversation.\n</compaction-summary>"})
     );
     assert_input(
         &normal.body["messages"][3],
@@ -323,7 +323,7 @@ async fn automatic_utility_uses_peer_projection_and_protects_actual_fresh_input(
     assert_fixed(&normal.body, "TARGET");
     assert_eq!(
         normal.body["messages"][2],
-        json!({"role": "system", "content": "Conversation summary:\nAutomatic fixture summary."})
+        json!({"role": "system", "content": "<compaction-summary>\nAutomatic fixture summary.\n</compaction-summary>"})
     );
     assert_input(
         normal.body["messages"].as_array().unwrap().last().unwrap(),
@@ -414,7 +414,9 @@ async fn custom_host_compaction_and_subagent_prompts_apply_to_real_requests() {
             .filter(|m| m["role"] == "system")
             .filter_map(|m| m["content"].as_str())
             .collect();
-        if system_texts.contains(&"CUSTOM SUBAGENT PROTOCOL") {
+        if system_texts
+            .contains(&"<subagent_protocol>\nCUSTOM SUBAGENT PROTOCOL\n</subagent_protocol>")
+        {
             saw_custom_subagent = true;
             req.finish(answer("child finished"));
         } else {
@@ -423,5 +425,314 @@ async fn custom_host_compaction_and_subagent_prompts_apply_to_real_requests() {
     }
     assert!(saw_custom_subagent);
     fixture.next().await.finish(answer("parent received child"));
+    stop(&host).await;
+}
+
+#[tokio::test]
+async fn pinned_session_prefix_survives_reload_and_refreshes_on_manual_and_automatic_compaction() {
+    let mut fixture = Fixture::start().await;
+    let builder = HostResourceBuilder::builtins().unwrap();
+    let mut cfg = config(&fixture.endpoint);
+    cfg.models[0].context_window = 4096;
+    cfg.prompts.host = "FRAMEWORK A".into();
+    let host = Host::memory_configured(prepared(&builder, cfg.clone()).await).unwrap();
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+    let host_id = host.info(&caller).unwrap().host_id;
+
+    // Create one Agent with ROLE A + AGENT A and three existing Sessions:
+    // 1. `manual_sess`: manual compaction refresh
+    // 2. `auto_sess`: mid-turn automatic compaction refresh
+    // 3. `override_sess`: explicit `session.update` overrides `instructions`
+    let mut agent_req = base::request(vec![], None);
+    agent_req.config.role.instructions = "ROLE A".into();
+    agent_req.config.instructions = "AGENT A".into();
+    agent_req.config.session_defaults.execution.compaction = CompactionSettings {
+        enabled: false,
+        trigger_percent: 50,
+        target_percent: 20,
+    };
+    let updated_role = Role {
+        instructions: "ROLE B".into(),
+        ..agent_req.config.role.clone()
+    };
+    let created = host.create_agent_async(&caller, agent_req).await.unwrap();
+    let agent_id = created.agent_id.unwrap();
+    let agent_ref = AgentRef {
+        host_id,
+        agent_id: agent_id.clone(),
+    };
+    let manual_sess = SessionRef {
+        agent_id: agent_id.clone(),
+        session_id: created.session_id.unwrap(),
+    };
+    let auto_create = host
+        .create_session_async(
+            &caller,
+            SessionCreate {
+                operation_id: OperationId::new().unwrap(),
+                target: agent_ref.clone(),
+                mode: None,
+                overrides: Some(SessionOverrides(SessionConfigPatch {
+                    execution: Some(ExecutionSettings {
+                        compaction: CompactionSettings {
+                            enabled: true,
+                            trigger_percent: 50,
+                            target_percent: 20,
+                        },
+                        ..ExecutionSettings::default()
+                    }),
+                    ..SessionConfigPatch::default()
+                })),
+                initial_message: None,
+            },
+        )
+        .await
+        .unwrap();
+    let auto_sess = SessionRef {
+        agent_id: agent_id.clone(),
+        session_id: auto_create.session_id.unwrap(),
+    };
+    let override_create = host
+        .create_session_async(
+            &caller,
+            SessionCreate {
+                operation_id: OperationId::new().unwrap(),
+                target: agent_ref.clone(),
+                mode: None,
+                overrides: None,
+                initial_message: None,
+            },
+        )
+        .await
+        .unwrap();
+    let override_sess = SessionRef {
+        agent_id: agent_id.clone(),
+        session_id: override_create.session_id.unwrap(),
+    };
+    host.session_update(
+        &caller,
+        &override_sess,
+        SessionUpdateRequest {
+            operation_id: OperationId::new().unwrap(),
+            expected_config_revision: 0,
+            changes: SessionUpdateChanges {
+                title: NullablePatch::Unchanged,
+                config: SessionConfigPatch {
+                    instructions: Some("CUSTOM SESSION".into()),
+                    ..SessionConfigPatch::default()
+                },
+            },
+        },
+    )
+    .await
+    .unwrap();
+
+    // Warm up all three existing Sessions under FRAMEWORK A / ROLE A / AGENT A.
+    for (sess, prompt_text, reply_text) in [
+        (
+            &manual_sess,
+            "manual warmup ".repeat(80),
+            "manual reply ".repeat(150),
+        ),
+        (
+            &auto_sess,
+            "auto warmup ".repeat(260),
+            "auto reply ".repeat(420),
+        ),
+        (&override_sess, "short hi".to_owned(), "short ok".to_owned()),
+    ] {
+        send(
+            &host,
+            &caller,
+            sess,
+            MessageMode::FollowUp,
+            &prompt_text,
+            None,
+        );
+        let req = fixture.next().await;
+        let text = req.body.to_string();
+        assert!(text.contains("<host_instructions>\\nFRAMEWORK A\\n</host_instructions>"));
+        assert!(text.contains("<role_instructions>\\nROLE A\\n</role_instructions>"));
+        if sess == &override_sess {
+            assert!(text.contains("<agent_instructions>\\nCUSTOM SESSION\\n</agent_instructions>"));
+        } else {
+            assert!(text.contains("<agent_instructions>\\nAGENT A\\n</agent_instructions>"));
+        }
+        req.finish(answer(&reply_text));
+        settled(&host, &caller, sess, 1).await;
+    }
+
+    // Update Host prompt (`FRAMEWORK B`) via `host.reload` and update Agent (`ROLE B`, `AGENT B`).
+    let mut cfg_b = cfg;
+    cfg_b.prompts.host = "FRAMEWORK B".into();
+    assert_eq!(
+        host.reload_configuration(&caller, 0, prepared(&builder, cfg_b).await)
+            .await
+            .unwrap(),
+        HostReloadResult::Applied {
+            config_revision: 1,
+            agents: Vec::new(),
+        }
+    );
+    host.update_agent_async(
+        &caller,
+        &agent_ref,
+        0,
+        &AgentConfigPatch {
+            role: Some(updated_role),
+            instructions: Some("AGENT B".into()),
+            ..AgentConfigPatch::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    // Brand-new Session immediately sees FRAMEWORK B / ROLE B / AGENT B.
+    let fresh_create = host
+        .create_session_async(
+            &caller,
+            SessionCreate {
+                operation_id: OperationId::new().unwrap(),
+                target: agent_ref.clone(),
+                mode: None,
+                overrides: None,
+                initial_message: None,
+            },
+        )
+        .await
+        .unwrap();
+    let fresh_sess = SessionRef {
+        agent_id: agent_id.clone(),
+        session_id: fresh_create.session_id.unwrap(),
+    };
+    send(
+        &host,
+        &caller,
+        &fresh_sess,
+        MessageMode::FollowUp,
+        "fresh turn",
+        None,
+    );
+    let fresh_req = fixture.next().await;
+    let fresh_text = fresh_req.body.to_string();
+    assert!(fresh_text.contains("<host_instructions>\\nFRAMEWORK B\\n</host_instructions>"));
+    assert!(fresh_text.contains("<role_instructions>\\nROLE B\\n</role_instructions>"));
+    assert!(fresh_text.contains("<agent_instructions>\\nAGENT B\\n</agent_instructions>"));
+    fresh_req.finish(answer("fresh ok"));
+    settled(&host, &caller, &fresh_sess, 1).await;
+
+    // 1. Existing `manual_sess` stays pinned to FRAMEWORK A / ROLE A / AGENT A before compaction.
+    send(
+        &host,
+        &caller,
+        &manual_sess,
+        MessageMode::FollowUp,
+        &"still pinned ".repeat(80),
+        None,
+    );
+    let pinned_req = fixture.next().await;
+    let pinned_text = pinned_req.body.to_string();
+    assert!(pinned_text.contains("<host_instructions>\\nFRAMEWORK A\\n</host_instructions>"));
+    assert!(pinned_text.contains("<role_instructions>\\nROLE A\\n</role_instructions>"));
+    assert!(pinned_text.contains("<agent_instructions>\\nAGENT A\\n</agent_instructions>"));
+    pinned_req.finish(answer(&"pinned reply ".repeat(140)));
+    settled(&host, &caller, &manual_sess, 2).await;
+
+    // Manual `/compact` on `manual_sess` -> next Turn refreshes to FRAMEWORK B / ROLE B / AGENT B.
+    host.session_compact(
+        &caller,
+        &manual_sess,
+        CompactRequest {
+            operation_id: OperationId::new().unwrap(),
+        },
+    )
+    .unwrap();
+    fixture.next().await.finish(answer("Manual summary."));
+    compacted(&host, &caller, &manual_sess).await;
+    send(
+        &host,
+        &caller,
+        &manual_sess,
+        MessageMode::FollowUp,
+        "after manual compact",
+        None,
+    );
+    let refreshed_req = fixture.next().await;
+    let refreshed_text = refreshed_req.body.to_string();
+    assert!(refreshed_text.contains("<host_instructions>\\nFRAMEWORK B\\n</host_instructions>"));
+    assert!(refreshed_text.contains("<role_instructions>\\nROLE B\\n</role_instructions>"));
+    assert!(refreshed_text.contains("<agent_instructions>\\nAGENT B\\n</agent_instructions>"));
+    refreshed_req.finish(answer("manual refreshed ok"));
+    settled(&host, &caller, &manual_sess, 3).await;
+
+    // 2. Existing `auto_sess` hits mid-turn automatic compaction -> the very next
+    //    model request inside the SAME Turn immediately switches to FRAMEWORK B / ROLE B / AGENT B.
+    send(
+        &host,
+        &caller,
+        &auto_sess,
+        MessageMode::FollowUp,
+        &"auto follow-up context ".repeat(260),
+        None,
+    );
+    let utility = fixture.next().await;
+    assert!(
+        utility.body.to_string().contains("Summarize")
+            || utility.body["messages"][0]["role"] == "system"
+    );
+    utility.finish(answer("Auto summary."));
+    let auto_refreshed_req = fixture.next().await;
+    let auto_text = auto_refreshed_req.body.to_string();
+    assert!(auto_text.contains("<compaction-summary>\\nAuto summary.\\n</compaction-summary>"));
+    assert!(auto_text.contains("<host_instructions>\\nFRAMEWORK B\\n</host_instructions>"));
+    assert!(auto_text.contains("<role_instructions>\\nROLE B\\n</role_instructions>"));
+    assert!(auto_text.contains("<agent_instructions>\\nAGENT B\\n</agent_instructions>"));
+    auto_refreshed_req.finish(answer("auto refreshed ok"));
+    settled(&host, &caller, &auto_sess, 2).await;
+    compacted(&host, &caller, &auto_sess).await;
+
+    // 3. `override_sess` preserves its explicit `CUSTOM SESSION` instructions after
+    //    manual `/compact` (Unchanged on short history) while still refreshing
+    //    `FRAMEWORK B` and `ROLE B`.
+    host.session_compact(
+        &caller,
+        &override_sess,
+        CompactRequest {
+            operation_id: OperationId::new().unwrap(),
+        },
+    )
+    .unwrap();
+    loop {
+        let state = host.session_state(&caller, &override_sess).unwrap();
+        if matches!(
+            state.data.compaction.as_ref().map(|c| &c.state),
+            Some(CompactionState::Finished {
+                result: CompactionOutcome::Unchanged
+            })
+        ) {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    send(
+        &host,
+        &caller,
+        &override_sess,
+        MessageMode::FollowUp,
+        "after override compact",
+        None,
+    );
+    let override_req = fixture.next().await;
+    let override_text = override_req.body.to_string();
+    assert!(override_text.contains("<host_instructions>\\nFRAMEWORK B\\n</host_instructions>"));
+    assert!(override_text.contains("<role_instructions>\\nROLE B\\n</role_instructions>"));
+    assert!(
+        override_text.contains("<agent_instructions>\\nCUSTOM SESSION\\n</agent_instructions>")
+    );
+    assert!(!override_text.contains("AGENT B"));
+    override_req.finish(answer("override ok"));
+    settled(&host, &caller, &override_sess, 2).await;
+
     stop(&host).await;
 }

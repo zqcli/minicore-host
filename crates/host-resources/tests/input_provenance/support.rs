@@ -26,6 +26,15 @@ impl Captured {
     pub(super) fn role(&self) -> &str {
         self.body["messages"][1]["content"].as_str().unwrap()
     }
+    pub(super) fn is_role(&self, role: &str) -> bool {
+        self.role() == format!("<role_instructions>\n{role}\n</role_instructions>")
+    }
+    pub(super) fn is_role_agent(&self, role: &str, agent: &str) -> bool {
+        self.role()
+            == format!(
+                "<role_instructions>\n{role}\n</role_instructions>\n\n<agent_instructions>\n{agent}\n</agent_instructions>"
+            )
+    }
 }
 pub(super) struct Fixture {
     pub(super) endpoint: String,
@@ -245,24 +254,39 @@ pub(super) fn assert_input(
 }
 pub(super) fn assert_fixed(body: &Value, role: &str) {
     let messages = body["messages"].as_array().unwrap();
-    assert_eq!(
-        messages[0],
-        json!({"role": "system", "content": "FRAMEWORK"})
+    assert_eq!(messages[0]["role"], "system");
+    let host_msg = messages[0]["content"].as_str().unwrap();
+    assert!(
+        host_msg.starts_with("<host_instructions>\nFRAMEWORK\n")
+            && host_msg.ends_with("\n</host_instructions>"),
+        "unexpected host instructions message: {host_msg}"
     );
-    assert_eq!(messages[1], json!({"role": "system", "content": role}));
-    for content in ["FRAMEWORK", role] {
-        assert_eq!(
-            messages.iter().filter(|m| m["content"] == content).count(),
-            1
-        );
-    }
+    let expected_role = format!("<role_instructions>\n{role}\n</role_instructions>");
+    assert_eq!(
+        messages[1],
+        json!({"role": "system", "content": expected_role})
+    );
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|m| {
+                m["content"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("<host_instructions>\nFRAMEWORK\n"))
+            })
+            .count(),
+        1
+    );
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|m| m["content"] == expected_role)
+            .count(),
+        1
+    );
 }
 pub(super) fn utility_data(body: &Value) -> Value {
-    assert!(
-        !body
-            .to_string()
-            .contains("Current session context (data for explicit agent targets")
-    );
+    assert!(!body.to_string().contains("<session_context>"));
     assert!(
         body["messages"][0]["content"]
             .as_str()

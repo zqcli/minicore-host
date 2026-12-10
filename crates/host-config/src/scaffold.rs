@@ -2,7 +2,7 @@
 use crate::{
     DEFAULT_MAX_ACTIVE_TEAM_MEMBERS, LogOutput, LogSettings, ProviderApi, RemoteSettings,
     default_coding_role_prompt, default_compaction_continuation_prompt, default_compaction_prompt,
-    default_subagent_prompt,
+    default_host_prompt, default_subagent_prompt,
     directory::{
         AgentFile, AgentSessionDefaultsFile, HostFile, HostPromptsFile, RoleFile, file_error,
     },
@@ -124,7 +124,10 @@ pub fn create_config_directory(
     let mut created = Vec::new();
     for (path, text) in [
         (root.join("host.json"), json(&host)?),
-        (root.join("prompts/host.md"), String::new()),
+        (
+            root.join("prompts/host.md"),
+            format!("{}\n", default_host_prompt()),
+        ),
         (
             root.join("prompts/subagent.md"),
             format!("{}\n", default_subagent_prompt()),

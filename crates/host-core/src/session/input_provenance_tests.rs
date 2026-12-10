@@ -185,12 +185,14 @@ async fn task055_validated_load_and_summary_slices_keep_native_positions_not_row
         assert_eq!(messages.len(), 5);
         assert_eq!(
             messages[1],
-            ModelMessage::system("Conversation summary:\ncommitted summary").unwrap()
+            ModelMessage::system("<compaction-summary>\ncommitted summary\n</compaction-summary>")
+                .unwrap()
         );
         known(&messages[2], &peer);
         assert_eq!(
             messages[3],
-            ModelMessage::system("Conversation summary:\nliteral summary").unwrap()
+            ModelMessage::system("<compaction-summary>\nliteral summary\n</compaction-summary>")
+                .unwrap()
         );
         known(&messages[4], &final_input);
     }
@@ -326,7 +328,10 @@ fn task055_unbound_or_misprojected_input_is_rejected_without_guessing() {
         assert!(matches!(
             metadata.project(
                 HistoryView::new(std::slice::from_ref(&item), &[]),
-                PreparedPrompt { messages }
+                PreparedPrompt {
+                    messages,
+                    history_indices: None,
+                }
             ),
             Err(PromptError::InvalidHistory)
         ));

@@ -569,6 +569,9 @@ impl io::Write for ByteCounter {
 pub(crate) fn summary_message(summary: &SummaryHistory) -> Result<ModelMessage, CompactionError> {
     // Keep Runtime's standard SummaryHistory projection so a later reload
     // produces the same message as this candidate's normal model request.
-    ModelMessage::system(format!("Conversation summary:\n{}", summary.content))
-        .map_err(|_| CompactionError::InvalidResponse)
+    ModelMessage::system(format!(
+        "<compaction-summary>\n{}\n</compaction-summary>",
+        summary.content
+    ))
+    .map_err(|_| CompactionError::InvalidResponse)
 }

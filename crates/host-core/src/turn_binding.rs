@@ -184,6 +184,16 @@ impl TurnCapability {
             .iter()
             .any(|item| &item.model == model && item.supports_web_search))
     }
+    pub fn available_models(&self) -> Result<Vec<String>, Fault> {
+        let mut models: Vec<String> = self
+            .host()?
+            .model_list(&self.caller()?)?
+            .into_iter()
+            .map(|item| item.model.as_str().to_owned())
+            .collect();
+        models.sort();
+        Ok(models)
+    }
     pub fn agent_summary(&self, target: &AgentRef) -> Result<crate::AgentSummary, Fault> {
         self.host()?.agent_summary(&self.caller()?, target)
     }
