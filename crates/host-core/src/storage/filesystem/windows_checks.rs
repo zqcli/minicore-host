@@ -118,7 +118,7 @@ pub(super) fn check_ntfs(path: &Path, file: &File) -> Result<(), StorageError> {
     Ok(())
 }
 
-pub(super) fn win_error(error: winsafe::co::ERROR) -> std::io::Error {
+fn win_error(error: winsafe::co::ERROR) -> std::io::Error {
     std::io::Error::from_raw_os_error(error.raw() as i32)
 }
 

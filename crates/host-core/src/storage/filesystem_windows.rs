@@ -6,7 +6,7 @@
 
 use crate::storage::{StorageError, error::io_error, file_handle::FileHandle};
 pub(crate) use checks::identity;
-use checks::{check_directory, check_directory_kind, check_file, check_ntfs, component, win_error};
+use checks::{check_directory, check_directory_kind, check_file, check_ntfs, component};
 use metadata::MetadataGates;
 use std::{
     fs::{self, File, OpenOptions},
@@ -47,7 +47,13 @@ impl Directory {
             winsafe::co::KF::DEFAULT,
             None,
         )
-        .map_err(|e| io_error("locate current user profile", path, win_error(e)))?;
+        .map_err(|e| {
+            io_error(
+                "locate current user profile",
+                path,
+                std::io::Error::other(e.to_string()),
+            )
+        })?;
         let profile_path = fs::canonicalize(profile_path)
             .map_err(|e| io_error("resolve current user profile", path, e))?;
         // If the existing Profile itself is the requested root, its initial
@@ -257,7 +263,7 @@ impl Directory {
                 .map_err(|e| io_error("write object temporary file", &temp_path, e))?;
             file.sync_all()
                 .map_err(|e| io_error("sync object temporary file", &temp_path, e))?;
-            let gate = self.metadata.get(&target_path)?;
+            let gate = self.metadata.get(target_path.clone())?;
             let _publication = gate.write()?;
             self.verify_attached()?;
             if self.contains(name)? {
