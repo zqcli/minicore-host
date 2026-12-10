@@ -1,7 +1,7 @@
 # Error Codes & Diagnostic Taxonomy
 
 > - **Purpose**: Authoritative registry of all MiniCore `FaultKind` error codes (`1xxx–4xxx`), `FaultDetails` schemas, client `CallError` mappings, internal-to-public error boundaries, and `diagnostic_id` log correlation.
-> - **Baseline**: `0.15.10` · **Updated**: `2026-12-06`
+> - **Baseline**: `0.17.0` · **Updated**: `2026-12-10`
 > - **Update when**: Adding or modifying any `FaultKind`, `FaultClass`, `FaultDetails` schema, `allows_retry_after_ms` flag, or `CallError` mapping in [`crates/host-protocol/src/fault.rs`](../crates/host-protocol/src/fault.rs). Keep normative error-handling semantics in [SPEC.md](../SPEC.md#11-异常与错误处理).
 
 ## Table of Contents
@@ -22,13 +22,13 @@
 
 MiniCore separates **external raw failures**, **internal execution errors**, **public protocol faults**, and **client presentation**:
 
-1. **External raw sources** (`crates/host-provider`, `crates/host-local-tools`, OS/Git):
+1. **External raw sources** (`crates/host-provider`, `crates/host-core` `local_tools`, OS/Git):
    - Provider HTTP/SSE/WebSocket errors are credential-redacted and parsed to pass through actual upstream messages and structured metadata (`http_status`, `provider_type`, `provider_code`, `request_id`, `retry_after`).
    - Ordinary tool business failures (missing file, non-zero exit code, signal-killed/timed-out command, fixable arguments) return structured `ToolResultOutcome::Failed` to the model rather than failing the Turn.
 2. **Internal execution primitives** (`crates/host-runtime`):
    - `ModelError` (`ModelErrorKind`, `DeliveryState`, `RetryHint`, `DiagnosticSummary`, `ModelUpstreamDetails`) governs `ModelDriver`'s single bounded retry boundary.
    - `ToolError` (`Cancelled`, `Failed(Option<Box<str>>)`, `TimedOut`, `Panicked`, `InvalidInvocation(Option<Box<str>>)`, `Internal(Option<Box<str>>)` — bounded to 256 sanitized UTF-8 bytes) separates cancellation/business failures from tool infrastructure faults (`Internal`/`Panicked`).
-3. **Public protocol & log boundary** (`crates/host-protocol`, `crates/host-core`, `crates/host-transport`, `crates/host-diagnostics`):
+3. **Public protocol & log boundary** (`crates/host-protocol`, `crates/host-runtime` `diagnostics`, `crates/host-core`, `crates/host`):
    - Owners fold internal errors into registered `Fault` values (`type`, `code`, `message`, optional `diagnostic_id`, typed `details`, optional `retry_after_ms`).
    - Primary Turn, Compaction, Session preparation, History write, Tool cleanup, and Host shutdown faults attach a short `diagnostic_id` (`d_` + 8 canonical symbols via `Fault::ensure_diagnostic_id()`, preserving any origin ID) so UI `/error` views and `host.log` records correlate 1-to-1.
    - **`host.log` privacy contract**: diagnostic logs record scalar metadata only (`fault_type`, `fault_code`, `diagnostic_id`, `upstream_status`, `upstream_request_id`, `provider_type`, `provider_code`, `retry_after_ms`) — never prompts, outputs, credentials, or raw error text.
@@ -42,7 +42,7 @@ MiniCore separates **external raw failures**, **internal execution errors**, **p
 - **Single source of truth**: Every registered leaf code is defined once in the `fault_registry!` macro in [`crates/host-protocol/src/fault.rs`](../crates/host-protocol/src/fault.rs). Never hand-type numeric codes or type strings at call sites.
 - **Immutability**: Once a numeric code is published, never reassign it to a different meaning.
 - **Minimal orthogonal taxonomy**: Only add a new leaf code when callers or frontends genuinely need a distinct programmatic branch or domain diagnostic. Do **not** add vendor-specific model codes — use the existing `42xx` leaves plus raw upstream passthrough in `Fault.message` and `UpstreamDetails`.
-- **Mandatory doc sync**: Whenever `fault_registry!` changes, update the tables below in the same change. Automated test `error_codes_doc_matches_fault_registry` in [`crates/host-protocol/tests/unknown_faults.rs`](../crates/host-protocol/tests/unknown_faults.rs) enforces that every registered `FaultKind` code and `type_name` is documented here.
+- **Mandatory doc sync**: Whenever `fault_registry!` changes, update the tables below in the same change. Automated test `error_codes_doc_matches_fault_registry` in [`crates/host-protocol/tests/suite/unknown_faults.rs`](../crates/host-protocol/tests/suite/unknown_faults.rs) enforces that every registered `FaultKind` code and `type_name` is documented here.
 
 ---
 
@@ -50,12 +50,12 @@ MiniCore separates **external raw failures**, **internal execution errors**, **p
 
 | Range | Prefix | Count | Ownership & scope |
 | --- | --- | --- | --- |
-| `1000–1999` | `HOST_` | 27 | Host service, access control, shared storage, catalogs, config, Host workspace queries, client transport (`1801–1803`), and Host unexpected internals (`1999`) |
-| `2000–2999` | `AGENT_` | 9 | Agent configuration, lifecycle, lookup, deletion, and Agent unexpected internals (`2999`) |
+| `1000–1999` | `HOST_` | 21 | Host service, access control, shared storage, catalogs, config, Host workspace queries, and Host unexpected internals (`1999`) |
+| `2000–2999` | `AGENT_` | 8 | Agent configuration, lifecycle, lookup, deletion, and Agent unexpected internals (`2999`) |
 | `3000–3999` | `SESSION_` | 36 | Session lifecycle, busy state, input/queue, history read/write, config/resources, outputs/cursors, interactions, compaction, Session workspace/diff, deletion, and Session unexpected internals (`3999`) |
 | `4000–4999` | `TURN_` | 10 | Turn execution, model upstream & local/stream failures (`4201–4299`), and Turn unexpected internals (`4999`) |
 
-Total registered leaves: **82**.
+Total registered leaves: **75**.
 
 ---
 
@@ -68,12 +68,9 @@ Total registered leaves: **82**.
 | `1003` | `HOST_OWNERSHIP_MISMATCH` | None | No | Target reference does not belong to this Host instance or incarnation |
 | `1101` | `HOST_STORAGE_UNAVAILABLE` | None | No | Shared Host storage root or durable metadata backend is unavailable, locked, or failed I/O |
 | `1201` | `HOST_AGENT_NOT_FOUND` | None | No | Referenced `AgentId` does not exist on this Host |
-| `1202` | `HOST_RECEIPT_NOT_FOUND` | None | No | Queried `OperationId` control receipt was not found |
-| `1203` | `HOST_RECEIPT_AMBIGUOUS` | None | No | Receipt query matched multiple distinct operations and requires disambiguation |
 | `1301` | `HOST_LIFECYCLE_UNAVAILABLE` | None | No | Host is starting, draining, stopping, or stopped and cannot accept this operation |
 | `1401` | `HOST_METHOD_UNAVAILABLE` | None | No | Requested RPC method is disabled or unavailable on this Host/transport |
 | `1501` | `HOST_OBSERVATION_INVALID` | None | No | Observation subscription parameters or scope are invalid |
-| `1502` | `HOST_SUBSCRIPTION_NOT_FOUND` | None | No | Referenced `SubscriptionId` does not exist or has already closed |
 | `1503` | `HOST_OBSERVATION_RESYNC_REQUIRED` | None | No | Live event stream lagged or reset; client must re-read authoritative snapshots |
 | `1601` | `HOST_CONFIG_INVALID` | None | No | Host configuration (`host.json`, reload candidate, network selection, or directory schema) failed validation |
 | `1602` | `HOST_CONFIG_CONFLICT` | None | No | Host configuration reload or update conflicts with active state or requires a process restart |
@@ -86,9 +83,6 @@ Total registered leaves: **82**.
 | `1707` | `HOST_WORKSPACE_CURSOR_INVALID` | None | No | Host workspace pagination cursor is malformed or invalid |
 | `1708` | `HOST_WORKSPACE_IO_FAILED` | None | No | OS filesystem I/O failed while listing or creating a Host workspace directory |
 | `1709` | `HOST_WORKSPACE_UNSUPPORTED` | None | No | Host workspace query is unsupported in the current Host configuration or platform |
-| `1801` | `HOST_CLIENT_WAIT_TIMEOUT` | None | No | Client-side `CallError::WaitTimeout`: caller wait deadline expired without server confirmation (does not prove non-execution) |
-| `1802` | `HOST_CLIENT_CONNECTION_FAILED` | None | No | Client-side `CallError::Connection`: transport connection failed or disconnected before receiving a reply |
-| `1803` | `HOST_CLIENT_PROTOCOL_FAILED` | None | No | Client-side `CallError::Protocol` or `CallError::RpcProtocol`: local framing/schema mismatch or peer JSON-RPC protocol error (actual `rpc_code` preserved separately) |
 | `1999` | `HOST_INTERNAL_UNEXPECTED` | None | No | Unexpected internal Host failure, invariant violation, or task panic |
 
 ---
@@ -102,7 +96,6 @@ Total registered leaves: **82**.
 | `2201` | `AGENT_LIFECYCLE_UNAVAILABLE` | None | No | Agent is stopped, stopping, or disabled and cannot perform the requested action |
 | `2202` | `AGENT_SESSION_NOT_FOUND` | None | No | Referenced `SessionId` does not exist under this Agent |
 | `2203` | `AGENT_DEFAULT_SESSION_UNAVAILABLE` | None | No | Agent has no available default Session for the requested operation |
-| `2204` | `AGENT_OWNERSHIP_MISMATCH` | None | No | Session or resource reference does not belong to this Agent |
 | `2301` | `AGENT_DELETE_INVALID` | None | No | Agent cannot be deleted in its current state (e.g. active work or invalid delete precondition) |
 | `2302` | `AGENT_DELETE_FAILED` | None | No | Agent deletion failed during cleanup or storage removal |
 | `2999` | `AGENT_INTERNAL_UNEXPECTED` | None | No | Unexpected internal Agent failure, invariant violation, or task panic |
@@ -130,7 +123,7 @@ Total registered leaves: **82**.
 | `3502` | `SESSION_OUTPUT_RANGE_INVALID` | None | No | Requested byte/line range for tool output or history window is invalid |
 | `3503` | `SESSION_HISTORY_CURSOR_INVALID` | None | No | Paged history or tree query cursor is invalid or out of range |
 | `3504` | `SESSION_TOOLCALL_NOT_FOUND` | None | No | Referenced `ToolCallId` does not exist in this Session |
-| `3601` | `SESSION_INTERACTION_NOT_PENDING` | None | No | Approval or tool-input interaction is no longer pending (already settled or cancelled) |
+| `3601` | `SESSION_INTERACTION_NOT_PENDING` | None | No | Approval interaction is no longer pending (already settled or cancelled) |
 | `3602` | `SESSION_INTERACTION_ANSWER_INVALID` | None | No | Submitted interaction answer does not match the pending request schema or allowed options |
 | `3701` | `SESSION_COMPACTION_NOT_FOUND` | None | No | Referenced compaction operation does not exist or has no active compaction to cancel |
 | `3702` | `SESSION_COMPACTION_FAILED` | `Upstream` | No | Context compaction failed (utility model error, timeout, or commit failure); original context remains intact |

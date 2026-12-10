@@ -1,9 +1,17 @@
-//! Concrete consumed wire fields. Unknown extensions are skipped by serde;
-//! duplicate recognized fields and mistyped consumed data remain errors.
+//! Concrete consumed Responses wire fields. Unknown output item types and
+//! extension fields are tolerated open-world; consumed items keep typed checks.
 
 use minicore_host_runtime::model::Usage;
 use serde::{Deserialize, Serialize, de::IgnoredAny};
 use serde_json::Value;
+
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
 
 #[derive(Deserialize)]
 pub(super) struct Event {
@@ -19,7 +27,7 @@ pub(super) struct Event {
     pub summary_index: Option<usize>,
     pub annotation_index: Option<usize>,
     pub annotation: Option<Annotation>,
-    pub item: Option<Item>,
+    pub item: Option<OutputItem>,
     pub part: Option<Content>,
     pub delta: Option<String>,
     pub text: Option<String>,
@@ -30,78 +38,16 @@ pub(super) struct Event {
     pub message: Option<String>,
     pub request_id: Option<String>,
     #[serde(rename = "param")]
-    pub _param: Option<String>,
-}
-
-#[derive(Deserialize)]
-pub(super) struct ErrorEnvelope {
-    #[serde(rename = "type")]
-    pub kind: Option<String>,
-    pub error: Option<Value>,
-    pub code: Option<Value>,
-    #[serde(rename = "response")]
-    pub _response: Option<IgnoredAny>,
-    #[serde(rename = "response_id")]
-    pub _response_id: Option<IgnoredAny>,
-    #[serde(rename = "sequence_number")]
-    pub _sequence_number: Option<IgnoredAny>,
-    #[serde(rename = "output_index")]
-    pub _output_index: Option<IgnoredAny>,
-    #[serde(rename = "item_id")]
-    pub _item_id: Option<IgnoredAny>,
-    #[serde(rename = "content_index")]
-    pub _content_index: Option<IgnoredAny>,
-    #[serde(rename = "summary_index")]
-    pub _summary_index: Option<IgnoredAny>,
-    #[serde(rename = "annotation_index")]
-    pub _annotation_index: Option<IgnoredAny>,
-    #[serde(rename = "annotation")]
-    pub _annotation: Option<IgnoredAny>,
-    #[serde(rename = "item")]
-    pub _item: Option<IgnoredAny>,
-    #[serde(rename = "part")]
-    pub _part: Option<IgnoredAny>,
-    #[serde(rename = "delta")]
-    pub _delta: Option<IgnoredAny>,
-    #[serde(rename = "text")]
-    pub _text: Option<IgnoredAny>,
-    #[serde(rename = "refusal")]
-    pub _refusal: Option<IgnoredAny>,
-    #[serde(rename = "arguments")]
-    pub _arguments: Option<IgnoredAny>,
-    // Only string values are extracted as messages by the error adapter.
-    pub message: Option<Value>,
-    pub request_id: Option<Value>,
-    #[serde(rename = "param")]
     pub _param: Option<IgnoredAny>,
-}
-
-#[derive(Deserialize)]
-pub(super) struct FailedEnvelope {
-    pub response: Option<ErrorResponse>,
-}
-
-#[derive(Deserialize)]
-pub(super) struct ErrorResponse {
-    pub error: Option<Value>,
-    #[serde(rename = "id")]
-    pub _id: Option<IgnoredAny>,
-    #[serde(rename = "status")]
-    pub _status: Option<IgnoredAny>,
-    // Keep only whether actual output exists, even when an unsupported normal
-    // item forced the error-envelope path. Such evidence forbids a retry.
-    pub output: Option<Vec<IgnoredAny>>,
-    #[serde(rename = "usage")]
-    pub _usage: Option<IgnoredAny>,
-    #[serde(rename = "incomplete_details")]
-    pub _incomplete_details: Option<IgnoredAny>,
 }
 
 #[derive(Deserialize)]
 pub(super) struct Response {
     pub id: String,
+    #[serde(default)]
     pub status: String,
-    pub output: Vec<Item>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub output: Vec<OutputItem>,
     pub usage: Option<ProviderUsage>,
     pub error: Option<Value>,
     pub incomplete_details: Option<IncompleteDetails>,
@@ -110,6 +56,39 @@ pub(super) struct Response {
 #[derive(Clone, Deserialize, Serialize)]
 pub(super) struct IncompleteDetails {
     pub reason: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum OutputItem {
+    Known(Box<Item>),
+    Ignored { id: Option<String> },
+}
+
+impl<'de> Deserialize<'de> for OutputItem {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        let Some(object) = value.as_object() else {
+            return Err(serde::de::Error::custom(
+                "output item must be a JSON object",
+            ));
+        };
+        let Some(kind) = object.get("type").and_then(Value::as_str) else {
+            return Err(serde::de::Error::custom("output item missing string type"));
+        };
+        match kind {
+            "message" | "reasoning" | "function_call" | "web_search_call" => {
+                serde_json::from_value::<Item>(value)
+                    .map(|item| Self::Known(Box::new(item)))
+                    .map_err(serde::de::Error::custom)
+            }
+            _ => Ok(Self::Ignored {
+                id: object.get("id").and_then(Value::as_str).map(str::to_owned),
+            }),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -159,27 +138,6 @@ pub(super) enum SearchAction {
         #[serde(skip_serializing_if = "Option::is_none")]
         url: Option<String>,
     },
-}
-
-impl SearchAction {
-    // The terminal response can include source details omitted from item.done.
-    fn agrees_with(&self, complete: &Self) -> bool {
-        match (self, complete) {
-            (
-                Self::Search {
-                    queries,
-                    query,
-                    sources: None,
-                },
-                Self::Search {
-                    queries: final_queries,
-                    query: final_query,
-                    ..
-                },
-            ) => queries == final_queries && query == final_query,
-            _ => self == complete,
-        }
-    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -276,17 +234,7 @@ pub(super) fn valid_id(value: &str) -> bool {
 }
 
 pub(super) fn validate_web_search_structure(item: &Item) -> Result<(), ()> {
-    if item.kind != "web_search_call"
-        || !valid_id(&item.id)
-        || item.role.is_some()
-        || item.phase.is_some()
-        || item.content.is_some()
-        || item.summary.is_some()
-        || item.encrypted_content.is_some()
-        || item.call_id.is_some()
-        || item.name.is_some()
-        || item.arguments.is_some()
-    {
+    if item.kind != "web_search_call" || !valid_id(&item.id) {
         return Err(());
     }
     Ok(())
@@ -302,24 +250,10 @@ pub(super) fn validate_web_search(item: &Item) -> Result<(), ()> {
     validate_web_search_structure(item)
 }
 
-// Callers have already checked that both snapshots have the same item ID and
-// represent a structurally valid closed hosted search.
-pub(super) fn web_search_agrees(previous: &Item, complete: &Item) -> bool {
-    previous.status == complete.status
-        && previous.action.as_deref().is_none_or(|action| {
-            complete
-                .action
-                .as_deref()
-                .is_some_and(|complete| action.agrees_with(complete))
-        })
-}
-
 pub(super) fn valid_phase(value: Option<&str>) -> bool {
     matches!(value, None | Some("commentary" | "final_answer"))
 }
 
-// Complete native replay remains strict; stream item closure has its own
-// status policy and may retain structurally valid incomplete reasoning.
 pub(super) fn validate_reasoning(item: &Item) -> Result<(), ()> {
     if item.status.as_deref().is_some_and(|s| s != "completed") {
         return Err(());
@@ -330,12 +264,6 @@ pub(super) fn validate_reasoning(item: &Item) -> Result<(), ()> {
 pub(super) fn validate_reasoning_structure(item: &Item) -> Result<(), ()> {
     if item.kind != "reasoning"
         || !valid_id(&item.id)
-        || item.role.is_some()
-        || item.phase.is_some()
-        || item.call_id.is_some()
-        || item.name.is_some()
-        || item.arguments.is_some()
-        || item.action.is_some()
         || item
             .encrypted_content
             .as_deref()
@@ -354,8 +282,6 @@ pub(super) fn validate_reasoning_structure(item: &Item) -> Result<(), ()> {
                 }
                 part.text()?;
             }
-        } else if kind == "summary_text" {
-            return Err(());
         }
     }
     Ok(())
@@ -390,7 +316,7 @@ pub(super) struct OutputDetails {
 }
 
 impl ProviderUsage {
-    pub fn runtime(&self) -> Result<Usage, ()> {
+    pub fn runtime(&self) -> Usage {
         let cached = self
             .input_tokens_details
             .as_ref()
@@ -404,32 +330,19 @@ impl ProviderUsage {
             .as_ref()
             .and_then(|v| v.reasoning_tokens);
         let input = match (self.input_tokens, cached) {
-            (Some(total), Some(cached)) => Some(
-                total
-                    .checked_sub(cached)
-                    .and_then(|v| v.checked_sub(written.unwrap_or(0)))
-                    .ok_or(())?,
-            ),
+            (Some(total), Some(cached)) => total
+                .checked_sub(cached)
+                .and_then(|v| v.checked_sub(written.unwrap_or(0))),
             _ => None,
         };
-        // Even when another category is unknown, a known subset cannot exceed its total.
-        if let (Some(total), Some(written)) = (self.input_tokens, written) {
-            total.checked_sub(written).ok_or(())?;
-        }
         let output = match (self.output_tokens, reasoning) {
-            (Some(total), Some(reasoning)) => Some(total.checked_sub(reasoning).ok_or(())?),
+            (Some(total), Some(reasoning)) => total.checked_sub(reasoning),
             _ => None,
         };
-        if let (Some(input), Some(output), Some(total)) =
-            (self.input_tokens, self.output_tokens, self.total_tokens)
-            && input.checked_add(output) != Some(total)
-        {
-            return Err(());
-        }
-        Ok(Usage::from_optional(input, output, reasoning)
+        Usage::from_optional(input, output, reasoning)
             .with_cache_read_tokens(cached)
             .with_cache_write_tokens(written)
             .with_provider_total_tokens(self.total_tokens)
-            .with_provider_token_parts(self.input_tokens, self.output_tokens))
+            .with_provider_token_parts(self.input_tokens, self.output_tokens)
     }
 }

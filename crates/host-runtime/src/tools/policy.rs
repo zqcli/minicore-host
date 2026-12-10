@@ -1,12 +1,10 @@
+pub use minicore_host_protocol::{ApprovalDecision, ApprovalRisk};
+
 use crate::value::valid_text;
 use std::fmt;
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Instant;
 
 use thiserror::Error;
-use tokio_util::sync::CancellationToken;
 
 use crate::value::Text;
 
@@ -26,31 +24,10 @@ pub enum ToolPolicyError {
     Internal,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct ToolPolicyRequest<'a> {
     pub invocation: &'a ToolInvocation,
     pub spec: &'a ToolSpec,
-    pub cancellation: CancellationToken,
-    pub deadline: Instant,
-}
-
-impl fmt::Debug for ToolPolicyRequest<'_> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("ToolPolicyRequest")
-            .field("invocation", &self.invocation)
-            .field("spec", &self.spec)
-            .field("cancelled", &self.cancellation.is_cancelled())
-            .field("deadline", &self.deadline)
-            .finish()
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ApprovalRisk {
-    Low,
-    Medium,
-    High,
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -82,12 +59,6 @@ impl fmt::Debug for ApprovalRequest {
             .field("risk", &self.risk)
             .finish()
     }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ApprovalDecision {
-    AllowOnce,
-    Deny,
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -152,15 +123,12 @@ impl fmt::Debug for ToolDecision {
     }
 }
 
-pub type ToolPolicyFuture<'a> =
-    Pin<Box<dyn Future<Output = Result<ToolDecision, ToolPolicyError>> + Send + 'a>>;
-
 pub trait ToolPolicy: Send + Sync + 'static {
-    fn decide<'a>(&'a self, request: ToolPolicyRequest<'a>) -> ToolPolicyFuture<'a>;
+    fn decide(&self, request: ToolPolicyRequest<'_>) -> Result<ToolDecision, ToolPolicyError>;
 }
 
 impl<T: ToolPolicy + ?Sized> ToolPolicy for Arc<T> {
-    fn decide<'a>(&'a self, request: ToolPolicyRequest<'a>) -> ToolPolicyFuture<'a> {
+    fn decide(&self, request: ToolPolicyRequest<'_>) -> Result<ToolDecision, ToolPolicyError> {
         (**self).decide(request)
     }
 }

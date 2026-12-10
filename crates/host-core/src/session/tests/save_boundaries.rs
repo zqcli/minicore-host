@@ -49,7 +49,7 @@ async fn real_files_confirm_response_tool_and_turn_boundaries_before_continuatio
     install_metadata_owner(&fixture);
     fixture.session.pause(&fixture.connection.caller()).unwrap();
     send(&fixture, "run tool");
-    until(&fixture, |state| state.record_work.is_none()).await;
+    until(&fixture, |state| !state.metadata.activity_saving).await;
     let input_checkpoint = fixture.store.load().unwrap().data.last_activity_at;
     fixture
         .session
@@ -61,7 +61,8 @@ async fn real_files_confirm_response_tool_and_turn_boundaries_before_continuatio
     {
         let state = fixture.session.state.lock().unwrap();
         let accepted = state
-            .readable_history
+            .transcript
+            .records
             .as_ref()
             .unwrap()
             .last()
@@ -69,11 +70,18 @@ async fn real_files_confirm_response_tool_and_turn_boundaries_before_continuatio
             .recorded_at;
         assert!(accepted > input_checkpoint);
         assert!(
-            state.record_work.is_some()
-                || state.record_base.as_ref().unwrap().data.last_activity_at >= accepted
+            state.metadata.activity_saving
+                || state
+                    .metadata
+                    .record_base
+                    .as_ref()
+                    .unwrap()
+                    .data
+                    .last_activity_at
+                    >= accepted
         );
     }
-    until(&fixture, |state| state.record_work.is_none()).await;
+    until(&fixture, |state| !state.metadata.activity_saving).await;
     assert_eq!(
         fixture.store.load().unwrap().data.last_activity_at,
         fixture
@@ -84,44 +92,26 @@ async fn real_files_confirm_response_tool_and_turn_boundaries_before_continuatio
     );
     assert_eq!(tool_calls.load(Ordering::SeqCst), 0);
     assert!(records(&fixture).is_empty());
-    let readable = fixture
-        .session
-        .usage_history_delta(0)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(
-        !readable.confirmed,
-        "readable history is not a confirmed usage checkpoint"
-    );
-    assert_eq!(readable.total_len, 2);
+    {
+        let state = fixture.session.state.lock().unwrap();
+        assert_eq!(state.transcript.position, 2);
+        assert_eq!(
+            state.transcript.flushed_position, 0,
+            "readable history is not a confirmed save checkpoint"
+        );
+    }
     // Receipt/query/queue mutation remains available while actual save work is held.
     fixture.session.pause(&fixture.connection.caller()).unwrap();
-    assert!(
-        fixture
-            .session
-            .snapshot(&fixture.connection.caller())
-            .unwrap()
-            .data
-            .saving
-    );
     gates[0].add_permits(1);
     // Explicit pause halts the active Turn right after the response save before
     // running the tool batch; resuming continues through the remaining boundaries.
-    until(&fixture, |state| state.history_work.is_none()).await;
+    until(&fixture, |state| {
+        state.transcript.flushed_position == state.transcript.position
+    })
+    .await;
     assert_eq!(tool_calls.load(Ordering::SeqCst), 0);
     assert_eq!(records(&fixture).len(), 2);
-    let saved = fixture
-        .session
-        .usage_history_delta(0)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(
-        saved.confirmed,
-        "the original response checkpoint is now confirmed"
-    );
-    assert_eq!(saved.total_len, readable.total_len);
+    assert_eq!(fixture.session.state.lock().unwrap().transcript.position, 2);
     fixture
         .session
         .resume(&fixture.connection.caller())
@@ -138,18 +128,18 @@ async fn real_files_confirm_response_tool_and_turn_boundaries_before_continuatio
     assert_eq!(records(&fixture).len(), 4);
     {
         let state = fixture.session.state.lock().unwrap();
-        assert!(state.completed.is_empty());
-        assert_eq!(state.last_outcome, None);
+        assert!(state.runner.completed.is_empty());
+        assert_eq!(state.runner.last_outcome, None);
         assert_eq!(
-            state.active.as_ref().unwrap().info.state,
+            state.runner.active.as_ref().unwrap().info.state,
             TurnState::Finalizing
         );
     }
-    until(&fixture, |state| state.record_work.is_none()).await;
+    until(&fixture, |state| !state.metadata.activity_saving).await;
     assert_eq!(fixture.store.load().unwrap().data.last_outcome, None);
     gates[3].add_permits(1);
     until(&fixture, |state| {
-        state.completed.len() == 1 && state.record_work.is_none()
+        state.runner.completed.len() == 1 && !state.metadata.activity_saving
     })
     .await;
     assert_eq!(
@@ -163,10 +153,9 @@ async fn real_files_confirm_response_tool_and_turn_boundaries_before_continuatio
         vec![0, 1, 2, 3, 4]
     );
     let state = fixture.session.state.lock().unwrap();
-    let result = state.completed.values().next().unwrap();
-    assert_eq!(result.info.persistence, PersistenceState::Persisted);
+    let result = state.runner.completed.values().next().unwrap();
     assert_eq!(result.info.outcome, Some(TurnOutcome::Completed));
-    assert_eq!(state.history.len(), 4);
+    assert_eq!(state.transcript.runtime_items.len(), 4);
 }
 
 #[tokio::test]
@@ -180,7 +169,7 @@ async fn real_partial_is_saved_as_partial_without_fabricated_assistant() {
         |inner| inner,
     );
     send(&fixture, "respond");
-    until(&fixture, |state| state.completed.len() == 1).await;
+    until(&fixture, |state| state.runner.completed.len() == 1).await;
     let saved = records(&fixture);
     assert_eq!(saved.len(), 3);
     assert!(matches!(&saved[0].entry, HistoryEntry::Input { .. }));
@@ -200,10 +189,20 @@ async fn real_partial_is_saved_as_partial_without_fabricated_assistant() {
         }
     )));
     let state = fixture.session.state.lock().unwrap();
-    let result = state.completed.values().next().unwrap();
-    assert_eq!(result.partials.len(), 1);
-    assert_eq!(result.info.persistence, PersistenceState::Persisted);
-    assert_eq!(state.last_outcome, Some(TurnOutcome::Failed));
+    let result = state.runner.completed.values().next().unwrap();
+    assert_eq!(result.info.outcome, Some(TurnOutcome::Failed));
+    assert_eq!(
+        state
+            .transcript
+            .records
+            .as_ref()
+            .unwrap()
+            .iter()
+            .filter(|record| matches!(record.entry, HistoryEntry::Partial { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(state.runner.last_outcome, Some(TurnOutcome::Failed));
     assert!(
         SessionController::control_facts(&state)
             .pause_reasons
@@ -267,16 +266,26 @@ async fn protocol_complete_metadata_does_not_execute_or_reload_failed_tool_calls
         |inner| inner,
     );
     send(&fixture, "preserve the failed response");
-    until(&fixture, |state| state.completed.len() == 1).await;
+    until(&fixture, |state| state.runner.completed.len() == 1).await;
     assert_eq!(tool_calls.load(Ordering::SeqCst), 0);
     assert_eq!(model.calls.load(Ordering::SeqCst), 1);
     let expected = {
         let state = fixture.session.state.lock().unwrap();
-        let result = state.completed.values().next().unwrap();
+        let result = state.runner.completed.values().next().unwrap();
         assert_eq!(result.info.outcome, Some(TurnOutcome::Failed));
-        assert_eq!(result.info.persistence, PersistenceState::Persisted);
-        assert_eq!(result.partials.len(), 1);
-        let partial = &result.partials[0].partial;
+        let partials = state
+            .transcript
+            .records
+            .as_ref()
+            .unwrap()
+            .iter()
+            .filter_map(|record| match &record.entry {
+                HistoryEntry::Partial { partial, .. } => Some(partial),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(partials.len(), 1);
+        let partial = partials[0];
         assert_eq!(partial.provider_replay.as_ref(), Some(&replay));
         assert_eq!(partial.content.len(), 1);
         assert_eq!(
@@ -292,7 +301,10 @@ async fn protocol_complete_metadata_does_not_execute_or_reload_failed_tool_calls
             partial.incomplete_tool_calls[0].arguments_text,
             invalid_arguments
         );
-        assert!(matches!(&state.history[..], [HistoryItem::User(_)]));
+        assert!(matches!(
+            &state.transcript.runtime_items[..],
+            [HistoryItem::User(_)]
+        ));
         partial.clone()
     };
     fixture.session.begin_host_shutdown_owned(false);
@@ -343,8 +355,7 @@ async fn partial_and_terminal_acceptance_register_original_saves_before_gated_io
             .context(&fixture.connection.caller())
             .await
             .unwrap();
-        assert!(context.data.history_save.pending && context.data.history_save.running);
-        assert!(context.data.history_save.fault.is_none());
+        assert!(context.data.block_reason.is_none());
         let history = context.data.history.unwrap();
         assert_eq!(history.position, boundary as u64 + 1);
         assert_eq!(history.raw_items, 1);
@@ -352,20 +363,30 @@ async fn partial_and_terminal_acceptance_register_original_saves_before_gated_io
         assert_eq!(records(&fixture).len(), boundary);
         {
             let state = fixture.session.state.lock().unwrap();
-            let active = state.active.as_ref().unwrap();
-            assert_eq!(active.info.persistence, PersistenceState::Pending);
+            let active = state.runner.active.as_ref().unwrap();
+            assert!(state.transcript.flushed_position < state.transcript.position);
             assert_eq!(active.partial_accepted, boundary >= 1);
-            assert_eq!(active.partials.len(), usize::from(boundary >= 1));
+            assert_eq!(
+                state
+                    .transcript
+                    .records
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .filter(|record| matches!(record.entry, HistoryEntry::Partial { .. }))
+                    .count(),
+                usize::from(boundary >= 1)
+            );
             assert_eq!(active.terminal_accepted, boundary == 2);
             assert_eq!(
-                state.readable_history.as_ref().unwrap().len(),
+                state.transcript.records.as_ref().unwrap().len(),
                 1 + usize::from(boundary >= 1) + usize::from(boundary == 2)
             );
-            assert!(state.completed.is_empty());
+            assert!(state.runner.completed.is_empty());
         }
         gate.add_permits(1);
     }
-    until(&fixture, |state| state.completed.len() == 1).await;
+    until(&fixture, |state| state.runner.completed.len() == 1).await;
     let saved = records(&fixture);
     assert_eq!(saved.len(), 3);
     assert!(matches!(saved[0].entry, HistoryEntry::Input { .. }));
@@ -379,11 +400,20 @@ async fn partial_and_terminal_acceptance_register_original_saves_before_gated_io
     ));
     assert_eq!(model.calls.load(Ordering::SeqCst), 1);
     let state = fixture.session.state.lock().unwrap();
-    let result = state.completed.values().next().unwrap();
+    let result = state.runner.completed.values().next().unwrap();
     assert_eq!(result.info.outcome, Some(TurnOutcome::Failed));
-    assert_eq!(result.info.persistence, PersistenceState::Persisted);
-    assert_eq!(result.partials.len(), 1);
-    assert!(state.history_work.is_none());
+    assert_eq!(
+        state
+            .transcript
+            .records
+            .as_ref()
+            .unwrap()
+            .iter()
+            .filter(|record| matches!(record.entry, HistoryEntry::Partial { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(state.transcript.flushed_position, state.transcript.position);
 }
 
 #[tokio::test]
@@ -408,10 +438,7 @@ async fn failed_save_retains_report_and_primary_failure_without_reappend_or_succ
         },
     );
     send(&fixture, "fail twice");
-    until(&fixture, |state| {
-        !state.driver_running && state.block_reason.is_some()
-    })
-    .await;
+    until_blocked(&fixture).await;
     assert_eq!(
         captured
             .lock()
@@ -420,27 +447,25 @@ async fn failed_save_retains_report_and_primary_failure_without_reappend_or_succ
             .unwrap()
             .count
             .load(Ordering::SeqCst),
-        1
+        3
     );
     assert_eq!(model.calls.load(Ordering::SeqCst), 1);
     assert!(records(&fixture).is_empty());
     let state = fixture.session.state.lock().unwrap();
-    let active = state.active.as_ref().unwrap();
-    assert_eq!(active.info.state, TurnState::Finalizing);
-    assert_eq!(active.info.outcome, Some(TurnOutcome::Failed));
-    assert_eq!(active.info.persistence, PersistenceState::Failed);
+    assert!(state.runner.active.is_none());
+    assert_eq!(state.runner.completed.len(), 1);
+    let result = state.runner.completed.values().next().unwrap();
+    assert_eq!(result.info.state, TurnState::Finished);
+    assert_eq!(result.info.outcome, Some(TurnOutcome::Failed));
     assert_eq!(
-        active.info.fault.as_ref().unwrap().kind(),
+        result.info.fault.as_ref().unwrap().kind(),
         Some(FaultKind::TurnModelStreamInterrupted)
     );
     assert_eq!(
-        active.info.persistence_fault.as_ref().unwrap().kind(),
+        state.lifecycle.block_reason.as_ref().unwrap().kind(),
         Some(FaultKind::SessionHistoryWriteFailed)
     );
-    assert!(active.pending_partial.is_some());
-    assert!(active.info.persistence_fault.is_some());
-    assert!(state.completed.is_empty());
-    assert_eq!(state.history.len(), 1);
+    assert_eq!(state.transcript.runtime_items.len(), 1);
 }
 
 #[tokio::test]
@@ -471,19 +496,35 @@ async fn cancellation_during_save_keeps_save_owner_and_complete_response() {
             .unwrap()
             .0
             .status,
-        CancelStatus::Claimed
+        controls::CancelStatus::Claimed
     );
-    assert!(fixture.session.state.lock().unwrap().completed.is_empty());
+    assert!(
+        fixture
+            .session
+            .state
+            .lock()
+            .unwrap()
+            .runner
+            .completed
+            .is_empty()
+    );
     assert!(DataRoot::acquire(fixture._dir.path().join("host")).is_err());
     gate.add_permits(1);
-    until(&fixture, |state| state.completed.len() == 1).await;
+    until(&fixture, |state| state.runner.completed.len() == 1).await;
     let saved = records(&fixture);
     assert_eq!(saved.len(), 3);
     let state = fixture.session.state.lock().unwrap();
-    let result = state.completed.values().next().unwrap();
-    assert!(result.partials.is_empty());
+    let result = state.runner.completed.values().next().unwrap();
+    assert!(
+        !state
+            .transcript
+            .records
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|record| matches!(record.entry, HistoryEntry::Partial { .. }))
+    );
     assert_eq!(result.info.outcome, Some(TurnOutcome::Cancelled));
-    assert_eq!(result.info.persistence, PersistenceState::Persisted);
     assert!(
         fixture
             .access
@@ -503,23 +544,23 @@ async fn synchronous_backend_panics_are_failed_saves_not_lost_owners() {
         |_| Arc::new(ConstructorPanicHistory),
     );
     send(&fixture, "capture constructor panic");
-    let original = blocked(&fixture).await;
-    assert_eq!(original.persistence, PersistenceState::Failed);
+    until_blocked(&fixture).await;
+    {
+        let state = fixture.session.state.lock().unwrap();
+        assert_eq!(
+            state.lifecycle.block_reason.as_ref().unwrap().kind(),
+            Some(FaultKind::SessionHistoryWriteFailed)
+        );
+        assert_eq!(state.runner.completed.len(), 1);
+    }
     fixture
         .session
         .resume(&fixture.connection.caller())
         .unwrap();
-    until(&fixture, |state| {
-        !state.history_work.as_ref().is_some_and(|work| work.running)
-    })
-    .await;
+    until(&fixture, |state| state.lifecycle.block_reason.is_none()).await;
     let state = fixture.session.state.lock().unwrap();
-    assert!(state.history_work.is_some());
-    assert!(state.completed.is_empty());
-    assert_eq!(
-        state.active.as_ref().unwrap().info.outcome,
-        original.outcome
-    );
+    assert!(state.lifecycle.block_reason.is_none());
+    assert!(state.transcript.loaded);
 }
 
 #[tokio::test]
@@ -533,13 +574,24 @@ async fn usage_only_failed_request_is_saved_and_cold_read_without_invented_text(
         |inner| inner,
     );
     send(&fixture, "record actual usage");
-    until(&fixture, |state| state.completed.len() == 1).await;
+    until(&fixture, |state| state.runner.completed.len() == 1).await;
     let turn_id = {
         let state = fixture.session.state.lock().unwrap();
-        let result = state.completed.values().next().unwrap();
+        let result = state.runner.completed.values().next().unwrap();
         assert_eq!(result.info.outcome, Some(TurnOutcome::Failed));
-        assert_eq!(result.partials.len(), 1);
-        let partial = &result.partials[0].partial;
+        let partials = state
+            .transcript
+            .records
+            .as_ref()
+            .unwrap()
+            .iter()
+            .filter_map(|record| match &record.entry {
+                HistoryEntry::Partial { partial, .. } => Some(partial),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(partials.len(), 1);
+        let partial = partials[0];
         assert!(partial.content.is_empty());
         assert!(partial.incomplete_tool_calls.is_empty());
         assert_eq!(partial.usage, Some(usage));
@@ -582,5 +634,5 @@ async fn usage_only_failed_request_is_saved_and_cold_read_without_invented_text(
             .input_tokens(),
         Some(19)
     );
-    assert!(cold.state.lock().unwrap().active.is_none());
+    assert!(cold.state.lock().unwrap().runner.active.is_none());
 }

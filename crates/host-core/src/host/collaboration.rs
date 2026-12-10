@@ -1,118 +1,227 @@
 use super::*;
 use crate::TurnCapability;
-use crate::collaboration::*;
+use crate::collaboration::{ChildDelegationSpec, ChildSettleHook, DelegationAssociation};
+
+fn err(kind: FaultKind, msg: &str) -> Fault {
+    Fault::new(kind, msg)
+}
 
 impl Host {
-    pub(crate) fn prepare_delegation_owned(
+    pub(crate) fn seal_root_scope_owned(
         &self,
-        turn: &TurnCapability,
-        registration: DelegationRegistration,
-        sink: Arc<dyn DelegationSink>,
-    ) -> Result<DelegationPermit, Fault> {
-        let source = turn.source();
-        if registration.host_id != source.host_id
-            || registration.host_incarnation != source.host_incarnation
-            || registration.parent != source.session
-            || registration.origin.turn_id != source.turn.turn_id
-            || registration.child == registration.root
-            || registration.child == registration.parent
-        {
-            return Err(Fault::new(
-                FaultKind::SessionOwnershipMismatch,
-                "delegation does not match its bound source and direct relationship",
-            ));
-        }
-        let caller = turn.caller()?;
-        let parent = self.session(&caller, &registration.parent)?;
-        let child = self.session(&caller, &registration.child)?;
-        let scope = parent.scope_owned(&registration.root)?;
-        let parent_paused = parent.is_paused_for_delegation();
-        let permit = self.access.accept_business(&caller, || {
-            scope.check_open()?;
-            child.register_delegation_owned(registration, Arc::downgrade(&parent), scope, sink)
-        })?;
-        if parent_paused {
-            child.set_parent_paused(true);
-        }
-        Ok(permit)
+        c: &CallerContext,
+        root: &SessionRef,
+    ) -> Result<(), Fault> {
+        let s = self.session(c, root)?;
+        self.access
+            .accept_internal_owned(|| s.seal_root_scope_local())
     }
-    pub(crate) fn send_delegated_owned(
+
+    pub(crate) fn dispatch_delegated_child_owned(
         &self,
         turn: &TurnCapability,
-        registration: &DelegationRegistration,
+        spec: ChildDelegationSpec,
         input: MessageInput,
+        on_settled: ChildSettleHook,
     ) -> Result<MessageAccepted, Fault> {
-        let caller = turn.caller()?;
-        let source = self.session(&caller, &turn.source().session)?;
-        let child = self.session(&caller, &registration.child)?;
-        let scope = source.scope_owned(&registration.root)?;
-        let source_message = self.enrich_agent_source(
-            &turn.source().session,
-            &registration.child,
-            AgentMessageKind::Message,
-        );
-        let (result, record, association, parent) =
-            self.access.accept_execution(&caller, || {
-                scope.check_open()?;
-                child.receive_delegated_owned(registration, &scope, source_message, input)
+        let src = turn.source();
+        let result = (|| -> Result<MessageAccepted, Fault> {
+            if spec.host_id != src.host_id
+                || spec.host_incarnation != src.host_incarnation
+                || spec.parent != src.session
+                || spec.origin.turn_id != src.turn.turn_id
+                || spec.child == spec.root
+                || spec.child == spec.parent
+            {
+                return Err(err(
+                    FaultKind::SessionOwnershipMismatch,
+                    "delegation does not match bound source",
+                ));
+            }
+            let caller = turn.caller()?;
+            let (root, parent, child) = (
+                self.session(&caller, &spec.root)?,
+                self.session(&caller, &spec.parent)?,
+                self.session(&caller, &spec.child)?,
+            );
+            let msg = self.enrich_agent_source_with(
+                &spec.parent,
+                &spec.child,
+                AgentMessageKind::Message,
+                Some(AgentMessageRelation::Parent),
+                None,
+            );
+            let assoc = DelegationAssociation {
+                root: Some(spec.root.clone()),
+                parent: spec.parent.clone(),
+                origin: spec.origin.clone(),
+                child: spec.child.clone(),
+                name: Some(spec.member.clone()),
+                task_message_id: spec.task_message_id.clone(),
+                outcome: None,
+            };
+            if parent.is_paused_for_delegation() {
+                child.set_parent_paused(true);
+            }
+            let (accepted, record) = self.access.accept_execution(&caller, || {
+                root.ensure_root_scope_open_local()?;
+                child.dispatch_delegated_local(&spec, msg, input, on_settled)
             })?;
-        // An intermediate parent may retire while its child still accepts work.
-        if let Some(parent) = parent.upgrade() {
-            parent.record_delegation_owned(&registration.origin, &association);
+            parent.record_delegation_owned(&spec.origin, &assoc);
+            record.emit();
+            child.wake_owned();
+            Ok(accepted)
+        })();
+        if let Err(fault) = &result {
+            let ctx = minicore_host_runtime::diagnostics::Context {
+                host_id: Some(src.host_id.clone()),
+                host_incarnation: Some(src.host_incarnation.clone()),
+                agent_id: Some(src.session.agent_id.clone()),
+                session_id: Some(src.session.session_id.clone()),
+                turn_id: Some(src.turn.turn_id.clone()),
+                ..Default::default()
+            };
+            crate::diagnostics::message_error(
+                ctx,
+                &spec.child,
+                &spec.task_message_id,
+                Some(&spec.origin),
+                "delegated_send",
+                fault,
+            )
+            .emit();
         }
-        record.emit();
-        child.wake_owned();
-        Ok(result)
+        result
     }
-    /// Narrow cleanup entry for the exact target already registered with a
-    /// scope. Discovery still follows Host -> Agent -> Session, including close
-    /// record/default ownership and the actual child-worker join.
+
+    pub(crate) fn deliver_delegation_handoff_owned(
+        &self,
+        spec: &ChildDelegationSpec,
+        outcome: Option<TurnOutcome>,
+        handoff_input: Option<MessageInput>,
+    ) -> Result<Option<MessageAccepted>, Fault> {
+        let parent = self.session_owned(&spec.parent);
+        if let Some(p) = &parent {
+            p.update_delegation_outcome_owned(&spec.origin, outcome);
+        }
+        let Some(input) = handoff_input else {
+            return Ok(None);
+        };
+        let result = (|| -> Result<Option<MessageAccepted>, Fault> {
+            let parent = parent.ok_or_else(|| {
+                err(
+                    FaultKind::AgentSessionNotFound,
+                    "delegation parent unavailable",
+                )
+            })?;
+            if input.message_id == spec.task_message_id {
+                return Err(err(
+                    FaultKind::SessionInputInvalid,
+                    "a final notification requires a new MessageId",
+                ));
+            }
+            let msg = self.enrich_agent_source_with(
+                &spec.child,
+                &spec.parent,
+                AgentMessageKind::Result,
+                Some(AgentMessageRelation::Child),
+                Some(&spec.member),
+            );
+            let assoc = DelegationAssociation {
+                root: Some(spec.root.clone()),
+                parent: spec.parent.clone(),
+                origin: spec.origin.clone(),
+                child: spec.child.clone(),
+                name: Some(spec.member.clone()),
+                task_message_id: spec.task_message_id.clone(),
+                outcome,
+            };
+            let (accepted, record) = self.access.accept_internal_owned(|| {
+                parent.deliver_handoff_local(msg, input, &spec.task_message_id, vec![assoc])
+            })?;
+            record.emit();
+            parent.wake_owned();
+            Ok(Some(accepted))
+        })();
+        if let Err(fault) = &result {
+            let mut ctx = self.diagnostic_context();
+            ctx.agent_id = Some(spec.child.agent_id.clone());
+            ctx.session_id = Some(spec.child.session_id.clone());
+            crate::diagnostics::message_error(
+                ctx,
+                &spec.parent,
+                &spec.task_message_id,
+                Some(&spec.origin),
+                "delegation_notify",
+                fault,
+            )
+            .emit();
+        }
+        result
+    }
+
+    /// Narrow cleanup entry for the exact target already registered with a scope.
     pub(crate) async fn close_internal_owned(
         &self,
         target: &SessionRef,
-        operation: OperationId,
+        op: OperationId,
     ) -> Result<(), Fault> {
-        let agent = {
-            let state = self.state.lock().expect("Host mutex poisoned");
-            state.agents.get(&target.agent_id).cloned().ok_or_else(|| {
-                Fault::new(
+        let agent = self
+            .lock_state()
+            .agents
+            .get(&target.agent_id)
+            .cloned()
+            .ok_or_else(|| {
+                err(
                     FaultKind::HostAgentNotFound,
                     "delegated Agent is no longer available",
                 )
-            })?
-        };
-        agent
-            .close_internal_owned(&target.session_id, operation)
-            .await?;
+            })?;
+        agent.close_internal_owned(&target.session_id, op).await?;
         self.ensure_retirement_watch();
         self.remove_retired_agents_owned();
         Ok(())
     }
-}
-impl Host {
-    pub(crate) async fn update_agent_candidate_owned(
-        &self,
-        caller: &CallerContext,
-        target: &AgentRef,
-        expected: u64,
-        config: AgentConfig,
-        name: String,
-    ) -> Result<AgentInfo, Fault> {
-        self.check_host(&target.host_id)?;
-        self.agent(caller, &target.agent_id)?
-            .update_candidate_async(caller, expected, config, name)
-            .await
-    }
-    pub(crate) async fn update_session_candidate_owned(
-        &self,
-        caller: &CallerContext,
+
+    pub(crate) async fn reclaim_ephemeral_owned(
+        self: &Arc<Self>,
         target: &SessionRef,
-        expected: u64,
-        config: SessionConfig,
-        title: Option<String>,
-    ) -> Result<SessionInfo, Fault> {
-        self.session(caller, target)?
-            .update_candidate_async(caller, expected, config, title)
+    ) -> Result<(), Fault> {
+        let Some(agent) = self.lock_state().agents.get(&target.agent_id).cloned() else {
+            return Ok(());
+        };
+        match agent.session(&target.session_id) {
+            Ok(c) if c.storage_mode() == StorageMode::Memory => {}
+            Ok(_) => {
+                return Err(err(
+                    FaultKind::SessionOwnershipMismatch,
+                    "only memory Sessions can be reclaimed as ephemeral",
+                ));
+            }
+            Err(f) if f.kind() == Some(FaultKind::AgentSessionNotFound) => return Ok(()),
+            Err(f) => return Err(f),
+        }
+        match self
+            .close_internal_owned(target, Self::operation_id()?)
             .await
+        {
+            Ok(()) => Ok(()),
+            Err(f)
+                if matches!(
+                    f.kind(),
+                    Some(FaultKind::HostAgentNotFound | FaultKind::AgentSessionNotFound)
+                ) =>
+            {
+                Ok(())
+            }
+            Err(f) => Err(f),
+        }
+    }
+
+    pub(crate) async fn reclaim_created_owned(
+        self: &Arc<Self>,
+        target: &SessionRef,
+    ) -> Result<(), Fault> {
+        self.reclaim_ephemeral_owned(target).await
     }
 }

@@ -287,7 +287,6 @@ enum RetryProgressWire {
 }
 impl Serialize for ModelRetryProgress {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.validate().map_err(serde::ser::Error::custom)?;
         match self.phase {
             ModelRetryPhase::Waiting { retry_at } => RetryProgressWire::Waiting {
                 response_index: self.response_index,

@@ -1,4 +1,6 @@
-use crate::{AgentId, HostId, SessionId, ToolCallId, TurnId, ValidationError, invalid};
+use crate::{
+    AgentId, HostId, SessionId, TextReadRequest, ToolCallId, TurnId, ValidationError, invalid,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
@@ -24,6 +26,60 @@ pub struct TurnRef {
 pub struct ToolCallRef {
     pub turn_id: TurnId,
     pub tool_call_id: ToolCallId,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmptyRequest {}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentTargetRequest {
+    pub target: AgentRef,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionTargetRequest {
+    pub target: SessionRef,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionScopedRequest<T> {
+    pub target: SessionRef,
+    pub request: T,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TurnTargetRequest {
+    pub target: SessionRef,
+    pub turn_id: TurnId,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TurnOutputReadRequest {
+    pub target: SessionRef,
+    pub turn_id: TurnId,
+    pub response_index: u64,
+    pub request: TextReadRequest,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolcallGetRequest {
+    pub target: SessionRef,
+    pub tool: ToolCallRef,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolcallOutputReadRequest {
+    pub target: SessionRef,
+    pub tool: ToolCallRef,
+    pub request: TextReadRequest,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -170,12 +226,6 @@ state!(TurnOutcome {
     Completed,
     Failed,
     Cancelled
-});
-state!(PersistenceState {
-    Pending,
-    Persisted,
-    Failed,
-    NotApplicable
 });
 
 #[cfg(test)]

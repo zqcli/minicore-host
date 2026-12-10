@@ -1,1 +1,0 @@
-Earlier messages were compacted while this turn was in progress. Resume directly from the active objective or instruction above together with the latest tool results below, without recapping the summary or stopping with a status report; keep replying in the language of the active instruction.

@@ -1,15 +1,15 @@
 # minicore-host
 
 > - **Purpose**: Human landing page, quickstart, and top-level documentation index for `minicore-host`.
-> - **Baseline**: `0.15.10` · **Updated**: `2026-12-06`
+> - **Baseline**: `0.17.0` · **Updated**: `2026-12-10`
 > - **Update when**: Quickstart commands, core capabilities, or top-level doc links change. Keep detailed config/approval rules in `docs/guide.md`.
 
-Multi-agent, multi-session Host backend workspace for MiniCore. The workspace
-implements [SPEC.md](SPEC.md) (design v4.11.16) with strict owner boundaries,
-native durable storage, Session-owned Turn execution, OpenAI-compatible
-providers (Chat Completions and Responses SSE/WSS), scoped workspace/diff
-queries, native `usage.query` telemetry indexing, and the owner-bound `agent`
-delegation tool.
+Multi-agent, multi-session Host backend workspace for MiniCore (5 crates). The
+workspace implements [SPEC.md](SPEC.md) (design v4.11.22) with strict owner
+boundaries, native durable storage, Session-owned Turn execution,
+OpenAI-compatible providers (Chat Completions and Responses SSE/WSS), scoped
+workspace/diff queries, native `usage.query` telemetry indexing, and the
+owner-bound `agent` delegation tool.
 
 ## Quick start
 
@@ -36,7 +36,7 @@ Prefer `"$ENV_VAR"` credential references instead of literal keys.
 | [docs/development.md](docs/development.md) | Quality gates, test environment caveats, native CI & release packaging |
 | [docs/requirements.md](docs/requirements.md) | Active backend feature roadmap & bug tracker |
 | [CHANGELOG.md](CHANGELOG.md) | Versioned release history |
-| [crates/host-app/README.md](crates/host-app/README.md) | Standalone executable CLI guide |
+| [crates/host/README.md](crates/host/README.md) | Standalone executable CLI, typed client & stdio/WSS transports |
 
 ## Local checks
 

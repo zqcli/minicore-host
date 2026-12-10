@@ -54,12 +54,14 @@ is serialized by this crate. Diagnostics and Debug omit endpoint/body/secrets.
 
 The supplied endpoint is exact. HTTPS certificate validation remains enabled,
 trusting OS system root certificates merged with bundled `webpki-roots` plus any
-explicit `OutboundConfig::ca_pem` bundle. Only numeric loopback IP addresses can
-use HTTP for local fixtures. Redirects are refused, preventing bearer forwarding.
-Ambient process proxy variables are ignored; outbound `http://`, `https://`,
-`socks5://` and `socks5h://` proxies, `no_proxy` bypass rules, and validated
-`CustomHeaders` apply only when explicitly configured on `OutboundTransport` and
-the model config across both HTTP/SSE and Responses WebSockets.
+explicit `OutboundConfig::ca_pem` bundle (also exposed via
+`load_rustls_root_store` and `validate_proxy_url` for shared Host TLS/proxy
+setup). Only numeric loopback IP addresses can use HTTP for local fixtures.
+Redirects are refused, preventing bearer forwarding. Ambient process proxy
+variables are ignored; outbound `http://`, `https://`, `socks5://` and
+`socks5h://` proxies, `no_proxy` bypass rules, and validated `CustomHeaders`
+apply only when explicitly configured on `OutboundTransport` and the model
+config across both HTTP/SSE and Responses WebSockets.
 
 Chat Completions supports one streamed choice (`n=1`), text, `reasoning_content` / `reasoning`,
 refusal text, parallel function calls with original provider IDs, assistant/tool
@@ -116,18 +118,20 @@ limit or does not fit the original deadline; the adapter never clamps the hint,
 waits or resends. A header does not make Unknown, Started, quota or authentication
 failures retryable.
 
-Provider errors retain their original `message` text after redacting the exact
-credential bound to the attempt. The existing diagnostic message carries an HTTP
-status prefix and present provider type/code/request-ID lines so Session's
-`Fault.message` and saved terminal `reason` remain useful to text-only clients.
-`ModelError.upstream` also retains `http_status`, `provider_type`, `provider_code`
-and `request_id` as separate facts. Request IDs come from `x-request-id` or
-`request-id` headers, then an error envelope when available. Unknown upstream
-causes use `UpstreamUnclassified`, not identified overload; the existing delivery
-and retry evidence is unchanged. Missing messages keep an explicit local summary;
-unstructured response bodies are not dumped. LF/TAB and Unicode are retained;
-other control characters are escaped visibly for Runtime's text contract.
-Transport logs and Debug continue to omit message and provider text. Responses
+Provider errors retain their original `message` text after redacting credentials
+bound to the attempt and bounding oversized bodies safely. `DiagnosticSummary`
+carries the clean HTTP status and redacted upstream message (or local fallback
+when no message is present) without duplicating structured metadata lines;
+`ModelError.upstream` carries `http_status`, `provider_type`, `provider_code`,
+`request_id`, and `retry_after` into `FaultDetails::Upstream`. HTTP status codes
+classify coarsely by caller action (`401`/`403` -> `AuthRejected`; `408` ->
+retryable `Timeout`; `429` -> permanent `QuotaExceeded` on explicit quota codes,
+otherwise retryable `RateLimited` honoring `Retry-After` / `x-ratelimit-reset-*`;
+`400`/`404`/`413`/`422` -> `ContextOverflow` on context-limit codes, otherwise
+`InvalidRequest`; `502`/`503`/`504`/`529` -> retryable `ProviderUnavailable`;
+`500` and other `5xx` -> retryable `Unavailable`). LF/TAB and Unicode are
+retained; other control characters are escaped visibly for Runtime's text
+contract. Transport logs and Debug omit message and provider text. Responses
 incomplete reasons remain visible in the failure and credential-safe partial
 metadata; failed requests never authorize unfinished tools.
 
@@ -186,12 +190,12 @@ is emitted. Actual search results and URL citations are retained in provider
 replay metadata, not synthesized into assistant text.
 
 Supported output consists of assistant text/refusal messages, reasoning text and
-summary parts, function calls, and provider-managed web searches. The adapter checks output and
-content indices, item identities, call IDs, lifecycle transitions and repeated
-completion snapshots. It retains only byte counts and streaming SHA-256 evidence
-for handed-off text and arguments. It does not keep a second cumulative body or
-parse a completed argument object. A disagreeing snapshot fails rather than
-appending a suffix or replacing already observed output.
+summary parts, function calls, and provider-managed web searches. Unknown
+server-side output item types (such as `mcp_call`, `image_generation_call`,
+`code_interpreter_call`, `computer_call`, or future extensions) and gateway
+metadata on `response.created` / `response.in_progress` are tolerated open-world
+without aborting the turn. Provider token counts are recorded faithfully without
+rejecting turns on upstream `total_tokens` arithmetic discrepancies.
 
 Matching the OpenAI SDK and `pi`, `sequence_number` is not enforced for ordering
 or presence over ordered TCP streams, and unrecognized non-error events (such as
@@ -204,8 +208,7 @@ as upstream failures.
 Distinct nonempty reasoning parts/items are separated by one LF when neither
 side already supplies CR or LF. Same-part chunks concatenate; empty parts and
 repeated completion snapshots add no separator. Done-only reasoning follows the
-same rule. The emitted checksum covers these canonical line breaks, while raw
-part fingerprints and original replay items retain the provider's content.
+same rule.
 
 Only a valid `response.completed` (or Codex `response.done`) terminal can complete the protocol. A failed
 or incomplete response, error event, `[DONE]` without a Responses completion,
@@ -255,8 +258,9 @@ obsolete isolated provider lock has been removed.
 
 - Anthropic, Gemini and other provider-specific adapters.
 - Images, audio, video, legacy `function_call` and opaque encrypted/signature
-  reasoning history outside the native Responses format. Other Responses item
-  types and events are rejected explicitly; unused extension fields are skipped.
+  reasoning history outside the native Responses format. Unknown Responses
+  output item types and non-error events are ignored safely; unused extension
+  fields are skipped.
 - Provider-specific compatibility options and non-Bearer authentication.
 - Live authorized endpoint validation and unchanged TUI integration. Loopback
   fixtures validate real transport and Runtime, not live model quality/access.

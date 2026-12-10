@@ -1,3 +1,4 @@
+//! Session host shutdown, resource retirement, quiescence waits, and memory reclamation.
 use super::*;
 use crate::MemoryHistory;
 
@@ -6,29 +7,35 @@ pub(crate) struct SessionShutdownStatus {
     pub(crate) quiescent: bool,
     pub(crate) fault: Option<Fault>,
 }
+
 impl SessionController {
-    pub(super) fn resources_owned(&self) -> Result<Arc<dyn ResourceResolver>, Fault> {
+    pub(in crate::session) fn resources_owned(&self) -> Result<Arc<dyn ResourceResolver>, Fault> {
         self.resources
             .lock()
             .expect("Session resources mutex poisoned")
             .clone()
             .ok_or_else(|| {
-                Fault::new(
+                err(
                     FaultKind::HostLifecycleUnavailable,
                     "Session resources have been retired",
                 )
             })
     }
-    pub(super) fn store_owned(&self) -> Option<SessionStore> {
+    pub(in crate::session) fn store_owned(&self) -> Option<SessionStore> {
         self.store
             .lock()
             .expect("Session store mutex poisoned")
             .clone()
     }
-    pub(super) fn ensure_visible(&self) -> Result<(), Fault> {
-        let state = self.state.lock().expect("Session mutex poisoned");
-        if state.reclaimed {
-            Err(Fault::new(
+    pub(in crate::session) fn ensure_visible(&self) -> Result<(), Fault> {
+        if self
+            .state
+            .lock()
+            .expect("Session mutex poisoned")
+            .lifecycle
+            .reclaimed
+        {
+            Err(err(
                 FaultKind::AgentSessionNotFound,
                 "memory Session has been reclaimed",
             ))
@@ -36,27 +43,31 @@ impl SessionController {
             Ok(())
         }
     }
+
     pub(crate) fn begin_host_shutdown_owned(&self, force: bool) {
         let (handle, record) = {
-            let mut state = self.state.lock().expect("Session mutex poisoned");
-            if state.host_draining && (!force || state.host_stopping) {
+            let mut state = self.lock();
+            if state.lifecycle.host_draining && (!force || state.lifecycle.host_stopping) {
                 return;
             }
-            let claimed = force && Self::cancellable(&state);
-            state.host_draining = true;
-            state.host_stopping |= force;
+            let claimed = force
+                && state
+                    .runner
+                    .active
+                    .as_ref()
+                    .is_some_and(runner::ActiveTurn::is_cancellable);
+            state.lifecycle.host_draining = true;
+            state.lifecycle.host_stopping |= force;
             if force {
                 Self::cancel_compaction_locked(&mut state);
-                self.start_scope_cleanup_locked(&mut state, false);
+                state.team.seal_root();
             }
-            let handle = if state.host_stopping {
+            let handle = if state.lifecycle.host_stopping {
                 clear_inbox(&mut state);
-                state.active.as_mut().map(|active| {
-                    if matches!(active.info.state, TurnState::Starting | TurnState::Running) {
-                        active._activation.expire();
-                        active.info.state = TurnState::Cancelling;
-                    }
-                    active.cancellation.clone()
+                state.runner.active.as_mut().and_then(|active| {
+                    active
+                        .claim_cancel()
+                        .or_else(|| Some(active.cancellation.clone()))
                 })
             } else {
                 None
@@ -66,67 +77,54 @@ impl SessionController {
             (handle, record)
         };
         diagnostic::emit(record);
-        // Runtime shutdown cancels business work and still joins through the
-        // original owner. It never aborts the history callback or driver future.
-        if let Some(handle) = handle {
-            handle.cancel();
+        if let Some(h) = handle {
+            h.cancel();
         }
         self.handoff_delegation_owned();
     }
+
     pub(crate) fn shutdown_status_owned(&self) -> SessionShutdownStatus {
-        let state = self.state.lock().expect("Session mutex poisoned");
-        let quiescent = Self::work_settled(&state);
-        let drained = quiescent && !state.has_any_input();
-        let fault = state
-            .history_work
-            .as_ref()
-            .and_then(|work| work.fault.clone())
+        let s = self.lock();
+        let quiescent = Self::work_settled(&s);
+        let drained = quiescent && !s.inbox.has_any_input();
+        let fault = s
+            .lifecycle
+            .close_fault
+            .clone()
             .or_else(|| {
-                state
-                    .record_work
-                    .as_ref()
-                    .and_then(|work| work.fault.clone())
-            })
-            .or_else(|| state.close_fault.clone())
-            .or_else(|| {
-                state
+                s.runner
                     .active
                     .as_ref()
-                    .and_then(|active| active.tool_cleanup.fault.clone())
+                    .and_then(|a| a.tool_cleanup.fault.clone())
             })
-            .or_else(|| (!drained).then(|| state.block_reason.clone()).flatten());
+            .or_else(|| {
+                (!drained)
+                    .then(|| s.lifecycle.block_reason.clone())
+                    .flatten()
+            });
         SessionShutdownStatus {
             drained,
             quiescent,
             fault,
         }
     }
-    pub(super) fn work_settled(state: &SessionState) -> bool {
-        state.active.is_none()
-            && state.compaction.is_none()
-            && !state.preparing
-            && !state.driver_running
-            && state.history_work.is_none()
-            && state.record_work.is_none()
-            && state.close_fault.is_none()
-            && !state.handoff_pending
-            && !state.scope_cleanup_pending
-            && !state.delegation.as_ref().is_some_and(|slot| slot.pending())
-            && state
-                .root_scope
-                .as_ref()
-                .is_none_or(|scope| scope.pending.load(Ordering::SeqCst) == 0)
+
+    pub(in crate::session) fn work_settled(s: &SessionState) -> bool {
+        s.runner.active.is_none()
+            && s.compactor.active.is_none()
+            && !s.runner.preparing
+            && !s.runner.driver_running
+            && !s.metadata.activity_saving
+            && s.lifecycle.close_fault.is_none()
+            && !s.team.handoff_pending
+            && s.team.active_child.is_none()
     }
-    /// This is resource retirement, not business close and not an acknowledgement
-    /// shortcut. The direct Agent calls it only after its accepted shutdown fence.
+
     pub(crate) async fn release_host_resources_owned(self: &Arc<Self>) -> Result<(), Fault> {
         if let Ok(resolver) = self.resources_owned() {
             resolver.close_external_session(&self.id);
         }
         self.release_resources(false).await?;
-        // A failed explicit delete can retain only its actual storage locator
-        // after execution/history resources were already released. Controlled
-        // Host retirement must release that locator too, without deleting data.
         drop(
             self.store
                 .lock()
@@ -136,93 +134,58 @@ impl SessionController {
         self.scope_root_closed_owned();
         Ok(())
     }
-    /// Only the built-in no-resource MemoryHistory may retire without an async
-    /// worker. Custom backends still receive their explicit release callback.
+
     pub(crate) fn release_closed_immediately_owned(self: &Arc<Self>) -> Result<bool, Fault> {
-        if self.backend.as_ref().type_id() != std::any::TypeId::of::<MemoryHistory>() {
+        if (self.backend.as_ref() as &dyn std::any::Any)
+            .downcast_ref::<MemoryHistory>()
+            .is_none()
+        {
             return Ok(false);
         }
         let tasks = {
-            let mut state = self.state.lock().expect("Session mutex poisoned");
-            if state.reclaimed {
+            let mut s = self.lock();
+            if s.lifecycle.reclaimed {
                 return Ok(true);
             }
-            if state.info.mode != StorageMode::Memory
-                || state.lifecycle != SessionLifecycle::Closed
-                || state.releasing
-                || !Self::work_settled(&state)
+            if s.info.mode != StorageMode::Memory
+                || s.lifecycle.lifecycle != SessionLifecycle::Closed
+                || s.lifecycle.releasing
+                || !Self::work_settled(&s)
                 || [
-                    &state.driver_task,
-                    &state.load_task,
-                    &state.record_task,
-                    &state.history_task,
-                    &state.compaction_task,
-                    &state.scope_task,
+                    &s.runner.driver_task,
+                    &s.runner.load_task,
+                    &s.runner.append_task,
+                    &s.metadata.activity_task,
+                    &s.compactor.task,
                 ]
                 .into_iter()
-                .any(|task| task.as_ref().is_some_and(|task| !task.is_finished()))
+                .any(|t| t.as_ref().is_some_and(|h| !h.is_finished()))
             {
                 return Ok(false);
             }
-            state.cold_history = None;
-            state.releasing = true;
-            [
-                state.driver_task.take(),
-                state.load_task.take(),
-                state.record_task.take(),
-                state.history_task.take(),
-                state.compaction_task.take(),
-                state.scope_task.take(),
-            ]
+            s.transcript.cold_cache = None;
+            s.lifecycle.releasing = true;
+            take_worker_tasks(&mut s)
         };
         for task in tasks.into_iter().flatten() {
             if !matches!(task.now_or_never(), Some(Ok(()))) {
-                let fault = Fault::new(
+                return Err(self.fail_release(err(
                     FaultKind::SessionInternalUnexpected,
                     "memory Session worker did not retire normally",
-                );
-                let mut state = self.state.lock().expect("Session mutex poisoned");
-                state.releasing = false;
-                state.close_fault = Some(fault.clone());
-                self.publish(&mut state);
-                return Err(fault);
+                )));
             }
         }
-        let store = self
-            .store
-            .lock()
-            .expect("Session store mutex poisoned")
-            .take();
-        let lease = self
-            .root_lease
-            .lock()
-            .expect("Session lease mutex poisoned")
-            .take();
-        let resources = self
-            .resources
-            .lock()
-            .expect("Session resources mutex poisoned")
-            .take();
-        drop(store);
-        drop(lease);
-        drop(resources);
-        {
-            let mut state = self.state.lock().expect("Session mutex poisoned");
-            state.releasing = false;
-            state.released = true;
-            state.residency = Residency::Unloaded;
-            state.load_id = None;
-        }
+        self.drop_handles_and_mark_released(false);
         self.scope_root_closed_owned();
         Ok(true)
     }
-    /// A direct Agent reclaims Memory bodies only after actual release and
-    /// after it has offered the settled numbers to the Host ledger.
+
     pub(crate) fn reclaim_released_memory_owned(&self) -> Result<(), Fault> {
         {
-            let state = self.state.lock().expect("Session mutex poisoned");
-            if state.info.mode != StorageMode::Memory || !state.released || state.releasing {
-                return Err(Fault::new(
+            let s = self.lock();
+            if s.info.mode != StorageMode::Memory || !s.lifecycle.released || s.lifecycle.releasing
+            {
+                return Err(err(
                     FaultKind::SessionBusy,
                     "memory reclamation requires completed resource retirement",
                 ));
@@ -231,6 +194,7 @@ impl SessionController {
         self.reclaim_bodies();
         Ok(())
     }
+
     pub(crate) async fn release_closed_resources_owned(self: &Arc<Self>) -> Result<(), Fault> {
         self.release_resources(true).await?;
         self.scope_root_closed_owned();
@@ -238,132 +202,112 @@ impl SessionController {
     }
 
     pub(crate) fn ready_for_memory_retirement_owned(&self) -> bool {
-        let state = self.state.lock().expect("Session mutex poisoned");
-        state.info.mode == StorageMode::Memory
-            && state.lifecycle == SessionLifecycle::Closed
-            && Self::work_settled(&state)
+        let s = self.lock();
+        s.info.mode == StorageMode::Memory
+            && s.lifecycle.lifecycle == SessionLifecycle::Closed
+            && Self::work_settled(&s)
     }
-    pub(super) fn reclaim_bodies(&self) {
+
+    pub(in crate::session) fn reclaim_bodies(&self) {
         let retired = {
-            let mut state = self.state.lock().expect("Session mutex poisoned");
-            state.reclaimed = true;
-            state.controls.clear();
-            state.finished_manual_compactions.clear();
+            let mut s = self.lock();
+            s.lifecycle.reclaimed = true;
+            s.compactor.finished_manual.clear();
             let retired = (
-                std::mem::take(&mut state.output),
+                std::mem::take(&mut s.live_output.turns),
                 std::mem::replace(
-                    &mut state.edits,
-                    minicore_host_workspace::EditJournal::new(self.id.clone()),
+                    &mut s.live_output.edits,
+                    crate::workspace::EditJournal::new(self.id.clone()),
                 ),
-                std::mem::take(&mut state.history),
-                std::mem::take(&mut state.input_provenance),
-                state.readable_history.take(),
-                state.cold_history.take(),
-                std::mem::take(&mut state.messages),
-                std::mem::take(&mut state.completed),
-                std::mem::take(&mut state.completion_order),
+                std::mem::take(&mut s.inbox.messages),
+                std::mem::take(&mut s.runner.completed),
+                std::mem::take(&mut s.runner.completion_order),
             );
-            state.projection = None;
-            state.tree = Default::default();
-            state.cold_tree = None;
-            state.last_compaction = None;
-            state.last_visible_result = None;
-            state.history_loaded = false;
-            self.publish(&mut state);
+            s.transcript.release_cold_ram();
+            s.compactor.last = None;
+            s.runner.last_visible_result = None;
+            self.publish(&mut s);
             retired
         };
         drop(retired);
     }
-    pub(super) async fn release_resources(
+
+    pub(in crate::session) async fn release_resources(
         self: &Arc<Self>,
         closed_memory: bool,
     ) -> Result<(), Fault> {
         let tasks = {
-            let mut state = self.state.lock().expect("Session mutex poisoned");
+            let mut s = self.lock();
             if closed_memory {
-                if (state.info.mode != StorageMode::Memory && !state.deleting)
-                    || state.lifecycle != SessionLifecycle::Closed
+                if (s.info.mode != StorageMode::Memory && !s.lifecycle.deleting)
+                    || s.lifecycle.lifecycle != SessionLifecycle::Closed
                 {
-                    return Err(Fault::new(
+                    return Err(err(
                         FaultKind::SessionBusy,
                         "release requires closed memory or explicitly deleted persistent ownership",
                     ));
                 }
-            } else if !state.host_draining || (!state.host_stopping && state.has_any_input()) {
-                return Err(Fault::new(
+            } else if !s.lifecycle.host_draining
+                || (!s.lifecycle.host_stopping && s.inbox.has_any_input())
+            {
+                return Err(err(
                     FaultKind::SessionBusy,
                     "Session retirement has no accepted shutdown fence",
                 ));
             }
-            if state.released {
+            if s.lifecycle.released {
                 return Ok(());
             }
-            if state.releasing || !Self::work_settled(&state) {
-                return Err(state
-                    .history_work
+            if s.lifecycle.releasing || !Self::work_settled(&s) {
+                return Err(s
+                    .runner
+                    .active
                     .as_ref()
-                    .and_then(|work| work.fault.clone())
-                    .or_else(|| {
-                        state
-                            .record_work
-                            .as_ref()
-                            .and_then(|work| work.fault.clone())
-                    })
-                    .or_else(|| {
-                        state
-                            .active
-                            .as_ref()
-                            .and_then(|active| active.tool_cleanup.fault.clone())
-                    })
+                    .and_then(|a| a.tool_cleanup.fault.clone())
                     .unwrap_or_else(|| {
-                        Fault::new(
+                        err(
                             FaultKind::SessionBusy,
                             "Session still owns execution, saving, or retirement work",
                         )
                     }));
             }
-            state.cold_history = None;
-            state.releasing = true;
-            [
-                state.driver_task.take(),
-                state.load_task.take(),
-                state.record_task.take(),
-                state.history_task.take(),
-                state.compaction_task.take(),
-                state.scope_task.take(),
-            ]
+            s.transcript.cold_cache = None;
+            s.lifecycle.releasing = true;
+            take_worker_tasks(&mut s)
         };
-        // State acknowledgements can precede task return. Join every retained
-        // task before dropping storage/resources and releasing directory ownership.
         for task in tasks.into_iter().flatten() {
             if task.await.is_err() {
-                let fault = Fault::new(
+                return Err(self.fail_release(err(
                     FaultKind::SessionInternalUnexpected,
                     "Session worker did not retire normally",
-                );
-                let mut state = self.state.lock().expect("Session mutex poisoned");
-                state.releasing = false;
-                state.close_fault = Some(fault.clone());
-                self.publish(&mut state);
-                return Err(fault);
+                )));
             }
         }
-        let released = AssertUnwindSafe(async { self.backend.release().await })
+        let released = AssertUnwindSafe(self.backend.release())
             .catch_unwind()
             .await
             .unwrap_or_else(|_| {
-                Err(Fault::new(
+                Err(err(
                     FaultKind::SessionInternalUnexpected,
                     "history resource retirement panicked",
                 ))
             });
         if let Err(fault) = released {
-            let mut state = self.state.lock().expect("Session mutex poisoned");
-            state.releasing = false;
-            state.close_fault = Some(fault.clone());
-            self.publish(&mut state);
-            return Err(fault);
+            return Err(self.fail_release(fault));
         }
+        self.drop_handles_and_mark_released(true);
+        Ok(())
+    }
+
+    fn fail_release(&self, fault: Fault) -> Fault {
+        let mut s = self.lock();
+        s.lifecycle.releasing = false;
+        s.lifecycle.close_fault = Some(fault.clone());
+        self.publish(&mut s);
+        fault
+    }
+
+    fn drop_handles_and_mark_released(&self, publish: bool) {
         let store = self
             .store
             .lock()
@@ -379,31 +323,27 @@ impl SessionController {
             .lock()
             .expect("Session resources mutex poisoned")
             .take();
-        drop(store);
-        drop(lease);
-        drop(resources);
-        let mut state = self.state.lock().expect("Session mutex poisoned");
-        state.releasing = false;
-        state.released = true;
-        state.residency = Residency::Unloaded;
-        state.load_id = None;
-        self.publish(&mut state);
-        Ok(())
+        drop((store, lease, resources));
+        let mut s = self.lock();
+        s.lifecycle.releasing = false;
+        s.lifecycle.released = true;
+        s.lifecycle.residency = Residency::Unloaded;
+        s.lifecycle.load_id = None;
+        if publish {
+            self.publish(&mut s);
+        }
     }
-}
 
-impl SessionController {
     pub(crate) fn is_quiescent_owned(&self) -> bool {
-        let state = self.state.lock().expect("Session mutex poisoned");
-        state.active.is_none()
-            && !state.preparing
-            && !state.driver_running
-            && state.compaction.is_none()
-            && state.history_work.is_none()
-            && state.record_work.is_none()
-            && !state.scope_cleanup_pending
-            && !state.handoff_pending
+        let s = self.lock();
+        s.runner.active.is_none()
+            && !s.runner.preparing
+            && !s.runner.driver_running
+            && s.compactor.active.is_none()
+            && !s.metadata.activity_saving
+            && !s.team.handoff_pending
     }
+
     pub(crate) async fn wait_quiescent_owned(&self) {
         let mut snapshots = self.snapshots.subscribe();
         loop {
@@ -415,4 +355,14 @@ impl SessionController {
             }
         }
     }
+}
+
+fn take_worker_tasks(s: &mut SessionState) -> [Option<tokio::task::JoinHandle<()>>; 5] {
+    [
+        s.runner.driver_task.take(),
+        s.runner.load_task.take(),
+        s.runner.append_task.take(),
+        s.metadata.activity_task.take(),
+        s.compactor.task.take(),
+    ]
 }

@@ -1,3 +1,5 @@
+pub use minicore_host_protocol::{InteractionId, ToolCallId, ToolCallIdError};
+
 use crate::value::deserialize_from_str;
 use std::fmt;
 use std::str::FromStr;
@@ -17,14 +19,6 @@ pub enum IdError {
     ZeroPayload,
     #[error("cryptographic random source unavailable")]
     EntropyUnavailable,
-}
-
-#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
-pub enum ToolCallIdError {
-    #[error("tool call ID must be 1..=256 bytes")]
-    InvalidLength,
-    #[error("tool call ID must contain printable ASCII text")]
-    NonPrintable,
 }
 fn random_nonzero_bytes() -> Result<[u8; 16], IdError> {
     loop {
@@ -127,38 +121,4 @@ macro_rules! runtime_id {
     };
 }
 
-runtime_id!(InteractionId, "int_");
 runtime_id!(LoopId, "lup_");
-
-#[derive(Clone, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct ToolCallId(Box<str>);
-
-impl ToolCallId {
-    pub fn new(value: impl AsRef<str>) -> Result<Self, ToolCallIdError> {
-        let value = value.as_ref();
-        if value.is_empty() || value.len() > 256 {
-            return Err(ToolCallIdError::InvalidLength);
-        }
-        if !value
-            .bytes()
-            .all(|byte| (0x21..=0x7e).contains(&byte) && byte != b'"' && byte != b'\\')
-        {
-            return Err(ToolCallIdError::NonPrintable);
-        }
-        Ok(Self(value.into()))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl FromStr for ToolCallId {
-    type Err = ToolCallIdError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::new(value)
-    }
-}
-
-crate::value::string_newtype_serde!(ToolCallId);

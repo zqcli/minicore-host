@@ -2,101 +2,91 @@ use super::*;
 use crate::observation::*;
 
 impl Host {
+    fn host_state_event(&self, data: HostStateData) -> StateEvent {
+        StateEvent::Host {
+            host_id: self.id.clone(),
+            host_incarnation: self.incarnation.clone(),
+            data,
+        }
+    }
     pub(crate) fn publish_host_state_owned(&self) {
         let control = self.access.control_state_owned();
-        let state = self.state.lock().expect("Host mutex poisoned");
+        let s = self.lock_state();
+        let data = HostStateData {
+            lifecycle: s.lifecycle,
+            shutdown_strategy: s.shutdown_strategy,
+            shutdown_fault: s.shutdown_fault.clone(),
+            control,
+        };
         self.access
             .observation
-            .publish(ObservationEvent::State(StateEvent::Host {
-                host_id: self.id.clone(),
-                host_incarnation: self.incarnation.clone(),
-                data: HostStateData {
-                    lifecycle: state.lifecycle,
-                    shutdown_strategy: state.shutdown_strategy,
-                    shutdown_fault: state.shutdown_fault.clone(),
-                    control,
-                },
-            }));
+            .publish(ObservationEvent::State(self.host_state_event(data)));
     }
-    /// Register first, then read each direct owner's baseline under that owner's
-    /// own lock. New descendants are covered by the live scope throughout.
+    /// Register first, then read each direct owner's baseline under that owner's own lock.
     pub fn events_subscribe(
         &self,
-        caller: &CallerContext,
-        request: SubscribeRequest,
+        c: &CallerContext,
+        req: SubscribeRequest,
     ) -> Result<EventSubscription, Fault> {
-        let scope = request.scope.clone();
-        let states = request.categories.contains(&EventCategory::State);
-        let outputs = request.categories.contains(&EventCategory::Output);
-        let mut subscription = self.access.read(caller, || {
-            self.access
-                .observation
-                .register(caller, &self.access, request)
-        })?;
+        let scope = req.scope.clone();
+        let (states, outputs) = (
+            req.categories.contains(&EventCategory::State),
+            req.categories.contains(&EventCategory::Output),
+        );
+        let mut sub = self
+            .access
+            .read(c, || self.access.observation.register(c, &self.access, req))?;
+        let agents_vec = || {
+            self.lock_state()
+                .agents
+                .values()
+                .cloned()
+                .collect::<Vec<_>>()
+        };
         let sessions = match &scope {
             SubscriptionScope::Host { host_id } => {
                 self.check_host(host_id)?;
                 if states {
-                    let info = self.info(caller)?;
-                    subscription.result.initial_states.push(StateEvent::Host {
-                        host_id: info.host_id,
-                        host_incarnation: info.host_incarnation,
-                        data: HostStateData {
-                            lifecycle: info.lifecycle,
-                            shutdown_strategy: info.shutdown_strategy,
-                            shutdown_fault: info.shutdown_fault,
-                            control: info.control,
-                        },
-                    });
+                    let i = self.info(c)?;
+                    sub.result
+                        .initial_states
+                        .push(self.host_state_event(HostStateData {
+                            lifecycle: i.lifecycle,
+                            shutdown_strategy: i.shutdown_strategy,
+                            shutdown_fault: i.shutdown_fault,
+                            control: i.control,
+                        }));
                 }
-                let agents = self
-                    .state
-                    .lock()
-                    .expect("Host mutex poisoned")
-                    .agents
-                    .values()
-                    .cloned()
-                    .collect::<Vec<_>>();
                 let mut sessions = Vec::new();
-                for agent in agents {
-                    sessions.extend(agent.list_sessions(caller)?);
+                for a in agents_vec() {
+                    sessions.extend(a.list_sessions(c)?);
                 }
                 sessions
             }
             SubscriptionScope::Agent { host_id, agent_id } => {
                 self.check_host(host_id)?;
-                self.agent(caller, agent_id)?.list_sessions(caller)?
+                self.agent(c, agent_id)?.list_sessions(c)?
             }
             SubscriptionScope::Session {
                 agent_id,
                 session_id,
             } => vec![self.session(
-                caller,
+                c,
                 &SessionRef {
                     agent_id: agent_id.clone(),
                     session_id: session_id.clone(),
                 },
             )?],
             SubscriptionScope::Turn { session_id, .. } => {
-                // A TurnRef has its direct Session only. Resolve that Session
-                // through each Agent, never through an auxiliary global index.
-                let agents = self
-                    .state
-                    .lock()
-                    .expect("Host mutex poisoned")
-                    .agents
-                    .values()
-                    .cloned()
-                    .collect::<Vec<_>>();
                 let mut found = None;
-                for agent in agents {
-                    match agent.session(session_id) {
-                        Ok(session) => {
-                            found = Some(session);
+                for a in agents_vec() {
+                    match a.session(session_id) {
+                        Ok(s) => {
+                            found = Some(s);
                             break;
                         }
-                        Err(fault) if fault.kind() == Some(FaultKind::AgentSessionNotFound) => {}
-                        Err(fault) => return Err(fault),
+                        Err(f) if f.kind() == Some(FaultKind::AgentSessionNotFound) => {}
+                        Err(f) => return Err(f),
                     }
                 }
                 vec![found.ok_or_else(|| {
@@ -111,57 +101,49 @@ impl Host {
             SubscriptionScope::Turn { turn_id, .. } => Some(turn_id),
             _ => None,
         };
-        for session in sessions {
-            let (initial, positions) = descendant_baseline(
-                &session,
-                turn,
-                states,
-                outputs,
-                matches!(
-                    scope,
-                    SubscriptionScope::Host { .. } | SubscriptionScope::Agent { .. }
-                ),
-            )?;
-            subscription.result.initial_states.extend(initial);
-            subscription.result.output_positions.extend(positions);
+        let broad = matches!(
+            scope,
+            SubscriptionScope::Host { .. } | SubscriptionScope::Agent { .. }
+        );
+        for s in sessions {
+            let (init, pos) = descendant_baseline(&s, turn, states, outputs, broad)?;
+            sub.result.initial_states.extend(init);
+            sub.result.output_positions.extend(pos);
         }
-        self.access.read(caller, || Ok(subscription))
+        self.access.read(c, || Ok(sub))
     }
     pub fn events_unsubscribe(
         &self,
-        caller: &CallerContext,
-        request: &UnsubscribeRequest,
+        c: &CallerContext,
+        req: &UnsubscribeRequest,
     ) -> Result<UnsubscribeResult, Fault> {
-        self.access.read(caller, || {
+        self.access.read(c, || {
             self.access
                 .observation
-                .unsubscribe(caller.connection_number(), &request.subscription_id)
+                .unsubscribe(c.connection_number(), &req.subscription_id)
         })
     }
     pub fn session_states(
         &self,
-        caller: &CallerContext,
+        c: &CallerContext,
         target: &SessionRef,
     ) -> Result<SessionSubscription, Fault> {
-        self.session(caller, target)?.subscribe_state(caller)
+        self.session(c, target)?.subscribe_state(c)
     }
 }
 
-// Broad live scopes may race a descendant leaving after enumeration. A direct
-// Session/Turn target still reports its actual missing source, and every other
-// failure (including access revocation) remains a failure.
 fn descendant_baseline(
-    session: &crate::session::SessionController,
+    s: &crate::session::SessionController,
     turn: Option<&TurnId>,
     states: bool,
     outputs: bool,
     broad: bool,
 ) -> Result<(Vec<StateEvent>, Vec<OutputPosition>), Fault> {
-    match session.observation_baseline(turn, states, outputs) {
-        Err(fault) if broad && fault.kind() == Some(FaultKind::AgentSessionNotFound) => {
+    match s.observation_baseline(turn, states, outputs) {
+        Err(f) if broad && f.kind() == Some(FaultKind::AgentSessionNotFound) => {
             Ok((Vec::new(), Vec::new()))
         }
-        result => result,
+        res => res,
     }
 }
 
@@ -185,8 +167,8 @@ mod baseline_race_tests {
     #[tokio::test]
     async fn enumerated_descendant_reclaimed_before_baseline_does_not_fail_a_broad_scope() {
         let host = Host::memory(Arc::new(UnusedResources)).unwrap();
-        let connection = host.connect().unwrap();
-        let caller = connection.caller();
+        let conn = host.connect().unwrap();
+        let caller = conn.caller();
         let receipt = host
             .create_agent_async(
                 &caller,
@@ -205,10 +187,16 @@ mod baseline_race_tests {
             agent_id: receipt.agent_id.unwrap(),
             session_id: receipt.session_id.unwrap(),
         };
-        // This is exactly the retained Arc from a completed enumeration.
         let enumerated = host.session(&caller, &target).unwrap();
         let mut state = enumerated.subscribe_state(&caller).unwrap();
-        host.close_session(&caller, &target).unwrap();
+        host.session_close(
+            &caller,
+            SessionCloseRequest {
+                target: target.clone(),
+                operation_id: OperationId::new().unwrap(),
+            },
+        )
+        .unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
             while state.snapshot().is_ok() {
                 if state.changed().await.is_err() {
@@ -234,7 +222,7 @@ mod baseline_race_tests {
                         agent_id: target.agent_id,
                         session_id: target.session_id
                     },
-                    categories: [EventCategory::State].into_iter().collect()
+                    categories: [EventCategory::State].into_iter().collect(),
                 }
             )
             .is_err()

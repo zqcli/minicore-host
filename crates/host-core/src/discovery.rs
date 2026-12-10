@@ -76,8 +76,6 @@ pub struct AgentSummary {
     pub lifecycle: AgentLifecycle,
     pub config_revision: ConfigRevision,
     pub default_session_id: Option<SessionId>,
-    pub metadata_saving: bool,
-    pub metadata_fault: Option<Fault>,
     pub deletion: Option<DataDeletion>,
     pub sessions: Vec<SessionSummary>,
 }
@@ -138,7 +136,6 @@ pub struct SessionSummary {
     pub pending_interactions: usize,
     pub owned_work: Box<SessionOwnedWork>,
     pub block_reason: Option<BlockReason>,
-    pub metadata_fault: Option<Fault>,
     pub deletion: Option<DataDeletion>,
     pub end_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -155,9 +152,6 @@ pub struct SessionOwnedWork {
     pub model: bool,
     pub tools: Vec<OwnedToolWork>,
     pub preparing: bool,
-    /// Includes an accepted unconfirmed save after its worker reports a fault.
-    pub history_save: bool,
-    pub metadata_save: bool,
     pub compaction: Option<OwnedCompactionWork>,
     pub tool_cleanup: bool,
     pub scope_cleanup: bool,

@@ -1,7 +1,9 @@
+use std::collections::BTreeSet;
+
 use crate::model::ProviderReplay;
 use serde_json::Value;
 
-use crate::error::{DiagnosticCategory, DiagnosticCode, DiagnosticSummary};
+use crate::error::DiagnosticSummary;
 use crate::ids::ToolCallId;
 use crate::tools::{ToolName, ToolSpec};
 use crate::value::{Text, normalize_model_text};
@@ -16,6 +18,7 @@ use super::ModelDriverProgress;
 
 pub(super) struct Assembler<'a> {
     request_tools: &'a [ToolSpec],
+    prior_tool_call_ids: Option<&'a BTreeSet<ToolCallId>>,
     slots: Vec<PartSlot>,
     text: String,
     reasoning: String,
@@ -59,9 +62,13 @@ struct ToolAssembly {
 }
 
 impl<'a> Assembler<'a> {
-    pub(super) fn new(request_tools: &'a [ToolSpec]) -> Self {
+    pub(super) fn new(
+        request_tools: &'a [ToolSpec],
+        prior_tool_call_ids: Option<&'a BTreeSet<ToolCallId>>,
+    ) -> Self {
         Self {
             request_tools,
+            prior_tool_call_ids,
             slots: Vec::new(),
             text: String::new(),
             reasoning: String::new(),
@@ -121,6 +128,18 @@ impl<'a> Assembler<'a> {
                     return Err(assembler_error(
                         ModelErrorKind::UnexpectedToolCall,
                         "unexpected tool call in model response",
+                    ));
+                }
+                if self
+                    .prior_tool_call_ids
+                    .is_some_and(|prior| prior.contains(&tool_call_id))
+                {
+                    return Err(ModelError::started(
+                        ModelErrorKind::InvalidProviderResponse,
+                        DiagnosticSummary::static_text(
+                            "provider reused a tool_call_id from an earlier turn step",
+                            false,
+                        ),
                     ));
                 }
                 if self
@@ -459,13 +478,8 @@ fn normalized_delta(delta: Text, ended_with_cr: &mut bool) -> Text {
 }
 
 fn assembler_error(kind: ModelErrorKind, message: &str) -> ModelError {
-    let diagnostic = DiagnosticSummary::new(
-        DiagnosticCode::ModelMalformedResponse,
-        DiagnosticCategory::Model,
-        Text::new(message),
-        false,
-    )
-    .expect("valid diagnostic text");
+    let diagnostic =
+        DiagnosticSummary::new(Text::new(message), false).expect("valid diagnostic text");
     ModelError::started(kind, diagnostic)
 }
 
@@ -478,7 +492,7 @@ mod tests {
     fn completed_tool_releases_raw_buffer_and_remains_in_partial() {
         let tools =
             [ToolSpec::new("echo".parse().unwrap(), "echo", json!({"type": "object"})).unwrap()];
-        let mut assembler = Assembler::new(&tools);
+        let mut assembler = Assembler::new(&tools, None);
         let id: ToolCallId = "completed-call".parse().unwrap();
         let expected = json!({"value": "🐈".repeat(8_192)});
         assembler
@@ -514,7 +528,7 @@ mod tests {
     fn web_search_updates_assemble_enrich_and_survive_partial() {
         use crate::model::WebSearchSource;
 
-        let mut assembler = Assembler::new(&[]);
+        let mut assembler = Assembler::new(&[], None);
         assert!(matches!(
             assembler
                 .push(ModelEvent::WebSearchUpdate {
@@ -614,7 +628,7 @@ mod tests {
         );
 
         // Interrupted search is retained in ModelPartial with its live phase.
-        let mut interrupted = Assembler::new(&[]);
+        let mut interrupted = Assembler::new(&[], None);
         interrupted
             .push(ModelEvent::WebSearchUpdate {
                 id: "ws_live".into(),

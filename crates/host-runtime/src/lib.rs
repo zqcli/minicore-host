@@ -1,3 +1,4 @@
+pub mod diagnostics;
 pub mod error;
 pub mod execution;
 pub mod history;
@@ -18,7 +19,7 @@ pub use history::{
     AssistantHistory, HistoryItem, HistoryView, SummaryHistory, ToolResultHistory, UserHistory,
     UserMessageKind,
 };
-pub use ids::{InteractionId, LoopId, ToolCallId};
+pub use ids::{IdError, InteractionId, LoopId, ToolCallId, ToolCallIdError};
 pub use interaction::{InteractionAnswer, InteractionKind, PendingInteraction};
 pub use model::ModelRetryProgress;
 pub use time::DeadlineSource;

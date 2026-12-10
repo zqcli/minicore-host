@@ -1,3 +1,4 @@
+//! Persistent Session construction from disk records and fork/parent builders.
 use super::*;
 use crate::backend::JournalHistory;
 
@@ -27,44 +28,36 @@ impl SessionController {
             enabled,
         );
         let mutable = Arc::get_mut(&mut owner).expect("new unpublished Session");
-        *mutable
-            .root_lease
-            .get_mut()
-            .expect("Session lease mutex poisoned") = Some(Arc::new(store.clone()));
-        *mutable
-            .store
-            .get_mut()
-            .expect("Session store mutex poisoned") = Some(store);
-        let state = mutable.state.get_mut().expect("Session mutex poisoned");
-        state.record_base = Some(record.clone());
-        // Edit snapshots are retained observations, not independently durable
-        // records. A reopened Session must not claim an empty complete list.
-        state.edits_complete = !reopened;
-        state.info.created_at = record.data.created_at;
-        state.info.last_activity_at = record.data.last_activity_at;
-        state.info.title = record.data.title.clone();
-        state.info.first_user_preview = record.data.first_user_preview.clone();
-        state.last_outcome = record.data.last_outcome;
-        state.info.tree_parent = record.data.tree_parent.clone();
-        state.info.forked_from = record.data.forked_from.clone();
-        state.inherited_history_len = record.data.inherited_history_len;
-        state.preview_needs_history = reopened && state.info.first_user_preview.is_none();
-        state.info.config_revision = record.data.config_revision;
-        state.info.agent_config_revision = record.data.agent_config_revision;
-        state.info.delegated_by = record.data.parent.clone();
-        state.info.delegation_root = record
+        *mutable.root_lease.get_mut().expect("lease poisoned") = Some(Arc::new(store.clone()));
+        *mutable.store.get_mut().expect("store poisoned") = Some(store);
+        let s = mutable.state.get_mut().expect("Session mutex poisoned");
+        s.metadata.record_base = Some(record.clone());
+        s.live_output.edits_complete = !reopened;
+        s.info.created_at = record.data.created_at;
+        s.info.last_activity_at = record.data.last_activity_at;
+        s.info.title = record.data.title.clone();
+        s.info.first_user_preview = record.data.first_user_preview.clone();
+        s.runner.last_outcome = record.data.last_outcome;
+        s.info.tree_parent = record.data.tree_parent.clone();
+        s.info.forked_from = record.data.forked_from.clone();
+        s.transcript.inherited_len = record.data.inherited_history_len;
+        s.transcript.preview_needs_history = reopened && s.info.first_user_preview.is_none();
+        s.info.config_revision = record.data.config_revision;
+        s.info.agent_config_revision = record.data.agent_config_revision;
+        s.info.delegated_by = record.data.parent.clone();
+        s.info.delegation_root = record
             .data
             .delegation_root
             .clone()
             .or_else(|| record.data.parent.clone());
-        state.external_session = record.data.external_session.clone();
-        state.external_context = record.data.external_context.clone();
+        s.external.session = record.data.external_session.clone();
+        s.external.context = record.data.external_context.clone();
         if let Some(closed) = &record.data.closed {
-            state.end_reason = Some(closed.reason.clone());
-            state.lifecycle = SessionLifecycle::Closed;
+            s.lifecycle.end_reason = Some(closed.reason.clone());
+            s.lifecycle.lifecycle = SessionLifecycle::Closed;
         }
         mutable.snapshots.send_replace(Self::make_snapshot(
-            state,
+            s,
             &mutable.host_id,
             &mutable.incarnation,
             &mutable.agent_id,
@@ -72,41 +65,39 @@ impl SessionController {
         ));
         owner
     }
-}
 
-impl SessionController {
     pub(crate) fn storage_mode(&self) -> StorageMode {
         self.backend.mode()
     }
-}
 
-impl SessionController {
     pub(crate) fn notify_parent_on_change(mut self: Arc<Self>, changed: Arc<Notify>) -> Arc<Self> {
         Arc::get_mut(&mut self)
             .expect("unpublished Session")
             .parent_changed = Some(changed);
         self
     }
+
     pub(crate) fn hold_root(mut self: Arc<Self>, lease: Option<Arc<dyn Send + Sync>>) -> Arc<Self> {
         *Arc::get_mut(&mut self)
             .expect("unpublished Session")
             .root_lease
             .get_mut()
-            .expect("Session lease mutex poisoned") = lease;
+            .expect("lease poisoned") = lease;
         self
     }
+
     pub(crate) fn with_fork_origin(
         mut self: Arc<Self>,
         parent: Option<SessionRef>,
         origin: SessionForkOrigin,
     ) -> Arc<Self> {
-        let state = Arc::get_mut(&mut self)
+        let s = Arc::get_mut(&mut self)
             .expect("unpublished Session")
             .state
             .get_mut()
             .expect("Session mutex poisoned");
-        state.info.tree_parent = parent;
-        state.info.forked_from = Some(origin);
+        s.info.tree_parent = parent;
+        s.info.forked_from = Some(origin);
         self
     }
 }

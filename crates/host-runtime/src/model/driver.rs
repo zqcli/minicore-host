@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -8,7 +9,7 @@ use tokio::sync::mpsc;
 use tokio::time::Instant as TokioInstant;
 use tokio_util::sync::CancellationToken;
 
-use crate::ids::LoopId;
+use crate::ids::{LoopId, ToolCallId};
 use crate::time::{DeadlineSource, effective_deadline};
 use crate::value::Text;
 
@@ -16,7 +17,21 @@ use super::port::{Model, ModelCallContext, ModelDescriptor};
 #[cfg(test)]
 use super::response::ModelEvent;
 use super::{DeliveryState, ModelError, ModelErrorKind, WebSearchCall};
-use super::{ModelRequest, ModelResponse, ModelRetryProgress};
+use super::{ModelRequest, ModelResponse};
+
+/// An actual model retry wait, associated with its enclosing request.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ModelRetryProgress {
+    /// Total attempt number including the initial call, starting at two for retries.
+    pub attempt: u8,
+    pub max_attempts: u8,
+    /// The preceding attempt's original structured failure.
+    pub error: ModelError,
+    /// Source wall-clock estimate for display, never used to schedule execution.
+    pub retry_at: SystemTime,
+    /// The monotonic target actually used by the driver's backoff wait.
+    pub retry_deadline: TokioInstant,
+}
 
 mod assembler;
 mod failure;
@@ -79,6 +94,8 @@ pub struct ModelCallParams {
     /// Optional opaque affinity key (typically the owning Session ID) for
     /// provider cache routing and connection reuse.
     pub session_id: Option<Arc<str>>,
+    /// Optional set of `ToolCallId`s already emitted in earlier steps of this Turn.
+    pub prior_tool_call_ids: Option<Arc<BTreeSet<ToolCallId>>>,
 }
 
 type Observer<'a> = &'a mut (dyn FnMut(ModelCallEvent) + Send);
@@ -217,6 +234,7 @@ impl<'a> ModelDriver<'a> {
                 .run_attempt(
                     &request,
                     attempt_context,
+                    params.prior_tool_call_ids.as_deref(),
                     deadline.source(),
                     start,
                     observer,
@@ -280,6 +298,7 @@ impl<'a> ModelDriver<'a> {
         &self,
         request: &ModelRequest,
         context: ModelCallContext,
+        prior_tool_call_ids: Option<&BTreeSet<ToolCallId>>,
         deadline_source: DeadlineSource,
         start: super::ModelStartFuture<'_>,
         observer: Observer<'_>,
@@ -316,7 +335,7 @@ impl<'a> ModelDriver<'a> {
 
         let mut stream = stream;
         let _stream_cancel = cancellation.clone().drop_guard();
-        let mut assembler = Assembler::new(request.tools());
+        let mut assembler = Assembler::new(request.tools(), prior_tool_call_ids);
         let result = async {
             loop {
                 let next = AssertUnwindSafe(stream.next()).catch_unwind();

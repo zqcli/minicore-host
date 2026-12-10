@@ -1,7 +1,7 @@
 //! Transport facts only. The provider has no Host registry or invented local
 //! chain. The owning Session separately reports authoritative Runtime outcomes.
 use futures_util::Stream;
-use minicore_host_diagnostics::{Context, EventData, EventSpec, Scope};
+use minicore_host_runtime::diagnostics::{Context, EventData, EventSpec, Scope};
 use minicore_host_runtime::model::{
     DeliveryState, ModelCallContext, ModelError, ModelErrorKind, ModelEvent, ModelStream,
     RetryHint, Usage,

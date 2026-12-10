@@ -1,6 +1,6 @@
 //! Explicit scheduling test doubles around real configuration owner and storage.
 use super::{tests::*, *};
-use crate::{CallerContext, Host};
+use crate::Host;
 use std::{
     sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
@@ -72,33 +72,6 @@ fn request(
         expected_revision,
     }
 }
-fn progress(host: &Host, caller: &CallerContext, operation: &OperationId) -> HostReloadReceipt {
-    match host.receipt_get(caller, operation).unwrap() {
-        Receipt::HostReload(receipt) => receipt,
-        other => panic!("wrong owner facts: {other:?}"),
-    }
-}
-async fn settled_reload(
-    host: &Host,
-    caller: &CallerContext,
-    operation: &OperationId,
-) -> HostReloadReceipt {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let receipt = progress(host, caller, operation);
-            if !matches!(
-                receipt.result,
-                HostReloadResult::Preparing { .. } | HostReloadResult::Applying { .. }
-            ) && !host.configuration.status().0
-            {
-                return receipt;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap()
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn canonical_reload_owns_preparation_save_and_force_cleanup_after_waiter_disconnect() {
@@ -125,23 +98,14 @@ async fn canonical_reload_owns_preparation_save_and_force_cleanup_after_waiter_d
     let observer = host.connect().unwrap();
     let save_gate = gate(&host);
     let request = request(&host, config("new"), 0);
-    let operation = request.operation_id.clone();
-    // The client wait is independently cancellable after Host::reload returns.
+    // The client wait is independently cancellable while Host::reload owns completion.
     let waiter = {
         let host = host.clone();
         let caller = original.caller();
-        tokio::spawn(async move {
-            let receipt = host.reload(&caller, request).unwrap();
-            std::future::pending::<()>().await;
-            receipt
-        })
+        tokio::spawn(async move { host.reload(&caller, request).await })
     };
     prepare_gate.entered.acquire().await.unwrap().forget();
-    let formed = progress(&host, &observer.caller(), &operation);
-    assert_eq!(
-        formed.result,
-        HostReloadResult::Preparing { config_revision: 0 }
-    );
+    assert!(host.configuration.status().0);
     waiter.abort();
     assert!(waiter.await.unwrap_err().is_cancelled());
     original.close();
@@ -159,16 +123,9 @@ async fn canonical_reload_owns_preparation_save_and_force_cleanup_after_waiter_d
         host.info(&observer.caller()).unwrap().lifecycle,
         HostLifecycle::Stopping
     );
-    assert_eq!(
-        host.config_get(&observer.caller()).unwrap().config.name,
-        "old"
-    );
+    assert_eq!(host.configuration.snapshot().config.name, "old");
     prepare_gate.release.add_permits(1);
     save_gate.entered.acquire().await.unwrap().forget();
-    assert_eq!(
-        progress(&host, &observer.caller(), &operation).result,
-        HostReloadResult::Applying { config_revision: 0 }
-    );
     assert!(host.info(&old_reader.caller()).is_ok());
     assert_eq!(
         host.info(&operator.caller()).unwrap().lifecycle,
@@ -177,16 +134,10 @@ async fn canonical_reload_owns_preparation_save_and_force_cleanup_after_waiter_d
     save_gate.release.add_permits(1);
     stopped(&host, &operator.caller()).await;
     assert_eq!(
-        progress(&host, &observer.caller(), &operation).result,
-        HostReloadResult::Applied {
-            config_revision: 1,
-            agents: Vec::new()
-        }
+        host.config_get(&observer.caller()).unwrap().config_revision,
+        1
     );
-    assert_eq!(
-        formed.result,
-        HostReloadResult::Preparing { config_revision: 0 }
-    );
+    assert_eq!(host.configuration.snapshot().config.name, "new");
     assert!(host.info(&old_reader.caller()).is_err());
     assert!(host.info(&observer.caller()).is_ok());
     let stored: serde_json::Value =
@@ -195,7 +146,7 @@ async fn canonical_reload_owns_preparation_save_and_force_cleanup_after_waiter_d
     assert_eq!(stored["data"]["configuration"]["source"], "file");
     assert_eq!(
         stored["data"]["configuration"]["fingerprint"],
-        minicore_host_storage::configuration_fingerprint(&config("new")).unwrap()
+        crate::storage::configuration_fingerprint(&config("new")).unwrap()
     );
     assert!(stored["data"]["configuration"].get("config").is_none());
     assert_eq!(stored["data"]["config_revision"], 1);
@@ -213,33 +164,23 @@ async fn canonical_preparation_failures_remain_queryable_after_later_success() {
     let connection = host.connect().unwrap();
     let caller = connection.caller();
     let network = host.connect_network("old-key").unwrap();
-    let mut failures = Vec::new();
     for name in ["prepare failure", "changed by preparer", ""] {
         let request = request(&host, config(name), 0);
-        let operation = request.operation_id.clone();
-        let formed = host.reload(&caller, request).unwrap();
-        let failed = settled_reload(&host, &caller, &operation).await;
+        let failed = host.reload(&caller, request).await.unwrap();
         assert!(
-            matches!(failed.result, HostReloadResult::Failed { config_revision: 0, ref error } if error.kind() == Some(FaultKind::HostConfigInvalid))
+            matches!(failed, HostReloadResult::Failed { config_revision: 0, ref error } if error.kind() == Some(FaultKind::HostConfigInvalid))
         );
-        assert!(matches!(formed.result, HostReloadResult::Preparing { .. }));
-        assert_eq!(host.config_get(&caller).unwrap().config.name, "old");
+        assert_eq!(host.configuration.snapshot().config.name, "old");
         assert!(host.info(&network.caller()).is_ok());
-        failures.push(failed);
     }
     let request = request(&host, config("new"), 0);
-    let operation = request.operation_id.clone();
-    host.reload(&caller, request).unwrap();
     assert_eq!(
-        settled_reload(&host, &caller, &operation).await.result,
+        host.reload(&caller, request).await.unwrap(),
         HostReloadResult::Applied {
             config_revision: 1,
             agents: Vec::new()
         }
     );
-    for failed in failures {
-        assert_eq!(progress(&host, &caller, &failed.operation_id), failed);
-    }
     assert_eq!(prep.calls.load(Ordering::SeqCst), 3);
 }
 
@@ -258,35 +199,26 @@ async fn canonical_reload_rejects_before_acceptance_and_never_rebinds_old_author
         (original.caller(), 1, FaultKind::HostConfigConflict),
     ] {
         let request = request(&host, config("new"), revision);
-        let operation = request.operation_id.clone();
         assert_eq!(
-            host.reload(&caller, request).unwrap_err().kind(),
+            host.reload(&caller, request).await.unwrap_err().kind(),
             Some(kind)
-        );
-        assert_eq!(
-            host.receipt_get(&reader.caller(), &operation)
-                .unwrap_err()
-                .kind(),
-            Some(FaultKind::HostReceiptNotFound)
         );
     }
     assert_eq!(prep.calls.load(Ordering::SeqCst), 0);
-    let accepted = host
-        .reload(&original.caller(), request(&host, config("first"), 0))
-        .unwrap();
+    let first_req = request(&host, config("first"), 0);
+    let accepted = {
+        let host = host.clone();
+        let caller = original.caller();
+        tokio::spawn(async move { host.reload(&caller, first_req).await })
+    };
     prepare_gate.entered.acquire().await.unwrap().forget();
     let contender = request(&host, config("competing"), 0);
-    let contender_operation = contender.operation_id.clone();
     assert_eq!(
         host.reload(&original.caller(), contender)
+            .await
             .unwrap_err()
             .kind(),
         Some(FaultKind::HostConfigConflict)
-    );
-    assert!(
-        host.receipts(&reader.caller(), &contender_operation)
-            .unwrap()
-            .is_empty()
     );
     let old_caller = original.caller();
     original.close();
@@ -294,6 +226,7 @@ async fn canonical_reload_rejects_before_acceptance_and_never_rebinds_old_author
     assert!(next.initial_info().can_operate);
     assert!(
         host.reload(&old_caller, request(&host, config("old connection"), 0))
+            .await
             .is_err()
     );
     host.shutdown(
@@ -306,6 +239,7 @@ async fn canonical_reload_rejects_before_acceptance_and_never_rebinds_old_author
     .unwrap();
     assert_eq!(
         host.reload(&next.caller(), request(&host, config("too late"), 0))
+            .await
             .unwrap_err()
             .kind(),
         Some(FaultKind::HostLifecycleUnavailable)
@@ -313,7 +247,7 @@ async fn canonical_reload_rejects_before_acceptance_and_never_rebinds_old_author
     prepare_gate.release.add_permits(1);
     stopped(&host, &next.caller()).await;
     assert_eq!(
-        progress(&host, &next.caller(), &accepted.operation_id).result,
+        accepted.await.unwrap().unwrap(),
         HostReloadResult::Applied {
             config_revision: 1,
             agents: Vec::new()
@@ -339,33 +273,30 @@ async fn canonical_mixed_restart_rejects_every_change_but_unchanged_restart_fiel
     mixed.name = "new".into();
     mixed.remote.listen = Some("127.0.0.1:4322".parse().unwrap());
     mixed.logging.level = LogLevel::Trace;
-    let accepted = host.reload(&caller, request(&host, mixed, 0)).unwrap();
-    let receipt = settled_reload(&host, &caller, &accepted.operation_id).await;
+    let result = host
+        .reload(&caller, request(&host, mixed, 0))
+        .await
+        .unwrap();
     assert_eq!(
-        receipt.result,
+        result,
         HostReloadResult::RestartRequired {
             config_revision: 0,
             fields: vec![RestartField::RemoteListen, RestartField::Logging]
         }
     );
-    assert_eq!(progress(&host, &caller, &receipt.operation_id), receipt);
-    assert_eq!(host.config_get(&caller).unwrap().config, initial);
+    assert_eq!(host.configuration.snapshot().config, initial);
     assert!(host.info(&network.caller()).is_ok());
     assert_eq!(prep.calls.load(Ordering::SeqCst), 1);
     initial.name = "valid hot change".into();
-    let hot = host
-        .reload(&caller, request(&host, initial.clone(), 0))
-        .unwrap();
+    let hot = request(&host, initial.clone(), 0);
     assert_eq!(
-        settled_reload(&host, &caller, &hot.operation_id)
-            .await
-            .result,
+        host.reload(&caller, hot).await.unwrap(),
         HostReloadResult::Applied {
             config_revision: 1,
             agents: Vec::new()
         }
     );
-    assert_eq!(host.config_get(&caller).unwrap().config, initial);
+    assert_eq!(host.configuration.snapshot().config, initial);
     assert!(host.info(&network.caller()).is_err());
 }
 
@@ -394,18 +325,19 @@ async fn canonical_actual_save_failure_retains_failed_facts_and_original_live_ke
     let path = directory.path().join("host.json");
     std::fs::remove_file(&path).unwrap();
     std::fs::create_dir(&path).unwrap();
-    let formed = host
+    let failed = host
         .reload(&caller, request(&host, config("new"), 0))
+        .await
         .unwrap();
-    let failed = settled_reload(&host, &caller, &formed.operation_id).await;
     assert!(
-        matches!(failed.result, HostReloadResult::Failed { config_revision: 0, ref error } if error.kind() == Some(FaultKind::HostStorageUnavailable))
+        matches!(failed, HostReloadResult::Failed { config_revision: 0, ref error } if error.kind() == Some(FaultKind::HostStorageUnavailable))
     );
-    assert_eq!(host.config_get(&caller).unwrap().config.name, "old");
+    assert_eq!(host.configuration.snapshot().config.name, "old");
     assert!(host.info(&network.caller()).is_ok());
     assert!(host.connect_network("new-key").is_err());
     assert_eq!(
         host.reload(&caller, request(&host, config("no implicit retry"), 0))
+            .await
             .unwrap_err()
             .kind(),
         Some(FaultKind::HostConfigConflict)
@@ -431,8 +363,6 @@ async fn canonical_actual_save_failure_retains_failed_facts_and_original_live_ke
     })
     .await
     .unwrap();
-    assert_eq!(progress(&host, &caller, &formed.operation_id), failed);
-    assert!(matches!(formed.result, HostReloadResult::Preparing { .. }));
 }
 
 #[tokio::test]
@@ -446,11 +376,8 @@ async fn canonical_key_rotation_keeps_local_calls_and_duplicate_ids_are_not_repl
     let local_reader = host.connect().unwrap();
     let request = request(&host, config("first"), 0);
     let operation = request.operation_id.clone();
-    let formed = host.reload(&original.caller(), request).unwrap();
     assert_eq!(
-        settled_reload(&host, &local_reader.caller(), &operation)
-            .await
-            .result,
+        host.reload(&original.caller(), request).await.unwrap(),
         HostReloadResult::Applied {
             config_revision: 1,
             agents: Vec::new()
@@ -459,10 +386,6 @@ async fn canonical_key_rotation_keeps_local_calls_and_duplicate_ids_are_not_repl
     assert!(host.info(&original.caller()).is_err());
     let new_connection = host.connect_network("new-key").unwrap();
     assert!(new_connection.initial_info().can_operate);
-    assert_eq!(
-        progress(&host, &new_connection.caller(), &operation).operation_id,
-        operation
-    );
     write_candidate(&host, &config("second"));
     let second = host
         .reload(
@@ -472,44 +395,23 @@ async fn canonical_key_rotation_keeps_local_calls_and_duplicate_ids_are_not_repl
                 expected_revision: 1,
             },
         )
+        .await
         .unwrap();
-    assert!(matches!(
-        second.result,
-        HostReloadResult::Preparing { config_revision: 1 }
-    ));
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while host
-            .config_get(&local_reader.caller())
-            .unwrap()
-            .config_revision
-            != 2
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
     assert_eq!(
-        host.receipt_get(&new_connection.caller(), &operation)
-            .unwrap_err()
-            .kind(),
-        Some(FaultKind::HostReceiptAmbiguous)
+        second,
+        HostReloadResult::Applied {
+            config_revision: 2,
+            agents: Vec::new()
+        }
     );
     assert_eq!(
-        host.receipts(&local_reader.caller(), &operation)
+        host.config_get(&local_reader.caller())
             .unwrap()
-            .len(),
+            .config_revision,
         2
     );
-    assert_eq!(
-        host.config_get(&local_reader.caller()).unwrap().config.name,
-        "second"
-    );
+    assert_eq!(host.configuration.snapshot().config.name, "second");
     assert_eq!(prep.calls.load(Ordering::SeqCst), 2);
-    assert!(matches!(
-        formed.result,
-        HostReloadResult::Preparing { config_revision: 0 }
-    ));
     // Same actual key in the second publication did not revoke the connection.
     assert!(host.info(&new_connection.caller()).is_ok());
 }
@@ -566,19 +468,18 @@ async fn canonical_publication_and_force_wait_for_real_resource_drop_outside_loc
     let _configuration_directory = bind_directory(&host);
     let connection = host.connect().unwrap();
     let caller = connection.caller();
-    let formed = host
-        .reload(&caller, request(&host, config("new"), 0))
-        .unwrap();
+    let req = request(&host, config("new"), 0);
+    let waiter = {
+        let host = host.clone();
+        let caller = caller.clone();
+        tokio::spawn(async move { host.reload(&caller, req).await })
+    };
     tokio::time::timeout(Duration::from_secs(5), cleanup.entered.acquire())
         .await
         .expect("resource cleanup must start after publication")
         .unwrap()
         .forget();
     assert_eq!(host.config_get(&caller).unwrap().config_revision, 1);
-    assert_eq!(
-        progress(&host, &caller, &formed.operation_id).result,
-        HostReloadResult::Applying { config_revision: 1 }
-    );
     host.shutdown(
         &caller,
         HostShutdownRequest {
@@ -594,7 +495,7 @@ async fn canonical_publication_and_force_wait_for_real_resource_drop_outside_loc
     drop(release);
     stopped(&host, &caller).await;
     assert_eq!(
-        progress(&host, &caller, &formed.operation_id).result,
+        waiter.await.unwrap().unwrap(),
         HostReloadResult::Applied {
             config_revision: 1,
             agents: Vec::new()
@@ -608,17 +509,12 @@ async fn unassembled_host_does_not_claim_reload_is_available() {
     let _configuration_directory = bind_directory(&host);
     let connection = host.connect().unwrap();
     let request = request(&host, config("new"), 0);
-    let operation = request.operation_id.clone();
     assert_eq!(
         host.reload(&connection.caller(), request)
+            .await
             .unwrap_err()
             .kind(),
         Some(FaultKind::HostMethodUnavailable)
-    );
-    assert!(
-        host.receipts(&connection.caller(), &operation)
-            .unwrap()
-            .is_empty()
     );
 }
 
@@ -648,13 +544,10 @@ async fn reload_candidates_cannot_replace_the_initial_application_preparer() {
     let connection = host.connect().unwrap();
     let caller = connection.caller();
     for revision in 0..2 {
-        let accepted = host
-            .reload(&caller, request(&host, config("new"), revision))
-            .unwrap();
         assert_eq!(
-            settled_reload(&host, &caller, &accepted.operation_id)
+            host.reload(&caller, request(&host, config("new"), revision))
                 .await
-                .result,
+                .unwrap(),
             HostReloadResult::Applied {
                 config_revision: revision + 1,
                 agents: Vec::new()

@@ -1,6 +1,6 @@
 //! Named model, tool and journal fixtures for Session owner scenarios.
 use super::*;
-use minicore_host_storage::testing::read_history_text;
+use crate::storage::testing::read_history_text;
 
 pub(super) struct FixtureModel {
     pub(super) descriptor: ModelDescriptor,
@@ -26,9 +26,12 @@ impl Model for RejectedModel {
 }
 
 pub(super) fn upstream_rejection() -> minicore_host_runtime::model::ModelError {
-    use minicore_host_runtime::model::{ModelError, ModelErrorKind, ModelUpstreamDetails};
+    use minicore_host_runtime::{
+        error::DiagnosticSummary,
+        model::{ModelError, ModelErrorKind, ModelUpstreamDetails},
+    };
     ModelError::unknown(ModelErrorKind::UpstreamUnclassified,
-        DiagnosticSummary::new(DiagnosticCode::ModelUnavailable, DiagnosticCategory::Model,
+        DiagnosticSummary::new(
             Text::new("provider HTTP 503: Original 原因\nTry another parameter.\nprovider_type: future_type\nprovider_code: future_code\nrequest_id: req_original"), false).unwrap())
         .with_upstream(ModelUpstreamDetails {
             http_status: Some(503), provider_type: Some("future_type".into()),
@@ -144,7 +147,7 @@ pub(super) fn setup(
             agent_id.clone(),
             host_id.clone(),
             AgentData {
-                configuration: minicore_host_storage::AgentConfiguration::Inline {
+                configuration: crate::storage::AgentConfiguration::Inline {
                     name: "fixture".into(),
                     config: AgentConfig::default(),
                 },
@@ -216,7 +219,7 @@ pub(super) fn install_metadata_owner(fixture: &Fixture) {
     let mut state = fixture.session.state.lock().unwrap();
     state.info.created_at = record.data.created_at;
     state.info.last_activity_at = record.data.last_activity_at;
-    state.record_base = Some(record);
+    state.metadata.record_base = Some(record);
 }
 pub(super) fn send(fixture: &Fixture, text: &str) -> MessageAccepted {
     fixture
@@ -265,7 +268,7 @@ impl HistoryBackend for GatedJournal {
     fn load(&self) -> LoadFuture<'_> {
         self.inner.load()
     }
-    fn append<'a>(&'a self, entries: Vec<minicore_host_storage::HistoryRecord>) -> SaveFuture<'a> {
+    fn append<'a>(&'a self, entries: Vec<crate::storage::HistoryRecord>) -> SaveFuture<'a> {
         Box::pin(async move {
             let number = self.count.fetch_add(1, Ordering::SeqCst);
             let gate = self.gates.lock().unwrap().pop_front();
@@ -289,7 +292,7 @@ impl HistoryBackend for FailedSave {
     fn load(&self) -> LoadFuture<'_> {
         self.inner.load()
     }
-    fn append<'a>(&'a self, _: Vec<minicore_host_storage::HistoryRecord>) -> SaveFuture<'a> {
+    fn append<'a>(&'a self, _: Vec<crate::storage::HistoryRecord>) -> SaveFuture<'a> {
         self.count.fetch_add(1, Ordering::SeqCst);
         Box::pin(async {
             Err(Fault::new(
@@ -304,9 +307,6 @@ pub(super) struct FailureJournal {
     pub(super) inner: Arc<JournalHistory>,
     pub(super) failures: Mutex<VecDeque<Option<crate::backend::TestAppendFault>>>,
     pub(super) appends: AtomicUsize,
-    pub(super) reconciles: AtomicUsize,
-    pub(super) reconcile_gate: Option<Arc<Semaphore>>,
-    pub(super) reconcile_entered: mpsc::UnboundedSender<()>,
 }
 impl HistoryBackend for FailureJournal {
     fn mode(&self) -> StorageMode {
@@ -315,22 +315,12 @@ impl HistoryBackend for FailureJournal {
     fn load(&self) -> LoadFuture<'_> {
         self.inner.load()
     }
-    fn append<'a>(&'a self, entries: Vec<minicore_host_storage::HistoryRecord>) -> SaveFuture<'a> {
+    fn append<'a>(&'a self, entries: Vec<crate::storage::HistoryRecord>) -> SaveFuture<'a> {
         self.appends.fetch_add(1, Ordering::SeqCst);
         if let Some(failure) = self.failures.lock().unwrap().pop_front().flatten() {
             self.inner.inject_next_append_fault(failure);
         }
         self.inner.append(entries)
-    }
-    fn reconcile(&self) -> SaveFuture<'_> {
-        Box::pin(async move {
-            self.reconciles.fetch_add(1, Ordering::SeqCst);
-            let _ = self.reconcile_entered.send(());
-            if let Some(gate) = &self.reconcile_gate {
-                gate.acquire().await.unwrap().forget();
-            }
-            self.inner.reconcile().await
-        })
     }
     fn release(&self) -> Pin<Box<dyn Future<Output = Result<(), Fault>> + Send + '_>> {
         self.inner.release()
@@ -340,9 +330,7 @@ pub(super) fn failure_setup(
     model: Arc<dyn Model>,
     tools: ToolSet,
     failures: Vec<Option<crate::backend::TestAppendFault>>,
-    gate: Option<Arc<Semaphore>>,
-) -> (Fixture, Arc<FailureJournal>, mpsc::UnboundedReceiver<()>) {
-    let (entered, received) = mpsc::unbounded_channel();
+) -> (Fixture, Arc<FailureJournal>) {
     let captured = Arc::new(Mutex::new(None));
     let out = captured.clone();
     let fixture = setup(Arc::new(Resources { model, tools }), |inner| {
@@ -350,37 +338,20 @@ pub(super) fn failure_setup(
             inner,
             failures: Mutex::new(failures.into()),
             appends: AtomicUsize::new(0),
-            reconciles: AtomicUsize::new(0),
-            reconcile_gate: gate,
-            reconcile_entered: entered,
         });
         *out.lock().unwrap() = Some(backend.clone());
         backend
     });
     let backend = captured.lock().unwrap().take().unwrap();
-    (fixture, backend, received)
+    (fixture, backend)
 }
-pub(super) async fn blocked(fixture: &Fixture) -> TurnInfo {
+pub(super) async fn until_blocked(fixture: &Fixture) {
     until(fixture, |state| {
-        !state.driver_running
-            && state.history_work.is_some()
-            && !state.history_work.as_ref().is_some_and(|work| work.running)
-            && state
-                .active
-                .as_ref()
-                .is_some_and(|active| active.info.state == TurnState::Finalizing)
+        !state.runner.driver_running
+            && state.runner.active.is_none()
+            && state.lifecycle.block_reason.is_some()
     })
     .await;
-    fixture
-        .session
-        .state
-        .lock()
-        .unwrap()
-        .active
-        .as_ref()
-        .unwrap()
-        .info
-        .clone()
 }
 pub(super) fn assert_single_terminal(fixture: &Fixture, outcome: TurnOutcome, partials: usize) {
     let saved = records(fixture);
@@ -409,14 +380,21 @@ pub(super) fn assert_single_terminal(fixture: &Fixture, outcome: TurnOutcome, pa
         matches!(saved.last().unwrap().entry, HistoryEntry::TurnFinished { outcome: saved, .. } if saved == outcome)
     );
     let state = fixture.session.state.lock().unwrap();
-    assert_eq!(state.completed.len(), 1);
-    let result = state.completed.values().next().unwrap();
+    assert_eq!(state.runner.completed.len(), 1);
+    let result = state.runner.completed.values().next().unwrap();
     assert_eq!(result.info.outcome, Some(outcome));
-    assert_eq!(result.info.persistence, PersistenceState::Persisted);
-    assert!(result.info.persistence_fault.is_none());
-    assert_eq!(result.partials.len(), partials);
-    assert!(state.history_work.is_none());
-    assert!(state.block_reason.is_none());
+    let turn_id = &result.info.id;
+    let partial_count = state
+        .transcript
+        .records
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .filter(|record| matches!(&record.entry, HistoryEntry::Partial { turn_id: tid, .. } if tid == turn_id))
+        .count();
+    assert_eq!(partial_count, partials);
+    assert_eq!(state.transcript.flushed_position, state.transcript.position);
+    assert!(state.lifecycle.block_reason.is_none());
 }
 
 pub(super) struct PartialUntilCancelled {
@@ -448,18 +426,6 @@ impl Model for PartialUntilCancelled {
     }
 }
 
-pub(in crate::session) async fn original_save_fixture() -> Fixture {
-    let (fixture, _, _) = failure_setup(
-        model(vec![final_events("binding fixture")]),
-        ToolSet::default(),
-        vec![Some(crate::backend::TestAppendFault::NoWrite)],
-        None,
-    );
-    send(&fixture, "original binding");
-    blocked(&fixture).await;
-    fixture
-}
-
 pub(super) struct ConstructorPanicHistory;
 impl HistoryBackend for ConstructorPanicHistory {
     fn mode(&self) -> StorageMode {
@@ -468,18 +434,15 @@ impl HistoryBackend for ConstructorPanicHistory {
     fn load(&self) -> LoadFuture<'_> {
         Box::pin(async { Ok(Vec::new()) })
     }
-    fn append<'a>(&'a self, _: Vec<minicore_host_storage::HistoryRecord>) -> SaveFuture<'a> {
+    fn append<'a>(&'a self, _: Vec<crate::storage::HistoryRecord>) -> SaveFuture<'a> {
         panic!("fixture append construction panic")
-    }
-    fn reconcile(&self) -> SaveFuture<'_> {
-        panic!("fixture reconciliation construction panic")
     }
 }
 
 pub(super) async fn until_releasing(session: &Arc<SessionController>) {
     // The state claim is the deterministic gate; yields do not guess elapsed I/O time.
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        while !session.state.lock().unwrap().releasing {
+        while !session.state.lock().unwrap().lifecycle.releasing {
             tokio::task::yield_now().await;
         }
     })
@@ -495,15 +458,19 @@ pub(super) struct TerminalClaimJournal {
     pub(super) release: Arc<Semaphore>,
     pub(super) first: AtomicBool,
     pub(super) fail_first: bool,
+    pub(super) failing: AtomicBool,
 }
 impl HistoryBackend for TerminalClaimJournal {
     fn mode(&self) -> StorageMode {
         StorageMode::Persistent
     }
     fn load(&self) -> LoadFuture<'_> {
+        if !self.first.load(Ordering::SeqCst) {
+            self.failing.store(false, Ordering::SeqCst);
+        }
         self.inner.load()
     }
-    fn append<'a>(&'a self, entries: Vec<minicore_host_storage::HistoryRecord>) -> SaveFuture<'a> {
+    fn append<'a>(&'a self, entries: Vec<crate::storage::HistoryRecord>) -> SaveFuture<'a> {
         Box::pin(async move {
             if (self.fail_first
                 || entries
@@ -513,16 +480,13 @@ impl HistoryBackend for TerminalClaimJournal {
             {
                 self.entered.add_permits(1);
                 self.release.acquire().await.unwrap().forget();
-                if self.fail_first {
-                    self.inner
-                        .inject_next_append_fault(crate::backend::TestAppendFault::NoWrite);
-                }
+            }
+            if self.failing.load(Ordering::SeqCst) {
+                self.inner
+                    .inject_next_append_fault(crate::backend::TestAppendFault::NoWrite);
             }
             self.inner.append(entries).await
         })
-    }
-    fn reconcile(&self) -> SaveFuture<'_> {
-        self.inner.reconcile()
     }
 }
 pub(super) fn terminal_claim_fixture(
@@ -543,6 +507,7 @@ pub(super) fn terminal_claim_fixture(
                 release: release.clone(),
                 first: AtomicBool::new(true),
                 fail_first,
+                failing: AtomicBool::new(fail_first),
             })
         },
     );

@@ -1,7 +1,7 @@
 //! Atomic metadata and configuration updates for Agent and Session owners.
 use crate::{
-    AgentConfigPatch, AgentId, ConfigRevision, NullablePatch, OperationId, SessionConfigPatch,
-    SessionId, ValidationError, invalid,
+    AgentConfigPatch, AgentId, AgentRef, ConfigRevision, NullablePatch, OperationId,
+    SessionConfigPatch, SessionId, SessionRef, ValidationError, invalid,
 };
 use serde::{Deserialize, Serialize};
 
@@ -50,6 +50,7 @@ fn validate_label(value: &str) -> Result<(), ValidationError> {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentUpdateRequest {
+    pub target: AgentRef,
     pub operation_id: OperationId,
     pub expected_config_revision: ConfigRevision,
     pub changes: AgentUpdateChanges,
@@ -57,6 +58,7 @@ pub struct AgentUpdateRequest {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionUpdateRequest {
+    pub target: SessionRef,
     pub operation_id: OperationId,
     pub expected_config_revision: ConfigRevision,
     pub changes: SessionUpdateChanges,
@@ -73,10 +75,7 @@ pub enum MetadataUpdateResult {
 
 control_receipt!(
     AgentUpdateReceipt,
-    AgentUpdateKind,
-    AgentUpdate,
-    "agent.update",
     MetadataUpdateResult,
     agent_id: AgentId
 );
-control_receipt!(SessionUpdateReceipt, SessionUpdateKind, SessionUpdate, "session.update", MetadataUpdateResult, agent_id: AgentId, session_id: SessionId);
+control_receipt!(SessionUpdateReceipt, MetadataUpdateResult, agent_id: AgentId, session_id: SessionId);

@@ -1,7 +1,7 @@
 # Host Configuration & Tool Approval Guide
 
 > - **Purpose**: Operator and user reference for the Host JSON configuration directory, `default_model` fallback, instruction layers, explicit reload, and built-in tool approval.
-> - **Baseline**: `0.15.8` · **Updated**: `2026-12-04`
+> - **Baseline**: `0.17.0` · **Updated**: `2026-12-10`
 > - **Update when**: Changing `host.json`/`agents/*.json`/`roles/*.json` schemas, CLI startup flags, fallback rules, or tool approval policies. Keep protocol semantics in `SPEC.md`.
 
 ## Table of Contents
@@ -26,7 +26,7 @@ separate data root.
 
 | Path | Meaning | Reader and owner |
 | --- | --- | --- |
-| `host.json` | Host name, shared instructions, providers, models, `default_model`, team limit, tools, workspace roots, network and logging | Shared `host-config` loader; Host applies values |
+| `host.json` | Host name, shared instructions, providers, models, `default_model`, team limit, tools, workspace roots, network and logging | `host-core` `config` loader; Host applies values |
 | `agents/*.json` | One declared Agent per file | Loader resolves references; Host and Agent owners apply values |
 | `roles/*.json` | One reusable Role per file | Loader expands the selected Role into each native Agent configuration |
 | `tui.json` | TUI editor, display and terminal preferences | TUI reads, parses and saves locally |
@@ -134,7 +134,7 @@ one provider while keeping unique MiniCore selection `name` aliases:
 | `max_active_team_members` | Positive cap per root delegation scope (default `12`), shared by the root and authorized Leads. Pending admissions and active members count, excluding the root; ordinary messages and settled retained Sessions do not. New admissions use the currently published value, and lower limits do not evict members or invalidate existing reservations. |
 | `default_network` | Optional Host-wide default outbound network name (`"direct"` or a key in `network`); defaults to `"direct"`. |
 | `providers.<key>.baseurl` | Upstream API root including prefixes like `/v1` (no method suffix). HTTPS, or HTTP on numeric loopback only. |
-| `providers.<key>.api` | `chat_completions` or `responses`. Host appends `/chat/completions` or `/responses`. |
+| `providers.<key>.api` | `chat_completions`, `responses`, or `agy`. Host appends `/chat/completions` or `/responses` for HTTP LLM APIs (`agy` runs the local Antigravity ACP harness). |
 | `providers.<key>.api_key` | Literal key or `$ENV_VAR` (preferred). `${VAR}` and shell interpolation are not supported. |
 | `providers.<key>.stream` | Optional Responses-only transport: `sse` (default) or `wss`. The configured transport is used exclusively, including on retries. |
 | `model_retries` | Host-wide ordinary model retry count after the initial attempt (0–3, defaults to 1). Compaction never retries. |
@@ -268,8 +268,7 @@ so Agent files only need to declare `model` plus any settings they override.
   stay independent of directory declarations.
 - Per-Agent context compaction is configured under
   `session_defaults.execution.compaction` (`enabled`, `trigger_percent` default
-  `95`, `target_percent` default `50`; requires `0 < target_percent < trigger_percent <= 100`)
-  and can also be overridden per delegated child via `agent(create/update, settings.execution.compaction)`.
+  `95`, `target_percent` default `50`; requires `0 < target_percent < trigger_percent <= 100`).
 
 ## External prompt files & prompt assembly
 
@@ -306,8 +305,8 @@ UTF-8 `.md` paths relative to `<config-dir>`:
 Prompt assembly builds System messages in order:
 1. **Host** (`prompts.host`, omitted when empty).
 2. **Role + Agent** (`Role.instructions` and `Agent.instructions` concatenated
-   with `\n\n` into a single System message; when `agent(create)` supplies
-   `settings.instructions`, it appends after the target Agent's instructions
+   with `\n\n` into a single System message; when `agent(action: "create")`
+   supplies `instructions`, it appends after the target Agent's instructions
    rather than overwriting them).
 3. **Workspace** (`Workspace directory: <path>`, plus bounded workspace root
    `AGENTS.md` up to `32 KiB` with canonical containment check on **top-level
@@ -325,18 +324,20 @@ Prompt assembly builds System messages in order:
 
 Session creation copies Role and Agent instructions once; active Turns freeze
 the instruction snapshot (including `[System 4]` collaboration metadata and
-compaction prompts) while `agent(inspect, target: { kind: "team" })` queries
+compaction prompts) while `agent(action: "inspect", target: "team")` queries
 live team state on demand. Delegated `create` calls assign a scope-unique
 `member` handle (isolated per root Session and reusable after settlement),
-which is used directly across `send` (`parent` / `member` / `children`),
-`inspect` (`parent` / `member` / `team`), `wait(members)`, and
-`control({ member })` alongside explicit ID-based targets.
+which is used directly across `send` (`parent` / `children` / `<member>`),
+`inspect` (`team` / `parent` / `self` / `<member>`), `wait(members?, timeout_ms?)`,
+and `control(command: "cancel" | "close", ...)`.
 
 ## Explicit reload
 
-`host.reload` accepts only `operation_id` and `expected_revision` and rereads
-the startup-bound directory. Restart-only changes (logging, network listener)
-return `restart_required` without partial writes. Otherwise Host publishes its
+`host.reload` accepts only `operation_id` and `expected_revision`, rereads
+the startup-bound directory, awaits completion, and returns terminal
+`HostReloadResult` directly (`applied`, `partially_applied`, `restart_required`,
+or `failed`). Restart-only changes (logging, network listener) return
+`restart_required` without partial writes. Otherwise Host publishes its
 configuration, then applies Agent and Session changes. A Session fallback
 failure after publication returns `partially_applied` with the applied
 revision, Agent results, and `session_error`; it does not roll back the
@@ -351,7 +352,7 @@ participates in the Host shutdown barrier.
 | `agents/<AgentId>.json` | Agent ID, Host ID, configuration source, mode, revision and default Session |
 | `sessions/<SessionId>/session.json` | Session ID, Agent ID, effective config, optional title and first-user preview |
 | `sessions/<SessionId>/history.jsonl` | Canonical native history records |
-| `usage/index.json`, `usage/ephemeral.jsonl` | Derived incremental usage index (schema v2, incl. delegation attribution & tool/message counts) and released `memory` child usage ledger |
+| `usage/index.json` | Single-ledger incremental usage index (schema v5, compact hourly rollups incl. delegation attribution & tool/message counts; in-place label anonymization on deletion/retirement) |
 | `tui/history.jsonl` | Confirmed TUI prompt recall (owned by TUI) |
 
 Object and history schemas are both v3; older schemas and nested Agent/Session
@@ -378,7 +379,7 @@ follows whole-field replacement on Session updates and freezes per public Turn.
 
 - **Read-only built-ins**: `read`, plus `agent(inspect)` and `agent(wait)`.
 - **Mutating built-ins**: `write`, `edit`, `bash` (always mutating regardless of
-  command text), and `agent(create | send | update | control)`.
+  command text), and `agent(create | send | control)`.
 - **External statically registered tools**: conservatively classified as
   mutating even if named `read` or `agent`.
 
@@ -386,9 +387,10 @@ This policy controls trusted compiled tools and is not an OS sandbox.
 
 ### Approval interaction flow
 
-When `ask` blocks a mutating call, Runtime emits `interaction.requested` with
-Medium risk and records it in `session.state.pending_interactions`. Clients
+When `ask` blocks a mutating call, Runtime evaluates synchronous `ToolPolicy`
+and emits `interaction.requested` with `ApprovalRisk` (`low`, `medium`, or
+`high`) and records it in `session.state.pending_interactions`. Clients
 inspect `toolcall.get` for full arguments and answer via `interaction.answer`
-with `{ "kind": "approval", "decision": "allow_once" }` or `"deny"`.
-`allow_once` approves that single invocation only; persistent policy changes
-require an explicit Session configuration update.
+with `decision: "allow_once"` or `"deny"`. `allow_once` approves that single
+invocation only; persistent policy changes require an explicit Session
+configuration update.

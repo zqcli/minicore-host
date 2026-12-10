@@ -3,34 +3,29 @@ use tracing::{Instrument, instrument::WithSubscriber};
 
 impl Host {
     pub(crate) fn ensure_retirement_watch(&self) {
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        let mut state = self.state.lock().expect("Host mutex poisoned");
+        let mut s = self.lock_state();
         if matches!(
-            state.lifecycle,
+            s.lifecycle,
             HostLifecycle::Stopping | HostLifecycle::Stopped
         ) {
             return;
         }
-        // Close registration and the watcher's final exit claim share this
-        // boundary. A close cannot notify a worker that has already relinquished
-        // responsibility while its JoinHandle still reports running.
-        state.retirement_epoch = state
+        s.retirement_epoch = s
             .retirement_epoch
             .checked_add(1)
             .expect("retirement generation exhausted");
-        if state
-            .retirement_watch
+        if s.retirement_watch
             .as_ref()
-            .is_some_and(|task| !task.is_finished())
+            .is_some_and(|t| !t.is_finished())
         {
             return;
         }
-        let owner = self.self_weak.clone();
-        let changed = Arc::clone(&self.changed);
-        state.retirement_watch = Some(
-            runtime.spawn(
+        let (owner, changed) = (self.self_weak.clone(), Arc::clone(&self.changed));
+        s.retirement_watch = Some(
+            rt.spawn(
                 async move {
                     loop {
                         let notified = changed.notified();
@@ -40,43 +35,36 @@ impl Host {
                             return;
                         };
                         let (agents, epoch) = {
-                            let state = host.state.lock().expect("Host mutex poisoned");
+                            let s = host.lock_state();
                             if matches!(
-                                state.lifecycle,
+                                s.lifecycle,
                                 HostLifecycle::Stopping | HostLifecycle::Stopped
                             ) {
                                 return;
-                            } else {
-                                (
-                                    state.agents.values().cloned().collect::<Vec<_>>(),
-                                    state.retirement_epoch,
-                                )
                             }
+                            (
+                                s.agents.values().cloned().collect::<Vec<_>>(),
+                                s.retirement_epoch,
+                            )
                         };
-                        for agent in &agents {
-                            agent
-                                .reap_closed_sessions_owned()
-                                .instrument(agent.diagnostic_context().span())
+                        for a in &agents {
+                            a.reap_closed_sessions_owned()
+                                .instrument(a.diagnostic_context().span())
                                 .await;
                         }
                         host.remove_retired_agents_owned();
-                        if !agents
-                            .iter()
-                            .any(|agent| agent.memory_retirement_pending_owned())
-                        {
+                        if !agents.iter().any(|a| a.memory_retirement_pending_owned()) {
                             let task = {
-                                let mut state = host.state.lock().expect("Host mutex poisoned");
-                                if state.retirement_epoch != epoch {
+                                let mut s = host.lock_state();
+                                if s.retirement_epoch != epoch {
                                     continue;
                                 }
-                                state.retirement_watch.take()
+                                s.retirement_watch.take()
                             };
                             drop(task);
                             return;
                         }
-                        drop(agents);
-                        // Idle observation never keeps Host or directory ownership alive.
-                        drop(host);
+                        drop((agents, host));
                         notified.await;
                     }
                 }
@@ -84,42 +72,31 @@ impl Host {
             ),
         );
     }
+
     pub(super) fn remove_retired_agents_owned(&self) {
-        let agents = self
-            .state
-            .lock()
-            .expect("Host mutex poisoned")
-            .agents
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
-        let retired = agents
+        let agents: Vec<_> = self.lock_state().agents.values().cloned().collect();
+        let retired: Vec<_> = agents
             .into_iter()
-            .filter_map(|agent| agent.retired_mode_owned().map(|mode| (agent, mode)))
-            .collect::<Vec<_>>();
-        let removed = {
-            let mut state = self.state.lock().expect("Host mutex poisoned");
+            .filter_map(|a| a.retired_mode_owned().map(|m| (a, m)))
+            .collect();
+        let removed: Vec<_> = {
+            let mut s = self.lock_state();
             retired
                 .iter()
-                .filter_map(|(agent, mode)| {
-                    if state
-                        .agents
-                        .get(&agent.id)
-                        .is_some_and(|current| Arc::ptr_eq(current, agent))
-                    {
-                        state.agents.remove(&agent.id).map(|agent| (agent, *mode))
-                    } else {
-                        None
-                    }
+                .filter_map(|(a, m)| {
+                    s.agents
+                        .get(&a.id)
+                        .is_some_and(|c| Arc::ptr_eq(c, a))
+                        .then(|| s.agents.remove(&a.id).map(|a| (a, *m)))
+                        .flatten()
                 })
-                .collect::<Vec<_>>()
+                .collect()
         };
-        let diagnostics = removed
+        let diags: Vec<_> = removed
             .iter()
-            .map(|(agent, mode)| self.agent_removed_record(&agent.id, *mode))
-            .collect::<Vec<_>>();
-        drop(removed);
-        drop(retired);
-        crate::diagnostics::emit(diagnostics);
+            .map(|(a, m)| self.agent_removed_record(&a.id, *m))
+            .collect();
+        drop((removed, retired));
+        crate::diagnostics::emit(diags);
     }
 }

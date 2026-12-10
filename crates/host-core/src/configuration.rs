@@ -12,14 +12,13 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-pub use minicore_host_config::{
+pub use crate::config::{
     DEFAULT_MAX_ACTIVE_TEAM_MEMBERS, DIRECT_NETWORK, DollarValue, HeaderStringSource,
-    HeaderValueSource, HeadersConfig, HostConfig, HostConfigSnapshot, HostPrompts, LogLevel,
-    LogOutput, LogSettings, ModelDescription, ModelSettings, NetworkDescription, NetworkProfile,
-    ProviderApi, ProviderDescription, ProviderHeaderEntry, ProviderSettings, RemoteSettings,
-    ResponsesStream, default_coding_role_prompt, default_compaction_continuation_prompt,
-    default_compaction_prompt, default_subagent_prompt, is_valid_env_identifier,
-    parse_dollar_value, provider_endpoint,
+    HeaderValueSource, HeadersConfig, HostConfig, HostPrompts, LogLevel, LogOutput, LogSettings,
+    ModelDescription, ModelSettings, NetworkDescription, NetworkProfile, ProviderApi,
+    ProviderDescription, ProviderHeaderEntry, ProviderSettings, RemoteSettings, ResponsesStream,
+    default_coding_role_prompt, default_compaction_continuation_prompt, default_compaction_prompt,
+    default_subagent_prompt, is_valid_env_identifier, parse_dollar_value, provider_endpoint,
 };
 
 impl From<crate::HostSettings> for HostConfig {
@@ -51,7 +50,7 @@ pub struct PreparedHostConfiguration {
     pub(crate) tools: Vec<ToolSpec>,
     pub(crate) access_key: Option<String>,
     pub(crate) preparer: Option<Arc<dyn HostConfigurationPreparer>>,
-    pub(crate) directories: Arc<minicore_host_workspace::WorkspaceDirectories>,
+    pub(crate) directories: Arc<crate::workspace::WorkspaceDirectories>,
 }
 impl fmt::Debug for PreparedHostConfiguration {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -87,7 +86,7 @@ impl PreparedHostConfiguration {
         }
         Ok(Self {
             directories: Arc::new(
-                minicore_host_workspace::WorkspaceDirectories::prepare(&config.workspace_roots)
+                crate::workspace::WorkspaceDirectories::prepare(&config.workspace_roots)
                     .map_err(|error| invalid(format!("workspace roots: {error}")))?,
             ),
             config,
@@ -151,14 +150,12 @@ pub(crate) struct ConfigurationState {
     pub(crate) saving: bool,
     pub(crate) save_fault: Option<Fault>,
     pub(crate) failed_candidate: Option<PreparedHostConfiguration>,
-    // One record per actual invocation; operation IDs are correlation only.
-    pub(crate) reloads: BTreeMap<OperationId, Vec<HostReloadReceipt>>,
 }
 pub(crate) struct PublishedConfiguration {
     pub(crate) config: HostConfig,
     pub(crate) revision: ConfigRevision,
     pub(crate) tools: Vec<ToolSpec>,
-    pub(crate) directories: Arc<minicore_host_workspace::WorkspaceDirectories>,
+    pub(crate) directories: Arc<crate::workspace::WorkspaceDirectories>,
     // Retired only after the real Host shutdown barrier has settled all work.
     pub(crate) resources: Option<Arc<dyn ResourceResolver>>,
 }
@@ -184,7 +181,6 @@ impl ConfigurationOwner {
                 saving: false,
                 save_fault: None,
                 failed_candidate: None,
-                reloads: BTreeMap::new(),
             }),
         });
         (owner, candidate.access_key)
@@ -218,18 +214,6 @@ impl ConfigurationOwner {
             )
         };
         drop(old);
-    }
-    pub(crate) fn receipts_owned(&self, operation: &OperationId) -> Vec<Receipt> {
-        self.state
-            .lock()
-            .expect("Host configuration mutex poisoned")
-            .reloads
-            .get(operation)
-            .into_iter()
-            .flatten()
-            .cloned()
-            .map(Receipt::HostReload)
-            .collect()
     }
     pub(crate) fn status(&self) -> (bool, Option<Fault>) {
         let state = self
@@ -280,23 +264,10 @@ impl ResourceResolver for ConfigurationOwner {
                 .await
         })
     }
-
-    fn bind_tool_output(
-        &self,
-        execution: &minicore_host_runtime::ExecutionConfig,
-        output: crate::ToolOutputBinding,
-    ) -> minicore_host_runtime::ExecutionConfig {
-        // Per ResourceResolver's contract this hook attaches observation only;
-        // it may not select or replace already prepared execution resources.
-        match Self::resources(&self.snapshot()) {
-            Ok(resources) => resources.bind_tool_output(execution, output),
-            Err(_) => execution.clone(),
-        }
-    }
-    fn compaction_prompts(&self) -> minicore_host_compaction::CompactionPrompts {
+    fn compaction_prompts(&self) -> crate::compaction::CompactionPrompts {
         match Self::resources(&self.snapshot()) {
             Ok(resources) => resources.compaction_prompts(),
-            Err(_) => minicore_host_compaction::CompactionPrompts::default(),
+            Err(_) => crate::compaction::CompactionPrompts::default(),
         }
     }
     fn validate(&self, config: &SessionConfig) -> Result<(), Fault> {
@@ -362,6 +333,14 @@ impl ResourceResolver for ConfigurationOwner {
         Box::pin(async move {
             let resources = Self::resources(&snapshot)?;
             resources.query_quota(request, targets).await
+        })
+    }
+    fn shutdown(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        let resources = Self::resources(&self.snapshot()).ok();
+        Box::pin(async move {
+            if let Some(resources) = resources {
+                resources.shutdown().await;
+            }
         })
     }
 }

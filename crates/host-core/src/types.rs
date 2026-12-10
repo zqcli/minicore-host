@@ -16,7 +16,7 @@ pub struct HostInfo {
     pub shutdown_fault: Option<Fault>,
     pub control: ControlStateData,
     /// Read-only health of the shared process pipeline, not per-Host counters.
-    pub logging: minicore_host_diagnostics::LoggingStatus,
+    pub logging: minicore_host_runtime::diagnostics::LoggingStatus,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -33,8 +33,6 @@ pub struct AgentInfo {
     pub config_revision: ConfigRevision,
     pub config: AgentConfig,
     pub default_session_id: Option<SessionId>,
-    pub metadata_saving: bool,
-    pub metadata_fault: Option<Fault>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -119,11 +117,6 @@ pub struct SessionStateData {
     pub agent_next_step: Vec<InputSummary>,
     #[serde(default)]
     pub agent_next_turn: Vec<InputSummary>,
-    pub preparing: bool,
-    pub compaction: Option<Box<CompactionActivity>>,
-    pub saving: bool,
-    pub metadata_saving: bool,
-    pub metadata_fault: Option<Fault>,
     pub block_reason: Option<BlockReason>,
     pub last_result: Option<TurnRef>,
 }
@@ -147,14 +140,12 @@ pub struct TurnInfo {
     /// The original Session configuration accepted with this Turn's binding.
     pub config: SessionConfig,
     pub outcome: Option<TurnOutcome>,
-    pub persistence: PersistenceState,
     pub requests: u64,
     pub tool_rounds: u64,
     pub phase: Option<TurnPhase>,
     pub model_retry: Option<ModelRetryProgress>,
     pub model_attempts: Vec<u8>,
     pub fault: Option<Fault>,
-    pub persistence_fault: Option<Fault>,
     /// Cleanup diagnostics never replace the claimed business outcome/fault.
     #[serde(default)]
     pub cleanup_faults: Vec<Fault>,
@@ -167,16 +158,8 @@ pub struct TurnInfo {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct PartialResult {
-    pub response_index: u64,
-    pub partial: ModelPartial,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TurnResult {
     pub info: TurnInfo,
-    pub history: Vec<HistoryItem>,
-    pub partials: Vec<PartialResult>,
 }
 
 /// Controller cancellation outcome. Only `Claimed` authorizes the optional
@@ -328,7 +311,7 @@ impl From<&HistoryItem> for HistoryItemData {
                 response: value.into(),
             },
             HistoryItem::ToolResult(value) => Self::ToolResult {
-                tool_call_id: ToolCallId(value.call_id.as_str().to_owned()),
+                tool_call_id: value.call_id.clone(),
                 name: value.tool_name.as_str().to_owned(),
                 result: value.into(),
             },

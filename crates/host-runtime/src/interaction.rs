@@ -1,9 +1,7 @@
 use std::fmt;
 
 use crate::ids::{InteractionId, ToolCallId};
-use crate::tools::{
-    ApprovalDecision, ApprovalRequest, ToolInputAnswer, ToolInputRequest, ToolName, ToolValueError,
-};
+use crate::tools::{ApprovalDecision, ApprovalRequest, ToolName, ToolValueError};
 
 #[derive(Clone, Eq, PartialEq)]
 pub struct PendingInteraction {
@@ -34,19 +32,12 @@ impl fmt::Debug for PendingInteraction {
 #[derive(Clone, Eq, PartialEq)]
 pub enum InteractionKind {
     Approval(ApprovalRequest),
-    ToolInput(ToolInputRequest),
 }
 
 impl fmt::Debug for InteractionKind {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Approval(request) => formatter.debug_tuple("Approval").field(request).finish(),
-            Self::ToolInput(request) => formatter
-                .debug_struct("ToolInput")
-                .field("prompt_bytes", &request.prompt.byte_len())
-                .field("choice_count", &request.choices.len())
-                .field("answer_kind", &request.answer_kind)
-                .finish(),
         }
     }
 }
@@ -54,17 +45,12 @@ impl fmt::Debug for InteractionKind {
 #[derive(Clone, Eq, PartialEq)]
 pub enum InteractionAnswer {
     Approval(ApprovalDecision),
-    ToolInput(ToolInputAnswer),
 }
 
 impl InteractionAnswer {
     pub fn validate(&self, kind: &InteractionKind) -> Result<(), ToolValueError> {
         match (self, kind) {
             (Self::Approval(_), InteractionKind::Approval(_)) => Ok(()),
-            (Self::ToolInput(answer), InteractionKind::ToolInput(request)) => {
-                answer.validate(request)
-            }
-            _ => Err(ToolValueError::InvalidAnswer),
         }
     }
 }
@@ -73,14 +59,6 @@ impl fmt::Debug for InteractionAnswer {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Approval(decision) => formatter.debug_tuple("Approval").field(decision).finish(),
-            Self::ToolInput(ToolInputAnswer::Text(text)) => formatter
-                .debug_struct("ToolInputText")
-                .field("text_bytes", &text.byte_len())
-                .finish(),
-            Self::ToolInput(ToolInputAnswer::Choice { index }) => formatter
-                .debug_struct("ToolInputChoice")
-                .field("index", index)
-                .finish(),
         }
     }
 }

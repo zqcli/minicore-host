@@ -3,8 +3,12 @@ use crate::context::{UsageScope, usage_generated_tokens, usage_prompt_tokens};
 use crate::control::{CallerContext, ConnectionRegistry};
 use crate::types::*;
 use minicore_host_protocol::*;
-use minicore_host_runtime::{AssistantHistory, ToolResultHistory};
-use minicore_host_storage::ProviderTokenParts;
+use minicore_host_runtime::model::{
+    AssistantPart, ModelFinishReason, ModelRef, ModelTiming, Usage, WebSearchAction, WebSearchPhase,
+};
+use minicore_host_runtime::{
+    AssistantHistory, ToolResultHistory, diagnostics::*, interaction::*, tools::*,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, Weak};
@@ -29,14 +33,12 @@ pub struct TurnStateData {
     pub runner_revision: u64,
     pub config_revision: ConfigRevision,
     pub outcome: Option<TurnOutcome>,
-    pub persistence: PersistenceState,
     pub requests: u64,
     pub tool_rounds: u64,
     pub phase: Option<TurnPhase>,
     pub model_retry: Option<ModelRetryProgress>,
     pub model_attempts: Vec<u8>,
     pub fault: Option<Fault>,
-    pub persistence_fault: Option<Fault>,
     #[serde(default)]
     pub cleanup_faults: Vec<Fault>,
     /// Live context occupancy reported mid-Turn by an external harness (e.g. ACP `usage_update`).
@@ -61,21 +63,14 @@ pub enum ToolCallState {
     Finished,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ToolProgressData {
-    pub message: Option<String>,
-    pub completed: Option<u64>,
-    pub total: Option<u64>,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ToolCallStateData {
     pub runner_revision: u64,
     pub response_index: u64,
     pub name: String,
     pub state: ToolCallState,
-    pub progress: Option<ToolProgressData>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub delegations: Vec<crate::DelegationAssociation>,
-    pub outcome: Option<minicore_host_runtime::tools::ToolResultOutcome>,
+    pub outcome: Option<ToolResultOutcome>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ToolCallData {
@@ -87,10 +82,10 @@ pub struct ToolCallData {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ModelResponseData {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<minicore_host_runtime::model::ModelRef>,
-    pub content: Vec<minicore_host_runtime::model::AssistantPart>,
-    pub finish_reason: minicore_host_runtime::model::ModelFinishReason,
-    pub usage: minicore_host_runtime::model::Usage,
+    pub model: Option<ModelRef>,
+    pub content: Vec<AssistantPart>,
+    pub finish_reason: ModelFinishReason,
+    pub usage: Usage,
     #[serde(default)]
     pub usage_scope: UsageScope,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -98,48 +93,39 @@ pub struct ModelResponseData {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generated_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timing: Option<minicore_host_runtime::model::ModelTiming>,
+    pub timing: Option<ModelTiming>,
 }
 impl From<&AssistantHistory> for ModelResponseData {
-    fn from(value: &AssistantHistory) -> Self {
+    fn from(v: &AssistantHistory) -> Self {
         Self {
-            model: Some(value.model.clone()),
-            content: value.content.clone(),
-            finish_reason: value.finish_reason,
-            usage: value.usage,
+            model: Some(v.model.clone()),
+            content: v.content.clone(),
+            finish_reason: v.finish_reason,
+            usage: v.usage,
             usage_scope: UsageScope::SingleRequest,
-            prompt_tokens: usage_prompt_tokens(&value.usage),
-            generated_tokens: usage_generated_tokens(&value.usage),
-            timing: value.timing,
+            prompt_tokens: usage_prompt_tokens(&v.usage),
+            generated_tokens: usage_generated_tokens(&v.usage),
+            timing: v.timing,
         }
     }
 }
 impl ModelResponseData {
-    pub(crate) fn apply_recorded_usage(
-        &mut self,
-        provider_tokens: Option<ProviderTokenParts>,
-        source: AgentSource,
-    ) {
+    pub(crate) fn apply_recorded_usage(&mut self, source: AgentSource) {
         self.usage_scope = UsageScope::for_source(source);
-        if let Some(parts) = provider_tokens {
-            let usage = self
-                .usage
-                .with_provider_token_parts(parts.input, parts.output);
-            self.prompt_tokens = usage_prompt_tokens(&usage);
-            self.generated_tokens = usage_generated_tokens(&usage);
-        }
+        self.prompt_tokens = usage_prompt_tokens(&self.usage);
+        self.generated_tokens = usage_generated_tokens(&self.usage);
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ToolResultData {
-    pub outcome: minicore_host_runtime::tools::ToolResultOutcome,
-    pub output: minicore_host_runtime::tools::ToolOutput,
+    pub outcome: ToolResultOutcome,
+    pub output: ToolOutput,
 }
 impl From<&ToolResultHistory> for ToolResultData {
-    fn from(value: &ToolResultHistory) -> Self {
+    fn from(v: &ToolResultHistory) -> Self {
         Self {
-            outcome: value.outcome,
-            output: value.output.clone(),
+            outcome: v.outcome,
+            output: v.output.clone(),
         }
     }
 }
@@ -151,9 +137,9 @@ pub struct ToolInvocationData {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WebSearchEventData {
     pub id: String,
-    pub phase: minicore_host_runtime::model::WebSearchPhase,
+    pub phase: WebSearchPhase,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub action: Option<minicore_host_runtime::model::WebSearchAction>,
+    pub action: Option<WebSearchAction>,
     pub recorded_at: Timestamp,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -204,23 +190,10 @@ pub enum ObservationEvent {
     State(StateEvent),
     Activity(ActivityEvent),
 }
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ApprovalRiskData {
-    Low,
-    Medium,
-    High,
-}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum InteractionRequestData {
-    Approval {
-        prompt: String,
-        risk: ApprovalRiskData,
-    },
-    ToolInput {
-        request: minicore_host_runtime::tools::ToolInputRequest,
-    },
+    Approval { prompt: String, risk: ApprovalRisk },
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PendingInteractionData {
@@ -230,33 +203,16 @@ pub struct PendingInteractionData {
     pub request: InteractionRequestData,
 }
 impl PendingInteractionData {
-    pub(crate) fn from_runtime(
-        value: &minicore_host_runtime::interaction::PendingInteraction,
-        interaction_id: InteractionId,
-    ) -> Self {
-        let request = match &value.kind {
-            minicore_host_runtime::interaction::InteractionKind::ToolInput(request) => {
-                InteractionRequestData::ToolInput {
-                    request: request.clone(),
-                }
-            }
-            minicore_host_runtime::interaction::InteractionKind::Approval(request) => {
-                InteractionRequestData::Approval {
-                    prompt: request.prompt.as_str().to_owned(),
-                    risk: match request.risk {
-                        minicore_host_runtime::tools::ApprovalRisk::Low => ApprovalRiskData::Low,
-                        minicore_host_runtime::tools::ApprovalRisk::Medium => {
-                            ApprovalRiskData::Medium
-                        }
-                        minicore_host_runtime::tools::ApprovalRisk::High => ApprovalRiskData::High,
-                    },
-                }
-            }
+    pub(crate) fn from_runtime(v: &PendingInteraction, interaction_id: InteractionId) -> Self {
+        let minicore_host_runtime::interaction::InteractionKind::Approval(r) = &v.kind;
+        let request = InteractionRequestData::Approval {
+            prompt: r.prompt.as_str().to_owned(),
+            risk: r.risk,
         };
         Self {
             interaction_id,
-            tool_call_id: ToolCallId(value.tool_call_id.as_str().to_owned()),
-            name: value.tool_name.as_str().to_owned(),
+            tool_call_id: v.tool_call_id.clone(),
+            name: v.tool_name.as_str().to_owned(),
             request,
         }
     }
@@ -372,84 +328,62 @@ pub enum ActivityEvent {
 }
 impl ObservationEvent {
     pub fn category(&self) -> EventCategory {
+        use ActivityEvent::*;
         match self {
             Self::State(_) => EventCategory::State,
             Self::Activity(
-                ActivityEvent::ModelOutput { .. }
-                | ActivityEvent::WebSearch { .. }
-                | ActivityEvent::ToolOutput { .. }
-                | ActivityEvent::ToolStarted { .. },
+                ModelOutput { .. } | WebSearch { .. } | ToolOutput { .. } | ToolStarted { .. },
             ) => EventCategory::Output,
-            Self::Activity(
-                ActivityEvent::MessageAccepted { .. } | ActivityEvent::MessageBound { .. },
-            ) => EventCategory::Message,
-            Self::Activity(
-                ActivityEvent::InteractionRequested { .. }
-                | ActivityEvent::InteractionResolved { .. },
-            ) => EventCategory::Interaction,
+            Self::Activity(MessageAccepted { .. } | MessageBound { .. }) => EventCategory::Message,
+            Self::Activity(InteractionRequested { .. } | InteractionResolved { .. }) => {
+                EventCategory::Interaction
+            }
             Self::Activity(_) => EventCategory::Completion,
         }
     }
-    fn identity(
-        &self,
-    ) -> (
-        &HostId,
-        Option<&AgentId>,
-        Option<&SessionId>,
-        Option<&TurnId>,
-    ) {
-        let (session, turn) = match self {
-            Self::State(StateEvent::Host { host_id, .. }) => return (host_id, None, None, None),
-            Self::State(StateEvent::Session { source, .. }) => (source, None),
-            Self::State(StateEvent::Turn { source, .. }) => {
+    fn matches(&self, scope: &SubscriptionScope) -> bool {
+        use ActivityEvent::*;
+        use SubscriptionScope as S;
+        let (s, turn) = match self {
+            Self::State(StateEvent::Host { host_id, .. }) => {
+                return matches!(scope, S::Host { host_id: id } if host_id == id);
+            }
+            Self::State(StateEvent::Session { source, .. })
+            | Self::Activity(SessionClosed { source, .. } | MessageAccepted { source, .. }) => {
+                (source, None)
+            }
+            Self::State(StateEvent::Turn { source, .. })
+            | Self::Activity(TurnFinished { source, .. } | MessageBound { source, .. }) => {
                 (&source.session, Some(&source.turn_id))
             }
-            Self::State(StateEvent::Toolcall { source, .. }) => {
-                (&source.turn.session, Some(&source.turn.turn_id))
-            }
             Self::Activity(
-                ActivityEvent::ModelOutput { source, .. }
-                | ActivityEvent::WebSearch { source, .. }
-                | ActivityEvent::ModelFinished { source, .. },
+                ModelOutput { source, .. }
+                | WebSearch { source, .. }
+                | ModelFinished { source, .. },
             ) => (&source.turn.session, Some(&source.turn.turn_id)),
-            Self::Activity(
-                ActivityEvent::ToolOutput { source, .. }
-                | ActivityEvent::ToolFinished { source, .. }
-                | ActivityEvent::ToolStarted { source, .. }
-                | ActivityEvent::InteractionRequested { source, .. }
-                | ActivityEvent::InteractionResolved { source, .. },
+            Self::State(StateEvent::Toolcall { source, .. })
+            | Self::Activity(
+                ToolOutput { source, .. }
+                | ToolFinished { source, .. }
+                | ToolStarted { source, .. }
+                | InteractionRequested { source, .. }
+                | InteractionResolved { source, .. },
             ) => (&source.turn.session, Some(&source.turn.turn_id)),
-            Self::Activity(
-                ActivityEvent::TurnFinished { source, .. }
-                | ActivityEvent::MessageBound { source, .. },
-            ) => (&source.session, Some(&source.turn_id)),
-            Self::Activity(
-                ActivityEvent::SessionClosed { source, .. }
-                | ActivityEvent::MessageAccepted { source, .. },
-            ) => (source, None),
         };
-        (
-            &session.host_id,
-            Some(&session.agent_id),
-            Some(&session.session_id),
-            turn,
-        )
-    }
-    fn matches(&self, scope: &SubscriptionScope) -> bool {
-        let (host, agent, session, turn) = self.identity();
         match scope {
-            SubscriptionScope::Host { host_id } => host == host_id,
-            SubscriptionScope::Agent { host_id, agent_id } => {
-                host == host_id && agent == Some(agent_id)
-            }
-            SubscriptionScope::Session {
-                agent_id,
-                session_id,
-            } => agent == Some(agent_id) && session == Some(session_id),
-            SubscriptionScope::Turn {
-                session_id,
-                turn_id,
-            } => session == Some(session_id) && turn == Some(turn_id),
+            S::Host { host_id: h } => &s.host_id == h,
+            S::Agent {
+                host_id: h,
+                agent_id: a,
+            } => &s.host_id == h && &s.agent_id == a,
+            S::Session {
+                agent_id: a,
+                session_id: id,
+            } => &s.agent_id == a && &s.session_id == id,
+            S::Turn {
+                session_id: id,
+                turn_id: t,
+            } => &s.session_id == id && turn == Some(t),
         }
     }
 }
@@ -460,12 +394,12 @@ pub enum ObservationNotification {
     Event(Box<SubscriptionPush<ObservationEvent>>),
     ResyncRequired(ResyncRequired),
 }
-struct Registration {
-    connection: u64,
-    scope: SubscriptionScope,
-    categories: BTreeSet<EventCategory>,
-    sender: mpsc::UnboundedSender<ObservationNotification>,
-}
+struct Registration(
+    u64,
+    SubscriptionScope,
+    BTreeSet<EventCategory>,
+    mpsc::UnboundedSender<ObservationNotification>,
+);
 pub(crate) struct ObservationHub {
     host_id: HostId,
     incarnation: HostIncarnation,
@@ -476,7 +410,7 @@ impl ObservationHub {
         Arc::new(Self {
             host_id,
             incarnation,
-            subscriptions: Mutex::new(BTreeMap::new()),
+            subscriptions: Mutex::default(),
         })
     }
     pub(crate) fn register(
@@ -491,109 +425,87 @@ impl ObservationHub {
         let id = SubscriptionId::new()
             .map_err(|e| Fault::new(FaultKind::HostInternalUnexpected, e.to_string()))?;
         let (sender, receiver) = mpsc::unbounded_channel();
-        self.subscriptions
-            .lock()
-            .expect("observation mutex poisoned")
-            .insert(
-                id.clone(),
-                Registration {
-                    connection: caller.connection_number(),
-                    scope: request.scope,
-                    categories: request.categories,
-                    sender,
-                },
-            );
+        let conn = caller.connection_number();
+        let reg = Registration(conn, request.scope, request.categories, sender);
+        self.subscriptions.lock().unwrap().insert(id.clone(), reg);
+        let result = SubscribeResult {
+            subscription_id: id,
+            initial_states: vec![],
+            output_positions: vec![],
+        };
         Ok(EventSubscription {
             hub: Arc::downgrade(self),
             caller: caller.clone(),
             access: Arc::clone(access),
             receiver,
-            result: SubscribeResult {
-                subscription_id: id,
-                initial_states: Vec::new(),
-                output_positions: Vec::new(),
-            },
+            result,
         })
     }
     pub(crate) fn publish(&self, event: ObservationEvent) {
-        self.subscriptions
-            .lock()
-            .expect("observation mutex poisoned")
-            .retain(|id, entry| {
-                !entry.categories.contains(&event.category())
-                    || !event.matches(&entry.scope)
-                    || entry
-                        .sender
-                        .send(ObservationNotification::Event(Box::new(SubscriptionPush {
-                            subscription_id: id.clone(),
-                            event: event.clone(),
-                        })))
-                        .is_ok()
-            });
+        self.subscriptions.lock().unwrap().retain(|id, entry| {
+            !entry.2.contains(&event.category()) || !event.matches(&entry.1) || {
+                let p = SubscriptionPush {
+                    subscription_id: id.clone(),
+                    event: event.clone(),
+                };
+                entry
+                    .3
+                    .send(ObservationNotification::Event(Box::new(p)))
+                    .is_ok()
+            }
+        });
     }
     pub(crate) fn close_connection(&self, connection: u64) {
-        self.subscriptions
-            .lock()
-            .expect("observation mutex poisoned")
-            .retain(|_, entry| entry.connection != connection);
+        let mut subs = self.subscriptions.lock().unwrap();
+        subs.retain(|_, e| e.0 != connection);
     }
     pub(crate) fn unsubscribe(
         &self,
         connection: u64,
         id: &SubscriptionId,
     ) -> Result<UnsubscribeResult, Fault> {
-        let mut entries = self
-            .subscriptions
-            .lock()
-            .expect("observation mutex poisoned");
-        if let Some(entry) = entries.get(id)
-            && entry.connection != connection
-        {
+        let mut entries = self.subscriptions.lock().unwrap();
+        if entries.get(id).is_some_and(|e| e.0 != connection) {
             return Err(Fault::new(
                 FaultKind::HostAccessInvalid,
                 "subscription belongs to another connection",
             ));
         }
-        Ok(UnsubscribeResult {
-            ended: entries.remove(id).is_some(),
-        })
+        let ended = entries.remove(id).is_some();
+        Ok(UnsubscribeResult { ended })
     }
     /// Called only when dispatch itself knows that this baseline is invalid.
     /// It is not a client RPC and does not infer loss from ordinary slow consumers.
     pub(crate) fn resync(&self, id: &SubscriptionId, fault: Fault) {
-        let removed = self
-            .subscriptions
-            .lock()
-            .expect("observation mutex poisoned")
-            .remove(id);
-        if let Some(entry) = removed {
-            let record = crate::diagnostics::Record::new(
-                crate::diagnostics::event(
-                    tracing::Level::WARN,
-                    minicore_host_diagnostics::Scope::Host,
-                    "host.observation",
-                    "observation.resync_required",
-                    "Observation subscription ended and requires resync",
-                    &["subscription_id", "connection_number"],
-                ),
-                minicore_host_diagnostics::EventData::default()
-                    .context(minicore_host_diagnostics::Context {
-                        host_id: Some(self.host_id.clone()),
-                        host_incarnation: Some(self.incarnation.clone()),
-                        ..minicore_host_diagnostics::Context::default()
-                    })
-                    .fault(&fault)
-                    .attribute("subscription_id", id.as_str())
-                    .attribute("connection_number", entry.connection),
-            );
-            let _ = entry
-                .sender
-                .send(ObservationNotification::ResyncRequired(ResyncRequired {
-                    subscription_id: id.clone(),
-                    fault,
-                }));
-            record.emit();
-        }
+        let Some(entry) = self.subscriptions.lock().unwrap().remove(id) else {
+            return;
+        };
+        use crate::diagnostics::{Record, event};
+        let mut ctx = Context::default();
+        (ctx.host_id, ctx.host_incarnation) =
+            (Some(self.host_id.clone()), Some(self.incarnation.clone()));
+        Record::new(
+            event(
+                tracing::Level::WARN,
+                Scope::Host,
+                "host.observation",
+                "observation.resync_required",
+                "Observation subscription ended and requires resync",
+                &["subscription_id", "connection_number"],
+            ),
+            EventData::default()
+                .context(ctx)
+                .fault(&fault)
+                .attribute("subscription_id", id.as_str())
+                .attribute("connection_number", entry.0),
+        )
+        .emit();
+        let note = ResyncRequired {
+            subscription_id: id.clone(),
+            fault,
+        };
+        let msg = ObservationNotification::ResyncRequired(note);
+        let _ = entry.3.send(msg);
     }
 }
 pub struct EventSubscription {
@@ -627,57 +539,12 @@ impl EventSubscription {
 impl Drop for EventSubscription {
     fn drop(&mut self) {
         if let Some(hub) = self.hub.upgrade() {
-            let _ = hub.unsubscribe(
-                self.caller.connection_number(),
-                &self.result.subscription_id,
-            );
+            let conn = self.caller.connection_number();
+            let _ = hub.unsubscribe(conn, &self.result.subscription_id);
         }
     }
 }
 
 #[cfg(test)]
-mod telemetry_tests {
-    use super::*;
-    use minicore_host_runtime::model::{
-        AssistantPart, ModelFinishReason, ModelTiming, ReasoningPreference, Usage,
-    };
-
-    #[test]
-    fn model_response_data_projects_model_and_timing_and_deserializes_legacy_json() {
-        let history = AssistantHistory {
-            loop_id: minicore_host_runtime::LoopId::new().unwrap(),
-            request_index: 0,
-            model: "fixture/sonnet".parse().unwrap(),
-            reasoning: ReasoningPreference::Auto,
-            content: vec![AssistantPart::Text("hi".into())],
-            provider_replay: None,
-            finish_reason: ModelFinishReason::Stop,
-            usage: Usage::new(100, 50, 0),
-            timing: Some(ModelTiming {
-                first_token_ms: Some(420),
-                duration_ms: Some(1_250),
-            }),
-        };
-        let data = ModelResponseData::from(&history);
-        assert_eq!(
-            data.model.as_ref().map(|m| m.as_str()),
-            Some("fixture/sonnet")
-        );
-        assert_eq!(data.timing, history.timing);
-        assert_eq!(data.usage_scope, UsageScope::SingleRequest);
-        assert_eq!(data.prompt_tokens, None);
-        assert_eq!(data.generated_tokens, Some(50));
-
-        let legacy: ModelResponseData = serde_json::from_value(serde_json::json!({
-            "content": [],
-            "finish_reason": "stop",
-            "usage": {"input_tokens": 10, "output_tokens": 5}
-        }))
-        .unwrap();
-        assert_eq!(legacy.model, None);
-        assert_eq!(legacy.timing, None);
-        assert_eq!(legacy.usage_scope, UsageScope::SingleRequest);
-        assert_eq!(legacy.prompt_tokens, None);
-        assert_eq!(legacy.generated_tokens, None);
-    }
-}
+#[path = "observation_tests.rs"]
+mod telemetry_tests;

@@ -149,8 +149,8 @@ async fn rejected_session_creation_drops_span_outside_registry() {
     let agent = memory_agent(&host, &caller).await;
     host.agent_stop(
         &caller,
-        &agent,
         AgentStopRequest {
+            target: agent.clone(),
             operation_id: OperationId::new().unwrap(),
         },
     )
@@ -202,8 +202,8 @@ async fn memory_metadata_commits_emit_after_registry_and_agent_unlock() {
     async {
         host.agent_update(
             &caller,
-            &agent,
             AgentUpdateRequest {
+                target: agent.clone(),
                 operation_id: OperationId::new().unwrap(),
                 expected_config_revision: 0,
                 changes: AgentUpdateChanges {
@@ -216,27 +216,14 @@ async fn memory_metadata_commits_emit_after_registry_and_agent_unlock() {
         .unwrap();
         host.agent_set_default_session(
             &caller,
-            &agent,
             AgentSetDefaultSessionRequest {
+                target: agent.clone(),
                 operation_id: OperationId::new().unwrap(),
                 session_id: None,
             },
         )
+        .await
         .unwrap();
-        host.update_agent(
-            &caller,
-            &agent,
-            1,
-            &AgentConfigPatch {
-                role: Some(Role {
-                    name: "private role metadata".into(),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        host.set_default_session(&caller, &agent, None).unwrap();
     }
     .with_subscriber(dispatch)
     .await;
@@ -244,7 +231,7 @@ async fn memory_metadata_commits_emit_after_registry_and_agent_unlock() {
 }
 
 #[tokio::test]
-async fn persistent_metadata_failure_and_reconcile_callbacks_leave_owner_guards() {
+async fn persistent_metadata_failure_callbacks_leave_owner_guards() {
     let directory = tempfile::tempdir().unwrap();
     let host = Host::open_persistent(directory.path(), settings(), resources())
         .await
@@ -268,29 +255,26 @@ async fn persistent_metadata_failure_and_reconcile_callbacks_leave_owner_guards(
     let (probe, dispatch) = reentry();
     probe.arm(&host, &caller, Some(agent.clone()));
     async {
-        host.agent_update(
-            &caller,
-            &agent,
-            AgentUpdateRequest {
-                operation_id: OperationId::new().unwrap(),
-                expected_config_revision: 0,
-                changes: AgentUpdateChanges {
-                    name: Some("private persistent metadata name".into()),
-                    ..Default::default()
+        let fault = host
+            .agent_update(
+                &caller,
+                AgentUpdateRequest {
+                    target: agent.clone(),
+                    operation_id: OperationId::new().unwrap(),
+                    expected_config_revision: 0,
+                    changes: AgentUpdateChanges {
+                        name: Some("private persistent metadata name".into()),
+                        ..Default::default()
+                    },
                 },
-            },
-        )
-        .await
-        .unwrap();
-        until(|| host.agent_info(&caller, &agent).unwrap().metadata_fault).await;
-        std::fs::remove_dir(path.clone()).unwrap();
-        std::fs::rename(directory.path().join("original-agent.json"), path.clone()).unwrap();
-        host.reconcile_agent_record(&caller, &agent).await.unwrap();
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(fault.kind(), Some(FaultKind::HostStorageUnavailable));
     }
     .with_subscriber(dispatch)
     .await;
     probe.assert_unlocked();
-    shutdown(&host, &caller).await;
 }
 
 #[tokio::test]
@@ -320,11 +304,11 @@ async fn memory_retirement_and_persistent_shutdown_callbacks_leave_all_owner_gua
             if mode == StorageMode::Memory {
                 host.session_close(
                     &caller,
-                    &SessionRef {
-                        agent_id: agent.agent_id,
-                        session_id: created.session_id.unwrap(),
-                    },
                     SessionCloseRequest {
+                        target: SessionRef {
+                            agent_id: agent.agent_id,
+                            session_id: created.session_id.unwrap(),
+                        },
                         operation_id: OperationId::new().unwrap(),
                     },
                 )

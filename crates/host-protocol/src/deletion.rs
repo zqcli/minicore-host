@@ -34,6 +34,7 @@ impl AgentDeleteScope {
     }
 }
 validated_dto!(AgentDeleteRequest, AgentDeleteRequestWire, "AgentDeleteRequestWire" {
+    target: AgentRef,
     operation_id: OperationId,
     #[serde(default)]
     scope: AgentDeleteScope,
@@ -46,6 +47,7 @@ impl AgentDeleteRequest {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionDeleteRequest {
+    pub target: SessionRef,
     pub operation_id: OperationId,
     /// False requires already closed and settled. True authorizes normal close.
     #[serde(default)]
@@ -122,10 +124,7 @@ impl AgentDeleteAccepted {
 
 control_receipt!(
     AgentDeleteReceipt,
-    AgentDeleteKind,
-    AgentDelete,
-    "agent.delete",
     AgentDeleteAccepted,
     agent_id: AgentId
 );
-control_receipt!(SessionDeleteReceipt, SessionDeleteKind, SessionDelete, "session.delete", SessionDeleteAccepted, agent_id: AgentId, session_id: SessionId);
+control_receipt!(SessionDeleteReceipt, SessionDeleteAccepted, agent_id: AgentId, session_id: SessionId);

@@ -119,21 +119,7 @@ impl PromptProvider for DefaultPromptProvider {
                 messages.push(ModelMessage::System(system.shared()));
             }
             for item in request.history.iter() {
-                let message = match item {
-                    HistoryItem::User(user) => {
-                        let crate::execution::UserInput::Text(text) = &user.input;
-                        Ok(ModelMessage::User(text.shared()))
-                    }
-                    HistoryItem::Assistant(assistant) => assistant_message(assistant),
-                    HistoryItem::ToolResult(result) => ModelMessage::tool_with_outcome(
-                        result.call_id.clone(),
-                        result.output.clone(),
-                        result.outcome,
-                    ),
-                    HistoryItem::Summary(summary) => summary_message(summary),
-                }
-                .map_err(|_| PromptError::InvalidHistory)?;
-                messages.push(message);
+                messages.push(project_history_item(item)?);
             }
             if messages.is_empty() {
                 return Err(PromptError::EmptyPrompt);
@@ -144,6 +130,29 @@ impl PromptProvider for DefaultPromptProvider {
             })
         })
     }
+}
+
+/// Synchronously projects native [`HistoryItem`] records into [`ModelMessage`]s.
+pub fn project_history_messages(history: &[HistoryItem]) -> Result<Vec<ModelMessage>, PromptError> {
+    let mut messages = Vec::with_capacity(history.len());
+    for item in history {
+        messages.push(project_history_item(item)?);
+    }
+    Ok(messages)
+}
+
+fn project_history_item(item: &HistoryItem) -> Result<ModelMessage, PromptError> {
+    match item {
+        HistoryItem::User(user) => Ok(ModelMessage::User(user.input.shared())),
+        HistoryItem::Assistant(assistant) => assistant_message(assistant),
+        HistoryItem::ToolResult(result) => ModelMessage::tool_with_outcome(
+            result.call_id.clone(),
+            result.output.clone(),
+            result.outcome,
+        ),
+        HistoryItem::Summary(summary) => summary_message(summary),
+    }
+    .map_err(|_| PromptError::InvalidHistory)
 }
 
 /// Assistant messages reuse typed parts and provider metadata verbatim. Empty

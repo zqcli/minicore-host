@@ -1,6 +1,6 @@
 //! Manual compaction requests, cancellation, progress, and confirmed result facts.
 use crate::{
-    AgentId, Fault, HostId, HostIncarnation, OperationId, PersistenceState, Revision, SessionId,
+    AgentId, Fault, HostId, HostIncarnation, OperationId, Revision, SessionId, SessionRef,
     ValidationError, invalid,
 };
 use serde::{Deserialize, Serialize};
@@ -8,11 +8,13 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CompactRequest {
+    pub target: SessionRef,
     pub operation_id: OperationId,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CompactCancelRequest {
+    pub target: SessionRef,
     pub operation_id: OperationId,
     pub target_operation_id: OperationId,
 }
@@ -34,15 +36,10 @@ pub struct CompactionChange {
     from = "CompactionOutcomeWire"
 )]
 pub enum CompactionOutcome {
-    Compacted {
-        change: CompactionChange,
-        persistence: PersistenceState,
-    },
+    Compacted { change: CompactionChange },
     Unchanged,
     Cancelled,
-    Failed {
-        fault: Fault,
-    },
+    Failed { fault: Fault },
 }
 /// Estimated model-context sizes, not the summarization request's usage.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -58,26 +55,15 @@ pub struct CompactionContextTokens {
 #[derive(Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
 enum CompactionOutcomeWire {
-    Compacted {
-        change: CompactionChange,
-        persistence: PersistenceState,
-    },
+    Compacted { change: CompactionChange },
     Unchanged {},
     Cancelled {},
-    Failed {
-        fault: Fault,
-    },
+    Failed { fault: Fault },
 }
 impl From<CompactionOutcomeWire> for CompactionOutcome {
     fn from(value: CompactionOutcomeWire) -> Self {
         match value {
-            CompactionOutcomeWire::Compacted {
-                change,
-                persistence,
-            } => Self::Compacted {
-                change,
-                persistence,
-            },
+            CompactionOutcomeWire::Compacted { change } => Self::Compacted { change },
             CompactionOutcomeWire::Unchanged {} => Self::Unchanged,
             CompactionOutcomeWire::Cancelled {} => Self::Cancelled,
             CompactionOutcomeWire::Failed { fault } => Self::Failed { fault },
@@ -90,55 +76,16 @@ pub enum CompactionState {
     Preparing {},
     Summarizing {},
     Merging {},
-    Committing {
-        change: CompactionChange,
-        persistence: PersistenceState,
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::present"
-        )]
-        fault: Option<Fault>,
-    },
-    Finished {
-        result: CompactionOutcome,
-    },
+    Committing { change: CompactionChange },
+    Finished { result: CompactionOutcome },
 }
 impl CompactionState {
     pub fn validate(&self) -> Result<(), ValidationError> {
         let change = match self {
-            Self::Committing {
-                change,
-                persistence,
-                fault,
-            } => {
-                if !matches!(
-                    (persistence, fault),
-                    (PersistenceState::Pending, None) | (PersistenceState::Failed, Some(_))
-                ) {
-                    return Err(invalid(
-                        "committing compaction requires pending or failed original save facts",
-                    ));
-                }
-                Some(change)
-            }
-            Self::Finished {
-                result:
-                    CompactionOutcome::Compacted {
-                        change,
-                        persistence,
-                    },
-            } => {
-                if !matches!(
-                    persistence,
-                    PersistenceState::Persisted | PersistenceState::NotApplicable
-                ) {
-                    return Err(invalid(
-                        "compacted requires confirmed persistence or memory mode",
-                    ));
-                }
-                Some(change)
-            }
+            Self::Committing { change }
+            | Self::Finished {
+                result: CompactionOutcome::Compacted { change },
+            } => Some(change),
             _ => None,
         };
         if let Some(change) = change
@@ -164,13 +111,7 @@ impl CompactFacts {
         self.state.validate()
     }
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum CompactKind {
-    #[serde(rename = "session.compact")]
-    Compact,
-}
 crate::validated_dto!(CompactReceipt, CompactReceiptWire, "CompactReceiptWire" {
-    kind: CompactKind,
     host_id: HostId,
     host_incarnation: HostIncarnation,
     operation_id: OperationId,
@@ -182,11 +123,6 @@ impl CompactReceipt {
     pub fn validate(&self) -> Result<(), ValidationError> {
         self.result.validate()
     }
-}
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum CompactCancelKind {
-    #[serde(rename = "session.compact.cancel")]
-    CompactCancel,
 }
 crate::validated_dto!(CompactCancelResult, CompactCancelResultWire, "CompactCancelResultWire" {
     cancel_claimed: bool,
@@ -212,7 +148,6 @@ impl CompactCancelResult {
     }
 }
 crate::validated_dto!(CompactCancelReceipt, CompactCancelReceiptWire, "CompactCancelReceiptWire" {
-    kind: CompactCancelKind,
     host_id: HostId,
     host_incarnation: HostIncarnation,
     operation_id: OperationId,
@@ -246,34 +181,12 @@ mod tests {
             (
                 CompactionState::Committing {
                     change: change.clone(),
-                    persistence: PersistenceState::Pending,
-                    fault: None,
-                },
-                false,
-            ),
-            (
-                CompactionState::Committing {
-                    change: change.clone(),
-                    persistence: PersistenceState::Failed,
-                    fault: Some(fault.clone()),
                 },
                 false,
             ),
             (
                 CompactionState::Finished {
-                    result: CompactionOutcome::Compacted {
-                        change: change.clone(),
-                        persistence: PersistenceState::Persisted,
-                    },
-                },
-                false,
-            ),
-            (
-                CompactionState::Finished {
-                    result: CompactionOutcome::Compacted {
-                        change,
-                        persistence: PersistenceState::NotApplicable,
-                    },
+                    result: CompactionOutcome::Compacted { change },
                 },
                 false,
             ),
@@ -308,7 +221,7 @@ mod tests {
                         },
                     };
                     let valid = !cancel_claimed || (cancellable && cancellation_requested);
-                    assert_eq!(serde_json::to_value(&result).is_ok(), valid, "{result:?}");
+                    assert_eq!(result.validate().is_ok(), valid, "{result:?}");
                     let wire = serde_json::json!({
                         "cancel_claimed": cancel_claimed,
                         "target": { "state": state, "cancellation_requested": cancellation_requested, "controller_revision": 7 }
@@ -324,9 +237,10 @@ mod tests {
     }
 
     #[test]
-    fn compact_facts_reject_unconfirmed_completion_and_invalid_save_facts() {
+    fn compact_facts_reject_invalid_changes_and_unknown_fields() {
         for state in [
-            serde_json::json!({"phase":"finished", "result":{"outcome":"compacted", "change":{"source_position":8,"covered_items":4,"before_tokens":500,"after_tokens":100}, "persistence":"pending"}}),
+            serde_json::json!({"phase":"finished", "result":{"outcome":"compacted", "change":{"source_position":8,"covered_items":0,"before_tokens":500,"after_tokens":100}}}),
+            serde_json::json!({"phase":"finished", "result":{"outcome":"compacted", "change":{"source_position":8,"covered_items":4,"before_tokens":500,"after_tokens":500}}}),
             serde_json::json!({"phase":"committing", "change":{"source_position":8,"covered_items":4,"before_tokens":500,"after_tokens":100},"persistence":"persisted"}),
             serde_json::json!({"phase":"preparing", "invented":true}),
             serde_json::json!({"phase":"finished", "result":{"outcome":"cancelled","invented":true}}),
@@ -341,7 +255,7 @@ mod tests {
         }
     }
     #[test]
-    fn compact_finished_memory_and_pending_save_have_distinct_facts() {
+    fn compact_committing_and_finished_roundtrip_wire_facts() {
         let change = CompactionChange {
             source_position: 8,
             covered_items: 4,
@@ -351,14 +265,9 @@ mod tests {
         for state in [
             CompactionState::Committing {
                 change: change.clone(),
-                persistence: PersistenceState::Pending,
-                fault: None,
             },
             CompactionState::Finished {
-                result: CompactionOutcome::Compacted {
-                    change,
-                    persistence: PersistenceState::NotApplicable,
-                },
+                result: CompactionOutcome::Compacted { change },
             },
             CompactionState::Finished {
                 result: CompactionOutcome::Cancelled,

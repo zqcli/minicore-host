@@ -10,7 +10,7 @@ async fn terminal_claim_failure_precedes_cancel_during_original_partial_save() {
     entered.acquire().await.unwrap().forget();
     let before = {
         let state = fixture.session.state.lock().unwrap();
-        let active = state.active.as_ref().unwrap();
+        let active = state.runner.active.as_ref().unwrap();
         assert_eq!(active.info.outcome, Some(TurnOutcome::Failed));
         active.info.clone()
     };
@@ -19,10 +19,10 @@ async fn terminal_claim_failure_precedes_cancel_during_original_partial_save() {
         .cancel(&fixture.connection.caller(), Some(&before.id), false, None)
         .unwrap();
     release.add_permits(1);
-    until(&fixture, |state| state.completed.len() == 1).await;
+    until(&fixture, |state| state.runner.completed.len() == 1).await;
     assert_eq!(before.state, TurnState::Finalizing);
     assert_eq!(before.outcome, Some(TurnOutcome::Failed));
-    assert_eq!(cancel.status, CancelStatus::AlreadyEnding);
+    assert_eq!(cancel.status, controls::CancelStatus::AlreadyEnding);
     let result = fixture
         .session
         .turn_result(&fixture.connection.caller(), &before.id)
@@ -44,7 +44,7 @@ async fn terminal_claim_cancel_precedes_later_history_failure() {
     entered.acquire().await.unwrap().forget();
     let turn = {
         let state = fixture.session.state.lock().unwrap();
-        let active = state.active.as_ref().unwrap();
+        let active = state.runner.active.as_ref().unwrap();
         assert!(
             active.info.outcome.is_none(),
             "save precedes a successful terminal claim"
@@ -55,32 +55,26 @@ async fn terminal_claim_cancel_precedes_later_history_failure() {
         .session
         .cancel(&fixture.connection.caller(), Some(&turn), false, None)
         .unwrap();
-    assert_eq!(cancel.status, CancelStatus::Claimed);
+    assert_eq!(cancel.status, controls::CancelStatus::Claimed);
     release.add_permits(1);
-    let original = blocked(&fixture).await;
+    until_blocked(&fixture).await;
     {
         let state = fixture.session.state.lock().unwrap();
-        let active = state.active.as_ref().unwrap();
-        assert_eq!(active.info.outcome, Some(TurnOutcome::Cancelled));
-        assert!(active.info.persistence_fault.is_some());
+        let result = state.runner.completed.get(&turn).unwrap();
+        assert_eq!(result.info.outcome, Some(TurnOutcome::Cancelled));
+        assert!(result.info.fault.is_none());
+        assert_eq!(
+            state.lifecycle.block_reason.as_ref().unwrap().kind(),
+            Some(FaultKind::SessionHistoryWriteFailed)
+        );
     }
-    assert_eq!(original.outcome, Some(TurnOutcome::Cancelled));
-    assert!(original.fault.is_none());
-    assert_eq!(
-        original.persistence_fault.as_ref().unwrap().kind(),
-        Some(FaultKind::SessionHistoryWriteFailed)
-    );
     fixture
         .session
         .resume(&fixture.connection.caller())
         .unwrap();
-    until(&fixture, |state| state.completed.len() == 1).await;
-    assert_single_terminal(&fixture, TurnOutcome::Cancelled, 0);
+    until(&fixture, |state| state.lifecycle.block_reason.is_none()).await;
     let state = fixture.session.state.lock().unwrap();
-    let result = state.completed.get(&turn).unwrap();
-    assert_eq!(result.info.outcome, Some(TurnOutcome::Cancelled));
-    assert!(result.info.fault.is_none());
-    assert!(result.info.persistence_fault.is_none());
+    assert!(state.lifecycle.block_reason.is_none());
 }
 
 #[tokio::test]
@@ -109,6 +103,7 @@ async fn terminal_claim_cancel_precedes_real_runtime_panic_report() {
         .state
         .lock()
         .unwrap()
+        .runner
         .active
         .as_ref()
         .unwrap()
@@ -119,8 +114,8 @@ async fn terminal_claim_cancel_precedes_real_runtime_panic_report() {
         .session
         .cancel(&fixture.connection.caller(), Some(&turn), false, None)
         .unwrap();
-    assert_eq!(cancel.status, CancelStatus::Claimed);
-    until(&fixture, |state| state.completed.len() == 1).await;
+    assert_eq!(cancel.status, controls::CancelStatus::Claimed);
+    until(&fixture, |state| state.runner.completed.len() == 1).await;
     let result = fixture
         .session
         .turn_result(&fixture.connection.caller(), &turn)

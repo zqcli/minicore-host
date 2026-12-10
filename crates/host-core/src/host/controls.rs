@@ -1,216 +1,159 @@
 use super::*;
+use crate::agent::AgentEnabledReceipt;
+use crate::session::{SessionCancelReceiptKind, SessionControlAction};
+
+type CReq = SessionControlRequest;
+type CRcpt = SessionControlReceipt;
+type AUpd = AgentUpdateRequest;
+type AUpdR = AgentUpdateReceipt;
+type ADef = AgentSetDefaultSessionRequest;
+type ADefR = AgentSetDefaultSessionReceipt;
+type IRem = InputRemoveRequest;
+type IRemR = InputRemoveReceipt;
+type CCanc = CompactCancelRequest;
+type CCancR = CompactCancelReceipt;
+type IAns = InteractionAnswerRequest;
+type IAnsR = InteractionAnswerReceipt;
+
+macro_rules! fwd {
+    ($f:ident, $q:ty, $r:ty, $m:ident) => {
+        pub fn $f(&self, c: &CallerContext, r: $q) -> Result<$r, Fault> {
+            let t = r.target.clone();
+            self.session(c, &t)?.$m(c, r)
+        }
+    };
+    (act $f:ident, $a:ident) => {
+        pub fn $f(&self, c: &CallerContext, r: CReq) -> Result<CRcpt, Fault> {
+            let t = r.target.clone();
+            self.session(c, &t)?.control(c, r, SessionControlAction::$a)
+        }
+    };
+    (en $f:ident, $q:ty, $r:ty, $b:expr, $v:ident) => {
+        pub fn $f(&self, c: &CallerContext, r: $q) -> Result<$r, Fault> {
+            self.check_host(&r.target.host_id)?;
+            match self
+                .agent(c, &r.target.agent_id)?
+                .set_enabled(c, $b, Some(r.operation_id))?
+            {
+                Some(AgentEnabledReceipt::$v(x)) => Ok(x),
+                _ => unreachable!(),
+            }
+        }
+    };
+    (cn $f:ident, $q:ty, $r:ty, $v:ident, $p:pat => $tid:expr) => {
+        pub fn $f(&self, c: &CallerContext, r: $q) -> Result<$r, Fault> {
+            let op = r.operation_id.clone();
+            let tid = {
+                let $p = &r;
+                $tid
+            };
+            match self
+                .session(c, &r.target)?
+                .cancel(c, tid, r.keep_inbox, Some(op))?
+            {
+                (_, Some(SessionCancelReceiptKind::$v(x))) => Ok(x),
+                _ => unreachable!(),
+            }
+        }
+    };
+    (ameta $f:ident, $q:ty, $r:ty, $m:ident) => {
+        pub async fn $f(&self, c: &CallerContext, r: $q) -> Result<$r, Fault> {
+            self.check_host(&r.target.host_id)?;
+            let id = r.target.agent_id.clone();
+            self.agent(c, &id)?.$m(c, r).await
+        }
+    };
+}
 
 impl Host {
-    pub fn input_remove(
-        &self,
-        caller: &CallerContext,
-        target: &SessionRef,
-        request: InputRemoveRequest,
-    ) -> Result<InputRemoveReceipt, Fault> {
-        self.session(caller, target)?
-            .remove_control(caller, request)
-    }
-
     pub(super) fn operation_id() -> Result<OperationId, Fault> {
-        OperationId::new()
-            .map_err(|error| Fault::new(FaultKind::HostInternalUnexpected, error.to_string()))
+        OperationId::new().map_err(|e| Fault::new(FaultKind::HostInternalUnexpected, e.to_string()))
     }
-    pub fn agent_start(
-        &self,
-        caller: &CallerContext,
-        target: &AgentRef,
-        request: AgentStartRequest,
-    ) -> Result<AgentStartReceipt, Fault> {
-        self.check_host(&target.host_id)?;
-        self.agent(caller, &target.agent_id)?
-            .set_enabled(caller, true, Some(request.operation_id))
-            .map(|receipt| match receipt {
-                Some(Receipt::AgentStart(receipt)) => receipt,
-                _ => unreachable!("requested start receipt"),
-            })
-    }
-    pub fn agent_stop(
-        &self,
-        caller: &CallerContext,
-        target: &AgentRef,
-        request: AgentStopRequest,
-    ) -> Result<AgentStopReceipt, Fault> {
-        self.check_host(&target.host_id)?;
-        self.agent(caller, &target.agent_id)?
-            .set_enabled(caller, false, Some(request.operation_id))
-            .map(|receipt| match receipt {
-                Some(Receipt::AgentStop(receipt)) => receipt,
-                _ => unreachable!("requested stop receipt"),
-            })
-    }
-    pub fn session_pause(
-        &self,
-        caller: &CallerContext,
-        target: &SessionRef,
-        request: SessionControlRequest,
-    ) -> Result<SessionControlReceipt, Fault> {
-        let receipt =
-            self.session(caller, target)?
-                .control(caller, request, SessionControlKind::Pause)?;
-        self.cascade_parent_pause(target, true);
-        Ok(receipt)
-    }
-    pub fn session_resume(
-        &self,
-        caller: &CallerContext,
-        target: &SessionRef,
-        request: SessionControlRequest,
-    ) -> Result<SessionControlReceipt, Fault> {
-        let receipt =
-            self.session(caller, target)?
-                .control(caller, request, SessionControlKind::Resume)?;
-        if !receipt
-            .result
-            .pause_reasons
-            .contains(&PauseReason::Explicit)
-        {
-            self.cascade_parent_pause(target, false);
-        }
-        Ok(receipt)
-    }
+    fwd!(en agent_start, AgentStartRequest, AgentStartReceipt, true, Start);
+    fwd!(en agent_stop, AgentStopRequest, AgentStopReceipt, false, Stop);
+    fwd!(cn turn_cancel, TurnCancelRequest, TurnCancelReceipt, Turn, r => Some(&r.turn_id));
+    fwd!(cn session_cancel, SessionCancelRequest, SessionCancelReceipt, Session, _ => None);
+    fwd!(input_remove, IRem, IRemR, remove_control);
+    fwd!(session_compact, CompactRequest, CompactReceipt, compact);
+    fwd!(session_compact_cancel, CCanc, CCancR, compact_cancel);
+    fwd!(answer_interaction, IAns, IAnsR, answer_interaction);
+    fwd!(act session_load, Load);
+    fwd!(act session_unload, Unload);
+    fwd!(ameta agent_update, AUpd, AUpdR, update_control);
+    fwd!(ameta agent_set_default_session, ADef, ADefR, set_default_control);
 
-    fn cascade_parent_pause(&self, ancestor: &SessionRef, paused: bool) {
-        let agents: Vec<Arc<AgentOwner>> = {
-            let state = self.state.lock().expect("Host mutex poisoned");
-            state.agents.values().cloned().collect()
-        };
-        let mut sessions = std::collections::HashMap::new();
-        for agent in agents {
-            for session in agent.session_handles() {
-                let (session_ref, parent, explicitly_paused) = session.delegation_pause_link();
-                sessions.insert(session_ref, (session, parent, explicitly_paused));
-            }
+    /// Update Session title/configuration through the public control contract.
+    /// Metadata persistence commits atomically before returning.
+    pub async fn session_update(
+        &self,
+        c: &CallerContext,
+        r: SessionUpdateRequest,
+    ) -> Result<SessionUpdateReceipt, Fault> {
+        let t = r.target.clone();
+        self.session(c, &t)?.update_control(c, r).await
+    }
+    pub fn session_pause(&self, c: &CallerContext, r: CReq) -> Result<CRcpt, Fault> {
+        let t = r.target.clone();
+        let res = self
+            .session(c, &t)?
+            .control(c, r, SessionControlAction::Pause)?;
+        self.cascade_parent_pause(&t, true);
+        Ok(res)
+    }
+    pub fn session_resume(&self, c: &CallerContext, r: CReq) -> Result<CRcpt, Fault> {
+        let t = r.target.clone();
+        let res = self
+            .session(c, &t)?
+            .control(c, r, SessionControlAction::Resume)?;
+        if !res.result.pause_reasons.contains(&PauseReason::Explicit) {
+            self.cascade_parent_pause(&t, false);
         }
-        let max_depth = sessions.len();
-        let mut targets = Vec::new();
-        for (session_ref, (controller, parent, _)) in &sessions {
-            if session_ref == ancestor {
+        Ok(res)
+    }
+    fn cascade_parent_pause(&self, ancestor: &SessionRef, paused: bool) {
+        let agents: Vec<_> = self.lock_state().agents.values().cloned().collect();
+        let map: std::collections::HashMap<_, _> = agents
+            .into_iter()
+            .flat_map(|a| a.session_handles())
+            .map(|s| {
+                let l = s.delegation_pause_link();
+                (l.0, (s, l.1, l.2))
+            })
+            .collect();
+        for (sref, (ctrl, parent, _)) in &map {
+            if sref == ancestor {
                 continue;
             }
-            let mut cursor = parent.as_ref();
-            let mut blocked_by_explicit = false;
-            let mut steps = 0usize;
-            while let Some(current) = cursor {
-                if current == ancestor {
-                    if paused || !blocked_by_explicit {
-                        targets.push(Arc::clone(controller));
+            let (mut cur, mut blocked, mut steps) = (parent.as_ref(), false, 0usize);
+            while let Some(c) = cur {
+                if c == ancestor {
+                    if paused || !blocked {
+                        ctrl.set_parent_paused(paused);
                     }
                     break;
                 }
                 steps += 1;
-                if steps > max_depth {
-                    break;
-                }
-                let Some((_, next_parent, next_explicit)) = sessions.get(current) else {
+                let Some((_, np, ne)) = (steps <= map.len()).then(|| map.get(c)).flatten() else {
                     break;
                 };
-                if *next_explicit {
-                    blocked_by_explicit = true;
-                }
-                cursor = next_parent.as_ref();
+                blocked |= *ne;
+                cur = np.as_ref();
             }
-        }
-        for child in targets {
-            child.set_parent_paused(paused);
-        }
-    }
-    pub fn session_load(
-        &self,
-        caller: &CallerContext,
-        target: &SessionRef,
-        request: SessionControlRequest,
-    ) -> Result<SessionControlReceipt, Fault> {
-        self.session(caller, target)?
-            .control(caller, request, SessionControlKind::Load)
-    }
-    pub fn session_unload(
-        &self,
-        caller: &CallerContext,
-        target: &SessionRef,
-        request: SessionControlRequest,
-    ) -> Result<SessionControlReceipt, Fault> {
-        self.session(caller, target)?
-            .control(caller, request, SessionControlKind::Unload)
-    }
-    pub fn session_compact(
-        &self,
-        caller: &CallerContext,
-        target: &SessionRef,
-        request: CompactRequest,
-    ) -> Result<CompactReceipt, Fault> {
-        self.session(caller, target)?.compact(caller, request)
-    }
-    pub fn session_compact_cancel(
-        &self,
-        caller: &CallerContext,
-        target: &SessionRef,
-        request: CompactCancelRequest,
-    ) -> Result<CompactCancelReceipt, Fault> {
-        self.session(caller, target)?
-            .compact_cancel(caller, request)
-    }
-    pub fn turn_cancel(
-        &self,
-        caller: &CallerContext,
-        target: &SessionRef,
-        request: TurnCancelRequest,
-    ) -> Result<TurnCancelReceipt, Fault> {
-        let (_, receipt) = self.session(caller, target)?.cancel(
-            caller,
-            Some(&request.turn_id),
-            request.keep_inbox,
-            Some(request.operation_id),
-        )?;
-        match receipt {
-            Some(Receipt::TurnCancel(receipt)) => Ok(receipt),
-            _ => unreachable!("requested Turn receipt"),
-        }
-    }
-    pub fn session_cancel(
-        &self,
-        caller: &CallerContext,
-        target: &SessionRef,
-        request: SessionCancelRequest,
-    ) -> Result<SessionCancelReceipt, Fault> {
-        let (_, receipt) = self.session(caller, target)?.cancel(
-            caller,
-            None,
-            request.keep_inbox,
-            Some(request.operation_id),
-        )?;
-        match receipt {
-            Some(Receipt::SessionCancel(receipt)) => Ok(receipt),
-            _ => unreachable!("requested Session receipt"),
         }
     }
     pub fn session_close(
         &self,
-        caller: &CallerContext,
-        target: &SessionRef,
-        request: SessionCloseRequest,
+        c: &CallerContext,
+        req: SessionCloseRequest,
     ) -> Result<SessionCloseReceipt, Fault> {
-        let agent = self.agent(caller, &target.agent_id)?;
-        let receipt = agent.close_session(caller, &target.session_id, request)?;
+        let (agent, sid) = (
+            self.agent(c, &req.target.agent_id)?,
+            req.target.session_id.clone(),
+        );
+        let receipt = agent.close_session(c, &sid, req)?;
         self.ensure_retirement_watch();
         agent.try_retire_empty_owned(Some(&receipt.operation_id));
         self.remove_retired_agents_owned();
         Ok(receipt)
-    }
-}
-
-impl Host {
-    pub fn answer_interaction(
-        &self,
-        caller: &CallerContext,
-        target: &SessionRef,
-        request: InteractionAnswerRequest<crate::InteractionAnswerData>,
-    ) -> Result<InteractionAnswerReceipt, Fault> {
-        self.session(caller, target)?
-            .answer_interaction(caller, request)
     }
 }

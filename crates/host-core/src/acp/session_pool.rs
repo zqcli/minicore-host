@@ -1,0 +1,435 @@
+//! Per-session `agy acp` process lifecycle pooling, launch fingerprinting,
+//! session open/resume, and strict model/reasoning configuration.
+
+use crate::acp::{
+    mcp::{McpServer, McpTenantHandle},
+    profile::AgyLaunchSpec,
+    protocol::{AcpClient, AcpConfigOption, AcpRequestError, AcpSessionOpened},
+};
+use minicore_host_protocol::{Fault, FaultKind, ReasoningPreference, SessionId};
+use minicore_host_runtime::tools::ToolSpec;
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::sync::Mutex as AsyncMutex;
+
+const INIT_TIMEOUT: Duration = Duration::from_secs(60);
+const SESSION_OPEN_TIMEOUT: Duration = Duration::from_secs(60);
+const CONFIG_TIMEOUT: Duration = Duration::from_secs(30);
+const MCP_DISCOVERY_WAIT: Duration = Duration::from_secs(8);
+
+pub(super) struct LiveAgySession {
+    pub(super) client: AcpClient,
+    pub(super) acp_session_id: String,
+    pub(super) config_options: Vec<AcpConfigOption>,
+    pub(super) tenant: McpTenantHandle,
+    pub(super) launch_fingerprint: String,
+    pub(super) supports_system_prompt_append: bool,
+    pub(super) last_team_snapshot: Arc<Mutex<Option<String>>>,
+}
+
+pub(super) type SessionSlot = Arc<AsyncMutex<Option<LiveAgySession>>>;
+
+/// Shared registry of live per-Session `agy acp` processes and the loopback
+/// Streamable HTTP MCP server.
+#[derive(Clone, Default)]
+pub struct AgySessionManager {
+    mcp: Arc<AsyncMutex<Option<McpServer>>>,
+    sessions: Arc<Mutex<HashMap<SessionId, SessionSlot>>>,
+}
+
+impl AgySessionManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub(super) async fn ensure_mcp_server(&self) -> Result<McpServer, Fault> {
+        let mut guard = self.mcp.lock().await;
+        if let Some(server) = guard.as_ref() {
+            return Ok(server.clone());
+        }
+        let server = McpServer::bind().await?;
+        *guard = Some(server.clone());
+        Ok(server)
+    }
+
+    pub(super) fn session_slot(&self, session_id: &SessionId) -> SessionSlot {
+        let mut guard = self.sessions.lock().expect("sessions mutex poisoned");
+        Arc::clone(
+            guard
+                .entry(session_id.clone())
+                .or_insert_with(|| Arc::new(AsyncMutex::new(None))),
+        )
+    }
+
+    /// Gracefully closes and terminates any live `agy acp` process bound to `session_id`.
+    pub fn close_session(&self, session_id: &SessionId) {
+        let slot = self
+            .sessions
+            .lock()
+            .expect("sessions mutex poisoned")
+            .remove(session_id);
+        let Some(slot) = slot else {
+            return;
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let mut guard = slot.lock().await;
+                if let Some(live) = guard.take() {
+                    live.client.session_close(&live.acp_session_id).await;
+                    live.client.shutdown().await;
+                }
+            });
+        }
+    }
+
+    /// Gracefully closes and terminates all live ACP sessions and the shared loopback MCP server.
+    pub async fn shutdown_all(&self) {
+        let slots: Vec<_> = self
+            .sessions
+            .lock()
+            .expect("sessions mutex poisoned")
+            .drain()
+            .map(|(_, slot)| slot)
+            .collect();
+        for slot in slots {
+            let mut guard = slot.lock().await;
+            if let Some(live) = guard.take() {
+                live.client.session_close(&live.acp_session_id).await;
+                live.client.shutdown().await;
+            }
+        }
+        if let Some(server) = self.mcp.lock().await.take() {
+            server.shutdown();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn open_session(
+        &self,
+        launch: &AgyLaunchSpec,
+        workspace_cwd: &Path,
+        launch_fingerprint: String,
+        resume_session_id: Option<&str>,
+        system_prompt_append: &str,
+        mcp_tool_specs: &[ToolSpec],
+        mcp_specs_builder: &(dyn Fn(bool) -> Vec<ToolSpec> + Send + Sync),
+    ) -> Result<LiveAgySession, Fault> {
+        let mcp_server = self.ensure_mcp_server().await?;
+        let tenant = mcp_server.register_tenant(mcp_tool_specs.to_vec())?;
+
+        let client = AcpClient::spawn(&launch.command, &launch.args, workspace_cwd, &launch.env)?;
+        let init = match client
+            .initialize("minicore", env!("CARGO_PKG_VERSION"), INIT_TIMEOUT)
+            .await
+        {
+            Ok(init) => init,
+            Err(err) => {
+                client.shutdown().await;
+                return Err(err);
+            }
+        };
+
+        let supports_system_prompt_append = init.supports_system_prompt_append();
+        if !supports_system_prompt_append && !mcp_tool_specs.is_empty() {
+            // Harness does not support `systemPrompt.append`; fall back to
+            // embedding the runtime agent-directory note in MCP `agent` tool docs.
+            tenant.update_specs(mcp_specs_builder(true));
+        }
+
+        let mcp_servers = if mcp_tool_specs.is_empty() {
+            Vec::new()
+        } else if !init.supports_http_mcp() {
+            client.shutdown().await;
+            return Err(Fault::new(
+                FaultKind::TurnModelRequestFailed,
+                "Antigravity ACP server did not advertise HTTP MCP support",
+            ));
+        } else {
+            vec![tenant.mcp_server_entry()]
+        };
+        let meta = if !system_prompt_append.trim().is_empty() && supports_system_prompt_append {
+            Some(json!({
+                "antigravity": {
+                    "systemPrompt": {
+                        "append": system_prompt_append
+                    }
+                }
+            }))
+        } else {
+            None
+        };
+
+        let opened = if let Some(resume_id) = resume_session_id {
+            let mut params = json!({
+                "sessionId": resume_id,
+                "cwd": workspace_cwd.display().to_string(),
+                "mcpServers": mcp_servers,
+            });
+            if let Some(m) = &meta {
+                params["_meta"] = m.clone();
+            }
+            match client.session_resume(params, SESSION_OPEN_TIMEOUT).await {
+                Ok(mut resumed) => {
+                    if resumed.session_id.is_empty() {
+                        resumed.session_id = resume_id.to_owned();
+                    }
+                    resumed
+                }
+                Err(err) if is_missing_external_session_error(&err) => {
+                    // External session expired/pruned on AGY side; open a fresh ACP session.
+                    open_new_acp_session(&client, workspace_cwd, &mcp_servers, meta.as_ref())
+                        .await?
+                }
+                Err(err) => {
+                    client.shutdown().await;
+                    return Err(err.into_fault());
+                }
+            }
+        } else {
+            open_new_acp_session(&client, workspace_cwd, &mcp_servers, meta.as_ref()).await?
+        };
+
+        if !mcp_tool_specs.is_empty() {
+            let _ = tenant.wait_for_tools_listed(MCP_DISCOVERY_WAIT).await;
+        }
+
+        Ok(LiveAgySession {
+            client,
+            acp_session_id: opened.session_id,
+            config_options: opened.config_options,
+            tenant,
+            launch_fingerprint,
+            supports_system_prompt_append,
+            last_team_snapshot: Arc::new(Mutex::new(None)),
+        })
+    }
+}
+
+async fn open_new_acp_session(
+    client: &AcpClient,
+    cwd: &Path,
+    mcp_servers: &[Value],
+    meta: Option<&Value>,
+) -> Result<AcpSessionOpened, Fault> {
+    let mut params = json!({
+        "cwd": cwd.display().to_string(),
+        "mcpServers": mcp_servers,
+    });
+    if let Some(m) = meta {
+        params["_meta"] = m.clone();
+    }
+    match client.session_new(params, SESSION_OPEN_TIMEOUT).await {
+        Ok(opened) => Ok(opened),
+        Err(err) => {
+            client.shutdown().await;
+            Err(err)
+        }
+    }
+}
+
+pub(super) fn build_launch_fingerprint(
+    launch: &AgyLaunchSpec,
+    workspace_cwd: &Path,
+    system_prompt_append: &str,
+    mcp_tool_specs: &[ToolSpec],
+) -> String {
+    let mut hash = Fnv1a64::new();
+    hash.write_str(system_prompt_append);
+    hash.write_u64(mcp_tool_specs.len() as u64);
+    for spec in mcp_tool_specs {
+        hash.write_str(spec.name().as_str());
+        hash.write_str(spec.description().as_str());
+        if let Ok(schema_json) = serde_json::to_string(spec.input_schema()) {
+            hash.write_str(&schema_json);
+        }
+    }
+    format!(
+        "{}|{:?}|{}|{}|{:016x}",
+        launch.command,
+        launch.args,
+        launch.gemini_dir.display(),
+        workspace_cwd.display(),
+        hash.finish()
+    )
+}
+
+struct Fnv1a64(u64);
+
+impl Fnv1a64 {
+    fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+
+    fn write_u64(&mut self, v: u64) {
+        self.write_bytes(&v.to_le_bytes());
+    }
+
+    fn write_str(&mut self, s: &str) {
+        self.write_u64(s.len() as u64);
+        self.write_bytes(s.as_bytes());
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+pub(super) fn is_missing_external_session_error(err: &AcpRequestError) -> bool {
+    let AcpRequestError::Rpc(rpc) = err else {
+        return false;
+    };
+    if matches!(
+        rpc.fault.kind(),
+        Some(
+            FaultKind::TurnModelUpstreamAuthenticationFailed
+                | FaultKind::TurnModelUpstreamRateLimited
+        )
+    ) || rpc.code == -32601
+    {
+        return false;
+    }
+
+    let detail = rpc.message.to_ascii_lowercase();
+    let detail = detail.trim().trim_end_matches('.');
+    (rpc.code == -32002 && detail == "resource not found")
+        || matches!(detail, "not found" | "expired")
+        || [
+            "unknown session",
+            "session does not exist",
+            "no such session",
+            "invalid session",
+            "session not found",
+            "session was not found",
+            "session expired",
+            "session has expired",
+            "missing sessionid",
+            "missing session_id",
+            "invalid sessionid",
+            "invalid session_id",
+        ]
+        .iter()
+        .any(|phrase| detail.contains(phrase))
+        || ((detail.contains("sessionid") || detail.contains("session_id"))
+            && (detail.contains("invalid")
+                || detail.contains("unknown")
+                || detail.contains("missing")
+                || detail.contains("not found")
+                || detail.contains("expired")))
+        || (detail.starts_with("session ")
+            && (detail.ends_with(" not found") || detail.ends_with(" expired")))
+}
+
+/// Strictly selects `provider_model` and optional `reasoning` on the ACP session.
+/// Never falls back silently if AGY does not offer the requested model or refuses it.
+pub(super) async fn apply_model_and_reasoning_strict(
+    client: &AcpClient,
+    session_id: &str,
+    config_options: &mut Vec<AcpConfigOption>,
+    provider_model: &str,
+    reasoning: ReasoningPreference,
+) -> Result<(), Fault> {
+    let model_opt = config_options
+        .iter()
+        .find(|o| o.id == "model" || o.category.as_deref() == Some("model"));
+    let Some(model_opt) = model_opt else {
+        return Err(Fault::new(
+            FaultKind::SessionConfigInvalid,
+            format!(
+                "Antigravity session did not advertise a selectable model option for `{provider_model}`"
+            ),
+        ));
+    };
+    let available = model_opt.values();
+    if !available.is_empty() && !available.iter().any(|v| v == provider_model) {
+        return Err(Fault::new(
+            FaultKind::SessionConfigInvalid,
+            format!(
+                "Antigravity does not offer model `{provider_model}` for this profile (available: {})",
+                available.join(", ")
+            ),
+        ));
+    }
+    let model_config_id = model_opt.id.clone();
+    if model_opt.current_value.as_deref() != Some(provider_model) {
+        let updated = client
+            .session_set_config_option(session_id, &model_config_id, provider_model, CONFIG_TIMEOUT)
+            .await?;
+        if !updated.is_empty() {
+            *config_options = updated;
+        }
+        let actual = config_options
+            .iter()
+            .find(|o| o.id == model_config_id || o.category.as_deref() == Some("model"))
+            .and_then(|o| o.current_value.as_deref());
+        if actual != Some(provider_model) {
+            return Err(Fault::new(
+                FaultKind::SessionConfigInvalid,
+                format!(
+                    "Antigravity kept model {:?} after requesting `{provider_model}`",
+                    actual.unwrap_or("<unknown>")
+                ),
+            ));
+        }
+    }
+
+    if let Some(target_effort) = reasoning_to_agy_effort(reasoning)
+        && let Some(effort_opt) = config_options
+            .iter()
+            .find(|o| o.category.as_deref() == Some("thought_level") || o.id == "thought_level")
+    {
+        let offered = effort_opt.values();
+        if !offered.is_empty()
+            && !offered
+                .iter()
+                .any(|v| v.eq_ignore_ascii_case(target_effort))
+        {
+            return Err(Fault::new(
+                FaultKind::SessionConfigInvalid,
+                format!(
+                    "Antigravity model `{provider_model}` does not support reasoning `{target_effort}` (available: {})",
+                    offered.join(", ")
+                ),
+            ));
+        }
+        let matched = offered
+            .iter()
+            .find(|v| v.eq_ignore_ascii_case(target_effort))
+            .map(String::as_str)
+            .unwrap_or(target_effort)
+            .to_owned();
+        let effort_id = effort_opt.id.clone();
+        if effort_opt.current_value.as_deref() != Some(matched.as_str()) {
+            let updated = client
+                .session_set_config_option(session_id, &effort_id, &matched, CONFIG_TIMEOUT)
+                .await?;
+            if !updated.is_empty() {
+                *config_options = updated;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn reasoning_to_agy_effort(pref: ReasoningPreference) -> Option<&'static str> {
+    match pref {
+        ReasoningPreference::Auto | ReasoningPreference::Disabled => None,
+        ReasoningPreference::Low => Some("low"),
+        ReasoningPreference::Medium => Some("medium"),
+        ReasoningPreference::High => Some("high"),
+        ReasoningPreference::XHigh => Some("xhigh"),
+        ReasoningPreference::Max | ReasoningPreference::Ultra => Some("max"),
+    }
+}

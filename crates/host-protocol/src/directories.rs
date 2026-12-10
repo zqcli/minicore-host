@@ -65,15 +65,8 @@ pub struct DirectoryMkdirRequest {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DirectoryMkdirResult {
-    Creating {},
     Created { path: String },
     Failed { error: crate::Fault },
 }
 
-crate::control_receipt!(
-    DirectoryMkdirReceipt,
-    DirectoryMkdirKind,
-    WorkspaceMkdir,
-    "workspace.mkdir",
-    DirectoryMkdirResult
-);
+crate::control_receipt!(DirectoryMkdirReceipt, DirectoryMkdirResult);

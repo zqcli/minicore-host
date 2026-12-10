@@ -1,7 +1,7 @@
 # Architecture
 
 > - **Purpose**: Workspace module overview, direct ownership hierarchy, crate layering, concurrency boundaries, and core execution invariants.
-> - **Baseline**: `0.15.11` · **Updated**: `2026-12-06`
+> - **Baseline**: `0.17.0` · **Updated**: `2026-12-10`
 > - **Update when**: Adding/splitting crates or major modules, changing lock/ownership boundaries, storage schema, or execution/compaction/usage architecture.
 
 ## Table of Contents
@@ -22,20 +22,11 @@ High-level map of the workspace crates, key internal modules, and tooling script
 
 | Area / Crate | Key modules & files | Role |
 |---|---|---|
-| [`crates/host-protocol`](../crates/host-protocol/README.md) | `id.rs`, `rpc.rs`, `ownership.rs`, `message.rs`, `session_tree.rs`, `interaction.rs`, `compaction.rs`, `config.rs`, `fault.rs` | Canonical IDs, snapshots, RPC wire schemas (incl. paged tree & fork), receipts and fault contracts ([error codes](error-codes.md)) |
-| [`crates/host-runtime`](../crates/host-runtime/README.md) | `execution.rs`, `model/`, `tools/`, `history.rs`, `prompt.rs`, `interaction.rs` | Stateless model/tool execution primitives (no Host owner deps) |
-| [`crates/host-config`](../crates/host-config/README.md) | `directory.rs`, `host.rs`, `provider_file.rs`, `paths.rs`, `scaffold.rs` | `host.json`, `agents/*.json`, `roles/*.json` parsing, `default_model` fallback & scaffolding |
-| [`crates/host-storage`](../crates/host-storage/README.md) | `filesystem.rs`, `journal/`, `tree.rs`, `tree_index.rs`, `objects.rs`, `records.rs`, `compaction.rs`, `strict_json.rs` | Schema v3 atomic JSON/JSONL persistence, demand-paged tree index and exclusive OS data-root leases |
-| [`crates/host-provider`](../crates/host-provider/README.md) | `request/`, `responses/`, `sse.rs`, `stream.rs`, `config.rs`, `error.rs` | OpenAI-compatible Chat Completions & Responses (SSE/WSS) adapters |
-| [`crates/host-core`](../crates/host-core/README.md) | `host/`, `agent/`, `session/` (`tree.rs`, `history.rs`), `session_tree.rs`, `backend/`, `configuration/`, `query/`, `collaboration.rs`, `usage.rs`, `persistence.rs` | Direct owners (`Host -> AgentOwner -> SessionController`), Turn driver, conversation trees & fork, reload, delegation and `usage.query` index |
-| [`crates/host-compaction`](../crates/host-compaction/README.md) | planner & summary modules | Context compaction planner, summary generation and durable markers |
-| [`crates/host-workspace`](../crates/host-workspace/README.md) | `edits.rs`, workspace listing & Git diff modules | Scoped directory listing (`workspace.list`), live Git status/diff queries and session file-edit journal |
-| [`crates/host-local-tools`](../crates/host-local-tools/README.md) | `files/`, `patch/`, `command/`, `scope.rs`, `schema.rs` | Built-in `read`, `write`, `edit`, `bash` tools with workspace scope checks |
-| [`crates/host-tools`](../crates/host-tools/README.md) | `tool.rs`, `core_adapter/`, `scope.rs`, `registry.rs`, `action.rs` | Owner-bound `agent` delegation tool, budget/scope isolation and receipts |
-| [`crates/host-resources`](../crates/host-resources/README.md) | production resource builder & policy wiring | Wires providers, built-in tools and `ToolPolicy` approval into a runnable Host |
-| [`crates/host-transport`](../crates/host-transport/README.md) | `client/`, `rpc/`, `wss.rs`, `operations.rs`, `deadline.rs` | Typed `HostClient::in_process`, stdio JSON-RPC and WSS/WS servers |
-| [`crates/host-diagnostics`](../crates/host-diagnostics/README.md) | structured logging & sink routing | Secret-safe structured diagnostics and file/stderr log targets |
-| [`crates/host-app`](../crates/host-app/README.md) | `main.rs`, `cli.rs`, `process.rs`, `signals.rs`, `transport.rs` | Standalone `minicore-host` CLI process, signal handling and graceful shutdown |
+| [`crates/host-protocol`](../crates/host-protocol/README.md) | `id.rs`, `rpc.rs`, `ownership.rs`, `message.rs`, `descriptions.rs`, `usage.rs`, `reload.rs`, `receipt.rs`, `session_tree.rs`, `interaction.rs`, `compaction.rs`, `config.rs`, `catalog.rs`, `fault.rs` | Canonical IDs, snapshots, sanitized `HostConfigDescription` & `UsageQuery*`/`UsageQuota*` DTOs, embedded-`target` RPC request/receipt contracts, paged tree/fork, and `Fault`/`CallError` (75 registered `FaultKind` leaves; [error codes](error-codes.md)) |
+| [`crates/host-runtime`](../crates/host-runtime/README.md) | `execution.rs`, `model/`, `tools/`, `history.rs`, `prompt.rs`, `interaction.rs`, `diagnostics/` | Stateless model/tool execution primitives + structured `diagnostics` pipeline (`diagnostic_events!`, zero Host owner deps) |
+| [`crates/host-provider`](../crates/host-provider/README.md) | `request/`, `responses/`, `outbound.rs`, `sse.rs`, `stream.rs`, `config.rs`, `error.rs`, `diagnostics.rs` | OpenAI-compatible Chat Completions & Responses (SSE/WSS) adapters, coarse HTTP-status error classification, and shared rustls root-store / proxy validators |
+| [`crates/host-core`](../crates/host-core/README.md) | `host/`, `agent/`, `session/` (`transcript/`, `runner/`, `live_output/`, `compactor/`, `query/`, `diagnostics/`), `control/`, `config/`, `storage/`, `backend.rs`, `compaction/`, `workspace/`, `local_tools/`, `team/` (`tools/` facade), `acp/` (`runner`, `session_pool`, `projector`, `mcp/`, `protocol/`), `runtime_resources/`, `usage/` | Direct owners (`Host -> AgentOwner -> SessionController`), `SessionState` 13 sub-states, schema v3 atomic JSON/JSONL storage & `HistoryBackend` (`JournalHistory` with tail rollback / `MemoryHistory` with true `session.unload` RAM release), compaction, workspace/Git queries, built-in `read`/`write`/`edit`/`bash` tools, single-track `team/` `agent` delegation tool, modular external ACP harness, resource assembly, and single-ledger event-push `usage/index.json` (schema v5) |
+| [`crates/host`](../crates/host/README.md) | `client/`, `rpc/`, `wss.rs`, `operations.rs`, `deadline.rs`, `output.rs`, `main.rs`, `app/` | Typed in-process `HostClient`/`SessionClient`, stdio JSON-RPC, authenticated `serve_wss`/`serve_ws` (`MAX_PREAUTH_WIRE_BYTES = 64 KiB`), and standalone `minicore-host` CLI executable |
 | `scripts/` | `check.sh`, `check-whitespace.sh`, `package-release.py`, `windows-user-tests.ps1`, perf scripts | Local quality gates, release archive packaging and benchmark helpers |
 
 ## Ownership hierarchy
@@ -64,21 +55,25 @@ Host
 
 ## Crate layering
 
-Dependencies flow strictly downward (cycles are forbidden):
+Dependencies flow strictly downward across the 5-crate acyclic workspace (cycles are forbidden):
 
-1. **Contracts & primitives**: `host-protocol` (canonical wire/storage types),
-   `host-runtime` (stateless model/tool execution primitives; never depends on
-   Host owner crates), `host-diagnostics`.
-2. **Infrastructure**: `host-config`, `host-storage` (schema v3 atomic files &
-   exclusive OS data-root leases), `host-provider` (OpenAI Chat Completions &
-   Responses SSE/WSS), `host-workspace` (scoped file list & Git diff),
-   `host-compaction`.
-3. **Owners & tools**: `host-core` (`Host`, `AgentOwner`, `SessionController`,
-   `usage` aggregation), `host-local-tools` (`read`, `write`, `edit`, `bash`),
-   `host-tools` (owner-bound `agent` delegation tool & scope isolation),
-   `host-resources` (production builder + `ToolPolicy` wiring).
-4. **Transport & CLI**: `host-transport` (`HostClient::in_process`, stdio,
-   WSS/WS servers), `host-app` (`minicore-host` binary).
+1. **Contracts & execution primitives**: `host-protocol` (canonical wire/storage
+   types, sanitized `HostConfigDescription` & `UsageQuery*`/`UsageQuota*` DTOs,
+   `Fault`/`CallError`), `host-runtime` (stateless model/tool execution
+   primitives + structured `diagnostics` pipeline with `diagnostic_events!`;
+   never depends on Host owner crates).
+2. **Provider adapters**: `host-provider` (OpenAI-compatible Chat Completions &
+   Responses SSE/WSS adapters, coarse HTTP-status error classification, and shared
+   `load_rustls_root_store` / `validate_proxy_url`).
+3. **Owners, tools, transport & CLI**: `host-core` (`Host`, `AgentOwner`,
+   decomposed `SessionController` across `transcript/`, `runner/`, `live_output/`,
+   `compactor/`, `query/`, `diagnostics/`, plus `control/`, `config/`, schema v3
+   `storage/` + `HistoryBackend`, `compaction/`, `workspace/`, `local_tools/`
+   `read`/`write`/`edit`/`bash`, single-track `team/` `agent`, modular `acp/`,
+   `runtime_resources/`, and single-ledger event-push `usage/`), and `host`
+   (`HostClient`/`SessionClient`, stdio JSON-RPC, authenticated
+   `serve_wss`/`serve_ws` with `MAX_PREAUTH_WIRE_BYTES = 64 KiB`, and the
+   `minicore-host` binary).
 
 Consult each crate's `crates/<crate>/README.md` for module-level contracts and
 [SPEC.md](../SPEC.md) for the complete normative baseline.
@@ -94,9 +89,20 @@ Consult each crate's `crates/<crate>/README.md` for module-level contracts and
 - **Independent revisions**: controller/config revisions and runner/load
   revisions advance independently; stale Turn or interaction results never
   replace newer active state.
-- **Truthful receipts**: mutation receipts confirm admission or real completion,
-  never synthetic success. `PersistenceState::Persisted` alone means durably
-  saved on disk.
+- **Direct atomic metadata persistence & journal tail rollback**: `session.update`,
+  `agent.update`, and `agent.set_default_session` write atomically to disk
+  BEFORE mutating in-memory state; failed writes return `Err(Fault)` directly
+  and keep prior in-memory state intact (no `PersistenceState` half-committed
+  state machine or `metadata_saving`/`metadata_fault` replay). History appends
+  roll back partial bytes via `set_len` on write/sync failure and record
+  `block_reason` on `SessionStateData` until explicit `session.resume`.
+- **Truthful state & receipts**: mutation receipts confirm admission or real
+  completion, never synthetic success. `SessionStateData.owned_work` is the
+  single canonical owned-work summary (`model`, `tools`, `preparing`,
+  `compaction`, `tool_cleanup`, `scope_cleanup`, `result_handoff`). Direct
+  control receipts omit redundant `.kind` wrapper tags and return immediately
+  without a server-side `Receipt` polling store; `host.reload` awaits completion
+  and returns terminal `HostReloadResult` directly.
 
 ## Turn execution, compaction & delegation
 
@@ -109,16 +115,23 @@ Consult each crate's `crates/<crate>/README.md` for module-level contracts and
   goals, and carry turn-scoped source-aware `ContinuationHint` directives
   (preserving continuation framing across repeated mid-turn compactions while
   filtering out `[delegation result]` and peer chatter).
-- The `agent` delegation tool binds strictly to the calling root delegation
-  scope:
-  - `send(target: { kind: "parent" })` resolves the exact parent Session;
-    `agent_default` and cross-scope targets are rejected inside delegated scopes.
-  - `inspect(target: { kind: "team" })` returns active and settled scope members;
-    released `memory` children retain bounded terminal receipts
-    (`lifecycle: "closed"`, `ephemeral_released: true`).
-  - `wait(timeout_ms?, members?)` blocks cleanly and wakes immediately on any
-    consumable `Steer` input (human or agent), watched member settlement, or
-    timeout while returning live `children` summaries.
+- The flat-schema `agent` delegation tool binds strictly to the calling root
+  delegation scope (`create`, `send`, `inspect`, `wait`, `control`):
+  - `create` spawns a delegated child session with `member` + `text` (and
+    optional `agent`, `model`, `reasoning`, `instructions`, `workspace`, `mode`,
+    `allow_delegation`).
+  - `send(target: "parent" | "children" | "<member>")` routes upward to the
+    exact parent Session, broadcasts to active children, or messages a teammate.
+  - `inspect(target: "team" | "parent" | "self" | "<member>")` returns live
+    members, capacity, `available_agents`, and `available_models` on `"team"`,
+    or bounded history (with optional `cursor` / `limit`) on `"self"`,
+    `"parent"`, or a member (with released `memory` children retaining bounded
+    terminal receipts).
+  - `wait(members?, timeout_ms?)` blocks cleanly (default/max `120000` ms) and
+    wakes immediately on any consumable `Steer` input, watched member
+    settlement, or timeout while returning live member summaries.
+  - `control` supports `command: "cancel"` (`member`, optional `keep_inbox`) and
+    `command: "close"` (`member` or `scope: true`).
   - Each root scope enforces a single Host `max_active_team_members` ceiling
     (default 12). Authorized Leads share that pool with the root; the scope
     reserves capacity before creation or admission and reports it in team
@@ -133,14 +146,14 @@ Consult each crate's `crates/<crate>/README.md` for module-level contracts and
 ## Usage telemetry index
 
 `Host::usage_query` (`usage.query` RPC) owns all cross-session and scoped
-delegation-tree aggregation:
-- Maintains an incremental derived index at `<data-root>/usage/index.json`
-  (schema v2, tracking per-session `last_activity_ms`, `scanned_records`,
-  `delegated_by`, `delegation_root`, `member_name`, `messages`, and per-tool
-  `by_tool` counts) plus a durable ephemeral ledger at
-  `<data-root>/usage/ephemeral.jsonl` recorded before memory retirement or explicit
-  Session deletion. Deleted records contribute only to unscoped usage; titles,
-  previews and delegation labels are omitted from retained deletion records.
+delegation-tree aggregation via single-ledger event-push tracking:
+- Maintains a single incremental ledger at `<data-root>/usage/index.json`
+  (`schema_version: 5`, compact pre-aggregated hourly rollups tracking
+  per-session `last_activity_ms`, `delegated_by`, `delegation_root`,
+  `member_name`, `messages`, and per-model/per-tool rollups). There is no
+  separate `usage/ephemeral.jsonl`; on `session.delete`, `agent.delete`, or
+  temporary `memory` child reclamation, accumulated usage remains in
+  `usage/index.json` with session/agent/member labels anonymized in-place.
 - Supports optional `root_session` and `session` filters so frontends can
   inspect individual delegated subagents (including reclaimed `memory` tasks)
   and combined root+descendant totals without scanning `<data-root>/sessions`.

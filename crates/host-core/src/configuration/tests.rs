@@ -85,7 +85,8 @@ async fn accepted_configuration_save_survives_waiter_drop_disconnect_and_force_s
     let operator = host.connect().unwrap();
     let caller = operator.caller();
     assert!(operator.initial_info().can_operate);
-    assert_eq!(host.config_get(&caller).unwrap().config.name, "old");
+    assert_eq!(host.configuration.snapshot().config.name, "old");
+    assert_eq!(host.config_get(&caller).unwrap().config_revision, 0);
     let stored: serde_json::Value =
         serde_json::from_slice(&std::fs::read(directory.path().join("host.json")).unwrap())
             .unwrap();
@@ -109,7 +110,8 @@ async fn accepted_configuration_save_survives_waiter_drop_disconnect_and_force_s
         host.config_get(&observer.caller()).unwrap().config_revision,
         1
     );
-    assert_eq!(host.config_get(&caller).unwrap().config.name, "new");
+    assert_eq!(host.configuration.snapshot().config.name, "new");
+    assert_eq!(host.config_get(&caller).unwrap().config_revision, 1);
     let stored: serde_json::Value =
         serde_json::from_slice(&std::fs::read(directory.path().join("host.json")).unwrap())
             .unwrap();
@@ -147,17 +149,15 @@ async fn competing_prepared_reloads_cannot_overwrite_the_reserved_version_or_key
         .await
         .unwrap_err();
     assert_eq!(error.kind(), Some(FaultKind::HostConfigConflict));
+    assert_eq!(host.configuration.snapshot().config.name, "old");
     assert_eq!(
-        host.config_get(&operator.caller()).unwrap().config.name,
-        "old"
+        host.config_get(&operator.caller()).unwrap().config_revision,
+        0
     );
     assert!(host.info(&network.caller()).is_ok());
     gate.release.add_permits(1);
     first.await.unwrap().unwrap();
-    assert_eq!(
-        host.config_get(&operator.caller()).unwrap().config.name,
-        "first"
-    );
+    assert_eq!(host.configuration.snapshot().config.name, "first");
     assert!(host.connect_network("first-key").is_ok());
     assert!(host.connect_network("second-key").is_err());
 }
@@ -181,7 +181,8 @@ async fn actual_host_record_failure_keeps_live_configuration_and_key_and_blocks_
         .unwrap_err();
     assert_eq!(error.kind(), Some(FaultKind::HostStorageUnavailable));
     assert_eq!(host.config_get(&caller).unwrap().config_revision, 0);
-    assert_eq!(host.config_get(&caller).unwrap().config.name, "old");
+    assert_eq!(host.configuration.snapshot().config.name, "old");
+    assert_eq!(host.config_get(&caller).unwrap().config_revision, 0);
     assert!(host.info(&network.caller()).is_ok());
     assert!(host.connect_network("new-key").is_err());
     host.shutdown(
@@ -278,7 +279,8 @@ async fn prepared_reload_reports_session_save_failure_after_publication_as_parti
     };
     assert!(agents.is_empty());
     assert_eq!(error.kind(), Some(FaultKind::SessionHistoryWriteFailed));
-    assert_eq!(host.config_get(&caller).unwrap().config.name, "published");
+    assert_eq!(host.configuration.snapshot().config.name, "published");
+    assert_eq!(host.config_get(&caller).unwrap().config_revision, 1);
     assert_eq!(
         host.session_info(&caller, &session)
             .unwrap()
@@ -289,9 +291,14 @@ async fn prepared_reload_reports_session_save_failure_after_publication_as_parti
     );
     std::fs::remove_dir(&record).unwrap();
     std::fs::rename(&backup, &record).unwrap();
+    let cfg = host.configuration.snapshot().config.clone();
+    host.session(&caller, &session)
+        .unwrap()
+        .reconcile_missing_model_owned(&cfg, &AgentConfig::default().session_defaults)
+        .await
+        .unwrap();
     assert_eq!(
-        host.reconcile_session_record(&caller, &session)
-            .await
+        host.session_info(&caller, &session)
             .unwrap()
             .config
             .model
@@ -422,7 +429,7 @@ async fn turn_preparation_from_an_old_host_revision_never_consumes_the_input() {
             let state = states.snapshot().unwrap();
             if state.data.block_reason.is_some() {
                 assert_eq!(state.data.next_turn[0].message_id, id);
-                assert!(!state.data.preparing);
+                assert!(!state.data.owned_work.preparing);
                 break;
             }
             states.changed().await.unwrap();
@@ -430,6 +437,7 @@ async fn turn_preparation_from_an_old_host_revision_never_consumes_the_input() {
     })
     .await
     .unwrap();
-    assert!(host.turns(&caller, &target).unwrap().is_empty());
-    assert!(host.history(&caller, &target).unwrap().is_empty());
+    let owner = host.session(&caller, &target).unwrap();
+    assert!(owner.turns(&caller).unwrap().is_empty());
+    assert!(owner.history(&caller).unwrap().is_empty());
 }

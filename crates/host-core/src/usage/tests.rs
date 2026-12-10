@@ -1,0 +1,872 @@
+//! Comprehensive unit tests for single-ledger event-push `UsageTracker`.
+
+use std::collections::BTreeMap;
+use std::fs;
+
+use minicore_host_protocol::{
+    AgentId, MessageId, MessageMode, MessageSource, SessionId, SessionRef, Timestamp, TurnId,
+    TurnOutcome,
+};
+use minicore_host_runtime::model::{
+    ModelCredentialSource, ModelFinishReason, ModelPartial, ModelRef, ModelTiming,
+    ModelUsageSource, ReasoningPreference, Usage,
+};
+use minicore_host_runtime::tools::{ToolName, ToolOutput, ToolResultOutcome};
+use minicore_host_runtime::{
+    AssistantHistory, HistoryItem, LoopId, ToolCallId, ToolResultHistory, UserHistory, UserInput,
+    UserMessageKind,
+};
+
+use super::bucket::{ToolRollupKey, ToolRollupStats, UsageKind};
+use super::calendar::{bucket_hour_ms, civil_from_days, compute_streaks, local_parts, now_unix_ms};
+use super::query::aggregate_usage;
+use super::tracker::{
+    INDEX_SCHEMA_VERSION, SessionUsageEntry, SessionUsageLabels, StoredSessionUsage, UsageTracker,
+};
+use super::{
+    UsageAmount, UsageMessageTotals, UsageQueryRequest, UsageRangeKind, UsageTotalCoverage,
+};
+use crate::storage::{HistoryEntry, HistoryRecord, UtilityUsageSample};
+
+fn labels(agent_id: AgentId, session_id: SessionId, ephemeral: bool) -> SessionUsageLabels {
+    SessionUsageLabels {
+        agent_id,
+        session_id,
+        agent_name: Some("default-agent".into()),
+        title: Some("Test Session".into()),
+        preview: Some("hello".into()),
+        default_model: "cus-resp/gpt-6-luna".into(),
+        is_delegated: false,
+        ephemeral,
+        delegated_by: None,
+        delegation_root: None,
+        member_name: None,
+        created_at_ms: 1_795_860_000_000,
+        last_activity_ms: 1_795_860_000_000,
+    }
+}
+
+fn entry_from(ephemeral: bool) -> StoredSessionUsage {
+    SessionUsageEntry::from_labels(&labels(
+        AgentId::new().unwrap(),
+        SessionId::new().unwrap(),
+        ephemeral,
+    ))
+}
+
+fn assistant_record(
+    sid: SessionId,
+    position: u64,
+    ts_ms: i64,
+    model: ModelRef,
+    source: Option<ModelUsageSource>,
+    usage: Usage,
+    timing: Option<ModelTiming>,
+) -> HistoryRecord {
+    let mut record = HistoryRecord::at(
+        sid,
+        position,
+        Timestamp::from_unix_milliseconds(ts_ms).unwrap(),
+        HistoryEntry::Runtime {
+            turn_id: TurnId::new().unwrap(),
+            response_index: 0,
+            item: HistoryItem::Assistant(AssistantHistory {
+                loop_id: LoopId::new().unwrap(),
+                request_index: 0,
+                model,
+                reasoning: ReasoningPreference::Auto,
+                content: Vec::new(),
+                provider_replay: None,
+                finish_reason: ModelFinishReason::Stop,
+                usage,
+                timing,
+            }),
+        },
+    );
+    record.usage_source = source;
+    record
+}
+
+fn input_record(sid: SessionId, position: u64, ts_ms: i64) -> HistoryRecord {
+    let ts = Timestamp::from_unix_milliseconds(ts_ms).unwrap();
+    HistoryRecord::at(
+        sid,
+        position,
+        ts,
+        HistoryEntry::Input {
+            received_at: ts,
+            turn_id: TurnId::new().unwrap(),
+            message_id: MessageId::new().unwrap(),
+            source: MessageSource::User,
+            mode: MessageMode::Steer,
+            in_reply_to: None,
+            user: UserHistory {
+                loop_id: LoopId::new().unwrap(),
+                kind: UserMessageKind::Prompt,
+                input: UserInput::text("prompt").unwrap(),
+            },
+        },
+    )
+}
+
+fn tool_record(
+    sid: SessionId,
+    position: u64,
+    ts_ms: i64,
+    name: &str,
+    outcome: ToolResultOutcome,
+) -> HistoryRecord {
+    HistoryRecord::at(
+        sid,
+        position,
+        Timestamp::from_unix_milliseconds(ts_ms).unwrap(),
+        HistoryEntry::Runtime {
+            turn_id: TurnId::new().unwrap(),
+            response_index: 0,
+            item: HistoryItem::ToolResult(ToolResultHistory {
+                loop_id: LoopId::new().unwrap(),
+                request_index: 0,
+                call_id: ToolCallId::new("call_1").unwrap(),
+                tool_name: name.parse::<ToolName>().unwrap(),
+                outcome,
+                output: ToolOutput::new("done").unwrap(),
+            }),
+        },
+    )
+}
+
+fn turn_finished_record(
+    sid: SessionId,
+    position: u64,
+    ts_ms: i64,
+    outcome: TurnOutcome,
+) -> HistoryRecord {
+    let ts = Timestamp::from_unix_milliseconds(ts_ms).unwrap();
+    HistoryRecord::at(
+        sid,
+        position,
+        ts,
+        HistoryEntry::TurnFinished {
+            finished_at: ts,
+            requests: 1,
+            tool_rounds: 0,
+            model_attempts: vec![1],
+            turn_id: TurnId::new().unwrap(),
+            outcome,
+            reason: None,
+        },
+    )
+}
+
+#[test]
+fn measured_totals_include_partial_and_utility_without_manufacturing_coverage() {
+    let mut session = entry_from(true);
+    let sid = session.session_id.clone();
+    let turn_id = TurnId::new().unwrap();
+    let loop_id = LoopId::new().unwrap();
+    let model: ModelRef = "alias/model".parse().unwrap();
+    let actual_source = ModelUsageSource {
+        provider: "provider".into(),
+        credential: ModelCredentialSource::Environment("TEST_LABEL".into()),
+    };
+    let ordinary = assistant_record(
+        sid.clone(),
+        0,
+        now_unix_ms(),
+        model.clone(),
+        Some(actual_source.clone()),
+        Usage::default()
+            .with_cache_read_tokens(Some(40))
+            .with_provider_total_tokens(Some(125)),
+        Some(ModelTiming {
+            first_token_ms: None,
+            duration_ms: Some(1600),
+        }),
+    );
+    let mut partial = HistoryRecord::new(
+        sid.clone(),
+        1,
+        HistoryEntry::Partial {
+            turn_id,
+            loop_id,
+            response_index: 1,
+            partial: ModelPartial {
+                request_index: 1,
+                content: Vec::new(),
+                incomplete_tool_calls: Vec::new(),
+                usage: Some(Usage::default().with_provider_token_parts(Some(7), Some(0))),
+                provider_replay: None,
+            },
+        },
+    );
+    partial.usage_model = Some(model.clone());
+    partial.usage_source = Some(actual_source.clone());
+    let mut utility = HistoryRecord::new(sid.clone(), 2, HistoryEntry::UtilityUsage);
+    utility.usage_model = Some(model.clone());
+    utility.usage_source = Some(actual_source.clone());
+    utility.utility_usage = vec![UtilityUsageSample::new(Some(
+        Usage::default().with_provider_token_parts(Some(2), Some(1)),
+    ))];
+    let wire = serde_json::to_vec(&[ordinary, partial, utility]).unwrap();
+    let native: Vec<HistoryRecord> = serde_json::from_slice(&wire).unwrap();
+    session.ingest(&native);
+    let query =
+        |s: &SessionUsageEntry| aggregate_usage(&[s], &UsageQueryRequest::default(), now_unix_ms());
+    let result = query(&session);
+    assert_eq!(result.tokens.total, Some(135));
+    assert_eq!(result.tokens.total_coverage, None);
+    assert_eq!(result.tokens.cache_hit_pct, None);
+    assert_eq!(result.rates.avg_ttft_ms, None);
+    assert_eq!(result.requests_total, 1);
+    assert_eq!(result.partial_usage.unwrap().total, Some(7));
+    assert_eq!(result.compaction_usage.unwrap().total, Some(3));
+    assert_eq!(result.by_key[0].key_profile, "provider · TEST_LABEL");
+
+    session.ingest(&[assistant_record(
+        sid,
+        3,
+        now_unix_ms(),
+        model,
+        Some(actual_source),
+        Usage::default(),
+        None,
+    )]);
+    let with_unknown = query(&session);
+    assert_eq!(with_unknown.tokens.total, Some(135));
+    assert_eq!(
+        with_unknown.tokens.total_coverage,
+        Some(UsageTotalCoverage::Partial)
+    );
+    assert_eq!(with_unknown.requests_total, 2);
+}
+
+#[test]
+fn usage_less_partials_do_not_poison_totals_breakdowns_or_models() {
+    let mut session = entry_from(true);
+    let sid = session.session_id.clone();
+    let turn_id = TurnId::new().unwrap();
+    let loop_id = LoopId::new().unwrap();
+    let model: ModelRef = "cus-resp/gpt-6-luna".parse().unwrap();
+    let actual_source = ModelUsageSource {
+        provider: "cus-resp".into(),
+        credential: ModelCredentialSource::Inline,
+    };
+    let response = assistant_record(
+        sid.clone(),
+        0,
+        now_unix_ms(),
+        model.clone(),
+        Some(actual_source.clone()),
+        Usage::new(6_000, 300, 100)
+            .with_cache_read_tokens(Some(4_000))
+            .with_cache_write_tokens(Some(0))
+            .with_provider_total_tokens(Some(10_400)),
+        None,
+    );
+    let empty_partial = HistoryRecord::new(
+        sid.clone(),
+        1,
+        HistoryEntry::Partial {
+            turn_id: turn_id.clone(),
+            loop_id,
+            response_index: 1,
+            partial: ModelPartial {
+                request_index: 1,
+                content: Vec::new(),
+                incomplete_tool_calls: Vec::new(),
+                usage: None,
+                provider_replay: None,
+            },
+        },
+    );
+    session.ingest(&[response, empty_partial]);
+    assert_eq!(session.model_rollups.len(), 1);
+
+    let clean = aggregate_usage(&[&session], &UsageQueryRequest::default(), now_unix_ms());
+    assert_eq!(clean.tokens.total, Some(10_400));
+    assert_eq!(clean.tokens.total_coverage, None);
+    assert_eq!(clean.tokens.input, Some(6_000));
+    assert_eq!(clean.tokens.output, Some(300));
+    assert_eq!(clean.tokens.generated_output, Some(400));
+    assert_eq!(clean.tokens.cache_read, Some(4_000));
+    assert!((clean.tokens.cache_hit_pct.unwrap() - 40.0).abs() < 1e-6);
+    assert_eq!(clean.partial_usage, None);
+    assert!(!clean.available_models.iter().any(|m| m == "unknown"));
+    assert!(!clean.by_model.iter().any(|m| m.model == "unknown"));
+    assert!(
+        !clean
+            .by_key
+            .iter()
+            .any(|k| k.key_profile.contains("unknown"))
+    );
+
+    let mut metered_partial = HistoryRecord::new(
+        sid,
+        2,
+        HistoryEntry::Partial {
+            turn_id,
+            loop_id,
+            response_index: 2,
+            partial: ModelPartial {
+                request_index: 2,
+                content: Vec::new(),
+                incomplete_tool_calls: Vec::new(),
+                usage: Some(Usage::default().with_provider_token_parts(Some(10), Some(5))),
+                provider_replay: None,
+            },
+        },
+    );
+    metered_partial.usage_model = Some(model);
+    metered_partial.usage_source = Some(actual_source);
+    session.ingest(&[metered_partial]);
+
+    let with_metered = aggregate_usage(&[&session], &UsageQueryRequest::default(), now_unix_ms());
+    assert_eq!(with_metered.tokens.total, Some(10_415));
+    assert_eq!(with_metered.tokens.total_coverage, None);
+    assert_eq!(with_metered.tokens.input, Some(6_000));
+    assert_eq!(with_metered.tokens.generated_output, Some(405));
+    assert_eq!(with_metered.tokens.cache_read, Some(4_000));
+    assert!((with_metered.tokens.cache_hit_pct.unwrap() - 40.0).abs() < 1e-6);
+    assert_eq!(
+        with_metered.partial_usage,
+        Some(UsageAmount {
+            total: Some(15),
+            total_coverage: None,
+        })
+    );
+}
+
+#[test]
+fn push_ingestion_is_idempotent_across_overlapping_and_replayed_slices() {
+    let mut tracker = UsageTracker::default();
+    let agent_id = AgentId::new().unwrap();
+    let sid = SessionId::new().unwrap();
+    let lbl = labels(agent_id.clone(), sid.clone(), false);
+    let model: ModelRef = "cus-resp/gpt-6-luna".parse().unwrap();
+    let t0 = 1_795_860_000_000;
+
+    let r0 = input_record(sid.clone(), 0, t0);
+    let r1 = assistant_record(
+        sid.clone(),
+        1,
+        t0 + 1_000,
+        model.clone(),
+        None,
+        Usage::new(100, 50, 0).with_provider_total_tokens(Some(150)),
+        None,
+    );
+    let r2 = tool_record(
+        sid.clone(),
+        2,
+        t0 + 2_000,
+        "bash",
+        ToolResultOutcome::Success,
+    );
+    let r3 = turn_finished_record(sid.clone(), 3, t0 + 3_000, TurnOutcome::Completed);
+
+    tracker.record_records(&lbl, &[r0.clone(), r1.clone()]);
+    assert!(tracker.dirty);
+    // Replay [r0, r1] + append r2, then replay [r1, r2] + append r3.
+    tracker.record_records(&lbl, &[r0, r1.clone(), r2.clone()]);
+    tracker.record_records(&lbl, &[r1, r2, r3]);
+
+    let key = UsageTracker::session_key(&agent_id, &sid);
+    let entry = tracker.sessions.get(&key).unwrap();
+    assert_eq!(entry.ingested_records, 4);
+    assert_eq!(entry.last_activity_ms, t0 + 3_000);
+    assert_eq!(entry.messages.user, 1);
+    assert_eq!(entry.messages.assistant, 1);
+    assert_eq!(entry.messages.tool, 1);
+    assert_eq!(entry.turns_total, 1);
+    assert_eq!(entry.turns_completed, 1);
+
+    let res = tracker.query(&UsageQueryRequest::default(), t0 + 5_000, &[]);
+    assert_eq!(res.tokens.total, Some(150));
+    assert_eq!(res.requests_total, 1);
+    assert_eq!(res.by_tool.len(), 1);
+    assert_eq!(res.by_tool[0].calls, 1);
+    assert_eq!(res.by_tool[0].ok, 1);
+}
+
+#[test]
+fn ephemeral_retirement_strips_labels_or_drops_empty_and_persists_in_v5() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut tracker = UsageTracker::default();
+    assert!(!tracker.load_if_needed(Some(dir.path())).unwrap());
+    assert!(tracker.is_loaded());
+
+    let agent_id = AgentId::new().unwrap();
+    let empty_eph = SessionId::new().unwrap();
+    let active_eph = SessionId::new().unwrap();
+    let main_id = SessionId::new().unwrap();
+
+    // Empty ephemeral shell is removed on retire and skipped on flush.
+    let empty_lbl = labels(agent_id.clone(), empty_eph.clone(), true);
+    tracker.sync_labels(&empty_lbl);
+    assert!(!tracker.dirty);
+    tracker.retire_ephemeral(&agent_id, &empty_eph);
+    assert!(
+        !tracker
+            .sessions
+            .contains_key(&UsageTracker::session_key(&agent_id, &empty_eph))
+    );
+
+    // Active ephemeral subagent retains rollups, loses labels on retire, and persists in index.json.
+    let main_ref = SessionRef {
+        agent_id: agent_id.clone(),
+        session_id: main_id.clone(),
+    };
+    let mut active_lbl = labels(agent_id.clone(), active_eph.clone(), true);
+    active_lbl.is_delegated = true;
+    active_lbl.delegated_by = Some(main_ref.clone());
+    active_lbl.delegation_root = Some(main_ref.clone());
+    active_lbl.member_name = Some("edge_audit".into());
+    active_lbl.title = Some("Subagent Title".into());
+
+    let model: ModelRef = "cus-resp/gpt-6-luna".parse().unwrap();
+    let src = ModelUsageSource {
+        provider: "cus-resp".into(),
+        credential: ModelCredentialSource::Environment("CUS_RESP_API_KEY".into()),
+    };
+    let t0 = 1_795_860_010_000;
+    tracker.record_records(
+        &active_lbl,
+        &[
+            input_record(active_eph.clone(), 0, t0),
+            assistant_record(
+                active_eph.clone(),
+                1,
+                t0 + 1_000,
+                model,
+                Some(src),
+                Usage::from_optional(Some(500), Some(100), None)
+                    .with_cache_read_tokens(Some(2_000)),
+                Some(ModelTiming {
+                    first_token_ms: Some(600),
+                    duration_ms: Some(2_600),
+                }),
+            ),
+            tool_record(
+                active_eph.clone(),
+                2,
+                t0 + 2_000,
+                "bash",
+                ToolResultOutcome::Success,
+            ),
+        ],
+    );
+    tracker.retire_ephemeral(&agent_id, &active_eph);
+    tracker.flush(Some(dir.path())).unwrap();
+    assert!(!tracker.dirty);
+    assert!(!dir.path().join("usage/ephemeral.jsonl").exists());
+
+    let index_json = fs::read_to_string(dir.path().join("usage/index.json")).unwrap();
+    assert!(index_json.contains(&format!("\"schema_version\":{INDEX_SCHEMA_VERSION}")));
+    assert!(!index_json.contains("edge_audit"));
+    assert!(!index_json.contains("Subagent Title"));
+
+    let mut reloaded = UsageTracker::default();
+    assert!(reloaded.load_if_needed(Some(dir.path())).unwrap());
+    let tree = reloaded.query(
+        &UsageQueryRequest {
+            root_session: Some(main_ref.clone()),
+            include_delegated: true,
+            ..UsageQueryRequest::default()
+        },
+        t0 + 10_000,
+        &[],
+    );
+    assert_eq!(tree.sessions_total, 1);
+    assert_eq!(tree.delegated_sessions, 1);
+    assert_eq!(tree.tokens.total, Some(2_600));
+    assert_eq!(tree.top_sessions[0].member_name, None);
+    assert_eq!(tree.top_sessions[0].title, None);
+    assert!(tree.top_sessions[0].ephemeral);
+    assert_eq!(tree.top_sessions[0].delegation_root, Some(main_ref));
+}
+
+#[test]
+fn deleted_session_and_agent_anonymization_preserve_rollups_across_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut tracker = UsageTracker::default();
+    let agent_a = AgentId::new().unwrap();
+    let agent_b = AgentId::new().unwrap();
+    let sid_used = SessionId::new().unwrap();
+    let sid_empty = SessionId::new().unwrap();
+    let sid_b = SessionId::new().unwrap();
+    let t0 = 1_795_860_000_000;
+    let model: ModelRef = "cus-resp/gpt-6-luna".parse().unwrap();
+
+    let mut lbl_used = labels(agent_a.clone(), sid_used.clone(), false);
+    lbl_used.title = Some("Secret Title".into());
+    lbl_used.preview = Some("Secret Preview".into());
+    tracker.record_records(
+        &lbl_used,
+        &[assistant_record(
+            sid_used.clone(),
+            0,
+            t0,
+            model.clone(),
+            None,
+            Usage::new(300, 100, 0).with_provider_total_tokens(Some(400)),
+            None,
+        )],
+    );
+    tracker.sync_labels(&labels(agent_a.clone(), sid_empty.clone(), false));
+
+    let mut lbl_b = labels(agent_b.clone(), sid_b.clone(), false);
+    lbl_b.title = Some("Agent B Session".into());
+    tracker.record_records(
+        &lbl_b,
+        &[assistant_record(
+            sid_b.clone(),
+            0,
+            t0,
+            model,
+            None,
+            Usage::new(500, 100, 0).with_provider_total_tokens(Some(600)),
+            None,
+        )],
+    );
+
+    tracker.anonymize_deleted_agent(&agent_a);
+    assert!(
+        !tracker
+            .sessions
+            .contains_key(&UsageTracker::session_key(&agent_a, &sid_empty))
+    );
+    let used_entry = tracker
+        .sessions
+        .get(&UsageTracker::session_key(&agent_a, &sid_used))
+        .unwrap();
+    assert!(used_entry.deleted);
+    assert_eq!(used_entry.title, None);
+    assert_eq!(used_entry.preview, None);
+    assert_eq!(used_entry.agent_name, None);
+
+    // Late apply_labels on a deleted entry must not resurrect labels.
+    tracker.sync_labels(&lbl_used);
+    assert_eq!(
+        tracker
+            .sessions
+            .get(&UsageTracker::session_key(&agent_a, &sid_used))
+            .unwrap()
+            .title,
+        None
+    );
+
+    tracker.flush(Some(dir.path())).unwrap();
+    let index_json = fs::read_to_string(dir.path().join("usage/index.json")).unwrap();
+    assert!(!index_json.contains("Secret Title"));
+    assert!(!index_json.contains("Secret Preview"));
+
+    let mut reloaded = UsageTracker::default();
+    assert!(reloaded.load_if_needed(Some(dir.path())).unwrap());
+
+    // Global query still includes deleted session's tokens, while excluding it from top_sessions.
+    let global = reloaded.query(&UsageQueryRequest::default(), t0 + 1_000, &[]);
+    assert_eq!(global.tokens.total, Some(1_000));
+    assert_eq!(global.sessions_total, 2);
+    assert_eq!(global.top_sessions.len(), 1);
+    assert_eq!(global.top_sessions[0].session_id, sid_b);
+
+    // Scoped session query excludes deleted sessions completely.
+    let scoped = reloaded.query(
+        &UsageQueryRequest {
+            session: Some(SessionRef {
+                agent_id: agent_a,
+                session_id: sid_used,
+            }),
+            ..UsageQueryRequest::default()
+        },
+        t0 + 1_000,
+        &[],
+    );
+    assert_eq!(scoped.tokens.total, None);
+    assert_eq!(scoped.sessions_total, 0);
+}
+
+#[test]
+fn load_if_needed_rejects_legacy_schema_and_flush_failure_preserves_dirty() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("usage")).unwrap();
+    fs::write(
+        dir.path().join("usage/index.json"),
+        br#"{"schema_version":4,"sessions":{}}"#,
+    )
+    .unwrap();
+
+    let mut tracker = UsageTracker::default();
+    assert!(!tracker.load_if_needed(Some(dir.path())).unwrap());
+    assert!(tracker.is_loaded());
+    assert!(tracker.sessions.is_empty());
+
+    // None data_root loads immediately as Ok(true).
+    let mut mem = UsageTracker::default();
+    assert!(mem.load_if_needed(None).unwrap());
+    assert!(mem.is_loaded());
+
+    // Flush error leaves dirty = true.
+    let mut bad = UsageTracker::default();
+    let agent_id = AgentId::new().unwrap();
+    let sid = SessionId::new().unwrap();
+    bad.sync_labels(&labels(agent_id, sid, false));
+    assert!(bad.dirty);
+    fs::create_dir_all(dir.path().join("usage/index.json.tmp")).unwrap();
+    assert!(bad.flush(Some(dir.path())).is_err());
+    assert!(bad.dirty);
+}
+
+#[test]
+fn index_persists_compact_rollups_and_extra_empty_live_scoped_query() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent_id = AgentId::new().unwrap();
+    let main_id = SessionId::new().unwrap();
+    let live_empty_id = SessionId::new().unwrap();
+
+    let mut tracker = UsageTracker::default();
+    let main_lbl = labels(agent_id.clone(), main_id.clone(), false);
+    let src = ModelUsageSource {
+        provider: "cus-resp".into(),
+        credential: ModelCredentialSource::Environment("CUS_RESP_API_KEY".into()),
+    };
+    let t0 = 1_795_860_000_000;
+    let model: ModelRef = "cus-resp/gpt-6-luna".parse().unwrap();
+    tracker.record_records(
+        &main_lbl,
+        &[
+            assistant_record(
+                main_id.clone(),
+                0,
+                t0,
+                model.clone(),
+                Some(src.clone()),
+                Usage::new(1_000, 200, 50)
+                    .with_cache_read_tokens(Some(4_000))
+                    .with_cache_write_tokens(Some(100)),
+                Some(ModelTiming {
+                    first_token_ms: Some(800),
+                    duration_ms: Some(3_800),
+                }),
+            ),
+            assistant_record(
+                main_id.clone(),
+                1,
+                t0 + 60_000,
+                model,
+                Some(src),
+                Usage::new(1_000, 200, 50)
+                    .with_cache_read_tokens(Some(4_000))
+                    .with_cache_write_tokens(Some(100)),
+                Some(ModelTiming {
+                    first_token_ms: Some(800),
+                    duration_ms: Some(3_800),
+                }),
+            ),
+        ],
+    );
+    let main_key = UsageTracker::session_key(&agent_id, &main_id);
+    assert_eq!(tracker.sessions[&main_key].model_rollups.len(), 1);
+    tracker.flush(Some(dir.path())).unwrap();
+
+    let mut reloaded = UsageTracker::default();
+    assert!(reloaded.load_if_needed(Some(dir.path())).unwrap());
+    let live_empty_lbl = labels(agent_id.clone(), live_empty_id.clone(), false);
+    let res = reloaded.query(
+        &UsageQueryRequest {
+            session: Some(SessionRef {
+                agent_id,
+                session_id: live_empty_id,
+            }),
+            ..UsageQueryRequest::default()
+        },
+        t0 + 80_000,
+        &[live_empty_lbl],
+    );
+    assert_eq!(res.sessions_total, 0);
+    assert_eq!(res.tokens.total, None);
+    assert_eq!(res.messages, UsageMessageTotals::default());
+}
+
+#[test]
+fn timezone_streaks_and_multi_dimensional_filters_work_consistently() {
+    assert_eq!(civil_from_days(0), (1970, 1, 1));
+    assert_eq!(civil_from_days(20_785), (2026, 11, 28));
+
+    // 2026-11-28 23:30:00 UTC -> UTC+8 is 2026-11-29 07:30:00 local!
+    let utc_ms = 1_795_908_600_000;
+    let (days_utc, y_u, m_u, d_u, h_u) = local_parts(utc_ms, 0);
+    let (days_p8, y_8, m_8, d_8, h_8) = local_parts(utc_ms, 480);
+    assert_eq!((y_u, m_u, d_u, h_u), (2026, 11, 28, 23));
+    assert_eq!((y_8, m_8, d_8, h_8), (2026, 11, 29, 7));
+    assert_eq!(days_p8, days_utc + 1);
+
+    let mut daily = BTreeMap::new();
+    daily.insert(days_p8 - 5, ());
+    daily.insert(days_p8 - 4, ());
+    daily.insert(days_p8 - 3, ());
+    daily.insert(days_p8 - 1, ());
+    daily.insert(days_p8, ());
+    assert_eq!(compute_streaks(days_p8, &daily), (2, 3));
+    assert_eq!(compute_streaks(days_p8 + 2, &daily), (0, 3));
+
+    let mut tracker = UsageTracker::default();
+    let agent_id = AgentId::new().unwrap();
+    let s1 = SessionId::new().unwrap();
+    let s2 = SessionId::new().unwrap();
+    let src_a = ModelUsageSource {
+        provider: "prov-a".into(),
+        credential: ModelCredentialSource::Environment("KEY_A".into()),
+    };
+    let src_b = ModelUsageSource {
+        provider: "prov-b".into(),
+        credential: ModelCredentialSource::Environment("KEY_B".into()),
+    };
+
+    let mut l1 = labels(agent_id.clone(), s1.clone(), false);
+    l1.default_model = "m/a".into();
+    let mut l2 = labels(agent_id, s2.clone(), false);
+    l2.is_delegated = true;
+    l2.default_model = "m/b".into();
+
+    tracker.record_records(
+        &l1,
+        &[assistant_record(
+            s1,
+            0,
+            utc_ms,
+            "m/a".parse().unwrap(),
+            Some(src_a),
+            Usage::new(100, 20, 0).with_provider_total_tokens(Some(120)),
+            None,
+        )],
+    );
+    tracker.record_records(
+        &l2,
+        &[assistant_record(
+            s2,
+            0,
+            utc_ms - 10 * 86_400_000,
+            "m/b".parse().unwrap(),
+            Some(src_b),
+            Usage::new(200, 40, 0).with_provider_total_tokens(Some(240)),
+            None,
+        )],
+    );
+
+    // Days7 at UTC+8 includes only s1.
+    let days7 = tracker.query(
+        &UsageQueryRequest {
+            range: UsageRangeKind::Days7,
+            tz_offset_minutes: 480,
+            ..UsageQueryRequest::default()
+        },
+        utc_ms,
+        &[],
+    );
+    assert_eq!(days7.tokens.total, Some(120));
+    assert_eq!(days7.today_date, "2026-11-29");
+    assert_eq!(days7.available_models, vec!["m/a", "m/b"]);
+
+    // Key profile filter selects s2.
+    let by_key = tracker.query(
+        &UsageQueryRequest {
+            key_profile: Some("prov-b · KEY_B".into()),
+            ..UsageQueryRequest::default()
+        },
+        utc_ms,
+        &[],
+    );
+    assert_eq!(by_key.tokens.total, Some(240));
+    assert_eq!(by_key.sessions_total, 1);
+
+    // Date drilldown filters top_sessions while keeping totals for range.
+    let drilled = tracker.query(
+        &UsageQueryRequest {
+            date: Some("2026-11-29".into()),
+            tz_offset_minutes: 480,
+            ..UsageQueryRequest::default()
+        },
+        utc_ms,
+        &[],
+    );
+    assert_eq!(drilled.tokens.total, Some(360));
+    assert_eq!(drilled.top_sessions.len(), 1);
+    assert_eq!(drilled.top_sessions[0].model, "m/a");
+}
+
+#[test]
+fn zero_placeholder_acp_waves_do_not_inflate_requests_or_rpm() {
+    let mut session = entry_from(true);
+    let placeholder = Usage::new(0, 0, 0)
+        .with_cache_read_tokens(Some(0))
+        .with_cache_write_tokens(Some(0))
+        .with_provider_total_tokens(Some(0))
+        .with_provider_token_parts(Some(0), Some(0));
+    session.record_model_call(
+        1_795_860_000_000,
+        "gemini-4-hydrogen".into(),
+        None,
+        UsageKind::Response,
+        placeholder,
+        None,
+    );
+    assert!(session.model_rollups.is_empty());
+
+    let metered = Usage::new(1_000, 300, 200)
+        .with_cache_read_tokens(Some(9_000))
+        .with_cache_write_tokens(Some(0))
+        .with_provider_total_tokens(Some(10_500))
+        .with_provider_token_parts(Some(10_000), Some(500));
+    session.record_model_call(
+        1_795_860_005_000,
+        "gemini-4-hydrogen".into(),
+        None,
+        UsageKind::Response,
+        metered,
+        None,
+    );
+    assert_eq!(session.model_rollups.len(), 1);
+    let tool_entry = session.tool_rollups.entry(ToolRollupKey {
+        bucket_hour_ms: bucket_hour_ms(1_795_860_005_000),
+        tool_name: "bash".into(),
+    });
+    tool_entry.or_insert(ToolRollupStats {
+        calls: 1,
+        succeeded: 1,
+        failed: 0,
+        total_duration_ms: 0,
+    });
+    assert_eq!(session.tool_rollups.len(), 1);
+}
+
+#[test]
+fn external_profile_requests_do_not_pollute_speed_or_ttft_rates() {
+    let mut session = entry_from(true);
+    let source = ModelUsageSource {
+        provider: "agy".into(),
+        credential: ModelCredentialSource::Profile("default".into()),
+    };
+    session.record_model_call(
+        1_795_860_000_000,
+        "gemini-4-neon".into(),
+        Some(&source),
+        UsageKind::Response,
+        Usage::new(1_000, 500, 500)
+            .with_cache_read_tokens(Some(9_000))
+            .with_cache_write_tokens(Some(0))
+            .with_provider_total_tokens(Some(11_000))
+            .with_provider_token_parts(Some(10_000), Some(1_000)),
+        Some(ModelTiming {
+            first_token_ms: Some(2_000),
+            duration_ms: Some(12_000),
+        }),
+    );
+    let res = aggregate_usage(
+        &[&session],
+        &UsageQueryRequest::default(),
+        1_795_860_015_000,
+    );
+    assert_eq!(res.rates.avg_ttft_ms, None);
+    assert_eq!(res.rates.speed_tok_s, None);
+}

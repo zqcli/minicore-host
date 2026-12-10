@@ -1,22 +1,39 @@
 //! The application owns output; a Host can only read its process-wide health.
 use super::Host;
 use crate::diagnostics::{Record, event};
-use minicore_host_diagnostics::{Context, EventData, Scope};
-use minicore_host_diagnostics::{Health, LoggingState, LoggingStatus};
+use crate::session::SessionController;
 use minicore_host_protocol::*;
+use minicore_host_runtime::diagnostics::{
+    Context, EventData, Health, LogScalar, LoggingState, LoggingStatus, Scope, diagnostic_events,
+};
 use tracing::Level;
 
-impl Host {
-    /// Bind the application's shared process-pipeline health once.
-    ///
-    /// This is a trusted embedding hook, not a client operation. It neither
-    /// installs a subscriber nor transfers the writer guard. All Hosts bound
-    /// to the same pipeline report the same process counters. Shutting down or
-    /// dropping a Host never shuts down that pipeline.
-    pub fn bind_logging_health(&self, health: Health) -> Result<(), Health> {
-        self.logging_health.set(health)
-    }
+diagnostic_events! {
+    const AGENT_CREATED: (Level::INFO, Scope::Agent, "host.owner", "agent.created", "Agent published by its direct Host owner", ["mode", "phase"]);
+    const AGENT_REMOVED: (Level::INFO, Scope::Host, "host.owner", "host.agent_removed", "Host removed its retired Agent from the direct owner index", ["mode", "phase"]);
+    const SHUTDOWN_FAILED: (Level::ERROR, Scope::Host, "host.owner", "host.shutdown_failed", "Host could not join its owned shutdown work", ["mode", "phase"]);
+    const HOST_READY: (Level::INFO, Scope::Host, "host.owner", "host.ready", "Host initialized and ready", ["mode", "agents_loaded", "agents_failed", "sessions_loaded", "sessions_failed", "models_count", "tools_count"]);
+    const RECOVERY_ITEM_FAILED: (Level::ERROR, Scope::Host, "host.owner", "host.recovery_item_failed", "Persisted Agent record could not be loaded during Host startup", ["item_kind"]);
+    const RELOAD_STARTED: (Level::INFO, Scope::Host, "host.config", "host.reload_started", "Host configuration reload accepted", ["expected_revision"]);
+    const RELOAD_RESTART_REQUIRED: (Level::WARN, Scope::Host, "host.config", "host.reload_restart_required", "Host configuration reload requires a process restart", ["config_revision", "fields"]);
+    const RELOAD_FAILED: (Level::ERROR, Scope::Host, "host.config", "host.reload_failed", "Host configuration reload failed; previous configuration remains active", ["config_revision", "save_failed"]);
+    const NETWORK_SELECTED: (Level::INFO, Scope::Host, "host.network", "host.network_selected", "Host outbound network override updated", ["provider", "network", "effective_network", "default_network"]);
+    const USAGE_RETENTION_FAILED: (Level::ERROR, Scope::Host, "host.usage", "usage.retention_failed", "Host could not persist retained Session usage", []);
+}
 
+macro_rules! rec { ($s:expr, $d:expr $(, $k:expr => $v:expr)*) => { Record::new($s, $d$(.attribute($k, $v))*) }; }
+fn mn(m: StorageMode) -> &'static str {
+    if m == StorageMode::Memory {
+        "memory"
+    } else {
+        "persistent"
+    }
+}
+
+impl Host {
+    pub fn bind_logging_health(&self, h: Health) -> Result<(), Health> {
+        self.logging_health.set(h)
+    }
     pub(super) fn logging_status(&self) -> LoggingStatus {
         self.logging_health.get().map_or(
             LoggingStatus {
@@ -27,9 +44,6 @@ impl Host {
             Health::snapshot,
         )
     }
-}
-
-impl Host {
     pub(super) fn diagnostic_context(&self) -> Context {
         Context {
             host_id: Some(self.id.clone()),
@@ -37,235 +51,105 @@ impl Host {
             ..Context::default()
         }
     }
+    fn d(&self, op: Option<&OperationId>, aid: Option<&AgentId>) -> EventData {
+        EventData::default().context(Context {
+            operation_id: op.cloned(),
+            agent_id: aid.cloned(),
+            ..self.diagnostic_context()
+        })
+    }
     pub(super) fn lifecycle_record(
         &self,
         name: &'static str,
         phase: &'static str,
-        mode: StorageMode,
-        operation_id: Option<OperationId>,
+        m: StorageMode,
+        op: Option<OperationId>,
     ) -> Record {
-        Record::new(
-            event(
-                Level::INFO,
-                Scope::Host,
-                "host.owner",
-                name,
-                "Host lifecycle boundary committed",
-                &["mode", "phase"],
-            ),
-            EventData::default()
-                .context(Context {
-                    operation_id,
-                    ..self.diagnostic_context()
-                })
-                .attribute("mode", mode_name(mode))
-                .attribute("phase", phase),
-        )
+        rec!(event(Level::INFO, Scope::Host, "host.owner", name, "Host lifecycle boundary", &["mode", "phase"]), self.d(op.as_ref(), None), "mode" => mn(m), "phase" => phase)
     }
-    pub(super) fn agent_created_record(&self, context: Context, mode: StorageMode) -> Record {
-        Record::new(
-            event(
-                Level::INFO,
-                Scope::Agent,
-                "host.owner",
-                "agent.created",
-                "Agent published by its direct Host owner",
-                &["mode", "phase"],
-            ),
-            EventData::default()
-                .context(context)
-                .attribute("mode", mode_name(mode))
-                .attribute("phase", "published"),
-        )
+    pub(super) fn agent_created_record(&self, ctx: Context, m: StorageMode) -> Record {
+        rec!(AGENT_CREATED, EventData::default().context(ctx), "mode" => mn(m), "phase" => "published")
     }
-    pub(super) fn agent_removed_record(&self, id: &AgentId, mode: StorageMode) -> Record {
-        Record::new(
-            event(
-                Level::INFO,
-                Scope::Host,
-                "host.owner",
-                "host.agent_removed",
-                "Host removed its retired Agent from the direct owner index",
-                &["mode", "phase"],
-            ),
-            EventData::default()
-                .context(Context {
-                    agent_id: Some(id.clone()),
-                    ..self.diagnostic_context()
-                })
-                .attribute("mode", mode_name(mode))
-                .attribute("phase", "removed"),
-        )
+    pub(super) fn agent_removed_record(&self, id: &AgentId, m: StorageMode) -> Record {
+        rec!(AGENT_REMOVED, self.d(None, Some(id)), "mode" => mn(m), "phase" => "removed")
     }
     pub(super) fn shutdown_failure_record(
         &self,
         phase: &'static str,
-        mode: StorageMode,
-        operation: &OperationId,
-        fault: &Fault,
+        m: StorageMode,
+        op: &OperationId,
+        f: &Fault,
     ) -> Record {
-        Record::new(
-            event(
-                Level::ERROR,
-                Scope::Host,
-                "host.owner",
-                "host.shutdown_failed",
-                "Host could not join its owned shutdown work",
-                &["mode", "phase"],
-            ),
-            EventData::default()
-                .context(Context {
-                    operation_id: Some(operation.clone()),
-                    ..self.diagnostic_context()
-                })
-                .fault(fault)
-                .attribute("mode", mode_name(mode))
-                .attribute("phase", phase),
-        )
+        rec!(SHUTDOWN_FAILED, self.d(Some(op), None).fault(f), "mode" => mn(m), "phase" => phase)
     }
     pub(super) fn creation_failure_record(
         &self,
-        context: Context,
-        mode: StorageMode,
+        ctx: Context,
+        m: StorageMode,
         phase: &'static str,
-        fault: &Fault,
-        forwarded: bool,
+        f: &Fault,
+        fwd: bool,
     ) -> Record {
-        let level = if forwarded {
-            Level::DEBUG
-        } else if matches!(
-            fault.kind(),
+        let lvl = match f.kind() {
+            _ if fwd => Level::DEBUG,
             Some(
                 FaultKind::HostStorageUnavailable
-                    | FaultKind::HostInternalUnexpected
-                    | FaultKind::AgentInternalUnexpected
-            )
-        ) {
-            Level::ERROR
+                | FaultKind::HostInternalUnexpected
+                | FaultKind::AgentInternalUnexpected,
+            ) => Level::ERROR,
+            _ => Level::WARN,
+        };
+        let name = if f.kind() == Some(FaultKind::SessionResourceMissing) {
+            "host.resources_refused"
         } else {
-            Level::WARN
+            "agent.creation_failed"
         };
-        Record::new(
-            event(
-                level,
-                Scope::Host,
-                "host.owner",
-                if fault.kind() == Some(FaultKind::SessionResourceMissing) {
-                    "host.resources_refused"
-                } else {
-                    "agent.creation_failed"
-                },
-                "Agent creation did not complete its requested phase",
-                &["mode", "phase", "forwarded"],
-            ),
-            EventData::default()
-                .context(context)
-                .fault(fault)
-                .attribute("mode", mode_name(mode))
-                .attribute("phase", phase)
-                .attribute("forwarded", forwarded),
-        )
+        let spec = event(
+            lvl,
+            Scope::Host,
+            "host.owner",
+            name,
+            "Agent creation incomplete",
+            &["mode", "phase", "forwarded"],
+        );
+        rec!(spec, EventData::default().context(ctx).fault(f), "mode" => mn(m), "phase" => phase, "forwarded" => fwd)
     }
-
-    pub(super) fn host_ready_record(&self, mode: StorageMode) -> Record {
-        let (agents, agents_failed) = {
-            let state = self.state.lock().expect("Host mutex poisoned");
+    pub(super) fn host_ready_record(&self, m: StorageMode) -> Record {
+        let (agents, af) = {
+            let s = self.lock_state();
             (
-                state.agents.values().cloned().collect::<Vec<_>>(),
-                state.load_failures.len() as u64,
+                s.agents.values().cloned().collect::<Vec<_>>(),
+                s.load_failures.len() as u64,
             )
         };
-        let mut sessions_loaded = 0u64;
-        let mut sessions_failed = 0u64;
-        for agent in &agents {
-            let (loaded, failed) = agent.recovery_counts_owned();
-            sessions_loaded += loaded as u64;
-            sessions_failed += failed as u64;
-        }
-        let snapshot = self.configuration.snapshot();
-        Record::new(
-            event(
-                Level::INFO,
-                Scope::Host,
-                "host.owner",
-                "host.ready",
-                "Host initialized and ready",
-                &[
-                    "mode",
-                    "agents_loaded",
-                    "agents_failed",
-                    "sessions_loaded",
-                    "sessions_failed",
-                    "models_count",
-                    "tools_count",
-                ],
-            ),
-            EventData::default()
-                .context(self.diagnostic_context())
-                .attribute("mode", mode_name(mode))
-                .attribute("agents_loaded", agents.len() as u64)
-                .attribute("agents_failed", agents_failed)
-                .attribute("sessions_loaded", sessions_loaded)
-                .attribute("sessions_failed", sessions_failed)
-                .attribute("models_count", snapshot.config.models.len() as u64)
-                .attribute("tools_count", snapshot.tools.len() as u64),
-        )
+        let (sl, sf) = agents.iter().fold((0u64, 0u64), |(l, f), a| {
+            let (al, af) = a.recovery_counts_owned();
+            (l + al as u64, f + af as u64)
+        });
+        let snap = self.configuration.snapshot();
+        rec!(HOST_READY, self.d(None, None), "mode" => mn(m), "agents_loaded" => agents.len() as u64, "agents_failed" => af, "sessions_loaded" => sl, "sessions_failed" => sf, "models_count" => snap.config.models.len() as u64, "tools_count" => snap.tools.len() as u64)
     }
-
-    pub(super) fn recovery_item_failed_record(&self, agent_id: &AgentId, fault: &Fault) -> Record {
-        Record::new(
-            event(
-                Level::ERROR,
-                Scope::Host,
-                "host.owner",
-                "host.recovery_item_failed",
-                "Persisted Agent record could not be loaded during Host startup",
-                &["item_kind"],
-            ),
-            EventData::default()
-                .context(Context {
-                    agent_id: Some(agent_id.clone()),
-                    ..self.diagnostic_context()
-                })
-                .fault(fault)
-                .attribute("item_kind", "agent"),
-        )
+    pub(super) fn recovery_item_failed_record(&self, aid: &AgentId, f: &Fault) -> Record {
+        rec!(RECOVERY_ITEM_FAILED, self.d(None, Some(aid)).fault(f), "item_kind" => "agent")
     }
-
     pub(super) fn reload_started_record(
         &self,
-        operation_id: Option<&OperationId>,
-        expected_revision: ConfigRevision,
+        op: Option<&OperationId>,
+        rev: ConfigRevision,
     ) -> Record {
-        Record::new(
-            event(
-                Level::INFO,
-                Scope::Host,
-                "host.config",
-                "host.reload_started",
-                "Host configuration reload accepted",
-                &["expected_revision"],
-            ),
-            EventData::default()
-                .context(Context {
-                    operation_id: operation_id.cloned(),
-                    ..self.diagnostic_context()
-                })
-                .attribute("expected_revision", expected_revision),
-        )
+        rec!(RELOAD_STARTED, self.d(op, None), "expected_revision" => rev)
     }
-
     pub(super) fn reload_restart_required_record(
         &self,
-        operation_id: Option<&OperationId>,
-        config_revision: ConfigRevision,
+        op: Option<&OperationId>,
+        rev: ConfigRevision,
         fields: &[RestartField],
     ) -> Record {
-        let field_values: Vec<minicore_host_diagnostics::LogScalar> = fields
+        let vals: Vec<_> = fields
             .iter()
-            .map(|field| {
-                minicore_host_diagnostics::LogScalar::String(
-                    match field {
+            .map(|f| {
+                LogScalar::String(
+                    match f {
                         RestartField::RemoteListen => "remote_listen",
                         RestartField::Logging => "logging",
                     }
@@ -273,186 +157,97 @@ impl Host {
                 )
             })
             .collect();
-        Record::new(
-            event(
-                Level::WARN,
-                Scope::Host,
-                "host.config",
-                "host.reload_restart_required",
-                "Host configuration reload requires a process restart",
-                &["config_revision", "fields"],
-            ),
-            EventData::default()
-                .context(Context {
-                    operation_id: operation_id.cloned(),
-                    ..self.diagnostic_context()
-                })
-                .attribute("config_revision", config_revision)
-                .attribute("fields", field_values),
-        )
+        rec!(RELOAD_RESTART_REQUIRED, self.d(op, None), "config_revision" => rev, "fields" => vals)
     }
-
     pub(super) fn reload_failed_record(
         &self,
-        operation_id: Option<&OperationId>,
-        config_revision: ConfigRevision,
+        op: Option<&OperationId>,
+        rev: ConfigRevision,
         save_failed: bool,
-        fault: &Fault,
+        f: &Fault,
     ) -> Record {
-        Record::new(
-            event(
-                Level::ERROR,
-                Scope::Host,
-                "host.config",
-                "host.reload_failed",
-                "Host configuration reload failed; previous configuration remains active",
-                &["config_revision", "save_failed"],
-            ),
-            EventData::default()
-                .context(Context {
-                    operation_id: operation_id.cloned(),
-                    ..self.diagnostic_context()
-                })
-                .fault(fault)
-                .attribute("config_revision", config_revision)
-                .attribute("save_failed", save_failed),
-        )
+        rec!(RELOAD_FAILED, self.d(op, None).fault(f), "config_revision" => rev, "save_failed" => save_failed)
     }
-
     pub(super) fn reload_settled_record(
         &self,
-        operation_id: Option<&OperationId>,
-        result: &crate::HostReloadResult,
+        op: Option<&OperationId>,
+        res: &crate::HostReloadResult,
     ) -> Option<Record> {
-        let (level, name, message, revision, agents, session_error) = match result {
-            crate::HostReloadResult::Applied {
-                config_revision,
-                agents,
+        use crate::HostReloadResult::*;
+        use AgentConfigurationResult as A;
+        let (lvl, name, msg, rev, agents, se) = match res {
+            Applied {
+                config_revision: r,
+                agents: a,
             } => (
                 Level::INFO,
                 "host.reload_applied",
-                "Host configuration reload applied",
-                *config_revision,
-                agents.as_slice(),
+                "Host reload applied",
+                *r,
+                a.as_slice(),
                 None,
             ),
-            crate::HostReloadResult::PartiallyApplied {
-                config_revision,
-                agents,
-                session_error,
+            PartiallyApplied {
+                config_revision: r,
+                agents: a,
+                session_error: se,
             } => (
                 Level::WARN,
                 "host.reload_partial",
-                "Host configuration reload applied with partial Agent or Session failures",
-                *config_revision,
-                agents.as_slice(),
-                session_error.as_ref(),
+                "Host reload partial",
+                *r,
+                a.as_slice(),
+                se.as_ref(),
             ),
             _ => return None,
         };
-        let mut created = 0u64;
-        let mut updated = 0u64;
-        let mut unchanged = 0u64;
-        let mut failed = 0u64;
-        let mut first_agent_fault = None;
-        for agent in agents {
-            match agent {
-                AgentConfigurationResult::Created { receipt, .. } => {
-                    if receipt.result.steps.agent.succeeded()
-                        && receipt.result.steps.session.succeeded()
-                    {
-                        created += 1;
-                    } else {
-                        failed += 1;
-                        if first_agent_fault.is_none() {
-                            for step in [&receipt.result.steps.agent, &receipt.result.steps.session]
-                            {
-                                if let CreateStep::Failed { error } = step {
-                                    first_agent_fault = Some(error);
-                                    break;
-                                }
-                            }
-                        }
-                    }
+        let (mut c, mut first) = ([0u64; 4], None);
+        for a in agents {
+            match a {
+                A::Created { receipt, .. } => {
+                    let s = &receipt.result.steps;
+                    let e = [&s.agent, &s.session].into_iter().find_map(|x| match x {
+                        CreateStep::Failed { error } => Some(error),
+                        _ => None,
+                    });
+                    c[if e.is_some() { 3 } else { 0 }] += 1;
+                    first = first.or(e);
                 }
-                AgentConfigurationResult::Updated { .. } => updated += 1,
-                AgentConfigurationResult::Unchanged { .. } => unchanged += 1,
-                AgentConfigurationResult::Failed { error, .. } => {
-                    failed += 1;
-                    if first_agent_fault.is_none() {
-                        first_agent_fault = Some(error);
-                    }
+                A::Updated { .. } => c[1] += 1,
+                A::Unchanged { .. } => c[2] += 1,
+                A::Failed { error, .. } => {
+                    c[3] += 1;
+                    first = first.or(Some(error));
                 }
             }
         }
-        let mut data = EventData::default()
-            .context(Context {
-                operation_id: operation_id.cloned(),
-                ..self.diagnostic_context()
-            })
-            .attribute("config_revision", revision)
-            .attribute("agents_created", created)
-            .attribute("agents_updated", updated)
-            .attribute("agents_unchanged", unchanged)
-            .attribute("agents_failed", failed)
-            .attribute("has_session_error", session_error.is_some());
-        if let Some(fault) = session_error.or(first_agent_fault) {
-            data = data.fault(fault);
+        let keys = &[
+            "config_revision",
+            "agents_created",
+            "agents_updated",
+            "agents_unchanged",
+            "agents_failed",
+            "has_session_error",
+        ];
+        let mut d = rec!(event(lvl, Scope::Host, "host.config", name, msg, keys), self.d(op, None), "config_revision" => rev, "agents_created" => c[0], "agents_updated" => c[1], "agents_unchanged" => c[2], "agents_failed" => c[3], "has_session_error" => se.is_some());
+        if let Some(f) = se.or(first) {
+            d = d.map_data(|data| data.fault(f));
         }
-        Some(Record::new(
-            event(
-                level,
-                Scope::Host,
-                "host.config",
-                name,
-                message,
-                &[
-                    "config_revision",
-                    "agents_created",
-                    "agents_updated",
-                    "agents_unchanged",
-                    "agents_failed",
-                    "has_session_error",
-                ],
-            ),
-            data,
-        ))
+        Some(d)
     }
-
-    pub(super) fn network_selected_record(&self, result: &NetworkSelectResult) -> Record {
-        let mut data = EventData::default()
-            .context(self.diagnostic_context())
-            .attribute("default_network", result.default_network.as_str())
-            .attribute("effective_network", result.effective_network.as_str());
-        if let Some(provider) = &result.provider {
-            data = data.attribute("provider", provider.as_str());
-        } else {
-            data = data.attribute("provider", "all");
+    pub(super) fn network_selected_record(&self, r: &NetworkSelectResult) -> Record {
+        let mut d = rec!(NETWORK_SELECTED, self.d(None, None), "default_network" => r.default_network.as_str(), "effective_network" => r.effective_network.as_str(), "provider" => r.provider.as_deref().unwrap_or("all"));
+        if let Some(a) = &r.active_network {
+            d = d.map_data(|data| data.attribute("network", a.as_str()));
         }
-        if let Some(active) = &result.active_network {
-            data = data.attribute("network", active.as_str());
-        }
-        Record::new(
-            event(
-                Level::INFO,
-                Scope::Host,
-                "host.network",
-                "host.network_selected",
-                "Host outbound network override updated",
-                &[
-                    "provider",
-                    "network",
-                    "effective_network",
-                    "default_network",
-                ],
-            ),
-            data,
+        d
+    }
+    pub(super) fn usage_retention_failed_record(&self, s: &SessionController, f: &Fault) -> Record {
+        let mut ctx = self.diagnostic_context();
+        (ctx.agent_id, ctx.session_id) = (Some(s.agent_id.clone()), Some(s.id.clone()));
+        rec!(
+            USAGE_RETENTION_FAILED,
+            EventData::default().context(ctx).fault(f)
         )
-    }
-}
-fn mode_name(mode: StorageMode) -> &'static str {
-    match mode {
-        StorageMode::Memory => "memory",
-        StorageMode::Persistent => "persistent",
     }
 }

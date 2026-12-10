@@ -2,6 +2,8 @@
 //! No live provider or TUI validation is claimed.
 use super::*;
 use crate::JournalHistory;
+use crate::storage::testing::read_history_bytes;
+use crate::storage::{AgentData, AgentRecord, DataRoot, HostRecord, SessionData};
 use minicore_host_runtime::{
     history::SummaryHistory,
     model::{
@@ -11,8 +13,6 @@ use minicore_host_runtime::{
     prompt::DefaultPromptProvider,
     tools::ToolSet,
 };
-use minicore_host_storage::testing::read_history_bytes;
-use minicore_host_storage::{AgentData, AgentRecord, DataRoot, HostRecord, SessionData};
 use std::{collections::BTreeSet, sync::atomic::AtomicUsize, time::Duration};
 use tokio::sync::Semaphore;
 
@@ -114,11 +114,8 @@ impl HistoryBackend for GatedLoadFixture {
     fn read_cold(&self) -> HistoryReadFuture<'_> {
         self.inner.read_cold()
     }
-    fn append<'a>(&'a self, entries: Vec<minicore_host_storage::HistoryRecord>) -> SaveFuture<'a> {
+    fn append<'a>(&'a self, entries: Vec<crate::storage::HistoryRecord>) -> SaveFuture<'a> {
         self.inner.append(entries)
-    }
-    fn reconcile(&self) -> SaveFuture<'_> {
-        self.inner.reconcile()
     }
 }
 struct Fixture {
@@ -153,7 +150,7 @@ fn setup(wrap: impl FnOnce(Arc<JournalHistory>) -> Arc<dyn HistoryBackend>) -> F
             agent_id.clone(),
             host_id.clone(),
             AgentData {
-                configuration: minicore_host_storage::AgentConfiguration::Inline {
+                configuration: crate::storage::AgentConfiguration::Inline {
                     name: "task052 fixture".into(),
                     config: AgentConfig::default(),
                 },
@@ -237,16 +234,20 @@ fn load(fixture: &Fixture) {
         .control(
             &fixture.connection.caller(),
             SessionControlRequest {
+                target: SessionRef {
+                    agent_id: fixture.session.agent_id.clone(),
+                    session_id: fixture.session.id.clone(),
+                },
                 operation_id: OperationId::new().unwrap(),
             },
-            SessionControlKind::Load,
+            SessionControlAction::Load,
         )
         .unwrap();
 }
 async fn settled(fixture: &Fixture) {
     let mut snapshots = fixture.session.snapshots.subscribe();
     tokio::time::timeout(Duration::from_secs(5), async {
-        while fixture.session.state.lock().unwrap().preparing {
+        while fixture.session.state.lock().unwrap().runner.preparing {
             snapshots.changed().await.unwrap();
         }
     })
@@ -279,13 +280,23 @@ async fn load_winner_history_read_uses_owner_publication() {
         matches!(&page.data.items[..], [HistoryRecordData { item: HistoryItemData::Summary { text }, .. }] if text == "persisted seed")
     );
     settled(&fixture).await;
-    assert!(fixture.session.state.lock().unwrap().block_reason.is_none());
+    assert!(
+        fixture
+            .session
+            .state
+            .lock()
+            .unwrap()
+            .lifecycle
+            .block_reason
+            .is_none()
+    );
     assert_eq!(fixture.model.calls.load(Ordering::SeqCst), 0);
 }
 
 struct GatedReadFixture {
     inner: Arc<dyn HistoryBackend>,
     gate: Arc<Gate>,
+    fail_appends: AtomicBool,
 }
 impl HistoryBackend for GatedReadFixture {
     fn mode(&self) -> StorageMode {
@@ -301,18 +312,31 @@ impl HistoryBackend for GatedReadFixture {
             result
         })
     }
-    fn append<'a>(&'a self, entries: Vec<minicore_host_storage::HistoryRecord>) -> SaveFuture<'a> {
+    fn append<'a>(&'a self, entries: Vec<crate::storage::HistoryRecord>) -> SaveFuture<'a> {
+        if self.fail_appends.load(Ordering::SeqCst) {
+            return Box::pin(async {
+                Err(Fault::new(
+                    FaultKind::SessionHistoryWriteFailed,
+                    "injected append failure",
+                ))
+            });
+        }
         self.inner.append(entries)
-    }
-    fn reconcile(&self) -> SaveFuture<'_> {
-        self.inner.reconcile()
     }
 }
 async fn finished(fixture: &Fixture) {
     let mut snapshots = fixture.session.snapshots.subscribe();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if !fixture.session.state.lock().unwrap().completed.is_empty() {
+            if !fixture
+                .session
+                .state
+                .lock()
+                .unwrap()
+                .runner
+                .completed
+                .is_empty()
+            {
                 return;
             }
             snapshots.changed().await.unwrap();
@@ -352,7 +376,7 @@ async fn read_winner_serializes_load_without_blocking_other_session() {
     let read = spawn_read(&fixture, fixture.connection.caller());
     read_gate.reached().await;
     load(&fixture);
-    assert!(fixture.session.state.lock().unwrap().preparing);
+    assert!(fixture.session.state.lock().unwrap().runner.preparing);
 
     // Actual Runtime and a separate production Session/journal continue while
     // this Session's disk-only mutex is held by its content read.
@@ -363,19 +387,15 @@ async fn read_winner_serializes_load_without_blocking_other_session() {
         .unwrap();
     finished(&unrelated).await;
     assert_eq!(unrelated.model.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(
+    assert!(
         unrelated
             .session
             .state
             .lock()
             .unwrap()
-            .completed
-            .values()
-            .next()
-            .unwrap()
-            .info
-            .persistence,
-        PersistenceState::Persisted
+            .lifecycle
+            .block_reason
+            .is_none()
     );
     assert!(!read.is_finished());
     read_gate.release();
@@ -385,8 +405,8 @@ async fn read_winner_serializes_load_without_blocking_other_session() {
     load_gate.release();
     settled(&fixture).await;
     let state = fixture.session.state.lock().unwrap();
-    assert!(state.history_loaded);
-    assert!(state.block_reason.is_none());
+    assert!(state.transcript.loaded);
+    assert!(state.lifecycle.block_reason.is_none());
     assert_eq!(fixture.model.calls.load(Ordering::SeqCst), 0);
     drop(state);
     assert_eq!(
@@ -406,6 +426,7 @@ async fn delayed_read_returns_newer_owner_records_not_opening_baseline() {
                 gate: loaded.clone(),
             }),
             gate: read_gate.clone(),
+            fail_appends: AtomicBool::new(false),
         })
     });
     load(&fixture);
@@ -485,11 +506,20 @@ async fn timed_out_read_does_not_cancel_accepted_load() {
         .await
         .is_err()
     );
-    assert!(fixture.session.state.lock().unwrap().preparing);
+    assert!(fixture.session.state.lock().unwrap().runner.preparing);
     gate.release();
     settled(&fixture).await;
-    assert!(fixture.session.state.lock().unwrap().history_loaded);
-    assert!(fixture.session.state.lock().unwrap().block_reason.is_none());
+    assert!(fixture.session.state.lock().unwrap().transcript.loaded);
+    assert!(
+        fixture
+            .session
+            .state
+            .lock()
+            .unwrap()
+            .lifecycle
+            .block_reason
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -503,6 +533,7 @@ async fn disconnect_ends_only_read_wait_before_load_publication() {
                 gate: gate.clone(),
             }),
             gate: read_gate.clone(),
+            fail_appends: AtomicBool::new(false),
         })
     });
     load(&fixture);
@@ -525,10 +556,10 @@ async fn disconnect_ends_only_read_wait_before_load_publication() {
         .unwrap()
         .unwrap_err();
     assert_eq!(fault.kind(), Some(FaultKind::HostAccessInvalid));
-    assert!(fixture.session.state.lock().unwrap().preparing);
+    assert!(fixture.session.state.lock().unwrap().runner.preparing);
     gate.release();
     settled(&fixture).await;
-    assert!(fixture.session.state.lock().unwrap().history_loaded);
+    assert!(fixture.session.state.lock().unwrap().transcript.loaded);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -545,8 +576,17 @@ async fn cancelled_disk_reader_does_not_cancel_waiting_load() {
     assert!(read.await.unwrap_err().is_cancelled());
     gate.release();
     settled(&fixture).await;
-    assert!(fixture.session.state.lock().unwrap().history_loaded);
-    assert!(fixture.session.state.lock().unwrap().block_reason.is_none());
+    assert!(fixture.session.state.lock().unwrap().transcript.loaded);
+    assert!(
+        fixture
+            .session
+            .state
+            .lock()
+            .unwrap()
+            .lifecycle
+            .block_reason
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -556,13 +596,14 @@ async fn cold_snapshot_checks_source_lifetime_at_return() {
         Arc::new(GatedReadFixture {
             inner,
             gate: gate.clone(),
+            fail_appends: AtomicBool::new(false),
         })
     });
     let read = spawn_read(&fixture, fixture.connection.caller());
     gate.reached().await;
     {
         let mut state = fixture.session.state.lock().unwrap();
-        state.reclaimed = true;
+        state.lifecycle.reclaimed = true;
         fixture.session.publish(&mut state);
     }
     gate.release();
@@ -580,9 +621,13 @@ async fn cold_read_is_read_only_and_preserves_pause_and_queued_input() {
         .control(
             &fixture.connection.caller(),
             SessionControlRequest {
+                target: SessionRef {
+                    agent_id: fixture.session.agent_id.clone(),
+                    session_id: fixture.session.id.clone(),
+                },
                 operation_id: OperationId::new().unwrap(),
             },
-            SessionControlKind::Pause,
+            SessionControlAction::Pause,
         )
         .unwrap();
     fixture
@@ -617,14 +662,15 @@ async fn cold_read_is_read_only_and_preserves_pause_and_queued_input() {
         bytes
     );
     assert_eq!(fixture.model.calls.load(Ordering::SeqCst), 0);
-    assert!(!fixture.session.state.lock().unwrap().history_loaded);
+    assert!(!fixture.session.state.lock().unwrap().transcript.loaded);
     assert!(
         fixture
             .session
             .state
             .lock()
             .unwrap()
-            .readable_history
+            .transcript
+            .records
             .is_none()
     );
 }
@@ -793,7 +839,7 @@ async fn cold_pages_keep_public_positions_and_input_provenance_across_noncontent
             );
         }
     }
-    assert!(!fixture.session.state.lock().unwrap().history_loaded);
+    assert!(!fixture.session.state.lock().unwrap().transcript.loaded);
     assert_eq!(fixture.model.calls.load(Ordering::SeqCst), 0);
 }
 
@@ -874,7 +920,7 @@ impl HistoryBackend for UnsupportedReadFixture {
         self.0.fetch_add(1, Ordering::SeqCst);
         Box::pin(async { Ok(Vec::new()) })
     }
-    fn append<'a>(&'a self, _: Vec<minicore_host_storage::HistoryRecord>) -> SaveFuture<'a> {
+    fn append<'a>(&'a self, _: Vec<crate::storage::HistoryRecord>) -> SaveFuture<'a> {
         panic!("read must not append")
     }
 }
@@ -918,6 +964,7 @@ async fn loaded_history_publication_does_not_wait_for_runtime_resource_preparati
                 gate: loaded.clone(),
             }),
             gate: read_gate.clone(),
+            fail_appends: AtomicBool::new(false),
         })
     });
     {
@@ -950,22 +997,24 @@ async fn loaded_history_publication_does_not_wait_for_runtime_resource_preparati
         .unwrap()
         .unwrap();
     assert_eq!(page.data.items.len(), 1);
-    assert!(fixture.session.state.lock().unwrap().preparing);
+    assert!(fixture.session.state.lock().unwrap().runner.preparing);
     assert_eq!(fixture.model.calls.load(Ordering::SeqCst), 0);
     preparing.release();
     finished(&fixture).await;
 }
 
 #[tokio::test]
-async fn delayed_cold_read_preserves_newer_failed_original_save() {
+async fn delayed_cold_read_preserves_newer_failed_save_and_resume_reloads() {
     let gate = Gate::new();
     let mut backend = None;
     let fixture = setup(|inner| {
-        backend = Some(inner.clone());
-        Arc::new(GatedReadFixture {
+        let wrapped = Arc::new(GatedReadFixture {
             inner,
             gate: gate.clone(),
-        })
+            fail_appends: AtomicBool::new(false),
+        });
+        backend = Some(wrapped.clone());
+        wrapped
     });
     let backend = backend.unwrap();
     let path = fixture.store.canonical_path().join("history.jsonl");
@@ -974,7 +1023,7 @@ async fn delayed_cold_read_preserves_newer_failed_original_save() {
     gate.reached().await;
     load(&fixture);
     settled(&fixture).await;
-    backend.inject_next_append_fault(crate::backend::TestAppendFault::NoWrite);
+    backend.fail_appends.store(true, Ordering::SeqCst);
     let mut snapshots = fixture.session.snapshots.subscribe();
     fixture
         .session
@@ -985,16 +1034,11 @@ async fn delayed_cold_read_preserves_newer_failed_original_save() {
         .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if fixture
-                .session
-                .state
-                .lock()
-                .unwrap()
-                .history_work
-                .as_ref()
-                .is_some_and(|work| work.fault.is_some())
             {
-                return;
+                let state = fixture.session.state.lock().unwrap();
+                if !state.runner.driver_running && state.lifecycle.block_reason.is_some() {
+                    return;
+                }
             }
             snapshots.changed().await.unwrap();
         }
@@ -1003,45 +1047,47 @@ async fn delayed_cold_read_preserves_newer_failed_original_save() {
     .unwrap();
     gate.release();
     let page = read.await.unwrap().unwrap();
-    assert_eq!(page.data.items.len(), 3);
+    assert_eq!(page.data.items.len(), 4);
     {
         let state = fixture.session.state.lock().unwrap();
         assert_eq!(
-            state.active.as_ref().unwrap().info.persistence,
-            PersistenceState::Failed
+            state.lifecycle.block_reason.as_ref().unwrap().kind(),
+            Some(FaultKind::SessionHistoryWriteFailed)
         );
-        assert!(state.history_work.is_some());
+        assert_eq!(state.runner.completed.len(), 1);
     }
     assert_eq!(read_history_bytes(&path).unwrap(), bytes);
     assert_eq!(fixture.model.calls.load(Ordering::SeqCst), 1);
-    // The read did not continue or replace the original append. Only this
-    // explicit owner command may reconcile it, without another model call.
-    let mut snapshots = fixture.session.snapshots.subscribe();
+    backend.fail_appends.store(false, Ordering::SeqCst);
+    fixture
+        .session
+        .resume(&fixture.connection.caller())
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if !fixture.session.state.lock().unwrap().driver_running {
-                break;
+            if fixture
+                .session
+                .state
+                .lock()
+                .unwrap()
+                .lifecycle
+                .block_reason
+                .is_none()
+            {
+                return;
             }
             snapshots.changed().await.unwrap();
         }
     })
     .await
     .unwrap();
-    fixture
-        .session
-        .resume(&fixture.connection.caller())
-        .unwrap();
-    finished(&fixture).await;
     assert_eq!(fixture.model.calls.load(Ordering::SeqCst), 1);
     let retained = fixture
         .session
         .history_read(&fixture.connection.caller(), &read_request())
         .await
         .unwrap();
-    assert_eq!(
-        serde_json::to_value(&retained.data.items[..page.data.items.len()]).unwrap(),
-        serde_json::to_value(&page.data.items).unwrap()
-    );
+    assert_eq!(retained.data.items.len(), 1);
 }
 
 #[tokio::test]
@@ -1059,7 +1105,7 @@ async fn absent_cold_history_fails_without_creating_a_journal() {
         Some(FaultKind::SessionHistoryLoadFailed)
     );
     assert!(!path.exists());
-    assert!(!fixture.session.state.lock().unwrap().history_loaded);
+    assert!(!fixture.session.state.lock().unwrap().transcript.loaded);
 }
 
 #[tokio::test]
@@ -1089,7 +1135,7 @@ impl HistoryBackend for MemoryReadFixture {
     fn read_cold(&self) -> HistoryReadFuture<'_> {
         panic!("memory read must not enter disk fallback")
     }
-    fn append<'a>(&'a self, _: Vec<minicore_host_storage::HistoryRecord>) -> SaveFuture<'a> {
+    fn append<'a>(&'a self, _: Vec<crate::storage::HistoryRecord>) -> SaveFuture<'a> {
         panic!("memory read must not append")
     }
 }
@@ -1125,8 +1171,9 @@ async fn memory_retained_read_never_enters_a_storage_backend() {
     assert_eq!(model.calls.load(Ordering::SeqCst), 0);
 }
 
-fn control_request() -> SessionControlRequest {
+fn control_request(target: &SessionRef) -> SessionControlRequest {
     SessionControlRequest {
+        target: target.clone(),
         operation_id: OperationId::new().unwrap(),
     }
 }
@@ -1162,22 +1209,27 @@ async fn real_host_cold_read_load_and_runtime_preserve_read_only_boundaries() {
     let reader = host.connect().unwrap();
     let caller = operator.caller();
     assert!(!reader.initial_info().can_operate);
-    host.session_pause(&caller, &target, control_request())
+    host.session_pause(&caller, control_request(&target))
         .unwrap();
     host.send(
         &caller,
         SendMessage::new(input("queued until explicit resume"), target.clone()),
     )
     .unwrap();
-    let mut metadata = host.session_states(&caller, &target).unwrap();
+    let session_owner = host.session(&caller, &target).unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
-        while metadata.snapshot().unwrap().data.metadata_saving {
-            metadata.changed().await.unwrap();
+        while session_owner
+            .state
+            .lock()
+            .unwrap()
+            .metadata
+            .activity_saving
+        {
+            tokio::task::yield_now().await;
         }
     })
     .await
     .unwrap();
-    assert!(metadata.snapshot().unwrap().data.metadata_fault.is_none());
     let before = host.session_state(&caller, &target).unwrap();
     let bytes = std::fs::read(&path).unwrap();
     let page = host
@@ -1189,19 +1241,20 @@ async fn real_host_cold_read_load_and_runtime_preserve_read_only_boundaries() {
         serde_json::to_value(&before).unwrap(),
         serde_json::to_value(host.session_state(&caller, &target).unwrap()).unwrap()
     );
-    assert!(host.turns(&caller, &target).unwrap().is_empty());
+    assert!(session_owner.turns(&caller).unwrap().is_empty());
     assert_eq!(model.calls.load(Ordering::SeqCst), 0);
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
     assert_eq!(
-        host.load_session(&reader.caller(), &target)
+        host.session_load(&reader.caller(), control_request(&target))
             .unwrap_err()
             .kind(),
         Some(FaultKind::HostAccessReadOnly)
     );
     let mut states = host.session_states(&caller, &target).unwrap();
-    host.load_session(&caller, &target).unwrap();
+    host.session_load(&caller, control_request(&target))
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
-        while states.snapshot().unwrap().data.preparing {
+        while states.snapshot().unwrap().data.owned_work.preparing {
             states.changed().await.unwrap();
         }
     })
@@ -1212,7 +1265,7 @@ async fn real_host_cold_read_load_and_runtime_preserve_read_only_boundaries() {
     assert_eq!(loaded.data.next_turn.len(), 1);
     assert!(loaded.data.block_reason.is_none());
     assert_eq!(model.calls.load(Ordering::SeqCst), 0);
-    host.session_resume(&caller, &target, control_request())
+    host.session_resume(&caller, control_request(&target))
         .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         while states.snapshot().unwrap().data.last_result.is_none() {
@@ -1221,8 +1274,7 @@ async fn real_host_cold_read_load_and_runtime_preserve_read_only_boundaries() {
     })
     .await
     .unwrap();
-    let turn = host.turns(&caller, &target).unwrap().pop().unwrap();
-    assert_eq!(turn.persistence, PersistenceState::Persisted);
+    let turn = session_owner.turns(&caller).unwrap().pop().unwrap();
     assert_eq!(turn.outcome, Some(TurnOutcome::Completed));
     let latest = host
         .history_read(&reader.caller(), &target, &read_request())
@@ -1505,7 +1557,7 @@ async fn native_positions_and_received_times_join_live_saved_and_duplicate_input
     let retained_state = result.data.info.as_ref().unwrap();
     assert_eq!(retained_state.recorded_at, Some(terminal.recorded_at));
     assert_eq!(retained_state.finished_at, Some(terminal.finished_at));
-    assert!(!cold.state.lock().unwrap().history_loaded);
+    assert!(!cold.state.lock().unwrap().transcript.loaded);
 
     let mut bound = Vec::new();
     loop {
@@ -1628,7 +1680,7 @@ async fn partial_page_cursor_preserves_cold_window_without_another_read() {
             serde_json::to_value(rest.items).unwrap(),
             serde_json::to_value(expected).unwrap()
         );
-        assert!(!fixture.session.state.lock().unwrap().history_loaded);
+        assert!(!fixture.session.state.lock().unwrap().transcript.loaded);
     }
 }
 
@@ -1666,17 +1718,17 @@ async fn cold_pagination_reuses_bounded_blocks_in_both_directions() {
             );
             cursor = page.data.next_cursor;
             assert_eq!(cursor.is_none(), page_index == 14);
-            if let Some(cache) = &fixture.session.state.lock().unwrap().cold_history {
-                assert!(cache.items.len() <= ColdHistoryCache::MAX_RECORDS);
+            if let Some(cache) = &fixture.session.state.lock().unwrap().transcript.cold_cache {
+                assert!(cache.items.len() <= transcript::read::ColdHistoryCache::MAX_RECORDS);
             }
         }
         // Three validated blocks, not fifteen full-file decodes. No Runner or
         // retained execution history was created just to read the transcript.
         assert_eq!(reads.load(Ordering::SeqCst), 3);
         let state = fixture.session.state.lock().unwrap();
-        assert!(state.cold_history.is_none());
-        assert!(state.readable_history.is_none());
-        assert!(!state.history_loaded);
+        assert!(state.transcript.cold_cache.is_none());
+        assert!(state.transcript.records.is_none());
+        assert!(!state.transcript.loaded);
         assert_eq!(fixture.model.calls.load(Ordering::SeqCst), 0);
     }
 }
@@ -1736,7 +1788,16 @@ async fn cached_pages_check_access_and_fresh_queries_revalidate_the_file() {
         .unwrap_err();
     assert_eq!(fault.kind(), Some(FaultKind::SessionHistoryLoadFailed));
     assert_eq!(reads.load(Ordering::SeqCst), 3);
-    assert!(fixture.session.state.lock().unwrap().cold_history.is_none());
+    assert!(
+        fixture
+            .session
+            .state
+            .lock()
+            .unwrap()
+            .transcript
+            .cold_cache
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -1753,11 +1814,38 @@ async fn owner_load_releases_cold_block_and_retained_history_wins() {
         )
         .await
         .unwrap();
-    assert!(fixture.session.state.lock().unwrap().cold_history.is_some());
+    assert!(
+        fixture
+            .session
+            .state
+            .lock()
+            .unwrap()
+            .transcript
+            .cold_cache
+            .is_some()
+    );
     load(&fixture);
-    assert!(fixture.session.state.lock().unwrap().cold_history.is_none());
+    assert!(
+        fixture
+            .session
+            .state
+            .lock()
+            .unwrap()
+            .transcript
+            .cold_cache
+            .is_none()
+    );
     settled(&fixture).await;
-    assert!(fixture.session.state.lock().unwrap().cold_history.is_none());
+    assert!(
+        fixture
+            .session
+            .state
+            .lock()
+            .unwrap()
+            .transcript
+            .cold_cache
+            .is_none()
+    );
     fixture
         .session
         .send(&fixture.connection.caller(), input("new owner input"))
@@ -1777,7 +1865,7 @@ async fn owner_load_releases_cold_block_and_retained_history_wins() {
 
 #[tokio::test]
 async fn read_ahead_byte_budget_never_truncates_large_history_records() {
-    let large = "x".repeat(ColdHistoryCache::MAX_BYTES + 1);
+    let large = "x".repeat(transcript::read::ColdHistoryCache::MAX_BYTES + 1);
     let (fixture, reads) = counted_fixture(vec![summary(&large), summary("tail")]);
     let request = HistoryReadRequest {
         limit: 1,
@@ -1794,7 +1882,8 @@ async fn read_ahead_byte_budget_never_truncates_large_history_records() {
             .state
             .lock()
             .unwrap()
-            .cold_history
+            .transcript
+            .cold_cache
             .as_ref()
             .unwrap()
             .items
@@ -1815,7 +1904,16 @@ async fn read_ahead_byte_budget_never_truncates_large_history_records() {
     assert!(
         matches!(&second.data.items[0].item, HistoryItemData::Summary { text } if text == &large)
     );
-    assert!(fixture.session.state.lock().unwrap().cold_history.is_none());
+    assert!(
+        fixture
+            .session
+            .state
+            .lock()
+            .unwrap()
+            .transcript
+            .cold_cache
+            .is_none()
+    );
     let last = fixture
         .session
         .history_read(
@@ -1831,7 +1929,16 @@ async fn read_ahead_byte_budget_never_truncates_large_history_records() {
         matches!(&last.data.items[0].item, HistoryItemData::Summary { text } if text == "tail")
     );
     assert!(last.data.next_cursor.is_none());
-    assert!(fixture.session.state.lock().unwrap().cold_history.is_none());
+    assert!(
+        fixture
+            .session
+            .state
+            .lock()
+            .unwrap()
+            .transcript
+            .cold_cache
+            .is_none()
+    );
     assert_eq!(reads.load(Ordering::SeqCst), 3);
 }
 
@@ -1874,7 +1981,142 @@ async fn tree_pages_reuse_one_cold_index_without_loading_execution() {
     assert_eq!(count, 1025);
     assert_eq!(reads.load(Ordering::SeqCst), 1);
     let state = fixture.session.state.lock().unwrap();
-    assert!(state.readable_history.is_none());
-    assert!(!state.history_loaded);
+    assert!(state.transcript.records.is_none());
+    assert!(!state.transcript.loaded);
     assert_eq!(fixture.model.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn unload_frees_ram_and_supports_cold_reads_then_reload_followup_in_both_modes() {
+    for mode in [StorageMode::Memory, StorageMode::Persistent] {
+        let dir = tempfile::tempdir().unwrap();
+        let (resources, model) = resources();
+        let host = match mode {
+            StorageMode::Memory => crate::Host::memory(resources).unwrap(),
+            StorageMode::Persistent => crate::Host::open_persistent(
+                dir.path(),
+                HostSettings {
+                    name: "unload fixture".into(),
+                },
+                resources,
+            )
+            .await
+            .unwrap(),
+        };
+        let connection = host.connect().unwrap();
+        let caller = connection.caller();
+        let created = host
+            .create_agent_async(
+                &caller,
+                AgentCreate {
+                    operation_id: OperationId::new().unwrap(),
+                    name: format!("unload-fixture-{mode:?}"),
+                    mode,
+                    config: AgentConfig::default(),
+                    default_session: None,
+                    initial_message: None,
+                },
+            )
+            .await
+            .unwrap();
+        let target = SessionRef {
+            agent_id: created.agent_id.unwrap(),
+            session_id: created.session_id.unwrap(),
+        };
+        let mut states = host.session_states(&caller, &target).unwrap();
+        host.send(
+            &caller,
+            SendMessage::new(input("first turn"), target.clone()),
+        )
+        .unwrap();
+        let first_turn_id = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let snap = states.snapshot().unwrap().data;
+                if let Some(last) = snap.last_result
+                    && snap.active_turn_id.is_none()
+                    && !snap.owned_work.preparing
+                    && snap.owned_work.compaction.is_none()
+                {
+                    break last.turn_id;
+                }
+                states.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+
+        host.session_unload(&caller, control_request(&target))
+            .unwrap();
+        {
+            let owner = host.session(&caller, &target).unwrap();
+            let state = owner.state.lock().unwrap();
+            assert_eq!(state.lifecycle.residency, Residency::Unloaded);
+            assert!(!state.transcript.loaded);
+            assert!(state.transcript.records.is_none());
+            assert!(state.transcript.runtime_items.is_empty());
+            assert!(state.transcript.tree.nodes().is_empty());
+            assert!(state.live_output.turns.is_empty());
+            assert!(state.runner.completed.is_empty());
+            assert!(state.runner.completion_order.is_empty());
+        }
+
+        let cold_history = host
+            .history_read(&caller, &target, &read_request())
+            .await
+            .unwrap();
+        assert_eq!(cold_history.data.items.len(), 3);
+        let cold_tree = host
+            .session_tree(&caller, &target, SessionTreeRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(cold_tree.data.nodes.len(), 1);
+        assert_eq!(cold_tree.data.nodes[0].turn_id, first_turn_id);
+        let cold_turn = host
+            .turn_result_snapshot(&caller, &target, &first_turn_id)
+            .await
+            .unwrap();
+        assert_eq!(cold_turn.data.history.len(), 2);
+
+        host.session_load(&caller, control_request(&target))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let snap = states.snapshot().unwrap().data;
+                if snap.residency == Residency::Loaded && !snap.owned_work.preparing {
+                    break;
+                }
+                states.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+
+        host.send(
+            &caller,
+            SendMessage::new(input("follow-up after reload"), target.clone()),
+        )
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let snap = states.snapshot().unwrap().data;
+                if let Some(last) = snap.last_result
+                    && last.turn_id != first_turn_id
+                    && snap.active_turn_id.is_none()
+                    && !snap.owned_work.preparing
+                {
+                    break;
+                }
+                states.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(model.calls.load(Ordering::SeqCst), 2);
+        let final_history = host
+            .history_read(&caller, &target, &read_request())
+            .await
+            .unwrap();
+        assert_eq!(final_history.data.items.len(), 6);
+    }
 }

@@ -1,7 +1,7 @@
 //! Actual Session/Runtime and production journal. Async gates and terminal-only
 //! seed records below are explicit deterministic scheduling/storage fixtures.
 use super::*;
-use minicore_host_storage::testing::read_history_bytes;
+use crate::storage::testing::read_history_bytes;
 use tokio::sync::Semaphore;
 
 fn restored(
@@ -30,7 +30,7 @@ fn seed(fixture: &Fixture) -> TurnId {
     let id = TurnId::new().unwrap();
     let mut journal = fixture.store.as_ref().unwrap().open_journal().unwrap();
     journal
-        .accept(vec![
+        .append_entries(vec![
             HistoryEntry::Summary {
                 summary: minicore_host_runtime::history::SummaryHistory {
                     content: Text::new("global summary is not owned by this Turn"),
@@ -47,7 +47,6 @@ fn seed(fixture: &Fixture) -> TurnId {
             },
         ])
         .unwrap();
-    journal.persist_pending().unwrap();
     id
 }
 fn load(session: &Arc<SessionController>, caller: &CallerContext) {
@@ -55,22 +54,29 @@ fn load(session: &Arc<SessionController>, caller: &CallerContext) {
         .control(
             caller,
             SessionControlRequest {
+                target: SessionRef {
+                    agent_id: session.agent_id.clone(),
+                    session_id: session.id.clone(),
+                },
                 operation_id: OperationId::new().unwrap(),
             },
-            SessionControlKind::Load,
+            SessionControlAction::Load,
         )
         .unwrap();
 }
 async fn loaded(session: &SessionController) {
     let mut snapshots = session.snapshots.subscribe();
     tokio::time::timeout(Duration::from_secs(5), async {
-        while session.state.lock().unwrap().preparing {
+        while session.state.lock().unwrap().runner.preparing {
             snapshots.changed().await.unwrap();
         }
     })
     .await
     .unwrap();
-    assert_eq!(session.state.lock().unwrap().residency, Residency::Loaded);
+    assert_eq!(
+        session.state.lock().unwrap().lifecycle.residency,
+        Residency::Loaded
+    );
 }
 fn spawn_read(
     session: &Arc<SessionController>,
@@ -101,7 +107,7 @@ impl HistoryBackend for LoadPublicationGate {
     fn read_saved_turn(&self, id: &TurnId) -> LoadFuture<'_> {
         self.inner.read_saved_turn(id)
     }
-    fn append<'a>(&'a self, entries: Vec<minicore_host_storage::HistoryRecord>) -> SaveFuture<'a> {
+    fn append<'a>(&'a self, entries: Vec<crate::storage::HistoryRecord>) -> SaveFuture<'a> {
         self.inner.append(entries)
     }
 }
@@ -123,7 +129,7 @@ async fn saved_read_during_loaded_journal_before_owner_publication_never_waits_f
         .unwrap()
         .unwrap()
         .forget();
-    assert!(session.state.lock().unwrap().preparing);
+    assert!(session.state.lock().unwrap().runner.preparing);
     let saved = tokio::time::timeout(
         Duration::from_secs(1),
         session.turn_result_snapshot(&caller, &id),
@@ -139,8 +145,8 @@ async fn saved_read_during_loaded_journal_before_owner_publication_never_waits_f
         saved.data.history.is_empty(),
         "do not assign the unbound global summary to this Turn"
     );
-    assert!(session.state.lock().unwrap().completed.is_empty());
-    assert!(session.state.lock().unwrap().output.is_empty());
+    assert!(session.state.lock().unwrap().runner.completed.is_empty());
+    assert!(session.state.lock().unwrap().live_output.turns.is_empty());
     backend.release.add_permits(1);
     loaded(&session).await;
     assert!(session.turn_result_snapshot(&caller, &id).await.is_ok());
@@ -162,7 +168,7 @@ async fn revoked_saved_reader_returns_before_disk_finishes_and_does_not_cancel_l
     load(&fixture.session, &fixture.connection.caller());
     // Owner/admission state remains available while the actual disk-only guard
     // is held. The independent authorized loader must outlive this caller.
-    assert!(fixture.session.state.lock().unwrap().preparing);
+    assert!(fixture.session.state.lock().unwrap().runner.preparing);
     reader.close();
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(1), read)
@@ -182,7 +188,16 @@ async fn revoked_saved_reader_returns_before_disk_finishes_and_does_not_cancel_l
             .await
             .is_ok()
     );
-    assert!(fixture.session.state.lock().unwrap().completed.is_empty());
+    assert!(
+        fixture
+            .session
+            .state
+            .lock()
+            .unwrap()
+            .runner
+            .completed
+            .is_empty()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -201,7 +216,7 @@ async fn saved_reader_obeys_real_resource_retirement_after_inflight_io() {
     let owner = fixture.session.clone();
     let release = tokio::spawn(async move { owner.release_host_resources_owned().await });
     tokio::time::timeout(Duration::from_secs(3), async {
-        while !fixture.session.state.lock().unwrap().releasing {
+        while !fixture.session.state.lock().unwrap().lifecycle.releasing {
             tokio::task::yield_now().await;
         }
     })
@@ -256,9 +271,7 @@ async fn saved_results_keep_public_response_indexes_within_one_public_turn() {
     let caller = fixture.connection.caller();
     send(&fixture, MessageMode::FollowUp);
     started(&mut fixture).await;
-    let id = fixture.session.turn_list(&caller).unwrap().data[0]
-        .turn_id
-        .clone();
+    let id = fixture.session.turns(&caller).unwrap()[0].id.clone();
     fixture.events[0]
         .send(ModelEvent::ToolCallStart {
             tool_call_id: "echo-0".parse().unwrap(),
@@ -298,15 +311,14 @@ async fn saved_results_keep_public_response_indexes_within_one_public_turn() {
         .send(ModelEvent::text_delta("unfinished second Runtime Loop"))
         .unwrap();
     drop(fixture.events.remove(2));
-    until(&fixture, |state| state.completed.contains_key(&id)).await;
+    until(&fixture, |state| state.runner.completed.contains_key(&id)).await;
     let live = fixture
         .session
         .turn_result_snapshot(&caller, &id)
         .await
         .unwrap();
-    let raw = fixture.session.turn_result(&caller, &id).unwrap();
-    let loops: Vec<_> = raw
-        .history
+    let raw_history = fixture.session.history(&caller).unwrap();
+    let loops: Vec<_> = raw_history
         .iter()
         .filter_map(|item| {
             if let HistoryItem::User(user) = item {
@@ -318,7 +330,6 @@ async fn saved_results_keep_public_response_indexes_within_one_public_turn() {
         .collect();
     assert_eq!(loops.len(), 2);
     assert_eq!(loops[0], loops[1]);
-    assert_eq!(raw.partials[0].partial.request_index, 2);
     assert_eq!(live.data.partials[0].response_index, 2);
     let store = fixture.store.as_ref().unwrap();
     let before = read_history_bytes(store.canonical_path().join("history.jsonl")).unwrap();
@@ -361,8 +372,8 @@ async fn saved_results_keep_public_response_indexes_within_one_public_turn() {
         );
         assert_eq!(saved.data.partials[0].response_index, 2);
         assert!(saved.source.load_id.is_none());
-        assert!(session.state.lock().unwrap().completed.is_empty());
-        assert!(session.state.lock().unwrap().output.is_empty());
+        assert!(session.state.lock().unwrap().runner.completed.is_empty());
+        assert!(session.state.lock().unwrap().live_output.turns.is_empty());
         assert!(fixture.started.try_recv().is_err());
         assert_public(&saved);
         assert_eq!(

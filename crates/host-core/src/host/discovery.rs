@@ -1,41 +1,33 @@
 use super::*;
 use crate::{
-    AgentListPage, AgentListRequest, AgentSummary, SessionListPage, SessionListRequest,
-    SessionSummary,
+    AgentDetails, AgentListPage, AgentListRequest, AgentSummary, HostCapabilities, HostFacilities,
+    HostResourceSummary, SessionListPage, SessionListRequest, SessionSummary,
 };
 
 impl Host {
     pub(crate) fn agent_summary(
         &self,
-        caller: &CallerContext,
-        target: &AgentRef,
+        c: &CallerContext,
+        t: &AgentRef,
     ) -> Result<AgentSummary, Fault> {
-        self.check_host(&target.host_id)?;
-        self.agent(caller, &target.agent_id)?.summary(caller)
+        self.check_host(&t.host_id)?;
+        self.agent(c, &t.agent_id)?.summary(c)
     }
-
-    pub fn agent_details(
-        &self,
-        caller: &CallerContext,
-        target: &AgentRef,
-    ) -> Result<crate::AgentDetails, Fault> {
-        self.check_host(&target.host_id)?;
-        let agent = self.agent(caller, &target.agent_id)?;
-        Ok(crate::AgentDetails {
-            info: agent.info(caller)?,
-            sessions: agent
-                .session_page(caller, &SessionListRequest::default())?
-                .items,
+    pub fn agent_details(&self, c: &CallerContext, t: &AgentRef) -> Result<AgentDetails, Fault> {
+        self.check_host(&t.host_id)?;
+        let a = self.agent(c, &t.agent_id)?;
+        Ok(AgentDetails {
+            info: a.info(c)?,
+            sessions: a.session_page(c, &SessionListRequest::default())?.items,
         })
     }
-
     pub(super) fn discovery_info(
         &self,
     ) -> (
         String,
-        crate::HostCapabilities,
-        crate::HostResourceSummary,
-        crate::HostFacilities,
+        HostCapabilities,
+        HostResourceSummary,
+        HostFacilities,
     ) {
         let storage_open = self
             .store
@@ -43,123 +35,92 @@ impl Host {
             .expect("Host store mutex poisoned")
             .is_some();
         let remote_authentication = self.access.require_network_enabled().is_ok();
-        let configuration = self
-            .configuration
-            .state
-            .lock()
-            .expect("Host configuration mutex poisoned");
-        let current = &configuration.snapshot;
+        let cfg = self.config_state();
+        let cur = &cfg.snapshot;
         let mut storage_modes = vec![StorageMode::Memory];
         if storage_open {
             storage_modes.push(StorageMode::Persistent);
         }
-        (
-            current.config.name.clone(),
-            crate::HostCapabilities {
-                storage_modes,
-                configuration_reload: configuration.preparer.is_some(),
-            },
-            crate::HostResourceSummary {
-                config_revision: current.revision,
-                providers: current.config.providers.len(),
-                models: current.config.models.len(),
-                networks: current.config.network.len(),
-                tools: current.tools.len(),
-                default_model: current.config.default_model.clone(),
-                default_network: current.config.effective_default_network().to_owned(),
-            },
-            crate::HostFacilities {
-                storage_open,
-                execution_resources: current.resources.is_some(),
-                remote_authentication,
-            },
-        )
+        let caps = HostCapabilities {
+            storage_modes,
+            configuration_reload: cfg.preparer.is_some(),
+        };
+        let res = HostResourceSummary {
+            config_revision: cur.revision,
+            providers: cur.config.providers.len(),
+            models: cur.config.models.len(),
+            networks: cur.config.network.len(),
+            tools: cur.tools.len(),
+            default_model: cur.config.default_model.clone(),
+            default_network: cur.config.effective_default_network().to_owned(),
+        };
+        let fac = HostFacilities {
+            storage_open,
+            execution_resources: cur.resources.is_some(),
+            remote_authentication,
+        };
+        (cur.config.name.clone(), caps, res, fac)
     }
-
-    /// Agent-ID lexical order; the cursor is exclusive even if its object was
-    /// subsequently deleted. A missing limit returns every remaining Agent.
     pub fn list_agents(
         &self,
-        caller: &CallerContext,
-        request: &AgentListRequest,
+        c: &CallerContext,
+        req: &AgentListRequest,
     ) -> Result<AgentListPage, Fault> {
-        crate::discovery::validate_list_limit(request.limit)?;
-        let agents = self.access.read(caller, || {
-            let state = self.state.lock().expect("Host mutex poisoned");
-            Ok(state.agents.values().cloned().collect::<Vec<_>>())
+        crate::discovery::validate_list_limit(req.limit)?;
+        let agents: Vec<_> = self.access.read(c, || {
+            Ok(self.lock_state().agents.values().cloned().collect())
         })?;
-        let mut items = Vec::new();
-        let mut next_cursor = None;
+        let (mut items, mut next_cursor) = (Vec::new(), None);
         for agent in agents {
-            if request
-                .cursor
-                .as_ref()
-                .is_some_and(|cursor| &agent.id <= cursor)
-            {
+            if req.cursor.as_ref().is_some_and(|cur| &agent.id <= cur) {
                 continue;
             }
-            if request.limit == Some(items.len()) {
-                next_cursor = items.last().map(|item: &AgentSummary| item.id.clone());
+            if req.limit == Some(items.len()) {
+                next_cursor = items.last().map(|i: &AgentSummary| i.id.clone());
                 break;
             }
-            items.push(agent.summary(caller)?);
+            items.push(agent.summary(c)?);
         }
         Ok(AgentListPage { items, next_cursor })
     }
-
-    /// All current lightweight Agent summaries, through the same list path.
-    pub fn agents(&self, caller: &CallerContext) -> Result<Vec<AgentSummary>, Fault> {
-        Ok(self
-            .list_agents(caller, &AgentListRequest::default())?
-            .items)
+    pub fn agents(&self, c: &CallerContext) -> Result<Vec<AgentSummary>, Fault> {
+        Ok(self.list_agents(c, &AgentListRequest::default())?.items)
     }
-
-    /// All currently active, enabled Agent info snapshots in Agent-ID order.
-    pub fn agent_infos(&self, caller: &CallerContext) -> Result<Vec<crate::AgentInfo>, Fault> {
-        let agents = self.access.read(caller, || {
-            let state = self.state.lock().expect("Host mutex poisoned");
-            Ok(state.agents.values().cloned().collect::<Vec<_>>())
+    pub fn agent_infos(&self, c: &CallerContext) -> Result<Vec<crate::AgentInfo>, Fault> {
+        let agents: Vec<_> = self.access.read(c, || {
+            Ok(self.lock_state().agents.values().cloned().collect())
         })?;
         let mut items = Vec::with_capacity(agents.len());
-        for agent in agents {
-            if !agent.enabled.load(std::sync::atomic::Ordering::Acquire) {
+        for a in agents {
+            if !a.enabled.load(std::sync::atomic::Ordering::Acquire) {
                 continue;
             }
-            let info = agent.info(caller)?;
-            if info.lifecycle == AgentLifecycle::Active && info.deletion.is_none() {
-                items.push(info);
+            let i = a.info(c)?;
+            if i.lifecycle == AgentLifecycle::Active && i.deletion.is_none() {
+                items.push(i);
             }
         }
         Ok(items)
     }
-
     pub(crate) fn session_summary(
         &self,
-        caller: &CallerContext,
-        target: &SessionRef,
+        c: &CallerContext,
+        t: &SessionRef,
     ) -> Result<Option<SessionSummary>, Fault> {
-        self.session(caller, target)?.summary(caller)
+        self.session(c, t)?.summary(c)
     }
-
     pub fn list_sessions(
         &self,
-        caller: &CallerContext,
-        target: &AgentRef,
-        request: &SessionListRequest,
+        c: &CallerContext,
+        t: &AgentRef,
+        req: &SessionListRequest,
     ) -> Result<SessionListPage, Fault> {
-        self.check_host(&target.host_id)?;
-        self.agent(caller, &target.agent_id)?
-            .session_page(caller, request)
+        self.check_host(&t.host_id)?;
+        self.agent(c, &t.agent_id)?.session_page(c, req)
     }
-
-    /// All current lightweight Session summaries, through the same list path.
-    pub fn sessions(
-        &self,
-        caller: &CallerContext,
-        target: &AgentRef,
-    ) -> Result<Vec<SessionSummary>, Fault> {
+    pub fn sessions(&self, c: &CallerContext, t: &AgentRef) -> Result<Vec<SessionSummary>, Fault> {
         Ok(self
-            .list_sessions(caller, target, &SessionListRequest::default())?
+            .list_sessions(c, t, &SessionListRequest::default())?
             .items)
     }
 }

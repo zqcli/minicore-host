@@ -7,11 +7,10 @@ use std::pin::Pin;
 
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
-use minicore_host_runtime::model::ModelErrorKind;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::error::{FrameError, classify_reqwest_cause};
+use crate::error::{FrameError, stream_frame_error};
 
 type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>;
 
@@ -67,16 +66,7 @@ impl Frames {
             }
             self.chunk = match self.bytes.next().await {
                 Some(Ok(chunk)) => chunk,
-                Some(Err(error)) if error.is_timeout() => return Err(FrameError::timeout()),
-                Some(Err(error)) => {
-                    let cause = classify_reqwest_cause(&error);
-                    let message = if cause == "connection closed before response completed" {
-                        "model stream interrupted before completion".to_owned()
-                    } else {
-                        format!("model stream interrupted ({cause})")
-                    };
-                    return Err(FrameError::new(ModelErrorKind::StreamInterrupted, message));
-                }
+                Some(Err(error)) => return Err(stream_frame_error(&error)),
                 None => {
                     self.eof = true;
                     return Ok(self.parser.finish());
@@ -178,6 +168,7 @@ impl Parser {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use minicore_host_runtime::model::ModelErrorKind;
 
     #[tokio::test]
     async fn fragmented_frames_keep_order_skip_empty_data_and_flush_eof_tail() {

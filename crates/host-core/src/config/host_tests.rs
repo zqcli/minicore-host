@@ -1,0 +1,133 @@
+use super::*;
+
+fn sample_provider() -> ProviderSettings {
+    ProviderSettings {
+        baseurl: "https://provider.example/v1".into(),
+        api: ProviderApi::Responses,
+        api_key_env: "TEST_KEY".into(),
+        stream: None,
+        request_timeout_ms: None,
+        network: None,
+        headers: Vec::new(),
+    }
+}
+
+fn sample_model(name: &str) -> ModelSettings {
+    ModelSettings {
+        model: name.parse().unwrap(),
+        provider: "p".into(),
+        provider_model: name.into(),
+        context_window: 128_000,
+        supported_reasoning: vec![ReasoningPreference::Auto, ReasoningPreference::High],
+        default_reasoning: None,
+        supports_tools: true,
+        web_search: None,
+    }
+}
+
+#[test]
+fn default_model_validation_and_fallback_resolution() {
+    let mut cfg = HostConfig {
+        providers: BTreeMap::from([("p".into(), sample_provider())]),
+        models: vec![sample_model("p/first"), sample_model("p/second")],
+        default_model: Some("p/missing".parse().unwrap()),
+        ..HostConfig::default()
+    };
+    assert!(cfg.validate().is_err());
+
+    cfg.default_model = Some("p/second".parse().unwrap());
+    assert!(cfg.validate().is_ok());
+
+    assert_eq!(
+        cfg.resolve_fallback_model().unwrap().model.as_str(),
+        "p/second"
+    );
+    cfg.default_model = None;
+    assert_eq!(
+        cfg.resolve_fallback_model().unwrap().model.as_str(),
+        "p/first"
+    );
+    cfg.models.clear();
+    assert!(cfg.resolve_fallback_model().is_none());
+}
+
+#[test]
+fn network_validation_reserves_direct_and_collects_env_names() {
+    let mut cfg = HostConfig {
+        providers: BTreeMap::from([("p".into(), sample_provider())]),
+        models: vec![sample_model("p/first")],
+        ..HostConfig::default()
+    };
+    cfg.network
+        .insert("direct".into(), NetworkProfile::default());
+    assert!(cfg.validate().is_err());
+
+    cfg.network.clear();
+    cfg.network.insert(
+        "corp".into(),
+        NetworkProfile {
+            description: Some("Corporate HTTP proxy".into()),
+            proxy: Some("$CORP_PROXY_URL".into()),
+            no_proxy: Some("$CORP_NO_PROXY".into()),
+            ca_cert_file: Some("$CORP_CA_FILE".into()),
+            connect_timeout_ms: Some(5_000),
+        },
+    );
+    cfg.default_network = Some("missing".into());
+    assert!(cfg.validate().is_err());
+
+    cfg.default_network = Some("corp".into());
+    cfg.models[0].default_reasoning = Some(ReasoningPreference::Medium);
+    assert!(
+        cfg.validate().is_err(),
+        "default_reasoning must belong to supported_reasoning"
+    );
+    cfg.models[0].default_reasoning = Some(ReasoningPreference::High);
+    cfg.providers.insert(
+        "p".into(),
+        ProviderSettings {
+            baseurl: "https://provider.example/v1".into(),
+            api: ProviderApi::Responses,
+            api_key_env: "TEST_KEY".into(),
+            stream: Some(ResponsesStream::Wss),
+            request_timeout_ms: Some(90_000),
+            network: None,
+            headers: vec![
+                ProviderHeaderEntry::Pair {
+                    name: HeaderStringSource::Env("DYN_HEADER_KEY".into()),
+                    value: HeaderValueSource::Env("DYN_HEADER_VAL".into()),
+                },
+                ProviderHeaderEntry::EnvLine {
+                    env: "RAW_HEADER_LINE".into(),
+                },
+            ],
+        },
+    );
+    assert!(cfg.validate().is_ok());
+    assert_eq!(
+        cfg.models[0].effective_default_reasoning(),
+        ReasoningPreference::High
+    );
+    assert_eq!(cfg.effective_network(&cfg.models[0]), "corp");
+    let desc = cfg.model_description(&cfg.models[0]);
+    assert!(desc.supports_web_search);
+    assert_eq!(desc.provider, "p");
+    let providers = cfg.provider_descriptions(&BTreeMap::new());
+    assert_eq!(providers.len(), 1);
+    assert_eq!(providers[0].default_network, "corp");
+    assert_eq!(providers[0].active_network, "corp");
+    assert_eq!(providers[0].custom_header_count, 2);
+    assert_eq!(providers[0].stream, Some(ResponsesStream::Wss));
+    assert_eq!(
+        cfg.credential_environment_names(),
+        BTreeSet::from([
+            "CORP_CA_FILE".into(),
+            "CORP_NO_PROXY".into(),
+            "CORP_PROXY_URL".into(),
+            "DYN_HEADER_KEY".into(),
+            "DYN_HEADER_VAL".into(),
+            "RAW_HEADER_LINE".into(),
+            "TEST_KEY".into(),
+        ])
+    );
+}

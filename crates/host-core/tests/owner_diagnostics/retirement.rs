@@ -1,8 +1,8 @@
 //! Real retirement, direct-owner removal and persistent deletion boundaries.
 use super::support::*;
+use minicore_host_core::storage::DataRoot;
 use minicore_host_core::*;
 use minicore_host_protocol::*;
-use minicore_host_storage::DataRoot;
 use tracing::instrument::WithSubscriber;
 
 #[test]
@@ -32,8 +32,8 @@ fn synchronous_memory_retirement_has_one_actual_close_chain_without_an_executor(
         let operation = OperationId::new().unwrap();
         host.session_close(
             &caller,
-            &session,
             SessionCloseRequest {
+                target: session.clone(),
                 operation_id: operation.clone(),
             },
         )
@@ -45,8 +45,8 @@ fn synchronous_memory_retirement_has_one_actual_close_chain_without_an_executor(
         assert!(
             host.session_close(
                 &caller,
-                &session,
                 SessionCloseRequest {
+                    target: session.clone(),
                     operation_id: OperationId::new().unwrap()
                 }
             )
@@ -156,18 +156,18 @@ async fn runtime_close_reaper_emits_actual_removed_owners_with_no_borrowed_opera
             session_id: created.session_id.unwrap(),
         };
         until(|| {
-            host.turns(&caller, &session)
+            host.session_state(&caller, &session)
                 .unwrap()
-                .into_iter()
-                .find(|turn| turn.state == TurnState::Running)
+                .data
+                .active_turn_id
         })
         .await;
         // The real Runtime is still polling a model stream. Synchronous close
         // cannot retire that driver; the existing reaper must join it first.
         host.session_close(
             &caller,
-            &session,
             SessionCloseRequest {
+                target: session.clone(),
                 operation_id: OperationId::new().unwrap(),
             },
         )
@@ -315,7 +315,7 @@ async fn unadmitted_persistent_child_prevents_agent_record_deletion_without_expa
         };
         let path = directory.path().join("sessions");
         let original = path.join(created.session_id.as_ref().unwrap().as_str());
-        let mut outside_scope: minicore_host_storage::SessionRecord =
+        let mut outside_scope: minicore_host_core::storage::SessionRecord =
             serde_json::from_slice(&std::fs::read(original.join("session.json")).unwrap()).unwrap();
         outside_scope.id = SessionId::new().unwrap();
         let retained = path.join(outside_scope.id.as_str());
@@ -326,8 +326,8 @@ async fn unadmitted_persistent_child_prevents_agent_record_deletion_without_expa
         let operation = OperationId::new().unwrap();
         host.agent_delete(
             &caller,
-            &agent,
             AgentDeleteRequest {
+                target: agent.clone(),
                 operation_id: operation.clone(),
                 scope: AgentDeleteScope::Sessions {
                     session_ids: vec![created.session_id.clone().unwrap()],
@@ -398,7 +398,7 @@ async fn closed_or_uninstalled_logging_does_not_retain_memory_owners() {
             let (_file, dispatch, guard) = logging();
             assert_eq!(
                 guard.shutdown(std::time::Duration::from_secs(2)),
-                minicore_host_diagnostics::ShutdownOutcome::Flushed
+                minicore_host_runtime::diagnostics::ShutdownOutcome::Flushed
             );
             dispatch
         } else {
@@ -418,11 +418,11 @@ async fn closed_or_uninstalled_logging_does_not_retain_memory_owners() {
             };
             host.session_close(
                 &caller,
-                &SessionRef {
-                    agent_id: agent.agent_id.clone(),
-                    session_id: created.session_id.unwrap(),
-                },
                 SessionCloseRequest {
+                    target: SessionRef {
+                        agent_id: agent.agent_id.clone(),
+                        session_id: created.session_id.unwrap(),
+                    },
                     operation_id: OperationId::new().unwrap(),
                 },
             )
@@ -457,8 +457,8 @@ async fn successful_persistent_cascade_retires_once_without_reclassifying_remove
         let receipt = host
             .agent_delete(
                 &caller,
-                &agent,
                 AgentDeleteRequest {
+                    target: agent.clone(),
                     operation_id: operation.clone(),
                     scope: AgentDeleteScope::Sessions {
                         session_ids: vec![created.session_id.unwrap()],
@@ -475,10 +475,6 @@ async fn successful_persistent_cascade_retires_once_without_reclassifying_remove
                 .join("agents")
                 .join(agent.agent_id.as_str())
                 .exists()
-        );
-        assert_eq!(
-            host.receipt_get(&caller, &operation).unwrap(),
-            Receipt::AgentDelete(receipt)
         );
         shutdown(&host, &caller).await;
         (agent, operation)

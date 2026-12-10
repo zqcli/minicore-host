@@ -1,676 +1,404 @@
+use super::fork::SessionForkSeed;
 use super::*;
-use crate::persistence::disk;
 use futures_util::FutureExt;
-use minicore_host_diagnostics::Context;
-use minicore_host_storage::{
-    AgentConfiguration, AgentData, HistoryRecord, SessionData, SessionRecord,
-};
+use minicore_host_runtime::diagnostics::Context;
 use std::panic::AssertUnwindSafe;
 use tokio::sync::oneshot;
 use tracing::{Instrument, instrument::WithSubscriber};
 
 #[derive(Clone, Copy)]
-enum CreationOrigin {
+pub(super) enum CreationOrigin {
     SessionRequest,
     AgentCreation,
     ConfigurationCreation,
 }
+
 struct PreparedSession {
-    configuration_creation: bool,
+    cfg_creation: bool,
     id: SessionId,
     mode: StorageMode,
     config: SessionConfig,
     agent_revision: ConfigRevision,
-    sync_role_on_compaction: bool,
-    sync_instructions_on_compaction: bool,
+    sync_role: bool,
+    sync_inst: bool,
     fork: Option<SessionForkSeed>,
 }
-struct SessionForkSeed {
-    config: SessionConfig,
-    agent_revision: ConfigRevision,
-    sync_role_on_compaction: bool,
-    sync_instructions_on_compaction: bool,
-    tree_parent: Option<SessionRef>,
-    origin: SessionForkOrigin,
-    records: Vec<HistoryRecord>,
+
+fn err(kind: FaultKind, msg: impl Into<String>) -> Fault {
+    Fault::new(kind, msg)
 }
+
 impl AgentOwner {
-    pub(crate) async fn fork_session(
-        self: &Arc<Self>,
-        caller: &CallerContext,
-        source: &SessionId,
-        request: SessionForkRequest,
-    ) -> Result<SessionRef, Fault> {
-        let session = self
-            .access
-            .accept_business(caller, || self.session(source))?;
-        let info = session.info(caller)?;
-        let records = session
-            .export_for_fork(caller, request.turn_id.clone())
-            .await?;
-        let operation = request.operation_id.clone();
-        let placement = request.placement;
-        let origin_session_id = source.clone();
-        let origin_turn_id = request.turn_id.clone();
-        let records_len = records.len();
-        let source = SessionRef {
-            agent_id: self.id.clone(),
-            session_id: source.clone(),
-        };
-        let (sync_role_on_compaction, sync_instructions_on_compaction) =
-            session.compaction_prompt_sync_flags();
-        let fork = SessionForkSeed {
-            config: info.config,
-            agent_revision: info.agent_config_revision,
-            sync_role_on_compaction,
-            sync_instructions_on_compaction,
-            tree_parent: match placement {
-                SessionForkPlacement::Child => Some(source.clone()),
-                SessionForkPlacement::Sibling => info.tree_parent,
-            },
-            origin: SessionForkOrigin {
-                session: source,
-                turn_id: request.turn_id,
-            },
-            records,
-        };
-        let context = Context {
-            operation_id: Some(operation.clone()),
-            ..self.diagnostic_context()
-        };
-        let mut span = Some(context.span());
-        let receiver = self.access.accept_business(caller, || {
-            self.accept_session_creation(
-                request.operation_id,
-                SessionOptions {
-                    mode: Some(info.mode),
-                    overrides: None,
-                },
-                None,
-                CreationOrigin::SessionRequest,
-                Some(fork),
-                context,
-                &mut span,
-            )
-        })?;
-        let receipt = receiver.await.map_err(|_| {
-            Fault::new(
-                FaultKind::AgentInternalUnexpected,
-                "Session copy owner ended without a receipt",
-            )
-        })?;
-        if let CreateStep::Failed { error } = receipt.result.steps.session {
-            return Err(error);
-        }
-        let session_id = receipt.session_id.ok_or_else(|| {
-            Fault::new(
-                FaultKind::AgentInternalUnexpected,
-                "Session copy finished without a Session",
-            )
-        })?;
-        self.session_forked_record(
-            &session_id,
-            &origin_session_id,
-            origin_turn_id.as_ref(),
-            placement,
-            records_len,
-            &operation,
-        )
-        .emit();
-        Ok(SessionRef {
-            agent_id: self.id.clone(),
-            session_id,
-        })
-    }
     pub(crate) fn begin_initial_creation(&self) {
-        let mut state = self.state.lock().expect("Agent mutex poisoned");
-        state.creation_committed = false;
-        if state.info.lifecycle == AgentLifecycle::Active {
-            state.info.lifecycle = AgentLifecycle::Creating;
+        let mut s = self.lock_state();
+        s.creation_committed = false;
+        if s.info.lifecycle == AgentLifecycle::Active {
+            s.info.lifecycle = AgentLifecycle::Creating;
         }
     }
     pub(crate) fn finish_initial_creation(&self) {
-        let mut state = self.state.lock().expect("Agent mutex poisoned");
-        state.creation_committed = true;
-        if state.info.lifecycle == AgentLifecycle::Creating {
-            state.info.lifecycle = AgentLifecycle::Active;
+        let mut s = self.lock_state();
+        s.creation_committed = true;
+        if s.info.lifecycle == AgentLifecycle::Creating {
+            s.info.lifecycle = AgentLifecycle::Active;
         }
         self.changed.notify_waiters();
     }
-    pub(crate) fn creation_receipt(
-        &self,
-        caller: &CallerContext,
-        operation: &OperationId,
-    ) -> Result<SessionCreateReceipt, Fault> {
-        let mut receipts = self.creation_receipts(caller, operation)?.into_iter();
-        let receipt = receipts.next().ok_or_else(|| {
-            Fault::new(
-                FaultKind::HostReceiptNotFound,
-                "no retained Session creation receipt for this operation",
-            )
-        })?;
-        if receipts.next().is_some() {
-            return Err(Fault::new(
-                FaultKind::HostReceiptAmbiguous,
-                "operation_id matches multiple invocations; use session_creation_receipts",
-            ));
-        }
-        Ok(receipt)
-    }
-    pub(crate) fn creation_receipts(
-        &self,
-        caller: &CallerContext,
-        operation: &OperationId,
-    ) -> Result<Vec<SessionCreateReceipt>, Fault> {
-        self.access.read(caller, || {
-            Ok(self
-                .state
-                .lock()
-                .expect("Agent mutex poisoned")
-                .creations
-                .values()
-                .filter(|receipt| &receipt.operation_id == operation)
-                .cloned()
-                .collect())
-        })
-    }
     pub(crate) async fn create_session_async(
         self: &Arc<Self>,
-        caller: &CallerContext,
-        request: SessionCreate,
+        c: &CallerContext,
+        req: SessionCreate,
     ) -> Result<SessionCreateReceipt, Fault> {
-        let context = Context {
-            operation_id: Some(request.operation_id.clone()),
-            message_id: request
-                .initial_message
-                .as_ref()
-                .map(|input| input.message_id.clone()),
-            in_reply_to: request
-                .initial_message
-                .as_ref()
-                .and_then(|input| input.in_reply_to.clone()),
-            ..self.diagnostic_context()
+        let opts = SessionOptions {
+            mode: req.mode,
+            overrides: req.overrides,
         };
-        let mode = self
-            .state
-            .lock()
-            .expect("Agent mutex poisoned")
-            .info
-            .mode
-            .session_mode(request.mode)
-            .ok();
-        let mut span = Some(context.span());
-        let options = SessionOptions {
-            mode: request.mode,
-            overrides: request.overrides,
-        };
-        let accepted = self.access.accept_business(caller, || {
-            self.accept_session_creation(
-                request.operation_id,
-                options,
-                request.initial_message,
-                CreationOrigin::SessionRequest,
-                None,
-                context.clone(),
-                &mut span,
-            )
-        });
-        if let Err(fault) = &accepted {
-            self.session_creation_record(context, mode, "admission", Some(fault))
-                .emit();
-        }
-        let receiver = accepted?;
-        receiver.await.map_err(|_| {
-            Fault::new(
-                FaultKind::AgentInternalUnexpected,
-                "Session creation owner ended without a receipt",
-            )
-        })
+        self.create_session_internal(
+            Some(c),
+            req.operation_id,
+            opts,
+            req.initial_message,
+            CreationOrigin::SessionRequest,
+            None,
+        )
+        .await
     }
     pub(crate) async fn create_default_session_owned(
         self: &Arc<Self>,
-        operation: OperationId,
-        options: SessionOptions,
-        message: Option<MessageInput>,
-        configuration_creation: bool,
+        op: OperationId,
+        opts: SessionOptions,
+        msg: Option<MessageInput>,
+        cfg_creation: bool,
     ) -> Result<SessionCreateReceipt, Fault> {
-        let context = Context {
-            operation_id: Some(operation.clone()),
-            message_id: message.as_ref().map(|input| input.message_id.clone()),
-            in_reply_to: message.as_ref().and_then(|input| input.in_reply_to.clone()),
+        let origin = if cfg_creation {
+            CreationOrigin::ConfigurationCreation
+        } else {
+            CreationOrigin::AgentCreation
+        };
+        self.create_session_internal(None, op, opts, msg, origin, None)
+            .await
+    }
+    pub(super) async fn create_session_internal(
+        self: &Arc<Self>,
+        caller: Option<&CallerContext>,
+        op: OperationId,
+        opts: SessionOptions,
+        msg: Option<MessageInput>,
+        origin: CreationOrigin,
+        fork: Option<SessionForkSeed>,
+    ) -> Result<SessionCreateReceipt, Fault> {
+        let m = msg.as_ref();
+        let ctx = Context {
+            operation_id: Some(op.clone()),
+            message_id: m.map(|i| i.message_id.clone()),
+            in_reply_to: m.and_then(|i| i.in_reply_to.clone()),
             ..self.diagnostic_context()
         };
-        let mode = self
-            .state
-            .lock()
-            .expect("Agent mutex poisoned")
-            .info
-            .mode
-            .session_mode(options.mode)
-            .ok();
-        let mut span = Some(context.span());
-        let accepted = self.accept_session_creation(
-            operation,
-            options,
-            message,
-            if configuration_creation {
-                CreationOrigin::ConfigurationCreation
-            } else {
-                CreationOrigin::AgentCreation
-            },
-            None,
-            context.clone(),
-            &mut span,
-        );
-        if let Err(fault) = &accepted {
-            self.session_creation_record(context, mode, "admission", Some(fault))
+        let mode = self.lock_state().info.mode.session_mode(opts.mode).ok();
+        let mut span = Some(ctx.span());
+        let accept =
+            || self.accept_session_creation(op, opts, msg, origin, fork, ctx.clone(), &mut span);
+        let accepted = match caller {
+            Some(c) => self.access.accept_business(c, accept),
+            None => accept(),
+        };
+        if let Err(f) = &accepted {
+            self.session_creation_record(ctx, mode, "admission", Some(f))
                 .emit();
         }
-        let receiver = accepted?;
-        receiver.await.map_err(|_| {
-            Fault::new(
+        accepted?.await.map_err(|_| {
+            err(
                 FaultKind::AgentInternalUnexpected,
-                "Session creation owner ended without a receipt",
+                "Session creation owner ended without receipt",
             )
         })
     }
+
     #[allow(clippy::too_many_arguments)]
     fn accept_session_creation(
         self: &Arc<Self>,
-        operation: OperationId,
-        options: SessionOptions,
-        message: Option<MessageInput>,
+        op: OperationId,
+        opts: SessionOptions,
+        msg: Option<MessageInput>,
         origin: CreationOrigin,
         fork: Option<SessionForkSeed>,
-        context: Context,
+        ctx: Context,
         span: &mut Option<tracing::Span>,
     ) -> Result<oneshot::Receiver<SessionCreateReceipt>, Fault> {
         let make_default = !matches!(origin, CreationOrigin::SessionRequest);
-        let configuration_creation = matches!(origin, CreationOrigin::ConfigurationCreation);
-        if !configuration_creation {
+        let cfg_creation = matches!(origin, CreationOrigin::ConfigurationCreation);
+        if !cfg_creation {
             self.access.ensure_execution_owned()?;
         }
-        let runtime = tokio::runtime::Handle::try_current().map_err(|_| {
-            Fault::new(
+        let rt = tokio::runtime::Handle::try_current().map_err(|_| {
+            err(
                 FaultKind::AgentLifecycleUnavailable,
-                "creation requires a live Tokio runtime",
+                "creation requires live Tokio runtime",
             )
         })?;
-        let id = SessionId::new()
-            .map_err(|error| Fault::new(FaultKind::AgentInternalUnexpected, error.to_string()))?;
-        let mut state = self.state.lock().expect("Agent mutex poisoned");
-        // This private origin finishes already accepted directory metadata.
-        // Force still forbids business execution and all ordinary creation.
-        if configuration_creation
-            && (message.is_some()
-                || state.creation_committed
-                || state.info.mode != StorageMode::Persistent
-                || state.info.configuration_source.is_none())
+        let id =
+            SessionId::new().map_err(|e| err(FaultKind::AgentInternalUnexpected, e.to_string()))?;
+        let mut s = self.lock_state();
+        if cfg_creation
+            && (msg.is_some()
+                || s.creation_committed
+                || s.info.mode != StorageMode::Persistent
+                || s.info.configuration_source.is_none())
         {
-            return Err(Fault::new(
+            return Err(err(
                 FaultKind::AgentConfigConflict,
-                "configuration creation requires its original persistent Agent and no message",
+                "config creation requires original persistent Agent without message",
             ));
         }
-        if state.info.lifecycle != AgentLifecycle::Active
-            && !(make_default && state.info.lifecycle == AgentLifecycle::Creating)
-            && !(configuration_creation
-                && state.info.lifecycle == AgentLifecycle::Stopping
-                && state.host_shutdown_strategy == Some(HostShutdownStrategy::Force))
+        if s.info.lifecycle != AgentLifecycle::Active
+            && !(make_default && s.info.lifecycle == AgentLifecycle::Creating)
+            && !(cfg_creation
+                && s.info.lifecycle == AgentLifecycle::Stopping
+                && s.host_shutdown_strategy == Some(HostShutdownStrategy::Force))
         {
-            return Err(Fault::new(
+            return Err(err(
                 FaultKind::AgentLifecycleUnavailable,
                 "Agent is not accepting Session creation",
             ));
         }
-        let mode = state
+        let mode = s
             .info
             .mode
-            .session_mode(options.mode)
-            .map_err(|error| Fault::new(FaultKind::AgentConfigInvalid, error.to_string()))?;
-        let overrides = options.overrides.unwrap_or_default();
-        let (config, sync_role_on_compaction, sync_instructions_on_compaction) = match &fork {
-            Some(fork) => (
-                fork.config.clone(),
-                fork.sync_role_on_compaction,
-                fork.sync_instructions_on_compaction,
+            .session_mode(opts.mode)
+            .map_err(|e| err(FaultKind::AgentConfigInvalid, e.to_string()))?;
+        let ov = opts.overrides.unwrap_or_default();
+        let (config, sync_role, sync_inst) = match &fork {
+            Some(f) => (
+                f.config.clone(),
+                f.sync_role_on_compaction,
+                f.sync_instructions_on_compaction,
             ),
             None => (
-                SessionConfig::from_agent(&state.info.config, &overrides).map_err(|error| {
-                    Fault::new(FaultKind::SessionConfigInvalid, error.to_string())
-                })?,
-                overrides.0.role.is_none(),
-                overrides.0.instructions.is_none(),
+                SessionConfig::from_agent(&s.info.config, &ov)
+                    .map_err(|e| err(FaultKind::SessionConfigInvalid, e.to_string()))?,
+                ov.0.role.is_none(),
+                ov.0.instructions.is_none(),
             ),
         };
-        let prepared = PreparedSession {
-            configuration_creation,
+        let prep = PreparedSession {
+            cfg_creation,
             id: id.clone(),
             mode,
             config,
             agent_revision: fork
                 .as_ref()
-                .map_or(state.info.config_revision, |seed| seed.agent_revision),
-            sync_role_on_compaction,
-            sync_instructions_on_compaction,
+                .map_or(s.info.config_revision, |x| x.agent_revision),
+            sync_role,
+            sync_inst,
             fork,
         };
+        let steps = SessionCreateSteps {
+            session: CreateStep::Running,
+            message: msg.as_ref().map(|_| CreateStep::Pending),
+        };
         let initial = SessionCreateReceipt {
-            kind: SessionCreateKind::SessionCreate,
             host_id: self.host_id.clone(),
             host_incarnation: self.incarnation.clone(),
-            operation_id: operation.clone(),
+            operation_id: op,
             agent_id: self.id.clone(),
             session_id: None,
-            message_id: message.as_ref().map(|value| value.message_id.clone()),
-            result: SessionCreateResult::without_delivery(SessionCreateSteps {
-                session: CreateStep::Running,
-                message: message.as_ref().map(|_| CreateStep::Pending),
-            }),
+            message_id: msg.as_ref().map(|v| v.message_id.clone()),
+            result: SessionCreateResult::without_delivery(steps),
         };
-        state.creating += 1;
-        state.executor = Some(runtime.clone());
-        state.creations.insert(id.clone(), initial);
-        if !make_default {
-            state.public_creations.insert(id.clone());
-        }
-        let (sender, receiver) = oneshot::channel();
-        let owner = Arc::clone(self);
-        let task_id = id.clone();
-        let mode = prepared.mode;
-        let task = runtime.spawn(
+        s.creating += 1;
+        s.executor = Some(rt.clone());
+        s.creations.insert(id.clone(), initial);
+        let ((tx, rx), owner, tid) = (oneshot::channel(), Arc::clone(self), id.clone());
+        let task = rt.spawn(
             async move {
-                let mut phase = "resources";
-                let result = AssertUnwindSafe(owner.create_session_work(
-                    &task_id,
-                    prepared,
-                    message,
+                let res = AssertUnwindSafe(owner.create_session_work(
+                    &tid,
+                    prep,
+                    msg,
                     make_default,
-                    &context,
-                    &mut phase,
+                    &ctx,
                 ))
                 .catch_unwind()
-                .await;
-                let result = result.unwrap_or_else(|_| {
-                    Err(Fault::new(
-                        FaultKind::AgentInternalUnexpected,
-                        "accepted Session creation failed unexpectedly",
+                .await
+                .unwrap_or_else(|_| {
+                    Err((
+                        "resources",
+                        err(
+                            FaultKind::AgentInternalUnexpected,
+                            "accepted Session creation panicked",
+                        ),
                     ))
                 });
-                let mut state = owner.state.lock().expect("Agent mutex poisoned");
-                let receipt = state
-                    .creations
-                    .get_mut(&task_id)
-                    .expect("accepted creation registered");
-                let diagnostic = result.as_ref().err().map(|fault| {
-                    owner.session_creation_record(
-                        Context {
-                            session_id: receipt.session_id.clone(),
-                            ..context
-                        },
-                        Some(mode),
-                        phase,
-                        Some(fault),
-                    )
-                });
-                if let Err(error) = result {
-                    let mut steps = receipt.result.steps.clone();
-                    if !steps.session.succeeded() {
-                        steps.session = CreateStep::Failed { error };
-                        if steps.message.is_some() {
-                            steps.message = Some(CreateStep::NotAttempted);
-                        }
-                    } else if steps.message.is_some() {
-                        steps.message = Some(CreateStep::Failed { error });
-                    }
-                    receipt.result = SessionCreateResult::without_delivery(steps);
-                }
-                let receipt = receipt.clone();
-                state.creating -= 1;
-                state.create_tasks.remove(&task_id);
-                owner.changed.notify_waiters();
-                drop(state);
-                owner.try_retire_empty_owned(Some(&receipt.operation_id));
-                drop(owner);
-                crate::diagnostics::emit(diagnostic);
-                let _ = sender.send(receipt);
+                owner.finish_session_creation(&tid, mode, ctx, res, tx);
             }
-            .instrument(span.take().expect("accepted operation span"))
+            .instrument(span.take().expect("span"))
             .with_current_subscriber(),
         );
-        state.create_tasks.insert(id, task);
-        Ok(receiver)
+        s.create_tasks.insert(id, task);
+        Ok(rx)
     }
+
+    fn finish_session_creation(
+        self: &Arc<Self>,
+        tid: &SessionId,
+        mode: StorageMode,
+        ctx: Context,
+        res: Result<(), (&'static str, Fault)>,
+        tx: oneshot::Sender<SessionCreateReceipt>,
+    ) {
+        let (receipt, diag) = {
+            let mut s = self.lock_state();
+            let r = s
+                .creations
+                .get_mut(tid)
+                .expect("accepted creation registered");
+            let diag = res.as_ref().err().map(|(phase, f)| {
+                self.session_creation_record(
+                    Context {
+                        session_id: r.session_id.clone(),
+                        ..ctx
+                    },
+                    Some(mode),
+                    phase,
+                    Some(f),
+                )
+            });
+            if let Err((_, error)) = res {
+                let mut steps = r.result.steps.clone();
+                if !steps.session.succeeded() {
+                    steps.session = CreateStep::Failed { error };
+                    if steps.message.is_some() {
+                        steps.message = Some(CreateStep::NotAttempted);
+                    }
+                } else if steps.message.is_some() {
+                    steps.message = Some(CreateStep::Failed { error });
+                }
+                r.result = SessionCreateResult::without_delivery(steps);
+            }
+            let r = r.clone();
+            if shutdown::creation_save_fault(&r.result.steps.session).is_none() {
+                s.creations.remove(tid);
+            }
+            s.creating -= 1;
+            s.create_tasks.remove(tid);
+            self.changed.notify_waiters();
+            (r, diag)
+        };
+        self.try_retire_empty_owned(Some(&receipt.operation_id));
+        crate::diagnostics::emit(diag);
+        let _ = tx.send(receipt);
+    }
+
     async fn create_session_work(
         self: &Arc<Self>,
         work_id: &SessionId,
-        mut prepared: PreparedSession,
-        message: Option<MessageInput>,
+        mut prep: PreparedSession,
+        msg: Option<MessageInput>,
         make_default: bool,
-        context: &Context,
-        phase: &mut &'static str,
-    ) -> Result<(), Fault> {
-        if !prepared.configuration_creation {
-            self.access.ensure_execution_owned()?;
+        ctx: &Context,
+    ) -> Result<(), (&'static str, Fault)> {
+        if !prep.cfg_creation {
+            self.access
+                .ensure_execution_owned()
+                .map_err(|f| ("resources", f))?;
         }
-        let resources = self.resources_owned()?;
-        let config = prepared.config.clone();
-        // The accepted creation owner retains this join independently from the
-        // client's wait. Validation stays pure and outside all owner locks.
-        tokio::task::spawn_blocking(move || resources.validate(&config))
+        let (res, cfg) = (
+            self.resources_owned().map_err(|f| ("resources", f))?,
+            prep.config.clone(),
+        );
+        tokio::task::spawn_blocking(move || res.validate(&cfg))
             .await
             .map_err(|_| {
-                Fault::new(
-                    FaultKind::AgentInternalUnexpected,
-                    "Session validation task terminated unexpectedly",
+                (
+                    "resources",
+                    err(
+                        FaultKind::AgentInternalUnexpected,
+                        "Session validation panicked",
+                    ),
                 )
-            })??;
-        if !prepared.configuration_creation {
-            self.access.ensure_execution_owned()?;
+            })?
+            .map_err(|f| ("resources", f))?;
+        if !prep.cfg_creation {
+            self.access
+                .ensure_execution_owned()
+                .map_err(|f| ("resources", f))?;
         }
-        if let Some(fork) = &mut prepared.fork {
-            for record in &mut fork.records {
-                record.session_id = prepared.id.clone();
-                // The transcript is copied, not a live task association or a
-                // second publication of the source's delegation observations.
-                record.delegations.clear();
+        if let Some(fork) = &mut prep.fork {
+            for r in &mut fork.records {
+                r.session_id = prep.id.clone();
+                r.delegations.clear();
             }
         }
-        let session = if prepared.mode == StorageMode::Persistent {
-            *phase = "session_metadata_save";
-            let store = self
-                .store()
-                .as_ref()
-                .ok_or_else(|| {
-                    Fault::new(
-                        FaultKind::HostStorageUnavailable,
-                        "Agent has no persistent storage",
-                    )
-                })?
-                .session(prepared.id.clone(), prepared.mode)
-                .map_err(|error| {
-                    Fault::new(FaultKind::SessionHistoryWriteFailed, error.to_string())
-                })?;
-            let created_at = Timestamp::now();
-            let record = SessionRecord::new(
-                prepared.id.clone(),
-                self.id.clone(),
-                SessionData {
-                    tree_parent: prepared
-                        .fork
-                        .as_ref()
-                        .and_then(|seed| seed.tree_parent.clone()),
-                    forked_from: prepared.fork.as_ref().map(|seed| seed.origin.clone()),
-                    inherited_history_len: prepared
-                        .fork
-                        .as_ref()
-                        .map_or(0, |seed| seed.records.len() as u64),
-                    created_at,
-                    last_activity_at: created_at,
-                    title: None,
-                    first_user_preview: prepared
-                        .fork
-                        .as_ref()
-                        .and_then(|seed| SessionController::history_preview(&seed.records)),
-                    last_outcome: prepared
-                        .fork
-                        .as_ref()
-                        .and_then(|seed| SessionController::history_last_outcome(&seed.records)),
-                    mode: prepared.mode,
-                    agent_config_revision: prepared.agent_revision,
-                    config_revision: 0,
-                    effective_config: prepared.config,
-                    parent: None,
-                    delegation_root: None,
-                    external_session: None,
-                    external_context: None,
-                    closed: None,
-                },
-            );
-            let save_store = store.clone();
-            let save_record = record.clone();
-            let inherited = prepared
-                .fork
-                .as_mut()
-                .map(|seed| std::mem::take(&mut seed.records))
-                .unwrap_or_default();
-            disk(FaultKind::SessionHistoryWriteFailed, move || {
-                save_store.create_with_history(&save_record, inherited)
-            })
-            .await?;
-            SessionController::from_record(
-                record,
-                store,
-                self.host_id.clone(),
-                self.incarnation.clone(),
-                Arc::clone(&self.access),
-                self.resources_owned()?,
-                Arc::clone(&self.enabled),
-                false, // This Session was just created, not reopened.
-            )
+        let mode = prep.mode;
+        let save_phase = if mode == StorageMode::Persistent {
+            "session_metadata_save"
         } else {
-            let session = SessionController::new(
-                prepared.id.clone(),
-                self.id.clone(),
-                self.host_id.clone(),
-                self.incarnation.clone(),
-                prepared.config,
-                Arc::clone(&self.access),
-                self.resources_owned()?,
-                Arc::new(MemoryHistory),
-                Vec::new(),
-                Arc::clone(&self.enabled),
-            );
-            match prepared.fork {
-                Some(fork) => session
-                    .with_fork_origin(fork.tree_parent, fork.origin)
-                    .with_fork_history(fork.records)?,
-                None => session,
-            }
+            "resources"
         };
-        let session = session
+        let session = self
+            .persist_new_session(&prep.id, mode, prep.agent_revision, prep.config, prep.fork)
+            .await
+            .map_err(|f| (save_phase, f))?
             .hold_root(self.root_lease())
             .notify_parent_on_change(Arc::clone(&self.changed));
-        session.set_source_revision(prepared.agent_revision);
+        session.set_source_revision(prep.agent_revision);
         session.attach_agent_prompts(
             Arc::clone(&self.agent_prompts),
-            prepared.sync_role_on_compaction,
-            prepared.sync_instructions_on_compaction,
+            prep.sync_role,
+            prep.sync_inst,
         );
+        if let Some(sink) = self.usage_sink() {
+            session.attach_usage_sink(sink);
+        }
         if !self.access.execution_allowed_owned() {
             session.begin_host_shutdown_owned(true);
         }
-        // Default publication is ordered after Session files, and before exposing
-        // the default Session. A failed phase retains actual disk artifacts; it
-        // does not publish a usable reference or invent a rollback.
-        if make_default && let Some(store) = self.store() {
-            *phase = "default_metadata_save";
-            let info = self
-                .state
-                .lock()
-                .expect("Agent mutex poisoned")
-                .info
-                .clone();
-            let record = AgentRecord::new(
-                self.id.clone(),
-                self.host_id.clone(),
-                AgentData {
-                    configuration: AgentConfiguration::from_values(
-                        info.name,
-                        info.config,
-                        info.configuration_source,
-                    )
-                    .map_err(|error| {
-                        Fault::new(FaultKind::AgentConfigInvalid, error.to_string())
-                    })?,
-                    mode: info.mode,
-                    config_revision: info.config_revision,
-                    default_session_id: (prepared.mode == StorageMode::Persistent)
-                        .then(|| prepared.id.clone()),
-                },
-            );
-            let store = store.clone();
-            let saved = record.clone();
-            disk(FaultKind::HostStorageUnavailable, move || {
-                store.save(&saved)
-            })
-            .await?;
-            self.state.lock().expect("Agent mutex poisoned").record_base = Some(record);
+        if make_default && self.store().is_some() {
+            self.save_default_on_create(
+                (mode == StorageMode::Persistent).then(|| session.id.clone()),
+            )
+            .await
+            .map_err(|f| ("default_metadata_save", f))?;
         }
-        let shutdown_strategy = {
-            let mut state = self.state.lock().expect("Agent mutex poisoned");
-            // A stop accepted after creation does not erase the accepted object.
-            // It is published disabled, and initial input is then truthfully refused.
-            state
-                .sessions
-                .insert(prepared.id.clone(), Arc::clone(&session));
+        let strategy = {
+            let mut s = self.lock_state();
+            s.sessions.insert(session.id.clone(), Arc::clone(&session));
             if make_default {
-                state.info.default_session_id = Some(prepared.id.clone());
+                s.info.default_session_id = Some(session.id.clone());
             }
-            let receipt = state
-                .creations
-                .get_mut(work_id)
-                .expect("registered creation");
-            receipt.session_id = Some(prepared.id);
-            receipt.result.steps.session = CreateStep::Succeeded;
-            if receipt.result.steps.message.is_some() {
-                receipt.result.steps.message = Some(CreateStep::Running);
+            let r = s.creations.get_mut(work_id).expect("registered creation");
+            r.session_id = Some(session.id.clone());
+            r.result.steps.session = CreateStep::Succeeded;
+            if r.result.steps.message.is_some() {
+                r.result.steps.message = Some(CreateStep::Running);
             }
-            state.host_shutdown_strategy
+            s.host_shutdown_strategy
         };
-        // Publication and the shutdown scan share the Agent boundary. If the
-        // scan won, the new child must accept its phase before creation settles;
-        // if publication won, the scan includes this child. Keep child calls
-        // outside the Agent lock and retain the creation barrier through handoff.
-        if let Some(strategy) = shutdown_strategy {
-            session.begin_host_shutdown_owned(strategy == HostShutdownStrategy::Force);
+        if let Some(st) = strategy {
+            session.begin_host_shutdown_owned(st == HostShutdownStrategy::Force);
         }
         self.session_creation_record(
             Context {
                 session_id: Some(session.id.clone()),
-                ..context.clone()
+                ..ctx.clone()
             },
-            Some(prepared.mode),
+            Some(mode),
             "published",
             None,
         )
         .emit();
         session.publish_initial();
-        *phase = "input_delivery";
-        if let Some(message) = message {
-            let delivered = session.send_owned(message);
-            let mut state = self.state.lock().expect("Agent mutex poisoned");
-            let receipt = state
-                .creations
-                .get_mut(work_id)
-                .expect("registered creation");
-            receipt.result = match delivered {
-                Ok(accepted) => SessionCreateResult::accepted(
+        if let Some(m) = msg {
+            let delivered = session.send_owned(m);
+            let mut s = self.lock_state();
+            let r = s.creations.get_mut(work_id).expect("registered creation");
+            r.result = match delivered {
+                Ok(a) => SessionCreateResult::accepted(
                     SessionCreateSteps {
                         session: CreateStep::Succeeded,
                         message: Some(CreateStep::Succeeded),
                     },
-                    accepted.result,
+                    a.result,
                 )
                 .expect("accepted creation"),
                 Err(error) => SessionCreateResult::without_delivery(SessionCreateSteps {

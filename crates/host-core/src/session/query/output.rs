@@ -1,6 +1,9 @@
 //! Read actual retained output and ToolCall facts without changing execution.
+use super::live_output::Body;
+use super::live_output::baseline::{reconstruct_turn_models, reconstruct_turn_tools};
 use super::*;
 use crate::observation::ToolCallData;
+use std::borrow::Cow;
 
 impl SessionController {
     pub(crate) fn output_read(
@@ -11,66 +14,50 @@ impl SessionController {
         tool: Option<&ToolCallId>,
         request: &TextReadRequest,
     ) -> Result<TextRangeData, Fault> {
-        self.access.read(caller, || {
-            self.ensure_visible()?;
-            request
-                .validate()
-                .map_err(|e| Fault::new(FaultKind::SessionOutputRangeInvalid, e.to_string()))?;
-            let state = self.state.lock().expect("Session mutex poisoned");
-            let output = state.output.get(turn).ok_or_else(|| {
-                Fault::new(
-                    FaultKind::SessionTurnNotFound,
-                    "Turn output is not retained",
-                )
-            })?;
-            let channels = match (response, tool) {
-                (Some(index), None) => output.models.get(&index),
-                (None, Some(id)) => output.tools.get(id).map(|record| &record.output),
+        self.read_state(caller, |state| {
+            request.validate().map_err(|e| Fault::new(FaultKind::SessionOutputRangeInvalid, e.to_string()))?;
+            let output = state.live_output.turns.get(turn).ok_or_else(|| Fault::new(FaultKind::SessionTurnNotFound, "Turn output is not retained"))?;
+            let channels: Cow<'_, BTreeMap<String, Body>> = match (response, tool) {
+                (Some(index), None) => output.models.get(&index).map(Cow::Borrowed).or_else(|| {
+                    state.transcript.records.as_deref().and_then(|r| reconstruct_turn_models(r, turn).remove(&index)).map(Cow::Owned)
+                }),
+                (None, Some(id)) => output.tools.get(id).map(|r| Cow::Borrowed(&r.output)).or_else(|| output.finished_tool_outputs.get(id).map(Cow::Borrowed)),
                 _ => None,
-            }
-            .ok_or_else(|| {
-                Fault::new(
-                    FaultKind::SessionOutputNotFound,
-                    "output source is not retained",
-                )
-            })?;
-            let body = channels.get(&request.channel).ok_or_else(|| {
-                Fault::new(
-                    FaultKind::SessionOutputNotFound,
-                    "output channel is not retained",
-                )
-            })?;
+            }.ok_or_else(|| Fault::new(FaultKind::SessionOutputNotFound, "output source is not retained"))?;
+            let body = channels.get(&request.channel).ok_or_else(|| Fault::new(FaultKind::SessionOutputNotFound, "output channel is not retained"))?;
             if body.non_utf8 && request.end > body.text().len() as u64 {
-                return Err(Fault::new(
-                    FaultKind::SessionOutputRangeInvalid,
-                    "tool channel contains non-UTF-8 bytes; only its observed UTF-8 prefix is text-readable",
-                ));
+                return Err(Fault::new(FaultKind::SessionOutputRangeInvalid, "tool channel contains non-UTF-8 bytes; only its observed UTF-8 prefix is text-readable"));
             }
             read_range(body.text(), request)
         })
     }
+
     pub(crate) fn tool_get(
         &self,
         caller: &CallerContext,
         turn: &TurnId,
         tool: &ToolCallId,
     ) -> Result<(ToolCallIdentity, ToolCallData), Fault> {
-        self.access.read(caller, || {
-            self.ensure_visible()?;
-            let state = self.state.lock().expect("Session mutex poisoned");
+        self.read_state(caller, |state| {
             let info = state
+                .runner
                 .active
                 .as_ref()
                 .filter(|a| &a.info.id == turn)
                 .map(|a| &a.info)
-                .or_else(|| state.completed.get(turn).map(|r| &r.info))
+                .or_else(|| state.runner.completed.get(turn).map(|r| &r.info))
                 .ok_or_else(|| {
                     Fault::new(FaultKind::SessionTurnNotFound, "Turn is not retained")
                 })?;
-            let record = state
-                .output
-                .get(turn)
-                .and_then(|o| o.tools.get(tool))
+            let data = state
+                .live_output
+                .tool_mut(turn, tool)
+                .map(|r| r.data.clone())
+                .or_else(|| {
+                    state.transcript.records.as_deref().and_then(|r| {
+                        reconstruct_turn_tools(r, turn, state.runner_revision).remove(tool)
+                    })
+                })
                 .ok_or_else(|| {
                     Fault::new(
                         FaultKind::SessionToolCallNotFound,
@@ -82,7 +69,7 @@ impl SessionController {
                     turn: self.turn_identity(info),
                     tool_call_id: tool.clone(),
                 },
-                record.data.clone(),
+                data,
             ))
         })
     }

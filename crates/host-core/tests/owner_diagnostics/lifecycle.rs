@@ -29,14 +29,13 @@ async fn lifecycle_publication_and_runtime_keep_actual_identities_and_phases() {
             agent_id: agent.agent_id.clone(),
             session_id: created.session_id.unwrap(),
         };
-        let turn = until(|| host.turns(&caller, &session).unwrap().into_iter().next()).await;
-        let finished = host.wait_turn(&caller, &session, &turn.id).await.unwrap();
-        assert_eq!(finished.info.outcome, Some(TurnOutcome::Completed));
+        let finished = crate::support::settled_turn_infos(&host, &caller, &session, 1).await;
+        assert_eq!(finished[0].outcome, Some(TurnOutcome::Completed));
         let stop = OperationId::new().unwrap();
         host.agent_stop(
             &caller,
-            &agent,
             AgentStopRequest {
+                target: agent.clone(),
                 operation_id: stop.clone(),
             },
         )
@@ -49,8 +48,8 @@ async fn lifecycle_publication_and_runtime_keep_actual_identities_and_phases() {
         let start = OperationId::new().unwrap();
         host.agent_start(
             &caller,
-            &agent,
             AgentStartRequest {
+                target: agent.clone(),
                 operation_id: start.clone(),
             },
         )
@@ -220,7 +219,7 @@ async fn actual_creation_filesystem_failures_have_one_owner_error_and_no_unpubli
 async fn accepted_partial_creation_survives_dropped_wait_and_reports_actual_default_save_failure() {
     let (file, dispatch, guard) = logging();
     let directory = tempfile::tempdir().unwrap();
-    let (receipt, message) = async {
+    let (operation, agent_id, message) = async {
         let gate = ValidationGateFixture::new();
         let host = Host::open_persistent(directory.path(), settings(), gate.clone())
             .await
@@ -238,12 +237,14 @@ async fn accepted_partial_creation_survives_dropped_wait_and_reports_actual_defa
                 .with_current_subscriber(),
         );
         gate.entered.notified().await;
-        let progress = host.receipt(&caller, &operation).unwrap();
-        assert!(progress.result.steps.agent.succeeded());
-        assert!(progress.result.steps.session.in_progress());
+        let published = until(|| host.agents(&caller).unwrap().into_iter().next()).await;
+        let agent = AgentRef {
+            host_id: host.info(&caller).unwrap().host_id,
+            agent_id: published.id.clone(),
+        };
         let path = directory.path().join("agents");
         #[cfg(windows)]
-        let record = path.join(format!("{}.json", progress.agent_id.as_ref().unwrap()));
+        let record = path.join(format!("{}.json", published.id));
         // Real Session writes remain allowed, but Agent default publication is refused.
         std::fs::create_dir(directory.path().join("sessions")).unwrap();
         #[cfg(unix)]
@@ -272,17 +273,17 @@ async fn accepted_partial_creation_survives_dropped_wait_and_reports_actual_defa
         };
         waiting.abort();
         gate.release();
-        let receipt = until(|| {
-            let receipt = host.receipt(&caller, &operation).unwrap();
-            receipt.validate_call_return().is_ok().then_some(receipt)
+        until(|| {
+            (host.agent_info(&caller, &agent).unwrap().lifecycle == AgentLifecycle::Active)
+                .then_some(())
         })
         .await;
-        assert!(receipt.result.steps.agent.succeeded());
-        assert!(matches!(
-            receipt.result.steps.session,
-            CreateStep::Failed { .. }
-        ));
-        assert!(receipt.session_id.is_none());
+        assert!(
+            host.agent_info(&caller, &agent)
+                .unwrap()
+                .default_session_id
+                .is_none()
+        );
         #[cfg(unix)]
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         #[cfg(windows)]
@@ -292,21 +293,19 @@ async fn accepted_partial_creation_survives_dropped_wait_and_reports_actual_defa
                 .unwrap()
                 .any(|entry| entry.unwrap().path().join("session.json").is_file())
         );
-        (receipt, message)
+        (operation, published.id, message)
     }
     .with_subscriber(dispatch)
     .await;
     let rows = records(&file, guard);
     let primary: Vec<_> = rows
         .iter()
-        .filter(|row| {
-            row["level"] == "ERROR" && row["operation_id"] == receipt.operation_id.as_str()
-        })
+        .filter(|row| row["level"] == "ERROR" && row["operation_id"] == operation.as_str())
         .collect();
     assert_eq!(primary.len(), 1, "{rows:?}");
     assert_eq!(primary[0]["scope"], "AGENT");
     assert_eq!(primary[0]["attributes"]["phase"], "default_metadata_save");
-    assert_eq!(primary[0]["agent_id"], receipt.agent_id.unwrap().as_str());
+    assert_eq!(primary[0]["agent_id"], agent_id.as_str());
     assert_eq!(primary[0]["message_id"], message.message_id.as_str());
     assert_eq!(
         primary[0]["in_reply_to"],

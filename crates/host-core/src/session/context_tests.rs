@@ -2,6 +2,8 @@
 //! routing is exercised separately in tests/session_context.rs. The gated
 //! backend wraps the real journal, including its original-range reconciliation.
 use super::*;
+use crate::storage::testing::read_history_bytes;
+use crate::storage::{AgentData, AgentRecord, DataRoot, HostRecord, SessionData};
 use crate::{
     BoundHarnessResources, HarnessResourceFuture, HarnessRunner, HarnessTurnRequest,
     PreparedTurnBinding,
@@ -17,8 +19,6 @@ use minicore_host_runtime::{
     prompt::DefaultPromptProvider,
     tools::ToolSet,
 };
-use minicore_host_storage::testing::read_history_bytes;
-use minicore_host_storage::{AgentData, AgentRecord, DataRoot, HostRecord, SessionData};
 use std::{collections::BTreeSet, sync::atomic::AtomicUsize, time::Duration};
 use tokio::sync::Semaphore;
 
@@ -144,11 +144,11 @@ impl ResourceResolver for Resources {
 struct GatedJournal {
     inner: Arc<JournalHistory>,
     armed: AtomicBool,
+    gated_once: AtomicBool,
     entered: Semaphore,
     release: Semaphore,
     loads: AtomicUsize,
     appends: AtomicUsize,
-    reconciles: AtomicUsize,
 }
 impl HistoryBackend for GatedJournal {
     fn mode(&self) -> StorageMode {
@@ -158,21 +158,19 @@ impl HistoryBackend for GatedJournal {
         self.loads.fetch_add(1, Ordering::SeqCst);
         self.inner.load()
     }
-    fn append<'a>(&'a self, entries: Vec<minicore_host_storage::HistoryRecord>) -> SaveFuture<'a> {
+    fn append<'a>(&'a self, entries: Vec<crate::storage::HistoryRecord>) -> SaveFuture<'a> {
         self.appends.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move {
-            if self.armed.swap(false, Ordering::SeqCst) {
-                self.entered.add_permits(1);
-                self.release.acquire().await.unwrap().forget();
+            if self.armed.load(Ordering::SeqCst) {
+                if !self.gated_once.swap(true, Ordering::SeqCst) {
+                    self.entered.add_permits(1);
+                    self.release.acquire().await.unwrap().forget();
+                }
                 self.inner
                     .inject_next_append_fault(TestAppendFault::FullWrite);
             }
             self.inner.append(entries).await
         })
-    }
-    fn reconcile(&self) -> SaveFuture<'_> {
-        self.reconciles.fetch_add(1, Ordering::SeqCst);
-        self.inner.reconcile()
     }
 }
 struct Fixture {
@@ -218,7 +216,7 @@ fn fixture_for(source: AgentSource) -> Fixture {
             agent_id.clone(),
             host_id.clone(),
             AgentData {
-                configuration: minicore_host_storage::AgentConfiguration::Inline {
+                configuration: crate::storage::AgentConfiguration::Inline {
                     name: "gated save fixture".into(),
                     config: config.clone(),
                 },
@@ -270,11 +268,11 @@ fn fixture_for(source: AgentSource) -> Fixture {
     let backend = Arc::new(GatedJournal {
         inner: Arc::new(JournalHistory::new(store.clone())),
         armed: AtomicBool::new(false),
+        gated_once: AtomicBool::new(false),
         entered: Semaphore::new(0),
         release: Semaphore::new(0),
         loads: AtomicUsize::new(0),
         appends: AtomicUsize::new(0),
-        reconciles: AtomicUsize::new(0),
     });
     let mut session = SessionController::from_record(
         record,
@@ -344,78 +342,62 @@ async fn gate(fixture: &Fixture) {
 }
 
 #[tokio::test]
-async fn pending_and_failed_turn_saves_are_distinct_from_readable_reported_usage() {
+async fn failed_turn_save_sets_block_reason_and_resume_reloads_validated_history() {
     let fixture = fixture();
+    send(&fixture);
+    until(&fixture, |context| {
+        context.data.active_turn.is_none()
+            && context
+                .data
+                .history
+                .as_ref()
+                .is_some_and(|h| h.raw_items == 2)
+    })
+    .await;
+    // Wait for Turn 1's asynchronous flushes to commit on disk.
+    let turn1_bytes = {
+        let mut out = Vec::new();
+        for _ in 0..100 {
+            out = read_history_bytes(fixture.store.canonical_path().join("history.jsonl")).unwrap();
+            if fixture.backend.appends.load(Ordering::SeqCst) >= 2 && !out.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        out
+    };
+    assert!(!turn1_bytes.is_empty());
+
     fixture.backend.armed.store(true, Ordering::SeqCst);
     send(&fixture);
     gate(&fixture).await;
     let pending = read(&fixture).await;
-    assert!(pending.data.history_save.pending && pending.data.history_save.running);
-    assert!(pending.data.history_save.fault.is_none());
-    assert_eq!(pending.data.history.as_ref().unwrap().raw_items, 2);
-    assert_eq!(
-        pending
-            .data
-            .history
-            .as_ref()
-            .unwrap()
-            .latest_response
-            .as_ref()
-            .unwrap()
-            .usage
-            .input_tokens(),
-        Some(44)
-    );
+    assert!(pending.data.block_reason.is_none());
+    assert!(pending.data.history.as_ref().unwrap().raw_items >= 3);
     fixture.backend.release.add_permits(1);
     let failed = until(&fixture, |context| {
-        context.data.history_save.fault.is_some()
+        context.data.active_turn.is_none() && context.data.block_reason.is_some()
     })
     .await;
-    assert!(failed.data.history_save.pending && !failed.data.history_save.running);
     assert_eq!(
-        failed.data.history_save.fault.unwrap().kind(),
+        failed.data.block_reason.unwrap().kind(),
         Some(FaultKind::SessionHistoryWriteFailed)
     );
     let bytes = read_history_bytes(fixture.store.canonical_path().join("history.jsonl")).unwrap();
-    assert!(
-        !bytes.is_empty(),
-        "readable bytes are not a synchronization confirmation"
-    );
-    for _ in 0..10 {
-        let context = read(&fixture).await;
-        assert_eq!(context.data.history.as_ref().unwrap().raw_items, 2);
-        assert_eq!(
-            context
-                .data
-                .history
-                .as_ref()
-                .unwrap()
-                .latest_response
-                .as_ref()
-                .unwrap()
-                .usage
-                .input_tokens(),
-            Some(44)
-        );
-        assert!(context.data.history_save.fault.is_some());
-    }
+    assert_eq!(bytes, turn1_bytes);
     assert_eq!(fixture.backend.loads.load(Ordering::SeqCst), 1);
-    assert_eq!(fixture.backend.appends.load(Ordering::SeqCst), 1);
-    assert_eq!(fixture.backend.reconciles.load(Ordering::SeqCst), 0);
-    assert_eq!(
-        read_history_bytes(fixture.store.canonical_path().join("history.jsonl")).unwrap(),
-        bytes
-    );
+    fixture.backend.armed.store(false, Ordering::SeqCst);
     fixture
         .session
         .resume(&fixture.connection.caller())
         .unwrap();
-    let settled = until(&fixture, |context| context.data.active_turn.is_none()).await;
-    assert!(!settled.data.history_save.pending);
-    assert!(settled.data.history_save.fault.is_none());
+    let settled = until(&fixture, |context| {
+        context.data.active_turn.is_none() && context.data.block_reason.is_none()
+    })
+    .await;
     assert_eq!(settled.data.history.as_ref().unwrap().raw_items, 2);
-    assert_eq!(fixture.backend.reconciles.load(Ordering::SeqCst), 1);
-    assert_eq!(fixture.model.ordinary.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.backend.loads.load(Ordering::SeqCst), 2);
+    assert_eq!(fixture.model.ordinary.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
@@ -440,6 +422,10 @@ async fn compaction_candidate_is_not_a_committed_projection_during_pending_or_fa
         .compact(
             &fixture.connection.caller(),
             CompactRequest {
+                target: SessionRef {
+                    agent_id: fixture.session.agent_id.clone(),
+                    session_id: fixture.session.id.clone(),
+                },
                 operation_id: OperationId::new().unwrap(),
             },
         )
@@ -448,26 +434,21 @@ async fn compaction_candidate_is_not_a_committed_projection_during_pending_or_fa
     let pending = read(&fixture).await;
     assert_eq!(pending.data.history.as_ref().unwrap().raw_items, 6);
     assert!(pending.data.history.as_ref().unwrap().projection.is_none());
-    assert!(pending.data.history_save.pending && pending.data.history_save.running);
+    assert!(pending.data.block_reason.is_none());
     assert!(matches!(
         pending.data.compaction.unwrap().state,
-        CompactionState::Committing {
-            persistence: PersistenceState::Pending,
-            ..
-        }
+        CompactionState::Committing { .. }
     ));
     fixture.backend.release.add_permits(1);
     let failed = until(&fixture, |context| {
-        context.data.history_save.fault.is_some()
+        context.data.active_turn.is_none() && context.data.block_reason.is_some()
     })
     .await;
     assert!(failed.data.history.as_ref().unwrap().projection.is_none());
     assert!(matches!(
         failed.data.compaction.unwrap().state,
-        CompactionState::Committing {
-            persistence: PersistenceState::Failed,
-            fault: Some(_),
-            ..
+        CompactionState::Finished {
+            result: CompactionOutcome::Failed { .. }
         }
     ));
     let utilities = fixture.model.utility.load(Ordering::SeqCst);
@@ -483,16 +464,35 @@ async fn compaction_candidate_is_not_a_committed_projection_during_pending_or_fa
                 .is_none()
         );
     }
-    assert_eq!(fixture.backend.reconciles.load(Ordering::SeqCst), 0);
+    fixture.backend.armed.store(false, Ordering::SeqCst);
     fixture
         .session
         .resume(&fixture.connection.caller())
         .unwrap();
+    let resumed = until(&fixture, |context| context.data.block_reason.is_none()).await;
+    assert_eq!(resumed.data.history.as_ref().unwrap().raw_items, 6);
+    assert!(resumed.data.history.as_ref().unwrap().projection.is_none());
+    assert_eq!(fixture.model.utility.load(Ordering::SeqCst), utilities);
+    assert_eq!(fixture.model.ordinary.load(Ordering::SeqCst), 3);
+
+    fixture
+        .session
+        .compact(
+            &fixture.connection.caller(),
+            CompactRequest {
+                target: SessionRef {
+                    agent_id: fixture.session.agent_id.clone(),
+                    session_id: fixture.session.id.clone(),
+                },
+                operation_id: OperationId::new().unwrap(),
+            },
+        )
+        .unwrap();
     let committed = until(&fixture, |context| {
         context.data.history.as_ref().unwrap().projection.is_some()
+            && context.data.block_reason.is_none()
     })
     .await;
-    assert!(!committed.data.history_save.pending);
     assert_eq!(committed.data.history.as_ref().unwrap().raw_items, 6);
     assert!(
         committed
@@ -521,7 +521,7 @@ async fn compaction_candidate_is_not_a_committed_projection_during_pending_or_fa
             .input_tokens(),
         Some(44)
     );
-    assert_eq!(fixture.model.utility.load(Ordering::SeqCst), utilities);
+    assert_eq!(fixture.model.utility.load(Ordering::SeqCst), utilities + 1);
     assert_eq!(fixture.model.ordinary.load(Ordering::SeqCst), 3);
 }
 
@@ -542,7 +542,7 @@ fn compacted_native_suffix_is_not_current_occupancy_until_a_new_request() {
     assert_eq!(occupancy.used_tokens, Some(400));
 
     let projection = ProjectionAtSource {
-        marker: minicore_host_storage::CompactionProjection::new(2, 1, summary),
+        marker: crate::storage::CompactionProjection::new(2, 1, summary),
         source_items: 2,
     };
     let history = context_history(
@@ -711,10 +711,22 @@ async fn external_occupancy_uses_only_reports_and_survives_reopen_until_model_ch
 
     let history_path = store.canonical_path().join("history.jsonl");
     let history_before = read_history_bytes(&history_path).unwrap();
-    let mut config = reopened.info(&caller).unwrap().config;
-    config.model = "test/other-model".parse().unwrap();
     reopened
-        .update_candidate_async(&caller, cold.data.config_revision, config, None)
+        .update_control(
+            &caller,
+            SessionUpdateRequest {
+                target: reopened.session_ref(),
+                operation_id: OperationId::new().unwrap(),
+                expected_config_revision: cold.data.config_revision,
+                changes: SessionUpdateChanges {
+                    config: SessionConfigPatch {
+                        model: Some("test/other-model".parse().unwrap()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            },
+        )
         .await
         .unwrap();
     assert_eq!(

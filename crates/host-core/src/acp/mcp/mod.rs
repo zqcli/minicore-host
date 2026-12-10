@@ -1,0 +1,521 @@
+//! Minimal loopback Streamable HTTP MCP server exposing MiniCore's bound
+//! `ToolSet` (`read`, `write`, `edit`, `bash`, `agent`) directly to external
+//! ACP harnesses without leaving the Host process.
+
+mod tools;
+
+#[cfg(test)]
+mod tests;
+
+pub(crate) use tools::{ActiveTurnMcpSlot, McpCallCorrelator};
+
+use minicore_host_protocol::{Fault, FaultKind};
+use minicore_host_runtime::tools::{ToolOutput, ToolSpec};
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+use subtle::ConstantTimeEq;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+    sync::Notify,
+};
+use tokio_util::sync::CancellationToken;
+
+/// Name under which MiniCore registers its loopback MCP server with ACP.
+pub const MINICORE_MCP_SERVER_NAME: &str = "minicore";
+const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
+
+pub(super) struct TenantState {
+    secret: String,
+    specs: Mutex<Vec<ToolSpec>>,
+    pub(super) active_turn: Mutex<Option<ActiveTurnMcpSlot>>,
+    tools_listed: Arc<Notify>,
+    tools_listed_count: AtomicU64,
+    roots_ready: Arc<Notify>,
+}
+
+/// Handle to one Session's registered MCP tenant; unregisters automatically on Drop.
+pub struct McpTenantHandle {
+    server: McpServer,
+    tenant_key: String,
+    secret: String,
+    state: Arc<TenantState>,
+}
+
+impl McpTenantHandle {
+    pub fn url(&self) -> String {
+        format!("http://{}/{}", self.server.addr, self.tenant_key)
+    }
+
+    pub fn bearer_header(&self) -> String {
+        format!("Bearer {}", self.secret)
+    }
+
+    pub fn mcp_server_entry(&self) -> Value {
+        json!({
+            "type": "http",
+            "name": MINICORE_MCP_SERVER_NAME,
+            "url": self.url(),
+            "headers": [
+                { "name": "Authorization", "value": self.bearer_header() }
+            ]
+        })
+    }
+
+    pub fn update_specs(&self, specs: Vec<ToolSpec>) {
+        *self.state.specs.lock().expect("specs mutex poisoned") = specs;
+    }
+
+    pub fn install_turn(&self, slot: ActiveTurnMcpSlot) {
+        *self
+            .state
+            .active_turn
+            .lock()
+            .expect("active_turn mutex poisoned") = Some(slot);
+    }
+
+    pub fn clear_turn(&self) {
+        *self
+            .state
+            .active_turn
+            .lock()
+            .expect("active_turn mutex poisoned") = None;
+    }
+
+    /// Returns a drop guard that clears the active turn without borrowing `self`.
+    pub fn clear_turn_guard(&self) -> impl Drop + Send + Sync + use<> {
+        struct Guard(Arc<TenantState>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                *self
+                    .0
+                    .active_turn
+                    .lock()
+                    .expect("active_turn mutex poisoned") = None;
+            }
+        }
+        Guard(Arc::clone(&self.state))
+    }
+
+    /// Waits briefly until AGY has fetched `tools/list` on this tenant so the
+    /// first `session/prompt` never races tool discovery.
+    pub async fn wait_for_tools_listed(&self, timeout: Duration) -> bool {
+        if self.state.tools_listed_count.load(Ordering::SeqCst) > 0 {
+            return true;
+        }
+        let notified = self.state.tools_listed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.state.tools_listed_count.load(Ordering::SeqCst) > 0 {
+            return true;
+        }
+        if tokio::time::timeout(timeout, notified).await.is_err() {
+            return false;
+        }
+        // Give AGY a brief settle window after `tools/list` / `roots/list_changed`.
+        let roots = self.state.roots_ready.notified();
+        let _ = tokio::time::timeout(Duration::from_millis(600), roots).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        true
+    }
+}
+
+impl Drop for McpTenantHandle {
+    fn drop(&mut self) {
+        self.server
+            .tenants
+            .lock()
+            .expect("tenants mutex poisoned")
+            .remove(&self.tenant_key);
+    }
+}
+
+/// Shared loopback Streamable HTTP MCP server hosted inside `minicore-host`.
+#[derive(Clone)]
+pub struct McpServer {
+    addr: SocketAddr,
+    tenants: Arc<Mutex<HashMap<String, Arc<TenantState>>>>,
+    shutdown: CancellationToken,
+}
+
+impl McpServer {
+    pub async fn bind() -> Result<Self, Fault> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|err| {
+            Fault::new(
+                FaultKind::SessionResourceMissing,
+                format!("failed to bind loopback MCP server: {err}"),
+            )
+        })?;
+        let addr = listener.local_addr().map_err(|err| {
+            Fault::new(
+                FaultKind::SessionResourceMissing,
+                format!("failed to query loopback MCP server address: {err}"),
+            )
+        })?;
+        let tenants: Arc<Mutex<HashMap<String, Arc<TenantState>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let shutdown = CancellationToken::new();
+
+        let accept_tenants = Arc::clone(&tenants);
+        let accept_shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = accept_shutdown.cancelled() => break,
+                    accepted = listener.accept() => {
+                        match accepted {
+                            Ok((stream, _)) => {
+                                let tenants = Arc::clone(&accept_tenants);
+                                let shutdown = accept_shutdown.clone();
+                                tokio::spawn(async move {
+                                    let _ = handle_connection(stream, tenants, shutdown).await;
+                                });
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            addr,
+            tenants,
+            shutdown,
+        })
+    }
+
+    pub fn register_tenant(&self, specs: Vec<ToolSpec>) -> Result<McpTenantHandle, Fault> {
+        let tenant_key = random_hex(16)?;
+        let secret = random_hex(32)?;
+        let state = Arc::new(TenantState {
+            secret: secret.clone(),
+            specs: Mutex::new(specs),
+            active_turn: Mutex::new(None),
+            tools_listed: Arc::new(Notify::new()),
+            tools_listed_count: AtomicU64::new(0),
+            roots_ready: Arc::new(Notify::new()),
+        });
+        self.tenants
+            .lock()
+            .expect("tenants mutex poisoned")
+            .insert(tenant_key.clone(), Arc::clone(&state));
+        Ok(McpTenantHandle {
+            server: self.clone(),
+            tenant_key,
+            secret,
+            state,
+        })
+    }
+
+    pub fn shutdown(&self) {
+        self.shutdown.cancel();
+    }
+}
+
+fn random_hex(bytes_len: usize) -> Result<String, Fault> {
+    let mut buf = vec![0u8; bytes_len];
+    getrandom::fill(&mut buf).map_err(|err| {
+        Fault::new(
+            FaultKind::SessionInternalUnexpected,
+            format!("random token generation failed: {err}"),
+        )
+    })?;
+    let mut out = String::with_capacity(bytes_len * 2);
+    for b in buf {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    Ok(out)
+}
+
+async fn handle_connection(
+    stream: TcpStream,
+    tenants: Arc<Mutex<HashMap<String, Arc<TenantState>>>>,
+    shutdown: CancellationToken,
+) -> std::io::Result<()> {
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+
+    let Some((method, path, headers)) = read_http_head(&mut reader).await? else {
+        return Ok(());
+    };
+    if method != "POST" {
+        write_simple_response(&mut write_half, 405, "Method Not Allowed", b"").await?;
+        return Ok(());
+    }
+
+    let tenant_key = path.trim_start_matches('/').split('?').next().unwrap_or("");
+    let tenant = tenants
+        .lock()
+        .expect("tenants mutex poisoned")
+        .get(tenant_key)
+        .cloned();
+    let Some(tenant) = tenant else {
+        write_simple_response(&mut write_half, 404, "Not Found", b"").await?;
+        return Ok(());
+    };
+
+    let expected_auth = format!("Bearer {}", tenant.secret);
+    let authorized = headers
+        .get("authorization")
+        .is_some_and(|got| bool::from(got.as_bytes().ct_eq(expected_auth.as_bytes())));
+    if !authorized {
+        write_simple_response(&mut write_half, 401, "Unauthorized", b"").await?;
+        return Ok(());
+    }
+
+    let body = read_http_body(&mut reader, &headers).await?;
+    let Ok(msg) = serde_json::from_slice::<Value>(&body) else {
+        let err = json!({
+            "jsonrpc": "2.0",
+            "id": Value::Null,
+            "error": { "code": -32700, "message": "Parse error" }
+        });
+        write_json_response(&mut write_half, &err).await?;
+        return Ok(());
+    };
+
+    let rpc_method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+    let rpc_id = msg.get("id").cloned();
+
+    // JSON-RPC notifications (no `id`) get HTTP 202 Accepted.
+    if rpc_id.is_none() || rpc_id.as_ref().is_some_and(Value::is_null) {
+        if rpc_method == "notifications/roots/list_changed" {
+            tenant.roots_ready.notify_waiters();
+        }
+        write_simple_response(&mut write_half, 202, "Accepted", b"").await?;
+        return Ok(());
+    }
+    let id = rpc_id.unwrap_or(Value::Null);
+
+    match rpc_method {
+        "initialize" => {
+            let version = msg
+                .pointer("/params/protocolVersion")
+                .and_then(Value::as_str)
+                .unwrap_or(MCP_PROTOCOL_VERSION);
+            let reply = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": version,
+                    "capabilities": {
+                        "tools": { "listChanged": false }
+                    },
+                    "serverInfo": {
+                        "name": MINICORE_MCP_SERVER_NAME,
+                        "version": env!("CARGO_PKG_VERSION"),
+                    },
+                    "instructions": "MiniCore host tools. Execute all workspace and agent collaboration actions through this MCP server."
+                }
+            });
+            write_json_response(&mut write_half, &reply).await?;
+        }
+        "ping" => {
+            write_json_response(
+                &mut write_half,
+                &json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+            )
+            .await?;
+        }
+        "tools/list" => {
+            let tools = {
+                let specs = tenant.specs.lock().expect("specs mutex poisoned");
+                tools::serialize_tool_specs(&specs)
+            };
+            let reply = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "tools": tools }
+            });
+            write_json_response(&mut write_half, &reply).await?;
+            tenant.tools_listed_count.fetch_add(1, Ordering::SeqCst);
+            tenant.tools_listed.notify_waiters();
+        }
+        "resources/list" => {
+            write_json_response(
+                &mut write_half,
+                &json!({ "jsonrpc": "2.0", "id": id, "result": { "resources": [] } }),
+            )
+            .await?;
+        }
+        "resources/templates/list" => {
+            write_json_response(
+                &mut write_half,
+                &json!({ "jsonrpc": "2.0", "id": id, "result": { "resourceTemplates": [] } }),
+            )
+            .await?;
+        }
+        "prompts/list" => {
+            write_json_response(
+                &mut write_half,
+                &json!({ "jsonrpc": "2.0", "id": id, "result": { "prompts": [] } }),
+            )
+            .await?;
+        }
+        "tools/call" => {
+            tools::handle_tool_call(&mut reader, &mut write_half, &tenant, id, &msg, shutdown)
+                .await?;
+        }
+        other => {
+            let reply = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {
+                    "code": -32601,
+                    "message": format!("Method not found: {other}")
+                }
+            });
+            write_json_response(&mut write_half, &reply).await?;
+        }
+    }
+
+    Ok(())
+}
+
+async fn read_http_head(
+    reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+) -> std::io::Result<Option<(String, String, HashMap<String, String>)>> {
+    let mut request_line = String::new();
+    let n = reader.read_line(&mut request_line).await?;
+    if n == 0 {
+        return Ok(None);
+    }
+    let parts: Vec<&str> = request_line.split_whitespace().collect();
+    if parts.len() < 2 {
+        return Ok(None);
+    }
+    let method = parts[0].to_owned();
+    let path = parts[1].to_owned();
+
+    let mut headers = HashMap::new();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let read = reader.read_line(&mut line).await?;
+        if read == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+        }
+    }
+    Ok(Some((method, path, headers)))
+}
+
+async fn read_http_body(
+    reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+    headers: &HashMap<String, String>,
+) -> std::io::Result<Vec<u8>> {
+    if headers
+        .get("transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
+    {
+        let mut out = Vec::new();
+        let mut size_line = String::new();
+        loop {
+            size_line.clear();
+            if reader.read_line(&mut size_line).await? == 0 {
+                break;
+            }
+            let hex = size_line.trim().split(';').next().unwrap_or("0");
+            let len = usize::from_str_radix(hex, 16).unwrap_or(0);
+            if len == 0 {
+                let mut trailer = String::new();
+                let _ = reader.read_line(&mut trailer).await;
+                break;
+            }
+            if out.len().saturating_add(len) > MAX_HTTP_BODY_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "chunked HTTP body exceeded limit",
+                ));
+            }
+            let mut chunk = vec![0u8; len];
+            reader.read_exact(&mut chunk).await?;
+            out.extend_from_slice(&chunk);
+            let mut crlf = [0u8; 2];
+            let _ = reader.read_exact(&mut crlf).await;
+        }
+        return Ok(out);
+    }
+
+    let content_length = headers
+        .get("content-length")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    if content_length > MAX_HTTP_BODY_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "HTTP body exceeded limit",
+        ));
+    }
+    let mut body = vec![0u8; content_length];
+    if content_length > 0 {
+        reader.read_exact(&mut body).await?;
+    }
+    Ok(body)
+}
+
+async fn write_simple_response(
+    write_half: &mut tokio::net::tcp::OwnedWriteHalf,
+    status: u16,
+    reason: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    write_half.write_all(head.as_bytes()).await?;
+    if !body.is_empty() {
+        write_half.write_all(body).await?;
+    }
+    write_half.flush().await
+}
+
+async fn write_json_response(
+    write_half: &mut tokio::net::tcp::OwnedWriteHalf,
+    value: &Value,
+) -> std::io::Result<()> {
+    let body = serde_json::to_vec(value).unwrap_or_default();
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    write_half.write_all(head.as_bytes()).await?;
+    write_half.write_all(&body).await?;
+    write_half.flush().await
+}
+
+/// Sanitizes arbitrary text into a valid runtime `ToolOutput`.
+pub fn safe_tool_output(raw: &str) -> ToolOutput {
+    if let Ok(out) = ToolOutput::new(raw) {
+        return out;
+    }
+    let cleaned: String = raw
+        .chars()
+        .filter(|&c| c == '\n' || c == '\r' || c == '\t' || !c.is_control())
+        .collect();
+    ToolOutput::new(&cleaned)
+        .unwrap_or_else(|_| ToolOutput::new("").expect("empty string is valid tool output"))
+}
+
+pub(super) async fn write_sse_event(
+    write_half: &mut tokio::net::tcp::OwnedWriteHalf,
+    value: &Value,
+) -> std::io::Result<()> {
+    let payload = serde_json::to_string(value).unwrap_or_default();
+    let frame = format!("event: message\ndata: {payload}\n\n");
+    write_half.write_all(frame.as_bytes()).await
+}

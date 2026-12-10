@@ -1,8 +1,9 @@
 use super::*;
 use crate::agent::PersistentAgent;
+use crate::config::AgentDefinition;
 use crate::persistence::disk;
-use minicore_host_config::AgentDefinition;
-use minicore_host_storage::{AgentConfiguration, AgentRecord, DataRoot, HostConfiguration};
+use crate::storage::{AgentConfiguration, AgentRecord, DataRoot, HostConfiguration};
+use std::path::Path;
 
 pub(super) struct StoredAgent {
     pub id: AgentId,
@@ -10,19 +11,17 @@ pub(super) struct StoredAgent {
     pub sessions: Vec<SessionId>,
 }
 
-/// Discover physical records before startup publication. Session ownership is
-/// read once and remains a direct-Agent responsibility after this handoff.
 pub(super) async fn read_agents(store: HostStore) -> Result<Vec<StoredAgent>, Fault> {
     disk(FaultKind::HostStorageUnavailable, move || {
-        let ids = store.list_agents()?;
         let mut sessions = store.discover_sessions()?;
-        Ok(ids
+        Ok(store
+            .list_agents()?
             .into_iter()
             .map(|id| {
                 let record = store
                     .agent(id.clone(), StorageMode::Persistent)
                     .load_record()
-                    .map_err(|error| Fault::new(FaultKind::AgentConfigInvalid, error.to_string()));
+                    .map_err(|e| Fault::new(FaultKind::AgentConfigInvalid, e.to_string()));
                 StoredAgent {
                     sessions: sessions.remove(&id).unwrap_or_default(),
                     id,
@@ -36,22 +35,21 @@ pub(super) async fn read_agents(store: HostStore) -> Result<Vec<StoredAgent>, Fa
 
 pub(super) fn validate_sources(
     saved: &[StoredAgent],
-    definitions: Option<&[AgentDefinition]>,
+    defs: Option<&[AgentDefinition]>,
 ) -> Result<(), Fault> {
     let mut keys = std::collections::BTreeSet::new();
     for agent in saved {
-        let record = match &agent.record {
-            Ok(record) => record,
-            Err(fault) if definitions.is_some() => return Err(fault.clone()),
-            Err(_) => continue,
-        };
-        if let AgentConfiguration::File { key, .. } = &record.data.configuration {
-            if !keys.insert(key) {
-                return Err(crate::configuration::invalid(
-                    "multiple Agents claim the same declaration key",
-                ));
+        let Ok(rec) = &agent.record else {
+            if defs.is_some() {
+                return Err(agent.record.clone().unwrap_err());
             }
-            if !definitions.is_some_and(|items| items.iter().any(|item| &item.key == key)) {
+            continue;
+        };
+        if let AgentConfiguration::File { key, .. } = &rec.data.configuration {
+            if !keys.insert(key) {
+                return Err(crate::configuration::invalid("duplicate declaration key"));
+            }
+            if !defs.is_some_and(|items| items.iter().any(|i| &i.key == key)) {
                 return Err(crate::configuration::invalid(format!(
                     "missing Agent declaration for key {key}"
                 )));
@@ -60,25 +58,19 @@ pub(super) fn validate_sources(
     }
     Ok(())
 }
-use std::path::Path;
 
 impl Host {
-    /// Embedding convenience. It uses the same complete HostConfig record as
-    /// the production constructor; no legacy JSON shape is read or migrated.
     pub async fn open_persistent(
         path: impl AsRef<Path>,
-        initial_settings: HostSettings,
+        initial: HostSettings,
         resources: Arc<dyn ResourceResolver>,
     ) -> Result<Arc<Self>, Fault> {
-        Self::open_configured(path, initial_settings.into(), move |config| async move {
-            PreparedHostConfiguration::new(config, resources, Vec::new(), None)
+        Self::open_configured(path, initial.into(), move |c| async move {
+            PreparedHostConfiguration::new(c, resources, Vec::new(), None)
         })
         .await
     }
 
-    /// Read the single saved configuration before preparing private resources.
-    /// The preparation closure runs outside locks, without any executable owner
-    /// or connection. Saved values win over initial defaults on reopen.
     pub async fn open_configured<F, Fut>(
         path: impl AsRef<Path>,
         initial: HostConfig,
@@ -91,30 +83,29 @@ impl Host {
         let path = path.as_ref().to_path_buf();
         let (store, record, fresh) = disk(FaultKind::HostStorageUnavailable, move || {
             let root = DataRoot::acquire(path)?;
-            let (record, fresh) = match root.load_host::<HostConfig>()? {
-                Some(record) => (record, false),
+            let (rec, fresh) = match root.load_host::<HostConfig>()? {
+                Some(r) => (r, false),
                 None => {
-                    let id = HostId::new().map_err(|error| {
-                        minicore_host_storage::StorageError::InvalidObject {
-                            reason: error.to_string(),
-                        }
-                    })?;
+                    let id =
+                        HostId::new().map_err(|e| crate::storage::StorageError::InvalidObject {
+                            reason: e.to_string(),
+                        })?;
                     (HostRecord::new(id, initial, 0), true)
                 }
             };
-            Ok((root.host(record.id.clone()), record, fresh))
+            Ok((root.host(rec.id.clone()), rec, fresh))
         })
         .await?;
         let HostConfiguration::Inline { config } = &record.data.configuration else {
             return Err(crate::configuration::invalid(
-                "file-managed Host requires its configuration directory",
+                "file-managed Host requires configuration directory",
             ));
         };
         config.validate()?;
-        let candidate = prepare(config.clone()).await?;
-        if candidate.config != *config {
+        let cand = prepare(config.clone()).await?;
+        if cand.config != *config {
             return Err(crate::configuration::invalid(
-                "resource preparation changed saved configuration values",
+                "resource preparation changed config",
             ));
         }
         let agents = if fresh {
@@ -124,114 +115,105 @@ impl Host {
         };
         validate_sources(&agents, None)?;
         if fresh {
-            let store = store.clone();
-            let record = record.clone();
-            disk(FaultKind::HostStorageUnavailable, move || {
-                store.save_host(&record)
-            })
-            .await?;
+            let (s, r) = (store.clone(), record.clone());
+            disk(FaultKind::HostStorageUnavailable, move || s.save_host(&r)).await?;
         }
         let owner = Self::construct(
             record.id,
             record.data.config_revision,
-            candidate,
-            Some(store.clone()),
+            cand,
+            Some(store),
             HostLifecycle::Starting,
         )?;
         owner.load_persistent_agents_owned(agents, &[]).await?;
-        owner.reconcile_missing_session_models_owned().await?;
-        owner.state.lock().expect("Host mutex poisoned").lifecycle = HostLifecycle::Running;
-        owner
-            .lifecycle_record("host.started", "running", StorageMode::Persistent, None)
-            .emit();
-        owner.host_ready_record(StorageMode::Persistent).emit();
+        owner.complete_persistent_open().await?;
         Ok(owner)
     }
+
+    pub(super) async fn complete_persistent_open(self: &Arc<Self>) -> Result<(), Fault> {
+        self.reconcile_missing_session_models_owned().await?;
+        self.lock_state().lifecycle = HostLifecycle::Running;
+        self.lifecycle_record("host.started", "running", StorageMode::Persistent, None)
+            .emit();
+        self.host_ready_record(StorageMode::Persistent).emit();
+        Ok(())
+    }
+
     pub(super) async fn load_persistent_agents_owned(
         self: &Arc<Self>,
         saved: Vec<StoredAgent>,
-        definitions: &[AgentDefinition],
+        defs: &[AgentDefinition],
     ) -> Result<(), Fault> {
         for saved in saved {
             let id = saved.id;
-            let result = match saved.record {
-                Err(fault) => Err(fault),
+            let res = match saved.record {
+                Err(f) => Err(f),
                 Ok(record) => {
-                    let definition = record.data.configuration.source().and_then(|source| {
-                        definitions
-                            .iter()
-                            .find(|item| item.key == source.key)
-                            .cloned()
-                    });
+                    let definition = record
+                        .data
+                        .configuration
+                        .source()
+                        .and_then(|src| defs.iter().find(|i| i.key == src.key).cloned());
                     let store = self
                         .store()
                         .expect("persistent Host")
                         .agent(id.clone(), StorageMode::Persistent);
+                    let sink = Arc::downgrade(self) as Weak<dyn crate::usage::SessionUsageSink>;
+                    let data = PersistentAgent {
+                        record,
+                        definition,
+                        sessions: saved.sessions,
+                    };
                     AgentOwner::load_persistent(
                         store,
-                        PersistentAgent {
-                            record,
-                            definition,
-                            sessions: saved.sessions,
-                        },
+                        data,
                         self.incarnation.clone(),
                         Arc::clone(&self.access),
                         self.resources_owned()?,
                         Arc::clone(&self.changed),
+                        sink,
                     )
                     .await
                 }
             };
-            let failed_record = {
-                let mut state = self.state.lock().expect("Host mutex poisoned");
-                match result {
-                    Ok(agent) => {
-                        state.agents.insert(id, agent);
+            let failed = {
+                let mut s = self.lock_state();
+                match res {
+                    Ok(a) => {
+                        s.agents.insert(id, a);
                         None
                     }
-                    Err(fault) => {
-                        let record = self.recovery_item_failed_record(&id, &fault);
-                        state.load_failures.insert(id, fault);
-                        Some(record)
+                    Err(f) => {
+                        let rec = self.recovery_item_failed_record(&id, &f);
+                        s.load_failures.insert(id, f);
+                        Some(rec)
                     }
                 }
             };
-            crate::diagnostics::emit(failed_record);
+            crate::diagnostics::emit(failed);
         }
         Ok(())
     }
-    /// Name-only embedding convenience, derived from the same committed config.
-    pub fn settings(&self, caller: &CallerContext) -> Result<Option<HostSettings>, Fault> {
-        self.access.read(caller, || {
-            Ok(self.store().map(|_| HostSettings {
-                name: self.configuration.snapshot().config.name.clone(),
-            }))
-        })
-    }
-    pub fn agent_load_failures(
-        &self,
-        caller: &CallerContext,
-    ) -> Result<Vec<AgentLoadFailure>, Fault> {
-        self.access.read(caller, || {
+
+    pub fn agent_load_failures(&self, c: &CallerContext) -> Result<Vec<AgentLoadFailure>, Fault> {
+        self.access.read(c, || {
             Ok(self
-                .state
-                .lock()
-                .expect("Host mutex poisoned")
+                .lock_state()
                 .load_failures
                 .iter()
-                .map(|(id, fault)| AgentLoadFailure {
+                .map(|(id, f)| AgentLoadFailure {
                     agent_id: id.clone(),
-                    fault: fault.clone(),
+                    fault: f.clone(),
                 })
                 .collect())
         })
     }
     pub fn session_load_failures(
         &self,
-        caller: &CallerContext,
-        target: &AgentRef,
+        c: &CallerContext,
+        t: &AgentRef,
     ) -> Result<Vec<SessionLoadFailure>, Fault> {
-        self.check_host(&target.host_id)?;
-        self.agent(caller, &target.agent_id)?.load_failures(caller)
+        self.check_host(&t.host_id)?;
+        self.agent(c, &t.agent_id)?.load_failures(c)
     }
 }

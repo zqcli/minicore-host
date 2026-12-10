@@ -108,16 +108,16 @@ if ($AsStandardUser) {
         @{
             Executable = $StorageTest
             Tests = @(
-                'stable_identity_discovery_and_atomic_object_roundtrip',
-                'writes_confirm_exact_boundaries_and_reopen_native_content',
-                'close_is_stable_and_explicit_delete_never_recurses'
+                'storage::stable_identity_discovery_and_atomic_object_roundtrip',
+                'storage::writes_confirm_exact_boundaries_and_reopen_native_content',
+                'storage::close_is_stable_and_explicit_delete_never_recurses'
             )
         },
         @{
             Executable = $AppTest
             Tests = @(
-                'actual_identity_is_saved_new_incarnation_is_generated_and_root_is_exclusive',
-                'stdio_message_executes_production_http_adapter_and_persists_real_output'
+                'process::actual_identity_is_saved_new_incarnation_is_generated_and_root_is_exclusive',
+                'process::stdio_message_executes_production_http_adapter_and_persists_real_output'
             )
         }
     )
@@ -172,9 +172,9 @@ try {
         ForEach-Object { $_ | ConvertFrom-Json } |
         Where-Object { $_.reason -eq 'compiler-artifact' -and $_.executable })
     $selections = @(
-        @{ Manifest = 'crates/host-storage/Cargo.toml'; Name = 'storage'; Kind = 'test'; Test = $true },
-        @{ Manifest = 'crates/host-app/Cargo.toml'; Name = 'process'; Kind = 'test'; Test = $true },
-        @{ Manifest = 'crates/host-app/Cargo.toml'; Name = 'minicore-host'; Kind = 'bin'; Test = $false }
+        @{ Manifest = 'crates/host-core/Cargo.toml'; Name = 'integration'; Kind = 'test'; Test = $true },
+        @{ Manifest = 'crates/host/Cargo.toml'; Name = 'integration'; Kind = 'test'; Test = $true },
+        @{ Manifest = 'crates/host/Cargo.toml'; Name = 'minicore-host'; Kind = 'bin'; Test = $false }
     )
     $executables = foreach ($selection in $selections) {
         $manifest = [IO.Path]::GetFullPath((Join-Path $Workspace $selection.Manifest))
@@ -182,7 +182,7 @@ try {
             $_.manifest_path -eq $manifest -and $_.target.name -eq $selection.Name -and
             $_.target.kind -contains $selection.Kind -and $_.profile.test -eq $selection.Test
         } | Select-Object -ExpandProperty executable -Unique)
-        if ($found.Count -ne 1) { throw "Expected one Cargo artifact for $($selection.Name)." }
+        if ($found.Count -ne 1) { throw "Expected one Cargo artifact for $($selection.Manifest) ($($selection.Name))." }
         $executable = (Resolve-Path -LiteralPath $found[0]).Path
         $relative = [IO.Path]::GetRelativePath($Workspace, $executable)
         if ([IO.Path]::IsPathRooted($relative) -or $relative -eq '..' -or $relative.StartsWith('..\')) {

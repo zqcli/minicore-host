@@ -1,4 +1,4 @@
-use super::{ModelMessage, ModelValueError};
+use super::{ModelMessage, ModelValueError, ReasoningPreference, WebSearchMode};
 use crate::tools::ToolSpec;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::{collections::BTreeSet, fmt, sync::Arc};
@@ -8,23 +8,6 @@ use thiserror::Error;
 pub enum ModelLimitsError {
     #[error("model limit values must be non-zero")]
     Zero,
-}
-
-#[derive(
-    Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum ReasoningPreference {
-    #[default]
-    Auto,
-    Disabled,
-    Low,
-    Medium,
-    High,
-    #[serde(rename = "xhigh")]
-    XHigh,
-    Max,
-    Ultra,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
@@ -72,14 +55,6 @@ impl<'de> Deserialize<'de> for ModelLimits {
         Self::new(value.context_window_tokens, value.max_output_tokens)
             .map_err(serde::de::Error::custom)
     }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WebSearchMode {
-    Off,
-    Live,
-    Cached,
 }
 
 #[derive(Clone, Eq, PartialEq, Serialize)]

@@ -1,10 +1,24 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.16.0` · **Updated**: `2026-12-07`
+> - **Baseline**: `0.17.0` · **Updated**: `2026-12-10`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
+
+## 0.17.0 — 2026-12-10
+
+- **Workspace & Test Matrix Consolidation (`15 -> 5` crates, `144 -> 5` integration binaries)**:
+  - Consolidate workspace crates into `minicore-host-protocol`, `minicore-host-runtime`, `minicore-host-provider`, `minicore-host-core`, and `minicore-host` (library + CLI binary), unifying `host-acp`, `host-compaction`, `host-config`, `host-diagnostics`, `host-local-tools`, `host-resources`, `host-storage`, `host-tools`, `host-workspace`, `host-transport`, and `host-app`.
+  - Decompose every oversized production source file across the workspace so every non-test `.rs` file stays `<= 600` LOC (max `557` LOC) and decompose `SessionState` from 74 flat fields into 13 domain sub-states (`transcript/`, `runner/`, `live_output/`, `compactor/`, `query/`, `diagnostics/`, `team_slot`).
+- **Breaking — Direct Atomic Persistence & Journal Tail Rollback**:
+  - Remove two-phase half-committed `PersistenceState` (`Pending`/`Persisted`/`Failed`/`NotApplicable`), `AgentInfo`/`AgentSummary.{metadata_saving, metadata_fault}`, `SessionStateData`/`SessionSummary.metadata_fault`, `SessionOwnedWork.{history_save, metadata_save}`, `SessionContextData.history_save`, `TurnInfo`/`TurnStateData.{persistence, persistence_fault}`, `CompactionOutcome::Compacted.persistence`, `CompactionState::Committing.{persistence, fault}`, and cross-RPC `HistoryBackend::reconcile` byte replay.
+  - Perform atomic metadata saves (`temp + sync + rename`) under the owner I/O lock before mutating in-memory state (returning `Err(Fault)` without mutating prior state on disk failure), and roll back partial journal appends via `set_len` on write/sync failure.
+- **Breaking — Single-Track Team Collaboration (`team/`)**:
+  - Replace the 4-layer callback bridge (`ScopeHooks`, `DelegationSink`, `ScopePermit`, `DelegationPermit`, `DelegationRegistration`, `DelegationCompletion`, `DelegationDisposition`) and `tools/scope.rs` + `session/collaboration.rs` with the single-track `team/` engine (`TeamManager` + `SessionController` `TeamSlot`), synchronously sealing descendant scopes on root close/delete/force-shutdown while preserving all 5 `agent` tool actions, `<current-team>` tail snapshots, `<delegation-result>` handoffs, and temporary memory LRU (`64`).
+  - Simplify `DelegationAssociation` to `{ root, parent, origin, child, name, task_message_id, outcome: Option<TurnOutcome> }`.
+- **Breaking — Single-Ledger Event-Push Usage Engine (`usage/index.json` Schema v5)**:
+  - Replace lazy full-history scanning and `usage/ephemeral.jsonl` dual-ledger retention hooks with an incremental event-push `UsageTracker` persisted to `usage/index.json` (`schema_version = 5`), anonymizing labels in-place on Session/Agent deletion or ephemeral memory retirement while preserving aggregate token/cost/minute rollups.
 
 ## 0.16.0 — 2026-12-07
 

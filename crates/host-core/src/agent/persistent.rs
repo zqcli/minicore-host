@@ -1,7 +1,8 @@
 use super::*;
+use crate::config::AgentDefinition;
 use crate::persistence::disk;
-use minicore_host_config::AgentDefinition;
-use minicore_host_storage::AgentConfiguration;
+use crate::storage::AgentConfiguration;
+use std::sync::Weak;
 
 pub(crate) struct PersistentAgent {
     pub record: AgentRecord,
@@ -17,6 +18,7 @@ impl AgentOwner {
         access: Arc<ConnectionRegistry>,
         resources: Arc<dyn ResourceResolver>,
         changed: Arc<tokio::sync::Notify>,
+        usage_sink: Weak<dyn crate::usage::SessionUsageSink>,
     ) -> Result<Arc<Self>, Fault> {
         let mut record = saved.record;
         let values = match &record.data.configuration {
@@ -66,6 +68,7 @@ impl AgentOwner {
             resources,
         )
         .with_change_signal(changed);
+        owner.attach_usage_sink(usage_sink.clone());
         for id in saved.sessions {
             let child_store =
                 store
@@ -94,22 +97,13 @@ impl AgentOwner {
                         sync_agent_prompts,
                         sync_agent_prompts,
                     );
-                    owner
-                        .state
-                        .lock()
-                        .expect("Agent mutex poisoned")
-                        .sessions
-                        .insert(id, Arc::clone(&session));
+                    session.attach_usage_sink(usage_sink.clone());
+                    owner.lock_state().sessions.insert(id, Arc::clone(&session));
                     session.publish_initial();
                 }
                 Err(fault) => {
                     let record = owner.recovery_item_failed_record(&id, &fault);
-                    owner
-                        .state
-                        .lock()
-                        .expect("Agent mutex poisoned")
-                        .load_failures
-                        .insert(id, fault);
+                    owner.lock_state().load_failures.insert(id, fault);
                     record.emit();
                 }
             }
@@ -117,7 +111,7 @@ impl AgentOwner {
         Ok(owner)
     }
     pub(crate) fn recovery_counts_owned(&self) -> (usize, usize) {
-        let state = self.state.lock().expect("Agent mutex poisoned");
+        let state = self.lock_state();
         (state.sessions.len(), state.load_failures.len())
     }
 
@@ -131,59 +125,28 @@ impl AgentOwner {
     ) -> Arc<Self> {
         let record_base = record.clone();
         let root_lease: Arc<dyn Send + Sync> = Arc::new(store.clone());
-        Arc::new(Self {
-            id: record.id.clone(),
-            host_id: record.host_id.clone(),
+        let info = AgentInfo {
+            configuration_source: record.data.configuration.source(),
+            deletion: None,
+            id: record.id,
+            host_id: record.host_id,
+            name: values.0,
+            mode: record.data.mode,
+            lifecycle: AgentLifecycle::Active,
+            config_revision: record.data.config_revision,
+            config: values.1,
+            default_session_id: record.data.default_session_id,
+        };
+        Self::build_owner(
+            info,
             incarnation,
             access,
-            resources: Mutex::new(Some(resources)),
-            enabled: Arc::new(AtomicBool::new(true)),
-            agent_prompts: Arc::new(Mutex::new((
-                values.1.role.clone(),
-                values.1.instructions.clone(),
-            ))),
-            store: Mutex::new(Some(store)),
-            root_lease: Mutex::new(Some(root_lease)),
-            changed: Arc::new(tokio::sync::Notify::new()),
-            state: Mutex::new(AgentState {
-                info: AgentInfo {
-                    configuration_source: record.data.configuration.source(),
-                    deletion: None,
-                    id: record.id,
-                    host_id: record.host_id,
-                    name: values.0,
-                    mode: record.data.mode,
-                    lifecycle: AgentLifecycle::Active,
-                    config_revision: record.data.config_revision,
-                    config: values.1,
-                    default_session_id: record.data.default_session_id,
-                    metadata_saving: false,
-                    metadata_fault: None,
-                },
-                sessions: BTreeMap::new(),
-                load_failures: BTreeMap::new(),
-                creations: BTreeMap::new(),
-                public_creations: Default::default(),
-                controls: BTreeMap::new(),
-                create_tasks: BTreeMap::new(),
-                creating: 0,
-                creation_committed: true,
-                resources_released: false,
-                host_shutdown_strategy: None,
-                retirement_joining: false,
-                executor: tokio::runtime::Handle::try_current().ok(),
-                stop_task: None,
-                record_base: Some(record_base),
-                record_work: None,
-                record_task: None,
-                closing: Default::default(),
-                close_tasks: BTreeMap::new(),
-                close_running: Default::default(),
-                deleting_sessions: Default::default(),
-                delete_tasks: BTreeMap::new(),
-                deleting: false,
-            }),
-        })
+            resources,
+            Some(store),
+            Some(root_lease),
+            Some(record_base),
+            true,
+        )
     }
     pub(crate) fn load_failures(
         &self,
@@ -191,9 +154,7 @@ impl AgentOwner {
     ) -> Result<Vec<SessionLoadFailure>, Fault> {
         self.access.read(caller, || {
             Ok(self
-                .state
-                .lock()
-                .expect("Agent mutex poisoned")
+                .lock_state()
                 .load_failures
                 .iter()
                 .map(|(id, fault)| SessionLoadFailure {

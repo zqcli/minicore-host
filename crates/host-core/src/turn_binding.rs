@@ -1,6 +1,10 @@
 //! Trusted capabilities bound to one active public Turn.
 //! No capability is decoded from model arguments or persisted history.
 use crate::{
+    collaboration::{
+        ChildDelegationSpec, ChildSettleHook, CreationCleanupPermit, DelegationAssociation,
+        RootCloseHook, TeamHostHandle,
+    },
     control::{CallerContext, ConnectionRegistry, InternalAuthority},
     session::SessionController,
     *,
@@ -13,7 +17,6 @@ use std::sync::{
 };
 
 /// Factual execution identity supplied by an authenticated Turn capability.
-/// This value is not authorization and cannot be deserialized from tool JSON.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TurnSource {
     pub host_id: HostId,
@@ -22,8 +25,7 @@ pub struct TurnSource {
     pub turn: TurnRef,
 }
 
-/// A candidate binding supplied only to the trusted resource assembler. The
-/// capability is inactive until the Session atomically claims this candidate.
+/// Candidate binding supplied to the resource assembler before Session claims input.
 #[derive(Clone)]
 pub struct PreparedTurnBinding {
     capability: TurnCapability,
@@ -31,23 +33,24 @@ pub struct PreparedTurnBinding {
     delegated: bool,
 }
 type ToolCleanupHandles = Vec<Arc<dyn crate::TurnToolCleanup>>;
+
 impl PreparedTurnBinding {
     pub(crate) fn new(
         owner: &Arc<SessionController>,
         source: TurnSource,
         access: &Arc<ConnectionRegistry>,
     ) -> Self {
-        let delegated = owner.is_delegated_owned();
+        let authority = Arc::new(TurnAuthority {
+            source,
+            owner: Arc::downgrade(owner),
+            active: AtomicBool::new(false),
+        });
         Self {
             cleanup: Arc::new(Mutex::new(Some(Vec::new()))),
-            delegated,
+            delegated: owner.is_delegated_owned(),
             capability: TurnCapability {
                 access: Arc::downgrade(access),
-                authority: Arc::new(TurnAuthority {
-                    source,
-                    owner: Arc::downgrade(owner),
-                    active: AtomicBool::new(false),
-                }),
+                authority,
             },
         }
     }
@@ -60,8 +63,6 @@ impl PreparedTurnBinding {
     pub fn capability(&self) -> TurnCapability {
         self.capability.clone()
     }
-    /// Bind the Host's cumulative credential-name exclusions without retaining
-    /// the Host itself or changing this Turn's selected execution resources.
     pub fn tool_environment_exclusions(&self) -> Result<ToolEnvironmentExclusions, Fault> {
         Ok(self
             .capability
@@ -70,8 +71,6 @@ impl PreparedTurnBinding {
             .tool_environment
             .clone())
     }
-    /// Register actual execution owners before this candidate is claimed. The
-    /// handles cannot authorize tool execution and are never run on rejection.
     pub fn register_tool_cleanup(
         &self,
         cleanup: Arc<dyn crate::TurnToolCleanup>,
@@ -80,15 +79,13 @@ impl PreparedTurnBinding {
             .cleanup
             .lock()
             .expect("prepared cleanup mutex poisoned");
-        handles
-            .as_mut()
-            .ok_or_else(|| {
-                Fault::new(
-                    FaultKind::SessionConfigInvalid,
-                    "tool cleanup registration is closed for this Turn binding",
-                )
-            })?
-            .push(cleanup);
+        let list = handles.as_mut().ok_or_else(|| {
+            Fault::new(
+                FaultKind::SessionConfigInvalid,
+                "tool cleanup registration is closed for this Turn binding",
+            )
+        })?;
+        list.push(cleanup);
         Ok(())
     }
     pub(crate) fn activate(&self) -> (ActivationLease, ToolCleanupHandles) {
@@ -120,6 +117,7 @@ impl Drop for ActivationLease {
         self.0.active.store(false, Ordering::SeqCst);
     }
 }
+
 struct TurnAuthority {
     source: TurnSource,
     owner: Weak<SessionController>,
@@ -138,19 +136,22 @@ impl InternalAuthority for TurnAuthority {
     }
 }
 
-/// Ordinary tool operations always recheck this admitted Turn. Retaining the
-/// capability does not retain its owner, connection, Load, or execution lifetime.
+/// Ordinary tool operations always recheck this admitted Turn.
 #[derive(Clone)]
 pub struct TurnCapability {
     access: Weak<ConnectionRegistry>,
     authority: Arc<TurnAuthority>,
 }
+
 impl TurnCapability {
     pub fn source(&self) -> &TurnSource {
         &self.authority.source
     }
     fn access(&self) -> Result<Arc<ConnectionRegistry>, Fault> {
         self.access.upgrade().ok_or_else(inactive)
+    }
+    fn owner(&self) -> Result<Arc<SessionController>, Fault> {
+        self.authority.owner.upgrade().ok_or_else(inactive)
     }
     pub(crate) fn caller(&self) -> Result<CallerContext, Fault> {
         let access = self.access()?;
@@ -165,7 +166,6 @@ impl TurnCapability {
     pub fn check_active(&self) -> Result<(), Fault> {
         self.access()?.read(&self.caller()?, || Ok(()))
     }
-    /// Read published admission policy rather than the Turn's fixed resources.
     pub fn max_active_team_members(&self) -> Result<NonZeroUsize, Fault> {
         let host = self.host()?;
         self.access()?.read(&self.caller()?, || {
@@ -179,8 +179,9 @@ impl TurnCapability {
         self.host()?.agent_infos(&self.caller()?)
     }
     pub fn model_supports_web_search(&self, model: &ModelRef) -> Result<bool, Fault> {
-        let models = self.host()?.model_list(&self.caller()?)?;
-        Ok(models
+        Ok(self
+            .host()?
+            .model_list(&self.caller()?)?
             .iter()
             .any(|item| &item.model == model && item.supports_web_search))
     }
@@ -189,7 +190,7 @@ impl TurnCapability {
             .host()?
             .model_list(&self.caller()?)?
             .into_iter()
-            .map(|item| item.model.as_str().to_owned())
+            .map(|i| i.model.as_str().to_owned())
             .collect();
         models.sort();
         Ok(models)
@@ -197,11 +198,8 @@ impl TurnCapability {
     pub fn agent_summary(&self, target: &AgentRef) -> Result<crate::AgentSummary, Fault> {
         self.host()?.agent_summary(&self.caller()?, target)
     }
-    pub fn session_summary(
-        &self,
-        target: &SessionRef,
-    ) -> Result<Option<crate::SessionSummary>, Fault> {
-        self.host()?.session_summary(&self.caller()?, target)
+    pub fn session_summary(&self, t: &SessionRef) -> Result<Option<crate::SessionSummary>, Fault> {
+        self.host()?.session_summary(&self.caller()?, t)
     }
     pub fn session_snapshot(&self, target: &SessionRef) -> Result<SessionInfo, Fault> {
         self.host()?.session_info(&self.caller()?, target)
@@ -212,173 +210,82 @@ impl TurnCapability {
     pub fn sessions(&self, target: &AgentRef) -> Result<Vec<crate::SessionSummary>, Fault> {
         self.host()?.sessions(&self.caller()?, target)
     }
-    pub fn message(&self, target: &SessionRef, id: &MessageId) -> Result<MessageRecord, Fault> {
-        self.host()?.message(&self.caller()?, target, id)
-    }
-    pub fn history(
-        &self,
-        target: &SessionRef,
-    ) -> Result<Vec<minicore_host_runtime::HistoryItem>, Fault> {
-        self.host()?.history(&self.caller()?, target)
-    }
-    pub fn turn_info(&self, target: &SessionRef, id: &TurnId) -> Result<TurnInfo, Fault> {
-        self.host()?.turn_info(&self.caller()?, target, id)
-    }
-    pub fn turn_result(&self, target: &SessionRef, id: &TurnId) -> Result<TurnResult, Fault> {
-        self.host()?.turn_result(&self.caller()?, target, id)
-    }
     pub async fn turn_result_snapshot(
         &self,
-        target: &SessionRef,
+        t: &SessionRef,
         id: &TurnId,
     ) -> Result<TurnResultSnapshot, Fault> {
         self.host()?
-            .turn_result_snapshot(&self.caller()?, target, id)
+            .turn_result_snapshot(&self.caller()?, t, id)
             .await
     }
-    pub fn turns(&self, target: &SessionRef) -> Result<Vec<TurnInfo>, Fault> {
-        self.host()?.turns(&self.caller()?, target)
+    pub async fn create_agent(&self, req: AgentCreate) -> Result<AgentCreateReceipt, Fault> {
+        self.host()?.create_agent_async(&self.caller()?, req).await
     }
-    pub fn receipt(&self, id: &OperationId) -> Result<Receipt, Fault> {
-        self.host()?.receipt_get(&self.caller()?, id)
-    }
-    pub async fn create_agent(&self, request: AgentCreate) -> Result<AgentCreateReceipt, Fault> {
+    pub async fn create_session(&self, req: SessionCreate) -> Result<SessionCreateReceipt, Fault> {
         self.host()?
-            .create_agent_async(&self.caller()?, request)
-            .await
-    }
-    pub async fn create_session(
-        &self,
-        request: SessionCreate,
-    ) -> Result<SessionCreateReceipt, Fault> {
-        self.host()?
-            .create_session_async(&self.caller()?, request)
+            .create_session_async(&self.caller()?, req)
             .await
     }
     pub fn send(&self, request: SendMessage) -> Result<MessageAccepted, Fault> {
         self.host()?.send(&self.caller()?, request)
     }
-    pub fn cancel_turn(
-        &self,
-        target: &SessionRef,
-        request: TurnCancelRequest,
-    ) -> Result<TurnCancelReceipt, Fault> {
-        self.host()?.turn_cancel(&self.caller()?, target, request)
+    pub fn cancel_turn(&self, request: TurnCancelRequest) -> Result<TurnCancelReceipt, Fault> {
+        self.host()?.turn_cancel(&self.caller()?, request)
     }
-    pub fn cancel_session(
-        &self,
-        target: &SessionRef,
-        request: SessionCancelRequest,
-    ) -> Result<SessionCancelReceipt, Fault> {
-        self.host()?
-            .session_cancel(&self.caller()?, target, request)
+    pub fn cancel_session(&self, req: SessionCancelRequest) -> Result<SessionCancelReceipt, Fault> {
+        self.host()?.session_cancel(&self.caller()?, req)
     }
-    pub fn close_session(
-        &self,
-        target: &SessionRef,
-        request: SessionCloseRequest,
-    ) -> Result<SessionCloseReceipt, Fault> {
-        self.host()?.session_close(&self.caller()?, target, request)
+    pub fn close_session(&self, req: SessionCloseRequest) -> Result<SessionCloseReceipt, Fault> {
+        self.host()?.session_close(&self.caller()?, req)
     }
-    /// The waiter subscribes before checking, never consumes input, and does not
-    /// wake for next-turn or a paused Session. The Tool's context owns timeout
-    /// and cancellation of this wait; source expiry is also observed here.
+    pub(crate) fn retain_tool_output(
+        &self,
+        invocation: &minicore_host_runtime::tools::ToolInvocation,
+    ) -> Result<ToolOutputLease, Fault> {
+        let owner = self.owner()?;
+        self.access()?.read(&self.caller()?, || {
+            owner.retain_tool_output_for_invocation(&self.source().turn.turn_id, invocation)
+        })
+    }
     pub async fn wait_input(&self) -> Result<(), Fault> {
-        let owner = self.authority.owner.upgrade().ok_or_else(inactive)?;
-        owner.wait_input_owned(self).await
+        self.owner()?.wait_input_owned(self).await
     }
-}
-fn inactive() -> Fault {
-    Fault::new(
-        FaultKind::HostAccessInvalid,
-        "the original bound Turn capability is not active",
-    )
-}
-
-impl TurnCapability {
-    pub fn prepare_scope(&self, hooks: Arc<dyn ScopeHooks>) -> Result<ScopePermit, Fault> {
-        let owner = self.authority.owner.upgrade().ok_or_else(inactive)?;
-        self.access()?
-            .accept_business(&self.caller()?, || owner.register_scope_owned(hooks))
+    pub(crate) fn team_host_handle(&self) -> Result<TeamHostHandle, Fault> {
+        let _ = self.access()?;
+        let s = self.source();
+        Ok(TeamHostHandle::new(
+            Weak::clone(&self.access),
+            s.host_id.clone(),
+            s.host_incarnation.clone(),
+        ))
     }
-    pub fn prepare_delegation(
+    pub(crate) fn bind_root_scope(
         &self,
-        registration: DelegationRegistration,
-        sink: Arc<dyn DelegationSink>,
-    ) -> Result<DelegationPermit, Fault> {
-        self.host()?
-            .prepare_delegation_owned(self, registration, sink)
+        seal_token: tokio_util::sync::CancellationToken,
+        on_root_close: RootCloseHook,
+    ) -> Result<(), Fault> {
+        let owner = self.owner()?;
+        self.access()?.accept_business(&self.caller()?, || {
+            owner.bind_root_scope_with_seal_owned(Some(seal_token), on_root_close)
+        })
     }
-    pub fn send_delegated(
+    pub(crate) fn seal_root_scope(&self, root: &SessionRef) -> Result<(), Fault> {
+        self.host()?.seal_root_scope_owned(&self.caller()?, root)
+    }
+    pub(crate) fn dispatch_delegated_child(
         &self,
-        registration: &DelegationRegistration,
+        spec: ChildDelegationSpec,
         input: MessageInput,
+        on_settled: ChildSettleHook,
     ) -> Result<MessageAccepted, Fault> {
-        let source = self.source();
-        let context = minicore_host_diagnostics::Context {
-            host_id: Some(source.host_id.clone()),
-            host_incarnation: Some(source.host_incarnation.clone()),
-            agent_id: Some(source.session.agent_id.clone()),
-            session_id: Some(source.session.session_id.clone()),
-            turn_id: Some(source.turn.turn_id.clone()),
-            message_id: Some(input.message_id.clone()),
-            in_reply_to: input.in_reply_to.clone(),
-            ..Default::default()
-        };
-        let result = self
-            .host()
-            .and_then(|host| host.send_delegated_owned(self, registration, input));
-        if let Err(fault) = &result {
-            crate::diagnostics::message_error(
-                context,
-                &registration.child,
-                &registration.task_message_id,
-                None,
-                "delegated_send",
-                fault,
-            )
-            .emit();
-        }
-        result
+        self.host()?
+            .dispatch_delegated_child_owned(self, spec, input, on_settled)
     }
-    /// Project facts read from the registered relationship's permit.
     pub fn record_delegation(&self, origin: &ToolCallRef, association: &DelegationAssociation) {
         if let Some(owner) = self.authority.owner.upgrade() {
             owner.record_delegation_owned(origin, association);
         }
-    }
-}
-
-impl TurnCapability {
-    pub async fn create_agent_for_delegation(
-        &self,
-        request: AgentCreate,
-    ) -> Result<(AgentCreateReceipt, Option<CreationCleanupPermit>), Fault> {
-        if request.initial_message.is_some() {
-            return Err(Fault::new(
-                FaultKind::SessionInputInvalid,
-                "delegation preparation must create an empty target first",
-            ));
-        }
-        let host = self.host()?;
-        let memory = request.mode == StorageMode::Memory;
-        let receipt = host.create_agent_async(&self.caller()?, request).await?;
-        let cleanup = if memory && receipt.result.steps.session.succeeded() {
-            receipt
-                .agent_id
-                .clone()
-                .zip(receipt.session_id.clone())
-                .map(|(agent_id, session_id)| CreationCleanupPermit {
-                    host: Arc::downgrade(&host),
-                    target: SessionRef {
-                        agent_id,
-                        session_id,
-                    },
-                })
-        } else {
-            None
-        };
-        Ok((receipt, cleanup))
     }
     pub async fn create_session_for_delegation(
         &self,
@@ -414,71 +321,44 @@ impl TurnCapability {
     }
     pub fn toolcall_get(
         &self,
-        target: &SessionRef,
+        t: &SessionRef,
         tool: &ToolCallRef,
     ) -> Result<ToolCallSnapshot, Fault> {
-        self.host()?.toolcall_get(&self.caller()?, target, tool)
+        self.host()?.toolcall_get(&self.caller()?, t, tool)
     }
     pub fn toolcall_output_read(
         &self,
-        target: &SessionRef,
+        t: &SessionRef,
         tool: &ToolCallRef,
-        request: &TextReadRequest,
+        req: &TextReadRequest,
     ) -> Result<ToolTextSnapshot, Fault> {
         self.host()?
-            .toolcall_output_read(&self.caller()?, target, tool, request)
+            .toolcall_output_read(&self.caller()?, t, tool, req)
     }
     pub fn turn_output_read(
         &self,
-        target: &SessionRef,
+        t: &SessionRef,
         turn: &TurnId,
-        response_index: u64,
-        request: &TextReadRequest,
+        idx: u64,
+        req: &TextReadRequest,
     ) -> Result<ModelTextSnapshot, Fault> {
         self.host()?
-            .turn_output_read(&self.caller()?, target, turn, response_index, request)
+            .turn_output_read(&self.caller()?, t, turn, idx, req)
     }
-}
-
-impl TurnCapability {
-    pub async fn update_agent(
-        &self,
-        target: &AgentRef,
-        expected_revision: u64,
-        config: AgentConfig,
-        name: String,
-    ) -> Result<AgentInfo, Fault> {
-        self.host()?
-            .update_agent_candidate_owned(&self.caller()?, target, expected_revision, config, name)
-            .await
-    }
-    pub async fn update_session(
-        &self,
-        target: &SessionRef,
-        expected_revision: u64,
-        config: SessionConfig,
-        title: Option<String>,
-    ) -> Result<SessionInfo, Fault> {
-        self.host()?
-            .update_session_candidate_owned(
-                &self.caller()?,
-                target,
-                expected_revision,
-                config,
-                title,
-            )
-            .await
-    }
-}
-
-impl TurnCapability {
     pub async fn history_read_with_cursor(
         &self,
-        target: &SessionRef,
-        request: &HistoryReadRequest,
+        t: &SessionRef,
+        req: &HistoryReadRequest,
     ) -> Result<(SessionHistorySnapshot, HistoryPageCursor), Fault> {
         self.host()?
-            .history_read_with_cursor(&self.caller()?, target, request)
+            .history_read_with_cursor(&self.caller()?, t, req)
             .await
     }
+}
+
+fn inactive() -> Fault {
+    Fault::new(
+        FaultKind::HostAccessInvalid,
+        "the original bound Turn capability is not active",
+    )
 }

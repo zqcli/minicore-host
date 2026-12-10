@@ -34,10 +34,4 @@ impl HostShutdownResult {
         }
     }
 }
-crate::control_receipt!(
-    HostShutdownReceipt,
-    HostShutdownKind,
-    HostShutdown,
-    "host.shutdown",
-    HostShutdownResult
-);
+crate::control_receipt!(HostShutdownReceipt, HostShutdownResult);

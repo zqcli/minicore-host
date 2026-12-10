@@ -105,9 +105,7 @@ async fn published_names_are_cumulative_deduplicated_and_host_local() {
     assert!(
         host.config_get(&connection.caller())
             .unwrap()
-            .config
             .remote
-            .access_key_env
             .is_none()
     );
 }
@@ -145,14 +143,20 @@ async fn preparation_failure_and_restart_candidate_do_not_publish_names() {
         &host,
         &config(&["TASK066_REJECTED"], Some("TASK066_REJECTED_NETWORK")),
     );
-    host.reload(
-        &caller,
-        HostReloadRequest {
-            operation_id: operation.clone(),
-            expected_revision: 0,
-        },
-    )
-    .unwrap();
+    let reload = {
+        let host = host.clone();
+        let caller = caller.clone();
+        tokio::spawn(async move {
+            host.reload(
+                &caller,
+                HostReloadRequest {
+                    operation_id: operation.clone(),
+                    expected_revision: 0,
+                },
+            )
+            .await
+        })
+    };
     tokio::time::timeout(Duration::from_secs(5), preparer.entered.acquire())
         .await
         .expect("the file candidate must reach credential preparation")
@@ -160,18 +164,12 @@ async fn preparation_failure_and_restart_candidate_do_not_publish_names() {
         .forget();
     names(&view, &["TASK066_OLD"]);
     preparer.release.add_permits(1);
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if let Receipt::HostReload(receipt) = host.receipt_get(&caller, &operation).unwrap()
-                && matches!(receipt.result, HostReloadResult::Failed { .. })
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), reload)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(result, HostReloadResult::Failed { .. }));
     names(&view, &["TASK066_OLD"]);
     let other = Host::memory_configured(prepared(config(&["TASK066_OLD"], None))).unwrap();
     let control = other.connect().unwrap();

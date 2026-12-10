@@ -239,19 +239,7 @@ fn validate_delivery(
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum AgentCreateKind {
-    #[serde(rename = "agent.create")]
-    AgentCreate,
-}
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum SessionCreateKind {
-    #[serde(rename = "session.create")]
-    SessionCreate,
-}
-
 crate::validated_dto!(AgentCreateReceipt, AgentCreateReceiptWire, "AgentCreateReceiptWire" {
-    kind: AgentCreateKind,
     host_id: HostId,
     host_incarnation: HostIncarnation,
     operation_id: OperationId,
@@ -264,7 +252,6 @@ crate::validated_dto!(AgentCreateReceipt, AgentCreateReceiptWire, "AgentCreateRe
     result: AgentCreateResult,
 });
 crate::validated_dto!(SessionCreateReceipt, SessionCreateReceiptWire, "SessionCreateReceiptWire" {
-    kind: SessionCreateKind,
     host_id: HostId,
     host_incarnation: HostIncarnation,
     operation_id: OperationId,
@@ -336,60 +323,6 @@ impl SessionCreateReceipt {
             ))
         } else {
             Ok(())
-        }
-    }
-}
-
-/// Existing owner-held creation/configuration progress or formed control facts.
-/// Each value is a snapshot preserving the original method and operation ID;
-/// later reads do not mutate a previously returned value or create an Operation.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum Receipt {
-    AgentCreate(AgentCreateReceipt),
-    SessionCreate(SessionCreateReceipt),
-    HostShutdown(crate::HostShutdownReceipt),
-    HostReload(crate::HostReloadReceipt),
-    WorkspaceMkdir(crate::DirectoryMkdirReceipt),
-    AgentStop(crate::AgentStopReceipt),
-    AgentStart(crate::AgentStartReceipt),
-    AgentDelete(crate::AgentDeleteReceipt),
-    SessionDelete(crate::SessionDeleteReceipt),
-    AgentUpdate(crate::AgentUpdateReceipt),
-    AgentSetDefaultSession(crate::AgentSetDefaultSessionReceipt),
-    SessionUpdate(crate::SessionUpdateReceipt),
-    InputRemove(crate::InputRemoveReceipt),
-    SessionControl(crate::SessionControlReceipt),
-    SessionClose(crate::SessionCloseReceipt),
-    TurnCancel(crate::TurnCancelReceipt),
-    SessionCancel(crate::SessionCancelReceipt),
-    InteractionAnswer(crate::InteractionAnswerReceipt),
-    Compact(crate::CompactReceipt),
-    CompactCancel(crate::CompactCancelReceipt),
-}
-impl Receipt {
-    pub fn operation_id(&self) -> &OperationId {
-        match self {
-            Self::AgentCreate(receipt) => &receipt.operation_id,
-            Self::SessionCreate(receipt) => &receipt.operation_id,
-            Self::HostShutdown(receipt) => &receipt.operation_id,
-            Self::HostReload(receipt) => &receipt.operation_id,
-            Self::WorkspaceMkdir(receipt) => &receipt.operation_id,
-            Self::AgentStop(receipt) => &receipt.operation_id,
-            Self::AgentStart(receipt) => &receipt.operation_id,
-            Self::AgentDelete(receipt) => &receipt.operation_id,
-            Self::SessionDelete(receipt) => &receipt.operation_id,
-            Self::AgentUpdate(receipt) => &receipt.operation_id,
-            Self::AgentSetDefaultSession(receipt) => &receipt.operation_id,
-            Self::SessionUpdate(receipt) => &receipt.operation_id,
-            Self::InputRemove(receipt) => &receipt.operation_id,
-            Self::SessionControl(receipt) => &receipt.operation_id,
-            Self::SessionClose(receipt) => &receipt.operation_id,
-            Self::TurnCancel(receipt) => &receipt.operation_id,
-            Self::SessionCancel(receipt) => &receipt.operation_id,
-            Self::InteractionAnswer(receipt) => &receipt.operation_id,
-            Self::Compact(receipt) => &receipt.operation_id,
-            Self::CompactCancel(receipt) => &receipt.operation_id,
         }
     }
 }

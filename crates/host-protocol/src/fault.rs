@@ -58,12 +58,9 @@ fault_registry! {
     HostOwnershipMismatch = 1003, "HOST_OWNERSHIP_MISMATCH", [Host], None, false;
     HostStorageUnavailable = 1101, "HOST_STORAGE_UNAVAILABLE", [Host, HostStorage], None, false;
     HostAgentNotFound = 1201, "HOST_AGENT_NOT_FOUND", [Host, HostLookup], None, false;
-    HostReceiptNotFound = 1202, "HOST_RECEIPT_NOT_FOUND", [Host, HostLookup], None, false;
-    HostReceiptAmbiguous = 1203, "HOST_RECEIPT_AMBIGUOUS", [Host, HostLookup], None, false;
     HostLifecycleUnavailable = 1301, "HOST_LIFECYCLE_UNAVAILABLE", [Host], None, false;
     HostMethodUnavailable = 1401, "HOST_METHOD_UNAVAILABLE", [Host], None, false;
     HostObservationInvalid = 1501, "HOST_OBSERVATION_INVALID", [Host], None, false;
-    HostSubscriptionNotFound = 1502, "HOST_SUBSCRIPTION_NOT_FOUND", [Host, HostLookup], None, false;
     HostObservationResyncRequired = 1503, "HOST_OBSERVATION_RESYNC_REQUIRED", [Host], None, false;
     HostConfigInvalid = 1601, "HOST_CONFIG_INVALID", [Host], None, false;
     HostConfigConflict = 1602, "HOST_CONFIG_CONFLICT", [Host], None, false;
@@ -76,16 +73,12 @@ fault_registry! {
     HostWorkspaceCursorInvalid = 1707, "HOST_WORKSPACE_CURSOR_INVALID", [Host], None, false;
     HostWorkspaceIoFailed = 1708, "HOST_WORKSPACE_IO_FAILED", [Host], None, false;
     HostWorkspaceUnsupported = 1709, "HOST_WORKSPACE_UNSUPPORTED", [Host], None, false;
-    HostClientWaitTimeout = 1801, "HOST_CLIENT_WAIT_TIMEOUT", [Host], None, false;
-    HostClientConnectionFailed = 1802, "HOST_CLIENT_CONNECTION_FAILED", [Host], None, false;
-    HostClientProtocolFailed = 1803, "HOST_CLIENT_PROTOCOL_FAILED", [Host], None, false;
     HostInternalUnexpected = 1999, "HOST_INTERNAL_UNEXPECTED", [Host], None, false;
     AgentConfigInvalid = 2101, "AGENT_CONFIG_INVALID", [Agent, AgentConfig], None, false;
     AgentConfigConflict = 2102, "AGENT_CONFIG_CONFLICT", [Agent, AgentConfig], None, false;
     AgentLifecycleUnavailable = 2201, "AGENT_LIFECYCLE_UNAVAILABLE", [Agent, AgentLifecycle], None, false;
     AgentSessionNotFound = 2202, "AGENT_SESSION_NOT_FOUND", [Agent, AgentLookup], None, false;
     AgentDefaultSessionUnavailable = 2203, "AGENT_DEFAULT_SESSION_UNAVAILABLE", [Agent, AgentLookup], None, false;
-    AgentOwnershipMismatch = 2204, "AGENT_OWNERSHIP_MISMATCH", [Agent], None, false;
     AgentDeleteInvalid = 2301, "AGENT_DELETE_INVALID", [Agent, AgentLifecycle], None, false;
     AgentDeleteFailed = 2302, "AGENT_DELETE_FAILED", [Agent], None, false;
     AgentInternalUnexpected = 2999, "AGENT_INTERNAL_UNEXPECTED", [Agent], None, false;
@@ -449,13 +442,14 @@ pub enum CallError {
 }
 impl CallError {
     fn identity(&self) -> (&str, u16) {
-        let kind = match self {
-            Self::Business(fault) => return (fault.type_name(), fault.code()),
-            Self::WaitTimeout { .. } => FaultKind::HostClientWaitTimeout,
-            Self::Connection { .. } => FaultKind::HostClientConnectionFailed,
-            Self::Protocol { .. } | Self::RpcProtocol { .. } => FaultKind::HostClientProtocolFailed,
-        };
-        (kind.type_name(), kind.code())
+        match self {
+            Self::Business(fault) => (fault.type_name(), fault.code()),
+            Self::WaitTimeout { .. } => ("HOST_CLIENT_WAIT_TIMEOUT", 1801),
+            Self::Connection { .. } => ("HOST_CLIENT_CONNECTION_FAILED", 1802),
+            Self::Protocol { .. } | Self::RpcProtocol { .. } => {
+                ("HOST_CLIENT_PROTOCOL_FAILED", 1803)
+            }
+        }
     }
     /// Registered MiniCore code, distinct from the peer's JSON-RPC code.
     pub fn code(&self) -> u16 {

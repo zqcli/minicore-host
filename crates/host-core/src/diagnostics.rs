@@ -1,7 +1,7 @@
 //! Small owner-side metadata extraction. Records contain no owner or payload.
 //! Callers prepare facts under their existing boundary and emit after all locks.
-use minicore_host_diagnostics::{Context, EventData, EventSpec, Scope};
 use minicore_host_protocol::{SessionIdentity, TurnIdentity};
+use minicore_host_runtime::diagnostics::{Context, EventData, EventSpec, Scope};
 use tracing::Level;
 
 #[must_use = "emit metadata after the owning lock scope has ended"]
@@ -9,6 +9,10 @@ pub(crate) struct Record(EventSpec, EventData);
 impl Record {
     pub(crate) fn new(spec: EventSpec, data: EventData) -> Self {
         Self(spec, data)
+    }
+    pub(crate) fn map_data(mut self, f: impl FnOnce(EventData) -> EventData) -> Self {
+        self.1 = f(self.1);
+        self
     }
     /// Attach the revisions actually published by the same owner boundary.
     /// Preparing a public observation may precede publish; emission never does.

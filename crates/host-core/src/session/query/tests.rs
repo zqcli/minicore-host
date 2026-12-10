@@ -2,6 +2,8 @@
 //! Only model events and the journal acknowledgement failure are test fixtures.
 use super::*;
 use crate::backend::{JournalHistory, TestAppendFault};
+use crate::storage::testing::read_history_bytes;
+use crate::storage::{AgentData, AgentRecord, DataRoot, HostRecord, SessionData};
 use minicore_host_runtime::{
     model::{
         Model, ModelCallContext, ModelDescriptor, ModelEvent, ModelFinishReason, ModelRequest,
@@ -13,8 +15,6 @@ use minicore_host_runtime::{
         ToolSpec,
     },
 };
-use minicore_host_storage::testing::read_history_bytes;
-use minicore_host_storage::{AgentData, AgentRecord, DataRoot, HostRecord, SessionData};
 use std::{collections::BTreeSet, time::Duration};
 use tokio::sync::mpsc;
 
@@ -155,7 +155,7 @@ fn fixture(rounds: usize, persistent: bool) -> Fixture {
                 agent_id.clone(),
                 host_id.clone(),
                 AgentData {
-                    configuration: minicore_host_storage::AgentConfiguration::Inline {
+                    configuration: crate::storage::AgentConfiguration::Inline {
                         name: "query fixture".into(),
                         config: AgentConfig::default(),
                     },
@@ -200,7 +200,7 @@ fn fixture(rounds: usize, persistent: bool) -> Fixture {
         .map(|store| Arc::new(JournalHistory::new(store.clone())));
     let backend: Arc<dyn HistoryBackend> = match &journal {
         Some(journal) => journal.clone(),
-        None => Arc::new(MemoryHistory),
+        None => Arc::new(MemoryHistory::default()),
     };
     let session = SessionController::new(
         session_id,
@@ -281,26 +281,35 @@ async fn original_config_and_actual_indexes_survive_tool_only_empty_response_and
     let original = fixture.session.info(&caller).unwrap().config;
     send(&fixture, MessageMode::FollowUp);
     started(&mut fixture).await;
-    let first = fixture
+    let first = fixture.session.turns(&caller).unwrap().remove(0).id;
+    let first_source = fixture
         .session
-        .turn_list(&caller)
-        .unwrap()
-        .data
-        .remove(0)
-        .turn_id;
-    let mut config = original.clone();
-    config.role = Role {
-        name: "next Turn binding".into(),
-        ..Role::default()
-    };
+        .turn_identity(&fixture.session.turn_info(&caller, &first).unwrap());
     fixture
         .session
-        .update_candidate_async(&caller, 0, config, None)
+        .update_control(
+            &caller,
+            SessionUpdateRequest {
+                target: fixture.session.session_ref(),
+                operation_id: OperationId::new().unwrap(),
+                expected_config_revision: 0,
+                changes: SessionUpdateChanges {
+                    config: SessionConfigPatch {
+                        role: Some(Role {
+                            name: "next Turn binding".into(),
+                            ..Role::default()
+                        }),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            },
+        )
         .await
         .unwrap();
-    let detail = fixture.session.turn_details(&caller, &first).unwrap();
-    assert_eq!(detail.data.config, original);
-    assert_eq!(detail.data.state.config_revision, 0);
+    let detail = fixture.session.turn_info(&caller, &first).unwrap();
+    assert_eq!(detail.config, original);
+    assert_eq!(detail.config_revision, 0);
     fixture.events[0]
         .send(ModelEvent::ToolCallStart {
             tool_call_id: "echo-0".parse().unwrap(),
@@ -338,20 +347,22 @@ async fn original_config_and_actual_indexes_survive_tool_only_empty_response_and
         .unwrap();
     finish(&fixture.events[1]);
     started(&mut fixture).await;
-    let continued = fixture.session.turn_details(&caller, &first).unwrap();
-    assert_eq!(continued.source, detail.source);
-    assert_eq!(continued.data.config, original);
-    assert_eq!(continued.data.state.config_revision, 0);
+    let continued = fixture.session.turn_info(&caller, &first).unwrap();
+    assert_eq!(fixture.session.turn_identity(&continued), first_source);
+    assert_eq!(continued.config, original);
+    assert_eq!(continued.config_revision, 0);
     fixture.events[2]
         .send(ModelEvent::text_delta("unfinished second Loop"))
         .unwrap();
     // A real stream termination creates the authoritative partial report.
     let sender = fixture.events.remove(2);
     drop(sender);
-    until(&fixture, |state| state.completed.contains_key(&first)).await;
-    let raw = fixture.session.turn_result(&caller, &first).unwrap();
-    let users: Vec<_> = raw
-        .history
+    until(&fixture, |state| {
+        state.runner.completed.contains_key(&first)
+    })
+    .await;
+    let raw_history = fixture.session.history(&caller).unwrap();
+    let users: Vec<_> = raw_history
         .iter()
         .filter_map(|item| {
             if let HistoryItem::User(user) = item {
@@ -363,8 +374,7 @@ async fn original_config_and_actual_indexes_survive_tool_only_empty_response_and
         .collect();
     assert_eq!(users.len(), 2);
     assert_eq!(users[0], users[1]);
-    let raw_assistants: Vec<_> = raw
-        .history
+    let raw_assistants: Vec<_> = raw_history
         .iter()
         .filter_map(|item| {
             if let HistoryItem::Assistant(response) = item {
@@ -375,22 +385,17 @@ async fn original_config_and_actual_indexes_survive_tool_only_empty_response_and
         })
         .collect();
     assert_eq!(raw_assistants, [0, 1]);
-    assert_eq!(raw.partials[0].partial.request_index, 2);
     let result = fixture
         .session
         .turn_result_snapshot(&caller, &first)
         .await
         .unwrap();
-    assert_eq!(result.source, detail.source);
+    assert_eq!(result.source, first_source);
     assert_eq!(result.data.config.as_ref().unwrap(), &original);
     assert_eq!(result.data.info.as_ref().unwrap().config_revision, 0);
     assert_eq!(
         result.data.info.as_ref().unwrap().outcome,
         Some(TurnOutcome::Failed)
-    );
-    assert_eq!(
-        result.data.info.as_ref().unwrap().persistence,
-        PersistenceState::NotApplicable
     );
     assert_eq!(
         result
@@ -403,7 +408,7 @@ async fn original_config_and_actual_indexes_survive_tool_only_empty_response_and
     );
     assert_eq!(result.data.partials.len(), 1);
     assert_eq!(result.data.partials[0].response_index, 2);
-    assert_eq!(result.data.history.len(), raw.history.len());
+    assert_eq!(result.data.history.len(), raw_history.len());
     let rows = fixture
         .session
         .history_read(
@@ -469,25 +474,21 @@ async fn original_config_and_actual_indexes_survive_tool_only_empty_response_and
             .any(|item| matches!(item.item, HistoryItemData::Partial { .. }))
     );
     assert_public(&result);
-    let finished = fixture.session.turn_details(&caller, &first).unwrap();
-    assert_eq!(finished.data.config, original);
+    let finished = fixture.session.turn_info(&caller, &first).unwrap();
+    assert_eq!(finished.config, original);
     send(&fixture, MessageMode::FollowUp);
     fixture.session.resume(&caller).unwrap();
     started(&mut fixture).await;
-    let second = fixture
-        .session
-        .turn_list(&caller)
-        .unwrap()
-        .data
-        .pop()
-        .unwrap()
-        .turn_id;
+    let second = fixture.session.turns(&caller).unwrap().pop().unwrap().id;
     assert_ne!(second, first);
     fixture.events[2]
         .send(ModelEvent::text_delta("new Turn complete response"))
         .unwrap();
     finish(&fixture.events[2]);
-    until(&fixture, |state| state.completed.contains_key(&second)).await;
+    until(&fixture, |state| {
+        state.runner.completed.contains_key(&second)
+    })
+    .await;
     let second = fixture
         .session
         .turn_result_snapshot(&caller, &second)
@@ -529,8 +530,7 @@ async fn original_config_and_actual_indexes_survive_tool_only_empty_response_and
 }
 
 #[tokio::test]
-async fn accepted_complete_history_stays_queryable_across_original_save_failure_without_rewriting()
-{
+async fn accepted_complete_history_stays_queryable_across_save_failure_without_rewriting() {
     let mut fixture = fixture(1, true);
     let caller = fixture.connection.caller();
     let original = fixture.session.info(&caller).unwrap().config;
@@ -545,35 +545,11 @@ async fn accepted_complete_history_stays_queryable_across_original_save_failure_
         .send(ModelEvent::text_delta("complete but initially unconfirmed"))
         .unwrap();
     finish(&fixture.events[0]);
-    until(&fixture, |state| {
-        !state.history_work.as_ref().is_some_and(|work| work.running)
-            && state.history_work.is_some()
-            && state
-                .active
-                .as_ref()
-                .is_some_and(|active| active.info.outcome.is_some())
-    })
-    .await;
-    let turn = fixture
-        .session
-        .turn_list(&caller)
-        .unwrap()
-        .data
-        .remove(0)
-        .turn_id;
-    let detail = fixture.session.turn_details(&caller, &turn).unwrap();
-    assert_eq!(detail.data.config, original);
-    assert_eq!(detail.data.state.persistence, PersistenceState::Failed);
-    assert_eq!(detail.data.state.outcome, Some(TurnOutcome::Completed));
-    assert_eq!(
-        fixture
-            .session
-            .turn_result_snapshot(&caller, &turn)
-            .await
-            .unwrap_err()
-            .kind(),
-        Some(FaultKind::SessionTurnNotFound)
-    );
+    until(&fixture, |state| !state.runner.completed.is_empty()).await;
+    let turn = fixture.session.turns(&caller).unwrap().remove(0).id;
+    let detail = fixture.session.turn_info(&caller, &turn).unwrap();
+    assert_eq!(detail.config, original);
+    assert_eq!(detail.outcome, Some(TurnOutcome::Completed));
     let body = fixture
         .session
         .output_read(
@@ -599,7 +575,10 @@ async fn accepted_complete_history_stays_queryable_across_original_save_failure_
     let before = read_history_bytes(&path).unwrap();
     assert!(!before.is_empty());
     fixture.session.resume(&caller).unwrap();
-    until(&fixture, |state| state.completed.contains_key(&turn)).await;
+    until(&fixture, |state| {
+        state.runner.completed.contains_key(&turn) && state.lifecycle.block_reason.is_none()
+    })
+    .await;
     let result = fixture
         .session
         .turn_result_snapshot(&caller, &turn)
@@ -610,16 +589,12 @@ async fn accepted_complete_history_stays_queryable_across_original_save_failure_
         result.data.info.as_ref().unwrap().outcome,
         Some(TurnOutcome::Completed)
     );
-    assert_eq!(
-        result.data.info.as_ref().unwrap().persistence,
-        PersistenceState::Persisted
-    );
     assert!(result.data.partials.is_empty());
     assert_eq!(result.data.history.len(), 2);
     assert_eq!(result.data.history[1].response_index, Some(0));
     assert_public(&result);
     let after = read_history_bytes(&path).unwrap();
-    assert!(after.starts_with(&before));
+    assert_eq!(after, before);
     assert_eq!(String::from_utf8(after).unwrap().lines().count(), 3);
 }
 

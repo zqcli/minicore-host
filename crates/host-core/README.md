@@ -1,35 +1,24 @@
 # In-process owners
 
+> - **Purpose**: Internal architecture and contracts for `minicore-host-core` (`Host -> AgentOwner -> SessionController`).
+> - **Baseline**: `0.17.0` · **Updated**: `2026-12-10`
+> - **Update when**: Changing direct owner modules, persistence/rollback rules, team collaboration, ACP harness, or usage ledger contracts.
+
 `minicore-host-core` owns the Host -> Agent -> SessionController path. The existing Session task drives a whole Turn and calls the internal `host-runtime` model and tool primitives directly. Memory and persistent Sessions share the same queues, configuration binding and result handling. A connection grants access; it never replaces the target's direct owner.
 
-This crate implements the in-process business owners; transport servers and executable assembly live in `host-transport` and `host-app`. Runtime is a workspace package with no separate loop lifecycle or history/input callbacks. Implemented APIs do not by themselves establish live-provider or TUI acceptance.
+This crate implements the in-process business owners alongside configuration loading (`config/`), control/connection gating (`control/`), durable storage (`storage/` + `HistoryBackend` unifying `JournalHistory` with tail rollback and `MemoryHistory` with true `session.unload` RAM release), compaction (`compaction/`), workspace/Git inspection (`workspace/`), built-in local (`local_tools/`: `read`, `write`, `edit`, `bash`), single-track team collaboration (`team/` with `tools/` compatibility facade), modular external ACP harness (`acp/`: `runner`, `session_pool`, `projector`, `mcp/`, `protocol/`), single-ledger event-push telemetry (`usage/` ledger at `usage/index.json`, schema v5), and production resource assembly (`runtime_resources/`). Transport servers and CLI executable assembly live in `crates/host`. Runtime (`crates/host-runtime`) is a workspace package with no separate loop lifecycle or history/input callbacks. Implemented APIs do not by themselves establish live-provider or TUI acceptance.
 
 ## Source organization
 
-`session.rs` keeps the Controller and its single authoritative state. Its
-`input`, `execution`, `history`, `loading`, and `close` modules implement the
-existing acceptance and handoff phases on that same owner. `query` reads actual
-retained/saved data; `observation` owns event and subscription adaptation.
-`session/compaction/prompt.rs` prepares a request from the Session's shared
-history view while the parent compaction module retains one manual/automatic
-commit path. Ordinary steps borrow the same history storage rather than copy a
-second cumulative history; only actual compaction captures an engine snapshot.
+`session.rs` keeps the Controller and `SessionState` (13 focused sub-states) across `transcript/`, `runner/`, `live_output/`, `compactor/`, `query/`, `diagnostics/`, `input`, `loading`, `metadata`, `close`, `deletion`, `retirement`, `observation`, and `team_slot`. `query/` reads actual retained/saved data; `observation` owns event and subscription adaptation. `session/compactor/` prepares a request from the Session's shared history view and retains one manual/automatic commit path. Ordinary steps borrow the same history storage rather than copy a second cumulative history; only actual compaction captures an engine snapshot.
 
-`backend.rs` defines the history port and implementations; `resources.rs` defines
-the execution/compaction resource ports. `turn_binding.rs` contains active-Turn
-authority, while `collaboration.rs` retains permits for already accepted child
-delivery and cleanup that can outlive that Turn. Public crate-root exports remain
-available. Agent shutdown uses the existing strategy type, with monotonic
-graceful-to-force progression, instead of a numeric phase convention.
+`backend.rs` defines the `HistoryBackend` trait and its `JournalHistory` / `MemoryHistory` implementations (releasing in-memory loaded buffers cleanly on `session.unload` while keeping cold reads available); `resources.rs` defines the execution/compaction/harness resource ports. `turn_binding.rs` contains active-Turn authority, while `collaboration.rs` and `team/` implement single-track team collaboration and handoff. Public crate-root exports remain available. Agent shutdown uses the existing strategy type, with monotonic graceful-to-force progression, instead of a numeric phase convention.
 
-Shared core test fixtures live in `session/tests/support.rs`. The
-`owner_diagnostics` integration suite groups the original five local-dispatch
-suites without merging their individual scenarios. Cross-crate provenance
-assertions use the workspace's `tests/support/input_context.rs`.
+Shared core test fixtures live in `session/tests/support.rs` and `tests/`.
 
 ## Persistent initialization
 
-`Host::open_persistent(path, initial_settings, resources).await` acquires the exclusive data root before constructing executable owners. A new root saves its identity; an existing root uses its saved Host ID and supported settings. Each open receives a fresh incarnation. The name-only `HostSettings` is an embedding construction convenience, converted to the single complete `HostConfig` disk shape. Directory composition uses `Host::open_directory_configured(data_root, config_dir, prepare)` and the `minicore-host-resources` builder. It reads current directory values on every startup; `open_configured` remains the separate programmatic embedding entry. Config queries, immutable resource catalogs, and accepted reload publication belong to Host; raw keys and execution handles are never stored in the record.
+`Host::open_persistent(path, initial_settings, resources).await` acquires the exclusive data root before constructing executable owners. A new root saves its identity; an existing root uses its saved Host ID and supported settings. Each open receives a fresh incarnation. The name-only `HostSettings` is an embedding construction convenience, converted to the single complete `HostConfig` disk shape. Directory composition uses `Host::open_directory_configured(data_root, config_dir, prepare)` and the `runtime_resources` builder. It reads current directory values on every startup; `open_configured` remains the separate programmatic embedding entry. Config queries, immutable resource catalogs, and accepted reload publication belong to Host; raw keys and execution handles are never stored in the record.
 
 Storage discovers Session metadata once and groups IDs by recorded Agent
 ownership. Host constructs its direct Agents and hands each only its discovered
@@ -55,10 +44,9 @@ P/P, P/M and M/M are supported. M/P is rejected. Memory descendants of a persist
 ## Acceptance and completion
 
 - `create_agent_async` and `create_session_async` register owned work before disk I/O. Aborting the caller's wait or revoking its connection does not cancel that work. The returned receipt describes actual completed creation steps, partial failure, and initial-message delivery facts. An accepted initial message may still have an independently running Turn.
-- Every creation invocation has independent work state. `operation_id` is correlation data, not an idempotency or replay key. `creation_receipts` and `session_creation_receipts` return all matching invocations; the singular queries report ambiguity when a caller reuses an ID. Published object/message IDs are never borrowed from another invocation.
-- `update_agent_async`, `update_session_async` and `set_default_session_async` await confirmed metadata saves before publishing effective values, versions or defaults. Queryable `metadata_saving`/`metadata_fault` fields expose unfinished or failed work. Agent metadata changes are accepted in Active/Stopped, not while initialization or stop is still running.
-- `reconcile_agent_record` and `reconcile_session_record` explicitly continue the original failed metadata candidate. They check the actual record against the original baseline or exact candidate. A different file is not overwritten, and another candidate cannot replace the retained pending save. These narrow metadata helpers do not reconcile Runtime history saves. The public Session `resume` path also confirms its own retained original history and metadata saves, as described below.
-- `load_session` accepts owned loading work. `resume` validates required unloaded history even with an empty inbox and clears allowed pause reasons only after successful loading. A later explicit pause wins over an earlier pending resume. Inspect the Session snapshot/subscription for loading or save-confirmation completion and its real blocking fault. A retained original closure save may finish Closing, but Closed never reopens.
+- Every creation invocation has independent work state. `operation_id` is correlation data, not an idempotency or replay key; creation calls return their concrete `AgentCreateReceipt` / `SessionCreateReceipt` directly without a retained `Receipt` polling store. Published object/message IDs are never borrowed from another invocation.
+- `update_agent_async`, `update_session_async` and `set_default_session_async` write atomically to disk BEFORE mutating in-memory state; failed writes return `Err(Fault)` directly and keep prior in-memory state intact (no `PersistenceState` half-committed state machine or `metadata_saving`/`metadata_fault` replay). Agent metadata changes are accepted in Active/Stopped, not while initialization or stop is still running.
+- `load_session` accepts owned loading work. `resume` validates required unloaded history even with an empty inbox and clears allowed pause reasons or recoverable `block_reason` only after successful loading. A later explicit pause wins over an earlier pending resume. Inspect the Session snapshot/subscription for loading completion and its real blocking fault. Closed never reopens.
 - `close_session` fences reception and starts owned close work. The direct Agent confirms clearing its durable default before the Session saves and publishes `closed`. Failure leaves a visible `closing` state and the original save context. A memory default is represented as null on disk and is never recreated on restart.
 - `shutdown` returns the canonical immediate actual strategy/lifecycle receipt, then owns graceful draining or force cancellation, joins, saves and resource release. Explicit force can upgrade graceful; repeated requests report current facts without restarting work or retrying saves. Paused backlog remains observable while draining.
 - `stop_agent` fences new execution/creation and waits for its accepted work and children. Child state changes wake the parent's aggregate without cross-owner state access. `start_agent` resumes Stopped or is a no-op for Active; it cannot promote unfinished Creating/Stopping/retirement states.
@@ -66,27 +54,21 @@ P/P, P/M and M/M are supported. M/P is rejected. Memory descendants of a persist
 Creation uses `create_agent_async` and `create_session_async` for both storage modes and requires a live Tokio runtime. The synchronous configuration/default convenience entries remain available for memory ownership without a runtime. Persistent mutation uses the asynchronous entries; it never silently substitutes a memory backend. A completed creation or metadata waiter follows retirement of that temporary worker. A completed Turn snapshot or accepted stop/close/shutdown receipt is not a task-join promise. Host `stopped` requires the actual descendant and resource-release barriers.
 
 
-## Canonical controls and receipt queries
+## Canonical direct controls
 
-`agent_stop`, `session_pause/resume/load/unload/close/cancel` and `turn_cancel`
-accept the shared operation request types and return their canonical receipts.
-Each direct owner forms the facts under the same short lock that accepts the
-mutation. Later load, save, stop or close progress does not rewrite that receipt.
-Older convenience calls share these mutations rather than separate business paths.
-
-`receipt_get` reads original-kind creation/control facts from their current owners.
-An independent invocation may reuse an operation ID; it never replaces or replays
-another invocation. No retained match is `HOST_RECEIPT_NOT_FOUND` (1202), multiple
-matches are `HOST_RECEIPT_AMBIGUOUS` (1203), and `receipts` exposes the separate
-retained facts. Missing capability remains `HOST_METHOD_UNAVAILABLE` (1401).
-Reclamation removes the released owner's receipt data normally; an already-returned
-close receipt remains valid without keeping that memory Session alive.
+`agent_stop`, `session_pause/resume/load/unload/close/cancel`, `turn_cancel`,
+and `session_compact/cancel` accept the shared operation request types and
+return their concrete receipts directly (without `.kind` wrapper tags or a
+retained `Receipt` polling store). Each direct owner forms the facts under the
+same short lock that accepts the mutation. Later load, save, stop or close
+progress does not rewrite that receipt; ongoing work is observed through
+`SessionStateData.owned_work` (the single canonical owned-work summary) and
+observation events. Older convenience calls share these mutations rather than
+separate business paths.
 
 ## Save and reload boundaries
 
-Session history is written through real storage before tools run on a complete response, after each tool batch and at Turn ending. The Session binds each input with its identity once, retains the original unsaved range, and accepts authoritative complete or partial driver results directly. Primary execution faults and independent persistence faults remain distinct; a completed execution with a failed save is not reported as durably finalized, rerun or appended a second time.
-
-Explicit Session `resume` captures its own failed original history ranges and metadata candidate. It confirms those originals independently, never reruns a model/tool or reappends confirmed bytes, and cannot unblock queued execution while any captured required save still fails. A partial or changed original remains blocked rather than being repaired. Primary execution outcome remains unchanged.
+Session history is written through real storage before tools run on a complete response, after each tool batch and at Turn ending. The Session binds each input with its identity once and accepts authoritative complete or partial driver results directly. On write/sync failure, `JournalHistory` rolls back partial bytes via `set_len` and sets `block_reason` on the Session until explicit `session.resume`; primary execution outcomes are never rewritten and tools are never rerun.
 
 Public history records carry the original Session-local `position`, owner-captured
 UTC `recorded_at`, and applicable original `turn_id` / `response_index`. Input
@@ -125,9 +107,10 @@ checkpoints; current composed results and remaining acceptance work are recorded
 in `../../CHANGELOG.md`, not inferred from those older counts.
 
 Current owner modules implement configuration/reload, explicit owned deletion,
-canonical controls, delegation/result handoff, output/event reads and running
-interaction answers. `host-transport` provides the shared typed/stdio/WSS routes.
-These implementation boundaries do not claim actual TUI integration.
+canonical controls, delegation/result handoff, output/event reads, compact
+single-ledger event-push `usage.query` (`usage/index.json` schema v5, with in-place label anonymization on deletion/retirement), and running approval interaction answers.
+`crates/host` provides the shared typed/stdio/WSS routes. These implementation
+boundaries do not claim actual TUI integration.
 
 ## Session-owned compaction
 
@@ -161,21 +144,13 @@ validation is claimed.
 ## Source-owned observation
 
 `Host::events_subscribe` returns a local `EventSubscription` with its fixed
-`SubscribeResult` baseline and a `recv` stream. `host-transport` carries these
+`SubscribeResult` baseline and a `recv` stream. `crates/host` carries these
 same payloads through typed subscriptions and stdio/WSS push notifications.
 Registration is connection-bound and precedes per-owner baseline collection.
 Host/Agent/Session/Turn scopes continue covering later direct descendants.
 Dropping a handle or ending its connection never cancels Session work.
 
-Agent startup cards use typed `DelegationAssociation` facts, qualified by the
-original parent Session and ToolCall. `SessionStateData::delegation` exposes the
-child owner's accepted inputs and real shared Turn ranges. Optional completion
-comes only from the existing actual result handoff, never idle or a single
-finished Turn. Acceptance and handoff update the retained original ToolCall
-association without changing its result. Final notification messages carry the
-immutable settled facts, and native history rows expose the metadata actually
-saved with their startup result or later consumed notification. These views
-retain no child body, restore no execution and delay no memory reclamation.
+Agent startup cards use typed `DelegationAssociation` facts (`{ root, parent, origin, child, name, task_message_id, outcome }`), qualified by the original parent Session and ToolCall. `SessionStateData::delegation` exposes the child owner's delegation association, while `SessionStateData::owned_work` exposes the single canonical owned-work summary (`model`, `tools`, `preparing`, `compaction`, `tool_cleanup`, `scope_cleanup`, `result_handoff`). Optional `outcome` comes only from the actual result handoff when the child settles. Acceptance and handoff update the retained original ToolCall association without changing its result. Final notification messages carry the immutable settled facts, and native history rows expose the metadata actually saved with their startup result or later consumed notification. These views retain no child body, restore no execution and delay no memory reclamation.
 
 `turn_output_read` and `toolcall_output_read` use explicit UTF-8 `[start, end)`
 byte ranges. `end` is fixed for one catch-up operation; `max_bytes` chooses a
@@ -211,22 +186,21 @@ request, state and settlement projections reuse them. `Host::answer_interaction`
 routes through the original Session interaction owner and is exposed by the
 shared transport operation table.
 
-`Host::turn_result_snapshot` and `wait_turn_snapshot` also read actual saved
-terminal results after persistent reopen, without restoring old execution.
-Retained results include their original state/config/LoadId; saved-only results
-carry `saved_terminal` and stored content, not invented execution metadata.
-Current active/finalizing ownership takes precedence over disk reads. See
-`tests/task087_saved_result_restart.rs` and the validated branches in `src/query.rs`.
+`Host::turn_result_snapshot` also reads actual saved terminal results after
+persistent reopen, without restoring old execution. Retained results include
+their original state/config/LoadId; saved-only results carry `saved_terminal`
+and stored content, not invented execution metadata. Current active/finalizing
+ownership takes precedence over disk reads (see `src/query.rs`).
 
 Host directory selection (`workspace_roots/list/mkdir`) normally needs no
 Session. Opt-in file browsing can use a Session's committed workspace via its
 owner query for that list request only. Configured roots still publish with the
 Host snapshot. `mkdir` retains its owned worker, shutdown barrier and receipt.
-See the [directory API](../host-transport/README.md#directory-selection-and-file-references).
+See the [directory API](../host/README.md#directory-selection-and-file-references).
 
 ## Declared configuration ownership
 
-`host-config` owns pure Host values, path selection and JSON/Role loading. Host
+The `config` module owns pure Host values, path selection and JSON/Role loading. Host
 re-exports its values and owns resource preparation, stable identities, durable
 publication and reload receipts. Directory startup preserves saved identities
 and history while preparing this startup's source configuration, including
@@ -242,7 +216,9 @@ child scope; it does not edit declarations. Other owner controls and independent
 Session updates keep their semantics.
 
 `host.reload` owns directory parsing, full validation, Host publication and
-sequential direct Agent updates until the real work finishes. Individual Agent
-failure produces `partially_applied`, not a rollback or automatic retry. Its
-accepted worker remains part of shutdown ownership after a caller disconnects.
+sequential direct Agent updates, awaiting completion and returning terminal
+`HostReloadResult` (`applied`, `partially_applied`, `restart_required`, or
+`failed`) directly. Individual Agent failure produces `partially_applied`, not
+a rollback or automatic retry. Its accepted worker remains part of shutdown
+ownership after a caller disconnects.
 See [the configuration guide](../../docs/guide.md) for the public layout.

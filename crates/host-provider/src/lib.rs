@@ -18,7 +18,10 @@ mod stream;
 pub use config::{
     CustomHeaders, OpenAiChatConfig, OpenAiResponsesConfig, ProviderConfigError, SecretApiKey,
 };
-pub use outbound::{DEFAULT_CONNECT_TIMEOUT, OutboundConfig, OutboundTransport};
+pub use outbound::{
+    DEFAULT_CONNECT_TIMEOUT, OutboundConfig, OutboundTransport, load_rustls_root_store,
+    validate_proxy_url,
+};
 pub use responses::OpenAiResponsesModel;
 
 use std::{fmt, sync::Arc, time::Instant};

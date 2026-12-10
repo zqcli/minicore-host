@@ -1,0 +1,229 @@
+use crate::ValidationError;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use super::{
+    AgentConfig, AgentSource, ExecutionSettings, HarnessConfig, ModelRef, ReasoningPreference,
+    Role, SessionConfig, SessionDefaults, ToolBinding, WebSearchMode, WorkspaceRef,
+};
+
+impl AgentConfig {
+    /// Build a complete independent candidate. A failed candidate leaves the
+    /// original untouched; ownership/version/resource checks remain with owner.
+    pub fn apply_patch(&self, patch: &AgentConfigPatch) -> Result<Self, ValidationError> {
+        let source = patch.source.unwrap_or(self.source);
+        let harness = match &patch.harness {
+            NullablePatch::Unchanged => self.harness.clone(),
+            NullablePatch::Set(value) => Some(Box::new(value.clone())),
+            NullablePatch::Clear => None,
+        };
+        let candidate = Self {
+            source,
+            harness,
+            role: patch.role.clone().unwrap_or_else(|| self.role.clone()),
+            instructions: patch
+                .instructions
+                .clone()
+                .unwrap_or_else(|| self.instructions.clone()),
+            session_defaults: patch
+                .session_defaults
+                .clone()
+                .unwrap_or_else(|| self.session_defaults.clone()),
+        };
+        candidate.validate()?;
+        Ok(candidate)
+    }
+}
+
+impl SessionConfig {
+    pub fn from_agent(
+        agent: &AgentConfig,
+        overrides: &SessionOverrides,
+    ) -> Result<Self, ValidationError> {
+        agent.validate()?;
+        let defaults = &agent.session_defaults;
+        Self {
+            source: agent.source,
+            harness: agent.harness.clone(),
+            role: agent.role.clone(),
+            instructions: agent.instructions.clone(),
+            model: defaults.model.clone(),
+            reasoning: defaults.reasoning,
+            web_search: defaults.web_search,
+            tools: defaults.tools.clone(),
+            workspace: defaults.workspace.clone(),
+            execution: defaults.execution.clone(),
+        }
+        .apply_patch(&overrides.0)
+    }
+
+    pub fn apply_patch(&self, patch: &SessionConfigPatch) -> Result<Self, ValidationError> {
+        let mut candidate = self.clone();
+        if let Some(value) = &patch.role {
+            candidate.role = value.clone();
+        }
+        if let Some(value) = &patch.instructions {
+            candidate.instructions = value.clone();
+        }
+        if let Some(value) = &patch.model {
+            candidate.model = value.clone();
+        }
+        if let Some(value) = patch.reasoning {
+            candidate.reasoning = value;
+        }
+        if let Some(value) = patch.web_search {
+            candidate.web_search = Some(value);
+        }
+        if let Some(value) = &patch.tools {
+            candidate.tools = value.clone();
+        }
+        if let Some(value) = &patch.execution {
+            candidate.execution = value.clone();
+        }
+        match &patch.workspace {
+            NullablePatch::Unchanged => {}
+            NullablePatch::Set(value) => candidate.workspace = Some(value.clone()),
+            NullablePatch::Clear => candidate.workspace = None,
+        }
+        candidate.validate()?;
+        Ok(candidate)
+    }
+}
+
+/// Omission and explicit null differ. Only the workspace field is clearable.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum NullablePatch<T> {
+    #[default]
+    Unchanged,
+    Set(T),
+    Clear,
+}
+impl<T> NullablePatch<T> {
+    pub fn is_unchanged(&self) -> bool {
+        matches!(self, Self::Unchanged)
+    }
+}
+impl<T: Serialize> Serialize for NullablePatch<T> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Set(value) => value.serialize(s),
+            Self::Clear => s.serialize_none(),
+            Self::Unchanged => Err(serde::ser::Error::custom("unchanged patch must be omitted")),
+        }
+    }
+}
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for NullablePatch<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Option::<T>::deserialize(d).map(|value| value.map(Self::Set).unwrap_or(Self::Clear))
+    }
+}
+
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionConfigPatch {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub role: Option<Role>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub instructions: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub model: Option<ModelRef>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub reasoning: Option<ReasoningPreference>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub web_search: Option<WebSearchMode>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub tools: Option<Vec<ToolBinding>>,
+    #[serde(default, skip_serializing_if = "NullablePatch::is_unchanged")]
+    pub workspace: NullablePatch<WorkspaceRef>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub execution: Option<ExecutionSettings>,
+}
+impl SessionConfigPatch {
+    pub fn is_empty(&self) -> bool {
+        self.role.is_none()
+            && self.instructions.is_none()
+            && self.model.is_none()
+            && self.reasoning.is_none()
+            && self.web_search.is_none()
+            && self.tools.is_none()
+            && self.workspace.is_unchanged()
+            && self.execution.is_none()
+    }
+}
+
+/// Creation omission inherits the single selected Agent version; this remains
+/// a distinct type from updates, whose omissions retain existing Session data.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SessionOverrides(pub SessionConfigPatch);
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentConfigPatch {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub source: Option<AgentSource>,
+    #[serde(default, skip_serializing_if = "NullablePatch::is_unchanged")]
+    pub harness: NullablePatch<HarnessConfig>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub role: Option<Role>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub instructions: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub session_defaults: Option<SessionDefaults>,
+}
+impl AgentConfigPatch {
+    pub fn is_empty(&self) -> bool {
+        self.source.is_none()
+            && self.harness.is_unchanged()
+            && self.role.is_none()
+            && self.instructions.is_none()
+            && self.session_defaults.is_none()
+    }
+}

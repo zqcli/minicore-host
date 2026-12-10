@@ -1,10 +1,11 @@
 //! Agent start/stop and default-Session control requests with their receipts.
-use crate::{AgentId, OperationId, SessionId};
+use crate::{AgentId, AgentRef, OperationId, SessionId};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentStartRequest {
+    pub target: AgentRef,
     pub operation_id: OperationId,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -17,18 +18,12 @@ pub enum AgentStartLifecycle {
 pub struct AgentStartResult {
     pub lifecycle: AgentStartLifecycle,
 }
-control_receipt!(
-    AgentStartReceipt,
-    AgentStartKind,
-    AgentStart,
-    "agent.start",
-    AgentStartResult,
-    agent_id: AgentId
-);
+crate::control_receipt!(AgentStartReceipt, AgentStartResult, agent_id: AgentId);
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentStopRequest {
+    pub target: AgentRef,
     pub operation_id: OperationId,
 }
 
@@ -43,11 +38,12 @@ pub enum AgentStopLifecycle {
 pub struct AgentStopResult {
     pub lifecycle: AgentStopLifecycle,
 }
-crate::control_receipt!(AgentStopReceipt, AgentStopKind, AgentStop, "agent.stop", AgentStopResult, agent_id: AgentId);
+crate::control_receipt!(AgentStopReceipt, AgentStopResult, agent_id: AgentId);
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentSetDefaultSessionRequest {
+    pub target: AgentRef,
     pub operation_id: OperationId,
     /// Explicit null clears the default. Omission cannot select another target.
     #[serde(deserialize_with = "crate::nullable")]
@@ -56,23 +52,14 @@ pub struct AgentSetDefaultSessionRequest {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AgentSetDefaultSessionResult {
-    Saving {
-        #[serde(deserialize_with = "crate::nullable")]
-        default_session_id: Option<SessionId>,
-        #[serde(deserialize_with = "crate::nullable")]
-        requested_session_id: Option<SessionId>,
-    },
     Committed {
         #[serde(deserialize_with = "crate::nullable")]
         default_session_id: Option<SessionId>,
     },
 }
 
-control_receipt!(
+crate::control_receipt!(
     AgentSetDefaultSessionReceipt,
-    AgentSetDefaultSessionKind,
-    AgentSetDefaultSession,
-    "agent.set_default_session",
     AgentSetDefaultSessionResult,
     agent_id: AgentId
 );

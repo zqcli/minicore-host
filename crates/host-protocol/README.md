@@ -21,8 +21,18 @@ keep their requests, facts, and receipts together:
   input queues and explicit input removal.
 - [`compaction.rs`](src/compaction.rs) contains manual compaction and cancellation
   requests alongside their progress, result, and receipt types.
+- [`descriptions.rs`](src/descriptions.rs) contains sanitized, secret-free
+  `HostConfigDescription`, `ProviderDescription`, `ModelDescription`,
+  `NetworkDescription`, `LogDescription`, and `RemoteDescription` DTOs.
+- [`usage.rs`](src/usage.rs) contains `UsageQueryRequest`/`UsageQueryResult` and
+  `UsageQuotaRequest`/`UsageQuotaResult` DTOs.
+- [`reload.rs`](src/reload.rs) contains `HostReloadRequest` and terminal
+  `HostReloadResult` (`applied`, `partially_applied`, `restart_required`,
+  `failed`).
+- [`receipt.rs`](src/receipt.rs) contains creation receipt contracts; concrete
+  control receipts omit redundant `.kind` wrapper tags via `control_receipt!`.
 - [`resources.rs`](src/resources.rs) contains `ToolListRequest` and
-  `ToolListTarget`. The transport crate reexports these same types.
+  `ToolListTarget`. The `minicore-host` crate reexports these same types.
 - [`catalog.rs`](src/catalog.rs) remains the sole method-name catalog. Transport
   operation definitions refer to its `Method` variants.
 
@@ -54,15 +64,16 @@ root exports, validation, or the direct owners of business state.
   contain pending/running; `validate_call_return()` rejects them in ordinary
   creation-call returns.
 - Fault type/code pairs and explicit classification are registered centrally in
-  `src/fault.rs` and cataloged in [docs/error-codes.md](../../docs/error-codes.md)
-  (kept in sync by `tests/unknown_faults.rs`). Details are typed and limited to
+  `src/fault.rs` (75 registered `FaultKind` leaves) and cataloged in
+  [docs/error-codes.md](../../docs/error-codes.md)
+  (kept in sync by `tests/suite/unknown_faults.rs`). Details are typed and limited to
   relevant branches. Retry hints are not retry permission. `CallError` preserves
   client-side timeout/connection/protocol provenance rather than manufacturing
   server facts.
 - `UpstreamDetails` preserves safe provider type/code, HTTP status and request ID
   on registered model, interrupted-stream and compaction failure branches.
-  The safe readable reason stays in `Fault.message`, including concise source
-  context for text-only clients; saved terminal history keeps that same reason.
+  The safe readable reason stays in `Fault.message` without duplicating
+  structured metadata text lines; saved terminal history keeps that same reason.
   Source metadata is not a retry authorization or a new error-storage service.
 
 ## Configuration
@@ -81,8 +92,10 @@ creation overrides and update patches; omission retains/selects the owner value,
 empty text clears it and null is rejected. Directory loading resolves the Role
 reference before owners receive native configurations. Agent declaration keys
 are optional owner `configuration_source` metadata, never configuration fields.
-`HostReloadRequest` contains only `operation_id` and `expected_revision`; its
-result preserves per-Agent facts and an explicit `partially_applied` state.
+`HostReloadRequest` contains only `operation_id` and `expected_revision`;
+`host.reload` awaits completion and returns terminal `HostReloadResult` directly
+(`applied`, `partially_applied`, `restart_required`, or `failed`), preserving
+per-Agent facts without a retained `Receipt` polling store.
 
 The `default` model in `Default` implementations is an unresolved selection
 reference, not evidence of a configured provider. `ConfigResources` validates
@@ -113,7 +126,7 @@ Owners construct registered Fault leaves. Deserialization also preserves newer
 unrecognized peer leaves and opaque details; `kind()` then returns `None`.
 Registered type/code/details combinations remain strictly validated.
 
-`PUBLIC_METHODS` and `METHOD_CATALOG` are the exact 55 resource methods in SPEC §8.
+`PUBLIC_METHODS` and `METHOD_CATALOG` are the exact 56 resource methods in SPEC §8.
 Host state events are not a new `host.state` method. The catalog describes canonical
 names, interaction forms and access requirements; the transport router reports
 its supported methods. `events.unsubscribe` requires ownership of the observation
@@ -153,4 +166,4 @@ schema 3 retain these facts; old envelope versions are rejected without migratio
 are Host-level directory selection contracts. `DirectoryListRequest` can opt in
 to files and reference a Session workspace for that read. `workspace.mkdir` uses
 the existing control receipt envelope and Host Fault registry. See the
-[directory API](../host-transport/README.md#directory-selection-and-file-references).
+[directory API](../host/README.md#directory-selection-and-file-references).

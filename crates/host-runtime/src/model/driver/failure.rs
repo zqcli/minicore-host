@@ -3,9 +3,8 @@ use std::time::Duration;
 use tokio::time::Instant as TokioInstant;
 use tokio_util::sync::CancellationToken;
 
-use crate::error::{DiagnosticCategory, DiagnosticCode, DiagnosticSummary};
+use crate::error::DiagnosticSummary;
 use crate::time::DeadlineSource;
-use crate::value::Text;
 
 use super::super::{DeliveryState, ModelError, ModelErrorKind, ModelPartial, RetryHint, Usage};
 use super::MAX_MODEL_RETRY_DELAY;
@@ -163,28 +162,20 @@ pub(super) fn normalize_after_event(error: ModelError, observed_event: bool) -> 
 }
 
 pub(super) fn generated_error(kind: ModelErrorKind, delivery: DeliveryState) -> ModelError {
-    let (code, msg) = match kind {
-        ModelErrorKind::Cancelled => (DiagnosticCode::RuntimeTerminated, "model request cancelled"),
-        ModelErrorKind::Timeout => (DiagnosticCode::ModelTimeout, "model request timed out"),
-        ModelErrorKind::Panicked => (DiagnosticCode::Internal, "model driver panicked"),
-        ModelErrorKind::InvalidRequest => (
-            DiagnosticCode::InvalidConfiguration,
-            "invalid model request",
-        ),
+    let msg = match kind {
+        ModelErrorKind::Cancelled => "model request cancelled",
+        ModelErrorKind::Timeout => "model request timed out",
+        ModelErrorKind::Panicked => "model driver panicked",
+        ModelErrorKind::InvalidRequest => "invalid model request",
         ModelErrorKind::InvalidProviderResponse
         | ModelErrorKind::UnexpectedToolCall
-        | ModelErrorKind::IncompleteResponse => (
-            DiagnosticCode::ModelMalformedResponse,
-            "invalid model provider response",
-        ),
-        ModelErrorKind::ProviderUnavailable | ModelErrorKind::Unavailable => (
-            DiagnosticCode::ModelUnavailable,
-            "model provider unavailable",
-        ),
-        _ => (DiagnosticCode::Internal, "model operation failed"),
+        | ModelErrorKind::IncompleteResponse => "invalid model provider response",
+        ModelErrorKind::ProviderUnavailable | ModelErrorKind::Unavailable => {
+            "model provider unavailable"
+        }
+        _ => "model operation failed",
     };
-    let diagnostic = DiagnosticSummary::new(code, DiagnosticCategory::Model, Text::new(msg), false)
-        .expect("valid diagnostic text");
+    let diagnostic = DiagnosticSummary::static_text(msg, false);
     match delivery {
         DeliveryState::NotStarted => {
             ModelError::permanent(kind, DeliveryState::NotStarted, diagnostic)

@@ -22,10 +22,17 @@ impl Model for CapturedModel {
 async fn complete(fixture: &Fixture, text: &str, count: usize) -> TurnId {
     send(fixture, text);
     until(fixture, |state| {
-        state.completed.len() == count && state.active.is_none()
+        state.runner.completed.len() == count && state.runner.active.is_none()
     })
     .await;
-    fixture.session.state.lock().unwrap().completion_order[count - 1].clone()
+    fixture
+        .session
+        .state
+        .lock()
+        .unwrap()
+        .runner
+        .completion_order[count - 1]
+        .clone()
 }
 #[tokio::test]
 async fn branch_selection_changes_actual_requests_without_replaying_work() {
@@ -186,12 +193,12 @@ async fn branch_selection_changes_actual_requests_without_replaying_work() {
     assert_eq!(
         fixture
             .session
-            .usage_history_delta(0)
+            .usage_cold_records()
             .await
             .unwrap()
             .unwrap()
-            .total_len,
-        10
+            .len(),
+        9
     );
     let branch = fixture
         .session
@@ -218,16 +225,30 @@ async fn branch_selection_changes_actual_requests_without_replaying_work() {
         .control(
             &caller,
             SessionControlRequest {
+                target: SessionRef {
+                    agent_id: fixture.session.agent_id.clone(),
+                    session_id: fixture.session.id.clone(),
+                },
                 operation_id: OperationId::new().unwrap(),
             },
-            SessionControlKind::Load,
+            SessionControlAction::Load,
         )
         .unwrap();
     until(&fixture, |state| {
-        state.residency == Residency::Loaded && !state.preparing
+        state.lifecycle.residency == Residency::Loaded && !state.runner.preparing
     })
     .await;
-    assert_eq!(fixture.session.state.lock().unwrap().history.len(), 4);
+    assert_eq!(
+        fixture
+            .session
+            .state
+            .lock()
+            .unwrap()
+            .transcript
+            .runtime_items
+            .len(),
+        4
+    );
     let retained = fixture
         .session
         .turn_result_snapshot(&caller, &third)
@@ -290,11 +311,12 @@ async fn queued_input_blocks_tree_selection_and_root_export_is_empty() {
 }
 
 #[tokio::test]
-async fn failed_tree_selection_save_reconciles_without_second_append_or_model() {
+async fn failed_tree_selection_save_blocks_and_resume_reloads_disk_state() {
     for failure in [
         crate::backend::TestAppendFault::NoWrite,
         crate::backend::TestAppendFault::FullWrite,
     ] {
+        let (expected_records, expect_selected) = (3, true);
         let inner = model(vec![final_events("A")]);
         let stored = Arc::new(Mutex::new(None));
         let fixture = setup(
@@ -307,7 +329,7 @@ async fn failed_tree_selection_save_reconciles_without_second_append_or_model() 
                 backend
             },
         );
-        complete(&fixture, "A", 1).await;
+        let first = complete(&fixture, "A", 1).await;
         stored
             .lock()
             .unwrap()
@@ -327,24 +349,37 @@ async fn failed_tree_selection_save_reconciles_without_second_append_or_model() 
             .await
             .unwrap_err();
         assert_eq!(error.kind(), Some(FaultKind::SessionHistoryWriteFailed));
-        assert!(fixture.session.state.lock().unwrap().history_work.is_some());
-        fixture.session.resume(&caller).unwrap();
-        until(&fixture, |state| {
-            state.history_work.is_none() && !state.preparing
-        })
-        .await;
-        assert_eq!(records(&fixture).len(), 4);
-        assert_eq!(inner.calls.load(Ordering::SeqCst), 1);
-        assert!(fixture.session.state.lock().unwrap().history.is_empty());
-        assert!(
+        assert_eq!(
             fixture
                 .session
-                .tree(&caller, SessionTreeRequest::default())
-                .await
+                .state
+                .lock()
                 .unwrap()
-                .selected
-                .is_none()
+                .lifecycle
+                .block_reason
+                .as_ref()
+                .unwrap()
+                .kind(),
+            Some(FaultKind::SessionHistoryWriteFailed)
         );
+        fixture.session.resume(&caller).unwrap();
+        until(&fixture, |state| {
+            state.lifecycle.block_reason.is_none() && !state.runner.preparing
+        })
+        .await;
+        assert_eq!(records(&fixture).len(), expected_records);
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 1);
+        let selected = fixture
+            .session
+            .tree(&caller, SessionTreeRequest::default())
+            .await
+            .unwrap()
+            .selected;
+        if expect_selected {
+            assert_eq!(selected, Some(first));
+        } else {
+            assert!(selected.is_none());
+        }
     }
 }
 
@@ -366,7 +401,7 @@ async fn cold_tree_pages_rebuild_once_and_resident_append_checkpoints_only_the_t
     let ids = (0..300).map(|_| TurnId::new().unwrap()).collect::<Vec<_>>();
     let mut journal = fixture.store.open_journal().unwrap();
     journal
-        .accept(
+        .append_entries(
             ids.iter()
                 .map(|id| HistoryEntry::TurnFinished {
                     turn_id: id.clone(),
@@ -380,7 +415,6 @@ async fn cold_tree_pages_rebuild_once_and_resident_append_checkpoints_only_the_t
                 .collect(),
         )
         .unwrap();
-    journal.persist_pending().unwrap();
     drop(journal);
     let caller = fixture.connection.caller();
     let request = SessionTreeRequest {
@@ -405,17 +439,17 @@ async fn cold_tree_pages_rebuild_once_and_resident_append_checkpoints_only_the_t
             .state
             .lock()
             .unwrap()
-            .readable_history
+            .transcript
+            .records
             .is_none()
     );
     // Editing native history outside the resident owner invalidates its stamp.
     let mut journal = fixture.store.open_journal().unwrap();
     journal
-        .accept(vec![HistoryEntry::TreeSelected {
+        .append_entries(vec![HistoryEntry::TreeSelected {
             turn_id: Some(ids[10].clone()),
         }])
         .unwrap();
-    journal.persist_pending().unwrap();
     drop(journal);
     let old_anchor = fixture.session.tree(&caller, request).await.unwrap();
     assert_eq!(old_anchor.start_offset, 0);
@@ -450,9 +484,13 @@ async fn cold_tree_pages_rebuild_once_and_resident_append_checkpoints_only_the_t
         .control(
             &caller,
             SessionControlRequest {
+                target: SessionRef {
+                    agent_id: fixture.session.agent_id.clone(),
+                    session_id: fixture.session.id.clone(),
+                },
                 operation_id: OperationId::new().unwrap(),
             },
-            SessionControlKind::Unload,
+            SessionControlAction::Unload,
         )
         .unwrap();
     backend.release().await.unwrap();
@@ -486,7 +524,7 @@ async fn derived_checkpoint_cannot_bless_an_external_native_edit() {
     assert!(fixture.store.read_tree_page(None, 50).unwrap().is_some());
     // Mutate through the fixture's already owned handle: Windows correctly
     // denies a second writer opening the journal, even in a corruption test.
-    let mut bytes = minicore_host_storage::testing::read_history_bytes(
+    let mut bytes = crate::storage::testing::read_history_bytes(
         fixture.store.canonical_path().join("history.jsonl"),
     )
     .unwrap();

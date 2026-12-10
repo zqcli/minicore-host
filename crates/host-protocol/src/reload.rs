@@ -1,7 +1,6 @@
-//! Canonical Host reload requests and direct-owner progress snapshots.
+//! Canonical Host reload requests and terminal reload results.
 use crate::{
-    AgentCreateReceipt, AgentId, ConfigRevision, Fault, HostId, HostIncarnation, OperationId,
-    ValidationError, invalid,
+    AgentCreateReceipt, AgentId, ConfigRevision, Fault, OperationId, ValidationError, invalid,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -83,12 +82,6 @@ impl AgentConfigurationResult {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum HostReloadKind {
-    #[serde(rename = "host.reload")]
-    HostReload,
-}
-
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RestartField {
@@ -96,19 +89,14 @@ pub enum RestartField {
     Logging,
 }
 
-/// Each value is a snapshot of facts owned by the actual configuration work.
-/// The revision identifies the effective Host configuration at this phase.
-/// Applying may already include Host publication while Agent work continues;
-/// each terminal Agent entry reports its own actual saved result.
+/// Terminal result returned directly by `host.reload` after reload completes.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(
+    tag = "status",
+    rename_all = "snake_case",
+    try_from = "HostReloadResultWire"
+)]
 pub enum HostReloadResult {
-    Preparing {
-        config_revision: ConfigRevision,
-    },
-    Applying {
-        config_revision: ConfigRevision,
-    },
     Applied {
         config_revision: ConfigRevision,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -118,19 +106,11 @@ pub enum HostReloadResult {
         config_revision: ConfigRevision,
         agents: Vec<AgentConfigurationResult>,
         /// The first Session model reconciliation failure after Host publication.
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::present"
-        )]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         session_error: Option<Fault>,
     },
     RestartRequired {
         config_revision: ConfigRevision,
-        #[serde(
-            serialize_with = "serialize_restart_fields",
-            deserialize_with = "deserialize_restart_fields"
-        )]
         fields: Vec<RestartField>,
     },
     Failed {
@@ -138,6 +118,72 @@ pub enum HostReloadResult {
         error: Fault,
     },
 }
+
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+enum HostReloadResultWire {
+    Applied {
+        config_revision: ConfigRevision,
+        #[serde(default)]
+        agents: Vec<AgentConfigurationResult>,
+    },
+    PartiallyApplied {
+        config_revision: ConfigRevision,
+        agents: Vec<AgentConfigurationResult>,
+        #[serde(default, deserialize_with = "crate::present")]
+        session_error: Option<Fault>,
+    },
+    RestartRequired {
+        config_revision: ConfigRevision,
+        fields: Vec<RestartField>,
+    },
+    Failed {
+        config_revision: ConfigRevision,
+        error: Fault,
+    },
+}
+
+impl TryFrom<HostReloadResultWire> for HostReloadResult {
+    type Error = ValidationError;
+
+    fn try_from(wire: HostReloadResultWire) -> Result<Self, Self::Error> {
+        let value = match wire {
+            HostReloadResultWire::Applied {
+                config_revision,
+                agents,
+            } => Self::Applied {
+                config_revision,
+                agents,
+            },
+            HostReloadResultWire::PartiallyApplied {
+                config_revision,
+                agents,
+                session_error,
+            } => Self::PartiallyApplied {
+                config_revision,
+                agents,
+                session_error,
+            },
+            HostReloadResultWire::RestartRequired {
+                config_revision,
+                fields,
+            } => Self::RestartRequired {
+                config_revision,
+                fields,
+            },
+            HostReloadResultWire::Failed {
+                config_revision,
+                error,
+            } => Self::Failed {
+                config_revision,
+                error,
+            },
+        };
+        value.validate()?;
+        Ok(value)
+    }
+}
+
 impl HostReloadResult {
     pub fn validate(&self) -> Result<(), ValidationError> {
         match self {
@@ -169,7 +215,6 @@ impl HostReloadResult {
             }
             Self::RestartRequired { fields, .. } => validate_restart_fields(fields),
             Self::Failed { error, .. } => error.validate(),
-            _ => Ok(()),
         }
     }
 }
@@ -181,32 +226,5 @@ fn validate_restart_fields(fields: &[RestartField]) -> Result<(), ValidationErro
         ))
     } else {
         Ok(())
-    }
-}
-fn serialize_restart_fields<S: serde::Serializer>(
-    fields: &[RestartField],
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    validate_restart_fields(fields).map_err(serde::ser::Error::custom)?;
-    fields.serialize(serializer)
-}
-fn deserialize_restart_fields<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Vec<RestartField>, D::Error> {
-    let fields = Vec::deserialize(deserializer)?;
-    validate_restart_fields(&fields).map_err(serde::de::Error::custom)?;
-    Ok(fields)
-}
-
-crate::validated_dto!(HostReloadReceipt, HostReloadReceiptWire, "HostReloadReceiptWire" {
-    kind: HostReloadKind,
-    host_id: HostId,
-    host_incarnation: HostIncarnation,
-    operation_id: OperationId,
-    result: HostReloadResult,
-});
-impl HostReloadReceipt {
-    pub fn validate(&self) -> Result<(), ValidationError> {
-        self.result.validate()
     }
 }

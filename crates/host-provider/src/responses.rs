@@ -13,11 +13,15 @@ use crate::{
     OpenAiChatModel, OpenAiResponsesConfig, ProviderConfigError, SecretApiKey, diagnostics, error,
 };
 
+mod accumulator;
+mod events;
+mod finalize;
 mod replay;
 mod request;
 mod stream;
 mod websocket;
 mod wire;
+mod ws_transport;
 
 /// Immutable, shareable OpenAI Responses client using complete stateless input.
 pub struct OpenAiResponsesModel {

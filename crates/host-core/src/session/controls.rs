@@ -1,48 +1,53 @@
+//! Session input removal, turn/session cancellation, and pause/resume controls.
 use super::*;
+use crate::diagnostics::{self as diagnostic};
+use crate::session::input::mark_message;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CancelStatus {
+    Claimed,
+    AlreadyEnding,
+    NotActive,
+}
+pub(crate) struct CancelResult {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) status: CancelStatus,
+    #[allow(dead_code)]
+    pub(crate) cleared: Vec<MessageId>,
+}
+pub(crate) enum SessionCancelReceiptKind {
+    Session(SessionCancelReceipt),
+    Turn(TurnCancelReceipt),
+}
 
 impl SessionController {
-    pub(crate) fn remove(
-        &self,
-        caller: &CallerContext,
-        message_id: &MessageId,
-    ) -> Result<(), Fault> {
-        let operation_id = OperationId::new()
-            .map_err(|error| Fault::new(FaultKind::SessionInternalUnexpected, error.to_string()))?;
-        self.remove_control(
-            caller,
-            InputRemoveRequest {
-                operation_id,
-                message_id: message_id.clone(),
-                expected_controller_revision: None,
-            },
-        )
-        .map(|_| ())
-    }
     pub(crate) fn remove_control(
         &self,
         caller: &CallerContext,
         request: InputRemoveRequest,
     ) -> Result<InputRemoveReceipt, Fault> {
         let message_id = &request.message_id;
-        let result = self.access.accept(caller, || {
-            let mut state = self.state.lock().expect("Session mutex poisoned");
+        let receipt = self.access.accept(caller, || {
+            let mut state = self.lock();
             Self::available(&state)?;
             let position = state
-                .user_inputs
+                .inbox
+                .user
                 .find(message_id)
-                .map(|(queue, index)| (InputChannel::User, queue, index))
+                .map(|(q, i)| (InputChannel::User, q, i))
                 .or_else(|| {
                     state
-                        .agent_inputs
+                        .inbox
+                        .agent
                         .find(message_id)
-                        .map(|(queue, index)| (InputChannel::Agent, queue, index))
+                        .map(|(q, i)| (InputChannel::Agent, q, i))
                 });
             let Some((channel, queue, index)) = position else {
-                let bound = state.messages.iter().any(|input| {
+                let bound = state.inbox.messages.iter().any(|input| {
                     &input.input.message_id == message_id
                         && matches!(input.binding, MessageBinding::Bound { .. })
                 });
-                return Err(Fault::new(
+                return Err(err(
                     if bound {
                         FaultKind::SessionInputAlreadyBound
                     } else {
@@ -55,19 +60,19 @@ impl SessionController {
                 .expected_controller_revision
                 .is_some_and(|expected| expected != state.controller_revision)
             {
-                return Err(Fault::new(
+                return Err(err(
                     FaultKind::SessionInputInvalid,
                     "input removal Controller revision changed",
                 ));
             }
             let removed = state
+                .inbox
                 .lanes_mut(channel)
                 .remove_at(queue, index)
                 .expect("located input");
             mark_message(&mut state, &removed, MessageBinding::Removed);
             self.publish(&mut state);
-            let receipt = InputRemoveReceipt {
-                kind: InputRemoveKind::InputRemove,
+            Ok(InputRemoveReceipt {
                 host_id: self.host_id.clone(),
                 host_incarnation: self.incarnation.clone(),
                 operation_id: request.operation_id,
@@ -80,29 +85,27 @@ impl SessionController {
                     order: removed.order,
                     controller_revision: state.controller_revision,
                 },
-            };
-            Self::retain_control(&mut state, Receipt::InputRemove(receipt.clone()));
-            Ok(receipt)
-        });
-        if result.is_ok() {
-            self.handoff_delegation_owned();
-        }
-        result
+            })
+        })?;
+        self.handoff_delegation_owned();
+        Ok(receipt)
     }
 
-    /// The same projection supplies state snapshots and receipts. The caller
-    /// holds this Session's state lock, so these are formation-time facts.
     pub(super) fn control_facts(state: &SessionState) -> SessionControlFacts {
-        let pause_reasons = [
-            state.paused.then_some(PauseReason::Explicit),
-            state.parent_paused.then_some(PauseReason::ParentPaused),
+        let pause_reasons: Vec<_> = [
+            state.lifecycle.paused.then_some(PauseReason::Explicit),
             state
+                .lifecycle
+                .parent_paused
+                .then_some(PauseReason::ParentPaused),
+            state
+                .lifecycle
                 .unloaded_with_input
                 .then_some(PauseReason::UnloadedWithInput),
         ]
         .into_iter()
         .flatten()
-        .collect::<Vec<_>>();
+        .collect();
         SessionControlFacts {
             scheduling: if pause_reasons.is_empty() {
                 Scheduling::Auto
@@ -110,90 +113,83 @@ impl SessionController {
                 Scheduling::Paused
             },
             pause_reasons,
-            block_reason: state.block_reason.as_ref().map(|fault| BlockReason {
-                message: fault.message().to_owned(),
-                resolution: match fault.kind() {
-                    Some(FaultKind::SessionHistoryWriteFailed) => {
-                        "Explicitly resume to confirm the original save before continuing"
+            block_reason: state
+                .lifecycle
+                .block_reason
+                .as_ref()
+                .map(|fault| BlockReason {
+                    message: fault.message().to_owned(),
+                    resolution: match fault.kind() {
+                        Some(FaultKind::SessionHistoryWriteFailed) => {
+                            "Restore storage and explicitly resume to reload validated history"
+                        }
+                        Some(FaultKind::SessionHistoryLoadFailed) => {
+                            "Restore valid history, then explicitly load or resume to validate it"
+                        }
+                        Some(FaultKind::SessionResourceMissing) => {
+                            "Correct the Session resource configuration before resuming"
+                        }
+                        _ => "Resolve the reported dependency or execution fault before resuming",
                     }
-                    Some(FaultKind::SessionHistoryLoadFailed) => {
-                        "Restore valid history, then explicitly load or resume to validate it"
-                    }
-                    Some(FaultKind::SessionResourceMissing) => {
-                        "Correct the Session resource configuration before resuming"
-                    }
-                    _ => "Resolve the reported dependency or execution fault before resuming",
-                }
-                .into(),
-                fault: Some(fault.clone()),
-            }),
-            residency: state.residency,
-            load_id: state.load_id.clone(),
+                    .into(),
+                    fault: Some(fault.clone()),
+                }),
+            residency: state.lifecycle.residency,
+            load_id: state.lifecycle.load_id.clone(),
             controller_revision: state.controller_revision,
         }
     }
+
     pub(super) fn session_status(
         state: &SessionState,
         control: &SessionControlFacts,
     ) -> SessionStatus {
         SessionStatus::derive(
-            state.lifecycle,
+            state.lifecycle.lifecycle,
             control.block_reason.is_some(),
             state
+                .runner
                 .active
                 .as_ref()
-                .is_some_and(|active| active.pending_interaction.is_some()),
+                .is_some_and(|a| a.pending_interaction.is_some()),
             control.scheduling,
             state
-                .compaction
+                .compactor
+                .active
                 .as_ref()
-                .is_some_and(|work| !work.activity.state.finished()),
-            state.active.is_some() || state.preparing,
+                .is_some_and(|w| !w.activity.state.finished()),
+            state.runner.active.is_some() || state.runner.preparing,
         )
     }
-    pub(super) fn retain_control(state: &mut SessionState, receipt: Receipt) {
-        state
-            .controls
-            .entry(receipt.operation_id().clone())
-            .or_default()
-            .push(receipt);
-    }
-    pub(crate) fn control_receipts_owned(&self, operation: &OperationId) -> Vec<Receipt> {
-        let state = self.state.lock().expect("Session mutex poisoned");
-        if state.reclaimed {
-            return Vec::new();
-        }
-        state.controls.get(operation).cloned().unwrap_or_default()
-    }
+
     pub(crate) fn cancel(
         &self,
         caller: &CallerContext,
         target: Option<&TurnId>,
         keep_inbox: bool,
         operation: Option<OperationId>,
-    ) -> Result<(CancelResult, Option<Receipt>), Fault> {
+    ) -> Result<(CancelResult, Option<SessionCancelReceiptKind>), Fault> {
         let (result, receipt, handle, record) = self.access.accept(caller, || {
-            let mut state = self.state.lock().expect("Session mutex poisoned");
+            let mut state = self.lock();
             Self::available(&state)?;
             if let Some(id) = target
                 && state
+                    .runner
                     .active
                     .as_ref()
-                    .is_none_or(|active| &active.info.id != id)
-                && !state.completed.contains_key(id)
+                    .is_none_or(|a| &a.info.id != id)
+                && !state.runner.completed.contains_key(id)
             {
-                return Err(Fault::new(
+                return Err(err(
                     FaultKind::SessionTurnNotFound,
                     "Turn is not held by this Session",
                 ));
             }
             let mut handle = None;
-            let status = match state.active.as_mut() {
+            let status = match state.runner.active.as_mut() {
                 Some(active) if target.is_none_or(|id| id == &active.info.id) => {
-                    if matches!(active.info.state, TurnState::Starting | TurnState::Running) {
-                        active._activation.expire();
-                        active.info.state = TurnState::Cancelling;
-                        handle = Some(active.cancellation.clone());
+                    handle = active.claim_cancel();
+                    if handle.is_some() {
                         CancelStatus::Claimed
                     } else {
                         CancelStatus::AlreadyEnding
@@ -215,14 +211,15 @@ impl SessionController {
             self.publish(&mut state);
             let turn = match target {
                 Some(id) => state
+                    .runner
                     .active
                     .as_ref()
-                    .filter(|active| &active.info.id == id)
-                    .map(|active| &active.info)
-                    .or_else(|| state.completed.get(id).map(|result| &result.info)),
-                None => state.active.as_ref().map(|active| &active.info),
-            };
-            let turn = turn.map(|turn| (turn.id.clone(), turn.state));
+                    .filter(|a| &a.info.id == id)
+                    .map(|a| &a.info)
+                    .or_else(|| state.runner.completed.get(id).map(|r| &r.info)),
+                None => state.runner.active.as_ref().map(|a| &a.info),
+            }
+            .map(|t| (t.id.clone(), t.state));
             let record = self.cancel_claim_record(
                 &state,
                 status == CancelStatus::Claimed,
@@ -231,9 +228,8 @@ impl SessionController {
                 true,
             );
             let receipt = operation.map(|operation_id| {
-                let receipt = if let Some(id) = target {
-                    Receipt::TurnCancel(TurnCancelReceipt {
-                        kind: TurnCancelKind::TurnCancel,
+                if let Some(id) = target {
+                    SessionCancelReceiptKind::Turn(TurnCancelReceipt {
                         host_id: self.host_id.clone(),
                         host_incarnation: self.incarnation.clone(),
                         operation_id,
@@ -247,23 +243,20 @@ impl SessionController {
                         },
                     })
                 } else {
-                    Receipt::SessionCancel(SessionCancelReceipt {
-                        kind: SessionCancelKind::SessionCancel,
+                    SessionCancelReceiptKind::Session(SessionCancelReceipt {
                         host_id: self.host_id.clone(),
                         host_incarnation: self.incarnation.clone(),
                         operation_id,
                         agent_id: self.agent_id.clone(),
                         session_id: self.id.clone(),
-                        turn_id: turn.as_ref().map(|turn| turn.0.clone()),
+                        turn_id: turn.as_ref().map(|t| t.0.clone()),
                         result: SessionCancelResult {
                             cancel_claimed: status == CancelStatus::Claimed,
-                            turn_state: turn.as_ref().map(|turn| turn.1),
+                            turn_state: turn.as_ref().map(|t| t.1),
                             controller_revision: state.controller_revision,
                         },
                     })
-                };
-                Self::retain_control(&mut state, receipt.clone());
-                receipt
+                }
             });
             Ok((CancelResult { status, cleared }, receipt, handle, record))
         })?;
@@ -274,44 +267,31 @@ impl SessionController {
         self.handoff_delegation_owned();
         Ok((result, receipt))
     }
-}
 
-impl SessionController {
     pub(crate) fn set_agent_enabled(
         self: &Arc<Self>,
         enabled: bool,
         operation: Option<&OperationId>,
     ) {
         let (handle, record) = {
-            let mut state = self.state.lock().expect("Session mutex poisoned");
-            if state.releasing || state.released || state.reclaimed {
+            let mut state = self.lock();
+            if state.lifecycle.releasing || state.lifecycle.released || state.lifecycle.reclaimed {
                 return;
             }
-            let newly_claimed = !enabled && Self::cancellable(&state);
-            if !enabled {
-                Self::cancel_compaction_locked(&mut state);
-            }
             let handle = if !enabled {
-                state.active.as_mut().and_then(|active| {
-                    if matches!(active.info.state, TurnState::Starting | TurnState::Running) {
-                        active._activation.expire();
-                        active.info.state = TurnState::Cancelling;
-                        Some(active.cancellation.clone())
-                    } else {
-                        None
-                    }
-                })
+                Self::cancel_compaction_locked(&mut state);
+                state
+                    .runner
+                    .active
+                    .as_mut()
+                    .and_then(runner::ActiveTurn::claim_cancel)
             } else {
                 None
             };
+            let newly = handle.is_some();
             self.publish(&mut state);
-            let record = self.cancel_claim_record(
-                &state,
-                newly_claimed,
-                "agent_disabled",
-                operation.cloned(),
-                true,
-            );
+            let record =
+                self.cancel_claim_record(&state, newly, "agent_disabled", operation.cloned(), true);
             (handle, record)
         };
         diagnostic::emit(record);
@@ -324,22 +304,26 @@ impl SessionController {
     }
 
     pub(crate) fn is_paused_for_delegation(&self) -> bool {
-        let state = self.state.lock().expect("Session mutex poisoned");
-        state.is_step_paused()
+        self.state
+            .lock()
+            .expect("Session mutex poisoned")
+            .lifecycle
+            .is_step_paused()
     }
 
     pub(crate) fn delegation_pause_link(&self) -> (SessionRef, Option<SessionRef>, bool) {
-        let state = self.state.lock().expect("Session mutex poisoned");
+        let s = self.lock();
         let self_ref = SessionRef {
             agent_id: self.agent_id.clone(),
             session_id: self.id.clone(),
         };
-        let parent = state
-            .delegation
+        let parent = s
+            .team
+            .active_child
             .as_ref()
-            .map(|slot| slot.relation.registration.parent.clone())
-            .or_else(|| state.info.delegated_by.clone());
-        (self_ref, parent, state.paused)
+            .map(|c| c.spec.parent.clone())
+            .or_else(|| s.info.delegated_by.clone());
+        (self_ref, parent, s.lifecycle.paused)
     }
 
     pub(crate) fn set_parent_paused(self: &Arc<Self>, paused: bool) -> bool {
@@ -347,21 +331,20 @@ impl SessionController {
             let _ = self.ensure_executor();
         }
         let (changed, record) = {
-            let mut state = self.state.lock().expect("Session mutex poisoned");
-            if state.lifecycle != SessionLifecycle::Open
-                || state.releasing
-                || state.released
-                || state.reclaimed
+            let mut state = self.lock();
+            if state.lifecycle.lifecycle != SessionLifecycle::Open
+                || state.lifecycle.releasing
+                || state.lifecycle.released
+                || state.lifecycle.reclaimed
+                || state.lifecycle.parent_paused == paused
             {
                 return false;
             }
-            if state.parent_paused == paused {
-                return false;
-            }
-            let previous = diagnostics::Schedule::capture(&state);
-            state.parent_paused = paused;
+            let prev = diagnostics::Schedule::capture(&state);
+            state.lifecycle.parent_paused = paused;
             if paused {
-                state.pause_generation = state.pause_generation.saturating_add(1);
+                state.lifecycle.pause_generation =
+                    state.lifecycle.pause_generation.saturating_add(1);
             }
             self.publish(&mut state);
             let reason = if paused {
@@ -369,10 +352,10 @@ impl SessionController {
             } else {
                 "parent_resume"
             };
-            let mut records = Vec::new();
-            records.extend(self.scheduling_record(&state, previous, reason, None));
-            records.extend(self.pause_transition_record(&state, previous, reason, None));
-            (true, records)
+            let mut recs = Vec::new();
+            recs.extend(self.scheduling_record(&state, prev, reason, None));
+            recs.extend(self.pause_transition_record(&state, prev, reason, None));
+            (true, recs)
         };
         diagnostic::emit(record);
         if changed && !paused {

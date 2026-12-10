@@ -70,7 +70,7 @@ impl RecoveryFixture {
                     agent_id.clone(),
                     host_id.clone(),
                     AgentData {
-                        configuration: minicore_host_storage::AgentConfiguration::Inline {
+                        configuration: crate::storage::AgentConfiguration::Inline {
                             name: "resource recovery fixture".into(),
                             config: AgentConfig::default(),
                         },
@@ -127,7 +127,7 @@ impl RecoveryFixture {
                 config,
                 access,
                 resources.clone(),
-                Arc::new(MemoryHistory),
+                Arc::new(MemoryHistory::default()),
                 Vec::new(),
                 enabled,
             )
@@ -166,27 +166,27 @@ impl RecoveryFixture {
     }
     fn assert_queued(&self, id: &MessageId, attempts: usize) {
         let state = self.session.state.lock().unwrap();
-        assert!(state.active.is_none());
-        assert!(state.completed.is_empty());
-        assert_eq!(state.user_inputs.next_turn().len(), 1);
-        assert_eq!(&state.user_inputs.next_turn()[0].message.message_id, id);
-        assert!(state.history.is_empty());
+        assert!(state.runner.active.is_none());
+        assert!(state.runner.completed.is_empty());
+        assert_eq!(state.inbox.user.next_turn().len(), 1);
+        assert_eq!(&state.inbox.user.next_turn()[0].message.message_id, id);
+        assert!(state.transcript.runtime_items.is_empty());
         assert_eq!(self.resources.attempts.load(Ordering::SeqCst), attempts);
         assert_eq!(self.model.calls.load(Ordering::SeqCst), 0);
     }
     fn assert_completed(&self, id: &MessageId, attempts: usize) {
         let state = self.session.state.lock().unwrap();
-        assert!(state.block_reason.is_none());
-        assert!(state.user_inputs.next_turn().is_empty());
-        assert_eq!(state.completed.len(), 1);
-        assert_eq!(state.messages.len(), 1);
-        assert_eq!(&state.messages[0].input.message_id, id);
+        assert!(state.lifecycle.block_reason.is_none());
+        assert!(state.inbox.user.next_turn().is_empty());
+        assert_eq!(state.runner.completed.len(), 1);
+        assert_eq!(state.inbox.messages.len(), 1);
+        assert_eq!(&state.inbox.messages[0].input.message_id, id);
         assert!(matches!(
-            state.messages[0].binding,
+            state.inbox.messages[0].binding,
             MessageBinding::Bound { .. }
         ));
         assert_eq!(
-            state.completed.values().next().unwrap().info.outcome,
+            state.runner.completed.values().next().unwrap().info.outcome,
             Some(TurnOutcome::Completed)
         );
         assert_eq!(self.resources.attempts.load(Ordering::SeqCst), attempts);
@@ -200,28 +200,10 @@ fn memory_metadata_does_not_need_a_current_or_retained_executor() {
     let fixture = RecoveryFixture::new(StorageMode::Memory, FaultKind::SessionResourceMissing);
     let caller = fixture.connection.caller();
     assert!(fixture.session.executor().is_none());
-    let patch = SessionConfigPatch {
-        role: Some(Role {
-            instructions: "updated without an executor".into(),
-            ..Default::default()
-        }),
+    let role = Role {
+        instructions: "updated without an executor".into(),
         ..Default::default()
     };
-    let original = fixture.session.info(&caller).unwrap();
-    let config = original.config.apply_patch(&patch).unwrap();
-    let updated = futures_util::FutureExt::now_or_never(fixture.session.update_candidate_async(
-        &caller,
-        0,
-        config,
-        original.title,
-    ))
-    .expect("memory commit must not wait for an executor")
-    .unwrap();
-    assert_eq!(updated.config_revision, 1);
-    assert_eq!(updated.config.role, patch.role.unwrap());
-    assert!(fixture.session.executor().is_none());
-    assert_eq!(fixture.resources.attempts.load(Ordering::SeqCst), 0);
-
     let agent = crate::agent::AgentOwner::new(
         fixture.session.agent_id.clone(),
         fixture.session.host_id.clone(),
@@ -232,7 +214,7 @@ fn memory_metadata_does_not_need_a_current_or_retained_executor() {
         fixture.resources.clone(),
     );
     let patch = AgentConfigPatch {
-        role: Some(updated.config.role),
+        role: Some(role),
         ..Default::default()
     };
     let updated = agent.update(&caller, 0, &patch).unwrap();
@@ -247,6 +229,7 @@ async fn session_update_keeps_authority_revision_and_lifecycle_refusals() {
     let fixture = RecoveryFixture::new(StorageMode::Persistent, FaultKind::SessionResourceMissing);
     let observer = fixture.session.access.connect().unwrap();
     let request = || SessionUpdateRequest {
+        target: fixture.session.session_ref(),
         operation_id: OperationId::new().unwrap(),
         expected_config_revision: 0,
         changes: SessionUpdateChanges {
@@ -278,7 +261,7 @@ async fn session_update_keeps_authority_revision_and_lifecycle_refusals() {
             .kind(),
         Some(FaultKind::SessionConfigConflict),
     );
-    fixture.session.state.lock().unwrap().lifecycle = SessionLifecycle::Closed;
+    fixture.session.state.lock().unwrap().lifecycle.lifecycle = SessionLifecycle::Closed;
     assert_eq!(
         fixture
             .session
@@ -301,6 +284,7 @@ async fn commit_control(
         .update_control(
             &caller,
             SessionUpdateRequest {
+                target: fixture.session.session_ref(),
                 operation_id: OperationId::new().unwrap(),
                 expected_config_revision: expected,
                 changes: SessionUpdateChanges {
@@ -331,6 +315,7 @@ async fn resume_reprepares(mode: StorageMode) {
             .state
             .lock()
             .unwrap()
+            .lifecycle
             .block_reason
             .clone()
             .unwrap();
@@ -357,7 +342,7 @@ async fn resume_reprepares(mode: StorageMode) {
     }
 }
 
-async fn update_releases_only_resource_block(mode: StorageMode, candidate: bool) {
+async fn update_releases_only_resource_block(mode: StorageMode) {
     for kind in RESOURCE_FAULTS {
         let fixture = RecoveryFixture::new(mode, kind);
         let caller = fixture.connection.caller();
@@ -388,6 +373,7 @@ async fn update_releases_only_resource_block(mode: StorageMode, candidate: bool)
                 .state
                 .lock()
                 .unwrap()
+                .lifecycle
                 .block_reason
                 .as_ref()
                 .unwrap()
@@ -396,34 +382,26 @@ async fn update_releases_only_resource_block(mode: StorageMode, candidate: bool)
         );
         let mut config = original.config.clone();
         config.role.instructions = "repaired role".into();
-        let updated = if candidate {
-            fixture
-                .session
-                .update_candidate_async(&caller, 0, config.clone(), None)
-                .await
-                .unwrap()
-        } else {
-            commit_control(
-                &fixture,
-                0,
-                SessionConfigPatch {
-                    role: Some(config.role.clone()),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap()
-        };
+        let updated = commit_control(
+            &fixture,
+            0,
+            SessionConfigPatch {
+                role: Some(config.role.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
         assert_eq!(updated.config_revision, 1);
         assert_eq!(updated.config, config);
         {
             let state = fixture.session.state.lock().unwrap();
             assert!(
-                state.block_reason.is_none(),
+                state.lifecycle.block_reason.is_none(),
                 "successful {mode:?} update kept {kind:?}"
             );
             assert!(
-                state.paused,
+                state.lifecycle.paused,
                 "configuration update must not undo explicit pause"
             );
         }
@@ -444,46 +422,37 @@ async fn updates_keep_history_blocks(mode: StorageMode) {
         FaultKind::SessionHistoryLoadFailed,
         FaultKind::SessionHistoryWriteFailed,
     ] {
-        for candidate in [false, true] {
-            let fixture = RecoveryFixture::new(mode, kind);
-            let caller = fixture.connection.caller();
-            // Isolated existing-hard-block fixture; no save work or damaged
-            // bytes are fabricated. Existing storage tests cover reconciliation.
-            fixture.session.state.lock().unwrap().block_reason =
-                Some(Fault::new(kind, "history remains blocked"));
-            let info = fixture.session.info(&caller).unwrap();
-            if candidate {
-                fixture
-                    .session
-                    .update_candidate_async(&caller, 0, info.config, None)
-                    .await
-                    .unwrap();
-            } else {
-                commit_control(
-                    &fixture,
-                    0,
-                    SessionConfigPatch {
-                        role: Some(info.config.role),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .unwrap();
-            }
-            assert_eq!(
-                fixture
-                    .session
-                    .state
-                    .lock()
-                    .unwrap()
-                    .block_reason
-                    .as_ref()
-                    .unwrap()
-                    .kind(),
-                Some(kind)
-            );
-            assert_eq!(fixture.resources.attempts.load(Ordering::SeqCst), 0);
-        }
+        let fixture = RecoveryFixture::new(mode, kind);
+        let caller = fixture.connection.caller();
+        // Isolated existing-hard-block fixture; no save work or damaged
+        // bytes are fabricated. Existing storage tests cover reconciliation.
+        fixture.session.state.lock().unwrap().lifecycle.block_reason =
+            Some(Fault::new(kind, "history remains blocked"));
+        let info = fixture.session.info(&caller).unwrap();
+        commit_control(
+            &fixture,
+            0,
+            SessionConfigPatch {
+                role: Some(info.config.role),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fixture
+                .session
+                .state
+                .lock()
+                .unwrap()
+                .lifecycle
+                .block_reason
+                .as_ref()
+                .unwrap()
+                .kind(),
+            Some(kind)
+        );
+        assert_eq!(fixture.resources.attempts.load(Ordering::SeqCst), 0);
     }
 }
 
@@ -497,19 +466,11 @@ async fn resource_resume_persistent() {
 }
 #[tokio::test]
 async fn resource_patch_memory() {
-    update_releases_only_resource_block(StorageMode::Memory, false).await;
+    update_releases_only_resource_block(StorageMode::Memory).await;
 }
 #[tokio::test]
 async fn resource_patch_persistent() {
-    update_releases_only_resource_block(StorageMode::Persistent, false).await;
-}
-#[tokio::test]
-async fn resource_candidate_memory() {
-    update_releases_only_resource_block(StorageMode::Memory, true).await;
-}
-#[tokio::test]
-async fn resource_candidate_persistent() {
-    update_releases_only_resource_block(StorageMode::Persistent, true).await;
+    update_releases_only_resource_block(StorageMode::Persistent).await;
 }
 #[tokio::test]
 async fn resource_updates_keep_history_blocks_memory() {
@@ -614,7 +575,7 @@ async fn real_host_revision_conflict_clears_after_session_update() {
                     Some(FaultKind::SessionConfigConflict)
                 );
                 assert_eq!(state.next_turn[0].message_id, id);
-                assert!(!state.preparing);
+                assert!(!state.owned_work.preparing);
                 break;
             }
             states.changed().await.unwrap();
@@ -625,8 +586,8 @@ async fn real_host_revision_conflict_clears_after_session_update() {
     assert_eq!(model.calls.load(Ordering::SeqCst), 0);
     host.session_update(
         &caller,
-        &target,
         SessionUpdateRequest {
+            target: target.clone(),
             operation_id: OperationId::new().unwrap(),
             expected_config_revision: 0,
             changes: SessionUpdateChanges {
@@ -640,10 +601,11 @@ async fn real_host_revision_conflict_clears_after_session_update() {
     )
     .await
     .unwrap();
+    let session = host.session(&caller, &target).unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
-            if let Some(turn) = host.turns(&caller, &target).unwrap().first() {
-                let result = host.wait_turn(&caller, &target, &turn.id).await.unwrap();
+            if let Some(turn) = session.turns(&caller).unwrap().first() {
+                let result = session.wait_turn(&caller, &turn.id).await.unwrap();
                 assert_eq!(result.info.outcome, Some(TurnOutcome::Completed));
                 assert_eq!(result.info.config_revision, 1);
                 break;
@@ -653,9 +615,19 @@ async fn real_host_revision_conflict_clears_after_session_update() {
     })
     .await
     .unwrap();
-    assert!(matches!(
-        host.message(&caller, &target, &id).unwrap().binding,
-        MessageBinding::Bound { .. }
-    ));
+    assert!(
+        session
+            .state
+            .lock()
+            .unwrap()
+            .transcript
+            .records
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|row| {
+                matches!(&row.entry, HistoryEntry::Input { message_id, .. } if message_id == &id)
+            })
+    );
     assert_eq!(model.calls.load(Ordering::SeqCst), 1);
 }

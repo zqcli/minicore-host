@@ -1,0 +1,21 @@
+//! External Agent Client Protocol (ACP) harness runner, minimal Loopback
+//! Streamable HTTP MCP server, and account quota inspection for `minicore-host`.
+
+mod mcp;
+mod permissions;
+mod profile;
+mod projector;
+mod protocol;
+mod quota;
+mod runner;
+mod session_pool;
+mod usage;
+
+pub use mcp::{McpServer, McpTenantHandle};
+pub use profile::{
+    AgyLaunchSpec, MINICORE_BRIDGE_AGENT, expand_tilde, resolve_agy_launch,
+    sync_minicore_bridge_plugin,
+};
+pub use quota::AgyQuotaReader;
+pub use runner::{AgyHarnessConfig, AgyHarnessRunner};
+pub use session_pool::AgySessionManager;

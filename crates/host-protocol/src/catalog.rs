@@ -8,7 +8,6 @@ pub enum InteractionKind {
     Command,
     CommandWithDelivery,
     Delivery,
-    Wait,
     Subscription,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -54,7 +53,6 @@ methods! {
     HostInfo, "host.info", Query, Read;
     HostConfigGet, "host.config.get", Query, Read;
     HostReload, "host.reload", Command, Operate;
-    HostReceiptGet, "host.receipt.get", Query, Read;
     HostShutdown, "host.shutdown", Command, Operate;
     AgentCreate, "agent.create", CommandWithDelivery, Operate;
     AgentGet, "agent.get", Query, Read;
@@ -77,12 +75,8 @@ methods! {
     SessionClose, "session.close", Command, Operate;
     SessionDelete, "session.delete", Command, Operate;
     MessageSend, "message.send", Delivery, Operate;
-    MessageGet, "message.get", Query, Read;
     InputList, "input.list", Query, Read;
     InputRemove, "input.remove", Command, Operate;
-    TurnGet, "turn.get", Query, Read;
-    TurnList, "turn.list", Query, Read;
-    TurnWait, "turn.wait", Wait, Read;
     TurnCancel, "turn.cancel", Command, Operate;
     TurnResult, "turn.result", Query, Read;
     TurnOutputRead, "turn.output.read", Query, Read;
@@ -104,8 +98,6 @@ methods! {
     WorkspaceList, "workspace.list", Query, Read;
     WorkspaceMkdir, "workspace.mkdir", Command, Operate;
     WorkspaceFiles, "workspace.files", Query, Read;
-    WorkspaceRead, "workspace.read", Query, Read;
-    WorkspaceSearch, "workspace.search", Query, Read;
     WorkspaceStatus, "workspace.status", Query, Read;
     ChangesList, "changes.list", Query, Read;
     ChangesDiff, "changes.diff", Query, Read;

@@ -18,10 +18,8 @@ impl AgentOwner {
         let mut diagnostics = Vec::new();
         let accepted = self.access.accept_internal_owned(|| {
             let first = {
-                let mut state = self.state.lock().expect("Agent mutex poisoned");
+                let mut state = self.lock_state();
                 if state.deleting_sessions.contains(id) {
-                    // Existing scope cleanup waits for the already accepted
-                    // delete's normal close; it must not start a second worker.
                     return Ok(());
                 }
                 state.close_running.insert(id.clone())
@@ -30,47 +28,28 @@ impl AgentOwner {
                 Ok((_, records)) => records,
                 Err(error) => {
                     if first {
-                        self.state
-                            .lock()
-                            .expect("Agent mutex poisoned")
-                            .close_running
-                            .remove(id);
+                        self.lock_state().close_running.remove(id);
                     }
                     return Err(error);
                 }
             };
             diagnostics.extend(records);
-            let mut state = self.state.lock().expect("Agent mutex poisoned");
+            let mut state = self.lock_state();
             state.closing.insert(id.clone());
             if first {
-                let owner = Arc::clone(self);
-                let target = Arc::clone(&child);
-                let id = id.clone();
-                let key = id.clone();
+                let (owner, target, id, key) =
+                    (Arc::clone(self), Arc::clone(&child), id.clone(), id.clone());
                 let task = runtime.spawn(
                     async move {
-                        let result = async {
-                            target.handoff_delegation_owned();
-                            if owner.store().is_some() {
-                                owner.clear_default_before_close(&id, &operation).await?;
-                            } else {
-                                owner.clear_default_if(&id);
-                            }
-                            target.finish_close_owned(Some(&operation)).await?;
-                            target.join_close_owned().await?;
-                            if target.storage_mode() == StorageMode::Memory {
-                                owner
-                                    .retire_closed_memory_owned(&target, Some(&operation))
-                                    .await?;
-                            }
-                            Ok::<_, Fault>(())
-                        }
-                        .await;
-                        if let Err(fault) = result {
+                        target.handoff_delegation_owned();
+                        if let Err((fault, _)) = owner
+                            .finish_close_and_retire(&target, &operation, false)
+                            .await
+                        {
                             target.set_close_fault(fault);
                         }
                         {
-                            let mut state = owner.state.lock().expect("Agent mutex poisoned");
+                            let mut state = owner.lock_state();
                             state.close_running.remove(&id);
                             state.close_tasks.remove(&id);
                         }
@@ -90,7 +69,7 @@ impl AgentOwner {
             tokio::pin!(changed);
             changed.as_mut().enable();
             let pending = {
-                let state = self.state.lock().expect("Agent mutex poisoned");
+                let state = self.lock_state();
                 state.close_running.contains(id) || state.deleting_sessions.contains(id)
             };
             if !pending {

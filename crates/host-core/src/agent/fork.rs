@@ -1,0 +1,166 @@
+use super::create::CreationOrigin;
+use super::*;
+use crate::persistence::disk;
+use crate::storage::{HistoryRecord, SessionData, SessionRecord};
+
+pub(super) struct SessionForkSeed {
+    pub(super) config: SessionConfig,
+    pub(super) agent_revision: ConfigRevision,
+    pub(super) sync_role_on_compaction: bool,
+    pub(super) sync_instructions_on_compaction: bool,
+    pub(super) tree_parent: Option<SessionRef>,
+    pub(super) origin: SessionForkOrigin,
+    pub(super) records: Vec<HistoryRecord>,
+}
+
+impl AgentOwner {
+    pub(crate) async fn fork_session(
+        self: &Arc<Self>,
+        caller: &CallerContext,
+        source: &SessionId,
+        req: SessionForkRequest,
+    ) -> Result<SessionRef, Fault> {
+        let session = self
+            .access
+            .accept_business(caller, || self.session(source))?;
+        let info = session.info(caller)?;
+        let records = session.export_for_fork(caller, req.turn_id.clone()).await?;
+        let (op, placement, turn_id, len) = (
+            req.operation_id.clone(),
+            req.placement,
+            req.turn_id.clone(),
+            records.len(),
+        );
+        let src_ref = SessionRef {
+            agent_id: self.id.clone(),
+            session_id: source.clone(),
+        };
+        let (sync_role, sync_inst) = session.compaction_prompt_sync_flags();
+        let fork = SessionForkSeed {
+            config: info.config,
+            agent_revision: info.agent_config_revision,
+            sync_role_on_compaction: sync_role,
+            sync_instructions_on_compaction: sync_inst,
+            tree_parent: match placement {
+                SessionForkPlacement::Child => Some(src_ref.clone()),
+                SessionForkPlacement::Sibling => info.tree_parent,
+            },
+            origin: SessionForkOrigin {
+                session: src_ref,
+                turn_id: req.turn_id,
+            },
+            records,
+        };
+        let receipt = self
+            .create_session_internal(
+                Some(caller),
+                req.operation_id,
+                SessionOptions {
+                    mode: Some(info.mode),
+                    overrides: None,
+                },
+                None,
+                CreationOrigin::SessionRequest,
+                Some(fork),
+            )
+            .await?;
+        if let CreateStep::Failed { error } = receipt.result.steps.session {
+            return Err(error);
+        }
+        let sid = receipt.session_id.ok_or_else(|| {
+            Fault::new(
+                FaultKind::AgentInternalUnexpected,
+                "Session copy finished without a Session",
+            )
+        })?;
+        self.session_forked_record(&sid, source, turn_id.as_ref(), placement, len, &op)
+            .emit();
+        Ok(SessionRef {
+            agent_id: self.id.clone(),
+            session_id: sid,
+        })
+    }
+
+    pub(super) async fn persist_new_session(
+        &self,
+        id: &SessionId,
+        mode: StorageMode,
+        agent_revision: ConfigRevision,
+        config: SessionConfig,
+        mut fork: Option<SessionForkSeed>,
+    ) -> Result<Arc<SessionController>, Fault> {
+        if mode == StorageMode::Persistent {
+            let store = self
+                .store()
+                .as_ref()
+                .ok_or_else(|| {
+                    Fault::new(
+                        FaultKind::HostStorageUnavailable,
+                        "Agent has no persistent storage",
+                    )
+                })?
+                .session(id.clone(), mode)
+                .map_err(|e| Fault::new(FaultKind::SessionHistoryWriteFailed, e.to_string()))?;
+            let now = Timestamp::now();
+            let f = fork.as_ref();
+            let data = SessionData {
+                tree_parent: f.and_then(|s| s.tree_parent.clone()),
+                forked_from: f.map(|s| s.origin.clone()),
+                inherited_history_len: f.map_or(0, |s| s.records.len() as u64),
+                created_at: now,
+                last_activity_at: now,
+                title: None,
+                first_user_preview: f.and_then(|s| SessionController::history_preview(&s.records)),
+                last_outcome: f.and_then(|s| SessionController::history_last_outcome(&s.records)),
+                mode,
+                agent_config_revision: agent_revision,
+                config_revision: 0,
+                effective_config: config,
+                parent: None,
+                delegation_root: None,
+                external_session: None,
+                external_context: None,
+                closed: None,
+            };
+            let record = SessionRecord::new(id.clone(), self.id.clone(), data);
+            let (save_store, save_record) = (store.clone(), record.clone());
+            let inherited = fork
+                .as_mut()
+                .map(|s| std::mem::take(&mut s.records))
+                .unwrap_or_default();
+            disk(FaultKind::SessionHistoryWriteFailed, move || {
+                save_store.create_with_history(&save_record, inherited)
+            })
+            .await?;
+            Ok(SessionController::from_record(
+                record,
+                store,
+                self.host_id.clone(),
+                self.incarnation.clone(),
+                Arc::clone(&self.access),
+                self.resources_owned()?,
+                Arc::clone(&self.enabled),
+                false,
+            ))
+        } else {
+            let s = SessionController::new(
+                id.clone(),
+                self.id.clone(),
+                self.host_id.clone(),
+                self.incarnation.clone(),
+                config,
+                Arc::clone(&self.access),
+                self.resources_owned()?,
+                Arc::new(MemoryHistory::default()),
+                Vec::new(),
+                Arc::clone(&self.enabled),
+            );
+            match fork {
+                Some(f) => s
+                    .with_fork_origin(f.tree_parent, f.origin)
+                    .with_fork_history(f.records),
+                None => Ok(s),
+            }
+        }
+    }
+}

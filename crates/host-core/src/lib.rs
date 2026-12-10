@@ -4,19 +4,29 @@
 //! resolves through Host -> Agent -> SessionController; Runtime is bound to
 //! one Turn and never owns public scheduling.
 
+pub mod acp;
 mod agent;
 mod backend;
 mod collaboration;
+pub mod compaction;
+pub mod config;
+pub mod local_tools;
+pub mod runtime_resources;
+pub mod storage;
+pub mod team;
+pub mod tools;
 mod turn_binding;
+pub mod workspace;
 pub use turn_binding::{PreparedTurnBinding, TurnCapability, TurnSource};
 mod configuration;
 mod context;
 mod control;
 mod diagnostics;
 pub use collaboration::*;
+pub use compaction::CompactionPrompts;
 pub use configuration::{
     DEFAULT_MAX_ACTIVE_TEAM_MEMBERS, DIRECT_NETWORK, DollarValue, HeaderStringSource,
-    HeaderValueSource, HeadersConfig, HostConfig, HostConfigSnapshot, HostConfigurationFuture,
+    HeaderValueSource, HeadersConfig, HostConfig, HostConfigurationFuture,
     HostConfigurationPreparer, HostPrompts, HostReloadResult, LogLevel, LogOutput, LogSettings,
     ModelDescription, ModelSettings, NetworkDescription, NetworkProfile, PreparedHostConfiguration,
     ProviderApi, ProviderDescription, ProviderHeaderEntry, ProviderSettings, RemoteSettings,
@@ -25,7 +35,6 @@ pub use configuration::{
     is_valid_env_identifier, parse_dollar_value, provider_endpoint,
 };
 pub use context::*;
-pub use minicore_host_compaction::CompactionPrompts;
 mod host;
 mod persistence;
 mod prompt_history;
@@ -53,23 +62,23 @@ pub use backend::{
 mod resources;
 pub use control::{CallerContext, ConnectionHandle, NetworkStatus};
 pub use host::{Host, HostProcessControl, HostProcessSnapshot, WorkspaceSnapshot};
+pub use minicore_host_protocol::{ApprovalDecision, ApprovalRisk};
 pub use resources::{
     BoundCompactionResources, BoundHarnessResources, BoundResources, CompactionResourceFuture,
     HarnessResourceFuture, HarnessRunner, HarnessTurnRequest, HarnessTurnSink, PromptRefreshFuture,
     QuotaQueryFuture, ResourceFuture, ResourceResolver,
 };
-pub use session::{
-    ApprovalAnswer, InteractionAnswerData, SessionSubscription, ToolOutputBinding, ToolOutputLease,
-    ToolOutputSink, TurnToolCleanup,
-};
+pub use session::{SessionSubscription, ToolOutputLease, TurnToolCleanup};
 pub use types::*;
 
 mod observation;
 pub use observation::{
-    ActivityEvent, ApprovalRiskData, EventSubscription, HostStateData, InteractionRequestData,
-    InteractionResolution, InteractionResolvedData, MessageEventData, ModelFinishedData,
-    ModelResponseData, ObservationEvent, ObservationNotification, PendingInteractionData,
-    StateEvent, ToolCallData, ToolCallState, ToolCallStateData, ToolFinishedData,
-    ToolInvocationData, ToolProgressData, ToolResultData, TurnSnapshot, TurnStateData,
-    WebSearchEventData,
+    ActivityEvent, EventSubscription, HostStateData, InteractionRequestData, InteractionResolution,
+    InteractionResolvedData, MessageEventData, ModelFinishedData, ModelResponseData,
+    ObservationEvent, ObservationNotification, PendingInteractionData, StateEvent, ToolCallData,
+    ToolCallState, ToolCallStateData, ToolFinishedData, ToolInvocationData, ToolResultData,
+    TurnSnapshot, TurnStateData, WebSearchEventData,
 };
+
+#[cfg(test)]
+extern crate self as minicore_host_core;

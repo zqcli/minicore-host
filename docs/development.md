@@ -1,7 +1,7 @@
 # Development, Testing & Release Guide
 
 > - **Purpose**: Operational playbook for quality gates, test environment caveats, native CI setup, and paired Host-TUI release packaging. Engineering rules live in [docs/rules.md](rules.md).
-> - **Baseline**: `0.15.10` · **Updated**: `2026-12-06`
+> - **Baseline**: `0.17.0` · **Updated**: `2026-12-10`
 > - **Update when**: Quality-gate commands, test environment caveats, CI jobs, or release/packaging steps change.
 
 ## Table of Contents
@@ -45,7 +45,7 @@ RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked
   bypasses (`CAP_DAC_OVERRIDE`). Run tests as a non-root user (as CI does), or
   note that specific skip if verifying in a root build container.
 - **Test-only storage inspection**: Cross-crate corruption/mapping fixtures live
-  behind `minicore-host-storage`'s non-default `test-support` feature (dev
+  behind `minicore-host-core`'s non-default `test-support` feature (dev
   dependencies only; never enabled in release builds).
 
 ## Native CI & platform prerequisites
@@ -72,7 +72,7 @@ committed `Cargo.lock`:
 - **Unix storage**: real file/directory `fsync`, atomic same-directory rename
   and advisory file locks.
 - **Windows storage**: local NTFS with real volume, file identity and ACL
-  checks. See [crates/host-storage/README.md](../crates/host-storage/README.md).
+  checks. See [crates/host-core/README.md](../crates/host-core/README.md).
 - **Bash tool**: `/bin/bash` on Unix; native Git Bash on Windows bound to a
   Windows Job Object with completion monitoring.
 
@@ -100,8 +100,8 @@ bits on Unix.
 
 ### Paired release with `minicore-tui`
 
-1. Bump workspace version in `Cargo.toml` and exact protocol pin in
-   `crates/host-storage/Cargo.toml`; update `Cargo.lock` and `CHANGELOG.md`.
+1. Bump workspace version and internal crate dependency pins in `Cargo.toml`;
+   update `Cargo.lock` and `CHANGELOG.md`.
 2. Pass full checks, commit and push `minicore-host` `dev` to `origin`.
 3. In `../minicore-tui`, pin all `minicore-host-*` dependencies in `Cargo.toml`
    to the exact pushed `minicore-host` commit SHA (never commit local `[patch]`

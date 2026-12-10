@@ -1,5 +1,4 @@
-// Shared fixtures are compiled separately into each integration-test binary.
-#![allow(dead_code)]
+// Shared fixtures compiled once into the unified integration binary.
 
 pub mod tools;
 

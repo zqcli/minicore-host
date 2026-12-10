@@ -19,7 +19,7 @@ fn idle_closed_memory_reclaims_bodies_and_root_without_a_runtime() {
             model: model(Vec::new()),
             tools: ToolSet::default(),
         }),
-        Arc::new(MemoryHistory),
+        Arc::new(MemoryHistory::default()),
         vec![HistoryItem::Summary(
             minicore_host_runtime::history::SummaryHistory {
                 content: Text::new("provided memory fixture context"),
@@ -46,7 +46,15 @@ fn idle_closed_memory_reclaims_bodies_and_root_without_a_runtime() {
         retained.history(&connection.caller()).unwrap_err().kind(),
         Some(FaultKind::AgentSessionNotFound)
     );
-    assert!(retained.state.lock().unwrap().history.is_empty());
+    assert!(
+        retained
+            .state
+            .lock()
+            .unwrap()
+            .transcript
+            .runtime_items
+            .is_empty()
+    );
     let reopened = DataRoot::acquire(dir.path().join("root")).unwrap();
     assert!(
         !dir.path().join("root/agents").exists(),
@@ -75,7 +83,7 @@ async fn save_acknowledgement_does_not_replace_actual_worker_retirement() {
             model: model(Vec::new()),
             tools: ToolSet::default(),
         }),
-        Arc::new(MemoryHistory),
+        Arc::new(MemoryHistory::default()),
         Vec::new(),
         Arc::new(AtomicBool::new(true)),
     )
@@ -84,7 +92,7 @@ async fn save_acknowledgement_does_not_replace_actual_worker_retirement() {
     let worker_gate = gate.clone();
     // Explicit worker-retirement fixture, not a fabricated Runtime execution:
     // all public save/business flags are settled while the actual task is alive.
-    session.state.lock().unwrap().driver_task = Some(tokio::spawn(async move {
+    session.state.lock().unwrap().runner.driver_task = Some(tokio::spawn(async move {
         worker_gate.acquire().await.unwrap().forget();
     }));
     session.begin_host_shutdown_owned(true);

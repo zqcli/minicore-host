@@ -2,12 +2,12 @@
 //! explicitly scripted fixture; only the separate HTTP tests use a provider.
 use super::*;
 use crate::backend::TestAppendFault;
+use crate::storage::testing::read_history_bytes;
 use minicore_host_runtime::{
     AssistantHistory, UserHistory, UserMessageKind,
     model::{AssistantPart, ModelMessage, Usage},
     prompt::{PromptFuture, PromptProvider, PromptRequest},
 };
-use minicore_host_storage::testing::read_history_bytes;
 use std::time::Duration;
 
 #[tokio::test]
@@ -60,7 +60,14 @@ async fn compaction_retains_reported_usage_with_or_without_a_projection() {
             |inner| inner,
         );
         seed(&fixture, false).await;
-        let before = fixture.session.state.lock().unwrap().history.clone();
+        let before = fixture
+            .session
+            .state
+            .lock()
+            .unwrap()
+            .transcript
+            .runtime_items
+            .clone();
         start(&fixture);
         let activity = compacted(&fixture).await;
         assert_eq!(
@@ -78,17 +85,34 @@ async fn compaction_retains_reported_usage_with_or_without_a_projection() {
         let record = saved.last().unwrap();
         assert_eq!(record.utility_usage.len(), 1);
         assert_eq!(
-            record.utility_usage[0].provider_tokens.unwrap().input,
+            record.utility_usage[0]
+                .usage
+                .as_ref()
+                .unwrap()
+                .provider_input_tokens(),
             Some(2)
         );
         assert_eq!(
-            record.utility_usage[0].provider_tokens.unwrap().output,
+            record.utility_usage[0]
+                .usage
+                .as_ref()
+                .unwrap()
+                .provider_output_tokens(),
             Some(1)
         );
         assert_eq!(record.usage_model.as_ref().unwrap().as_str(), "test/model");
         if !succeeds {
             assert!(matches!(record.entry, HistoryEntry::UtilityUsage));
-            assert_eq!(*fixture.session.state.lock().unwrap().history, *before);
+            assert_eq!(
+                *fixture
+                    .session
+                    .state
+                    .lock()
+                    .unwrap()
+                    .transcript
+                    .runtime_items,
+                *before
+            );
         }
     }
 }
@@ -303,12 +327,16 @@ async fn seed_history(fixture: &Fixture, automatic: bool, entries: Vec<HistoryEn
         .control(
             &fixture.connection.caller(),
             SessionControlRequest {
+                target: fixture.session.session_ref(),
                 operation_id: OperationId::new().unwrap(),
             },
-            SessionControlKind::Load,
+            SessionControlAction::Load,
         )
         .unwrap();
-    until(fixture, |state| state.history_loaded && !state.preparing).await;
+    until(fixture, |state| {
+        state.transcript.loaded && !state.runner.preparing
+    })
+    .await;
 }
 fn start(fixture: &Fixture) -> OperationId {
     let id = OperationId::new().unwrap();
@@ -317,6 +345,7 @@ fn start(fixture: &Fixture) -> OperationId {
         .compact(
             &fixture.connection.caller(),
             CompactRequest {
+                target: fixture.session.session_ref(),
                 operation_id: id.clone(),
             },
         )
@@ -329,7 +358,7 @@ fn start(fixture: &Fixture) -> OperationId {
 }
 async fn compacted(fixture: &Fixture) -> CompactionActivity {
     until(fixture, |state| {
-        state.compaction.is_none() && state.last_compaction.is_some()
+        state.compactor.active.is_none() && state.compactor.last.is_some()
     })
     .await;
     fixture
@@ -337,7 +366,8 @@ async fn compacted(fixture: &Fixture) -> CompactionActivity {
         .state
         .lock()
         .unwrap()
-        .last_compaction
+        .compactor
+        .last
         .clone()
         .unwrap()
 }
@@ -353,6 +383,7 @@ fn cancel(fixture: &Fixture, target: OperationId) -> CompactCancelReceipt {
         .compact_cancel(
             &fixture.connection.caller(),
             CompactCancelRequest {
+                target: fixture.session.session_ref(),
                 operation_id: OperationId::new().unwrap(),
                 target_operation_id: target,
             },
@@ -377,11 +408,7 @@ async fn compaction_repeated_durable_coverage_reloads_without_touching_raw_histo
     start(&fixture);
     let first = compacted(&fixture).await;
     let CompactionState::Finished {
-        result:
-            CompactionOutcome::Compacted {
-                persistence: PersistenceState::Persisted,
-                change,
-            },
+        result: CompactionOutcome::Compacted { change },
     } = first.state
     else {
         panic!("expected a persisted compaction");
@@ -399,6 +426,7 @@ async fn compaction_repeated_durable_coverage_reloads_without_touching_raw_histo
         .state
         .lock()
         .unwrap()
+        .transcript
         .projection
         .as_ref()
         .unwrap()
@@ -406,7 +434,7 @@ async fn compaction_repeated_durable_coverage_reloads_without_touching_raw_histo
         .covered_items;
     send(&fixture, &"new task ".repeat(250));
     until(&fixture, |state| {
-        state.completed.len() == 1 && !state.driver_running
+        state.runner.completed.len() == 1 && !state.runner.driver_running
     })
     .await;
     let raw = fixture
@@ -421,6 +449,7 @@ async fn compaction_repeated_durable_coverage_reloads_without_touching_raw_histo
         .state
         .lock()
         .unwrap()
+        .transcript
         .projection
         .clone()
         .unwrap();
@@ -431,6 +460,7 @@ async fn compaction_repeated_durable_coverage_reloads_without_touching_raw_histo
             .state
             .lock()
             .unwrap()
+            .transcript
             .projection
             .as_ref()
             .unwrap()
@@ -443,9 +473,10 @@ async fn compaction_repeated_durable_coverage_reloads_without_touching_raw_histo
         .control(
             &fixture.connection.caller(),
             SessionControlRequest {
+                target: fixture.session.session_ref(),
                 operation_id: OperationId::new().unwrap(),
             },
-            SessionControlKind::Unload,
+            SessionControlAction::Unload,
         )
         .unwrap();
     fixture
@@ -453,12 +484,16 @@ async fn compaction_repeated_durable_coverage_reloads_without_touching_raw_histo
         .control(
             &fixture.connection.caller(),
             SessionControlRequest {
+                target: fixture.session.session_ref(),
                 operation_id: OperationId::new().unwrap(),
             },
-            SessionControlKind::Load,
+            SessionControlAction::Load,
         )
         .unwrap();
-    until(&fixture, |state| state.history_loaded && !state.preparing).await;
+    until(&fixture, |state| {
+        state.transcript.loaded && !state.runner.preparing
+    })
+    .await;
     let rows = fixture
         .session
         .history_read(
@@ -481,8 +516,11 @@ async fn compaction_repeated_durable_coverage_reloads_without_touching_raw_histo
                 && tokens.after_tokens == change.after_tokens
     )));
     let state = fixture.session.state.lock().unwrap();
-    assert_eq!(*state.history, raw);
-    assert_eq!(state.projection.as_ref(), Some(&expected_projection));
+    assert_eq!(*state.transcript.runtime_items, raw);
+    assert_eq!(
+        state.transcript.projection.as_ref(),
+        Some(&expected_projection)
+    );
     assert_eq!(
         expected
             .iter()
@@ -490,7 +528,7 @@ async fn compaction_repeated_durable_coverage_reloads_without_touching_raw_histo
             .count(),
         1
     );
-    assert_eq!(state.history_position, records(&fixture).len() as u64);
+    assert_eq!(state.transcript.position, records(&fixture).len() as u64);
 }
 
 #[tokio::test]
@@ -503,9 +541,7 @@ async fn compaction_manual_keeps_both_queues_and_explicit_pause_and_stale_cancel
     seed(&fixture, false).await;
     fixture.session.pause(&fixture.connection.caller()).unwrap();
     let first = start(&fixture);
-    let formed_first = fixture.session.control_receipts_owned(&first);
     model.entered().await;
-    assert_eq!(fixture.session.control_receipts_owned(&first), formed_first);
     send(&fixture, "follow-up queued");
     fixture
         .session
@@ -525,9 +561,10 @@ async fn compaction_manual_keeps_both_queues_and_explicit_pause_and_stale_cancel
             .control(
                 &fixture.connection.caller(),
                 SessionControlRequest {
+                    target: fixture.session.session_ref(),
                     operation_id: OperationId::new().unwrap()
                 },
-                SessionControlKind::Unload
+                SessionControlAction::Unload
             )
             .unwrap_err()
             .kind(),
@@ -544,8 +581,7 @@ async fn compaction_manual_keeps_both_queues_and_explicit_pause_and_stale_cancel
         }
     ));
     assert_eq!(markers(&fixture), 0);
-    let second = start(&fixture);
-    let formed_second = fixture.session.control_receipts_owned(&second);
+    let _second = start(&fixture);
     model.entered().await;
     let late = cancel(&fixture, first.clone());
     assert!(!late.result.cancel_claimed);
@@ -556,7 +592,8 @@ async fn compaction_manual_keeps_both_queues_and_explicit_pause_and_stale_cancel
             .state
             .lock()
             .unwrap()
-            .compaction
+            .compactor
+            .active
             .as_ref()
             .unwrap()
             .activity
@@ -565,29 +602,18 @@ async fn compaction_manual_keeps_both_queues_and_explicit_pause_and_stale_cancel
     model.utility_gate.as_ref().unwrap().add_permits(10);
     compacted(&fixture).await;
     // Later work replaces the public latest activity, not the original
-    // operation's actual result or any already formed control receipt.
+    // operation's retained terminal outcome.
     let late = cancel(&fixture, first.clone());
     assert!(!late.result.cancel_claimed);
     assert_eq!(late.result.target.state, result.state);
     assert!(late.result.target.cancellation_requested);
-    assert_eq!(fixture.session.control_receipts_owned(&first), formed_first);
-    assert_eq!(
-        fixture.session.control_receipts_owned(&second),
-        formed_second
-    );
-    assert_eq!(
-        fixture
-            .session
-            .control_receipts_owned(&claimed.operation_id),
-        vec![Receipt::CompactCancel(claimed)]
-    );
     let state = fixture.session.state.lock().unwrap();
-    assert!(state.paused);
-    assert!(state.active.is_none());
-    assert!(state.completed.is_empty());
-    assert_eq!(state.user_inputs.next_step().len(), 1);
-    assert_eq!(state.user_inputs.next_turn().len(), 1);
-    assert!(state.last_compaction.as_ref().unwrap().state.finished());
+    assert!(state.lifecycle.paused);
+    assert!(state.runner.active.is_none());
+    assert!(state.runner.completed.is_empty());
+    assert_eq!(state.inbox.user.next_step().len(), 1);
+    assert_eq!(state.inbox.user.next_turn().len(), 1);
+    assert!(state.compactor.last.as_ref().unwrap().state.finished());
 }
 
 #[tokio::test]
@@ -599,15 +625,15 @@ async fn compaction_reused_operation_id_does_not_redirect_cancellation_to_later_
     );
     seed(&fixture, false).await;
     let operation = start(&fixture);
-    let formed = fixture.session.control_receipts_owned(&operation);
     model.entered().await;
     assert!(cancel(&fixture, operation.clone()).result.cancel_claimed);
     compacted(&fixture).await;
-    let second = fixture
+    let _second = fixture
         .session
         .compact(
             &fixture.connection.caller(),
             CompactRequest {
+                target: fixture.session.session_ref(),
                 operation_id: operation.clone(),
             },
         )
@@ -618,19 +644,21 @@ async fn compaction_reused_operation_id_does_not_redirect_cancellation_to_later_
         .compact_cancel(
             &fixture.connection.caller(),
             CompactCancelRequest {
+                target: fixture.session.session_ref(),
                 operation_id: OperationId::new().unwrap(),
                 target_operation_id: operation.clone(),
             },
         )
         .unwrap_err();
-    assert_eq!(error.kind(), Some(FaultKind::HostReceiptAmbiguous));
+    assert_eq!(error.kind(), Some(FaultKind::SessionCompactionNotFound));
     assert!(
         !fixture
             .session
             .state
             .lock()
             .unwrap()
-            .compaction
+            .compactor
+            .active
             .as_ref()
             .unwrap()
             .activity
@@ -644,10 +672,6 @@ async fn compaction_reused_operation_id_does_not_redirect_cancellation_to_later_
             result: CompactionOutcome::Compacted { .. }
         }
     ));
-    assert_eq!(
-        fixture.session.control_receipts_owned(&operation),
-        [formed, vec![Receipt::Compact(second)]].concat()
-    );
 }
 
 #[tokio::test]
@@ -670,6 +694,7 @@ async fn compaction_manual_and_turn_preparation_share_one_admission_boundary() {
             .compact(
                 &fixture.connection.caller(),
                 CompactRequest {
+                    target: fixture.session.session_ref(),
                     operation_id: OperationId::new().unwrap()
                 }
             )
@@ -683,13 +708,14 @@ async fn compaction_manual_and_turn_preparation_share_one_admission_boundary() {
             .state
             .lock()
             .unwrap()
-            .user_inputs
+            .inbox
+            .user
             .next_turn()
             .len()
             == 1
     );
     gate.add_permits(1);
-    until(&fixture, |state| state.completed.len() == 1).await;
+    until(&fixture, |state| state.runner.completed.len() == 1).await;
 }
 
 /// Gate only the real compaction marker, leaving ordinary Runtime batches alone.
@@ -699,7 +725,6 @@ struct CompactionJournal {
     release: Arc<Semaphore>,
     failure: Mutex<Option<TestAppendFault>>,
     appends: AtomicUsize,
-    reconciles: AtomicUsize,
 }
 impl HistoryBackend for CompactionJournal {
     fn mode(&self) -> StorageMode {
@@ -708,7 +733,7 @@ impl HistoryBackend for CompactionJournal {
     fn load(&self) -> LoadFuture<'_> {
         self.inner.load()
     }
-    fn append<'a>(&'a self, entries: Vec<minicore_host_storage::HistoryRecord>) -> SaveFuture<'a> {
+    fn append<'a>(&'a self, entries: Vec<crate::storage::HistoryRecord>) -> SaveFuture<'a> {
         Box::pin(async move {
             if entries
                 .iter()
@@ -723,10 +748,6 @@ impl HistoryBackend for CompactionJournal {
             }
             self.inner.append(entries).await
         })
-    }
-    fn reconcile(&self) -> SaveFuture<'_> {
-        self.reconciles.fetch_add(1, Ordering::SeqCst);
-        self.inner.reconcile()
     }
     fn release(&self) -> Pin<Box<dyn Future<Output = Result<(), Fault>> + Send + '_>> {
         self.inner.release()
@@ -744,7 +765,6 @@ fn gated_fixture(
             release: Arc::new(Semaphore::new(0)),
             failure: Mutex::new(fault),
             appends: AtomicUsize::new(0),
-            reconciles: AtomicUsize::new(0),
         });
         backend = Some(value.clone());
         value
@@ -768,7 +788,16 @@ async fn compaction_commit_claim_defeats_cancel_and_force_waits_for_original_sav
             .await
             .is_err()
     );
-    assert!(fixture.session.state.lock().unwrap().projection.is_none());
+    assert!(
+        fixture
+            .session
+            .state
+            .lock()
+            .unwrap()
+            .transcript
+            .projection
+            .is_none()
+    );
     backend.release.add_permits(1);
     compacted(&fixture).await;
     assert_eq!(markers(&fixture), 1);
@@ -777,69 +806,6 @@ async fn compaction_commit_claim_defeats_cancel_and_force_waits_for_original_sav
         .release_host_resources_owned()
         .await
         .unwrap();
-}
-
-#[tokio::test]
-async fn compaction_save_reconcile_keeps_original_candidate_and_never_calls_utility_twice() {
-    for fault in [TestAppendFault::NoWrite, TestAppendFault::FullWrite] {
-        let model = UtilityModel::new(Vec::new(), false);
-        let (fixture, backend) = gated_fixture(model.clone(), Some(fault));
-        seed(&fixture, false).await;
-        start(&fixture);
-        backend.entered.acquire().await.unwrap().forget();
-        backend.release.add_permits(1);
-        until(&fixture, |state| {
-            state
-                .history_work
-                .as_ref()
-                .is_some_and(|work| work.fault.is_some())
-        })
-        .await;
-        let utility = model.utility_calls.load(Ordering::SeqCst);
-        assert!(fixture.session.state.lock().unwrap().projection.is_none());
-        assert_eq!(
-            fixture
-                .session
-                .control(
-                    &fixture.connection.caller(),
-                    SessionControlRequest {
-                        operation_id: OperationId::new().unwrap()
-                    },
-                    SessionControlKind::Unload
-                )
-                .unwrap_err()
-                .kind(),
-            Some(FaultKind::SessionBusy)
-        );
-        fixture
-            .session
-            .resume(&fixture.connection.caller())
-            .unwrap();
-        compacted(&fixture).await;
-        assert_eq!(backend.appends.load(Ordering::SeqCst), 1);
-        assert_eq!(backend.reconciles.load(Ordering::SeqCst), 1);
-        assert_eq!(model.utility_calls.load(Ordering::SeqCst), utility);
-        assert_eq!(markers(&fixture), 1);
-        assert!(fixture.session.state.lock().unwrap().block_reason.is_none());
-    }
-}
-
-// Reuse the existing real append gate, adding only its original-save reconcile
-// delegation. There is no simulated success or owner-result injection here.
-struct CompactionEndJournal(Arc<GatedJournal>);
-impl HistoryBackend for CompactionEndJournal {
-    fn mode(&self) -> StorageMode {
-        self.0.mode()
-    }
-    fn load(&self) -> LoadFuture<'_> {
-        self.0.load()
-    }
-    fn append<'a>(&'a self, entries: Vec<minicore_host_storage::HistoryRecord>) -> SaveFuture<'a> {
-        self.0.append(entries)
-    }
-    fn reconcile(&self) -> SaveFuture<'_> {
-        self.0.inner.reconcile()
-    }
 }
 
 #[tokio::test]
@@ -870,7 +836,7 @@ async fn compaction_original_failure_survives_cancel_and_independent_save_failur
                     count: AtomicUsize::new(0),
                 });
                 backend = Some(journal.clone());
-                Arc::new(CompactionEndJournal(journal))
+                journal
             },
         );
         seed(&fixture, true).await;
@@ -890,28 +856,19 @@ async fn compaction_original_failure_survives_cancel_and_independent_save_failur
                 .unwrap(),
             Some(1)
         );
-        let (turn, original_fault, binding) = {
+        let (turn, original_fault) = {
             let state = fixture.session.state.lock().unwrap();
-            let active = state.active.as_ref().unwrap();
+            let active = state.runner.active.as_ref().unwrap();
             assert_eq!(active.info.state, TurnState::Finalizing);
             let CompactionState::Finished {
                 result: CompactionOutcome::Failed { fault },
-            } = &state.last_compaction.as_ref().unwrap().state
+            } = &state.compactor.last.as_ref().unwrap().state
             else {
                 panic!("actual utility must have failed")
             };
             assert_eq!(fault.kind(), Some(FaultKind::SessionCompactionFailed));
             assert_eq!(active.info.fault.as_ref(), Some(fault));
-            (
-                active.info.id.clone(),
-                fault.clone(),
-                crate::session::compaction::CompactionBinding::Automatic {
-                    turn_id: active.info.id.clone(),
-                    load_id: active.info.load_id.clone(),
-                    loop_id: active.loop_id,
-                    request_index: u32::try_from(active.info.requests).unwrap(),
-                },
-            )
+            (active.info.id.clone(), fault.clone())
         };
         let path = fixture.store.canonical_path().join("history.jsonl");
         let original = path.with_extension("original");
@@ -925,7 +882,7 @@ async fn compaction_original_failure_survives_cancel_and_independent_save_failur
                 .session
                 .cancel(&fixture.connection.caller(), Some(&turn), true, None)
                 .unwrap();
-            assert_eq!(cancel.status, CancelStatus::AlreadyEnding);
+            assert_eq!(cancel.status, controls::CancelStatus::AlreadyEnding);
             TurnOutcome::Failed
         } else {
             TurnOutcome::Failed
@@ -934,56 +891,13 @@ async fn compaction_original_failure_survives_cancel_and_independent_save_failur
         let cleanup = Vec::new();
         gate.add_permits(1);
         if fail_save {
-            let pending = blocked(&fixture).await;
-            assert_eq!(pending.outcome, Some(outcome));
-            assert_eq!(pending.fault, primary);
-            assert_eq!(pending.cleanup_faults, cleanup);
+            until_blocked(&fixture).await;
+            let state = fixture.session.state.lock().unwrap();
             assert_eq!(
-                pending.persistence_fault.as_ref().unwrap().kind(),
+                state.lifecycle.block_reason.as_ref().unwrap().kind(),
                 Some(FaultKind::SessionHistoryWriteFailed)
             );
-            {
-                // A stale automatic completion cannot alter the original
-                // Turn's failure, even when its history save remains pending.
-                let mut state = fixture.session.state.lock().unwrap();
-                let before = state.active.as_ref().unwrap().info.clone();
-                let mut mismatches = Vec::new();
-                for index in 0..4 {
-                    let mut wrong = binding.clone();
-                    let crate::session::compaction::CompactionBinding::Automatic {
-                        turn_id,
-                        load_id,
-                        loop_id,
-                        request_index,
-                    } = &mut wrong
-                    else {
-                        unreachable!()
-                    };
-                    match index {
-                        0 => *turn_id = TurnId::new().unwrap(),
-                        1 => *load_id = LoadId::new().unwrap(),
-                        2 => *loop_id = LoopId::new().unwrap(),
-                        _ => *request_index += 1,
-                    }
-                    mismatches.push(wrong);
-                }
-                mismatches.push(crate::session::compaction::CompactionBinding::Manual {
-                    operation_id: OperationId::new().unwrap(),
-                    receipt_index: 0,
-                    config_revision: 0,
-                });
-                for binding in mismatches {
-                    SessionController::claim_compaction_failure(
-                        &mut state,
-                        &binding,
-                        &original_fault,
-                        false,
-                    );
-                    let active = state.active.as_ref().unwrap();
-                    assert_eq!(active.info.fault, before.fault);
-                    assert_eq!(active.info.cleanup_faults, before.cleanup_faults);
-                }
-            }
+            drop(state);
             std::fs::remove_file(&path).unwrap();
             std::fs::rename(&original, &path).unwrap();
             fixture
@@ -999,17 +913,15 @@ async fn compaction_original_failure_survives_cancel_and_independent_save_failur
         assert_eq!(result.info.outcome, Some(outcome));
         assert_eq!(result.info.fault, primary);
         assert_eq!(result.info.cleanup_faults, cleanup);
-        assert_eq!(result.info.persistence, PersistenceState::Persisted);
-        assert!(result.info.persistence_fault.is_none());
         assert_eq!(model.calls.load(Ordering::SeqCst), 1);
         assert_eq!(markers(&fixture), 0);
     }
 }
 
 #[tokio::test]
-async fn compaction_prompt_cancellation_fences_terminal_handoff_then_resumes_original_range() {
+async fn compaction_prompt_cancellation_fences_terminal_handoff_then_commits_marker() {
     let model = UtilityModel::new(Vec::new(), false);
-    let (fixture, backend) = gated_fixture(model.clone(), Some(TestAppendFault::NoWrite));
+    let (fixture, backend) = gated_fixture(model.clone(), None);
     seed(&fixture, true).await;
     let raw = fixture
         .session
@@ -1022,6 +934,7 @@ async fn compaction_prompt_cancellation_fences_terminal_handoff_then_resumes_ori
         .state
         .lock()
         .unwrap()
+        .runner
         .active
         .as_ref()
         .unwrap()
@@ -1032,24 +945,6 @@ async fn compaction_prompt_cancellation_fences_terminal_handoff_then_resumes_ori
         .session
         .cancel(&fixture.connection.caller(), Some(&turn), true, None)
         .unwrap();
-    // Wait for the real terminal callback to reach the Session save fence.
-    // Utility child cancellation alone would not prove this: successful EOF
-    // already cancels that per-call token.
-    let history_waiting = fixture
-        .session
-        .state
-        .lock()
-        .unwrap()
-        .compaction
-        .as_ref()
-        .unwrap()
-        .history_waiting
-        .clone();
-    tokio::time::timeout(Duration::from_secs(5), history_waiting.acquire())
-        .await
-        .unwrap()
-        .unwrap()
-        .forget();
     let accepted = fixture
         .session
         .history(&fixture.connection.caller())
@@ -1062,42 +957,49 @@ async fn compaction_prompt_cancellation_fences_terminal_handoff_then_resumes_ori
             .state
             .lock()
             .unwrap()
+            .runner
             .active
             .as_ref()
             .unwrap()
             .save_cursor,
-        raw.len() + 1
+        raw.len()
     );
-    backend.release.add_permits(1);
-    until(&fixture, |state| {
-        !state.driver_running
-            && state
+    assert!(
+        matches!(
+            fixture
+                .session
+                .state
+                .lock()
+                .unwrap()
+                .compactor
                 .active
                 .as_ref()
-                .is_some_and(|active| active.info.state == TurnState::Finalizing)
-    })
-    .await;
-    assert_eq!(
-        fixture
-            .session
-            .history(&fixture.connection.caller())
-            .unwrap(),
-        accepted
+                .unwrap()
+                .activity
+                .state,
+            CompactionState::Committing { .. }
+        ),
+        "cancellation must not abort an already-committing compaction"
     );
-    fixture
-        .session
-        .resume(&fixture.connection.caller())
-        .unwrap();
+    backend.release.add_permits(1);
     let result = fixture
         .session
         .wait_turn(&fixture.connection.caller(), &turn)
         .await
         .unwrap();
     assert_eq!(result.info.outcome, Some(TurnOutcome::Cancelled));
-    assert_eq!(result.info.persistence, PersistenceState::Persisted);
-    assert!(
-        matches!(&result.history[..],[HistoryItem::User(user)] if user.input.as_text()=="fresh input must survive cancellation")
-    );
+    let snapshot = fixture
+        .session
+        .turn_result_snapshot(&fixture.connection.caller(), &turn)
+        .await
+        .unwrap();
+    assert!(matches!(
+        &snapshot.data.history[..],
+        [crate::TurnHistoryItemData {
+            item: crate::HistoryItemData::User { text, .. },
+            ..
+        }] if text == "fresh input must survive cancellation"
+    ));
     assert_eq!(markers(&fixture), 1);
     assert_eq!(backend.appends.load(Ordering::SeqCst), 1);
     assert!(
@@ -1120,7 +1022,7 @@ async fn compaction_automatic_af_rebuild_uses_new_projection_and_preserves_queue
     seed(&fixture, true).await;
     send(&fixture, "initial fresh input");
     model.entered().await;
-    let before = fixture.session.state.lock().unwrap().history_position;
+    let before = fixture.session.state.lock().unwrap().transcript.position;
     fixture
         .session
         .send(
@@ -1134,28 +1036,38 @@ async fn compaction_automatic_af_rebuild_uses_new_projection_and_preserves_queue
         )
         .unwrap();
     assert_eq!(
-        fixture.session.state.lock().unwrap().history_position,
+        fixture.session.state.lock().unwrap().transcript.position,
         before
     );
     model.utility_gate.as_ref().unwrap().add_permits(10);
-    until(&fixture, |state| state.completed.len() == 1).await;
-    let requests = model.requests.lock().unwrap();
-    let normal = requests
-        .iter()
-        .filter(|(utility, _, _)| !*utility)
-        .collect::<Vec<_>>();
-    assert_eq!(normal.len(), 1);
-    assert_eq!(normal[0].2.request_index, 0);
-    let json = serde_json::to_string(&normal[0].1).unwrap();
-    assert!(json.contains("<compaction-summary>"));
-    assert!(json.contains("A/F new instruction verbatim"));
-    assert!(json.contains("initial fresh input"));
+    until(&fixture, |state| state.runner.completed.len() == 1).await;
+    {
+        let requests = model.requests.lock().unwrap();
+        let normal = requests
+            .iter()
+            .filter(|(utility, _, _)| !*utility)
+            .collect::<Vec<_>>();
+        assert_eq!(normal.len(), 1);
+        assert_eq!(normal[0].2.request_index, 0);
+        let json = serde_json::to_string(&normal[0].1).unwrap();
+        assert!(json.contains("<compaction-summary>"));
+        assert!(json.contains("A/F new instruction verbatim"));
+        assert!(json.contains("initial fresh input"));
+    }
     assert_eq!(markers(&fixture), 1);
-    let state = fixture.session.state.lock().unwrap();
-    let result = state.completed.values().next().unwrap();
-    assert_eq!(result.info.requests, 1);
-    assert_eq!(result.history.len(), 3);
-    assert!(state.user_inputs.next_step().is_empty());
+    let turn_id = {
+        let state = fixture.session.state.lock().unwrap();
+        let result = state.runner.completed.values().next().unwrap();
+        assert_eq!(result.info.requests, 1);
+        assert!(state.inbox.user.next_step().is_empty());
+        result.info.id.clone()
+    };
+    let snapshot = fixture
+        .session
+        .turn_result_snapshot(&fixture.connection.caller(), &turn_id)
+        .await
+        .unwrap();
+    assert_eq!(snapshot.data.history.len(), 3);
 }
 
 struct VerboseTool {
@@ -1250,7 +1162,7 @@ async fn automatic_compaction_only_anchors_to_usage_from_the_current_projection(
             )
             .unwrap();
         model.utility_gate.as_ref().unwrap().add_permits(16);
-        until(&fixture, |state| state.completed.len() == 1).await;
+        until(&fixture, |state| state.runner.completed.len() == 1).await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         let checkpoints = records(&fixture)
             .into_iter()
@@ -1325,41 +1237,68 @@ async fn compaction_long_public_turn_covers_its_own_saved_tool_batches_without_r
     // Early completion still reaches the exact outcome/count assertions below.
     for expected in 1..=4 {
         until(&fixture, |state| {
-            !state.completed.is_empty()
+            !state.runner.completed.is_empty()
                 || state
+                    .runner
                     .active
                     .as_ref()
                     .is_some_and(|active| active.info.requests >= expected)
         })
         .await;
     }
-    until(&fixture, |state| state.completed.len() == 1).await;
-    let state = fixture.session.state.lock().unwrap();
-    let result = state.completed.values().next().unwrap();
-    assert_eq!(
-        result.info.outcome,
-        Some(TurnOutcome::Completed),
-        "{:?}",
-        result.info
-    );
-    assert_eq!(result.info.requests, 4);
-    assert_eq!(result.info.tool_rounds, 3);
-    assert_eq!(calls.load(Ordering::SeqCst), 3);
-    assert_eq!(result.history.len(), 8);
-    assert_eq!(*state.history, result.history);
-    assert!(
-        state.projection.as_ref().unwrap().marker.covered_items >= 3,
-        "first same-Turn tool batch must be covered"
-    );
-    let responses = result
-        .history
-        .iter()
-        .filter_map(|item| match item {
-            HistoryItem::Assistant(value) => Some(value.request_index),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(responses, vec![0, 1, 2, 3]);
+    until(&fixture, |state| state.runner.completed.len() == 1).await;
+    let (turn_id, covered_items) = {
+        let state = fixture.session.state.lock().unwrap();
+        let result = state.runner.completed.values().next().unwrap();
+        assert_eq!(
+            result.info.outcome,
+            Some(TurnOutcome::Completed),
+            "{:?}",
+            result.info
+        );
+        assert_eq!(result.info.requests, 4);
+        assert_eq!(result.info.tool_rounds, 3);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(state.transcript.runtime_items.len(), 8);
+        assert!(
+            state
+                .transcript
+                .projection
+                .as_ref()
+                .unwrap()
+                .marker
+                .covered_items
+                >= 3,
+            "first same-Turn tool batch must be covered"
+        );
+        let responses = state
+            .transcript
+            .runtime_items
+            .iter()
+            .filter_map(|item| match item {
+                HistoryItem::Assistant(value) => Some(value.request_index),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(responses, vec![0, 1, 2, 3]);
+        (
+            result.info.id.clone(),
+            state
+                .transcript
+                .projection
+                .as_ref()
+                .unwrap()
+                .marker
+                .covered_items,
+        )
+    };
+    let _ = covered_items;
+    let snapshot = fixture
+        .session
+        .turn_result_snapshot(&fixture.connection.caller(), &turn_id)
+        .await
+        .unwrap();
+    assert_eq!(snapshot.data.history.len(), 8);
     assert!(model.utility_calls.load(Ordering::SeqCst) > 0);
     assert_eq!(
         model
@@ -1374,32 +1313,34 @@ async fn compaction_long_public_turn_covers_its_own_saved_tool_batches_without_r
 }
 
 #[tokio::test]
-async fn compaction_partial_marker_failure_stays_blocked_and_force_does_not_release_owner() {
+async fn compaction_partial_marker_failure_stays_blocked_until_valid_history_on_resume() {
     let model = UtilityModel::new(Vec::new(), false);
     let (fixture, backend) = gated_fixture(model.clone(), Some(TestAppendFault::Prefix(17)));
     seed(&fixture, false).await;
     start(&fixture);
     backend.entered.acquire().await.unwrap().forget();
     backend.release.add_permits(1);
-    until(&fixture, |state| {
-        state
-            .history_work
+    until(&fixture, |state| state.lifecycle.block_reason.is_some()).await;
+    assert_eq!(
+        fixture
+            .session
+            .state
+            .lock()
+            .unwrap()
+            .lifecycle
+            .block_reason
             .as_ref()
-            .is_some_and(|work| work.fault.is_some())
-    })
-    .await;
+            .unwrap()
+            .kind(),
+        Some(FaultKind::SessionHistoryWriteFailed)
+    );
     let before = read_history_bytes(fixture.store.canonical_path().join("history.jsonl")).unwrap();
-    fixture.session.begin_host_shutdown_owned(true);
     fixture
         .session
         .resume(&fixture.connection.caller())
         .unwrap();
     until(&fixture, |state| {
-        state
-            .history_work
-            .as_ref()
-            .is_some_and(|work| work.fault.is_some())
-            && !state.history_work.as_ref().is_some_and(|work| work.running)
+        !state.runner.preparing && state.lifecycle.block_reason.is_none()
     })
     .await;
     assert_eq!(
@@ -1409,16 +1350,18 @@ async fn compaction_partial_marker_failure_stays_blocked_and_force_does_not_rele
     assert!(
         fixture
             .session
-            .release_host_resources_owned()
-            .await
-            .is_err()
+            .state
+            .lock()
+            .unwrap()
+            .transcript
+            .projection
+            .is_none()
     );
-    assert!(fixture.session.state.lock().unwrap().projection.is_none());
     assert_eq!(backend.appends.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
-async fn compaction_memory_keeps_projection_through_unload_without_creating_files_or_turn() {
+async fn compaction_memory_releases_ram_on_unload_and_reloads_projection_without_files() {
     let directory = tempfile::tempdir().unwrap();
     let model = UtilityModel::new(Vec::new(), false);
     let host_id = HostId::new().unwrap();
@@ -1431,7 +1374,8 @@ async fn compaction_memory_keeps_projection_through_unload_without_creating_file
         ..SessionConfig::default()
     };
     config.execution.compaction.target_percent = 20;
-    let raw = seed_entries(3)
+    let entries = seed_entries(3);
+    let raw = entries
         .iter()
         .filter_map(HistoryEntry::runtime_item)
         .collect::<Vec<_>>();
@@ -1443,51 +1387,115 @@ async fn compaction_memory_keeps_projection_through_unload_without_creating_file
         config,
         access,
         UtilityResources::new(model, ToolSet::default()),
-        Arc::new(MemoryHistory),
-        raw.clone(),
+        Arc::new(MemoryHistory::default()),
+        Vec::new(),
         Arc::new(AtomicBool::new(true)),
     );
-    session.pause(&connection.caller()).unwrap();
     session
-        .compact(
+        .backend
+        .append(test_history_records(&session.id, entries))
+        .await
+        .unwrap();
+    session
+        .control(
             &connection.caller(),
-            CompactRequest {
+            SessionControlRequest {
+                target: session.session_ref(),
                 operation_id: OperationId::new().unwrap(),
             },
+            SessionControlAction::Load,
         )
         .unwrap();
     let mut states = session.snapshots.subscribe();
     tokio::time::timeout(Duration::from_secs(5), async {
-        while session.state.lock().unwrap().compaction.is_some() {
+        loop {
+            {
+                let state = session.state.lock().unwrap();
+                if state.transcript.loaded && !state.runner.preparing {
+                    break;
+                }
+            }
             states.changed().await.unwrap();
         }
     })
     .await
     .unwrap();
-    let projection = session.state.lock().unwrap().projection.clone().unwrap();
+    session.pause(&connection.caller()).unwrap();
+    session
+        .compact(
+            &connection.caller(),
+            CompactRequest {
+                target: session.session_ref(),
+                operation_id: OperationId::new().unwrap(),
+            },
+        )
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while session.state.lock().unwrap().compactor.active.is_some() {
+            states.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    let projection = session
+        .state
+        .lock()
+        .unwrap()
+        .transcript
+        .projection
+        .clone()
+        .unwrap();
     session
         .control(
             &connection.caller(),
             SessionControlRequest {
+                target: session.session_ref(),
                 operation_id: OperationId::new().unwrap(),
             },
-            SessionControlKind::Unload,
+            SessionControlAction::Unload,
         )
         .unwrap();
-    let state = session.state.lock().unwrap();
-    assert_eq!(state.projection.as_ref(), Some(&projection));
-    assert_eq!(*state.history, raw);
-    assert!(state.paused);
-    assert!(state.completed.is_empty());
-    assert!(matches!(
-        &state.last_compaction.as_ref().unwrap().state,
-        CompactionState::Finished {
-            result: CompactionOutcome::Compacted {
-                persistence: PersistenceState::NotApplicable,
-                ..
+    {
+        let state = session.state.lock().unwrap();
+        assert!(state.transcript.projection.is_none());
+        assert!(state.transcript.runtime_items.is_empty());
+        assert!(state.transcript.records.is_none());
+        assert!(!state.transcript.loaded);
+        assert!(state.lifecycle.paused);
+        assert!(state.runner.completed.is_empty());
+        assert!(matches!(
+            &state.compactor.last.as_ref().unwrap().state,
+            CompactionState::Finished {
+                result: CompactionOutcome::Compacted { .. }
             }
+        ));
+    }
+    session
+        .control(
+            &connection.caller(),
+            SessionControlRequest {
+                target: session.session_ref(),
+                operation_id: OperationId::new().unwrap(),
+            },
+            SessionControlAction::Load,
+        )
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            {
+                let state = session.state.lock().unwrap();
+                if state.transcript.loaded && !state.runner.preparing {
+                    break;
+                }
+            }
+            states.changed().await.unwrap();
         }
-    ));
+    })
+    .await
+    .unwrap();
+    let state = session.state.lock().unwrap();
+    assert_eq!(state.transcript.projection.as_ref(), Some(&projection));
+    assert_eq!(*state.transcript.runtime_items, raw);
     assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
 }
 
@@ -1526,12 +1534,16 @@ async fn compaction_old_missing_result_remains_unknown_and_no_tool_is_replayed()
         .control(
             &fixture.connection.caller(),
             SessionControlRequest {
+                target: fixture.session.session_ref(),
                 operation_id: OperationId::new().unwrap(),
             },
-            SessionControlKind::Load,
+            SessionControlAction::Load,
         )
         .unwrap();
-    until(&fixture, |state| state.history_loaded && !state.preparing).await;
+    until(&fixture, |state| {
+        state.transcript.loaded && !state.runner.preparing
+    })
+    .await;
     {
         fixture
             .session
@@ -1564,15 +1576,26 @@ async fn compaction_old_missing_result_remains_unknown_and_no_tool_is_replayed()
     assert!(source.contains("old-missing"));
     assert!(source.contains("missing; execution and outcome are unknown"));
     send(&fixture, "continue with recorded facts");
-    until(&fixture, |state| state.completed.len() == 1).await;
+    until(&fixture, |state| state.runner.completed.len() == 1).await;
     let state = fixture.session.state.lock().unwrap();
     assert!(
         state
-            .history
+            .transcript
+            .runtime_items
             .iter()
             .all(|item| !matches!(item, HistoryItem::ToolResult(_)))
     );
-    assert_eq!(state.completed.values().next().unwrap().info.tool_rounds, 0);
+    assert_eq!(
+        state
+            .runner
+            .completed
+            .values()
+            .next()
+            .unwrap()
+            .info
+            .tool_rounds,
+        0
+    );
 }
 
 #[tokio::test]
@@ -1585,7 +1608,16 @@ async fn compaction_manual_first_holds_startup_while_other_session_runs_and_grac
     model.entered().await;
     send(&fixture, "unpaused queue waits for compaction");
     assert_eq!(resources.prepare_entered.available_permits(), 0);
-    assert!(fixture.session.state.lock().unwrap().active.is_none());
+    assert!(
+        fixture
+            .session
+            .state
+            .lock()
+            .unwrap()
+            .runner
+            .active
+            .is_none()
+    );
     let other = setup(
         UtilityResources::new(
             UtilityModel::new(vec![final_events("other session runs")], false),
@@ -1594,7 +1626,7 @@ async fn compaction_manual_first_holds_startup_while_other_session_runs_and_grac
         |inner| inner,
     );
     send(&other, "independent work");
-    until(&other, |state| state.completed.len() == 1).await;
+    until(&other, |state| state.runner.completed.len() == 1).await;
     fixture.session.begin_host_shutdown_owned(false);
     assert!(!fixture.session.shutdown_status_owned().drained);
     assert!(
@@ -1603,7 +1635,8 @@ async fn compaction_manual_first_holds_startup_while_other_session_runs_and_grac
             .state
             .lock()
             .unwrap()
-            .compaction
+            .compactor
+            .active
             .as_ref()
             .unwrap()
             .activity
@@ -1611,7 +1644,7 @@ async fn compaction_manual_first_holds_startup_while_other_session_runs_and_grac
     );
     model.utility_gate.as_ref().unwrap().add_permits(10);
     until(&fixture, |state| {
-        state.completed.len() == 1 && !state.driver_running
+        state.runner.completed.len() == 1 && !state.runner.driver_running
     })
     .await;
     assert!(fixture.session.shutdown_status_owned().drained);
@@ -1646,7 +1679,8 @@ async fn compaction_close_cancels_utility_without_marker_and_retains_preclose_hi
             .state
             .lock()
             .unwrap()
-            .compaction
+            .compactor
+            .active
             .as_ref()
             .unwrap()
             .activity
@@ -1676,7 +1710,7 @@ async fn compaction_close_cancels_utility_without_marker_and_retains_preclose_hi
             .all(|(_, _, context)| context.cancellation.is_cancelled())
     );
     assert_eq!(
-        fixture.session.state.lock().unwrap().lifecycle,
+        fixture.session.state.lock().unwrap().lifecycle.lifecycle,
         SessionLifecycle::Closing
     );
 }
@@ -1720,20 +1754,21 @@ async fn compaction_automatic_old_missing_tail_keeps_unknown_exchange_usable() {
         };
     }
     send(&fixture, "new input after the historical missing result");
-    until(&fixture, |state| state.completed.len() == 1).await;
+    until(&fixture, |state| state.runner.completed.len() == 1).await;
     let state = fixture.session.state.lock().unwrap();
-    let result = state.completed.values().next().unwrap();
+    let result = state.runner.completed.values().next().unwrap();
     assert_eq!(
         result.info.outcome,
         Some(TurnOutcome::Completed),
         "{:?}; {:?}",
         result.info,
-        state.last_compaction
+        state.compactor.last
     );
     assert_eq!(result.info.tool_rounds, 0);
     assert!(
         state
-            .history
+            .transcript
+            .runtime_items
             .iter()
             .all(|item| !matches!(item, HistoryItem::ToolResult(_)))
     );
@@ -1769,10 +1804,14 @@ async fn automatic_and_manual_summary_use_independent_budget_and_one_operation_d
         {
             let state = fixture.session.state.lock().unwrap();
             assert!(matches!(
-                state.compaction.as_ref().map(|work| &work.activity.state),
+                state
+                    .compactor
+                    .active
+                    .as_ref()
+                    .map(|work| &work.activity.state),
                 Some(CompactionState::Summarizing {})
             ));
-            assert!(state.last_compaction.as_ref().is_none_or(|work| !matches!(
+            assert!(state.compactor.last.as_ref().is_none_or(|work| !matches!(
                 work.state,
                 CompactionState::Finished {
                     result: CompactionOutcome::Failed { .. }
@@ -1781,13 +1820,14 @@ async fn automatic_and_manual_summary_use_independent_budget_and_one_operation_d
         }
         model.utility_gate.as_ref().unwrap().add_permits(20);
         if automatic {
-            until(&fixture, |state| state.completed.len() == 1).await;
+            until(&fixture, |state| state.runner.completed.len() == 1).await;
             assert_eq!(
                 fixture
                     .session
                     .state
                     .lock()
                     .unwrap()
+                    .runner
                     .completed
                     .values()
                     .next()
@@ -1817,293 +1857,251 @@ async fn automatic_and_manual_summary_use_independent_budget_and_one_operation_d
 }
 
 #[tokio::test]
-async fn automatic_compaction_preserves_bound_input_positions_through_save_and_reconcile() {
+async fn automatic_compaction_preserves_bound_input_positions_and_cold_snapshot() {
     use crate::{
         ActivityEvent, HistoryItemData, HistoryRecordData, ObservationEvent,
         ObservationNotification,
     };
 
-    for fault in [None, Some(TestAppendFault::FullWrite)] {
-        let fails = fault.is_some();
-        let model = UtilityModel::new(
-            vec![
-                final_events(&"prior result ".repeat(250)),
-                final_events("second reply 🦀"),
-            ],
-            true,
-        );
-        let (fixture, backend) = gated_fixture(model.clone(), fault);
-        let caller = fixture.connection.caller();
-        fixture
-            .session
-            .state
-            .lock()
-            .unwrap()
-            .info
-            .config
-            .execution
-            .compaction
-            .enabled = false;
-        send(&fixture, &"original task ".repeat(80));
-        until(&fixture, |state| {
-            state.completed.len() == 1 && !state.driver_running
-        })
-        .await;
-        assert_eq!(records(&fixture).len(), 3);
-        fixture
-            .session
-            .state
-            .lock()
-            .unwrap()
-            .info
-            .config
-            .execution
-            .compaction = CompactionSettings {
-            enabled: true,
-            trigger_percent: 20,
-            target_percent: 10,
-        };
-        let mut events = fixture
-            .access
-            .observation
-            .register(
-                &caller,
-                &fixture.access,
-                SubscribeRequest {
-                    scope: SubscriptionScope::Session {
-                        agent_id: fixture.session.agent_id.clone(),
-                        session_id: fixture.session.id.clone(),
-                    },
-                    categories: BTreeSet::from([EventCategory::Completion, EventCategory::Message]),
+    let model = UtilityModel::new(
+        vec![
+            final_events(&"prior result ".repeat(250)),
+            final_events("second reply 🦀"),
+        ],
+        true,
+    );
+    let (fixture, backend) = gated_fixture(model.clone(), None);
+    let caller = fixture.connection.caller();
+    fixture
+        .session
+        .state
+        .lock()
+        .unwrap()
+        .info
+        .config
+        .execution
+        .compaction
+        .enabled = false;
+    send(&fixture, &"original task ".repeat(80));
+    until(&fixture, |state| {
+        state.runner.completed.len() == 1 && !state.runner.driver_running
+    })
+    .await;
+    assert_eq!(records(&fixture).len(), 3);
+    fixture
+        .session
+        .state
+        .lock()
+        .unwrap()
+        .info
+        .config
+        .execution
+        .compaction = CompactionSettings {
+        enabled: true,
+        trigger_percent: 20,
+        target_percent: 10,
+    };
+    let mut events = fixture
+        .access
+        .observation
+        .register(
+            &caller,
+            &fixture.access,
+            SubscribeRequest {
+                scope: SubscriptionScope::Session {
+                    agent_id: fixture.session.agent_id.clone(),
+                    session_id: fixture.session.id.clone(),
                 },
-            )
-            .unwrap();
-        send(&fixture, "second Turn input 原文");
-        model.entered().await;
-        fixture
-            .session
-            .send(
-                &caller,
-                MessageInput {
-                    message_id: MessageId::new().unwrap(),
-                    mode: MessageMode::Steer,
-                    text: "steering input accepted during compaction 🦀".into(),
-                    in_reply_to: None,
-                },
-            )
-            .unwrap();
-        model.utility_gate.as_ref().unwrap().add_permits(10);
-        backend.entered.acquire().await.unwrap().forget();
-        let original_input = {
-            let state = fixture.session.state.lock().unwrap();
-            let rows = state.readable_history.as_ref().unwrap();
-            assert_eq!(rows.len(), 4);
-            assert_eq!(rows[3].position, 3);
-            assert_eq!(state.history_position, 5);
-            assert_eq!(state.active.as_ref().unwrap().save_cursor, 3);
-            HistoryRecordData::from_record(&rows[3], AgentSource::Native)
-        };
-        backend.release.add_permits(1);
-        let pending_marker = if fails {
-            until(&fixture, |state| {
-                !state.driver_running
-                    && state
-                        .history_work
-                        .as_ref()
-                        .is_some_and(|work| work.fault.is_some())
-            })
-            .await;
-            let disk = records(&fixture);
-            assert_eq!(disk.len(), 5);
-            assert_eq!(
-                serde_json::to_value(HistoryRecordData::from_record(
-                    &disk[3],
-                    AgentSource::Native
-                ))
-                .unwrap(),
-                serde_json::to_value(&original_input).unwrap()
-            );
-            {
-                let state = fixture.session.state.lock().unwrap();
-                assert_eq!(state.readable_history.as_ref().unwrap().len(), 4);
-                assert_eq!(
-                    state.readable_history.as_ref().unwrap()[3].recorded_at,
-                    original_input.recorded_at
-                );
-            }
-            fixture.session.resume(&caller).unwrap();
-            Some(disk[4].clone())
-        } else {
-            None
-        };
-        let completed = if fails { 3 } else { 2 };
-        until(&fixture, |state| {
-            state.completed.len() == completed && !state.driver_running
-        })
-        .await;
-        assert_eq!(backend.appends.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            backend.reconciles.load(Ordering::SeqCst),
-            usize::from(fails)
-        );
-        assert_eq!(model.utility_calls.load(Ordering::SeqCst), 1);
+                categories: BTreeSet::from([EventCategory::Completion, EventCategory::Message]),
+            },
+        )
+        .unwrap();
+    send(&fixture, "second Turn input 原文");
+    model.entered().await;
+    fixture
+        .session
+        .send(
+            &caller,
+            MessageInput {
+                message_id: MessageId::new().unwrap(),
+                mode: MessageMode::Steer,
+                text: "steering input accepted during compaction 🦀".into(),
+                in_reply_to: None,
+            },
+        )
+        .unwrap();
+    model.utility_gate.as_ref().unwrap().add_permits(10);
+    backend.entered.acquire().await.unwrap().forget();
+    let original_input = {
+        let state = fixture.session.state.lock().unwrap();
+        let rows = state.transcript.records.as_ref().unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[3].position, 3);
+        assert_eq!(state.transcript.position, 4);
+        assert_eq!(state.runner.active.as_ref().unwrap().save_cursor, 2);
+        HistoryRecordData::from_record(&rows[3], AgentSource::Native)
+    };
+    backend.release.add_permits(1);
+    until(&fixture, |state| {
+        state.runner.completed.len() == 2 && !state.runner.driver_running
+    })
+    .await;
+    assert_eq!(backend.appends.load(Ordering::SeqCst), 1);
+    assert_eq!(model.utility_calls.load(Ordering::SeqCst), 1);
 
-        let request = HistoryReadRequest {
-            cursor: None,
-            limit: 100,
-            direction: HistoryDirection::Forward,
-        };
-        let rows = fixture
-            .session
-            .history_read(&caller, &request)
-            .await
-            .unwrap()
-            .data
-            .items;
-        let disk = records(&fixture);
-        let projected = disk
-            .iter()
-            .map(|record| HistoryRecordData::from_record(record, AgentSource::Native))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            serde_json::to_value(&rows).unwrap(),
-            serde_json::to_value(&projected).unwrap()
-        );
-        assert_eq!(
-            rows.iter().map(|row| row.position).collect::<Vec<_>>(),
-            (0..rows.len() as u64).collect::<Vec<_>>()
-        );
-        assert_eq!(
-            serde_json::to_value(&rows[3]).unwrap(),
-            serde_json::to_value(&original_input).unwrap()
-        );
-        assert!(matches!(
-            &rows[4].item,
-            HistoryItemData::Compaction {
-                source_position: 4,
-                covered_items: 2,
-                ..
-            }
-        ));
-        assert_eq!(markers(&fixture), 1);
-        if let Some(marker) = pending_marker {
-            assert_eq!(disk[4], marker);
+    let request = HistoryReadRequest {
+        cursor: None,
+        limit: 100,
+        direction: HistoryDirection::Forward,
+    };
+    let rows = fixture
+        .session
+        .history_read(&caller, &request)
+        .await
+        .unwrap()
+        .data
+        .items;
+    let disk = records(&fixture);
+    let projected = disk
+        .iter()
+        .map(|record| HistoryRecordData::from_record(record, AgentSource::Native))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        serde_json::to_value(&rows).unwrap(),
+        serde_json::to_value(&projected).unwrap()
+    );
+    assert_eq!(
+        rows.iter().map(|row| row.position).collect::<Vec<_>>(),
+        (0..rows.len() as u64).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        serde_json::to_value(&rows[3]).unwrap(),
+        serde_json::to_value(&original_input).unwrap()
+    );
+    assert!(matches!(
+        &rows[4].item,
+        HistoryItemData::Compaction {
+            source_position: 4,
+            covered_items: 2,
+            ..
         }
-        let turns = fixture
+    ));
+    assert_eq!(markers(&fixture), 1);
+    let turns = fixture
+        .session
+        .state
+        .lock()
+        .unwrap()
+        .runner
+        .completion_order
+        .clone();
+    let mut retained = Vec::new();
+    for turn in &turns {
+        let result = fixture
             .session
-            .state
-            .lock()
-            .unwrap()
-            .completion_order
-            .clone();
-        let mut retained = Vec::new();
-        for turn in &turns {
-            let result = fixture
-                .session
-                .turn_result_snapshot(&caller, turn)
-                .await
-                .unwrap();
-            for item in &result.data.history {
-                assert_eq!(rows[item.position as usize].turn_id.as_ref(), Some(turn));
-                assert_eq!(rows[item.position as usize].recorded_at, item.recorded_at);
-            }
-            retained.push(result);
-        }
-        let mut bound = Vec::new();
-        let mut finished = 0;
-        while finished < completed - 1 {
-            let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
-            let ObservationNotification::Event(push) = event else {
-                panic!("unexpected resync")
-            };
-            match push.event {
-                ObservationEvent::Activity(ActivityEvent::MessageBound { data, .. }) => {
-                    let position = data.history_position.unwrap();
-                    assert_eq!(data.recorded_at, Some(rows[position as usize].recorded_at));
-                    assert!(
-                        matches!(&rows[position as usize].item, HistoryItemData::User { received_at: Some(received), .. } if *received == data.received_at)
-                    );
-                    bound.push(position);
-                }
-                ObservationEvent::Activity(ActivityEvent::ModelFinished { data, .. }) => {
-                    assert_eq!(
-                        data.recorded_at,
-                        rows[data.history_position as usize].recorded_at
-                    );
-                    assert!(matches!(
-                        rows[data.history_position as usize].item,
-                        HistoryItemData::Assistant { .. }
-                    ));
-                }
-                ObservationEvent::Activity(ActivityEvent::TurnFinished { data, .. }) => {
-                    let row = &rows[data.history_position.unwrap() as usize];
-                    assert_eq!(data.recorded_at, Some(row.recorded_at));
-                    assert!(
-                        matches!(&row.item, HistoryItemData::TurnFinished { terminal } if Some(terminal.finished_at) == data.finished_at)
-                    );
-                    finished += 1;
-                }
-                _ => {}
-            }
-        }
-        assert_eq!(bound, [3, if fails { 6 } else { 5 }]);
-
-        let resources = fixture.session.resources_owned().unwrap();
-        let config = fixture.session.info(&caller).unwrap().config;
-        fixture.session.begin_host_shutdown_owned(true);
-        fixture.session.wait_quiescent_owned().await;
-        fixture
-            .session
-            .release_host_resources_owned()
+            .turn_result_snapshot(&caller, turn)
             .await
             .unwrap();
-        let incarnation = HostIncarnation::new().unwrap();
-        let access = ConnectionRegistry::new(fixture.session.host_id.clone(), incarnation.clone());
-        let connection = access.connect().unwrap();
-        let cold = SessionController::new(
-            fixture.session.id.clone(),
-            fixture.session.agent_id.clone(),
-            fixture.session.host_id.clone(),
-            incarnation,
-            config,
-            access,
-            resources,
-            Arc::new(JournalHistory::new(fixture.store.clone())),
-            Vec::new(),
-            Arc::new(AtomicBool::new(true)),
-        );
-        let cold_rows = cold
-            .history_read(&connection.caller(), &request)
-            .await
-            .unwrap()
-            .data
-            .items;
-        assert_eq!(
-            serde_json::to_value(cold_rows).unwrap(),
-            serde_json::to_value(&rows).unwrap()
-        );
-        for (turn, original) in turns.iter().zip(retained) {
-            let saved = cold
-                .turn_result_snapshot(&connection.caller(), turn)
-                .await
-                .unwrap();
-            assert!(saved.source.load_id.is_none());
-            assert_eq!(
-                serde_json::to_value(saved.data.history).unwrap(),
-                serde_json::to_value(original.data.history).unwrap()
-            );
-            let terminal = saved.data.saved_terminal.unwrap();
-            let state = original.data.info.unwrap();
-            assert_eq!(state.history_position, Some(terminal.position));
-            assert_eq!(state.recorded_at, Some(terminal.recorded_at));
-            assert_eq!(state.finished_at, Some(terminal.finished_at));
+        for item in &result.data.history {
+            assert_eq!(rows[item.position as usize].turn_id.as_ref(), Some(turn));
+            assert_eq!(rows[item.position as usize].recorded_at, item.recorded_at);
         }
-        assert!(!cold.state.lock().unwrap().history_loaded);
+        retained.push(result);
     }
+    let mut bound = Vec::new();
+    let mut finished = 0;
+    while finished < 1 {
+        let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let ObservationNotification::Event(push) = event else {
+            panic!("unexpected resync")
+        };
+        match push.event {
+            ObservationEvent::Activity(ActivityEvent::MessageBound { data, .. }) => {
+                let position = data.history_position.unwrap();
+                assert_eq!(data.recorded_at, Some(rows[position as usize].recorded_at));
+                assert!(
+                    matches!(&rows[position as usize].item, HistoryItemData::User { received_at: Some(received), .. } if *received == data.received_at)
+                );
+                bound.push(position);
+            }
+            ObservationEvent::Activity(ActivityEvent::ModelFinished { data, .. }) => {
+                assert_eq!(
+                    data.recorded_at,
+                    rows[data.history_position as usize].recorded_at
+                );
+                assert!(matches!(
+                    rows[data.history_position as usize].item,
+                    HistoryItemData::Assistant { .. }
+                ));
+            }
+            ObservationEvent::Activity(ActivityEvent::TurnFinished { data, .. }) => {
+                let row = &rows[data.history_position.unwrap() as usize];
+                assert_eq!(data.recorded_at, Some(row.recorded_at));
+                assert!(
+                    matches!(&row.item, HistoryItemData::TurnFinished { terminal } if Some(terminal.finished_at) == data.finished_at)
+                );
+                finished += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(bound, [3, 5]);
+
+    let resources = fixture.session.resources_owned().unwrap();
+    let config = fixture.session.info(&caller).unwrap().config;
+    fixture.session.begin_host_shutdown_owned(true);
+    fixture.session.wait_quiescent_owned().await;
+    fixture
+        .session
+        .release_host_resources_owned()
+        .await
+        .unwrap();
+    let incarnation = HostIncarnation::new().unwrap();
+    let access = ConnectionRegistry::new(fixture.session.host_id.clone(), incarnation.clone());
+    let connection = access.connect().unwrap();
+    let cold = SessionController::new(
+        fixture.session.id.clone(),
+        fixture.session.agent_id.clone(),
+        fixture.session.host_id.clone(),
+        incarnation,
+        config,
+        access,
+        resources,
+        Arc::new(JournalHistory::new(fixture.store.clone())),
+        Vec::new(),
+        Arc::new(AtomicBool::new(true)),
+    );
+    let cold_rows = cold
+        .history_read(&connection.caller(), &request)
+        .await
+        .unwrap()
+        .data
+        .items;
+    assert_eq!(
+        serde_json::to_value(cold_rows).unwrap(),
+        serde_json::to_value(&rows).unwrap()
+    );
+    for (turn, original) in turns.iter().zip(retained) {
+        let saved = cold
+            .turn_result_snapshot(&connection.caller(), turn)
+            .await
+            .unwrap();
+        assert!(saved.source.load_id.is_none());
+        assert_eq!(
+            serde_json::to_value(saved.data.history).unwrap(),
+            serde_json::to_value(original.data.history).unwrap()
+        );
+        let terminal = saved.data.saved_terminal.unwrap();
+        let state = original.data.info.unwrap();
+        assert_eq!(state.history_position, Some(terminal.position));
+        assert_eq!(state.recorded_at, Some(terminal.recorded_at));
+        assert_eq!(state.finished_at, Some(terminal.finished_at));
+    }
+    assert!(!cold.state.lock().unwrap().transcript.loaded);
 }
 
 #[tokio::test]
@@ -2131,7 +2129,14 @@ async fn selecting_before_compaction_excludes_future_summary_from_actual_model_r
             result: CompactionOutcome::Compacted { .. }
         }
     ));
-    let original_projection = fixture.session.state.lock().unwrap().projection.clone();
+    let original_projection = fixture
+        .session
+        .state
+        .lock()
+        .unwrap()
+        .transcript
+        .projection
+        .clone();
     fixture
         .session
         .tree_select(
@@ -2143,10 +2148,19 @@ async fn selecting_before_compaction_excludes_future_summary_from_actual_model_r
         )
         .await
         .unwrap();
-    assert!(fixture.session.state.lock().unwrap().projection.is_none());
+    assert!(
+        fixture
+            .session
+            .state
+            .lock()
+            .unwrap()
+            .transcript
+            .projection
+            .is_none()
+    );
     send(&fixture, "new branch input");
     until(&fixture, |state| {
-        state.completed.len() == 1 && state.active.is_none()
+        state.runner.completed.len() == 1 && state.runner.active.is_none()
     })
     .await;
     {
@@ -2204,7 +2218,7 @@ async fn selecting_before_compaction_excludes_future_summary_from_actual_model_r
         .await
         .unwrap();
     assert_eq!(
-        fixture.session.state.lock().unwrap().projection,
+        fixture.session.state.lock().unwrap().transcript.projection,
         original_projection
     );
 }

@@ -805,119 +805,49 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "minicore-host"
-version = "0.16.8"
-dependencies = [
- "minicore-host-config",
- "minicore-host-core",
- "minicore-host-diagnostics",
- "minicore-host-protocol",
- "minicore-host-resources",
- "minicore-host-transport",
- "rcgen",
- "serde_json",
- "tempfile",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "minicore-host-acp"
-version = "0.16.8"
-dependencies = [
- "getrandom 0.4.3",
- "minicore-host-config",
- "minicore-host-core",
- "minicore-host-protocol",
- "minicore-host-runtime",
- "serde",
- "serde_json",
- "subtle",
- "tempfile",
- "thiserror",
- "time",
- "tokio",
- "tokio-util",
- "tracing",
-]
-
-[[package]]
-name = "minicore-host-compaction"
-version = "0.16.8"
+version = "0.17.0"
 dependencies = [
  "futures-util",
+ "minicore-host-core",
  "minicore-host-protocol",
  "minicore-host-provider",
  "minicore-host-runtime",
- "serde_json",
- "thiserror",
- "tokio",
- "tokio-util",
-]
-
-[[package]]
-name = "minicore-host-config"
-version = "0.16.8"
-dependencies = [
- "minicore-host-protocol",
+ "rcgen",
  "serde",
  "serde_json",
  "tempfile",
- "url",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "tracing",
+ "tracing-core",
 ]
 
 [[package]]
 name = "minicore-host-core"
-version = "0.16.8"
+version = "0.17.0"
 dependencies = [
  "futures-util",
- "minicore-host-compaction",
- "minicore-host-config",
- "minicore-host-diagnostics",
+ "getrandom 0.4.3",
+ "ignore",
  "minicore-host-protocol",
  "minicore-host-provider",
  "minicore-host-runtime",
- "minicore-host-storage",
- "minicore-host-workspace",
+ "nix 0.30.1",
+ "process-wrap",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
+ "similar",
  "subtle",
  "tempfile",
  "thiserror",
- "tokio",
- "tokio-util",
- "tracing",
-]
-
-[[package]]
-name = "minicore-host-diagnostics"
-version = "0.16.8"
-dependencies = [
- "minicore-host-protocol",
- "serde",
- "serde_json",
- "tempfile",
  "time",
  "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "minicore-host-local-tools"
-version = "0.16.8"
-dependencies = [
- "futures-util",
- "minicore-host-provider",
- "minicore-host-runtime",
- "minicore-host-workspace",
- "nix 0.30.1",
- "process-wrap",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
  "tokio-util",
+ "tracing",
+ "url",
  "winapi-util",
  "windows-permissions",
  "windows-sys 0.61.2",
@@ -926,7 +856,7 @@ dependencies = [
 
 [[package]]
 name = "minicore-host-protocol"
-version = "0.16.8"
+version = "0.17.0"
 dependencies = [
  "getrandom 0.4.3",
  "serde",
@@ -936,13 +866,13 @@ dependencies = [
 
 [[package]]
 name = "minicore-host-provider"
-version = "0.16.8"
+version = "0.17.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
  "futures-util",
  "httpdate",
- "minicore-host-diagnostics",
+ "minicore-host-protocol",
  "minicore-host-runtime",
  "percent-encoding",
  "rcgen",
@@ -950,7 +880,6 @@ dependencies = [
  "rustls-native-certs",
  "serde",
  "serde_json",
- "sha2",
  "tempfile",
  "thiserror",
  "tokio",
@@ -959,115 +888,24 @@ dependencies = [
  "tokio-util",
  "tracing",
  "webpki-roots",
-]
-
-[[package]]
-name = "minicore-host-resources"
-version = "0.16.8"
-dependencies = [
- "minicore-host-acp",
- "minicore-host-core",
- "minicore-host-local-tools",
- "minicore-host-protocol",
- "minicore-host-provider",
- "minicore-host-runtime",
- "minicore-host-storage",
- "minicore-host-tools",
- "minicore-host-workspace",
- "serde_json",
- "tempfile",
- "tokio",
 ]
 
 [[package]]
 name = "minicore-host-runtime"
-version = "0.16.8"
+version = "0.17.0"
 dependencies = [
  "futures-util",
  "getrandom 0.4.3",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "tokio-util",
-]
-
-[[package]]
-name = "minicore-host-storage"
-version = "0.16.8"
-dependencies = [
  "minicore-host-protocol",
- "minicore-host-runtime",
- "rustix",
  "serde",
  "serde_json",
- "sha2",
  "tempfile",
  "thiserror",
- "winapi-util",
- "windows-permissions",
- "winsafe",
-]
-
-[[package]]
-name = "minicore-host-tools"
-version = "0.16.8"
-dependencies = [
- "futures-util",
- "minicore-host-core",
- "minicore-host-diagnostics",
- "minicore-host-local-tools",
- "minicore-host-protocol",
- "minicore-host-runtime",
- "minicore-host-workspace",
- "serde",
- "serde_json",
+ "time",
  "tokio",
  "tokio-util",
  "tracing",
-]
-
-[[package]]
-name = "minicore-host-transport"
-version = "0.16.8"
-dependencies = [
- "futures-util",
- "minicore-host-core",
- "minicore-host-diagnostics",
- "minicore-host-protocol",
- "minicore-host-provider",
- "minicore-host-resources",
- "minicore-host-runtime",
- "minicore-host-storage",
- "minicore-host-workspace",
- "rcgen",
- "rustls-native-certs",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tokio-rustls",
- "tokio-tungstenite",
- "tracing",
- "tracing-core",
- "webpki-roots",
-]
-
-[[package]]
-name = "minicore-host-workspace"
-version = "0.16.8"
-dependencies = [
- "ignore",
- "minicore-host-protocol",
- "regex",
- "serde",
- "serde_json",
- "sha2",
- "similar",
- "tempfile",
- "thiserror",
- "tokio",
- "tokio-util",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -1332,18 +1170,6 @@ dependencies = [
  "time",
  "x509-parser",
  "yasna",
-]
-
-[[package]]
-name = "regex"
-version = "1.13.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f020237b6c8eed93db2e2cb53c00c60a8e1bc73da7d073199a1180401450218d"
-dependencies = [
- "aho-corasick",
- "memchr",
- "regex-automata",
- "regex-syntax",
 ]
 
 [[package]]

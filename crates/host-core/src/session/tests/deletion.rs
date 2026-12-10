@@ -15,14 +15,14 @@ impl HistoryBackend for DeleteGateJournal {
     fn load(&self) -> LoadFuture<'_> {
         self.inner.load()
     }
-    fn append<'a>(&'a self, entries: Vec<minicore_host_storage::HistoryRecord>) -> SaveFuture<'a> {
+    fn append<'a>(&'a self, entries: Vec<crate::storage::HistoryRecord>) -> SaveFuture<'a> {
         Box::pin(async move {
-            let result = self.inner.append(entries).await?;
+            self.inner.append(entries).await?;
             if self.first.swap(false, Ordering::SeqCst) {
                 self.persisted.add_permits(1);
                 self.acknowledgement.acquire().await.unwrap().forget();
             }
-            Ok(result)
+            Ok(())
         })
     }
     fn release(&self) -> Pin<Box<dyn Future<Output = Result<(), Fault>> + Send + '_>> {
@@ -63,7 +63,7 @@ async fn task051_confirmed_file_bytes_do_not_bypass_save_callback_or_resource_re
         let mut state = fixture.session.state.lock().unwrap();
         state.info.created_at = record.data.created_at;
         state.info.last_activity_at = record.data.last_activity_at;
-        state.record_base = Some(record);
+        state.metadata.record_base = Some(record);
     }
     send(&fixture, "accepted input");
     persisted.acquire().await.unwrap().forget();
@@ -78,16 +78,7 @@ async fn task051_confirmed_file_bytes_do_not_bypass_save_callback_or_resource_re
     fixture.session.begin_delete_close_owned();
     let owner = fixture.session.clone();
     let task = tokio::spawn(async move { owner.delete_data_owned(Some(&operation)).await });
-    assert!(
-        fixture
-            .session
-            .state
-            .lock()
-            .unwrap()
-            .history_work
-            .as_ref()
-            .is_some_and(|work| work.running)
-    );
+    assert!(fixture.session.state.lock().unwrap().runner.driver_running);
     assert!(!task.is_finished());
     assert!(fixture.store.canonical_path().join("session.json").exists());
     assert_eq!(release_entered.available_permits(), 0);

@@ -1,8 +1,5 @@
 //! Immutable resource contracts supplied by the application and bound by a Session.
-use crate::{
-    ApprovalRiskData, PreparedTurnBinding, QuotaAgentTarget, ToolOutputBinding, UsageQuotaRequest,
-    UsageQuotaResult,
-};
+use crate::{PreparedTurnBinding, QuotaAgentTarget, UsageQuotaRequest, UsageQuotaResult};
 use minicore_host_protocol::*;
 use minicore_host_runtime::{
     ExecutionConfig, ExecutionOptions, HistoryItem, LoopId,
@@ -43,8 +40,6 @@ pub trait HarnessTurnSink: Send + Sync + 'static {
     );
     /// Emits incremental live output for an active tool call (`"stdout"` / `"stderr"`).
     fn emit_tool_output(&self, call_id: &str, channel: &str, text: &str);
-    /// Updates progress text for an active tool call.
-    fn emit_tool_progress(&self, call_id: &str, message: Option<String>);
     /// Commits complete `HistoryItem`s (`Assistant` / `ToolResult`) to the Session
     /// timeline and publishes `ModelFinished` / `ToolFinished` observations.
     fn commit_history_items<'a>(
@@ -57,7 +52,7 @@ pub trait HarnessTurnSink: Send + Sync + 'static {
         call_id: &'a str,
         tool_name: &'a str,
         prompt: String,
-        risk: ApprovalRiskData,
+        risk: ApprovalRisk,
     ) -> Pin<Box<dyn Future<Output = Result<bool, Fault>> + Send + 'a>>;
     /// Persists the external harness's conversation/session ID on `session.json`
     /// for subsequent resume across restarts.
@@ -79,11 +74,6 @@ pub trait HarnessTurnSink: Send + Sync + 'static {
     /// Records an auto-generated Session title reported by an external harness
     /// (such as ACP `session_info_update`) when the Session has no title yet.
     fn report_external_title(&self, _title: String) {}
-    /// Returns the active Turn's `ToolOutputBinding` so MCP-invoked MiniCore
-    /// local tools stream stdout/stderr onto their correlated tool call ID.
-    fn tool_output_binding(&self) -> Option<ToolOutputBinding> {
-        None
-    }
 }
 
 /// Inputs bound to one public Turn executed by an external agent harness.
@@ -105,8 +95,6 @@ pub struct HarnessTurnRequest {
 pub trait HarnessRunner: Send + Sync + 'static {
     fn descriptor(&self) -> &ModelDescriptor;
     fn usage_source(&self) -> Option<&ModelUsageSource>;
-    /// Attach the Turn's live `ToolOutputBinding` to the harness's bound MCP tools.
-    fn attach_tool_output(&self, _output: ToolOutputBinding) {}
     fn run_turn(
         self: Arc<Self>,
         request: HarnessTurnRequest,
@@ -190,16 +178,6 @@ pub trait ResourceResolver: Send + Sync + 'static {
             })
         })
     }
-    /// Attach only the original Turn's output sink to already-prepared tools.
-    /// This infallible, non-I/O step must not select resources or prepare business authority.
-    /// Those fallible steps belong in `resolve`, before input is consumed.
-    fn bind_tool_output(
-        &self,
-        execution: &ExecutionConfig,
-        _output: ToolOutputBinding,
-    ) -> ExecutionConfig {
-        execution.clone()
-    }
     /// Reports whether a configured outbound network profile is currently ready
     /// to serve requests. Resolvers that do not manage outbound transports treat
     /// profiles as available.
@@ -212,8 +190,13 @@ pub trait ResourceResolver: Send + Sync + 'static {
         Ok(())
     }
     /// Resolved compaction prompts frozen on this resource publication.
-    fn compaction_prompts(&self) -> minicore_host_compaction::CompactionPrompts {
-        minicore_host_compaction::CompactionPrompts::default()
+    fn compaction_prompts(&self) -> crate::compaction::CompactionPrompts {
+        crate::compaction::CompactionPrompts::default()
+    }
+    /// Gracefully shuts down any subprocesses or background transport resources
+    /// owned by this resolver during Host shutdown.
+    fn shutdown(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async {})
     }
 }
 #[derive(Clone)]

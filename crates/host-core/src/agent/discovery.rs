@@ -16,8 +16,6 @@ impl AgentOwner {
                 lifecycle: info.lifecycle,
                 config_revision: info.config_revision,
                 default_session_id: info.default_session_id.clone(),
-                metadata_saving: info.metadata_saving,
-                metadata_fault: info.metadata_fault.clone(),
                 deletion: info.deletion.as_ref().map(|deletion| deletion.data.clone()),
                 sessions: Vec::new(),
             })

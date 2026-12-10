@@ -39,13 +39,7 @@ async fn not_started_errors_retry_with_exact_attempts_and_delays() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn excessive_retry_after_and_permanent_or_unknown_errors_do_not_retry() {
-    let diag = DiagnosticSummary::new(
-        DiagnosticCode::ModelUnavailable,
-        DiagnosticCategory::Model,
-        Text::new("test model error"),
-        false,
-    )
-    .expect("valid diagnostic text");
+    let diag = DiagnosticSummary::static_text("test model error", false);
     // Excessive retry-after exceeds MAX_MODEL_RETRY_DELAY so it stops immediately.
     let excessive = ModelError::not_started(
         ModelErrorKind::ProviderUnavailable,
@@ -361,13 +355,7 @@ async fn one_driver_allows_true_concurrent_model_calls() {
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn explicit_temporary_http_failures_without_output_can_retry() {
-    let diag = DiagnosticSummary::new(
-        DiagnosticCode::ModelUnavailable,
-        DiagnosticCategory::Model,
-        Text::new("temporary upstream rejection"),
-        false,
-    )
-    .unwrap();
+    let diag = DiagnosticSummary::static_text("temporary upstream rejection", false);
     for status in [408, 500, 502, 503, 504, 529] {
         let model = ScriptModel::new(
             descriptor(),

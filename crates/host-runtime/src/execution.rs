@@ -24,26 +24,36 @@ pub enum UserInputError {
 ///
 /// Constructors require non-empty UTF-8 text without a byte limit.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum UserInput {
-    Text(Text),
-}
+#[serde(transparent)]
+pub struct UserInput(Text);
 
 impl UserInput {
     /// Creates non-empty text user input.
-    pub fn text(value: impl AsRef<str>) -> Result<Self, UserInputError> {
+    pub fn new(value: impl AsRef<str>) -> Result<Self, UserInputError> {
         let text = Text::new(value);
         if text.is_empty() {
             return Err(UserInputError::InvalidText);
         }
-        Ok(Self::Text(text))
+        Ok(Self(text))
+    }
+
+    /// Creates non-empty text user input.
+    pub fn text(value: impl AsRef<str>) -> Result<Self, UserInputError> {
+        Self::new(value)
     }
 
     /// Returns the input text as a string slice.
     pub fn as_text(&self) -> &str {
-        match self {
-            Self::Text(text) => text.as_str(),
-        }
+        self.0.as_str()
+    }
+
+    /// Returns the input text as a string slice.
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    pub(crate) fn shared(&self) -> Arc<str> {
+        self.0.shared()
     }
 }
 
@@ -53,7 +63,6 @@ pub struct ExecutionOptions {
     pub deadline: Option<tokio::time::Instant>,
     pub prompt_timeout: Duration,
     pub model_timeout: Duration,
-    pub policy_timeout: Duration,
     pub tool_timeout: Duration,
     pub model_retry_attempts: u8,
     pub model_retry_base_delay: Duration,
@@ -69,7 +78,6 @@ impl Default for ExecutionOptions {
             deadline: None,
             prompt_timeout: Duration::from_secs(30),
             model_timeout: Duration::from_secs(10 * 60),
-            policy_timeout: Duration::from_secs(30),
             tool_timeout: Duration::from_secs(30 * 60),
             model_retry_attempts: 2,
             model_retry_base_delay: Duration::from_millis(100),
@@ -82,7 +90,6 @@ impl ExecutionOptions {
         if self.prompt_timeout.is_zero()
             || self.model_timeout.is_zero()
             || self.model_timeout > crate::model::MAX_MODEL_CALL_TIMEOUT
-            || self.policy_timeout.is_zero()
             || self.tool_timeout.is_zero()
             || self.model_retry_attempts == 0
             || self.model_retry_attempts > 4

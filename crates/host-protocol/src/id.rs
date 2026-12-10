@@ -112,24 +112,93 @@ ids!(
     InteractionId
 );
 
-/// Upstream ToolCall identifiers are preserved exactly, not normalized or
-/// interpreted as globally unique. Locate them together with their TurnId.
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct ToolCallId(pub String);
+/// Upstream ToolCall identifiers are preserved verbatim within the printable
+/// ASCII wire contract (`1..=256` bytes, `0x21..=0x7e` excluding `"` and `\`).
+/// Locate them together with their `TurnId`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ToolCallIdError {
+    InvalidLength,
+    NonPrintable,
+}
+impl fmt::Display for ToolCallIdError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidLength => f.write_str("tool call ID must be 1..=256 bytes"),
+            Self::NonPrintable => f.write_str("tool call ID must contain printable ASCII text"),
+        }
+    }
+}
+impl std::error::Error for ToolCallIdError {}
+impl From<ToolCallIdError> for crate::ValidationError {
+    fn from(error: ToolCallIdError) -> Self {
+        Self(error.to_string())
+    }
+}
+
+#[derive(Clone, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct ToolCallId(Box<str>);
 impl ToolCallId {
+    pub fn new(value: impl AsRef<str>) -> Result<Self, ToolCallIdError> {
+        let value = value.as_ref();
+        if value.is_empty() || value.len() > 256 {
+            return Err(ToolCallIdError::InvalidLength);
+        }
+        if !value
+            .bytes()
+            .all(|byte| (0x21..=0x7e).contains(&byte) && byte != b'"' && byte != b'\\')
+        {
+            return Err(ToolCallIdError::NonPrintable);
+        }
+        Ok(Self(value.into()))
+    }
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
-impl From<String> for ToolCallId {
-    fn from(value: String) -> Self {
-        Self(value)
+impl FromStr for ToolCallId {
+    type Err = ToolCallIdError;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::new(value)
+    }
+}
+impl TryFrom<String> for ToolCallId {
+    type Error = ToolCallIdError;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(&value)?;
+        Ok(Self(value.into_boxed_str()))
+    }
+}
+impl TryFrom<&str> for ToolCallId {
+    type Error = ToolCallIdError;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+impl AsRef<str> for ToolCallId {
+    fn as_ref(&self) -> &str {
+        self.as_str()
     }
 }
 impl fmt::Display for ToolCallId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
+        f.write_str(&self.0)
+    }
+}
+impl fmt::Debug for ToolCallId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+impl Serialize for ToolCallId {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.0)
+    }
+}
+impl<'de> Deserialize<'de> for ToolCallId {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        String::deserialize(d)?
+            .try_into()
+            .map_err(serde::de::Error::custom)
     }
 }
 

@@ -3,10 +3,9 @@ use crate::agent::AgentOwner;
 use crate::configuration::{ConfigurationOwner, HostConfig, PreparedHostConfiguration};
 use crate::control::{CallerContext, ConnectionHandle, ConnectionRegistry};
 use crate::session::{SessionController, SessionSubscription};
+use crate::storage::{HostRecord, HostStore};
 use crate::types::*;
 use minicore_host_protocol::*;
-use minicore_host_runtime::HistoryItem;
-use minicore_host_storage::{HostRecord, HostStore};
 
 mod collaboration;
 mod configuration;
@@ -17,13 +16,10 @@ mod deletion;
 mod diagnostics;
 mod directories;
 mod discovery;
-mod metadata;
 mod network;
 mod observation;
 mod persistent;
-mod process;
 mod query;
-pub use process::{HostProcessControl, HostProcessSnapshot};
 mod retirement;
 mod shutdown;
 mod usage;
@@ -49,11 +45,11 @@ pub struct Host {
     process_changed: tokio::sync::Notify,
     pub(crate) configuration: Arc<ConfigurationOwner>,
     pub(crate) usage_ledger: Mutex<crate::usage::UsageLedger>,
-    logging_health: std::sync::OnceLock<minicore_host_diagnostics::Health>,
+    logging_health: std::sync::OnceLock<minicore_host_runtime::diagnostics::Health>,
     #[cfg(test)]
     directory_gate: Mutex<Option<Arc<directories::tests::DirectoryGate>>>,
 }
-struct HostState {
+pub(super) struct HostState {
     lifecycle: HostLifecycle,
     shutdown_strategy: Option<HostShutdownStrategy>,
     shutdown_fault: Option<Fault>,
@@ -63,10 +59,8 @@ struct HostState {
     retirement_watch: Option<tokio::task::JoinHandle<()>>,
     retirement_epoch: u64,
     agents: BTreeMap<AgentId, Arc<AgentOwner>>,
-    // The generated object identity distinguishes accepted invocations. The
-    // caller's operation_id is correlation data, never an idempotency key.
+    // The generated object identity distinguishes accepted invocations.
     creations: BTreeMap<AgentId, AgentCreateReceipt>,
-    controls: BTreeMap<OperationId, Vec<Receipt>>,
     deleting: usize,
     delete_tasks: BTreeMap<AgentId, tokio::task::JoinHandle<()>>,
     load_failures: BTreeMap<AgentId, Fault>,
@@ -74,6 +68,17 @@ struct HostState {
     configuration_creation_failures: BTreeMap<String, Fault>,
 }
 impl Host {
+    pub(super) fn lock_state(&self) -> std::sync::MutexGuard<'_, HostState> {
+        self.state.lock().expect("Host mutex poisoned")
+    }
+    pub(super) fn config_state(
+        &self,
+    ) -> std::sync::MutexGuard<'_, crate::configuration::ConfigurationState> {
+        self.configuration
+            .state
+            .lock()
+            .expect("Host configuration mutex poisoned")
+    }
     pub fn memory(resources: Arc<dyn ResourceResolver>) -> Result<Arc<Self>, Fault> {
         Self::memory_configured(PreparedHostConfiguration::new(
             HostConfig::default(),
@@ -135,7 +140,6 @@ impl Host {
                 retirement_epoch: 0,
                 agents: BTreeMap::new(),
                 creations: BTreeMap::new(),
-                controls: BTreeMap::new(),
                 deleting: 0,
                 delete_tasks: BTreeMap::new(),
                 load_failures: BTreeMap::new(),
@@ -186,7 +190,7 @@ impl Host {
         })
     }
 
-    fn session(
+    pub(crate) fn session(
         &self,
         caller: &CallerContext,
         target: &SessionRef,
@@ -226,24 +230,42 @@ impl Host {
         receiver_ref: &SessionRef,
         message_kind: AgentMessageKind,
     ) -> MessageSource {
+        self.enrich_agent_source_with(sender_ref, receiver_ref, message_kind, None, None)
+    }
+    pub(crate) fn enrich_agent_source_with(
+        &self,
+        sender_ref: &SessionRef,
+        receiver_ref: &SessionRef,
+        message_kind: AgentMessageKind,
+        relation_override: Option<AgentMessageRelation>,
+        member_fallback: Option<&str>,
+    ) -> MessageSource {
         let agent_name = self.agent_name_owned(&sender_ref.agent_id);
         let sender_facts = self
             .session_owned(sender_ref)
             .map(|session| session.sender_facts_owned());
-        let receiver_facts = self
-            .session_owned(receiver_ref)
-            .map(|session| session.sender_facts_owned());
+        let receiver_facts = if relation_override.is_none() {
+            self.session_owned(receiver_ref)
+                .map(|session| session.sender_facts_owned())
+        } else {
+            None
+        };
         let role = sender_facts
             .as_ref()
             .map(|facts| facts.role.clone())
             .filter(|role| !role.is_empty());
-        let member = sender_facts.as_ref().and_then(|facts| facts.member.clone());
-        let relation = compute_agent_relation(
-            sender_ref,
-            sender_facts.as_ref(),
-            receiver_ref,
-            receiver_facts.as_ref(),
-        );
+        let member = sender_facts
+            .as_ref()
+            .and_then(|facts| facts.member.clone())
+            .or_else(|| member_fallback.map(str::to_owned));
+        let relation = relation_override.unwrap_or_else(|| {
+            compute_agent_relation(
+                sender_ref,
+                sender_facts.as_ref(),
+                receiver_ref,
+                receiver_facts.as_ref(),
+            )
+        });
         MessageSource::agent_with(
             sender_ref.clone(),
             AgentSenderContext {
@@ -283,116 +305,6 @@ impl Host {
             other => other,
         };
         session.send_with_source(caller, request.input(), source)
-    }
-    pub fn pause(&self, caller: &CallerContext, target: &SessionRef) -> Result<(), Fault> {
-        self.session_pause(
-            caller,
-            target,
-            SessionControlRequest {
-                operation_id: Self::operation_id()?,
-            },
-        )
-        .map(|_| ())
-    }
-    pub fn resume(&self, caller: &CallerContext, target: &SessionRef) -> Result<(), Fault> {
-        self.session_resume(
-            caller,
-            target,
-            SessionControlRequest {
-                operation_id: Self::operation_id()?,
-            },
-        )
-        .map(|_| ())
-    }
-    pub fn unload(&self, caller: &CallerContext, target: &SessionRef) -> Result<(), Fault> {
-        self.session_unload(
-            caller,
-            target,
-            SessionControlRequest {
-                operation_id: Self::operation_id()?,
-            },
-        )
-        .map(|_| ())
-    }
-    pub fn update_agent(
-        &self,
-        caller: &CallerContext,
-        target: &AgentRef,
-        expected_revision: u64,
-        patch: &AgentConfigPatch,
-    ) -> Result<AgentInfo, Fault> {
-        self.check_host(&target.host_id)?;
-        self.agent(caller, &target.agent_id)?
-            .update(caller, expected_revision, patch)
-    }
-    pub fn set_default_session(
-        &self,
-        caller: &CallerContext,
-        target: &AgentRef,
-        session_id: Option<SessionId>,
-    ) -> Result<(), Fault> {
-        self.check_host(&target.host_id)?;
-        self.agent(caller, &target.agent_id)?
-            .set_default(caller, session_id)
-    }
-    pub fn stop_agent(&self, caller: &CallerContext, target: &AgentRef) -> Result<(), Fault> {
-        self.agent_stop(
-            caller,
-            target,
-            AgentStopRequest {
-                operation_id: Self::operation_id()?,
-            },
-        )
-        .map(|_| ())
-    }
-    pub fn start_agent(&self, caller: &CallerContext, target: &AgentRef) -> Result<(), Fault> {
-        self.agent_start(
-            caller,
-            target,
-            AgentStartRequest {
-                operation_id: Self::operation_id()?,
-            },
-        )
-        .map(|_| ())
-    }
-    pub fn remove_input(
-        &self,
-        caller: &CallerContext,
-        target: &SessionRef,
-        id: &MessageId,
-    ) -> Result<(), Fault> {
-        self.session(caller, target)?.remove(caller, id)
-    }
-    pub fn cancel_session(
-        &self,
-        caller: &CallerContext,
-        target: &SessionRef,
-        keep_inbox: bool,
-    ) -> Result<CancelResult, Fault> {
-        self.session(caller, target)?
-            .cancel(caller, None, keep_inbox, None)
-            .map(|(result, _)| result)
-    }
-    pub fn cancel_turn(
-        &self,
-        caller: &CallerContext,
-        target: &SessionRef,
-        turn_id: &TurnId,
-        keep_inbox: bool,
-    ) -> Result<CancelResult, Fault> {
-        self.session(caller, target)?
-            .cancel(caller, Some(turn_id), keep_inbox, None)
-            .map(|(result, _)| result)
-    }
-    pub fn close_session(&self, caller: &CallerContext, target: &SessionRef) -> Result<(), Fault> {
-        self.session_close(
-            caller,
-            target,
-            SessionCloseRequest {
-                operation_id: Self::operation_id()?,
-            },
-        )
-        .map(|_| ())
     }
 }
 
@@ -451,4 +363,72 @@ fn compute_agent_relation(
         };
     }
     AgentMessageRelation::External
+}
+
+/// Trusted application lifecycle capability, not a connection or a business caller.
+#[derive(Clone)]
+pub struct HostProcessControl {
+    host: Weak<Host>,
+}
+
+/// Actual owner facts for process supervision, independent of client operation rights.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HostProcessSnapshot {
+    pub host_id: HostId,
+    pub host_incarnation: HostIncarnation,
+    pub lifecycle: HostLifecycle,
+    pub shutdown_strategy: Option<HostShutdownStrategy>,
+    pub shutdown_fault: Option<Fault>,
+}
+
+impl Host {
+    /// Give the trusted embedding only lifecycle supervision, never a client slot.
+    pub fn process_control(self: &Arc<Self>) -> HostProcessControl {
+        HostProcessControl {
+            host: Arc::downgrade(self),
+        }
+    }
+}
+
+impl HostProcessControl {
+    fn owner(&self) -> Result<Arc<Host>, Fault> {
+        self.host.upgrade().ok_or_else(|| {
+            Fault::new(
+                FaultKind::HostLifecycleUnavailable,
+                "Host process owner is no longer available",
+            )
+        })
+    }
+    pub fn snapshot(&self) -> Result<HostProcessSnapshot, Fault> {
+        let host = self.owner()?;
+        let s = host.lock_state();
+        Ok(HostProcessSnapshot {
+            host_id: host.id.clone(),
+            host_incarnation: host.incarnation.clone(),
+            lifecycle: s.lifecycle,
+            shutdown_strategy: s.shutdown_strategy,
+            shutdown_fault: s.shutdown_fault.clone(),
+        })
+    }
+    /// Observe a changed snapshot; cancelling this wait changes no business work.
+    pub async fn changed(
+        &self,
+        previous: &HostProcessSnapshot,
+    ) -> Result<HostProcessSnapshot, Fault> {
+        let host = self.owner()?;
+        loop {
+            let notified = host.process_changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let current = self.snapshot()?;
+            if current != *previous {
+                return Ok(current);
+            }
+            notified.await;
+        }
+    }
+    /// Accept an explicit application shutdown at the same Host admission boundary.
+    pub fn shutdown(&self, request: HostShutdownRequest) -> Result<HostShutdownReceipt, Fault> {
+        self.owner()?.shutdown_owned(None, request)
+    }
 }

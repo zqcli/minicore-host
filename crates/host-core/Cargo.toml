@@ -4,33 +4,47 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Direct-owner Host, Agent, and Session controllers for MiniCore"
+description = "Direct-owner Host, Agent, Session, storage, workspace, tools, compaction, config, and resource assembly for MiniCore"
+
+[features]
+test-support = []
 
 [dependencies]
-minicore-host-config.workspace = true
-minicore-host-diagnostics.workspace = true
-tracing = { workspace = true, features = ["std"] }
-minicore-host-compaction.workspace = true
-minicore-host-protocol.workspace = true
-minicore-host-storage.workspace = true
-minicore-host-workspace.workspace = true
-minicore-host-runtime.workspace = true
-serde = { workspace = true, features = ["derive", "rc"] }
-serde_json.workspace = true
-thiserror.workspace = true
-subtle.workspace = true
-tokio = { workspace = true, default-features = true, features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }
-tokio-util = { workspace = true, default-features = true, features = ["rt"] }
 futures-util.workspace = true
+getrandom.workspace = true
+ignore.workspace = true
+minicore-host-protocol.workspace = true
+minicore-host-provider.workspace = true
+minicore-host-runtime.workspace = true
+process-wrap = { git = "https://github.com/watchexec/process-wrap", rev = "2f4bc393d8bd03b4b1c81fee2e13ce82dd42906e", version = "=10.0.1", default-features = false, features = ["tokio1", "process-group", "job-object", "kill-on-drop", "creation-flags"] }
+serde = { workspace = true, features = ["derive", "rc"] }
+serde_json = { workspace = true, features = ["arbitrary_precision", "raw_value"] }
+sha2.workspace = true
+similar = { workspace = true, features = ["text", "std"] }
+subtle.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+time = { workspace = true, features = ["formatting", "parsing"] }
+tokio = { workspace = true, default-features = true, features = ["fs", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "sync", "time"] }
+tokio-util = { workspace = true, default-features = true, features = ["rt"] }
+tracing = { workspace = true, features = ["std"] }
+url.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true, features = ["signal", "process"] }
+rustix = { workspace = true, features = ["fs", "process"] }
+
+[target.'cfg(windows)'.dependencies]
+winapi-util.workspace = true
+windows-permissions.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_SystemServices", "Win32_System_Threading"] }
+winsafe = { workspace = true, features = ["advapi", "kernel", "shell"] }
 
 [dev-dependencies]
-minicore-host-storage = { workspace = true, features = ["test-support"] }
-sha2.workspace = true
-minicore-host-provider.workspace = true
-tempfile.workspace = true
+tokio = { workspace = true, default-features = true, features = ["test-util"] }
 
 [lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "deny"
 
 [lints.clippy]
 await_holding_lock = "deny"

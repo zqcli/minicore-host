@@ -8,15 +8,19 @@
 
 mod collaboration;
 mod config;
+mod descriptions;
 mod fault;
 mod id;
 mod ownership;
+pub mod usage;
 
 pub use collaboration::*;
 pub use config::*;
+pub use descriptions::*;
 pub use fault::*;
 pub use id::*;
 pub use ownership::*;
+pub use usage::*;
 
 /// Unsigned, monotonically increasing versions, scoped to the owning object and
 /// Host incarnation. Owners must use checked arithmetic rather than wraparound.
@@ -46,9 +50,10 @@ pub(crate) fn present<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'d
     T::deserialize(deserializer).map(Some)
 }
 
-// Cross-field validated DTOs reject invalid combinations in both directions.
+// Cross-field validated DTOs reject invalid combinations on deserialization;
+// outbound serialization borrows already-validated owner values without re-running validation.
 macro_rules! validated_dto {
-    ($(#[$meta:meta])* $name:ident, $wire:ident, $wire_name:literal { $($(#[$attr:meta])* $field:ident: $ty:ty),* $(,)? }) => {
+    ($(#[$meta:meta])* $name:ident, $wire:ident, $_wire_name:literal { $($(#[$attr:meta])* $field:ident: $ty:ty),* $(,)? }) => {
         $(#[$meta])*
         #[derive(Clone, Debug, Eq, PartialEq)]
         pub struct $name { $(pub $field: $ty),* }
@@ -56,10 +61,7 @@ macro_rules! validated_dto {
         #[serde(deny_unknown_fields)]
         struct $wire { $($(#[$attr])* $field: $ty),* }
         impl serde::Serialize for $name {
-            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok,S::Error> {
-                self.validate().map_err(serde::ser::Error::custom)?;
-                // Keep the wire name and field attributes while borrowing the
-                // already validated values instead of cloning their payloads.
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
                 #[derive(serde::Serialize)]
                 #[serde(deny_unknown_fields)]
                 struct $wire<'a> { $($(#[$attr])* $field: &'a $ty),* }
@@ -67,7 +69,7 @@ macro_rules! validated_dto {
             }
         }
         impl<'de> serde::Deserialize<'de> for $name {
-            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self,D::Error> {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
                 let wire = $wire::deserialize(deserializer)?;
                 let value = Self { $($field: wire.$field),* };
                 value.validate().map_err(serde::de::Error::custom)?;
@@ -78,18 +80,12 @@ macro_rules! validated_dto {
 }
 pub(crate) use validated_dto;
 
-// Keep each operation's receipt and kind concrete while sharing its envelope.
+// Concrete control receipt envelope without redundant single-variant `*Kind` fields.
 macro_rules! control_receipt {
-    ($name:ident, $kind:ident, $variant:ident, $wire:literal, $result:ty $(, $field:ident: $ty:ty)*) => {
-        #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-        pub enum $kind {
-            #[serde(rename = $wire)]
-            $variant,
-        }
+    ($name:ident, $result:ty $(, $field:ident: $ty:ty)*) => {
         #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
         #[serde(deny_unknown_fields)]
         pub struct $name {
-            pub kind: $kind,
             pub host_id: $crate::HostId,
             pub host_incarnation: $crate::HostIncarnation,
             pub operation_id: $crate::OperationId,

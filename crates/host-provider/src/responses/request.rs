@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
-    replay::{self, Fingerprint, Replay, ReplayItem, TextRange},
+    replay::{self, Replay, ReplayItem, TextRange},
     wire,
 };
 use crate::error;
@@ -280,25 +280,26 @@ fn call_input(call: &ToolCall, id: Option<String>) -> Result<Call<'_>, ModelErro
 
 struct CanonicalText<'a> {
     parts: Vec<&'a str>,
-    fingerprint: Fingerprint,
+    bytes: usize,
 }
 
 impl<'a> CanonicalText<'a> {
     fn new() -> Self {
         Self {
             parts: Vec::new(),
-            fingerprint: Fingerprint::default(),
+            bytes: 0,
         }
     }
     fn push(&mut self, text: &'a str) -> Result<(), ModelError> {
-        self.fingerprint
-            .push(text)
-            .map_err(|_| invalid("Responses replay text exceeded length bounds"))?;
+        self.bytes = self
+            .bytes
+            .checked_add(text.len())
+            .ok_or_else(|| invalid("Responses replay text exceeded length bounds"))?;
         self.parts.push(text);
         Ok(())
     }
     fn slice(&self, range: TextRange) -> Result<Cow<'a, str>, ModelError> {
-        if range.start >= range.end || range.end > self.fingerprint.bytes {
+        if range.start >= range.end || range.end > self.bytes {
             return Err(invalid("Responses replay text range out of bounds"));
         }
         let mut offset: usize = 0;
@@ -338,14 +339,14 @@ fn project<'a>(
             .is_none_or(|id| !wire::valid_id(id))
         || replay.incomplete_details.is_some()
         || replay.incomplete_tool_header.is_some()
-        || replay.items.is_empty()
+        || (replay.items.is_empty() && !parts.is_empty())
     {
         return Err(invalid(
             "Responses replay metadata is incomplete or invalid",
         ));
     }
     let mut text = CanonicalText::new();
-    let mut reasoning = CanonicalText::new();
+    let mut has_reasoning_part = false;
     let mut calls = Vec::new();
     for part in parts {
         match part {
@@ -359,19 +360,22 @@ fn project<'a>(
                         "Responses replay reasoning part has unexpected auxiliary fields",
                     ));
                 }
-                if let Some(value) = value.text() {
-                    reasoning.push(value)?;
-                }
+                has_reasoning_part |= value.text().is_some_and(|s| !s.is_empty());
             }
             AssistantPart::ToolCall(call) => calls.push(call),
             // Hosted web search items replay via `ReplayItem::WebSearch`.
             AssistantPart::WebSearch(_) => {}
         }
     }
-    if text.fingerprint.checksum() != replay.text
-        || reasoning.fingerprint.checksum() != replay.reasoning
+    if has_reasoning_part
+        && !replay
+            .items
+            .iter()
+            .any(|item| matches!(item, ReplayItem::Reasoning { .. }))
     {
-        return Err(invalid("Responses replay checksum does not match history"));
+        return Err(invalid(
+            "Responses replay metadata is missing native reasoning item",
+        ));
     }
     let mut ids = BTreeSet::new();
     let mut used_ranges = Vec::new();
@@ -456,7 +460,7 @@ fn project<'a>(
         }
         end = range.end;
     }
-    if end != text.fingerprint.bytes || call_index != calls.len() {
+    if end != text.bytes || call_index != calls.len() {
         return Err(invalid(
             "Responses replay does not cover all assistant parts",
         ));

@@ -132,11 +132,6 @@ async fn host_authority_precedes_real_directory_reads_and_writes_without_session
     assert!(
         matches!(&receipt.result, DirectoryMkdirResult::Created { path } if Path::new(path).is_dir())
     );
-    assert_eq!(
-        host.receipt_get(&observer.caller(), &receipt.operation_id)
-            .unwrap(),
-        Receipt::WorkspaceMkdir(receipt)
-    );
     assert!(host.state.lock().unwrap().agents.is_empty());
 }
 
@@ -155,19 +150,11 @@ async fn failed_write_receipts_and_duplicate_operation_ids_keep_separate_real_fa
         .workspace_mkdir(&operator.caller(), request)
         .await
         .unwrap();
+    assert_eq!(first.operation_id, operation);
+    assert_eq!(second.operation_id, operation);
     assert!(matches!(first.result, DirectoryMkdirResult::Created { .. }));
     assert!(
         matches!(second.result, DirectoryMkdirResult::Failed { error } if error.kind() == Some(FaultKind::HostWorkspaceAlreadyExists))
-    );
-    assert_eq!(
-        host.receipts(&operator.caller(), &operation).unwrap().len(),
-        2
-    );
-    assert_eq!(
-        host.receipt_get(&operator.caller(), &operation)
-            .unwrap_err()
-            .kind(),
-        Some(FaultKind::HostReceiptAmbiguous)
     );
     let error = directory_fault(DirectoryError::Io(std::io::Error::other(
         "private filesystem diagnostic",
@@ -189,7 +176,6 @@ async fn accepted_write_outlives_waiter_disconnect_and_force_shutdown() {
     });
     *host.directory_gate.lock().unwrap() = Some(gate.clone());
     let request = request(root.path(), "survives");
-    let operation = request.operation_id.clone();
     let owner = host.clone();
     let caller = operator.caller();
     let task = tokio::spawn(async move { owner.workspace_mkdir(&caller, request).await });
@@ -201,14 +187,6 @@ async fn accepted_write_outlives_waiter_disconnect_and_force_shutdown() {
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
     operator.close();
-    let receipt = host.receipt_get(&observer.caller(), &operation).unwrap();
-    assert!(matches!(
-        receipt,
-        Receipt::WorkspaceMkdir(DirectoryMkdirReceipt {
-            result: DirectoryMkdirResult::Creating {},
-            ..
-        })
-    ));
     let shutdown = host
         .process_control()
         .shutdown(HostShutdownRequest {
@@ -232,13 +210,6 @@ async fn accepted_write_outlives_waiter_disconnect_and_force_shutdown() {
     .await
     .unwrap();
     assert!(root.path().join("survives").is_dir());
-    assert!(matches!(
-        host.receipt_get(&observer.caller(), &operation).unwrap(),
-        Receipt::WorkspaceMkdir(DirectoryMkdirReceipt {
-            result: DirectoryMkdirResult::Created { .. },
-            ..
-        })
-    ));
 }
 
 #[tokio::test]

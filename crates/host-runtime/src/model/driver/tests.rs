@@ -12,7 +12,7 @@ use tokio::sync::{Barrier, Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use super::*;
-use crate::error::{DiagnosticCategory, DiagnosticCode, DiagnosticSummary};
+use crate::error::DiagnosticSummary;
 use crate::ids::{LoopId, ToolCallId};
 use crate::model::{
     AssistantPart, ModelFinishReason, ModelLimits, ModelMessage, ModelRef, ModelStartFuture,
@@ -103,6 +103,7 @@ fn context(cancellation: CancellationToken, deadline_after: Duration) -> ModelCa
         cancellation,
         deadline: Some(Instant::now() + deadline_after),
         session_id: None,
+        prior_tool_call_ids: None,
     }
 }
 
@@ -140,24 +141,12 @@ fn text_success(value: &str) -> Vec<Result<ModelEvent, ModelError>> {
 }
 
 fn retryable_error(retry_after: Option<Duration>) -> ModelError {
-    let diagnostic = DiagnosticSummary::new(
-        DiagnosticCode::ModelUnavailable,
-        DiagnosticCategory::Model,
-        Text::new("provider unavailable"),
-        true,
-    )
-    .expect("valid diagnostic text");
+    let diagnostic = DiagnosticSummary::static_text("provider unavailable", true);
     ModelError::not_started(ModelErrorKind::ProviderUnavailable, retry_after, diagnostic)
 }
 
 fn test_error(kind: ModelErrorKind) -> ModelError {
-    let diagnostic = DiagnosticSummary::new(
-        DiagnosticCode::Internal,
-        DiagnosticCategory::Model,
-        Text::new("test model error"),
-        false,
-    )
-    .expect("valid diagnostic text");
+    let diagnostic = DiagnosticSummary::static_text("test model error", false);
     ModelError::permanent(kind, DeliveryState::NotStarted, diagnostic)
 }
 

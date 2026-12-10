@@ -3,18 +3,49 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Instant;
 
 use serde::de::Error as _;
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 
 use crate::ids::ToolCallId;
 use crate::value::{Text, validate_json_nesting};
 
-use super::context::ToolContext;
-use super::input::ToolInputRequest;
 use super::types::{ToolError, ToolName, ToolValueError};
+
+pub type ToolOutputEmitter = Arc<dyn Fn(&ToolCallId, &str, &str) -> bool + Send + Sync>;
+pub type BoundToolOutputSink = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+
+#[derive(Clone)]
+pub struct ToolContext {
+    pub cancellation: CancellationToken,
+    pub deadline: Instant,
+    output_sink: Option<BoundToolOutputSink>,
+}
+
+impl ToolContext {
+    pub fn new(cancellation: CancellationToken, deadline: Instant) -> Self {
+        Self {
+            cancellation,
+            deadline,
+            output_sink: None,
+        }
+    }
+
+    pub fn with_output_sink(mut self, sink: BoundToolOutputSink) -> Self {
+        self.output_sink = Some(sink);
+        self
+    }
+
+    pub fn emit_output(&self, channel: &str, text: &str) -> bool {
+        self.output_sink
+            .as_ref()
+            .is_some_and(|sink| sink(channel, text))
+    }
+}
 
 /// Immutable, shared tool metadata, checked by construction and deserialization.
 /// Cloning a specification retains the same checked declaration and schema.
@@ -253,7 +284,6 @@ impl<'de> Deserialize<'de> for ToolInvocation {
 pub enum ToolExecutionOutcome {
     Completed(ToolOutput),
     Failed(ToolOutput),
-    RequestInput(ToolInputRequest),
 }
 
 pub type ToolFuture<'a> =

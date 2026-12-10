@@ -1,0 +1,450 @@
+//! Public Turn scheduling, runner lifecycle, resource preparation, and terminalization.
+pub(super) mod harness;
+pub(super) mod interaction;
+pub(super) mod model_fault;
+pub(super) mod native;
+pub(super) mod steering;
+pub(super) mod tool_cleanup;
+
+pub(in crate::session) use model_fault::{model_fault_with_kind, runtime_model_fault};
+
+use super::*;
+use crate::diagnostics::{self as diagnostic, Record};
+use crate::resources::BoundResources;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Default)]
+pub(in crate::session) struct RunnerState {
+    pub(in crate::session) active: Option<ActiveTurn>,
+    pub(in crate::session) completed: BTreeMap<TurnId, RetainedTurnResult>,
+    pub(in crate::session) completion_order: Vec<TurnId>,
+    pub(in crate::session) last_visible_result: Option<TurnId>,
+    pub(in crate::session) last_outcome: Option<TurnOutcome>,
+    pub(in crate::session) preparing: bool,
+    pub(in crate::session) driver_running: bool,
+    pub(in crate::session) executor: Option<tokio::runtime::Handle>,
+    pub(in crate::session) driver_task: Option<tokio::task::JoinHandle<()>>,
+    pub(in crate::session) load_task: Option<tokio::task::JoinHandle<()>>,
+    pub(in crate::session) append_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+#[derive(Default)]
+pub(in crate::session) struct ExternalHarnessState {
+    pub(in crate::session) session: Option<ExternalSessionRef>,
+    pub(in crate::session) context: Option<ExternalContextSnapshot>,
+}
+
+pub(in crate::session) struct ActiveTurn {
+    pub(in crate::session) started_at: Instant,
+    pub(in crate::session) _activation: crate::turn_binding::ActivationLease,
+    pub(in crate::session) tool_cleanup: tool_cleanup::ToolCleanupWork,
+    pub(in crate::session) context_binding: crate::context::BoundContextConfiguration,
+    pub(in crate::session) usage_source: Option<minicore_host_runtime::model::ModelUsageSource>,
+    pub(in crate::session) info: TurnInfo,
+    pub(in crate::session) loop_id: LoopId,
+    pub(in crate::session) cancellation: CancellationToken,
+    pub(in crate::session) bound_inputs: Vec<MessageId>,
+    pub(in crate::session) start_history: usize,
+    pub(in crate::session) save_cursor: usize,
+    pub(in crate::session) pending_partial: Option<minicore_host_runtime::model::ModelPartial>,
+    pub(in crate::session) deadline_expired: bool,
+    pub(in crate::session) partial_accepted: bool,
+    pub(in crate::session) terminal_accepted: bool,
+    pub(in crate::session) pending_interaction: Option<interaction::PendingAnswer>,
+}
+impl ActiveTurn {
+    pub(in crate::session) fn is_cancellable(&self) -> bool {
+        matches!(self.info.state, TurnState::Starting | TurnState::Running)
+    }
+    pub(in crate::session) fn claim_cancel(&mut self) -> Option<CancellationToken> {
+        self.is_cancellable().then(|| {
+            self._activation.expire();
+            self.info.state = TurnState::Cancelling;
+            self.cancellation.clone()
+        })
+    }
+    pub(in crate::session) fn claim_terminal(
+        &mut self,
+        outcome: TurnOutcome,
+        fault: Option<Fault>,
+    ) -> bool {
+        let newly = self.info.outcome.is_none();
+        if newly {
+            let fault = fault.map(Fault::ensure_diagnostic_id);
+            if self.info.state == TurnState::Cancelling {
+                self.info.outcome = Some(TurnOutcome::Cancelled);
+                self.info.cleanup_faults.extend(fault);
+            } else {
+                self.info.outcome = Some(outcome);
+                self.info.fault = fault;
+            }
+        }
+        self._activation.expire();
+        self.cancellation.cancel();
+        self.info.state = TurnState::Finalizing;
+        self.info.phase = Some(TurnPhase::Finalizing);
+        newly
+    }
+}
+
+pub(in crate::session) struct RetainedTurnResult {
+    pub(in crate::session) result: TurnResult,
+}
+impl std::ops::Deref for RetainedTurnResult {
+    type Target = TurnResult;
+    fn deref(&self) -> &Self::Target {
+        &self.result
+    }
+}
+
+pub(in crate::session) enum PreparedTurnResources {
+    Native(BoundResources, crate::compaction::CompactionPrompts),
+    Harness(crate::BoundHarnessResources),
+}
+impl PreparedTurnResources {
+    fn descriptor(&self) -> &minicore_host_runtime::model::ModelDescriptor {
+        match self {
+            Self::Native(b, _) => b.execution.descriptor(),
+            Self::Harness(b) => b.runner.descriptor(),
+        }
+    }
+    fn usage_source(&self) -> Option<minicore_host_runtime::model::ModelUsageSource> {
+        match self {
+            Self::Native(b, _) => b.execution.model().usage_source().cloned(),
+            Self::Harness(b) => b.runner.usage_source().cloned(),
+        }
+    }
+}
+
+impl SessionController {
+    async fn prepare_resources(
+        &self,
+        config: &SessionConfig,
+        binding: crate::PreparedTurnBinding,
+    ) -> Result<PreparedTurnResources, Fault> {
+        let res = self.resources_owned()?;
+        let prompts = res.compaction_prompts();
+        let fut = async {
+            if config.source.is_native() {
+                res.resolve_for_turn(config, binding)
+                    .await
+                    .map(|b| PreparedTurnResources::Native(b, prompts))
+            } else {
+                res.resolve_for_harness(config, binding)
+                    .await?
+                    .map(PreparedTurnResources::Harness)
+                    .ok_or_else(|| {
+                        err(
+                            FaultKind::SessionResourceMissing,
+                            format!(
+                                "external harness source `{}` is not enabled on this Host",
+                                config.source
+                            ),
+                        )
+                    })
+            }
+        };
+        tokio::pin!(fut);
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            {
+                let s = self.lock();
+                if s.lifecycle.deleting {
+                    return Err(err(
+                        FaultKind::SessionLifecycleClosing,
+                        "Session deletion fenced unfinished Turn preparation",
+                    ));
+                }
+                if s.lifecycle.host_stopping || !self.access.execution_allowed_owned() {
+                    return Err(err(
+                        FaultKind::HostLifecycleUnavailable,
+                        "Host stopped before resource preparation completed",
+                    ));
+                }
+            }
+            tokio::select! { r = &mut fut => return r, _ = changed => {} }
+        }
+    }
+
+    pub(in crate::session) fn ensure_executor(&self) -> Result<(), Fault> {
+        let mut s = self.lock();
+        if s.runner.executor.is_none() {
+            s.runner.executor = tokio::runtime::Handle::try_current().ok();
+        }
+        s.runner.executor.as_ref().map(|_| ()).ok_or_else(|| {
+            err(
+                FaultKind::SessionResourceMissing,
+                "execution requires a live Tokio runtime before input can be accepted",
+            )
+        })
+    }
+
+    pub(crate) fn executor(&self) -> Option<tokio::runtime::Handle> {
+        self.lock().runner.executor.clone()
+    }
+    pub(crate) fn wake_owned(self: &Arc<Self>) {
+        self.wake();
+    }
+
+    pub(in crate::session) fn wake(self: &Arc<Self>) {
+        self.checkpoint_activity();
+        let mut s = self.lock();
+        if s.runner.driver_running
+            || s.runner.preparing
+            || !self.schedulable(&s)
+            || !s.inbox.has_any_input()
+        {
+            return;
+        }
+        let Some(executor) = s
+            .runner
+            .executor
+            .clone()
+            .or_else(|| tokio::runtime::Handle::try_current().ok())
+        else {
+            return;
+        };
+        s.runner.executor = Some(executor.clone());
+        s.runner.driver_running = true;
+        let (owner, prev) = (Arc::clone(self), s.runner.driver_task.take());
+        s.runner.driver_task = Some(executor.spawn(async move {
+            if let Some(p) = prev {
+                let _ = p.await;
+            }
+            owner.drive().await;
+        }));
+    }
+
+    async fn load_for_drive(self: &Arc<Self>) -> Result<(), Fault> {
+        if self.lock().transcript.loaded {
+            return Ok(());
+        }
+        {
+            let mut s = self.lock();
+            s.lifecycle.residency = Residency::Loading;
+            self.publish(&mut s);
+        }
+        let history = AssertUnwindSafe(self.backend.load())
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|_| {
+                Err(err(
+                    FaultKind::SessionHistoryLoadFailed,
+                    "history loader failed unexpectedly",
+                ))
+            })?;
+        let mut s = self.lock();
+        s.replace_history_locked(history)?;
+        s.transcript.loaded = true;
+        self.checkpoint_activity_locked(&mut s);
+        s.lifecycle.residency = Residency::Unloaded;
+        s.lifecycle.load_id = None;
+        self.finish_load_resume(&mut s);
+        self.publish(&mut s);
+        Ok(())
+    }
+
+    pub(in crate::session) async fn drive(self: Arc<Self>) {
+        loop {
+            let prep = {
+                let mut s = self.lock();
+                if !self.schedulable(&s)
+                    || s.runner.preparing
+                    || s.runner.active.is_some()
+                    || !s.inbox.has_any_input()
+                {
+                    let prev = s.lifecycle.lifecycle;
+                    Self::finish_memory_close(&mut s);
+                    s.runner.driver_running = false;
+                    self.publish(&mut s);
+                    let closed = self.closed_record(&s, prev);
+                    drop(s);
+                    diagnostic::emit(closed);
+                    self.handoff_delegation_owned();
+                    return;
+                }
+                s.transcript.cold_cache = None;
+                s.runner.preparing = true;
+                let cand = (s.info.config.clone(), s.info.config_revision);
+                self.publish(&mut s);
+                cand
+            };
+            if let Err(fault) = self.load_for_drive().await {
+                self.preparation_failed(fault);
+                return;
+            }
+            let (Ok(turn_id), Ok(load_id), Ok(loop_id)) =
+                (TurnId::new(), LoadId::new(), LoopId::new())
+            else {
+                self.preparation_failed(err(
+                    FaultKind::SessionInternalUnexpected,
+                    "failed to allocate Turn/Load/Loop id",
+                ));
+                return;
+            };
+            let source = crate::TurnSource {
+                host_id: self.host_id.clone(),
+                host_incarnation: self.incarnation.clone(),
+                session: SessionRef {
+                    agent_id: self.agent_id.clone(),
+                    session_id: self.id.clone(),
+                },
+                turn: TurnRef {
+                    session_id: self.id.clone(),
+                    turn_id: turn_id.clone(),
+                },
+            };
+            let binding = crate::PreparedTurnBinding::new(&self, source, &self.access);
+            let resources = match AssertUnwindSafe(self.prepare_resources(&prep.0, binding.clone()))
+                .catch_unwind()
+                .await
+                .unwrap_or_else(|_| {
+                    Err(err(
+                        FaultKind::SessionInternalUnexpected,
+                        "resource preparation panicked; accepted inputs remain queued",
+                    ))
+                }) {
+                Ok(r) => r,
+                Err(fault) => {
+                    if self.handle_resource_refusal(prep.1, fault) {
+                        continue;
+                    }
+                    return;
+                }
+            };
+            let context_binding =
+                crate::context::BoundContextConfiguration::new(&prep.0, resources.descriptor());
+            let (batch, records, context) = {
+                let mut s = self.lock();
+                s.runner.preparing = false;
+                if !self.schedulable(&s) || s.info.config_revision != prep.1 {
+                    self.publish(&mut s);
+                    continue;
+                }
+                let batch = take_batch(&mut s, true, &turn_id);
+                if batch.is_empty() {
+                    continue;
+                }
+                let load_id = s.lifecycle.load_id.get_or_insert(load_id).clone();
+                s.lifecycle.residency = Residency::Loaded;
+                let start_history = s.transcript.runtime_items.len();
+                let (activation, cleanup) = binding.activate();
+                s.runner.active = Some(ActiveTurn {
+                    started_at: Instant::now(),
+                    _activation: activation,
+                    tool_cleanup: tool_cleanup::ToolCleanupWork::new(cleanup),
+                    context_binding,
+                    usage_source: resources.usage_source(),
+                    loop_id,
+                    cancellation: CancellationToken::new(),
+                    bound_inputs: batch.iter().map(|i| i.message.message_id.clone()).collect(),
+                    start_history,
+                    save_cursor: start_history,
+                    pending_partial: None,
+                    deadline_expired: false,
+                    partial_accepted: false,
+                    terminal_accepted: false,
+                    pending_interaction: None,
+                    info: TurnInfo {
+                        id: turn_id.clone(),
+                        session_id: self.id.clone(),
+                        load_id,
+                        state: TurnState::Starting,
+                        config_revision: prep.1,
+                        config: prep.0.clone(),
+                        outcome: None,
+                        requests: 0,
+                        tool_rounds: 0,
+                        phase: None,
+                        model_retry: None,
+                        model_attempts: Vec::new(),
+                        fault: None,
+                        cleanup_faults: Vec::new(),
+                        context_used_tokens: None,
+                        context_window_tokens: None,
+                    },
+                });
+                self.publish(&mut s);
+                let active = s.runner.active.as_ref().expect("bound Turn");
+                let tid = self.turn_identity(&active.info);
+                (
+                    batch,
+                    vec![diagnostics::turn_started(
+                        &tid,
+                        &active.info,
+                        s.controller_revision,
+                    )],
+                    diagnostic::turn_context(&tid),
+                )
+            };
+            diagnostic::emit(records);
+            self.run_turn(turn_id, batch, resources, binding)
+                .instrument(context.span())
+                .await;
+        }
+    }
+
+    fn finish_prep_failure(
+        &self,
+        mut s: std::sync::MutexGuard<'_, SessionState>,
+        schedule: diagnostics::Schedule,
+        fault: Fault,
+        record: Record,
+        event: &'static str,
+    ) {
+        let prev = s.lifecycle.lifecycle;
+        s.runner.preparing = false;
+        s.lifecycle.block_reason = Some(fault);
+        s.runner.driver_running = false;
+        Self::finish_memory_close(&mut s);
+        self.publish(&mut s);
+        let record = record.published(s.controller_revision, s.runner_revision);
+        let (sched, closed) = (
+            self.scheduling_record(&s, schedule, event, None),
+            self.closed_record(&s, prev),
+        );
+        drop(s);
+        record.emit();
+        diagnostic::emit(sched);
+        diagnostic::emit(closed);
+        self.handoff_delegation_owned();
+    }
+
+    fn handle_resource_refusal(&self, expected_rev: u64, fault: Fault) -> bool {
+        let mut s = self.lock();
+        if s.info.config_revision != expected_rev {
+            s.runner.preparing = false;
+            return true;
+        }
+        let schedule = diagnostics::Schedule::capture(&s);
+        let refused = self.resource_refused(&s, &fault);
+        self.finish_prep_failure(s, schedule, fault, refused, "resource_prepare_failed");
+        false
+    }
+
+    pub(in crate::session) fn preparation_failed(&self, fault: Fault) {
+        let fault = fault.ensure_diagnostic_id();
+        let mut s = self.lock();
+        let schedule = diagnostics::Schedule::capture(&s);
+        let record = if fault.kind() == Some(FaultKind::SessionHistoryLoadFailed) {
+            s.lifecycle.residency = Residency::Unloaded;
+            s.lifecycle.load_id = None;
+            diagnostics::history_failed(
+                diagnostic::session_context(&self.identity()),
+                &fault,
+                "prepare_load",
+                s.controller_revision,
+            )
+        } else {
+            diagnostics::preparation_failed(
+                diagnostic::session_context(&self.identity()),
+                &fault,
+                s.controller_revision,
+            )
+        };
+        s.lifecycle.resume_after_load = None;
+        self.finish_prep_failure(s, schedule, fault, record, "preparation_failed");
+    }
+}

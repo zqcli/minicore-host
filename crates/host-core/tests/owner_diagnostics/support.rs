@@ -1,8 +1,8 @@
 //! Real owners, storage and Runtime; only model responses and validation timing are fixtures.
 use futures_util::stream;
 use minicore_host_core::*;
-use minicore_host_diagnostics::{Guard, Options, Output, ShutdownOutcome};
 use minicore_host_protocol::*;
+use minicore_host_runtime::diagnostics::{Guard, Options, Output, ShutdownOutcome};
 use minicore_host_runtime::{
     ExecutionConfig, ExecutionOptions,
     model::{
@@ -119,7 +119,7 @@ pub fn logging() -> (tempfile::NamedTempFile, tracing::Dispatch, Guard) {
     let mut options = Options::new("host-agent-owner-test");
     options.level = tracing::Level::TRACE;
     options.output = Output::File(file.path().into());
-    let (dispatch, guard) = minicore_host_diagnostics::prepare(options).unwrap();
+    let (dispatch, guard) = minicore_host_runtime::diagnostics::prepare(options).unwrap();
     (file, dispatch, guard)
 }
 pub fn records(file: &tempfile::NamedTempFile, guard: Guard) -> Vec<Value> {

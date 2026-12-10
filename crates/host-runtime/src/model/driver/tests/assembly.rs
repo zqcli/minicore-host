@@ -34,7 +34,7 @@ fn split_crlf_matches_whole_text_in_each_channel_and_progress() {
     assert_eq!(crate::value::normalize_model_text(raw), expected);
     for split in (0..=raw.len()).filter(|&split| raw.is_char_boundary(split)) {
         for direct in [false, true] {
-            let mut assembler = Assembler::new(&[]);
+            let mut assembler = Assembler::new(&[], None);
             let mut text = String::new();
             let mut reasoning = String::new();
             // Empty deltas and the other channel must not consume a pending CR.
@@ -608,4 +608,31 @@ async fn replay_is_retained_once_never_forwarded_and_requires_finish() {
         .unwrap_err();
         assert_eq!(error.kind(), kind);
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn rejects_reused_tool_call_id_from_prior_turn_step() {
+    let reused = call_id(9);
+    let prior = Arc::new(BTreeSet::from([reused.clone()]));
+    let model = ScriptModel::new(
+        descriptor(),
+        vec![Behavior::Events(vec![
+            Ok(start(reused.clone(), "search")),
+            Ok(args(reused, "{}")),
+        ])],
+    );
+    let driver = model.driver(&with_retry(RetryPolicySnapshot::new(1, Duration::ZERO)));
+    let (progress, _rx) = progress_channel();
+    let mut params = context(CancellationToken::new(), Duration::from_secs(30));
+    params.prior_tool_call_ids = Some(prior);
+    let error = driver
+        .run(tool_request(), params, &progress)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ModelErrorKind::InvalidProviderResponse);
+    assert_eq!(error.delivery(), DeliveryState::Started);
+    assert_eq!(
+        error.diagnostic().message().as_str(),
+        "provider reused a tool_call_id from an earlier turn step"
+    );
 }

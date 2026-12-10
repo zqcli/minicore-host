@@ -1,7 +1,7 @@
 //! Storage calls run outside owner and connection locks. The narrow helpers do
 //! not publish business state or interpret a successful read as a confirmed save.
+use crate::storage::StorageError;
 use minicore_host_protocol::{Fault, FaultKind};
-use minicore_host_storage::StorageError;
 
 pub(crate) async fn disk<T: Send + 'static>(
     kind: FaultKind,

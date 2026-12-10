@@ -27,10 +27,6 @@ async fn persistent_stopped_host_does_not_reclassify_or_restart_for_later_force(
             .unwrap();
         assert_eq!(receipt.result.lifecycle, HostLifecycle::Stopped);
         assert_eq!(receipt.result.strategy, HostShutdownStrategy::Force);
-        assert_eq!(
-            host.receipt_get(&caller, &operation).unwrap(),
-            Receipt::HostShutdown(receipt)
-        );
         operation
     }
     .with_subscriber(dispatch)

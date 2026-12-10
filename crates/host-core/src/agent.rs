@@ -1,8 +1,8 @@
 use crate::control::{CallerContext, ConnectionRegistry};
 use crate::session::SessionController;
+use crate::storage::{AgentRecord, AgentStore};
 use crate::types::{AgentInfo, SessionLoadFailure};
 use crate::{MemoryHistory, ResourceResolver};
-use minicore_host_storage::{AgentRecord, AgentStore};
 
 mod close;
 mod collaboration;
@@ -11,6 +11,7 @@ mod create;
 mod deletion;
 mod diagnostics;
 mod discovery;
+mod fork;
 mod metadata;
 mod persistent;
 pub(crate) use persistent::PersistentAgent;
@@ -19,10 +20,15 @@ pub(crate) mod shutdown;
 use minicore_host_protocol::*;
 use std::collections::BTreeMap;
 use std::sync::{
-    Arc, Mutex,
+    Arc, Mutex, Weak,
     atomic::{AtomicBool, Ordering},
 };
 use tracing::{Instrument, instrument::WithSubscriber};
+
+pub(crate) enum AgentEnabledReceipt {
+    Start(AgentStartReceipt),
+    Stop(AgentStopReceipt),
+}
 
 pub(crate) struct AgentOwner {
     pub(crate) id: AgentId,
@@ -36,14 +42,15 @@ pub(crate) struct AgentOwner {
     store: Mutex<Option<AgentStore>>,
     changed: Arc<tokio::sync::Notify>,
     root_lease: Mutex<Option<Arc<dyn Send + Sync>>>,
+    usage_sink: Mutex<Option<Weak<dyn crate::usage::SessionUsageSink>>>,
+    metadata_io: tokio::sync::Mutex<()>,
 }
-struct AgentState {
+pub(super) struct AgentState {
     info: AgentInfo,
     sessions: BTreeMap<SessionId, Arc<SessionController>>,
+    reclaimed_sessions: std::collections::BTreeSet<SessionId>,
     load_failures: BTreeMap<SessionId, Fault>,
     creations: BTreeMap<SessionId, SessionCreateReceipt>,
-    public_creations: std::collections::BTreeSet<SessionId>,
-    controls: BTreeMap<OperationId, Vec<Receipt>>,
     create_tasks: BTreeMap<SessionId, tokio::task::JoinHandle<()>>,
     creating: usize,
     creation_committed: bool,
@@ -53,8 +60,6 @@ struct AgentState {
     executor: Option<tokio::runtime::Handle>,
     stop_task: Option<tokio::task::JoinHandle<()>>,
     record_base: Option<AgentRecord>,
-    record_work: Option<metadata::AgentRecordWork>,
-    record_task: Option<tokio::task::JoinHandle<()>>,
     closing: std::collections::BTreeSet<SessionId>,
     close_tasks: BTreeMap<SessionId, tokio::task::JoinHandle<()>>,
     close_running: std::collections::BTreeSet<SessionId>,
@@ -63,6 +68,9 @@ struct AgentState {
     deleting: bool,
 }
 impl AgentOwner {
+    pub(super) fn lock_state(&self) -> std::sync::MutexGuard<'_, AgentState> {
+        self.state.lock().expect("Agent mutex poisoned")
+    }
     pub(crate) fn name_owned(&self) -> String {
         self.state
             .lock()
@@ -91,51 +99,70 @@ impl AgentOwner {
         access: Arc<ConnectionRegistry>,
         resources: Arc<dyn ResourceResolver>,
     ) -> Arc<Self> {
+        let info = AgentInfo {
+            configuration_source: None,
+            deletion: None,
+            id,
+            host_id,
+            name,
+            mode: StorageMode::Memory,
+            lifecycle: AgentLifecycle::Active,
+            config_revision: 0,
+            config,
+            default_session_id: None,
+        };
+        Self::build_owner(
+            info,
+            incarnation,
+            access,
+            resources,
+            None,
+            None,
+            None,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn build_owner(
+        info: AgentInfo,
+        incarnation: HostIncarnation,
+        access: Arc<ConnectionRegistry>,
+        resources: Arc<dyn ResourceResolver>,
+        store: Option<AgentStore>,
+        root_lease: Option<Arc<dyn Send + Sync>>,
+        record_base: Option<AgentRecord>,
+        creation_committed: bool,
+    ) -> Arc<Self> {
+        let prompts = (info.config.role.clone(), info.config.instructions.clone());
         Arc::new(Self {
-            id: id.clone(),
-            host_id: host_id.clone(),
+            id: info.id.clone(),
+            host_id: info.host_id.clone(),
             incarnation,
             access,
             resources: Mutex::new(Some(resources)),
             enabled: Arc::new(AtomicBool::new(true)),
-            agent_prompts: Arc::new(Mutex::new((
-                config.role.clone(),
-                config.instructions.clone(),
-            ))),
-            store: Mutex::new(None),
-            root_lease: Mutex::new(None),
+            agent_prompts: Arc::new(Mutex::new(prompts)),
+            store: Mutex::new(store),
+            root_lease: Mutex::new(root_lease),
+            usage_sink: Mutex::new(None),
+            metadata_io: tokio::sync::Mutex::new(()),
             changed: Arc::new(tokio::sync::Notify::new()),
             state: Mutex::new(AgentState {
-                info: AgentInfo {
-                    configuration_source: None,
-                    deletion: None,
-                    id,
-                    host_id,
-                    name,
-                    mode: StorageMode::Memory,
-                    lifecycle: AgentLifecycle::Active,
-                    config_revision: 0,
-                    config,
-                    default_session_id: None,
-                    metadata_saving: false,
-                    metadata_fault: None,
-                },
+                info,
                 sessions: BTreeMap::new(),
+                reclaimed_sessions: Default::default(),
                 load_failures: BTreeMap::new(),
                 creations: BTreeMap::new(),
-                public_creations: Default::default(),
-                controls: BTreeMap::new(),
                 create_tasks: BTreeMap::new(),
                 creating: 0,
-                creation_committed: false,
+                creation_committed,
                 resources_released: false,
                 host_shutdown_strategy: None,
                 retirement_joining: false,
                 executor: tokio::runtime::Handle::try_current().ok(),
                 stop_task: None,
-                record_base: None,
-                record_work: None,
-                record_task: None,
+                record_base,
                 closing: Default::default(),
                 close_tasks: BTreeMap::new(),
                 close_running: Default::default(),
@@ -173,6 +200,21 @@ impl AgentOwner {
         *self.root_lease.lock().expect("Agent lease mutex poisoned") = lease;
         self
     }
+    pub(crate) fn attach_usage_sink(&self, sink: Weak<dyn crate::usage::SessionUsageSink>) {
+        *self
+            .usage_sink
+            .lock()
+            .expect("Agent usage sink mutex poisoned") = Some(sink.clone());
+        for session in self.session_handles() {
+            session.attach_usage_sink(sink.clone());
+        }
+    }
+    pub(super) fn usage_sink(&self) -> Option<Weak<dyn crate::usage::SessionUsageSink>> {
+        self.usage_sink
+            .lock()
+            .expect("Agent usage sink mutex poisoned")
+            .clone()
+    }
     pub(crate) fn with_change_signal(
         mut self: Arc<Self>,
         changed: Arc<tokio::sync::Notify>,
@@ -194,6 +236,12 @@ impl AgentOwner {
         let state = self.state.lock().expect("Agent mutex poisoned");
         if let Some(fault) = state.load_failures.get(id) {
             return Err(fault.clone());
+        }
+        if state.reclaimed_sessions.contains(id) {
+            return Err(Fault::new(
+                FaultKind::AgentSessionNotFound,
+                "memory Session has been reclaimed",
+            ));
         }
         state.sessions.get(id).cloned().ok_or_else(|| {
             Fault::new(
@@ -244,7 +292,7 @@ impl AgentOwner {
         caller: &CallerContext,
         enabled: bool,
         operation: Option<OperationId>,
-    ) -> Result<Option<Receipt>, Fault> {
+    ) -> Result<Option<AgentEnabledReceipt>, Fault> {
         let span = self.diagnostic_context().span();
         let (children, receipt, diagnostic) = self.access.accept(caller, || {
             if enabled {
@@ -280,7 +328,7 @@ impl AgentOwner {
                 ))
                 || (enabled && state.info.lifecycle == AgentLifecycle::Active)
             {
-                let receipt = self.enabled_receipt(&mut state, operation.clone(), enabled);
+                let receipt = self.enabled_receipt(&state, operation.clone(), enabled);
                 return Ok((None, receipt, None));
             }
             self.enabled.store(enabled, Ordering::SeqCst);
@@ -300,7 +348,7 @@ impl AgentOwner {
                 state.info.mode,
                 operation.clone(),
             );
-            let receipt = self.enabled_receipt(&mut state, operation.clone(), enabled);
+            let receipt = self.enabled_receipt(&state, operation.clone(), enabled);
             Ok((Some(children), receipt, Some(diagnostic)))
         })?;
         crate::diagnostics::emit(diagnostic);
@@ -359,10 +407,12 @@ impl AgentOwner {
         Ok(receipt)
     }
     fn stop_settled(&self, operation: Option<OperationId>) -> bool {
+        if self.metadata_io.try_lock().is_err() {
+            return false;
+        }
         let children = {
             let state = self.state.lock().expect("Agent mutex poisoned");
-            if state.creating != 0 || state.info.metadata_saving || !state.close_running.is_empty()
-            {
+            if state.creating != 0 || !state.close_running.is_empty() {
                 return false;
             }
             state.sessions.values().cloned().collect::<Vec<_>>()
@@ -371,7 +421,10 @@ impl AgentOwner {
             return false;
         }
         let mut state = self.state.lock().expect("Agent mutex poisoned");
-        if state.creating != 0 || state.info.metadata_saving || !state.close_running.is_empty() {
+        if state.creating != 0
+            || !state.close_running.is_empty()
+            || self.metadata_io.try_lock().is_err()
+        {
             return false;
         }
         let diagnostic = if state.info.lifecycle == AgentLifecycle::Stopping {
@@ -384,6 +437,37 @@ impl AgentOwner {
         drop(state);
         crate::diagnostics::emit(diagnostic);
         true
+    }
+    pub(super) fn take_background_tasks(
+        state: &mut AgentState,
+    ) -> Vec<tokio::task::JoinHandle<()>> {
+        let mut tasks: Vec<_> = std::mem::take(&mut state.create_tasks)
+            .into_values()
+            .collect();
+        tasks.extend(std::mem::take(&mut state.close_tasks).into_values());
+        tasks.extend(std::mem::take(&mut state.delete_tasks).into_values());
+        tasks.extend(state.stop_task.take());
+        tasks
+    }
+    pub(super) fn release_owner_handles(&self) {
+        drop(
+            self.store
+                .lock()
+                .expect("Agent store mutex poisoned")
+                .take(),
+        );
+        drop(
+            self.root_lease
+                .lock()
+                .expect("Agent lease mutex poisoned")
+                .take(),
+        );
+        drop(
+            self.resources
+                .lock()
+                .expect("Agent resources mutex poisoned")
+                .take(),
+        );
     }
     pub(crate) fn session_handles(&self) -> Vec<Arc<SessionController>> {
         self.state

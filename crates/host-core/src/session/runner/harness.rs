@@ -1,0 +1,447 @@
+//! External harness Turn adapter bridging `HarnessRunner`/`HarnessTurnSink` onto `SessionController`.
+use super::interaction::SessionToolHost;
+use super::*;
+use crate::diagnostics::{self as diagnostic};
+use crate::session::live_output::ToolRecord;
+use crate::{
+    ApprovalRisk, BoundHarnessResources, HarnessTurnRequest, HarnessTurnSink, ToolCallState,
+};
+use minicore_host_runtime::{
+    interaction::{InteractionAnswer, InteractionKind, PendingInteraction},
+    model::ModelCallEvent,
+    tools::{ApprovalDecision, ApprovalRequest, ToolBatchHost, ToolName},
+};
+use std::pin::Pin;
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+
+struct SessionHarnessSink {
+    session: Arc<SessionController>,
+    turn_id: TurnId,
+}
+
+impl HarnessTurnSink for SessionHarnessSink {
+    fn begin_model_step(&self, response_index: u64) {
+        let started = {
+            let mut state = self.session.lock();
+            self.session.enter_model_step_locked(
+                &mut state,
+                &self.turn_id,
+                response_index,
+                false,
+                1,
+            )
+        };
+        if let Some((source, loop_id, model)) = started {
+            SessionController::emit_model_started(&source, loop_id, response_index, &model);
+        }
+    }
+
+    fn emit_model_delta(&self, response_index: u64, channel: &str, delta: &str) {
+        let Ok(request_index) = u32::try_from(response_index) else {
+            return;
+        };
+        let event = match channel {
+            "reasoning" => ModelCallEvent::ReasoningDelta(Text::new(delta)),
+            _ => ModelCallEvent::TextDelta(Text::new(delta)),
+        };
+        self.session
+            .observe_model_call(&self.turn_id, request_index, event);
+    }
+
+    fn start_tool_call(
+        &self,
+        response_index: u64,
+        call_id: &str,
+        name: &str,
+        arguments: serde_json::Value,
+    ) {
+        let Ok(id) = ToolCallId::new(call_id) else {
+            return;
+        };
+        let mut state = self.session.lock();
+        let Some(active) = state
+            .runner
+            .active
+            .as_mut()
+            .filter(|a| a.info.id == self.turn_id)
+        else {
+            return;
+        };
+        if active.info.phase != Some(TurnPhase::Tools) {
+            active.info.tool_rounds += 1;
+        }
+        active.info.phase = Some(TurnPhase::Tools);
+        let source = self.session.turn_identity(&active.info);
+        let revision = state.next_runner_rev();
+        let tool_source = ToolCallIdentity {
+            turn: source,
+            tool_call_id: id.clone(),
+        };
+        let mut record = ToolRecord::new(
+            revision,
+            response_index,
+            name.to_owned(),
+            arguments,
+            ToolCallState::Running,
+            Some(Instant::now()),
+        );
+        let started_record = SessionController::publish_tool_started_locked(
+            &self.session.access,
+            &tool_source,
+            &mut record,
+            revision,
+            false,
+        );
+        state
+            .live_output
+            .turns
+            .entry(self.turn_id.clone())
+            .or_default()
+            .tools
+            .insert(id, record);
+        self.session.publish(&mut state);
+        drop(state);
+        diagnostic::emit(started_record);
+    }
+
+    fn emit_tool_output(&self, call_id: &str, channel: &str, text: &str) {
+        if channel.is_empty() || text.is_empty() {
+            return;
+        }
+        let Ok(id) = ToolCallId::new(call_id) else {
+            return;
+        };
+        let mut state = self.session.lock();
+        let Some(active) = state
+            .runner
+            .active
+            .as_ref()
+            .filter(|a| a.info.id == self.turn_id)
+        else {
+            return;
+        };
+        let source = self.session.turn_identity(&active.info);
+        let Some(tool) = state.live_output.tool_mut(&self.turn_id, &id) else {
+            return;
+        };
+        SessionController::push_tool_output_locked(
+            &self.session.access,
+            source,
+            id,
+            tool,
+            channel,
+            text,
+        );
+    }
+
+    fn commit_history_items<'a>(
+        &'a self,
+        items: Vec<HistoryItem>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), Fault>> + Send + 'a>> {
+        Box::pin(async move { self.session.save_history(&self.turn_id, &items).await })
+    }
+
+    fn request_approval<'a>(
+        &'a self,
+        call_id: &'a str,
+        tool_name: &'a str,
+        prompt: String,
+        risk: ApprovalRisk,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, Fault>> + Send + 'a>> {
+        Box::pin(async move {
+            let Ok(interaction_id) = minicore_host_runtime::InteractionId::new() else {
+                return Ok(false);
+            };
+            let runtime_call_id = call_id
+                .parse::<minicore_host_runtime::ToolCallId>()
+                .unwrap_or_else(|_| "acp_call".parse().expect("fallback call id"));
+            let runtime_tool_name = tool_name
+                .parse::<ToolName>()
+                .unwrap_or_else(|_| "acp_tool".parse().expect("fallback tool name"));
+            let Ok(request) = ApprovalRequest::new(prompt, risk) else {
+                return Ok(false);
+            };
+            let pending = PendingInteraction {
+                interaction_id: interaction_id.clone(),
+                tool_call_id: runtime_call_id,
+                tool_name: runtime_tool_name,
+                kind: InteractionKind::Approval(request),
+            };
+            let (tx, rx) = oneshot::channel();
+            let host = SessionToolHost {
+                session: Arc::clone(&self.session),
+                turn_id: self.turn_id.clone(),
+            };
+            if host.request_interaction(pending, tx).is_err() {
+                return Ok(false);
+            }
+            let cancellation = self
+                .session
+                .lock()
+                .runner
+                .active
+                .as_ref()
+                .filter(|a| a.info.id == self.turn_id)
+                .map(|a| a.cancellation.clone());
+            let answer = match cancellation {
+                Some(token) => {
+                    tokio::select! { ans = rx => ans.ok(), _ = token.cancelled() => None }
+                }
+                None => rx.await.ok(),
+            };
+            host.finish_interaction(interaction_id);
+            Ok(matches!(
+                answer,
+                Some(InteractionAnswer::Approval(ApprovalDecision::AllowOnce))
+            ))
+        })
+    }
+
+    fn record_external_session(&self, reference: ExternalSessionRef) {
+        let mut state = self.session.lock();
+        if state.external.session.as_ref() == Some(&reference) {
+            return;
+        }
+        let Some(active) = state
+            .runner
+            .active
+            .as_mut()
+            .filter(|a| a.info.id == self.turn_id)
+        else {
+            return;
+        };
+        active.info.context_used_tokens = None;
+        active.info.context_window_tokens = None;
+        state.external.session = Some(reference);
+        state.external.context = None;
+        self.session.checkpoint_activity_locked(&mut state);
+        self.session.publish(&mut state);
+    }
+
+    fn has_pending_steering(&self) -> bool {
+        self.session.has_pending_harness_steering(&self.turn_id)
+    }
+    fn claim_steering(&self) -> Option<String> {
+        self.session.consume_harness_steering(&self.turn_id)
+    }
+
+    fn report_context_usage(&self, used_tokens: u64, window_tokens: Option<u64>) {
+        let mut state = self.session.lock();
+        let state = &mut *state;
+        let prev_used = state
+            .external
+            .context
+            .as_ref()
+            .map(|s| s.used_tokens)
+            .or_else(|| {
+                state
+                    .runner
+                    .active
+                    .as_ref()
+                    .filter(|a| a.info.id == self.turn_id)
+                    .and_then(|a| a.info.context_used_tokens)
+            });
+        let Some(active) = state
+            .runner
+            .active
+            .as_mut()
+            .filter(|a| a.info.id == self.turn_id)
+        else {
+            return;
+        };
+        let same_model = active.info.config.model == state.info.config.model;
+        let window = window_tokens
+            .filter(|&w| w > 0)
+            .or(active.info.context_window_tokens);
+        let live_changed = active.info.context_used_tokens != Some(used_tokens)
+            || active.info.context_window_tokens != window;
+        active.info.context_used_tokens = Some(used_tokens);
+        active.info.context_window_tokens = window;
+        let mut snapshot_changed = false;
+        let upstream_compacted = same_model
+            && state.external.session.is_some()
+            && prev_used
+                .is_some_and(|p| p >= 40_000 && used_tokens > 0 && used_tokens <= p * 65 / 100);
+        if same_model && let Some(reference) = &state.external.session {
+            let snap = ExternalContextSnapshot {
+                model: active.context_binding.model.model.clone(),
+                external_session_id: reference.session_id.clone(),
+                used_tokens,
+                window_tokens: window,
+            };
+            if state.external.context.as_ref() != Some(&snap) {
+                state.external.context = Some(snap);
+                snapshot_changed = true;
+                self.session.checkpoint_activity_locked(state);
+            }
+        }
+        if upstream_compacted {
+            self.session.refresh_prompts_after_compaction_locked(state);
+        }
+        if live_changed || snapshot_changed || upstream_compacted {
+            self.session.publish(state);
+        }
+    }
+
+    fn report_external_title(&self, title: String) {
+        let cleaned = title
+            .replace('\0', "")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if cleaned.is_empty() {
+            return;
+        }
+        let clamped: String = cleaned.chars().take(120).collect();
+        let mut state = self.session.lock();
+        if state.info.title.is_some()
+            || state
+                .runner
+                .active
+                .as_ref()
+                .is_none_or(|a| a.info.id != self.turn_id)
+        {
+            return;
+        }
+        state.info.title = Some(clamped);
+        self.session.checkpoint_activity_locked(&mut state);
+        self.session.publish(&mut state);
+    }
+}
+
+pub(super) fn format_harness_input_batch(batch: &[QueuedInput]) -> String {
+    batch
+        .iter()
+        .filter_map(|entry| {
+            let text = entry.message.text.trim();
+            if text.is_empty() {
+                return None;
+            }
+            Some(match &entry.source {
+                MessageSource::User => text.to_owned(),
+                MessageSource::Agent {
+                    source,
+                    member,
+                    agent_name,
+                    ..
+                } => {
+                    let label = member
+                        .as_deref()
+                        .or(agent_name.as_deref())
+                        .unwrap_or_else(|| source.agent_id.as_str());
+                    format!("[Message from agent `{label}`]:\n{text}")
+                }
+            })
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+impl SessionController {
+    pub(super) async fn run_harness_steps(
+        self: &Arc<Self>,
+        turn_id: &TurnId,
+        resources: BoundHarnessResources,
+        initial_prompt: String,
+    ) -> (TurnOutcome, Option<Fault>) {
+        let (loop_id, cancellation, resume_session_id) = {
+            let state = self.lock();
+            let active = state.runner.active.as_ref().expect("owned Turn");
+            let resume_id = state
+                .external
+                .session
+                .as_ref()
+                .filter(|e| e.harness == active.info.config.source)
+                .map(|e| e.session_id.clone());
+            (active.loop_id, active.cancellation.clone(), resume_id)
+        };
+        if !self
+            .wait_while_paused(turn_id, resources.options.deadline, &cancellation)
+            .await
+        {
+            return (TurnOutcome::Cancelled, None);
+        }
+        let (steer_tx, steer_rx) = mpsc::unbounded_channel();
+        let watcher_cancel = CancellationToken::new();
+        let (ws, wt, wstop, wtc) = (
+            Arc::clone(self),
+            turn_id.clone(),
+            watcher_cancel.clone(),
+            cancellation.clone(),
+        );
+        let steer_task = tokio::spawn(async move {
+            loop {
+                let notified = ws.changed.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if ws.has_pending_harness_steering(&wt) && steer_tx.send(()).is_err() {
+                    break;
+                }
+                tokio::select! { _ = wstop.cancelled() => break, _ = wtc.cancelled() => break, _ = notified => {} }
+            }
+        });
+        let sink: Arc<dyn HarnessTurnSink> = Arc::new(SessionHarnessSink {
+            session: Arc::clone(self),
+            turn_id: turn_id.clone(),
+        });
+        let run_result = resources
+            .runner
+            .run_turn(HarnessTurnRequest {
+                session_id: self.id.clone(),
+                turn_id: turn_id.clone(),
+                loop_id,
+                prompt_text: initial_prompt,
+                resume_session_id,
+                cancellation: cancellation.clone(),
+                steer_rx,
+                sink,
+            })
+            .await;
+        watcher_cancel.cancel();
+        let _ = steer_task.await;
+        let stopped = self.turn_stopped(turn_id, resources.options.deadline);
+        match run_result {
+            Ok(()) if stopped => (TurnOutcome::Cancelled, None),
+            Ok(()) => (TurnOutcome::Completed, None),
+            Err(_) if stopped => (TurnOutcome::Cancelled, None),
+            Err(fault) => (TurnOutcome::Failed, Some(fault)),
+        }
+    }
+
+    fn has_pending_harness_steering(&self, turn_id: &TurnId) -> bool {
+        self.harness_steering_ready(&self.lock(), turn_id)
+    }
+
+    fn harness_steering_ready(&self, state: &SessionState, turn_id: &TurnId) -> bool {
+        let has_running_tools = state.live_output.turns.get(turn_id).is_some_and(|out| {
+            out.tools
+                .values()
+                .any(|t| t.data.state.state != ToolCallState::Finished && t.data.result.is_none())
+        });
+        self.schedulable(state)
+            && !has_running_tools
+            && state
+                .runner
+                .active
+                .as_ref()
+                .is_some_and(|a| &a.info.id == turn_id && a.info.state == TurnState::Running)
+            && state.inbox.has_any_next_step()
+    }
+
+    fn consume_harness_steering(&self, turn_id: &TurnId) -> Option<String> {
+        let (text, records) = {
+            let mut state = self.lock();
+            if !self.harness_steering_ready(&state, turn_id) {
+                return None;
+            }
+            let batch = take_batch(&mut state, false, turn_id);
+            let text = format_harness_input_batch(&batch);
+            let records = self.accept_bound_inputs(&mut state, batch);
+            self.publish(&mut state);
+            (text, records)
+        };
+        diagnostic::emit(records);
+        (!text.trim().is_empty()).then_some(text)
+    }
+}

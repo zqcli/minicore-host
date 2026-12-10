@@ -1,0 +1,253 @@
+//! ACP tool-call unwrapping and `session/request_permission` handling.
+
+use super::{mcp::MINICORE_MCP_SERVER_NAME, protocol::PermissionHandler};
+use crate::{ApprovalRisk, HarnessTurnSink};
+use minicore_host_protocol::{ApprovalMode, BuiltinToolsPolicy};
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+/// Normalized tool identity extracted from an ACP `tool_call` / `tool_call_update`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NormalizedToolCall {
+    pub tool_name: String,
+    pub arguments: Value,
+    pub is_minicore_mcp: bool,
+}
+
+/// Unwraps AGY's MCP tool call wrappers (`call_mcp_tool` with
+/// `ServerName == "minicore"` or direct `mcp_minicore_<tool>`) into MiniCore's
+/// canonical tool name and argument object.
+pub fn unwrap_acp_tool_call(update: &Value) -> NormalizedToolCall {
+    let raw_name = update
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let title = update
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let raw_input = update
+        .get("rawInput")
+        .or_else(|| update.get("args"))
+        .cloned()
+        .unwrap_or(Value::Null);
+
+    // Case 1: AGY `call_mcp_tool` proxy payload (`ServerName: "minicore"`, `ToolName`, `Arguments`),
+    // regardless of whether ACP populated `name: "call_mcp_tool"` or a formatted `title`.
+    if let Some(obj) = raw_input.as_object() {
+        let server = obj
+            .get("ServerName")
+            .or_else(|| obj.get("serverName"))
+            .or_else(|| obj.get("server_name"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let tool = obj
+            .get("ToolName")
+            .or_else(|| obj.get("toolName"))
+            .or_else(|| obj.get("tool_name"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if server == MINICORE_MCP_SERVER_NAME && !tool.is_empty() {
+            let args = obj
+                .get("Arguments")
+                .or_else(|| obj.get("arguments"))
+                .cloned()
+                .filter(Value::is_object)
+                .unwrap_or_else(|| json!({}));
+            return NormalizedToolCall {
+                tool_name: sanitize_tool_name(tool),
+                arguments: args,
+                is_minicore_mcp: true,
+            };
+        }
+    }
+
+    // Case 2: Direct MCP tool declaration (`mcp_minicore_<tool>`, `minicore:<tool>`,
+    // or `Run mcp_minicore_<tool>`).
+    let mcp_prefix = format!("mcp_{MINICORE_MCP_SERVER_NAME}_");
+    let colon_prefix = format!("{MINICORE_MCP_SERVER_NAME}:");
+    if let Some(stripped) = raw_name
+        .strip_prefix(&mcp_prefix)
+        .or_else(|| raw_name.strip_prefix(&colon_prefix))
+        && !stripped.is_empty()
+    {
+        return NormalizedToolCall {
+            tool_name: sanitize_tool_name(stripped),
+            arguments: normalize_arguments(raw_input),
+            is_minicore_mcp: true,
+        };
+    }
+    let title_prefix = format!("Run {mcp_prefix}");
+    if let Some(rest) = title
+        .strip_prefix(&title_prefix)
+        .or_else(|| title.strip_prefix(&colon_prefix))
+    {
+        let stripped = rest.trim_end_matches('?').trim();
+        if !stripped.is_empty() {
+            return NormalizedToolCall {
+                tool_name: sanitize_tool_name(stripped),
+                arguments: normalize_arguments(raw_input),
+                is_minicore_mcp: true,
+            };
+        }
+    }
+
+    // Case 3: Native AGY tool (fallback when `builtin_tools == allow` or proxy error).
+    let fallback_name = if !raw_name.is_empty() {
+        raw_name
+    } else if !title.is_empty() {
+        title
+    } else {
+        "acp_tool"
+    };
+    NormalizedToolCall {
+        tool_name: sanitize_tool_name(fallback_name),
+        arguments: normalize_arguments(raw_input),
+        is_minicore_mcp: false,
+    }
+}
+
+/// Checks whether an ACP `session/request_permission` payload targets MiniCore's MCP server.
+pub fn is_minicore_mcp_permission(request: &Value) -> bool {
+    let Some(tool_call) = request.get("toolCall") else {
+        return false;
+    };
+    unwrap_acp_tool_call(tool_call).is_minicore_mcp
+}
+
+fn normalize_arguments(value: Value) -> Value {
+    match value {
+        Value::Object(mut map) => {
+            // AGY injects a synthetic `toolSummary` field into eager MCP tool
+            // calls and strips it before forwarding to `tools/call`. Remove it
+            // here so argument correlation and tool cards match native payloads.
+            map.remove("toolSummary");
+            Value::Object(map)
+        }
+        Value::Null => json!({}),
+        other => json!({ "input": other }),
+    }
+}
+
+fn sanitize_tool_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(64));
+    for ch in raw.chars() {
+        if out.len() >= 64 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-') {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        "acp_tool".to_owned()
+    } else {
+        out
+    }
+}
+
+pub(super) fn build_permission_handler(
+    approval: ApprovalMode,
+    builtin_tools: BuiltinToolsPolicy,
+    sink: Arc<dyn HarnessTurnSink>,
+) -> PermissionHandler {
+    Arc::new(move |params: Value| {
+        let sink = Arc::clone(&sink);
+        Box::pin(async move {
+            let call_id = params
+                .pointer("/toolCall/toolCallId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            // Interactive user questions share `session/request_permission` in AGY;
+            // never blindly auto-approve them as tool permissions.
+            if call_id.starts_with("interaction_") {
+                return json!({ "outcome": { "outcome": "cancelled" } });
+            }
+
+            let is_minicore = is_minicore_mcp_permission(&params);
+            let options = params
+                .get("options")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+
+            if !is_minicore && builtin_tools == BuiltinToolsPolicy::Deny {
+                return pick_permission_outcome(&options, false);
+            }
+
+            match approval {
+                ApprovalMode::Auto => pick_permission_outcome(&options, true),
+                ApprovalMode::Ask => {
+                    let unwrapped = params
+                        .get("toolCall")
+                        .map(unwrap_acp_tool_call)
+                        .filter(|norm| !norm.tool_name.is_empty());
+                    let raw_tool_name = params
+                        .pointer("/toolCall/name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("acp_tool");
+                    let tool_name = unwrapped
+                        .as_ref()
+                        .map(|norm| norm.tool_name.as_str())
+                        .unwrap_or(raw_tool_name);
+                    let fallback_title = params
+                        .pointer("/toolCall/title")
+                        .and_then(Value::as_str)
+                        .unwrap_or(tool_name);
+                    let prompt = match unwrapped.as_ref().filter(|n| n.is_minicore_mcp) {
+                        Some(norm) => format!("Allow tool `{}` for this call?", norm.tool_name),
+                        None => format!("Allow Antigravity action: {fallback_title}?"),
+                    };
+                    let approved = sink
+                        .request_approval(&call_id, tool_name, prompt, ApprovalRisk::Medium)
+                        .await
+                        .unwrap_or(false);
+                    pick_permission_outcome(&options, approved)
+                }
+            }
+        })
+    })
+}
+
+fn pick_permission_outcome(options: &[Value], allow: bool) -> Value {
+    let found = options.iter().find(|opt| {
+        let kind = opt
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let id = opt
+            .get("optionId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if allow {
+            kind.contains("allow") || id == "allow" || id.contains("allow_once")
+        } else {
+            kind.contains("reject")
+                || kind.contains("deny")
+                || id == "deny"
+                || id.contains("reject")
+        }
+    });
+    if let Some(option_id) = found
+        .and_then(|o| o.get("optionId"))
+        .and_then(Value::as_str)
+    {
+        json!({ "outcome": { "outcome": "selected", "optionId": option_id } })
+    } else if allow
+        && let Some(first_id) = options
+            .first()
+            .and_then(|o| o.get("optionId"))
+            .and_then(Value::as_str)
+    {
+        json!({ "outcome": { "outcome": "selected", "optionId": first_id } })
+    } else {
+        json!({ "outcome": { "outcome": "cancelled" } })
+    }
+}

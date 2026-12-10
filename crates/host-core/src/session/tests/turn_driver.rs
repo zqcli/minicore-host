@@ -41,12 +41,13 @@ async fn upstream_reason_and_source_survive_turn_result_state_and_saved_terminal
         inner
     });
     send(&fixture, "upstream error fixture");
-    until(&fixture, |state| state.completed.len() == 1).await;
+    until(&fixture, |state| state.runner.completed.len() == 1).await;
     let result = fixture
         .session
         .state
         .lock()
         .unwrap()
+        .runner
         .completed
         .values()
         .next()
@@ -69,7 +70,6 @@ async fn upstream_reason_and_source_survive_turn_result_state_and_saved_terminal
     assert!(
         matches!(&saved.last().unwrap().entry, HistoryEntry::TurnFinished { outcome: TurnOutcome::Failed, reason: Some(reason), .. } if reason == fault.message())
     );
-    assert_eq!(result.info.persistence, PersistenceState::Persisted);
     // The transient 503 may retry once, then stops without failure-pausing.
     assert_eq!(model.calls.load(Ordering::SeqCst), 2);
     assert!(
@@ -212,7 +212,7 @@ async fn steering_during_preparation_preserves_duplicate_ids_order_and_deadline(
         )
         .unwrap();
     prompt.release.add_permits(1);
-    until(&fixture, |state| state.completed.len() == 1).await;
+    until(&fixture, |state| state.runner.completed.len() == 1).await;
     let boundaries = prompt.boundaries.lock().unwrap();
     assert_eq!(boundaries.len(), 2);
     assert_eq!(boundaries[0], boundaries[1]);
@@ -261,6 +261,7 @@ async fn cancellation_after_binding_before_model_keeps_each_input_once_without_m
         .state
         .lock()
         .unwrap()
+        .runner
         .active
         .as_ref()
         .unwrap()
@@ -271,8 +272,8 @@ async fn cancellation_after_binding_before_model_keeps_each_input_once_without_m
         .session
         .cancel(&fixture.connection.caller(), Some(&turn_id), true, None)
         .unwrap();
-    assert_eq!(cancel.status, CancelStatus::Claimed);
-    until(&fixture, |state| state.completed.len() == 1).await;
+    assert_eq!(cancel.status, controls::CancelStatus::Claimed);
+    until(&fixture, |state| state.runner.completed.len() == 1).await;
     assert!(model.requests.lock().unwrap().is_empty());
     let result = fixture
         .session
@@ -280,7 +281,18 @@ async fn cancellation_after_binding_before_model_keeps_each_input_once_without_m
         .unwrap();
     assert_eq!(result.info.outcome, Some(TurnOutcome::Cancelled));
     assert_eq!(result.info.requests, 0);
-    assert!(matches!(&result.history[..], [HistoryItem::User(_)]));
+    let snapshot = fixture
+        .session
+        .turn_result_snapshot(&fixture.connection.caller(), &turn_id)
+        .await
+        .unwrap();
+    assert!(matches!(
+        &snapshot.data.history[..],
+        [crate::TurnHistoryItemData {
+            item: HistoryItemData::User { .. },
+            ..
+        }]
+    ));
     let saved = records(&fixture);
     assert!(
         matches!(&saved[..], [HistoryRecord { entry: HistoryEntry::Input { message_id: id, .. }, .. },
@@ -320,23 +332,47 @@ async fn failed_model_finishes_preserve_their_classification_and_actual_output()
             |inner| inner,
         );
         send(&fixture, "run malformed response");
-        until(&fixture, |state| state.completed.len() == 1).await;
+        until(&fixture, |state| state.runner.completed.len() == 1).await;
         let state = fixture.session.state.lock().unwrap();
-        let result = state.completed.values().next().unwrap();
+        let result = state.runner.completed.values().next().unwrap();
         assert_eq!(result.info.outcome, Some(TurnOutcome::Failed));
         assert_eq!(result.info.fault.as_ref().unwrap().kind(), Some(kind));
+        let turn_id = &result.info.id;
+        let turn_history: Vec<HistoryItem> = state
+            .transcript
+            .records
+            .as_deref()
+            .unwrap()
+            .iter()
+            .filter(|record| record.entry.turn_id() == Some(turn_id))
+            .filter_map(|record| record.runtime_item())
+            .collect();
+        let turn_partials: Vec<_> = state
+            .transcript
+            .records
+            .as_deref()
+            .unwrap()
+            .iter()
+            .filter_map(|record| match &record.entry {
+                HistoryEntry::Partial {
+                    turn_id: tid,
+                    partial,
+                    ..
+                } if tid == turn_id => Some(partial),
+                _ => None,
+            })
+            .collect();
         if reason != ModelFinishReason::ToolCalls {
             assert!(
-                matches!(&result.history[..], [HistoryItem::User(_), HistoryItem::Assistant(value)] if value.finish_reason == reason)
+                matches!(&turn_history[..], [HistoryItem::User(_), HistoryItem::Assistant(value)] if value.finish_reason == reason)
             );
-            assert!(result.partials.is_empty());
+            assert!(turn_partials.is_empty());
         } else {
             // The shared assembler rejects ToolCalls without any calls before
             // producing a complete response; preserve its genuine partial.
-            assert!(matches!(&result.history[..], [HistoryItem::User(_)]));
-            assert_eq!(result.partials.len(), 1);
+            assert!(matches!(&turn_history[..], [HistoryItem::User(_)]));
+            assert_eq!(turn_partials.len(), 1);
         }
-        assert_eq!(result.info.persistence, PersistenceState::Persisted);
     }
 }
 
@@ -374,19 +410,18 @@ async fn prompt_panics_cancel_retained_child_and_do_not_start_model() {
             |inner| inner,
         );
         send(&fixture, "panic boundary fixture");
-        until(&fixture, |state| state.completed.len() == 1).await;
+        until(&fixture, |state| state.runner.completed.len() == 1).await;
         assert!(model.requests.lock().unwrap().is_empty());
         let children = prompt.children.lock().unwrap();
         assert_eq!(children.len(), 1);
         assert!(children[0].is_cancelled());
         let state = fixture.session.state.lock().unwrap();
-        let result = state.completed.values().next().unwrap();
+        let result = state.runner.completed.values().next().unwrap();
         assert_eq!(result.info.outcome, Some(TurnOutcome::Failed));
         assert_eq!(
             result.info.fault.as_ref().unwrap().kind(),
             Some(FaultKind::TurnInternalUnexpected)
         );
-        assert_eq!(result.info.persistence, PersistenceState::Persisted);
     }
 }
 
@@ -412,9 +447,7 @@ fn local_model_failures_do_not_claim_an_upstream_rejection() {
     ] {
         let error = ModelError::unknown(
             kind,
-            DiagnosticSummary::new(
-                DiagnosticCode::ModelUnavailable,
-                DiagnosticCategory::Model,
+            minicore_host_runtime::error::DiagnosticSummary::new(
                 Text::new("actual local model failure"),
                 false,
             )
@@ -476,10 +509,10 @@ async fn tool_internal_failure_finishes_the_turn_without_another_model_request()
         |inner| inner,
     );
     send(&fixture, "run internal-failure fixture");
-    until(&fixture, |state| state.completed.len() == 1).await;
+    until(&fixture, |state| state.runner.completed.len() == 1).await;
     assert_eq!(model.calls.load(Ordering::SeqCst), 1);
     let state = fixture.session.state.lock().unwrap();
-    let result = &state.completed.values().next().unwrap().result;
+    let result = &state.runner.completed.values().next().unwrap().result;
     assert_eq!(result.info.outcome, Some(TurnOutcome::Failed));
     let fault = result.info.fault.as_ref().unwrap();
     assert_eq!(fault.kind(), Some(FaultKind::TurnInternalUnexpected));
@@ -495,9 +528,17 @@ async fn tool_internal_failure_finishes_the_turn_without_another_model_request()
         "expected generated diagnostic_id on Turn fault: {:?}",
         fault.diagnostic_id()
     );
-    assert_eq!(result.info.persistence, PersistenceState::Persisted);
+    let turn_history: Vec<HistoryItem> = state
+        .transcript
+        .records
+        .as_deref()
+        .unwrap()
+        .iter()
+        .filter(|record| record.entry.turn_id() == Some(&result.info.id))
+        .filter_map(|record| record.runtime_item())
+        .collect();
     assert!(
-        matches!(&result.history[..], [HistoryItem::User(_), HistoryItem::Assistant(_), HistoryItem::ToolResult(tool)]
+        matches!(&turn_history[..], [HistoryItem::User(_), HistoryItem::Assistant(_), HistoryItem::ToolResult(tool)]
         if tool.outcome == minicore_host_runtime::tools::ToolResultOutcome::Failed
         && tool.output.content().as_str()
             == "tool operation failed internally: fixture cleanup pipe failed")
@@ -560,7 +601,7 @@ async fn hosted_web_search_streams_output_activity_and_persists_without_tool_rou
         .unwrap();
 
     send(&fixture, "check web search");
-    until(&fixture, |state| state.completed.len() == 1).await;
+    until(&fixture, |state| state.runner.completed.len() == 1).await;
 
     let mut phases = Vec::new();
     let mut finished_has_search = false;
@@ -601,11 +642,20 @@ async fn hosted_web_search_streams_output_activity_and_persists_without_tool_rou
     assert!(finished_has_search);
 
     let state = fixture.session.state.lock().unwrap();
-    let result = &state.completed.values().next().unwrap().result;
+    let result = &state.runner.completed.values().next().unwrap().result;
     assert_eq!(result.info.outcome, Some(TurnOutcome::Completed));
     assert_eq!(result.info.tool_rounds, 0);
+    let turn_history: Vec<HistoryItem> = state
+        .transcript
+        .records
+        .as_deref()
+        .unwrap()
+        .iter()
+        .filter(|record| record.entry.turn_id() == Some(&result.info.id))
+        .filter_map(|record| record.runtime_item())
+        .collect();
     assert!(matches!(
-        &result.history[..],
+        &turn_history[..],
         [HistoryItem::User(_), HistoryItem::Assistant(assistant)]
             if assistant.content.len() == 2
                 && assistant.content[0].as_web_search().is_some_and(|call| call.action() == Some(&enriched))

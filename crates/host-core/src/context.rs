@@ -48,7 +48,6 @@ pub struct SessionContextData {
     /// Its before/after token values remain the compaction engine's estimates,
     /// and utility_usage remains distinct from ordinary model responses.
     pub compaction: Option<CompactionActivity>,
-    pub history_save: ContextHistorySave,
     pub block_reason: Option<Fault>,
 }
 
@@ -213,13 +212,4 @@ pub(crate) fn usage_generated_tokens(usage: &Usage) -> Option<u64> {
             .output_tokens()?
             .checked_add(usage.reasoning_tokens()?)
     })
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ContextHistorySave {
-    /// An original save remains owned, including a failed save awaiting explicit
-    /// reconciliation. False does not assert that cold readable bytes synced.
-    pub pending: bool,
-    pub running: bool,
-    pub fault: Option<Fault>,
 }
