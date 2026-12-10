@@ -330,13 +330,6 @@ impl Directory {
         Ok(())
     }
 
-    pub fn verify_directory_identity(&self, other: &Self) -> Result<(), StorageError> {
-        if identity(&self.file)? != identity(&other.file)? {
-            return Err(StorageError::UncertainWrite);
-        }
-        Ok(())
-    }
-
     pub fn verify_file_identity(&self, name: &str, file: &File) -> Result<(), StorageError> {
         let current = self.open_file(name, false, false)?;
         if identity(file)? != identity(&current)? {
