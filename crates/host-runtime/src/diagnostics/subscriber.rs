@@ -4,13 +4,34 @@ use crate::diagnostics::{
     record::{FaultIdentity, LogValue, Scope, TARGET, current_event_payload, current_span_context},
 };
 use serde::Serialize;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{cell::RefCell, collections::BTreeMap, sync::Arc};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tracing::{
     Event, Metadata, Subscriber,
     span::{Attributes, Id},
 };
 use tracing_subscriber::{Layer, layer::Context as LayerContext, registry::LookupSpan};
+
+thread_local! {
+    static CAPTURED_RECORD: RefCell<Option<Option<Vec<u8>>>> = const { RefCell::new(None) };
+}
+
+struct CaptureGuard(Option<Option<Vec<u8>>>);
+impl Drop for CaptureGuard {
+    fn drop(&mut self) {
+        CAPTURED_RECORD.with(|slot| *slot.borrow_mut() = self.0.take());
+    }
+}
+
+/// Captures the serialized JSON record emitted on the current thread during `f`.
+/// Production paths never install a capture slot, paying only one TLS check.
+pub fn capture_emitted_record<R>(f: impl FnOnce() -> R) -> (R, Option<Vec<u8>>) {
+    let prev = CAPTURED_RECORD.with(|slot| slot.borrow_mut().replace(Some(None)));
+    let _guard = CaptureGuard(prev);
+    let out = f();
+    let captured = CAPTURED_RECORD.with(|s| s.borrow_mut().as_mut().and_then(Option::take));
+    (out, captured)
+}
 
 pub(crate) struct DiagnosticsLayer {
     options: Options,
@@ -91,6 +112,11 @@ where
         };
         match serde_json::to_vec(&record) {
             Ok(mut bytes) => {
+                CAPTURED_RECORD.with(|slot| {
+                    if let Some(target) = slot.borrow_mut().as_mut() {
+                        *target = Some(bytes.clone());
+                    }
+                });
                 bytes.push(b'\n');
                 self.sender.send(bytes);
             }

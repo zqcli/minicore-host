@@ -542,15 +542,25 @@ for raw in sys.stdin:
 "#;
 
 fn write_mock_agy(dir: &Path) -> PathBuf {
-    let path = dir.join("mock_agy.py");
-    fs::write(&path, MOCK_AGY_SCRIPT).unwrap();
+    let script = dir.join("mock_agy.py");
+    fs::write(&script, MOCK_AGY_SCRIPT).unwrap();
     #[cfg(unix)]
     {
-        let mut perms = fs::metadata(&path).unwrap().permissions();
+        let mut perms = fs::metadata(&script).unwrap().permissions();
         perms.set_mode(0o755);
-        fs::set_permissions(&path, perms).unwrap();
+        fs::set_permissions(&script, perms).unwrap();
+        script
     }
-    path
+    #[cfg(windows)]
+    {
+        let wrapper = dir.join("mock_agy.cmd");
+        let content = format!(
+            "@echo off\r\nset PYTHONUTF8=1\r\npython -u \"{}\" %*\r\n",
+            script.display()
+        );
+        fs::write(&wrapper, content).unwrap();
+        wrapper
+    }
 }
 
 fn agy_host_config(workspace: &Path) -> HostConfig {
@@ -850,7 +860,12 @@ async fn agy_acp_end_to_end_streaming_mcp_tools_usage_prompt_isolation_and_quota
     host.send(&caller, SendMessage::new(msg1, target.clone()))
         .unwrap();
     let turns1 = settled(&host, &caller, &target, 1).await;
-    assert_eq!(turns1[0].outcome, Some(TurnOutcome::Completed));
+    assert_eq!(
+        turns1[0].outcome,
+        Some(TurnOutcome::Completed),
+        "turn 1 failed: {:?}",
+        turns1[0].fault
+    );
 
     // Drain observation events and verify streaming thought, text, single ToolStarted/ToolFinished
     let mut saw_reasoning_delta = false;

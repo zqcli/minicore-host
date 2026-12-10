@@ -31,6 +31,8 @@ mod subscriber;
 
 pub use backend::{Guard, Health, LoggingState, LoggingStatus, ShutdownOutcome};
 pub use record::{Context, EventData, EventSpec, LogScalar, LogValue, Scope};
+#[doc(hidden)]
+pub use subscriber::capture_emitted_record;
 
 /// Declares reviewed [`EventSpec`] constants without repeating field boilerplate.
 #[macro_export]

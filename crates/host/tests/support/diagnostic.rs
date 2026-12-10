@@ -19,7 +19,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
-    sync::{Notify, Semaphore},
+    sync::{Semaphore, watch},
     task::JoinHandle,
 };
 use tracing::{
@@ -91,52 +91,45 @@ where
 }
 
 pub struct EmittedDiagnostics {
-    log: std::path::PathBuf,
-    notify: Arc<Notify>,
+    records: watch::Receiver<Vec<Value>>,
 }
 
 impl EmittedDiagnostics {
-    // Callers bound this wait at the exact boundary they are testing, reading
-    // completed JSONL lines written by the real diagnostics worker. Final file
-    // assertions still require Guard::shutdown == Flushed.
+    // Callers bound this wait at the exact boundary they are testing, observing
+    // serialized JSON records forwarded to the real diagnostics subscriber
+    // without competing with the exclusive output file lock on Windows. Final
+    // file assertions still require Guard::shutdown == Flushed.
     pub async fn wait_for(&self, ready: impl Fn(&[Value]) -> bool) -> Vec<Value> {
+        let mut records = self.records.clone();
         loop {
-            let notified = self.notify.notified();
-            if let Ok(text) = std::fs::read_to_string(&self.log) {
-                let records: Vec<Value> = text
-                    .lines()
-                    .filter(|line| line.trim_end().ends_with('}'))
-                    .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-                    .collect();
-                if ready(&records) {
-                    return records;
+            {
+                let snapshot = records.borrow_and_update();
+                if ready(&snapshot) {
+                    return snapshot.clone();
                 }
             }
-            tokio::select! {
-                () = notified => {}
-                () = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
-            }
+            records
+                .changed()
+                .await
+                .expect("diagnostics subscriber is alive");
         }
     }
 }
 
 pub fn observe_diagnostics(
     inner: Dispatch,
-    log: std::path::PathBuf,
+    _log: std::path::PathBuf,
 ) -> (Dispatch, EmittedDiagnostics) {
-    let notify = Arc::new(Notify::new());
+    let (records, receiver) = watch::channel(Vec::new());
     (
-        Dispatch::new(DiagnosticEmission {
-            inner,
-            notify: Arc::clone(&notify),
-        }),
-        EmittedDiagnostics { log, notify },
+        Dispatch::new(DiagnosticEmission { inner, records }),
+        EmittedDiagnostics { records: receiver },
     )
 }
 
 struct DiagnosticEmission {
     inner: Dispatch,
-    notify: Arc<Notify>,
+    records: watch::Sender<Vec<Value>>,
 }
 
 impl Subscriber for DiagnosticEmission {
@@ -156,9 +149,17 @@ impl Subscriber for DiagnosticEmission {
         self.inner.record_follows_from(span, follows);
     }
     fn event(&self, event: &Event<'_>) {
-        self.inner.event(event);
         if event.metadata().target() == "minicore_diagnostics" {
-            self.notify.notify_waiters();
+            let (_, captured) = minicore_host_runtime::diagnostics::capture_emitted_record(|| {
+                self.inner.event(event);
+            });
+            if let Some(bytes) = captured
+                && let Ok(record) = serde_json::from_slice::<Value>(&bytes)
+            {
+                self.records.send_modify(|records| records.push(record));
+            }
+        } else {
+            self.inner.event(event);
         }
     }
     fn enter(&self, span: &Id) {
