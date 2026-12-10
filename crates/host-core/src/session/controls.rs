@@ -121,7 +121,7 @@ impl SessionController {
                     message: fault.message().to_owned(),
                     resolution: match fault.kind() {
                         Some(FaultKind::SessionHistoryWriteFailed) => {
-                            "Restore storage and explicitly resume to reload validated history"
+                            "Restore storage and explicitly resume to flush unsaved history or load validated history"
                         }
                         Some(FaultKind::SessionHistoryLoadFailed) => {
                             "Restore valid history, then explicitly load or resume to validate it"

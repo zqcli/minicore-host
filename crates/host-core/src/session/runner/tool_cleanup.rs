@@ -188,8 +188,15 @@ impl SessionController {
         if let Some(o) = result.info.outcome {
             s.runner.last_outcome = Some(o);
         }
-        let recs = s.transcript.records.as_deref().unwrap_or_default().to_vec();
-        s.team.record_turn_result(&result, &recs);
+        {
+            let s = &mut *s;
+            if s.team.active_child.is_some() || s.team.retained_spec.is_some() {
+                s.team.record_turn_result(
+                    &result,
+                    s.transcript.records.as_deref().unwrap_or_default(),
+                );
+            }
+        }
         if let Some(obs) = s.live_output.turns.get_mut(turn_id) {
             obs.evict_finished();
         }

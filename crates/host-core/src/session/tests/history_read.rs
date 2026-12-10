@@ -120,9 +120,12 @@ async fn failed_partial_read_and_resume_reload_keep_consistent_history() {
             .unwrap();
         until(&fixture, |state| state.lifecycle.block_reason.is_none()).await;
         let after = read(&fixture).await;
-        assert_eq!(after.len(), 1);
+        assert_eq!(after.len(), 3);
         assert!(matches!(&after[0], HistoryItemData::User { .. }));
-        assert_eq!(backend.appends.load(Ordering::SeqCst), 3);
+        assert!(matches!(&after[1], HistoryItemData::Partial { .. }));
+        assert!(matches!(&after[2], HistoryItemData::TurnFinished { .. }));
+        assert_eq!(records(&fixture).len(), 3);
+        assert_eq!(backend.appends.load(Ordering::SeqCst), 4);
         assert_eq!(model.calls.load(Ordering::SeqCst), 1);
     }
 }

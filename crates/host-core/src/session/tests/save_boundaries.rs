@@ -557,10 +557,29 @@ async fn synchronous_backend_panics_are_failed_saves_not_lost_owners() {
         .session
         .resume(&fixture.connection.caller())
         .unwrap();
-    until(&fixture, |state| state.lifecycle.block_reason.is_none()).await;
+    until(&fixture, |state| !state.runner.preparing).await;
     let state = fixture.session.state.lock().unwrap();
-    assert!(state.lifecycle.block_reason.is_none());
+    assert_eq!(
+        state.lifecycle.block_reason.as_ref().unwrap().kind(),
+        Some(FaultKind::SessionHistoryWriteFailed)
+    );
     assert!(state.transcript.loaded);
+    assert!(
+        state
+            .transcript
+            .records
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .any(|record| matches!(
+                &record.entry,
+                HistoryEntry::Runtime {
+                    item: HistoryItem::Assistant(_),
+                    ..
+                }
+            )),
+        "failed resume flush must preserve unsaved in-memory output"
+    );
 }
 
 #[tokio::test]
@@ -635,4 +654,225 @@ async fn usage_only_failed_request_is_saved_and_cold_read_without_invented_text(
         Some(19)
     );
     assert!(cold.state.lock().unwrap().runner.active.is_none());
+}
+
+#[tokio::test]
+async fn resume_after_journal_rollback_flushes_unsaved_tool_result_without_rerun() {
+    let call_id = "tool-before-disk-full".parse().unwrap();
+    let first = vec![
+        ModelEvent::ToolCallStart {
+            tool_call_id: call_id,
+            tool_name: "count".parse().unwrap(),
+        },
+        ModelEvent::tool_call_arguments_delta("tool-before-disk-full".parse().unwrap(), "{}"),
+        ModelEvent::ToolCallEnd {
+            tool_call_id: "tool-before-disk-full".parse().unwrap(),
+        },
+        ModelEvent::Finish {
+            reason: ModelFinishReason::ToolCalls,
+        },
+    ];
+    let model = model(vec![first, final_events("should not rerun")]);
+    let tool_calls = Arc::new(AtomicUsize::new(0));
+    let mut tools = ToolSet::builder();
+    tools.register(CountTool {
+        spec: ToolSpec::new(
+            "count".parse().unwrap(),
+            "count fixture calls",
+            serde_json::json!({}),
+        )
+        .unwrap(),
+        calls: tool_calls.clone(),
+    });
+    // First append (Input + Assistant ToolCall) succeeds; tool result + retry + terminal appends fail with rollback.
+    let (fixture, _backend) = failure_setup(
+        model.clone(),
+        tools.build().unwrap(),
+        vec![
+            None,
+            Some(crate::backend::TestAppendFault::Prefix(12)),
+            Some(crate::backend::TestAppendFault::NoWrite),
+            Some(crate::backend::TestAppendFault::NoWrite),
+        ],
+    );
+    send(&fixture, "execute tool then fail disk");
+    until_blocked(&fixture).await;
+    assert_eq!(model.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(tool_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        records(&fixture).len(),
+        2,
+        "only Input and Assistant ToolCall landed before rollback"
+    );
+    {
+        let state = fixture.session.state.lock().unwrap();
+        assert_eq!(state.transcript.flushed_position, 2);
+        assert_eq!(state.transcript.position, 4);
+    }
+
+    fixture
+        .session
+        .resume(&fixture.connection.caller())
+        .unwrap();
+    until(&fixture, |state| state.lifecycle.block_reason.is_none()).await;
+
+    assert_eq!(
+        model.calls.load(Ordering::SeqCst),
+        1,
+        "model must not rerun"
+    );
+    assert_eq!(tool_calls.load(Ordering::SeqCst), 1, "tool must not rerun");
+    let saved = records(&fixture);
+    assert_eq!(saved.len(), 4);
+    assert!(matches!(
+        &saved[2].entry,
+        HistoryEntry::Runtime {
+            item: HistoryItem::ToolResult(_),
+            ..
+        }
+    ));
+    assert!(matches!(&saved[3].entry, HistoryEntry::TurnFinished { .. }));
+    let state = fixture.session.state.lock().unwrap();
+    assert_eq!(state.transcript.flushed_position, 4);
+    assert_eq!(state.transcript.position, 4);
+}
+
+struct RecordingUsageSink {
+    records: Mutex<Vec<HistoryRecord>>,
+}
+impl crate::usage::SessionUsageSink for RecordingUsageSink {
+    fn record_records(
+        &self,
+        _labels: &crate::usage::SessionUsageLabels,
+        records: &[HistoryRecord],
+    ) {
+        self.records.lock().unwrap().extend_from_slice(records);
+    }
+    fn sync_labels(&self, _labels: &crate::usage::SessionUsageLabels) {}
+}
+
+#[tokio::test]
+async fn failed_history_append_does_not_push_usage_until_confirmed() {
+    let usage =
+        minicore_host_runtime::model::Usage::new(100, 50, 0).with_provider_total_tokens(Some(150));
+    let events = vec![
+        ModelEvent::text_delta("usage after confirm"),
+        ModelEvent::Usage { usage },
+        ModelEvent::Finish {
+            reason: ModelFinishReason::Stop,
+        },
+    ];
+    let (fixture, _backend) = failure_setup(
+        model(vec![events]),
+        ToolSet::default(),
+        vec![
+            Some(crate::backend::TestAppendFault::Prefix(10)),
+            Some(crate::backend::TestAppendFault::NoWrite),
+            Some(crate::backend::TestAppendFault::NoWrite),
+        ],
+    );
+    let sink = Arc::new(RecordingUsageSink {
+        records: Mutex::new(Vec::new()),
+    });
+    fixture.session.attach_usage_sink(
+        Arc::downgrade(&sink) as std::sync::Weak<dyn crate::usage::SessionUsageSink>
+    );
+
+    send(&fixture, "fail then recover");
+    until_blocked(&fixture).await;
+    assert!(
+        sink.records.lock().unwrap().is_empty(),
+        "unconfirmed/rolled-back history must not advance usage ledger"
+    );
+
+    fixture
+        .session
+        .resume(&fixture.connection.caller())
+        .unwrap();
+    until(&fixture, |state| state.lifecycle.block_reason.is_none()).await;
+    let pushed = sink.records.lock().unwrap();
+    assert_eq!(pushed.len(), 3);
+    assert!(matches!(
+        &pushed[1].entry,
+        HistoryEntry::Runtime {
+            item: HistoryItem::Assistant(a),
+            ..
+        } if a.usage == usage
+    ));
+}
+
+struct UncertainWriteBackend {
+    inner: Arc<JournalHistory>,
+    failed_once: AtomicBool,
+}
+impl HistoryBackend for UncertainWriteBackend {
+    fn mode(&self) -> StorageMode {
+        StorageMode::Persistent
+    }
+    fn load(&self) -> LoadFuture<'_> {
+        self.inner.load()
+    }
+    fn append<'a>(&'a self, _: Vec<crate::storage::HistoryRecord>) -> SaveFuture<'a> {
+        self.failed_once.store(true, Ordering::SeqCst);
+        Box::pin(async {
+            Err(Fault::new(
+                FaultKind::SessionHistoryWriteFailed,
+                "uncertain storage write",
+            ))
+        })
+    }
+    fn can_retry_append(&self) -> bool {
+        !self.failed_once.load(Ordering::SeqCst)
+    }
+}
+
+#[tokio::test]
+async fn resume_after_uncertain_write_preserves_in_memory_tail_and_stays_blocked() {
+    let fixture = setup(
+        Arc::new(Resources {
+            model: model(vec![final_events("must not be silently dropped")]),
+            tools: ToolSet::default(),
+        }),
+        |inner| {
+            Arc::new(UncertainWriteBackend {
+                inner,
+                failed_once: AtomicBool::new(false),
+            })
+        },
+    );
+    send(&fixture, "trigger uncertain write");
+    until_blocked(&fixture).await;
+
+    let err = fixture
+        .session
+        .resume(&fixture.connection.caller())
+        .unwrap_err();
+    assert_eq!(err.kind(), Some(FaultKind::SessionHistoryWriteFailed));
+    let state = fixture.session.state.lock().unwrap();
+    assert_eq!(
+        state.lifecycle.block_reason.as_ref().unwrap().kind(),
+        Some(FaultKind::SessionHistoryWriteFailed)
+    );
+    assert_eq!(state.transcript.flushed_position, 0);
+    assert_eq!(state.transcript.position, 3);
+    assert!(
+        state
+            .transcript
+            .records
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .any(|r| matches!(
+                &r.entry,
+                HistoryEntry::Runtime {
+                    item: HistoryItem::Assistant(a),
+                    ..
+                } if a.content.iter().any(|p| matches!(
+                    p,
+                    minicore_host_runtime::model::AssistantPart::Text(t)
+                        if t.as_ref() == "must not be silently dropped"
+                ))
+            )),
+        "uncertain resume must keep unsaved in-memory records intact"
+    );
 }

@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::storage::{HistoryEntry, HistoryRecord};
 
 use super::bucket::{
-    MinuteTracker, ModelRollupKey, ModelRollupStats, ToolRollupKey, ToolRollupStats, UsageKind,
+    ModelRollupKey, ModelRollupStats, ToolRollupKey, ToolRollupStats, UsageKind,
     has_reported_usage, is_zero_placeholder,
 };
 use super::calendar::bucket_hour_ms;
@@ -69,8 +69,6 @@ pub(crate) struct SessionUsageEntry {
     pub model_rollups: BTreeMap<ModelRollupKey, ModelRollupStats>,
     #[serde(skip)]
     pub tool_rollups: BTreeMap<ToolRollupKey, ToolRollupStats>,
-    #[serde(skip)]
-    minute_tracker: MinuteTracker,
 }
 
 #[cfg(test)]
@@ -101,7 +99,6 @@ impl SessionUsageEntry {
             turns_failed: 0,
             model_rollups: BTreeMap::new(),
             tool_rollups: BTreeMap::new(),
-            minute_tracker: MinuteTracker::default(),
         }
     }
 
@@ -160,7 +157,7 @@ impl SessionUsageEntry {
         let key = ModelRollupKey::from_source(bucket_hour_ms(ts_ms), model, src, kind);
         let single = key.has_single_request_timing();
         let entry = self.model_rollups.entry(key).or_default();
-        entry.record(ts_ms, kind, usage, timing, single, &mut self.minute_tracker);
+        entry.record(ts_ms, kind, usage, timing, single);
     }
 
     pub(crate) fn ingest(&mut self, records: &[HistoryRecord]) {
@@ -230,55 +227,109 @@ impl SessionUsageEntry {
 }
 
 #[derive(Serialize, Deserialize)]
-struct UsageIndexFile {
+pub(crate) struct UsageIndexFile {
     schema_version: u32,
     sessions: BTreeMap<String, SessionUsageEntry>,
     model_rollups: Vec<(String, ModelRollupKey, ModelRollupStats)>,
     tool_rollups: Vec<(String, ToolRollupKey, ToolRollupStats)>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum LedgerLoadState {
+    #[default]
+    Unloaded,
+    /// Index file was absent on disk; cold history bootstrap must finish before
+    /// the ledger can overwrite `usage/index.json`.
+    NeedsBootstrap,
+    /// Loaded from disk (or memory-only Host) and safe to query and flush.
+    Ready,
+}
+
 /// Single unified Host-owned event-push usage ledger backed by `data_root/usage/index.json`.
 #[derive(Default)]
 pub(crate) struct UsageTracker {
-    pub(crate) loaded: bool,
+    pub(crate) load_state: LedgerLoadState,
     pub(crate) dirty: bool,
+    pub(crate) dirty_generation: u64,
     pub(crate) sessions: BTreeMap<String, SessionUsageEntry>,
+    pending_labels: BTreeMap<String, SessionUsageLabels>,
+    pending_records: Vec<(SessionUsageLabels, Vec<HistoryRecord>)>,
 }
 
 pub(crate) type UsageLedger = UsageTracker;
 
+pub(crate) fn read_index_file(root: &Path) -> std::io::Result<Option<UsageIndexFile>> {
+    let bytes = match fs::read(root.join("usage/index.json")) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let idx = serde_json::from_slice::<UsageIndexFile>(&bytes).map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("corrupt usage index: {e}"),
+        )
+    })?;
+    if idx.schema_version != INDEX_SCHEMA_VERSION {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "unsupported usage index schema version {} (expected {})",
+                idx.schema_version, INDEX_SCHEMA_VERSION
+            ),
+        ));
+    }
+    Ok(Some(idx))
+}
+
+pub(crate) fn write_index_file(root: &Path, payload: &UsageIndexFile) -> std::io::Result<()> {
+    let dir = root.join("usage");
+    fs::create_dir_all(&dir)?;
+    let bytes = serde_json::to_vec(payload)?;
+    let tmp = dir.join("index.json.tmp");
+    let mut file = fs::File::create(&tmp)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    fs::rename(tmp, dir.join("index.json"))
+}
+
 impl UsageTracker {
+    pub(crate) fn new_ready() -> Self {
+        Self {
+            load_state: LedgerLoadState::Ready,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn session_key(agent_id: &AgentId, session_id: &SessionId) -> String {
         format!("{agent_id}/{session_id}")
     }
 
     #[cfg(test)]
     pub(crate) fn is_loaded(&self) -> bool {
-        self.loaded
+        self.load_state == LedgerLoadState::Ready
     }
 
-    pub(crate) fn load_if_needed(&mut self, data_root: Option<&Path>) -> std::io::Result<bool> {
-        if self.loaded {
-            return Ok(true);
+    pub(crate) fn is_ready(&self) -> bool {
+        self.load_state == LedgerLoadState::Ready
+    }
+
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.pending_labels.is_empty() || !self.pending_records.is_empty()
+    }
+
+    fn mark_dirty(&mut self) {
+        self.dirty = true;
+        self.dirty_generation = self.dirty_generation.wrapping_add(1);
+    }
+
+    pub(crate) fn apply_loaded_index(&mut self, index: Option<UsageIndexFile>) -> bool {
+        if self.load_state == LedgerLoadState::Ready {
+            return true;
         }
-        let Some(root) = data_root else {
-            self.loaded = true;
-            return Ok(true);
-        };
-        let bytes = match fs::read(root.join("usage/index.json")) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                self.loaded = true;
-                return Ok(false);
-            }
-            Err(e) => return Err(e),
-        };
-        self.loaded = true;
-        let Some(mut idx) = serde_json::from_slice::<UsageIndexFile>(&bytes)
-            .ok()
-            .filter(|p| p.schema_version == INDEX_SCHEMA_VERSION)
-        else {
-            return Ok(false);
+        let Some(mut idx) = index else {
+            self.load_state = LedgerLoadState::NeedsBootstrap;
+            return false;
         };
         for e in idx.sessions.values_mut() {
             if e.ephemeral || e.deleted {
@@ -298,7 +349,80 @@ impl UsageTracker {
         for (k, e) in idx.sessions {
             self.sessions.entry(k).or_insert(e);
         }
-        Ok(true)
+        self.load_state = LedgerLoadState::Ready;
+        self.replay_pending();
+        true
+    }
+
+    pub(crate) fn finish_bootstrap(&mut self) {
+        self.load_state = LedgerLoadState::Ready;
+        self.replay_pending();
+        if !self.sessions.is_empty() {
+            self.mark_dirty();
+        }
+    }
+
+    fn replay_pending(&mut self) {
+        let pending_labels = std::mem::take(&mut self.pending_labels);
+        let pending_records = std::mem::take(&mut self.pending_records);
+        for (_, labels) in pending_labels {
+            self.sync_labels(&labels);
+        }
+        for (labels, records) in pending_records {
+            self.record_records(&labels, &records);
+        }
+    }
+
+    pub(crate) fn load_if_needed(&mut self, data_root: Option<&Path>) -> std::io::Result<bool> {
+        match self.load_state {
+            LedgerLoadState::Ready => return Ok(true),
+            LedgerLoadState::NeedsBootstrap => return Ok(false),
+            LedgerLoadState::Unloaded => {}
+        }
+        let Some(root) = data_root else {
+            self.load_state = LedgerLoadState::Ready;
+            self.replay_pending();
+            return Ok(true);
+        };
+        let loaded = read_index_file(root)?;
+        Ok(self.apply_loaded_index(loaded))
+    }
+
+    pub(crate) fn record_records_live(
+        &mut self,
+        labels: &SessionUsageLabels,
+        records: &[HistoryRecord],
+    ) {
+        if self.load_state == LedgerLoadState::Ready {
+            self.record_records(labels, records);
+        } else {
+            self.pending_records
+                .push((labels.clone(), records.to_vec()));
+        }
+    }
+
+    pub(crate) fn sync_labels_live(&mut self, labels: &SessionUsageLabels) -> bool {
+        if self.load_state == LedgerLoadState::Ready {
+            let before = self.dirty_generation;
+            self.sync_labels(labels);
+            self.dirty_generation != before
+        } else {
+            let key = Self::session_key(&labels.agent_id, &labels.session_id);
+            self.pending_labels.insert(key, labels.clone());
+            true
+        }
+    }
+
+    pub(crate) fn ingested_position(
+        &self,
+        agent_id: &AgentId,
+        session_id: &SessionId,
+    ) -> Option<u64> {
+        if self.load_state != LedgerLoadState::Ready {
+            return None;
+        }
+        let key = Self::session_key(agent_id, session_id);
+        self.sessions.get(&key).map(|e| e.ingested_records)
     }
 
     pub(crate) fn record_records(
@@ -313,17 +437,21 @@ impl UsageTracker {
             .or_insert_with(|| SessionUsageEntry::from_labels(labels));
         entry.apply_labels(labels);
         entry.ingest(records);
-        self.dirty = true;
+        self.mark_dirty();
     }
 
     pub(crate) fn sync_labels(&mut self, labels: &SessionUsageLabels) {
         let key = Self::session_key(&labels.agent_id, &labels.session_id);
         if let Some(entry) = self.sessions.get_mut(&key) {
-            self.dirty |= entry.apply_labels(labels);
+            if entry.apply_labels(labels) {
+                self.mark_dirty();
+            }
         } else {
             self.sessions
                 .insert(key, SessionUsageEntry::from_labels(labels));
-            self.dirty |= !labels.ephemeral;
+            if !labels.ephemeral {
+                self.mark_dirty();
+            }
         }
     }
 
@@ -337,7 +465,7 @@ impl UsageTracker {
         } else {
             entry.clear_labels();
             entry.ephemeral = true;
-            self.dirty = true;
+            self.mark_dirty();
         }
     }
 
@@ -352,7 +480,7 @@ impl UsageTracker {
             entry.deleted = true;
             entry.clear_labels();
         }
-        self.dirty = true;
+        self.mark_dirty();
     }
 
     pub(crate) fn anonymize_deleted_agent(&mut self, agent_id: &AgentId) {
@@ -367,12 +495,7 @@ impl UsageTracker {
         }
     }
 
-    pub(crate) fn flush(&mut self, data_root: Option<&Path>) -> std::io::Result<()> {
-        let (true, Some(root)) = (self.dirty, data_root) else {
-            return Ok(());
-        };
-        let dir = root.join("usage");
-        fs::create_dir_all(&dir)?;
+    fn build_index_file(&self) -> UsageIndexFile {
         let (mut sessions, mut model_rollups, mut tool_rollups) =
             (BTreeMap::new(), Vec::new(), Vec::new());
         for (key, entry) in &self.sessions {
@@ -387,18 +510,34 @@ impl UsageTracker {
             push_rollups(&mut model_rollups, key, &entry.model_rollups);
             push_rollups(&mut tool_rollups, key, &entry.tool_rollups);
         }
-        let bytes = serde_json::to_vec(&UsageIndexFile {
+        UsageIndexFile {
             schema_version: INDEX_SCHEMA_VERSION,
             sessions,
             model_rollups,
             tool_rollups,
-        })?;
-        let tmp = dir.join("index.json.tmp");
-        let mut file = fs::File::create(&tmp)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        fs::rename(tmp, dir.join("index.json"))?;
-        self.dirty = false;
+        }
+    }
+
+    pub(crate) fn snapshot_for_flush(&self) -> Option<(u64, UsageIndexFile)> {
+        (self.load_state == LedgerLoadState::Ready && self.dirty)
+            .then(|| (self.dirty_generation, self.build_index_file()))
+    }
+
+    pub(crate) fn mark_flushed(&mut self, generation: u64) {
+        if self.dirty_generation == generation {
+            self.dirty = false;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn flush(&mut self, data_root: Option<&Path>) -> std::io::Result<()> {
+        let (true, Some(root)) = (self.dirty, data_root) else {
+            return Ok(());
+        };
+        let generation = self.dirty_generation;
+        let payload = self.build_index_file();
+        write_index_file(root, &payload)?;
+        self.mark_flushed(generation);
         Ok(())
     }
 

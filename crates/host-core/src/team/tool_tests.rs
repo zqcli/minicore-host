@@ -59,3 +59,93 @@ fn history_budget_keeps_requested_edge_in_owner_order() {
         }
     }
 }
+
+#[test]
+fn prune_settled_cap_preserves_resident_temporary_members_and_cleans_members_map() {
+    use super::handoff::prune_settled_cap;
+    use super::registry::{MAX_SETTLED_RECEIPTS, MemberEntry, Registry, TeamScope};
+    use crate::collaboration::{ChildDelegationSpec, TeamHostHandle};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    let host_id = HostId::new().unwrap();
+    let inc = HostIncarnation::new().unwrap();
+    let agent_id = AgentId::new().unwrap();
+    let root = SessionRef {
+        agent_id: agent_id.clone(),
+        session_id: SessionId::new().unwrap(),
+    };
+    let handle = TeamHostHandle::new(std::sync::Weak::new(), host_id.clone(), inc.clone());
+    let scope = TeamScope::new(root.clone(), handle);
+    let mut reg = Registry::default();
+    let mut entries = HashMap::new();
+
+    // Oldest settled entry is a STILL-RESIDENT temporary member (must never be pruned).
+    let resident_temp = SessionRef {
+        agent_id: agent_id.clone(),
+        session_id: SessionId::new().unwrap(),
+    };
+    let make_entry = |child: &SessionRef, temporary: bool, closed: bool, finished_at: i64| {
+        let spec = ChildDelegationSpec {
+            host_id: host_id.clone(),
+            host_incarnation: inc.clone(),
+            root: root.clone(),
+            parent: root.clone(),
+            child: child.clone(),
+            member: child.session_id.as_str().to_owned(),
+            task_message_id: MessageId::new().unwrap(),
+            origin: ToolCallRef {
+                turn_id: TurnId::new().unwrap(),
+                tool_call_id: minicore_host_runtime::ToolCallId::new("call-1").unwrap(),
+            },
+            temporary,
+        };
+        let mut entry = MemberEntry::new_active(spec, 1, false);
+        entry.active_spec = None;
+        entry.closed = closed;
+        entry.finished_at_ms = Some(finished_at);
+        entry
+    };
+    entries.insert(
+        resident_temp.clone(),
+        make_entry(&resident_temp, true, false, 1),
+    );
+    reg.members
+        .insert(resident_temp.clone(), Arc::downgrade(&scope));
+
+    // Add MAX_SETTLED_RECEIPTS + 5 older closed/persistent entries.
+    let mut pruned_ids = Vec::new();
+    for i in 0..(MAX_SETTLED_RECEIPTS + 5) {
+        let child = SessionRef {
+            agent_id: agent_id.clone(),
+            session_id: SessionId::new().unwrap(),
+        };
+        entries.insert(
+            child.clone(),
+            make_entry(&child, false, true, 100 + i as i64),
+        );
+        reg.members.insert(child.clone(), Arc::downgrade(&scope));
+        if i < 6 {
+            pruned_ids.push(child);
+        }
+    }
+
+    prune_settled_cap(&mut entries, &mut reg);
+
+    assert!(
+        entries.contains_key(&resident_temp),
+        "resident temporary member must never be pruned from scope.entries"
+    );
+    assert!(
+        reg.members.contains_key(&resident_temp),
+        "resident temporary member must stay indexed in Registry.members"
+    );
+    assert_eq!(entries.len(), MAX_SETTLED_RECEIPTS);
+    for old in &pruned_ids {
+        assert!(!entries.contains_key(old));
+        assert!(
+            !reg.members.contains_key(old),
+            "pruned settled entries must also be removed from Registry.members"
+        );
+    }
+}

@@ -131,6 +131,7 @@ impl Host {
     }
 
     pub(super) async fn complete_persistent_open(self: &Arc<Self>) -> Result<(), Fault> {
+        self.initialize_usage_on_open().await;
         self.reconcile_missing_session_models_owned().await?;
         self.lock_state().lifecycle = HostLifecycle::Running;
         self.lifecycle_record("host.started", "running", StorageMode::Persistent, None)

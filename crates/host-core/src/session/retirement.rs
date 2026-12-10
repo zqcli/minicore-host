@@ -115,6 +115,7 @@ impl SessionController {
             && !s.runner.preparing
             && !s.runner.driver_running
             && !s.metadata.activity_saving
+            && s.metadata.update_saving == 0
             && s.lifecycle.close_fault.is_none()
             && !s.team.handoff_pending
             && s.team.active_child.is_none()
@@ -156,6 +157,7 @@ impl SessionController {
                     &s.runner.load_task,
                     &s.runner.append_task,
                     &s.metadata.activity_task,
+                    &s.metadata.update_task,
                     &s.compactor.task,
                 ]
                 .into_iter()
@@ -341,6 +343,7 @@ impl SessionController {
             && !s.runner.driver_running
             && s.compactor.active.is_none()
             && !s.metadata.activity_saving
+            && s.metadata.update_saving == 0
             && !s.team.handoff_pending
     }
 
@@ -357,12 +360,13 @@ impl SessionController {
     }
 }
 
-fn take_worker_tasks(s: &mut SessionState) -> [Option<tokio::task::JoinHandle<()>>; 5] {
+fn take_worker_tasks(s: &mut SessionState) -> [Option<tokio::task::JoinHandle<()>>; 6] {
     [
         s.runner.driver_task.take(),
         s.runner.load_task.take(),
         s.runner.append_task.take(),
         s.metadata.activity_task.take(),
+        s.metadata.update_task.take(),
         s.compactor.task.take(),
     ]
 }

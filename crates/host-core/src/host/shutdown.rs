@@ -213,7 +213,7 @@ impl Host {
             }
         }
         self.remove_retired_agents_owned();
-        self.flush_usage_ledger();
+        self.finish_usage_on_shutdown().await;
         let resources = self
             .resources
             .lock()

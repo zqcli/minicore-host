@@ -42,6 +42,7 @@ impl TeamManager {
         {
             entry.closed = true;
             entry.released = false;
+            reg.members.remove(&target);
         }
         Ok(receipt)
     }
@@ -106,6 +107,7 @@ impl TeamManager {
             }
             reg.retained_lru
                 .retain(|(ws, _)| !ws.upgrade().is_some_and(|s| Arc::ptr_eq(&s, scope)));
+            reg.remove_scope_members(scope);
         }
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             let (mgr, sc) = (Arc::clone(self), Arc::clone(scope));
@@ -141,10 +143,12 @@ impl TeamScope {
                 };
                 active.sort_by_key(|(d, _)| std::cmp::Reverse(*d));
                 retained.sort_by_key(|(d, _)| std::cmp::Reverse(*d));
-                manager
-                    .registry()
-                    .retained_lru
-                    .retain(|(ws, _)| !ws.upgrade().is_some_and(|s| Arc::ptr_eq(&s, self)));
+                {
+                    let mut reg = manager.registry();
+                    reg.retained_lru
+                        .retain(|(ws, _)| !ws.upgrade().is_some_and(|s| Arc::ptr_eq(&s, self)));
+                    reg.remove_scope_members(self);
+                }
 
                 let mut first_err = None;
                 for (_, s) in active {

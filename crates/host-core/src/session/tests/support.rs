@@ -279,6 +279,15 @@ impl HistoryBackend for GatedJournal {
             self.inner.append(entries).await
         })
     }
+    fn can_retry_append(&self) -> bool {
+        self.inner.can_retry_append()
+    }
+    fn verify_and_reopen_for_retry(
+        &self,
+        confirmed_prefix: Vec<crate::storage::HistoryRecord>,
+    ) -> SaveFuture<'_> {
+        self.inner.verify_and_reopen_for_retry(confirmed_prefix)
+    }
 }
 
 pub(super) struct FailedSave {
@@ -301,6 +310,15 @@ impl HistoryBackend for FailedSave {
             ))
         })
     }
+    fn can_retry_append(&self) -> bool {
+        self.inner.can_retry_append()
+    }
+    fn verify_and_reopen_for_retry(
+        &self,
+        confirmed_prefix: Vec<crate::storage::HistoryRecord>,
+    ) -> SaveFuture<'_> {
+        self.inner.verify_and_reopen_for_retry(confirmed_prefix)
+    }
 }
 
 pub(super) struct FailureJournal {
@@ -321,6 +339,9 @@ impl HistoryBackend for FailureJournal {
             self.inner.inject_next_append_fault(failure);
         }
         self.inner.append(entries)
+    }
+    fn can_retry_append(&self) -> bool {
+        self.inner.can_retry_append()
     }
     fn release(&self) -> Pin<Box<dyn Future<Output = Result<(), Fault>> + Send + '_>> {
         self.inner.release()
@@ -458,7 +479,7 @@ pub(super) struct TerminalClaimJournal {
     pub(super) release: Arc<Semaphore>,
     pub(super) first: AtomicBool,
     pub(super) fail_first: bool,
-    pub(super) failing: AtomicBool,
+    pub(super) failing: Arc<AtomicBool>,
 }
 impl HistoryBackend for TerminalClaimJournal {
     fn mode(&self) -> StorageMode {
@@ -488,13 +509,24 @@ impl HistoryBackend for TerminalClaimJournal {
             self.inner.append(entries).await
         })
     }
+    fn can_retry_append(&self) -> bool {
+        self.inner.can_retry_append()
+    }
+    fn verify_and_reopen_for_retry(
+        &self,
+        confirmed_prefix: Vec<crate::storage::HistoryRecord>,
+    ) -> SaveFuture<'_> {
+        self.inner.verify_and_reopen_for_retry(confirmed_prefix)
+    }
 }
 pub(super) fn terminal_claim_fixture(
     events: Vec<ModelEvent>,
     fail_first: bool,
-) -> (Fixture, Arc<Semaphore>, Arc<Semaphore>) {
+) -> (Fixture, Arc<Semaphore>, Arc<Semaphore>, Arc<AtomicBool>) {
     let entered = Arc::new(Semaphore::new(0));
     let release = Arc::new(Semaphore::new(0));
+    let failing = Arc::new(AtomicBool::new(fail_first));
+    let failing_ref = failing.clone();
     let fixture = setup(
         Arc::new(Resources {
             model: model(vec![events]),
@@ -507,11 +539,11 @@ pub(super) fn terminal_claim_fixture(
                 release: release.clone(),
                 first: AtomicBool::new(true),
                 fail_first,
-                failing: AtomicBool::new(fail_first),
+                failing: failing_ref,
             })
         },
     );
-    (fixture, entered, release)
+    (fixture, entered, release, failing)
 }
 
 pub(super) struct CancelDropPanicModel {

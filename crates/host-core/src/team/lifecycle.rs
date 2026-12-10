@@ -1,7 +1,5 @@
 use crate::TurnCapability;
-use crate::collaboration::{
-    ChildDelegationSpec, ChildSettleHook, DelegationAssociation, RootCloseHook,
-};
+use crate::collaboration::{ChildDelegationSpec, ChildSettleHook, RootCloseHook};
 use crate::team::{
     action::invalid,
     diagnostics,
@@ -323,16 +321,6 @@ impl TeamManager {
                     prev.is_none().then_some(allow),
                     active,
                 );
-                let assoc = DelegationAssociation {
-                    root: Some(spec.root.clone()),
-                    parent: spec.parent.clone(),
-                    origin: spec.origin.clone(),
-                    child: spec.child.clone(),
-                    name: Some(spec.member.clone()),
-                    task_message_id: spec.task_message_id.clone(),
-                    outcome: None,
-                };
-                cap.record_delegation(&spec.origin, &assoc);
                 Ok(accepted)
             }
             Err(error) => {

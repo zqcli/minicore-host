@@ -9,6 +9,7 @@ impl AgentOwner {
             && s.creation_committed
             && s.sessions.is_empty()
             && s.creating == 0
+            && s.metadata_saving == 0
             && s.close_running.is_empty()
             && !s.retirement_joining
     }

@@ -393,6 +393,8 @@ fn ephemeral_retirement_strips_labels_or_drops_empty_and_persists_in_v5() {
     let dir = tempfile::tempdir().unwrap();
     let mut tracker = UsageTracker::default();
     assert!(!tracker.load_if_needed(Some(dir.path())).unwrap());
+    assert!(!tracker.is_loaded());
+    tracker.finish_bootstrap();
     assert!(tracker.is_loaded());
 
     let agent_id = AgentId::new().unwrap();
@@ -590,16 +592,26 @@ fn deleted_session_and_agent_anonymization_preserve_rollups_across_reload() {
 fn load_if_needed_rejects_legacy_schema_and_flush_failure_preserves_dirty() {
     let dir = tempfile::tempdir().unwrap();
     fs::create_dir_all(dir.path().join("usage")).unwrap();
-    fs::write(
-        dir.path().join("usage/index.json"),
-        br#"{"schema_version":4,"sessions":{}}"#,
-    )
-    .unwrap();
+    let legacy_payload =
+        br#"{"schema_version":4,"sessions":{},"model_rollups":[],"tool_rollups":[]}"#;
+    fs::write(dir.path().join("usage/index.json"), legacy_payload).unwrap();
 
     let mut tracker = UsageTracker::default();
-    assert!(!tracker.load_if_needed(Some(dir.path())).unwrap());
-    assert!(tracker.is_loaded());
+    let err = tracker.load_if_needed(Some(dir.path())).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert!(!tracker.is_loaded());
     assert!(tracker.sessions.is_empty());
+    assert!(tracker.snapshot_for_flush().is_none());
+    assert_eq!(
+        fs::read(dir.path().join("usage/index.json")).unwrap(),
+        legacy_payload
+    );
+
+    // Corrupt JSON also errors explicitly without marking loaded.
+    fs::write(dir.path().join("usage/index.json"), b"{not valid json").unwrap();
+    let err = tracker.load_if_needed(Some(dir.path())).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert!(!tracker.is_loaded());
 
     // None data_root loads immediately as Ok(true).
     let mut mem = UsageTracker::default();
@@ -869,4 +881,94 @@ fn external_profile_requests_do_not_pollute_speed_or_ttft_rates() {
     );
     assert_eq!(res.rates.avg_ttft_ms, None);
     assert_eq!(res.rates.speed_tok_s, None);
+}
+
+#[test]
+fn cross_session_and_multi_model_peak_rates_merge_by_natural_minute() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut tracker = UsageTracker::new_ready();
+    let agent_id = AgentId::new().unwrap();
+    let s1 = SessionId::new().unwrap();
+    let s2 = SessionId::new().unwrap();
+    let src = ModelUsageSource {
+        provider: "prov".into(),
+        credential: ModelCredentialSource::Environment("API_KEY".into()),
+    };
+    let t0 = 1_795_860_000_000; // aligned to exact minute boundary
+    let m_a: ModelRef = "prov/model-a".parse().unwrap();
+    let m_b: ModelRef = "prov/model-b".parse().unwrap();
+
+    // Session 1 sends model-a (1000 tok) and model-b (500 tok) in the same natural minute.
+    let l1 = labels(agent_id.clone(), s1.clone(), false);
+    tracker.record_records(
+        &l1,
+        &[
+            assistant_record(
+                s1.clone(),
+                0,
+                t0 + 5_000,
+                m_a.clone(),
+                Some(src.clone()),
+                Usage::new(800, 200, 0).with_provider_total_tokens(Some(1_000)),
+                None,
+            ),
+            assistant_record(
+                s1,
+                1,
+                t0 + 15_000,
+                m_b.clone(),
+                Some(src.clone()),
+                Usage::new(400, 100, 0).with_provider_total_tokens(Some(500)),
+                None,
+            ),
+        ],
+    );
+    // Session 2 sends model-a (2000 tok) in the exact same natural minute.
+    let l2 = labels(agent_id, s2.clone(), false);
+    tracker.record_records(
+        &l2,
+        &[assistant_record(
+            s2,
+            0,
+            t0 + 25_000,
+            m_a.clone(),
+            Some(src),
+            Usage::new(1_600, 400, 0).with_provider_total_tokens(Some(2_000)),
+            None,
+        )],
+    );
+
+    tracker.flush(Some(dir.path())).unwrap();
+    let mut reloaded = UsageTracker::default();
+    assert!(reloaded.load_if_needed(Some(dir.path())).unwrap());
+
+    // Overall: 3 requests in 1 natural minute => active_rpm = 3.0, peak_rpm = 3, peak_tpm = 3500.
+    let all = reloaded.query(&UsageQueryRequest::default(), t0 + 30_000, &[]);
+    assert_eq!(all.rates.active_rpm, Some(3.0));
+    assert_eq!(all.rates.peak_rpm, Some(3));
+    assert_eq!(all.rates.peak_tpm, Some(3_500));
+
+    // Model A across both sessions: 2 requests, 3000 tokens in the same minute.
+    let only_a = reloaded.query(
+        &UsageQueryRequest {
+            model: Some(m_a.to_string()),
+            ..UsageQueryRequest::default()
+        },
+        t0 + 30_000,
+        &[],
+    );
+    assert_eq!(only_a.rates.peak_rpm, Some(2));
+    assert_eq!(only_a.rates.peak_tpm, Some(3_000));
+
+    // Model B: must NOT inherit Model A's counts from the same session/minute.
+    let only_b = reloaded.query(
+        &UsageQueryRequest {
+            model: Some(m_b.to_string()),
+            ..UsageQueryRequest::default()
+        },
+        t0 + 30_000,
+        &[],
+    );
+    assert_eq!(only_b.rates.peak_rpm, Some(1));
+    assert_eq!(only_b.rates.peak_tpm, Some(500));
 }

@@ -2,6 +2,13 @@
 use super::*;
 use crate::persistence::disk;
 use crate::storage::{SessionClosure, SessionData};
+use tracing::instrument::WithSubscriber;
+
+#[cfg(test)]
+pub(in crate::session) struct MetadataSaveGate {
+    pub(in crate::session) entered: tokio::sync::Semaphore,
+    pub(in crate::session) release: tokio::sync::Semaphore,
+}
 
 #[derive(Default)]
 pub(in crate::session) struct MetadataState {
@@ -9,6 +16,30 @@ pub(in crate::session) struct MetadataState {
     pub(in crate::session) activity_saving: bool,
     pub(in crate::session) activity_dirty: bool,
     pub(in crate::session) activity_task: Option<tokio::task::JoinHandle<()>>,
+    pub(in crate::session) update_saving: usize,
+    pub(in crate::session) update_task: Option<tokio::task::JoinHandle<()>>,
+    #[cfg(test)]
+    pub(in crate::session) save_gate: Option<Arc<MetadataSaveGate>>,
+}
+
+struct SessionUpdateGuard(Arc<SessionController>);
+impl Drop for SessionUpdateGuard {
+    fn drop(&mut self) {
+        let mut s = self.0.lock();
+        s.metadata.update_saving = s.metadata.update_saving.saturating_sub(1);
+        self.0.publish(&mut s);
+    }
+}
+
+enum SessionUpdatePlan {
+    Committed(
+        Box<(
+            Option<crate::usage::SessionUsageLabels>,
+            Record,
+            ConfigRevision,
+        )>,
+    ),
+    Pending(tokio::sync::oneshot::Receiver<Result<SessionUpdateReceipt, Fault>>),
 }
 
 impl SessionController {
@@ -107,6 +138,13 @@ impl SessionController {
         if let Some(saved) = candidate
             && let Some(store) = self.store_owned()
         {
+            #[cfg(test)]
+            let gate = self.lock().metadata.save_gate.clone();
+            #[cfg(test)]
+            if let Some(gate) = gate {
+                gate.entered.add_permits(1);
+                gate.release.acquire().await.unwrap().forget();
+            }
             disk(FaultKind::SessionHistoryWriteFailed, move || {
                 store.save(&saved)
             })
@@ -262,9 +300,9 @@ impl SessionController {
             .config
             .apply_patch(&request.changes.config)
             .map_err(|e| err(FaultKind::SessionConfigInvalid, e.to_string()))?;
-        let title = match request.changes.title {
+        let title = match &request.changes.title {
             NullablePatch::Unchanged => orig.title,
-            NullablePatch::Set(t) => Some(t),
+            NullablePatch::Set(t) => Some(t.clone()),
             NullablePatch::Clear => None,
         };
         if title
@@ -292,8 +330,77 @@ impl SessionController {
                     "configuration validation task ended unexpectedly",
                 )
             })??;
+        let operation_id = request.operation_id.clone();
+        let plan = self.access.accept_execution(caller, || {
+            let mut s = self.lock();
+            Self::open(&s)?;
+            if s.info.config_revision != request.expected_config_revision {
+                return Err(err(
+                    FaultKind::SessionConfigConflict,
+                    "Session configuration revision changed",
+                ));
+            }
+            let rev = next_cfg_rev(s.info.config_revision)?;
+            if s.info.mode == StorageMode::Memory {
+                let (labels, diag) =
+                    self.commit_update_locked(&mut s, &request, config, title, rev, None);
+                return Ok(SessionUpdatePlan::Committed(Box::new((labels, diag, rev))));
+            }
+            let executor = s.runner.executor.clone().expect("checked runtime");
+            s.metadata.update_saving += 1;
+            let prev = s.metadata.update_task.take();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let owner = Arc::clone(self);
+            s.metadata.update_task = Some(
+                executor.spawn(
+                    async move {
+                        let _guard = SessionUpdateGuard(Arc::clone(&owner));
+                        if let Some(p) = prev {
+                            let _ = p.await;
+                        }
+                        let res = owner.commit_persistent_update(request, config, title).await;
+                        let _ = tx.send(res);
+                    }
+                    .with_current_subscriber(),
+                ),
+            );
+            self.publish(&mut s);
+            Ok(SessionUpdatePlan::Pending(rx))
+        })?;
+        match plan {
+            SessionUpdatePlan::Committed(boxed) => {
+                let (labels, updated_diag, rev) = *boxed;
+                updated_diag.emit();
+                self.push_usage_labels(labels);
+                self.wake();
+                Ok(SessionUpdateReceipt {
+                    host_id: self.host_id.clone(),
+                    host_incarnation: self.incarnation.clone(),
+                    agent_id: self.agent_id.clone(),
+                    session_id: self.id.clone(),
+                    operation_id,
+                    result: MetadataUpdateResult::Committed {
+                        config_revision: rev,
+                    },
+                })
+            }
+            SessionUpdatePlan::Pending(rx) => rx.await.map_err(|_| {
+                err(
+                    FaultKind::SessionInternalUnexpected,
+                    "metadata owner ended without a result",
+                )
+            })?,
+        }
+    }
+
+    async fn commit_persistent_update(
+        self: &Arc<Self>,
+        request: SessionUpdateRequest,
+        config: SessionConfig,
+        title: Option<String>,
+    ) -> Result<SessionUpdateReceipt, Fault> {
         let _io = self.metadata_lock.lock().await;
-        let candidate = self.access.accept_execution(caller, || {
+        let (candidate, rev) = {
             let s = self.lock();
             Self::open(&s)?;
             if s.info.config_revision != request.expected_config_revision {
@@ -303,56 +410,19 @@ impl SessionController {
                 ));
             }
             let rev = next_cfg_rev(s.info.config_revision)?;
-            Ok(self.persistent_candidate(
+            let cand = self.persistent_candidate(
                 &s,
                 &config,
                 title.clone(),
                 rev,
                 s.info.config.model != config.model,
-            ))
-        })?;
+            );
+            (cand, rev)
+        };
         self.save_record(candidate.clone()).await?;
-        let (labels, updated_diag, rev) = {
+        let (labels, updated_diag) = {
             let mut s = self.lock();
-            Self::open(&s)?;
-            let rev = next_cfg_rev(request.expected_config_revision)?;
-            s.compactor.sync_role &=
-                request.changes.config.role.is_none() && s.info.config.role == config.role;
-            s.compactor.sync_instructions &= request.changes.config.instructions.is_none()
-                && s.info.config.instructions == config.instructions;
-            let title_changed = s.info.title != title;
-            if s.info.config.model != config.model {
-                s.external.context = None;
-            }
-            s.info.config = config;
-            s.info.title = title;
-            s.info.config_revision = rev;
-            if let Some(rec) = candidate {
-                s.metadata.record_base = Some(rec);
-                s.metadata.activity_dirty = false;
-            }
-            if s.lifecycle.block_reason.as_ref().is_some_and(|f| {
-                matches!(
-                    f.kind(),
-                    Some(
-                        FaultKind::SessionResourceMissing
-                            | FaultKind::SessionConfigInvalid
-                            | FaultKind::SessionConfigConflict
-                    )
-                )
-            }) {
-                s.lifecycle.block_reason = None;
-            }
-            self.publish(&mut s);
-            let diag = diagnostics::session_updated(
-                &self.identity(),
-                Some(&request.operation_id),
-                s.info.mode,
-                &s.info,
-                title_changed,
-            )
-            .published(s.controller_revision, s.runner_revision);
-            (Self::labels_from_state(&s, None), diag, rev)
+            self.commit_update_locked(&mut s, &request, config, title, rev, candidate)
         };
         updated_diag.emit();
         self.push_usage_labels(labels);
@@ -367,6 +437,54 @@ impl SessionController {
                 config_revision: rev,
             },
         })
+    }
+
+    fn commit_update_locked(
+        &self,
+        s: &mut SessionState,
+        request: &SessionUpdateRequest,
+        config: SessionConfig,
+        title: Option<String>,
+        rev: ConfigRevision,
+        candidate: Option<SessionRecord>,
+    ) -> (Option<crate::usage::SessionUsageLabels>, Record) {
+        s.compactor.sync_role &=
+            request.changes.config.role.is_none() && s.info.config.role == config.role;
+        s.compactor.sync_instructions &= request.changes.config.instructions.is_none()
+            && s.info.config.instructions == config.instructions;
+        let title_changed = s.info.title != title;
+        if s.info.config.model != config.model {
+            s.external.context = None;
+        }
+        s.info.config = config;
+        s.info.title = title;
+        s.info.config_revision = rev;
+        if let Some(rec) = candidate {
+            s.metadata.record_base = Some(rec);
+            s.metadata.activity_dirty = false;
+        }
+        if s.lifecycle.block_reason.as_ref().is_some_and(|f| {
+            matches!(
+                f.kind(),
+                Some(
+                    FaultKind::SessionResourceMissing
+                        | FaultKind::SessionConfigInvalid
+                        | FaultKind::SessionConfigConflict
+                )
+            )
+        }) {
+            s.lifecycle.block_reason = None;
+        }
+        self.publish(s);
+        let diag = diagnostics::session_updated(
+            &self.identity(),
+            Some(&request.operation_id),
+            s.info.mode,
+            &s.info,
+            title_changed,
+        )
+        .published(s.controller_revision, s.runner_revision);
+        (Self::labels_from_state(s, None), diag)
     }
 
     fn persistent_candidate(

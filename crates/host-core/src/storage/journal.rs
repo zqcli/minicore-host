@@ -9,7 +9,6 @@ use crate::storage::{
     StorageError, file_handle::FileHandle, filesystem::Directory,
 };
 use minicore_host_protocol::SessionId;
-use sha2::{Digest, Sha256};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::{
@@ -32,7 +31,6 @@ struct Persistent {
     dir: Directory,
     _owner: SessionStore,
     stamp: FileStamp,
-    prefix_hash: Sha256,
     ends_with_newline: bool,
 }
 impl Persistent {
@@ -46,6 +44,17 @@ impl Persistent {
         Ok(stamp)
     }
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum JournalStatus {
+    /// Open, verified, ready to append.
+    Ready,
+    /// Pre-write stamp check failed before any bytes were written;
+    /// reopening is safe once disk matches the confirmed prefix.
+    StaleStamp,
+    /// Post-write rollback failed; on-disk state of the failed write is uncertain.
+    Uncertain,
+}
+
 /// One persistent Session's single-owner incremental writer, not a business owner.
 /// The caller keeps accepted work alive and invokes its synchronous methods in a
 /// blocking worker, outside Host/Agent/Session state locks.
@@ -54,7 +63,7 @@ pub struct SessionJournal {
     backend: Persistent,
     positions: SavePositions,
     loaded: LoadedHistory,
-    failed: bool,
+    status: JournalStatus,
     #[cfg(any(test, feature = "test-support"))]
     failure: Option<TestFailure>,
 }
@@ -90,8 +99,6 @@ impl SessionJournal {
             )
         })?;
         dir.sync()?;
-        let mut hash = Sha256::new();
-        hash.update(&bytes);
         let session_id = owner.id().clone();
         Ok(Self {
             session_id,
@@ -100,7 +107,6 @@ impl SessionJournal {
                 dir,
                 file,
                 stamp: before,
-                prefix_hash: hash,
                 ends_with_newline: bytes.last() == Some(&b'\n'),
             },
             positions: SavePositions {
@@ -108,7 +114,7 @@ impl SessionJournal {
                 persisted: Some(loaded.next_position),
             },
             loaded,
-            failed: false,
+            status: JournalStatus::Ready,
             #[cfg(any(test, feature = "test-support"))]
             failure: None,
         })
@@ -116,13 +122,26 @@ impl SessionJournal {
     pub fn positions(&self) -> SavePositions {
         self.positions
     }
+    /// True when this journal handle is verified and ready for direct append.
+    pub fn is_ready(&self) -> bool {
+        self.status == JournalStatus::Ready
+    }
+    /// True when pre-write stamp verification failed before writing any bytes.
+    pub fn is_stale_stamp(&self) -> bool {
+        self.status == JournalStatus::StaleStamp
+    }
+    /// True once a post-write failure could not verify clean rollback and left
+    /// the journal in an uncertain on-disk state.
+    pub fn is_uncertain(&self) -> bool {
+        self.status == JournalStatus::Uncertain
+    }
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn append_batch_with_failure_for_test(
         &mut self,
         records: Vec<HistoryRecord>,
         failure: crate::storage::testing::AppendFailure,
     ) -> Result<SaveRange, StorageError> {
-        if self.failed {
+        if self.status != JournalStatus::Ready {
             return Err(StorageError::UncertainWrite);
         }
         if self.failure.is_some() {
@@ -189,7 +208,7 @@ impl SessionJournal {
     /// Atomically append caller-supplied records with tail rollback on write or
     /// sync failure. Repeating an already committed range is an error.
     pub fn append_batch(&mut self, records: Vec<HistoryRecord>) -> Result<SaveRange, StorageError> {
-        if self.failed {
+        if self.status != JournalStatus::Ready {
             return Err(StorageError::UncertainWrite);
         }
         let start = self.positions.accepted;
@@ -217,11 +236,11 @@ impl SessionJournal {
         let before = match self.backend.checked_stamp(self.backend.stamp.len) {
             Ok(stamp) if stamp == self.backend.stamp => stamp,
             Ok(_) => {
-                self.failed = true;
+                self.status = JournalStatus::StaleStamp;
                 return Err(StorageError::UncertainWrite);
             }
             Err(error) => {
-                self.failed = true;
+                self.status = JournalStatus::StaleStamp;
                 return Err(error);
             }
         };
@@ -292,7 +311,6 @@ impl SessionJournal {
         match write_result {
             Ok(stamp) => {
                 self.backend.stamp = stamp;
-                self.backend.prefix_hash.update(&bytes);
                 self.backend.ends_with_newline = true;
                 self.positions.accepted = end;
                 self.positions.persisted = Some(end);
@@ -308,7 +326,7 @@ impl SessionJournal {
                 {
                     self.backend.stamp = rolled_back;
                 } else {
-                    self.failed = true;
+                    self.status = JournalStatus::Uncertain;
                 }
                 Err(error)
             }
@@ -372,7 +390,6 @@ impl FileStamp {
         // The owned history lease denies FILE_SHARE_WRITE before this stamp is
         // read, excluding external write handles and writable mappings for its
         // lifetime. Filename replacement remains possible and is checked by ID.
-        // Explicit uncertain-write reconciliation still hashes the old prefix.
         Ok(Self {
             dev,
             ino,

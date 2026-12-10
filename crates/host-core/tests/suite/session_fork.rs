@@ -936,3 +936,79 @@ async fn retention_write_failure_logs_child() {
     assert_eq!(matches.len(), 1);
     assert_eq!(matches[0]["fault_code"], 1101);
 }
+
+#[tokio::test]
+async fn send_before_usage_query_after_missing_index_still_bootstraps_cold_history() {
+    let directory = tempfile::tempdir().unwrap();
+    let (resources, _) = resources();
+    let host = open(directory.path(), resources.clone()).await;
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+    let first = create(&host, &caller, StorageMode::Persistent).await;
+    let second = create(&host, &caller, StorageMode::Persistent).await;
+    send(&host, &caller, &first, "historical turn before index loss").await;
+    assert_eq!(usage(&host, &caller).await, 16);
+    stop(&host, &caller).await;
+    drop(connection);
+    drop(host);
+
+    // Delete usage/index.json and reopen. Send to `second` BEFORE calling usage_query.
+    std::fs::remove_file(directory.path().join("usage/index.json")).unwrap();
+    let reopened = open(directory.path(), resources).await;
+    let conn = reopened.connect().unwrap();
+    let caller = conn.caller();
+    send(
+        &reopened,
+        &caller,
+        &second,
+        "new turn before querying usage",
+    )
+    .await;
+
+    assert_eq!(
+        usage(&reopened, &caller).await,
+        32,
+        "sending before usage_query must not skip bootstrapping existing cold history"
+    );
+    stop(&reopened, &caller).await;
+}
+
+#[tokio::test]
+async fn corrupt_and_unsupported_usage_index_fail_explicitly_without_overwriting() {
+    for payload in [
+        b"{not valid json".as_slice(),
+        br#"{"schema_version":4,"sessions":{},"model_rollups":[],"tool_rollups":[]}"#.as_slice(),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let (resources, _) = resources();
+        let host = open(directory.path(), resources.clone()).await;
+        let conn = host.connect().unwrap();
+        let caller = conn.caller();
+        let target = create(&host, &caller, StorageMode::Persistent).await;
+        send(&host, &caller, &target, "initial work").await;
+        stop(&host, &caller).await;
+        drop(conn);
+        drop(host);
+
+        let index_path = directory.path().join("usage/index.json");
+        std::fs::write(&index_path, payload).unwrap();
+
+        let reopened = open(directory.path(), resources).await;
+        let conn = reopened.connect().unwrap();
+        let caller = conn.caller();
+        // Sending triggers live sync_labels / record_records, which must NOT overwrite disk.
+        send(&reopened, &caller, &target, "work while index is damaged").await;
+        let err = reopened
+            .usage_query(&caller, UsageQueryRequest::default())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), Some(FaultKind::HostStorageUnavailable));
+        stop(&reopened, &caller).await;
+
+        assert_eq!(
+            std::fs::read(&index_path).unwrap(),
+            payload,
+            "corrupt or unsupported usage/index.json must be preserved untouched"
+        );
+    }
+}

@@ -54,6 +54,16 @@ pub trait HistoryBackend: Send + Sync + std::any::Any {
         unsupported("this history backend does not support saved Turn reads")
     }
     fn append<'a>(&'a self, entries: Vec<HistoryRecord>) -> SaveFuture<'a>;
+    /// True when the backend is in a state where retrying an append of unsaved
+    /// in-memory tail records is safe (either directly or after prefix-verified reopen).
+    fn can_retry_append(&self) -> bool {
+        true
+    }
+    /// Re-verifies and reopens a pre-write stale-stamp journal only when on-disk
+    /// history exactly matches the confirmed prefix.
+    fn verify_and_reopen_for_retry(&self, _confirmed_prefix: Vec<HistoryRecord>) -> SaveFuture<'_> {
+        Box::pin(async { Ok(()) })
+    }
     /// Called by a fenced owner after actual workers have returned to release handles.
     fn release(&self) -> BoxFuture<'_, Result<(), Fault>> {
         Box::pin(async { Ok(()) })
@@ -127,6 +137,7 @@ pub struct JournalHistory {
 struct JournalState {
     store: Arc<RwLock<Option<SessionStore>>>,
     journal: Option<SessionJournal>,
+    stale_stamp: bool,
     tree_index_ready: bool,
     #[cfg(test)]
     tree_native_reads: usize,
@@ -181,6 +192,7 @@ impl HistoryBackend for JournalHistory {
         self.spawn(LoadErr, |cur| {
             let store = cur.store()?;
             cur.journal.take();
+            cur.stale_stamp = false;
             let journal = store.open_journal().map_err(load_fault)?;
             let recs = journal.loaded_records().to_vec();
             let src = journal.tree_index_source();
@@ -274,14 +286,47 @@ impl HistoryBackend for JournalHistory {
             Ok(())
         })
     }
+    fn can_retry_append(&self) -> bool {
+        let cur = self.state.lock().unwrap();
+        cur.stale_stamp || cur.journal.as_ref().is_some_and(|j| !j.is_uncertain())
+    }
+    fn verify_and_reopen_for_retry(&self, confirmed_prefix: Vec<HistoryRecord>) -> SaveFuture<'_> {
+        self.spawn(WriteErr, move |cur| {
+            if cur.journal.as_ref().is_some_and(|j| j.is_ready()) {
+                return Ok(());
+            }
+            if !cur.stale_stamp && !cur.journal.as_ref().is_some_and(|j| j.is_stale_stamp()) {
+                return Err(Fault::new(
+                    WriteErr,
+                    "history write state is uncertain; refusing to overwrite or drop unsaved records",
+                ));
+            }
+            let store = cur.store()?;
+            cur.stale_stamp = true;
+            drop(cur.journal.take());
+            let reopened = store.open_journal().map_err(write_fault)?;
+            if reopened.loaded_records() != confirmed_prefix.as_slice() {
+                return Err(Fault::new(
+                    WriteErr,
+                    "history on disk no longer matches the confirmed prefix",
+                ));
+            }
+            cur.tree_index_ready = false;
+            cur.stale_stamp = false;
+            cur.journal = Some(reopened);
+            Ok(())
+        })
+    }
     fn unload(&self) {
         let mut cur = self.state.lock().unwrap();
         let journal = cur.journal.take();
+        cur.stale_stamp = false;
         cur.tree_index_ready = false;
         drop((cur, journal));
     }
     fn release(&self) -> BoxFuture<'_, Result<(), Fault>> {
         self.spawn(WriteErr, |cur| {
+            cur.stale_stamp = false;
             drop(cur.journal.take());
             drop(cur.store.write().unwrap().take());
             Ok(())

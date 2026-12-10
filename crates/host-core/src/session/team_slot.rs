@@ -71,8 +71,8 @@ impl TeamSlot {
         result: &TurnResult,
         records: &[HistoryRecord],
     ) {
-        let (resp, part) = extract_turn_texts(records, &result.info.id);
         if let Some(h) = &mut self.active_child {
+            let (resp, part) = extract_turn_texts(records, &result.info.id);
             h.last_outcome = result.info.outcome;
             h.last_fault = result.info.fault.clone();
             if resp.is_some() {
@@ -362,47 +362,58 @@ impl SessionController {
     }
 
     pub(crate) fn handoff_delegation_owned(&self) {
-        let (child_hook, root_close, closed) = {
-            let mut s = self.lock();
-            if s.runner.active.is_some() || s.runner.preparing || s.team.handoff_pending {
-                return;
-            }
-            let closed = s.lifecycle.lifecycle != SessionLifecycle::Open;
-            let root_close = closed.then(|| s.team.root_close_hook.take()).flatten();
-            let child_hook = (closed || !s.inbox.has_any_input())
-                .then(|| s.team.active_child.take())
-                .flatten();
-            if child_hook.is_none() && root_close.is_none() {
-                return;
-            }
-            if child_hook.is_some() {
-                s.team.handoff_pending = true;
+        loop {
+            let (child_hook, root_close, closed) = {
+                let mut s = self.lock();
+                if s.runner.active.is_some() || s.runner.preparing || s.team.handoff_pending {
+                    return;
+                }
+                let closed = s.lifecycle.lifecycle != SessionLifecycle::Open;
+                let root_close = closed.then(|| s.team.root_close_hook.take()).flatten();
+                let child_hook = (closed || !s.inbox.has_any_input())
+                    .then(|| s.team.active_child.take())
+                    .flatten();
+                if child_hook.is_none() && root_close.is_none() {
+                    return;
+                }
+                if child_hook.is_some() {
+                    s.team.handoff_pending = true;
+                }
+                if child_hook.is_some() || root_close.is_some() {
+                    self.publish(&mut s);
+                }
+                (child_hook, root_close, closed)
+            };
+            if let Some(h) = child_hook {
+                let task_id = h.spec.task_message_id.clone();
+                let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    (h.on_settled)(ChildSettlement {
+                        outcome: h.last_outcome,
+                        response_text: h.last_response_text,
+                        partial_text: h.last_partial_text,
+                        fault: h.last_fault,
+                        closed,
+                    })
+                }));
+                let mut s = self.lock();
+                let prev = s.lifecycle.lifecycle;
+                s.team.handoff_pending = false;
+                if s.team
+                    .retained_spec
+                    .as_ref()
+                    .is_some_and(|(spec, _)| spec.task_message_id == task_id)
+                {
+                    s.team.retained_spec = None;
+                }
+                Self::finish_memory_close(&mut s);
                 self.publish(&mut s);
+                let closed_rec = self.closed_record(&s, prev);
+                drop(s);
+                diagnostic::emit(closed_rec);
             }
-            (child_hook, root_close, closed)
-        };
-        if let Some(h) = child_hook {
-            let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                (h.on_settled)(ChildSettlement {
-                    outcome: h.last_outcome,
-                    response_text: h.last_response_text,
-                    partial_text: h.last_partial_text,
-                    fault: h.last_fault,
-                    closed,
-                })
-            }));
-            let mut s = self.lock();
-            let prev = s.lifecycle.lifecycle;
-            s.team.handoff_pending = false;
-            s.team.retained_spec = None;
-            Self::finish_memory_close(&mut s);
-            self.publish(&mut s);
-            let closed_rec = self.closed_record(&s, prev);
-            drop(s);
-            diagnostic::emit(closed_rec);
-        }
-        if let Some(on_root_close) = root_close {
-            let _ = std::panic::catch_unwind(AssertUnwindSafe(|| on_root_close()));
+            if let Some(on_root_close) = root_close {
+                let _ = std::panic::catch_unwind(AssertUnwindSafe(|| on_root_close()));
+            }
         }
     }
 
@@ -430,7 +441,12 @@ fn extract_turn_texts(
     records: &[HistoryRecord],
     turn_id: &TurnId,
 ) -> (Option<String>, Option<String>) {
-    let resp = records.iter().rev().find_map(|r| match &r.entry {
+    let start = records
+        .iter()
+        .rposition(|r| r.entry.turn_id().is_some_and(|tid| tid != turn_id))
+        .map_or(0, |i| i + 1);
+    let turn_records = &records[start..];
+    let resp = turn_records.iter().rev().find_map(|r| match &r.entry {
         HistoryEntry::Runtime {
             turn_id: tid,
             item: HistoryItem::Assistant(a),
@@ -439,7 +455,7 @@ fn extract_turn_texts(
         _ => None,
     });
     let part = join_texts(
-        records
+        turn_records
             .iter()
             .filter_map(|r| match &r.entry {
                 HistoryEntry::Partial {

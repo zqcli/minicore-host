@@ -235,7 +235,7 @@ async fn audit_explicit_resume_reloads_history_after_write_failure_without_rerun
     std::fs::remove_file(&path).unwrap();
     std::fs::rename(&saved_path, &path).unwrap();
     resume_session(&host, &caller, &target)
-        .expect("explicit resume must reload validated history after write failure");
+        .expect("explicit resume must flush unsaved history after write failure");
     until(|| {
         let state = host.session_state(&caller, &target).unwrap().data;
         state.block_reason.is_none().then_some(())
@@ -245,6 +245,22 @@ async fn audit_explicit_resume_reloads_history_after_write_failure_without_rerun
         calls.load(Ordering::SeqCst),
         1,
         "continuation must never rerun model"
+    );
+    assert!(
+        crate::support::all_history(&host, &caller, &target)
+            .await
+            .unwrap()
+            .iter()
+            .any(|row| matches!(
+                &row.item,
+                HistoryItemData::Assistant { response }
+                    if response.content.iter().any(|p| matches!(
+                        p,
+                        minicore_host_runtime::model::AssistantPart::Text(t)
+                            if t.as_ref() == "actual audited result"
+                    ))
+            )),
+        "resuming after write failure must flush and preserve original output"
     );
     unload_session(&host, &caller, &target).unwrap();
     host.send(
@@ -304,7 +320,7 @@ async fn audit_explicit_resume_reloads_history_after_write_failure_without_rerun
             .iter()
             .filter(|row| matches!(row.item, HistoryItemData::TurnFinished { .. }))
             .count(),
-        1
+        2
     );
 }
 

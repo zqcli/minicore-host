@@ -1,5 +1,7 @@
 //! Hourly model and tool rollup buckets plus exact token-coverage accumulators.
 
+use std::collections::BTreeMap;
+
 use minicore_host_protocol::usage::UsageAmount;
 use minicore_host_runtime::model::{ModelCredentialSource, ModelTiming, ModelUsageSource, Usage};
 use serde::{Deserialize, Serialize};
@@ -152,32 +154,16 @@ pub(crate) struct ModelRollupStats {
     pub speed_ms: u64,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub active_minutes_mask: u64,
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub peak_minute_requests: u64,
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub peak_minute_tokens: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub minute_buckets: BTreeMap<u8, MinuteRollupStats>,
     pub last_used_ms: i64,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct MinuteTracker {
-    minute_idx: Option<i64>,
-    requests: u64,
-    tokens: u64,
-}
-
-impl MinuteTracker {
-    pub(crate) fn record(&mut self, minute_idx: i64, tokens: u64) -> (u64, u64) {
-        if self.minute_idx == Some(minute_idx) {
-            self.requests = self.requests.saturating_add(1);
-            self.tokens = self.tokens.saturating_add(tokens);
-        } else {
-            self.minute_idx = Some(minute_idx);
-            self.requests = 1;
-            self.tokens = tokens;
-        }
-        (self.requests, self.tokens)
-    }
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct MinuteRollupStats {
+    pub requests: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub tokens: u64,
 }
 
 fn usage_parts(usage: &Usage) -> [Option<u64>; 8] {
@@ -237,7 +223,6 @@ impl ModelRollupStats {
         usage: Usage,
         timing: Option<ModelTiming>,
         single_request_timing: bool,
-        minute_tracker: &mut MinuteTracker,
     ) {
         let is_response = kind.is_response();
         self.requests = self.requests.saturating_add(1);
@@ -273,14 +258,11 @@ impl ModelRollupStats {
 
         if is_response {
             let minute_in_hour =
-                ((recorded_at_ms - bucket_hour_ms(recorded_at_ms)) / MINUTE_MS).clamp(0, 59);
-            self.active_minutes_mask |= 1u64 << (minute_in_hour as u32);
-            let (cur_reqs, cur_toks) = minute_tracker.record(
-                recorded_at_ms.div_euclid(MINUTE_MS),
-                amount.total.unwrap_or(0),
-            );
-            self.peak_minute_requests = self.peak_minute_requests.max(cur_reqs);
-            self.peak_minute_tokens = self.peak_minute_tokens.max(cur_toks);
+                ((recorded_at_ms - bucket_hour_ms(recorded_at_ms)) / MINUTE_MS).clamp(0, 59) as u8;
+            self.active_minutes_mask |= 1u64 << u32::from(minute_in_hour);
+            let minute = self.minute_buckets.entry(minute_in_hour).or_default();
+            minute.requests = minute.requests.saturating_add(1);
+            minute.tokens = minute.tokens.saturating_add(amount.total.unwrap_or(0));
             if single_request_timing {
                 self.record_timing(timing, generated);
             }

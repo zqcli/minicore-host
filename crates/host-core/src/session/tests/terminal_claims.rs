@@ -2,7 +2,7 @@ use super::*;
 
 #[tokio::test]
 async fn terminal_claim_failure_precedes_cancel_during_original_partial_save() {
-    let (fixture, entered, release) = terminal_claim_fixture(
+    let (fixture, entered, release, _) = terminal_claim_fixture(
         vec![ModelEvent::text_delta("actual failed stream partial")],
         false,
     );
@@ -38,7 +38,7 @@ async fn terminal_claim_failure_precedes_cancel_during_original_partial_save() {
 
 #[tokio::test]
 async fn terminal_claim_cancel_precedes_later_history_failure() {
-    let (fixture, entered, release) =
+    let (fixture, entered, release, failing) =
         terminal_claim_fixture(final_events("actual complete response"), true);
     send(&fixture, "cancel before the save fails");
     entered.acquire().await.unwrap().forget();
@@ -68,6 +68,7 @@ async fn terminal_claim_cancel_precedes_later_history_failure() {
             Some(FaultKind::SessionHistoryWriteFailed)
         );
     }
+    failing.store(false, Ordering::SeqCst);
     fixture
         .session
         .resume(&fixture.connection.caller())
@@ -75,6 +76,24 @@ async fn terminal_claim_cancel_precedes_later_history_failure() {
     until(&fixture, |state| state.lifecycle.block_reason.is_none()).await;
     let state = fixture.session.state.lock().unwrap();
     assert!(state.lifecycle.block_reason.is_none());
+    assert_eq!(state.transcript.flushed_position, state.transcript.position);
+    drop(state);
+    let saved = records(&fixture);
+    assert_eq!(saved.len(), 3);
+    assert!(matches!(
+        &saved[1].entry,
+        HistoryEntry::Runtime {
+            item: HistoryItem::Assistant(_),
+            ..
+        }
+    ));
+    assert!(matches!(
+        &saved[2].entry,
+        HistoryEntry::TurnFinished {
+            outcome: TurnOutcome::Cancelled,
+            ..
+        }
+    ));
 }
 
 #[tokio::test]

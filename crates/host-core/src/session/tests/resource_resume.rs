@@ -631,3 +631,162 @@ async fn real_host_revision_conflict_clears_after_session_update() {
     );
     assert_eq!(model.calls.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn cancelled_session_update_still_commits_memory_and_disk_consistently() {
+    let fixture = RecoveryFixture::new(StorageMode::Persistent, FaultKind::SessionResourceMissing);
+    *fixture.resources.failure.lock().unwrap() = None;
+    let gate = Arc::new(metadata::MetadataSaveGate {
+        entered: Semaphore::new(0),
+        release: Semaphore::new(0),
+    });
+    fixture.session.state.lock().unwrap().metadata.save_gate = Some(gate.clone());
+
+    let caller = fixture.connection.caller();
+    let req = SessionUpdateRequest {
+        target: fixture.session.session_ref(),
+        operation_id: OperationId::new().unwrap(),
+        expected_config_revision: 0,
+        changes: SessionUpdateChanges {
+            title: NullablePatch::Set("persisted despite caller cancel".into()),
+            config: SessionConfigPatch {
+                instructions: Some("updated instructions".into()),
+                ..Default::default()
+            },
+        },
+    };
+    {
+        let update_fut = fixture.session.update_control(&caller, req);
+        tokio::pin!(update_fut);
+        // Poll until the owner task enters the gated disk write, then drop the caller future.
+        tokio::select! {
+            _ = &mut update_fut => panic!("update must block on save gate"),
+            _ = gate.entered.acquire() => {}
+        }
+    }
+    assert!(
+        !fixture.session.is_quiescent_owned(),
+        "cancelled caller must leave accepted metadata save owned and tracked"
+    );
+    gate.release.add_permits(1);
+    fixture.settled().await;
+
+    let mem = fixture.session.info(&caller).unwrap();
+    let disk = fixture.store.as_ref().unwrap().load().unwrap();
+    assert_eq!(mem.config_revision, 1);
+    assert_eq!(disk.data.config_revision, 1);
+    assert_eq!(
+        mem.title.as_deref(),
+        Some("persisted despite caller cancel")
+    );
+    assert_eq!(
+        disk.data.title.as_deref(),
+        Some("persisted despite caller cancel")
+    );
+    assert_eq!(mem.config.instructions, "updated instructions");
+    assert_eq!(
+        disk.data.effective_config.instructions,
+        "updated instructions"
+    );
+}
+
+#[tokio::test]
+async fn cancelled_agent_update_and_set_default_commit_memory_and_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let host_id = HostId::new().unwrap();
+    let incarnation = HostIncarnation::new().unwrap();
+    let agent_id = AgentId::new().unwrap();
+    let root = DataRoot::acquire(dir.path()).unwrap();
+    let host_store = root.host(host_id.clone());
+    host_store
+        .save_host(&HostRecord::new(host_id.clone(), (), 0))
+        .unwrap();
+    let agent_store = host_store.agent(agent_id.clone(), StorageMode::Persistent);
+    let mut cfg = AgentConfig::default();
+    cfg.session_defaults.model = "test/model".parse().unwrap();
+    let record = AgentRecord::new(
+        agent_id.clone(),
+        host_id.clone(),
+        AgentData {
+            configuration: crate::storage::AgentConfiguration::Inline {
+                name: "original agent".into(),
+                config: cfg.clone(),
+            },
+            mode: StorageMode::Persistent,
+            config_revision: 0,
+            default_session_id: None,
+        },
+    );
+    agent_store.save(&record).unwrap();
+
+    let access = ConnectionRegistry::new(host_id.clone(), incarnation.clone());
+    let conn = access.connect().unwrap();
+    let caller = conn.caller();
+    let resources = Arc::new(Resources {
+        model: model(vec![]),
+        tools: ToolSet::default(),
+    });
+    let agent = crate::agent::AgentOwner::from_record(
+        record,
+        ("original agent".into(), cfg),
+        agent_store.clone(),
+        incarnation,
+        access,
+        resources,
+    );
+    let gate = Arc::new(crate::agent::AgentMetadataSaveGate {
+        entered: Semaphore::new(0),
+        release: Semaphore::new(0),
+    });
+    agent.set_metadata_save_gate_for_test(Some(gate.clone()));
+
+    let req = AgentUpdateRequest {
+        target: AgentRef {
+            host_id: host_id.clone(),
+            agent_id: agent_id.clone(),
+        },
+        operation_id: OperationId::new().unwrap(),
+        expected_config_revision: 0,
+        changes: AgentUpdateChanges {
+            name: Some("renamed despite cancel".into()),
+            config: AgentConfigPatch {
+                instructions: Some("agent instructions persisted".into()),
+                ..Default::default()
+            },
+        },
+    };
+    {
+        let fut = agent.update_control(&caller, req);
+        tokio::pin!(fut);
+        tokio::select! {
+            _ = &mut fut => panic!("agent update must block on save gate"),
+            _ = gate.entered.acquire() => {}
+        }
+    }
+    assert!(
+        !agent.shutdown_status_owned().quiescent,
+        "Agent must remain non-quiescent while owned metadata save is running"
+    );
+    gate.release.add_permits(1);
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while !agent.shutdown_status_owned().quiescent {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let mem = agent.info(&caller).unwrap();
+    let disk = agent_store.load_record().unwrap();
+    assert_eq!(mem.config_revision, 1);
+    assert_eq!(disk.data.config_revision, 1);
+    assert_eq!(mem.name, "renamed despite cancel");
+    assert_eq!(mem.config.instructions, "agent instructions persisted");
+    match disk.data.configuration {
+        crate::storage::AgentConfiguration::Inline { name, config } => {
+            assert_eq!(name, "renamed despite cancel");
+            assert_eq!(config.instructions, "agent instructions persisted");
+        }
+        other => panic!("unexpected agent configuration: {other:?}"),
+    }
+}

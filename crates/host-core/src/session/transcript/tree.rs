@@ -157,7 +157,7 @@ impl SessionController {
             None
         };
         let _guard = self.append_lock.lock().await;
-        let (batch, position, result) = {
+        let (record, position, result) = {
             let mut state = self.lock();
             if let Some(records) = loaded {
                 state.replace_history_locked(records)?;
@@ -187,9 +187,46 @@ impl SessionController {
                 },
             );
             let position = record.position;
+            (
+                record,
+                position,
+                SessionTreeSelectionData { selected, draft },
+            )
+        };
+        let edit_prompt = request.edit_prompt;
+        if let Err(fault) = AssertUnwindSafe(self.backend.append(vec![record.clone()]))
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|_| {
+                Err(err(
+                    FaultKind::SessionHistoryWriteFailed,
+                    "history writer panicked",
+                ))
+            })
+        {
+            let failed_record = {
+                let mut state = self.lock();
+                if state.lifecycle.block_reason.is_none() {
+                    state.lifecycle.block_reason = Some(fault.clone());
+                }
+                self.publish(&mut state);
+                diagnostics::history_failed(
+                    diagnostic::session_context(&self.identity()),
+                    &fault,
+                    "tree_select",
+                    state.controller_revision,
+                )
+                .published(state.controller_revision, state.runner_revision)
+            };
+            failed_record.emit();
+            return Err(fault);
+        }
+        {
+            let mut state = self.lock();
             state.transcript.push_record(record)?;
+            state.transcript.flushed_position = state.transcript.position;
             state.runner.last_visible_result = None;
-            state.runner.last_outcome = selected.as_ref().and_then(|t| {
+            state.runner.last_outcome = result.selected.as_ref().and_then(|t| {
                 state
                     .transcript
                     .records
@@ -208,14 +245,8 @@ impl SessionController {
             state.transcript.loaded = true;
             state.transcript.cold_cache = None;
             state.transcript.cold_tree = None;
-            (
-                self.prepare_flush(&mut state, None, None),
-                position,
-                SessionTreeSelectionData { selected, draft },
-            )
-        };
-        let edit_prompt = request.edit_prompt;
-        self.flush_backend_records(batch, "tree_select").await?;
+            self.publish(&mut state);
+        }
         self.checkpoint_tree().await;
         diagnostics::session_branch_selected(
             &self.identity(),

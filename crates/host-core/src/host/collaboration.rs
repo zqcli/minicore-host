@@ -218,6 +218,46 @@ impl Host {
         }
     }
 
+    pub(crate) async fn reclaim_ephemeral_if_idle_owned(
+        self: &Arc<Self>,
+        target: &SessionRef,
+    ) -> Result<bool, Fault> {
+        let Some(agent) = self.lock_state().agents.get(&target.agent_id).cloned() else {
+            return Ok(true);
+        };
+        match agent.session(&target.session_id) {
+            Ok(c) if c.storage_mode() == StorageMode::Memory => {}
+            Ok(_) => {
+                return Err(err(
+                    FaultKind::SessionOwnershipMismatch,
+                    "only memory Sessions can be reclaimed as ephemeral",
+                ));
+            }
+            Err(f) if f.kind() == Some(FaultKind::AgentSessionNotFound) => return Ok(true),
+            Err(f) => return Err(f),
+        }
+        match agent
+            .close_internal_if_idle_owned(&target.session_id, Self::operation_id()?)
+            .await
+        {
+            Ok(true) => {
+                self.ensure_retirement_watch();
+                self.remove_retired_agents_owned();
+                Ok(true)
+            }
+            Ok(false) => Ok(false),
+            Err(f)
+                if matches!(
+                    f.kind(),
+                    Some(FaultKind::HostAgentNotFound | FaultKind::AgentSessionNotFound)
+                ) =>
+            {
+                Ok(true)
+            }
+            Err(f) => Err(f),
+        }
+    }
+
     pub(crate) async fn reclaim_created_owned(
         self: &Arc<Self>,
         target: &SessionRef,

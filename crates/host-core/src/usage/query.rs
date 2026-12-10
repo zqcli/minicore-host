@@ -400,7 +400,7 @@ fn compute_rates(buckets: &[(&ModelRollupKey, &ModelRollupStats)]) -> (u64, Usag
     }
     let (mut total_requests, mut total_tok, mut complete_tokens) = (0u64, 0u64, true);
     let mut hour_masks: HashMap<i64, u64> = HashMap::new();
-    let (mut peak_rpm, mut peak_tpm) = (0u64, 0u64);
+    let mut minute_totals: HashMap<(i64, u8), (u64, u64)> = HashMap::new();
     let (mut ttft_sum, mut ttft_n, mut speed_tok, mut speed_ms) = (0u64, 0u64, 0u64, 0u64);
 
     for (key, stats) in buckets {
@@ -410,8 +410,13 @@ fn compute_rates(buckets: &[(&ModelRollupKey, &ModelRollupStats)]) -> (u64, Usag
         complete_tokens &= amount.total_coverage.is_none() && amount.total.is_some();
 
         *hour_masks.entry(key.bucket_hour_ms).or_default() |= stats.active_minutes_mask;
-        peak_rpm = peak_rpm.max(stats.peak_minute_requests);
-        peak_tpm = peak_tpm.max(stats.peak_minute_tokens);
+        for (&minute, mb) in &stats.minute_buckets {
+            let entry = minute_totals
+                .entry((key.bucket_hour_ms, minute))
+                .or_default();
+            entry.0 = entry.0.saturating_add(mb.requests);
+            entry.1 = entry.1.saturating_add(mb.tokens);
+        }
 
         if key.has_single_request_timing() {
             ttft_sum = ttft_sum.saturating_add(stats.total_ttft_ms);
@@ -420,6 +425,10 @@ fn compute_rates(buckets: &[(&ModelRollupKey, &ModelRollupStats)]) -> (u64, Usag
             speed_ms = speed_ms.saturating_add(stats.speed_ms);
         }
     }
+
+    let (peak_rpm, peak_tpm) = minute_totals
+        .values()
+        .fold((0u64, 0u64), |(pr, pt), &(r, t)| (pr.max(r), pt.max(t)));
 
     let mins = hour_masks
         .values()

@@ -71,6 +71,7 @@ impl AgentOwner {
                 .values()
                 .find_map(|r| creation_save_fault(&r.result.steps.session));
             let settled = !meta_busy
+                && s.metadata_saving == 0
                 && s.creating == 0
                 && !s.retirement_joining
                 && s.creation_committed

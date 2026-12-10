@@ -97,6 +97,13 @@ impl TeamHostHandle {
     pub(crate) async fn reclaim_temporary(&self, target: &SessionRef) -> Result<(), Fault> {
         self.host()?.reclaim_ephemeral_owned(target).await
     }
+
+    pub(crate) async fn reclaim_temporary_if_idle(
+        &self,
+        target: &SessionRef,
+    ) -> Result<bool, Fault> {
+        self.host()?.reclaim_ephemeral_if_idle_owned(target).await
+    }
 }
 
 fn scope_closed() -> Fault {

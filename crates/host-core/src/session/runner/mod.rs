@@ -243,6 +243,8 @@ impl SessionController {
         s.lifecycle.load_id = None;
         self.finish_load_resume(&mut s);
         self.publish(&mut s);
+        drop(s);
+        self.catch_up_loaded_usage();
         Ok(())
     }
 

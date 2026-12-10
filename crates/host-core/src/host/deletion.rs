@@ -74,7 +74,7 @@ impl Host {
                 async move {
                     agent.delete_agent_owned(req.scope, children, op).await;
                     if agent.retired_mode_owned().is_some() {
-                        owner.anonymize_deleted_agent_usage(&task_id);
+                        owner.anonymize_deleted_agent_usage(&task_id).await;
                     }
                     owner.remove_retired_agents_owned();
                     {

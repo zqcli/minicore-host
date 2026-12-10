@@ -1052,3 +1052,531 @@ async fn task051_root_delete_closes_real_scope_without_deleting_independent_chil
 async fn task051_agent_cascade_and_root_scope_share_real_memory_child_cleanup() {
     run_host_delegation(false, true).await;
 }
+
+#[tokio::test]
+async fn immediate_followup_on_handoff_reinstalls_hook_and_auto_reports_second_result() {
+    struct ChainModel {
+        descriptor: ModelDescriptor,
+        parent_round: AtomicUsize,
+        child_round: AtomicUsize,
+        second_result_seen: Arc<Semaphore>,
+    }
+    impl Model for ChainModel {
+        fn descriptor(&self) -> &ModelDescriptor {
+            &self.descriptor
+        }
+        fn start<'a>(&'a self, request: ModelRequest, _: ModelCallContext) -> ModelStartFuture<'a> {
+            let texts: Vec<String> = request
+                .messages()
+                .iter()
+                .filter_map(|m| match m {
+                    ModelMessage::User(t) => Some(t.to_string()),
+                    _ => None,
+                })
+                .collect();
+            let is_child = texts
+                .first()
+                .is_some_and(|t| t.contains("child-task-alpha"));
+            let events = if is_child {
+                let r = self.child_round.fetch_add(1, Ordering::AcqRel);
+                let reply = if r == 0 {
+                    "alpha-finished"
+                } else {
+                    "beta-finished"
+                };
+                vec![
+                    ModelEvent::text_delta(reply),
+                    ModelEvent::Finish {
+                        reason: ModelFinishReason::Stop,
+                    },
+                ]
+            } else if texts.iter().any(|t| t.contains("beta-finished")) {
+                self.second_result_seen.add_permits(1);
+                vec![
+                    ModelEvent::text_delta("parent got phase 2"),
+                    ModelEvent::Finish {
+                        reason: ModelFinishReason::Stop,
+                    },
+                ]
+            } else {
+                let r = self.parent_round.fetch_add(1, Ordering::AcqRel);
+                match r {
+                    0 => {
+                        let call = "create-worker".parse().unwrap();
+                        vec![
+                            ModelEvent::ToolCallStart {
+                                tool_call_id: call,
+                                tool_name: "agent".parse().unwrap(),
+                            },
+                            ModelEvent::tool_call_arguments_delta(
+                                "create-worker".parse().unwrap(),
+                                json!({"action":"create","member":"worker","mode":"memory","text":"child-task-alpha"}).to_string(),
+                            ),
+                            ModelEvent::ToolCallEnd {
+                                tool_call_id: "create-worker".parse().unwrap(),
+                            },
+                            ModelEvent::Finish {
+                                reason: ModelFinishReason::ToolCalls,
+                            },
+                        ]
+                    }
+                    1 => {
+                        // Immediately wait for worker; will wake as soon as handoff lands.
+                        let call = "wait-1".parse().unwrap();
+                        vec![
+                            ModelEvent::ToolCallStart {
+                                tool_call_id: call,
+                                tool_name: "agent".parse().unwrap(),
+                            },
+                            ModelEvent::tool_call_arguments_delta(
+                                "wait-1".parse().unwrap(),
+                                json!({"action":"wait","members":["worker"]}).to_string(),
+                            ),
+                            ModelEvent::ToolCallEnd {
+                                tool_call_id: "wait-1".parse().unwrap(),
+                            },
+                            ModelEvent::Finish {
+                                reason: ModelFinishReason::ToolCalls,
+                            },
+                        ]
+                    }
+                    2 => {
+                        // Immediately send follow-up task upon waking!
+                        let call = "send-phase-2".parse().unwrap();
+                        vec![
+                            ModelEvent::ToolCallStart {
+                                tool_call_id: call,
+                                tool_name: "agent".parse().unwrap(),
+                            },
+                            ModelEvent::tool_call_arguments_delta(
+                                "send-phase-2".parse().unwrap(),
+                                json!({"action":"send","member":"worker","text":"child-task-beta"})
+                                    .to_string(),
+                            ),
+                            ModelEvent::ToolCallEnd {
+                                tool_call_id: "send-phase-2".parse().unwrap(),
+                            },
+                            ModelEvent::Finish {
+                                reason: ModelFinishReason::ToolCalls,
+                            },
+                        ]
+                    }
+                    _ => vec![
+                        ModelEvent::text_delta("parent waiting for auto report"),
+                        ModelEvent::Finish {
+                            reason: ModelFinishReason::Stop,
+                        },
+                    ],
+                }
+            };
+            Box::pin(async move {
+                Ok(Box::pin(stream::iter(events.into_iter().map(Ok))) as ModelStream)
+            })
+        }
+    }
+
+    struct ChainResources {
+        model: Arc<ChainModel>,
+        scopes: Arc<ScopeManager>,
+    }
+    impl ResourceResolver for ChainResources {
+        fn validate(&self, config: &SessionConfig) -> Result<(), Fault> {
+            config
+                .validate()
+                .map_err(|e| Fault::new(FaultKind::SessionConfigInvalid, e.to_string()))
+        }
+        fn resolve<'a>(&'a self, _: &'a SessionConfig) -> ResourceFuture<'a> {
+            unreachable!()
+        }
+        fn resolve_for_turn<'a>(
+            &'a self,
+            _: &'a SessionConfig,
+            binding: PreparedTurnBinding,
+        ) -> ResourceFuture<'a> {
+            let model = Arc::clone(&self.model);
+            let scopes = Arc::clone(&self.scopes);
+            Box::pin(async move {
+                let mut builder = ToolSet::builder();
+                builder.register(AgentTool::new(binding.capability(), scopes));
+                Ok(BoundResources {
+                    execution: ExecutionConfig::new(
+                        model,
+                        RuntimeReasoning::Auto,
+                        builder.build().unwrap(),
+                        None,
+                        Arc::new(DefaultPromptProvider::new(None)),
+                    )
+                    .unwrap(),
+                    options: ExecutionOptions::default(),
+                })
+            })
+        }
+    }
+
+    let second_result_seen = Arc::new(Semaphore::new(0));
+    let model = Arc::new(ChainModel {
+        descriptor: ModelDescriptor::new(
+            "test/model".parse().unwrap(),
+            128_000,
+            BTreeSet::from([RuntimeReasoning::Auto]),
+            true,
+        )
+        .unwrap(),
+        parent_round: AtomicUsize::new(0),
+        child_round: AtomicUsize::new(0),
+        second_result_seen: second_result_seen.clone(),
+    });
+    let host = Host::memory(Arc::new(ChainResources {
+        model,
+        scopes: ScopeManager::new(),
+    }))
+    .unwrap();
+    let conn = host.connect().unwrap();
+    let caller = conn.caller();
+    let mut cfg = AgentConfig::default();
+    cfg.session_defaults.model = "test/model".parse().unwrap();
+    cfg.session_defaults.tools = vec![ToolBinding {
+        name: "agent".into(),
+    }];
+    let created = host
+        .create_agent_async(
+            &caller,
+            AgentCreate {
+                operation_id: OperationId::new().unwrap(),
+                name: "root".into(),
+                mode: StorageMode::Memory,
+                config: cfg,
+                default_session: None,
+                initial_message: None,
+            },
+        )
+        .await
+        .unwrap();
+    let root = SessionRef {
+        agent_id: created.agent_id.unwrap(),
+        session_id: created.session_id.unwrap(),
+    };
+    host.send(
+        &caller,
+        SendMessage::new(
+            MessageInput {
+                message_id: MessageId::new().unwrap(),
+                mode: MessageMode::FollowUp,
+                text: "start chain".into(),
+                in_reply_to: None,
+            },
+            root,
+        ),
+    )
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), second_result_seen.acquire())
+        .await
+        .expect("follow-up task sent immediately upon handoff must still auto-report to parent")
+        .unwrap()
+        .forget();
+}
+
+#[tokio::test]
+async fn lru_eviction_skips_retained_member_actively_running_peer_message() {
+    struct PeerLruModel {
+        descriptor: ModelDescriptor,
+        root_round: AtomicUsize,
+        a_peer_entered: Arc<Semaphore>,
+        a_peer_release: Arc<Semaphore>,
+        a_peer_done: Arc<Semaphore>,
+        b_round: AtomicUsize,
+    }
+    impl Model for PeerLruModel {
+        fn descriptor(&self) -> &ModelDescriptor {
+            &self.descriptor
+        }
+        fn start<'a>(&'a self, request: ModelRequest, _: ModelCallContext) -> ModelStartFuture<'a> {
+            let texts: Vec<String> = request
+                .messages()
+                .iter()
+                .filter_map(|m| match m {
+                    ModelMessage::User(t) => Some(t.to_string()),
+                    _ => None,
+                })
+                .collect();
+            if texts.iter().any(|t| t.contains("peer-work-for-a")) {
+                let entered = self.a_peer_entered.clone();
+                let release = self.a_peer_release.clone();
+                let done = self.a_peer_done.clone();
+                return Box::pin(async move {
+                    let events = stream::once(async move {
+                        entered.add_permits(1);
+                        release.acquire().await.unwrap().forget();
+                        done.add_permits(1);
+                        stream::iter([
+                            Ok(ModelEvent::text_delta("a-finished-peer-work")),
+                            Ok(ModelEvent::Finish {
+                                reason: ModelFinishReason::Stop,
+                            }),
+                        ])
+                    })
+                    .flatten();
+                    Ok(Box::pin(events) as ModelStream)
+                });
+            }
+            if texts.iter().any(|t| t.contains("task-a-initial")) {
+                let events = vec![
+                    ModelEvent::text_delta("a-initial-done"),
+                    ModelEvent::Finish {
+                        reason: ModelFinishReason::Stop,
+                    },
+                ];
+                return Box::pin(async move {
+                    Ok(Box::pin(stream::iter(events.into_iter().map(Ok))) as ModelStream)
+                });
+            }
+            if texts.iter().any(|t| t.contains("task-b-peer")) {
+                let r = self.b_round.fetch_add(1, Ordering::AcqRel);
+                let events = if r == 0 {
+                    let call = "peer-send-a".parse().unwrap();
+                    vec![
+                        ModelEvent::ToolCallStart {
+                            tool_call_id: call,
+                            tool_name: "agent".parse().unwrap(),
+                        },
+                        ModelEvent::tool_call_arguments_delta(
+                            "peer-send-a".parse().unwrap(),
+                            json!({"action":"send","member":"worker-a","text":"peer-work-for-a"})
+                                .to_string(),
+                        ),
+                        ModelEvent::ToolCallEnd {
+                            tool_call_id: "peer-send-a".parse().unwrap(),
+                        },
+                        ModelEvent::Finish {
+                            reason: ModelFinishReason::ToolCalls,
+                        },
+                    ]
+                } else {
+                    vec![
+                        ModelEvent::text_delta("b-done-triggering-lru"),
+                        ModelEvent::Finish {
+                            reason: ModelFinishReason::Stop,
+                        },
+                    ]
+                };
+                return Box::pin(async move {
+                    Ok(Box::pin(stream::iter(events.into_iter().map(Ok))) as ModelStream)
+                });
+            }
+            // Root session
+            let r = self.root_round.fetch_add(1, Ordering::AcqRel);
+            let events = match r {
+                0 => {
+                    let call = "spawn-a".parse().unwrap();
+                    vec![
+                        ModelEvent::ToolCallStart {
+                            tool_call_id: call,
+                            tool_name: "agent".parse().unwrap(),
+                        },
+                        ModelEvent::tool_call_arguments_delta(
+                            "spawn-a".parse().unwrap(),
+                            json!({"action":"create","member":"worker-a","mode":"memory","text":"task-a-initial"}).to_string(),
+                        ),
+                        ModelEvent::ToolCallEnd {
+                            tool_call_id: "spawn-a".parse().unwrap(),
+                        },
+                        ModelEvent::Finish {
+                            reason: ModelFinishReason::ToolCalls,
+                        },
+                    ]
+                }
+                1 => {
+                    let call = "wait-a".parse().unwrap();
+                    vec![
+                        ModelEvent::ToolCallStart {
+                            tool_call_id: call,
+                            tool_name: "agent".parse().unwrap(),
+                        },
+                        ModelEvent::tool_call_arguments_delta(
+                            "wait-a".parse().unwrap(),
+                            json!({"action":"wait","members":["worker-a"]}).to_string(),
+                        ),
+                        ModelEvent::ToolCallEnd {
+                            tool_call_id: "wait-a".parse().unwrap(),
+                        },
+                        ModelEvent::Finish {
+                            reason: ModelFinishReason::ToolCalls,
+                        },
+                    ]
+                }
+                2 => {
+                    let call = "spawn-b".parse().unwrap();
+                    vec![
+                        ModelEvent::ToolCallStart {
+                            tool_call_id: call,
+                            tool_name: "agent".parse().unwrap(),
+                        },
+                        ModelEvent::tool_call_arguments_delta(
+                            "spawn-b".parse().unwrap(),
+                            json!({"action":"create","member":"worker-b","mode":"memory","text":"task-b-peer"}).to_string(),
+                        ),
+                        ModelEvent::ToolCallEnd {
+                            tool_call_id: "spawn-b".parse().unwrap(),
+                        },
+                        ModelEvent::Finish {
+                            reason: ModelFinishReason::ToolCalls,
+                        },
+                    ]
+                }
+                _ => vec![
+                    ModelEvent::text_delta("root-done"),
+                    ModelEvent::Finish {
+                        reason: ModelFinishReason::Stop,
+                    },
+                ],
+            };
+            Box::pin(async move {
+                Ok(Box::pin(stream::iter(events.into_iter().map(Ok))) as ModelStream)
+            })
+        }
+    }
+
+    struct PeerLruResources {
+        model: Arc<PeerLruModel>,
+        scopes: Arc<ScopeManager>,
+    }
+    impl ResourceResolver for PeerLruResources {
+        fn validate(&self, config: &SessionConfig) -> Result<(), Fault> {
+            config
+                .validate()
+                .map_err(|e| Fault::new(FaultKind::SessionConfigInvalid, e.to_string()))
+        }
+        fn resolve<'a>(&'a self, _: &'a SessionConfig) -> ResourceFuture<'a> {
+            unreachable!()
+        }
+        fn resolve_for_turn<'a>(
+            &'a self,
+            _: &'a SessionConfig,
+            binding: PreparedTurnBinding,
+        ) -> ResourceFuture<'a> {
+            let model = Arc::clone(&self.model);
+            let scopes = Arc::clone(&self.scopes);
+            Box::pin(async move {
+                let mut builder = ToolSet::builder();
+                builder.register(AgentTool::new(binding.capability(), scopes));
+                Ok(BoundResources {
+                    execution: ExecutionConfig::new(
+                        model,
+                        RuntimeReasoning::Auto,
+                        builder.build().unwrap(),
+                        None,
+                        Arc::new(DefaultPromptProvider::new(None)),
+                    )
+                    .unwrap(),
+                    options: ExecutionOptions::default(),
+                })
+            })
+        }
+    }
+
+    let a_peer_entered = Arc::new(Semaphore::new(0));
+    let a_peer_release = Arc::new(Semaphore::new(0));
+    let a_peer_done = Arc::new(Semaphore::new(0));
+    let model = Arc::new(PeerLruModel {
+        descriptor: ModelDescriptor::new(
+            "test/model".parse().unwrap(),
+            128_000,
+            BTreeSet::from([RuntimeReasoning::Auto]),
+            true,
+        )
+        .unwrap(),
+        root_round: AtomicUsize::new(0),
+        a_peer_entered: a_peer_entered.clone(),
+        a_peer_release: a_peer_release.clone(),
+        a_peer_done: a_peer_done.clone(),
+        b_round: AtomicUsize::new(0),
+    });
+    // Retain at most 1 completed temporary child: when worker-b settles while
+    // worker-a is running its peer message, LRU overflows (2 > 1) and must NOT
+    // cancel or evict worker-a.
+    let scopes = ScopeManager::with_retained_temporary_limit(1);
+    let host = Host::memory(Arc::new(PeerLruResources { model, scopes })).unwrap();
+    let conn = host.connect().unwrap();
+    let caller = conn.caller();
+    let mut cfg = AgentConfig::default();
+    cfg.session_defaults.model = "test/model".parse().unwrap();
+    cfg.session_defaults.tools = vec![ToolBinding {
+        name: "agent".into(),
+    }];
+    let created = host
+        .create_agent_async(
+            &caller,
+            AgentCreate {
+                operation_id: OperationId::new().unwrap(),
+                name: "root".into(),
+                mode: StorageMode::Memory,
+                config: cfg,
+                default_session: None,
+                initial_message: None,
+            },
+        )
+        .await
+        .unwrap();
+    let root = SessionRef {
+        agent_id: created.agent_id.unwrap(),
+        session_id: created.session_id.unwrap(),
+    };
+    host.send(
+        &caller,
+        SendMessage::new(
+            MessageInput {
+                message_id: MessageId::new().unwrap(),
+                mode: MessageMode::FollowUp,
+                text: "start lru test".into(),
+                in_reply_to: None,
+            },
+            root.clone(),
+        ),
+    )
+    .unwrap();
+
+    // Wait until worker-a is actively running the peer message from worker-b.
+    tokio::time::timeout(Duration::from_secs(5), a_peer_entered.acquire())
+        .await
+        .expect("worker-a must start running peer message")
+        .unwrap()
+        .forget();
+    // Wait until worker-b finishes and settles (triggering LRU overflow with limit=1),
+    // evidenced by root receiving worker-b's result.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let page = host
+                .history_read(
+                    &caller,
+                    &root,
+                    &HistoryReadRequest {
+                        direction: HistoryDirection::Backward,
+                        cursor: None,
+                        limit: 20,
+                    },
+                )
+                .await
+                .unwrap();
+            if page
+                .data
+                .items
+                .iter()
+                .any(|r| format!("{:?}", r.item).contains("b-done-triggering-lru"))
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("worker-b must settle and trigger LRU check");
+
+    // Release worker-a's peer turn and prove it was NOT cancelled/evicted by LRU.
+    a_peer_release.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(5), a_peer_done.acquire())
+        .await
+        .expect("worker-a must finish its peer message without being killed by LRU eviction")
+        .unwrap()
+        .forget();
+}

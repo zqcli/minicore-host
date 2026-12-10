@@ -15,7 +15,9 @@ mod tests;
 pub use minicore_host_protocol::usage::*;
 
 pub(crate) use calendar::now_unix_ms;
-pub(crate) use tracker::{SessionUsageLabels, UsageLedger};
+pub(crate) use tracker::{
+    LedgerLoadState, SessionUsageLabels, UsageLedger, read_index_file, write_index_file,
+};
 
 pub(crate) trait SessionUsageSink: Send + Sync {
     fn record_records(
@@ -24,4 +26,11 @@ pub(crate) trait SessionUsageSink: Send + Sync {
         records: &[crate::storage::HistoryRecord],
     );
     fn sync_labels(&self, labels: &SessionUsageLabels);
+    fn ingested_position(
+        &self,
+        _agent_id: &minicore_host_protocol::AgentId,
+        _session_id: &minicore_host_protocol::SessionId,
+    ) -> Option<u64> {
+        None
+    }
 }

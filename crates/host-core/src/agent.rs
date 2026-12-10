@@ -13,6 +13,8 @@ mod diagnostics;
 mod discovery;
 mod fork;
 mod metadata;
+#[cfg(test)]
+pub(crate) use metadata::AgentMetadataSaveGate;
 mod persistent;
 pub(crate) use persistent::PersistentAgent;
 mod retirement;
@@ -59,6 +61,10 @@ pub(super) struct AgentState {
     retirement_joining: bool,
     executor: Option<tokio::runtime::Handle>,
     stop_task: Option<tokio::task::JoinHandle<()>>,
+    metadata_saving: usize,
+    metadata_task: Option<tokio::task::JoinHandle<()>>,
+    #[cfg(test)]
+    metadata_save_gate: Option<Arc<metadata::AgentMetadataSaveGate>>,
     record_base: Option<AgentRecord>,
     closing: std::collections::BTreeSet<SessionId>,
     close_tasks: BTreeMap<SessionId, tokio::task::JoinHandle<()>>,
@@ -162,6 +168,10 @@ impl AgentOwner {
                 retirement_joining: false,
                 executor: tokio::runtime::Handle::try_current().ok(),
                 stop_task: None,
+                metadata_saving: 0,
+                metadata_task: None,
+                #[cfg(test)]
+                metadata_save_gate: None,
                 record_base,
                 closing: Default::default(),
                 close_tasks: BTreeMap::new(),
@@ -412,7 +422,8 @@ impl AgentOwner {
         }
         let children = {
             let state = self.state.lock().expect("Agent mutex poisoned");
-            if state.creating != 0 || !state.close_running.is_empty() {
+            if state.creating != 0 || state.metadata_saving != 0 || !state.close_running.is_empty()
+            {
                 return false;
             }
             state.sessions.values().cloned().collect::<Vec<_>>()
@@ -422,6 +433,7 @@ impl AgentOwner {
         }
         let mut state = self.state.lock().expect("Agent mutex poisoned");
         if state.creating != 0
+            || state.metadata_saving != 0
             || !state.close_running.is_empty()
             || self.metadata_io.try_lock().is_err()
         {
@@ -447,6 +459,7 @@ impl AgentOwner {
         tasks.extend(std::mem::take(&mut state.close_tasks).into_values());
         tasks.extend(std::mem::take(&mut state.delete_tasks).into_values());
         tasks.extend(state.stop_task.take());
+        tasks.extend(state.metadata_task.take());
         tasks
     }
     pub(super) fn release_owner_handles(&self) {

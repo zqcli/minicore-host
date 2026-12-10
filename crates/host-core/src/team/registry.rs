@@ -189,6 +189,7 @@ pub(crate) struct Registry {
     pub members: HashMap<SessionRef, Weak<TeamScope>>,
     pub pending_creates: HashMap<SessionRef, HashSet<String>>,
     pub retained_lru: VecDeque<(Weak<TeamScope>, SessionRef)>,
+    pub evicting: HashSet<SessionRef>,
 }
 
 impl Registry {
@@ -201,6 +202,10 @@ impl Registry {
     }
     pub(crate) fn pending_count(&self, root: &SessionRef) -> usize {
         self.pending_creates.get(root).map_or(0, HashSet::len)
+    }
+    pub(crate) fn remove_scope_members(&mut self, scope: &Arc<TeamScope>) {
+        self.members
+            .retain(|_, ws| ws.upgrade().is_some_and(|s| !Arc::ptr_eq(&s, scope)));
     }
     pub(crate) fn prune_retired_lru(&mut self) {
         self.retained_lru.retain(|(ws, s)| {
@@ -261,6 +266,7 @@ pub(crate) struct MemberEntry {
     pub allow_delegation: bool,
     pub started_at: Instant,
     pub started_at_ms: i64,
+    pub last_task_message_id: MessageId,
     pub active_spec: Option<ChildDelegationSpec>,
     pub closed: bool,
     pub released: bool,
@@ -288,6 +294,7 @@ impl MemberEntry {
             allow_delegation,
             started_at: Instant::now(),
             started_at_ms: now_unix_ms(),
+            last_task_message_id: spec.task_message_id.clone(),
             active_spec: Some(spec),
             closed: false,
             released: false,

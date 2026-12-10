@@ -8,6 +8,27 @@ impl AgentOwner {
         id: &SessionId,
         operation: OperationId,
     ) -> Result<(), Fault> {
+        self.close_internal_inner(id, operation, false)
+            .await
+            .map(|_| ())
+    }
+
+    /// Atomically checks that the Session is idle before closing and retiring it.
+    /// Returns `Ok(false)` without mutating or cancelling anything when active.
+    pub(crate) async fn close_internal_if_idle_owned(
+        self: &Arc<Self>,
+        id: &SessionId,
+        operation: OperationId,
+    ) -> Result<bool, Fault> {
+        self.close_internal_inner(id, operation, true).await
+    }
+
+    async fn close_internal_inner(
+        self: &Arc<Self>,
+        id: &SessionId,
+        operation: OperationId,
+        idle_only: bool,
+    ) -> Result<bool, Fault> {
         let child = self.session(id)?;
         let runtime = tokio::runtime::Handle::try_current().map_err(|_| {
             Fault::new(
@@ -20,17 +41,38 @@ impl AgentOwner {
             let first = {
                 let mut state = self.lock_state();
                 if state.deleting_sessions.contains(id) {
-                    return Ok(());
+                    return Ok(!idle_only);
                 }
                 state.close_running.insert(id.clone())
             };
-            let records = match child.begin_close_owned(operation.clone()) {
-                Ok((_, records)) => records,
-                Err(error) => {
-                    if first {
-                        self.lock_state().close_running.remove(id);
+            if idle_only && !first {
+                return Ok(false);
+            }
+            let records = if idle_only {
+                match child.begin_close_if_idle_owned(operation.clone()) {
+                    Ok(Some((_, records))) => records,
+                    Ok(None) => {
+                        if first {
+                            self.lock_state().close_running.remove(id);
+                        }
+                        return Ok(false);
                     }
-                    return Err(error);
+                    Err(error) => {
+                        if first {
+                            self.lock_state().close_running.remove(id);
+                        }
+                        return Err(error);
+                    }
+                }
+            } else {
+                match child.begin_close_owned(operation.clone()) {
+                    Ok((_, records)) => records,
+                    Err(error) => {
+                        if first {
+                            self.lock_state().close_running.remove(id);
+                        }
+                        return Err(error);
+                    }
                 }
             };
             diagnostics.extend(records);
@@ -60,10 +102,12 @@ impl AgentOwner {
                 );
                 state.close_tasks.insert(key, task);
             }
-            Ok(())
+            Ok(true)
         });
         crate::diagnostics::emit(diagnostics);
-        accepted?;
+        if !accepted? {
+            return Ok(false);
+        }
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
@@ -76,7 +120,8 @@ impl AgentOwner {
                 if let Some(error) = child.delete_close_failure_owned() {
                     return Err(error);
                 }
-                return child.join_close_owned().await;
+                child.join_close_owned().await?;
+                return Ok(true);
             }
             changed.await;
         }

@@ -1,5 +1,6 @@
 //! Explicit load, resume, pause, and residency transitions under the Session owner.
 use super::*;
+use tracing::instrument::WithSubscriber;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SessionControlAction {
@@ -124,10 +125,120 @@ impl SessionController {
                 (records, labels)
             };
             owner.push_usage_labels(labels);
+            owner.catch_up_loaded_usage();
             diagnostic::emit(records);
             owner.handoff_delegation_owned();
             owner.wake();
         }));
+        self.publish(state);
+        Ok(())
+    }
+
+    pub(super) fn start_flush_resume_owned(
+        self: &Arc<Self>,
+        state: &mut SessionState,
+        operation: OperationId,
+    ) -> Result<(), Fault> {
+        Self::open(state)?;
+        if state.runner.active.is_some()
+            || state.runner.preparing
+            || state.compactor.active.is_some()
+        {
+            return Err(err(
+                FaultKind::SessionBusy,
+                "Session still owns execution or compaction work",
+            ));
+        }
+        state.runner.preparing = true;
+        state.lifecycle.resume_after_load = Some(state.lifecycle.pause_generation);
+        let owner = Arc::clone(self);
+        let runtime = state.runner.executor.clone().expect("checked runtime");
+        let previous = state.runner.append_task.take();
+        state.runner.append_task = Some(
+            runtime.spawn(
+                async move {
+                    if let Some(prev) = previous {
+                        let _ = prev.await;
+                    }
+                    let _guard = owner.append_lock.lock().await;
+                    let (confirmed_prefix, batch) = {
+                        let mut state = owner.lock();
+                        if !state.transcript.loaded
+                            || state.lifecycle.lifecycle != SessionLifecycle::Open
+                            || state.lifecycle.host_stopping
+                            || !owner.access.execution_allowed_owned()
+                        {
+                            state.runner.preparing = false;
+                            state.lifecycle.resume_after_load = None;
+                            Self::finish_memory_close(&mut state);
+                            owner.publish(&mut state);
+                            return;
+                        }
+                        let flushed_idx = state.transcript.flushed_position as usize;
+                        let prefix = state
+                            .transcript
+                            .records
+                            .as_deref()
+                            .unwrap_or_default()
+                            .get(..flushed_idx)
+                            .unwrap_or_default()
+                            .to_vec();
+                        let load_id = state.lifecycle.load_id.clone();
+                        (prefix, owner.prepare_flush(&mut state, None, load_id))
+                    };
+                    let flushed = match owner
+                        .backend
+                        .verify_and_reopen_for_retry(confirmed_prefix)
+                        .await
+                    {
+                        Ok(()) => owner.flush_backend_records(batch, "resume_flush").await,
+                        Err(fault) => Err(fault),
+                    };
+                    let records = {
+                        let mut state = owner.lock();
+                        let previous = state.lifecycle.lifecycle;
+                        let schedule = diagnostics::Schedule::capture(&state);
+                        state.runner.preparing = false;
+                        if flushed.is_ok() {
+                            if state.lifecycle.block_reason.as_ref().is_some_and(|f| {
+                                f.kind() == Some(FaultKind::SessionHistoryWriteFailed)
+                            }) {
+                                state.lifecycle.block_reason = None;
+                            }
+                            owner.checkpoint_activity_locked(&mut state);
+                            owner.finish_load_resume(&mut state);
+                        } else {
+                            state.lifecycle.resume_after_load = None;
+                        }
+                        Self::finish_memory_close(&mut state);
+                        owner.publish(&mut state);
+                        let mut records = Vec::new();
+                        records.extend(owner.closed_record(&state, previous));
+                        records.extend(owner.scheduling_record(
+                            &state,
+                            schedule,
+                            "resume_flush_finished",
+                            Some(&operation),
+                        ));
+                        records.extend(owner.pause_transition_record(
+                            &state,
+                            schedule,
+                            "resume_flush_finished",
+                            Some(&operation),
+                        ));
+                        records
+                    };
+                    drop(_guard);
+                    if flushed.is_ok() {
+                        owner.checkpoint_tree().await;
+                    }
+                    diagnostic::emit(records);
+                    owner.handoff_delegation_owned();
+                    owner.wake();
+                }
+                .with_current_subscriber(),
+            ),
+        );
         self.publish(state);
         Ok(())
     }
@@ -195,17 +306,34 @@ impl SessionController {
                         state.lifecycle.resume_after_load = Some(state.lifecycle.pause_generation);
                         self.publish(&mut state);
                     } else if !state.transcript.loaded
-                        || state.lifecycle.block_reason.as_ref().is_some_and(|f| {
-                            matches!(
-                                f.kind(),
-                                Some(
-                                    FaultKind::SessionHistoryLoadFailed
-                                        | FaultKind::SessionHistoryWriteFailed
-                                )
-                            )
-                        })
+                        || state
+                            .lifecycle
+                            .block_reason
+                            .as_ref()
+                            .is_some_and(|f| f.kind() == Some(FaultKind::SessionHistoryLoadFailed))
                     {
                         self.start_load_owned(&mut state, true, request.operation_id.clone())?;
+                    } else if state
+                        .lifecycle
+                        .block_reason
+                        .as_ref()
+                        .is_some_and(|f| f.kind() == Some(FaultKind::SessionHistoryWriteFailed))
+                    {
+                        if state.transcript.flushed_position < state.transcript.position {
+                            if !self.backend.can_retry_append() {
+                                return Err(state
+                                    .lifecycle
+                                    .block_reason
+                                    .clone()
+                                    .expect("checked write fault"));
+                            }
+                            self.start_flush_resume_owned(
+                                &mut state,
+                                request.operation_id.clone(),
+                            )?;
+                        } else {
+                            self.start_load_owned(&mut state, true, request.operation_id.clone())?;
+                        }
                     } else {
                         if let Some(f) = &state.lifecycle.block_reason {
                             return Err(f.clone());

@@ -320,18 +320,54 @@ impl SessionController {
         }
     }
 
-    pub(in crate::session) fn push_usage_records(
+    pub(in crate::session) fn prepare_usage_records(
         &self,
-        labels: Option<SessionUsageLabels>,
+        labels: &Option<SessionUsageLabels>,
         inherited_len: u64,
         records: &[HistoryRecord],
+    ) -> Vec<HistoryRecord> {
+        if labels.is_none() || self.upgrade_usage_sink().is_none() {
+            return Vec::new();
+        }
+        filter_usage_records(records, inherited_len)
+    }
+
+    pub(in crate::session) fn push_filtered_usage_records(
+        &self,
+        labels: Option<SessionUsageLabels>,
+        filtered: &[HistoryRecord],
     ) {
-        let (Some(labels), Some(sink)) = (labels, self.upgrade_usage_sink()) else {
+        if filtered.is_empty() {
+            return;
+        }
+        if let (Some(labels), Some(sink)) = (labels, self.upgrade_usage_sink()) {
+            sink.record_records(&labels, filtered);
+        }
+    }
+
+    pub(in crate::session) fn catch_up_loaded_usage(&self) {
+        let Some(sink) = self.upgrade_usage_sink() else {
             return;
         };
-        let filtered = filter_usage_records(records, inherited_len);
-        if !filtered.is_empty() {
-            sink.record_records(&labels, &filtered);
+        let ingested = sink.ingested_position(&self.agent_id, &self.id);
+        let payload = {
+            let state = self.lock();
+            let Some(records) = state.transcript.records.as_deref() else {
+                return;
+            };
+            let len = records.len() as u64;
+            if ingested.is_some_and(|pos| len <= pos) {
+                return;
+            }
+            let Some(labels) = Self::labels_from_state(&state, None) else {
+                return;
+            };
+            let min_pos = ingested.unwrap_or(0).max(state.transcript.inherited_len);
+            let tail = filter_usage_records(records, min_pos);
+            (!tail.is_empty()).then_some((labels, tail))
+        };
+        if let Some((labels, tail)) = payload {
+            sink.record_records(&labels, &tail);
         }
     }
 }

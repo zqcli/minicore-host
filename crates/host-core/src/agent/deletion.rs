@@ -166,6 +166,7 @@ impl AgentOwner {
         let meta_busy = self.metadata_io.try_lock().is_err();
         let mut s = self.lock_state();
         if meta_busy
+            || s.metadata_saving != 0
             || s.deleting
             || !s.deleting_sessions.is_empty()
             || !s.close_running.is_empty()

@@ -172,6 +172,15 @@ impl HistoryBackend for GatedJournal {
             self.inner.append(entries).await
         })
     }
+    fn can_retry_append(&self) -> bool {
+        self.inner.can_retry_append()
+    }
+    fn verify_and_reopen_for_retry(
+        &self,
+        confirmed_prefix: Vec<crate::storage::HistoryRecord>,
+    ) -> SaveFuture<'_> {
+        self.inner.verify_and_reopen_for_retry(confirmed_prefix)
+    }
 }
 struct Fixture {
     _directory: tempfile::TempDir,
@@ -395,9 +404,12 @@ async fn failed_turn_save_sets_block_reason_and_resume_reloads_validated_history
         context.data.active_turn.is_none() && context.data.block_reason.is_none()
     })
     .await;
-    assert_eq!(settled.data.history.as_ref().unwrap().raw_items, 2);
-    assert_eq!(fixture.backend.loads.load(Ordering::SeqCst), 2);
+    assert_eq!(settled.data.history.as_ref().unwrap().raw_items, 4);
+    assert_eq!(fixture.backend.loads.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.model.ordinary.load(Ordering::SeqCst), 2);
+    let after_bytes =
+        read_history_bytes(fixture.store.canonical_path().join("history.jsonl")).unwrap();
+    assert!(after_bytes.len() > turn1_bytes.len());
 }
 
 #[tokio::test]

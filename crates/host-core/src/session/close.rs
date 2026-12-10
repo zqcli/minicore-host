@@ -25,15 +25,39 @@ impl SessionController {
         handle
     }
 
+    fn idle_for_reclaim_locked(state: &SessionState) -> bool {
+        state.runner.active.is_none()
+            && !state.runner.preparing
+            && !state.runner.driver_running
+            && state.compactor.active.is_none()
+            && !state.inbox.has_any_input()
+            && state.team.active_child.is_none()
+            && !state.team.handoff_pending
+    }
+
     pub(in crate::session) fn close_owned(
         &self,
         operation: OperationId,
     ) -> Result<(SessionCloseReceipt, Option<CancellationToken>, Vec<Record>), Fault> {
-        if let Ok(resolver) = self.resources_owned() {
+        self.close_owned_inner(operation, false)
+    }
+
+    fn close_owned_inner(
+        &self,
+        operation: OperationId,
+        idle_only: bool,
+    ) -> Result<(SessionCloseReceipt, Option<CancellationToken>, Vec<Record>), Fault> {
+        if !idle_only && let Ok(resolver) = self.resources_owned() {
             resolver.close_external_session(&self.id);
         }
         let mut state = self.lock();
         Self::available(&state)?;
+        if idle_only && !Self::idle_for_reclaim_locked(&state) {
+            return Err(err(
+                FaultKind::SessionBusy,
+                "Session has active execution or queued input and cannot be evicted",
+            ));
+        }
         state.team.seal_root();
         let previous = state.lifecycle.lifecycle;
         let cancellable = state
@@ -63,6 +87,10 @@ impl SessionController {
                 controller_revision: state.controller_revision,
             },
         };
+        drop(state);
+        if idle_only && let Ok(resolver) = self.resources_owned() {
+            resolver.close_external_session(&self.id);
+        }
         Ok((receipt, handle, records))
     }
 
@@ -83,6 +111,7 @@ impl SessionController {
                     && !state.runner.driver_running
                     && !state.team.handoff_pending
                     && !state.metadata.activity_saving
+                    && state.metadata.update_saving == 0
                 {
                     return Ok(());
                 }
@@ -119,6 +148,23 @@ impl SessionController {
         Ok((receipt, records))
     }
 
+    pub(crate) fn begin_close_if_idle_owned(
+        &self,
+        operation: OperationId,
+    ) -> Result<Option<(SessionCloseReceipt, Vec<Record>)>, Fault> {
+        match self.close_owned_inner(operation, true) {
+            Ok((receipt, handle, records)) => {
+                if let Some(handle) = handle {
+                    handle.cancel();
+                }
+                self.handoff_delegation_owned();
+                Ok(Some((receipt, records)))
+            }
+            Err(f) if f.kind() == Some(FaultKind::SessionBusy) => Ok(None),
+            Err(f) => Err(f),
+        }
+    }
+
     pub(crate) fn set_close_fault(&self, fault: Fault) {
         let mut state = self.lock();
         state.lifecycle.close_fault = Some(fault);
@@ -132,7 +178,11 @@ impl SessionController {
                 || state.lifecycle.released
                 || state.lifecycle.reclaimed
             {
-                state.team.root_close_hook.take()
+                let hook = state.team.root_close_hook.take();
+                if hook.is_some() {
+                    self.publish(&mut state);
+                }
+                hook
             } else {
                 None
             }

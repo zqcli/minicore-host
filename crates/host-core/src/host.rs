@@ -25,7 +25,10 @@ mod shutdown;
 mod usage;
 mod workspace;
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{
+    Arc, Mutex, Weak,
+    atomic::{AtomicBool, Ordering},
+};
 pub use workspace::WorkspaceSnapshot;
 
 /// In-process entry point. Persistent initialization and memory construction
@@ -45,6 +48,9 @@ pub struct Host {
     process_changed: tokio::sync::Notify,
     pub(crate) configuration: Arc<ConfigurationOwner>,
     pub(crate) usage_ledger: Mutex<crate::usage::UsageLedger>,
+    usage_io_lock: tokio::sync::Mutex<()>,
+    usage_flush_notify: Arc<tokio::sync::Notify>,
+    usage_flush_stopped: AtomicBool,
     logging_health: std::sync::OnceLock<minicore_host_runtime::diagnostics::Health>,
     #[cfg(test)]
     directory_gate: Mutex<Option<Arc<directories::tests::DirectoryGate>>>,
@@ -57,6 +63,7 @@ pub(super) struct HostState {
     creating: usize,
     directory_writes: usize,
     retirement_watch: Option<tokio::task::JoinHandle<()>>,
+    usage_flush_task: Option<tokio::task::JoinHandle<()>>,
     retirement_epoch: u64,
     agents: BTreeMap<AgentId, Arc<AgentOwner>>,
     // The generated object identity distinguishes accepted invocations.
@@ -109,12 +116,13 @@ impl Host {
         let (configuration, key) = ConfigurationOwner::new(candidate, revision);
         access.publish_network(key, || Ok(()))?;
         let resources: Arc<dyn ResourceResolver> = configuration.clone();
+        let has_store = store.is_some();
         let owner = Arc::new_cyclic(|weak| Self {
             self_weak: weak.clone(),
             configuration_directory: std::sync::OnceLock::new(),
             id,
             incarnation,
-            mode: if store.is_some() {
+            mode: if has_store {
                 StorageMode::Persistent
             } else {
                 StorageMode::Memory
@@ -125,7 +133,14 @@ impl Host {
             changed: Arc::new(tokio::sync::Notify::new()),
             process_changed: tokio::sync::Notify::new(),
             configuration,
-            usage_ledger: Mutex::new(crate::usage::UsageLedger::default()),
+            usage_ledger: Mutex::new(if has_store {
+                crate::usage::UsageLedger::default()
+            } else {
+                crate::usage::UsageLedger::new_ready()
+            }),
+            usage_io_lock: tokio::sync::Mutex::new(()),
+            usage_flush_notify: Arc::new(tokio::sync::Notify::new()),
+            usage_flush_stopped: AtomicBool::new(false),
             logging_health: std::sync::OnceLock::new(),
             #[cfg(test)]
             directory_gate: Mutex::new(None),
@@ -137,6 +152,7 @@ impl Host {
                 creating: 0,
                 directory_writes: 0,
                 retirement_watch: None,
+                usage_flush_task: None,
                 retirement_epoch: 0,
                 agents: BTreeMap::new(),
                 creations: BTreeMap::new(),
@@ -310,14 +326,14 @@ impl Host {
 
 impl Drop for Host {
     fn drop(&mut self) {
+        self.usage_flush_stopped.store(true, Ordering::Release);
+        self.usage_flush_notify.notify_waiters();
+        let state = self.state.get_mut().expect("Host mutex poisoned");
         // This monitor is observational, not an accepted execution/save owner.
-        if let Some(task) = self
-            .state
-            .get_mut()
-            .expect("Host mutex poisoned")
-            .retirement_watch
-            .take()
-        {
+        if let Some(task) = state.retirement_watch.take() {
+            task.abort();
+        }
+        if let Some(task) = state.usage_flush_task.take() {
             task.abort();
         }
     }

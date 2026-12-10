@@ -224,9 +224,12 @@ impl SessionController {
             )
         };
         diagnostic::emit(pre);
-        self.push_usage_records(labels, inherited, &to_append);
+        let usage_records = self.prepare_usage_records(&labels, inherited, &to_append);
         let save_res =
             transcript::append::checked_save(async { self.backend.append(to_append).await }).await;
+        if save_res.is_ok() {
+            self.push_filtered_usage_records(labels, &usage_records);
+        }
         let saved_ok = save_res.is_ok();
         let diags = {
             let mut state = self.lock();
