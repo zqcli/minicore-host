@@ -28,6 +28,7 @@ fn inline_host<C>(record: &HostRecord<C>) -> &C {
         HostConfiguration::File { .. } => panic!("expected independent Host"),
     }
 }
+#[cfg(unix)]
 fn inline_host_mut<C>(record: &mut HostRecord<C>) -> &mut C {
     match &mut record.data.configuration {
         HostConfiguration::Inline { config } => config,
