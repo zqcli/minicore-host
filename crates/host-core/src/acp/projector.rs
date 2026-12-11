@@ -170,6 +170,15 @@ impl AcpTurnProjector {
                     self.sink.report_context_usage(used, size);
                 }
             }
+            "compaction_update"
+                if update.get("status").and_then(Value::as_str) == Some("completed")
+                    && update
+                        .get("compactionId")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| !id.trim().is_empty()) =>
+            {
+                self.sink.report_external_compaction();
+            }
             "session_info_update" => {
                 if let Some(title) = update
                     .get("title")
@@ -349,11 +358,10 @@ impl AcpTurnProjector {
 
         // Close any still-unsettled tool calls cleanly so history stays valid.
         let unsettled: Vec<String> = self
-            .wave
-            .tool_ids
+            .tools
             .iter()
-            .filter(|id| self.tools.get(*id).is_some_and(|t| !t.settled))
-            .cloned()
+            .filter(|(_, tool)| !tool.settled)
+            .map(|(id, _)| id.clone())
             .collect();
         if !unsettled.is_empty() {
             let (synth_status, synth_message) = if cancelled {

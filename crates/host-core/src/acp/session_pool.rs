@@ -4,7 +4,7 @@
 use crate::acp::{
     mcp::{McpServer, McpTenantHandle},
     profile::AgyLaunchSpec,
-    protocol::{AcpClient, AcpConfigOption, AcpRequestError, AcpSessionOpened},
+    protocol::{AcpClient, AcpConfigOption, AcpSessionOpened},
 };
 use minicore_host_protocol::{Fault, FaultKind, ReasoningPreference, SessionId};
 use minicore_host_runtime::tools::ToolSpec;
@@ -28,6 +28,7 @@ pub(super) struct LiveAgySession {
     pub(super) config_options: Vec<AcpConfigOption>,
     pub(super) tenant: McpTenantHandle,
     pub(super) launch_fingerprint: String,
+    pub(super) process_fingerprint: String,
     pub(super) supports_system_prompt_append: bool,
     pub(super) last_team_snapshot: Arc<Mutex<Option<String>>>,
 }
@@ -177,17 +178,20 @@ impl AgySessionManager {
                 Ok(mut resumed) => {
                     if resumed.session_id.is_empty() {
                         resumed.session_id = resume_id.to_owned();
+                    } else if resumed.session_id != resume_id {
+                        client.shutdown().await;
+                        return Err(Fault::new(
+                            FaultKind::TurnModelRequestFailed,
+                            "Antigravity resumed a different conversation than requested",
+                        ));
                     }
                     resumed
                 }
-                Err(err) if is_missing_external_session_error(&err) => {
-                    // External session expired/pruned on AGY side; open a fresh ACP session.
-                    open_new_acp_session(&client, workspace_cwd, &mcp_servers, meta.as_ref())
-                        .await?
-                }
                 Err(err) => {
+                    // A saved reference owns this conversation's context. Never
+                    // replace a failed resume with an unrelated empty session.
                     client.shutdown().await;
-                    return Err(err.into_fault());
+                    return Err(err);
                 }
             }
         } else {
@@ -204,6 +208,7 @@ impl AgySessionManager {
             config_options: opened.config_options,
             tenant,
             launch_fingerprint,
+            process_fingerprint: build_launch_fingerprint(launch, workspace_cwd, "", &[]),
             supports_system_prompt_append,
             last_team_snapshot: Arc::new(Mutex::new(None)),
         })
@@ -239,6 +244,11 @@ pub(super) fn build_launch_fingerprint(
     mcp_tool_specs: &[ToolSpec],
 ) -> String {
     let mut hash = Fnv1a64::new();
+    hash.write_u64(launch.env.len() as u64);
+    for (key, value) in &launch.env {
+        hash.write_str(key);
+        hash.write_str(value);
+    }
     hash.write_str(system_prompt_append);
     hash.write_u64(mcp_tool_specs.len() as u64);
     for spec in mcp_tool_specs {
@@ -284,51 +294,6 @@ impl Fnv1a64 {
     fn finish(&self) -> u64 {
         self.0
     }
-}
-
-pub(super) fn is_missing_external_session_error(err: &AcpRequestError) -> bool {
-    let AcpRequestError::Rpc(rpc) = err else {
-        return false;
-    };
-    if matches!(
-        rpc.fault.kind(),
-        Some(
-            FaultKind::TurnModelUpstreamAuthenticationFailed
-                | FaultKind::TurnModelUpstreamRateLimited
-        )
-    ) || rpc.code == -32601
-    {
-        return false;
-    }
-
-    let detail = rpc.message.to_ascii_lowercase();
-    let detail = detail.trim().trim_end_matches('.');
-    (rpc.code == -32002 && detail == "resource not found")
-        || matches!(detail, "not found" | "expired")
-        || [
-            "unknown session",
-            "session does not exist",
-            "no such session",
-            "invalid session",
-            "session not found",
-            "session was not found",
-            "session expired",
-            "session has expired",
-            "missing sessionid",
-            "missing session_id",
-            "invalid sessionid",
-            "invalid session_id",
-        ]
-        .iter()
-        .any(|phrase| detail.contains(phrase))
-        || ((detail.contains("sessionid") || detail.contains("session_id"))
-            && (detail.contains("invalid")
-                || detail.contains("unknown")
-                || detail.contains("missing")
-                || detail.contains("not found")
-                || detail.contains("expired")))
-        || (detail.starts_with("session ")
-            && (detail.ends_with(" not found") || detail.ends_with(" expired")))
 }
 
 /// Strictly selects `provider_model` and optional `reasoning` on the ACP session.
@@ -384,11 +349,18 @@ pub(super) async fn apply_model_and_reasoning_strict(
         }
     }
 
-    if let Some(target_effort) = reasoning_to_agy_effort(reasoning)
-        && let Some(effort_opt) = config_options
+    if let Some(target_effort) = reasoning_to_agy_effort(reasoning) {
+        let effort_opt = config_options
             .iter()
             .find(|o| o.category.as_deref() == Some("thought_level") || o.id == "thought_level")
-    {
+            .ok_or_else(|| {
+                Fault::new(
+                    FaultKind::SessionConfigInvalid,
+                    format!(
+                        "Antigravity model `{provider_model}` did not advertise a selectable reasoning option for `{target_effort}`"
+                    ),
+                )
+            })?;
         let offered = effort_opt.values();
         if !offered.is_empty()
             && !offered
@@ -416,6 +388,19 @@ pub(super) async fn apply_model_and_reasoning_strict(
                 .await?;
             if !updated.is_empty() {
                 *config_options = updated;
+            }
+            let actual = config_options
+                .iter()
+                .find(|o| o.id == effort_id || o.category.as_deref() == Some("thought_level"))
+                .and_then(|o| o.current_value.as_deref());
+            if actual != Some(matched.as_str()) {
+                return Err(Fault::new(
+                    FaultKind::SessionConfigInvalid,
+                    format!(
+                        "Antigravity kept reasoning {:?} after requesting `{target_effort}`",
+                        actual.unwrap_or("<unknown>")
+                    ),
+                ));
             }
         }
     }

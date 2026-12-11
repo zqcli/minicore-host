@@ -218,8 +218,10 @@ impl HistoryTree {
                 }
                 _ => {}
             }
-        } else if matches!(entry, HistoryEntry::Compaction { .. })
-            && self.pending.is_empty()
+        } else if matches!(
+            entry,
+            HistoryEntry::Compaction { .. } | HistoryEntry::ExternalCompaction { .. }
+        ) && self.pending.is_empty()
             && let Some(id) = &self.selected
             && let Some(&node_index) = self.by_id.get(id)
             && Some(self.nodes[node_index].tip) == parent

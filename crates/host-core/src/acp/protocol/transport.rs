@@ -14,7 +14,7 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStderr, ChildStdin, ChildStdout},
-    sync::{Mutex as AsyncMutex, mpsc, oneshot},
+    sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot},
 };
 
 const MAX_STDOUT_LINE_BYTES: usize = 16 * 1024 * 1024;
@@ -36,6 +36,10 @@ pub(super) struct ClientInner {
     /// Latest `usage_update` received for a session while no turn listener was attached
     /// (for example during `session/new`, `session/resume`, or config updates).
     pub(super) buffered_usage_updates: Mutex<HashMap<String, Value>>,
+    /// Command catalogs can arrive during session creation/resume, before any
+    /// listener exists, and remain valid until replaced by another announcement.
+    pub(super) session_commands: Mutex<HashMap<String, Vec<String>>>,
+    pub(super) session_commands_changed: Notify,
     pub(super) stderr_tail: Mutex<String>,
     pub(super) closed: AtomicBool,
     pub(super) auth_prompt_seen: AtomicBool,
@@ -109,6 +113,7 @@ pub(super) async fn write_json_line(inner: &ClientInner, value: &Value) -> Resul
 }
 
 pub(super) fn fail_all_pending(inner: &ClientInner, code: i64, message: &str) {
+    inner.session_commands_changed.notify_waiters();
     let waiters: Vec<_> = inner
         .pending
         .lock()
@@ -246,6 +251,25 @@ fn dispatch_frame(inner: &Arc<ClientInner>, msg: Value) {
             .and_then(Value::as_str)
             .unwrap_or_default();
         if let Some(update) = params.get("update").cloned() {
+            if !sid.is_empty()
+                && update.get("sessionUpdate").and_then(Value::as_str)
+                    == Some("available_commands_update")
+                && let Some(commands) = update.get("availableCommands").and_then(Value::as_array)
+            {
+                inner
+                    .session_commands
+                    .lock()
+                    .expect("session commands mutex poisoned")
+                    .insert(
+                        sid.to_owned(),
+                        commands
+                            .iter()
+                            .filter_map(|command| command.get("name").and_then(Value::as_str))
+                            .map(str::to_owned)
+                            .collect(),
+                    );
+                inner.session_commands_changed.notify_waiters();
+            }
             let tx = {
                 let listeners = inner.listeners.lock().expect("listeners mutex poisoned");
                 if let Some(listener) = listeners.get(sid) {
@@ -270,3 +294,7 @@ fn dispatch_frame(inner: &Arc<ClientInner>, msg: Value) {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "transport_tests.rs"]
+mod tests;

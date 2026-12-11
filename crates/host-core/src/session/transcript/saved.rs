@@ -50,6 +50,9 @@ impl HistoryItemData {
             HistoryEntry::Summary { summary } => Some(Self::Summary {
                 text: summary.content.as_str().to_owned(),
             }),
+            HistoryEntry::ExternalCompaction { compaction } => Some(Self::ExternalCompaction {
+                compaction: compaction.clone(),
+            }),
             HistoryEntry::Compaction {
                 source_position,
                 covered_items,

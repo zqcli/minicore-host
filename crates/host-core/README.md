@@ -8,6 +8,12 @@
 
 This crate implements the in-process business owners alongside configuration loading (`config/`), control/connection gating (`control/`), durable storage (`storage/` + `HistoryBackend` unifying `JournalHistory` with tail rollback and `MemoryHistory` with true `session.unload` RAM release), compaction (`compaction/`), workspace/Git inspection (`workspace/`), built-in local (`local_tools/`: `read`, `write`, `edit`, `bash`), single-track team collaboration (`team/` with `tools/` compatibility facade), modular external ACP harness (`acp/`: `runner`, `session_pool`, `projector`, `mcp/`, `protocol/`), single-ledger event-push telemetry (`usage/` ledger at `usage/index.json`, schema v6), and production resource assembly (`runtime_resources/`). Transport servers and CLI executable assembly live in `crates/host`. Runtime (`crates/host-runtime`) is a workspace package with no separate loop lifecycle or history/input callbacks. Implemented APIs do not by themselves establish live-provider or TUI acceptance.
 
+ACP `control` and `compaction` route manual utilities through the existing Session
+owner and process pool. External checkpoint observations use Host's existing
+history backend; they never replace native history coverage. See the
+[ACP session guide](../../docs/guide.md#antigravity-acp-sessions) for storage modes,
+confirmation requirements and backend compatibility limits.
+
 ## Source organization
 
 `session.rs` keeps the Controller and `SessionState` (13 focused sub-states) across `transcript/`, `runner/`, `live_output/`, `compactor/`, `query/`, `diagnostics/`, `input`, `loading`, `metadata`, `close`, `deletion`, `retirement`, `observation`, and `team_slot`. `query/` reads actual retained/saved data; `observation` owns event and subscription adaptation. `session/compactor/` prepares a request from the Session's shared history view and retains one manual/automatic commit path. Ordinary steps borrow the same history storage rather than copy a second cumulative history; only actual compaction captures an engine snapshot.

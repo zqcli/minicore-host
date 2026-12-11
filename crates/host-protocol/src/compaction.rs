@@ -29,6 +29,26 @@ pub struct CompactionChange {
     pub before_tokens: u64,
     pub after_tokens: u64,
 }
+/// Confirmed backend compaction, without claiming replacement of Host history.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalCompaction {
+    pub compaction_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<CompactionContextTokens>,
+}
+impl ExternalCompaction {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if self.compaction_id.trim().is_empty() {
+            return Err(invalid(
+                "external compaction requires its backend compaction ID",
+            ));
+        }
+        Ok(())
+    }
+}
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(
     tag = "outcome",
@@ -37,6 +57,7 @@ pub struct CompactionChange {
 )]
 pub enum CompactionOutcome {
     Compacted { change: CompactionChange },
+    ExternalCompacted { compaction: ExternalCompaction },
     Unchanged,
     Cancelled,
     Failed { fault: Fault },
@@ -56,6 +77,7 @@ pub struct CompactionContextTokens {
 #[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
 enum CompactionOutcomeWire {
     Compacted { change: CompactionChange },
+    ExternalCompacted { compaction: ExternalCompaction },
     Unchanged {},
     Cancelled {},
     Failed { fault: Fault },
@@ -64,6 +86,9 @@ impl From<CompactionOutcomeWire> for CompactionOutcome {
     fn from(value: CompactionOutcomeWire) -> Self {
         match value {
             CompactionOutcomeWire::Compacted { change } => Self::Compacted { change },
+            CompactionOutcomeWire::ExternalCompacted { compaction } => {
+                Self::ExternalCompacted { compaction }
+            }
             CompactionOutcomeWire::Unchanged {} => Self::Unchanged,
             CompactionOutcomeWire::Cancelled {} => Self::Cancelled,
             CompactionOutcomeWire::Failed { fault } => Self::Failed { fault },
@@ -76,11 +101,26 @@ pub enum CompactionState {
     Preparing {},
     Summarizing {},
     Merging {},
-    Committing { change: CompactionChange },
-    Finished { result: CompactionOutcome },
+    Committing {
+        change: CompactionChange,
+    },
+    /// The backend has compacted; Host is saving the confirmed observation.
+    CommittingExternal {
+        compaction: ExternalCompaction,
+    },
+    Finished {
+        result: CompactionOutcome,
+    },
 }
 impl CompactionState {
     pub fn validate(&self) -> Result<(), ValidationError> {
+        if let Self::CommittingExternal { compaction }
+        | Self::Finished {
+            result: CompactionOutcome::ExternalCompacted { compaction },
+        } = self
+        {
+            compaction.validate()?;
+        }
         let change = match self {
             Self::Committing { change }
             | Self::Finished {
@@ -185,6 +225,16 @@ mod tests {
                 false,
             ),
             (
+                CompactionState::CommittingExternal {
+                    compaction: ExternalCompaction {
+                        compaction_id: "backend-checkpoint".into(),
+                        summary: None,
+                        context_tokens: None,
+                    },
+                },
+                false,
+            ),
+            (
                 CompactionState::Finished {
                     result: CompactionOutcome::Compacted { change },
                 },
@@ -245,6 +295,8 @@ mod tests {
             serde_json::json!({"phase":"preparing", "invented":true}),
             serde_json::json!({"phase":"finished", "result":{"outcome":"cancelled","invented":true}}),
             serde_json::json!({"phase":"finished", "result":{"outcome":"unchanged","invented":true}}),
+            serde_json::json!({"phase":"finished", "result":{"outcome":"external_compacted","compaction":{"compaction_id":" "}}}),
+            serde_json::json!({"phase":"committing_external","compaction":{"compaction_id":"id","covered_items":5}}),
         ] {
             assert!(
                 serde_json::from_value::<CompactFacts>(serde_json::json!({
@@ -271,6 +323,15 @@ mod tests {
             },
             CompactionState::Finished {
                 result: CompactionOutcome::Cancelled,
+            },
+            CompactionState::Finished {
+                result: CompactionOutcome::ExternalCompacted {
+                    compaction: ExternalCompaction {
+                        compaction_id: "checkpoint-1".into(),
+                        summary: Some("Backend continuation context".into()),
+                        context_tokens: None,
+                    },
+                },
             },
         ] {
             let facts = CompactFacts {

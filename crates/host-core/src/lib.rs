@@ -65,6 +65,7 @@ pub use host::{Host, HostProcessControl, HostProcessSnapshot, WorkspaceSnapshot}
 pub use minicore_host_protocol::{ApprovalDecision, ApprovalRisk};
 pub use resources::{
     BoundCompactionResources, BoundHarnessResources, BoundResources, CompactionResourceFuture,
+    HarnessCompactionFuture, HarnessCompactionRequest, HarnessCompactionResult,
     HarnessResourceFuture, HarnessRunner, HarnessTurnRequest, HarnessTurnSink, PromptRefreshFuture,
     QuotaQueryFuture, ResourceFuture, ResourceResolver,
 };

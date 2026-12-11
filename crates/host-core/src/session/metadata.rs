@@ -43,6 +43,28 @@ enum SessionUpdatePlan {
 }
 
 impl SessionController {
+    pub(in crate::session) async fn save_external_session_reference(
+        self: &Arc<Self>,
+    ) -> Result<(), Fault> {
+        let _io = self.metadata_lock.lock().await;
+        let candidate = {
+            let state = self.lock();
+            if state.info.mode == StorageMode::Memory
+                || state
+                    .metadata
+                    .record_base
+                    .as_ref()
+                    .is_some_and(|saved| saved.data.external_session == state.external.session)
+            {
+                return Ok(());
+            }
+            self.record(&state)
+        };
+        self.save_record(Some(candidate.clone())).await?;
+        self.lock().metadata.record_base = Some(candidate);
+        Ok(())
+    }
+
     pub(in crate::session) fn checkpoint_activity(self: &Arc<Self>) {
         self.checkpoint_activity_locked(&mut self.lock());
     }

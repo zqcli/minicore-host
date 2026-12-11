@@ -1,8 +1,5 @@
 use super::*;
-use crate::acp::{
-    protocol::{AcpRequestError, AcpRpcError, AcpUsage},
-    session_pool::{build_launch_fingerprint, is_missing_external_session_error},
-};
+use crate::acp::{protocol::AcpUsage, session_pool::build_launch_fingerprint};
 use serde_json::json;
 
 #[test]
@@ -41,82 +38,10 @@ fn prompt_failure_takes_precedence_over_success_unless_cancelled() {
 }
 
 #[test]
-fn resume_falls_back_only_for_missing_or_invalid_sessions() {
-    use FaultKind::*;
-
-    for (code, kind, message, missing) in [
-        (
-            -32000_i64,
-            TurnModelRequestFailed,
-            "Session abc NOT FOUND",
-            true,
-        ),
-        (-32000, TurnModelRequestFailed, "Session expired", true),
-        (-32000, TurnModelRequestFailed, "Unknown session abc", true),
-        (-32000, TurnModelRequestFailed, "Invalid sessionId", true),
-        (-32602, SessionConfigInvalid, "invalid sessionId", true),
-        (-32602, SessionConfigInvalid, "Invalid params", false),
-        (-32602, SessionConfigInvalid, "invalid cwd", false),
-        (-32002, TurnModelRequestFailed, "Resource not found", true),
-        (
-            -32000,
-            TurnModelUpstreamAuthenticationFailed,
-            "Session expired, authenticate again",
-            false,
-        ),
-        (
-            -32000,
-            TurnModelUpstreamRateLimited,
-            "Session expired",
-            false,
-        ),
-        (-32601, TurnModelRequestFailed, "Method not found", false),
-        (
-            -32601,
-            TurnModelRequestFailed,
-            "Unknown session command",
-            false,
-        ),
-        (-32603, TurnModelRequestFailed, "Storage not found", false),
-        (
-            -32000,
-            TurnModelRequestFailed,
-            "OAuth token expired while resuming session",
-            false,
-        ),
-    ] {
-        let err = AcpRequestError::Rpc(Box::new(AcpRpcError {
-            method: "session/resume",
-            code,
-            message: message.to_owned(),
-            fault: Fault::new(kind, message),
-        }));
-        assert_eq!(
-            is_missing_external_session_error(&err),
-            missing,
-            "code={code} message={message}"
-        );
-    }
-
-    assert!(!is_missing_external_session_error(&AcpRequestError::Fault(
-        Fault::new(
-            TurnModelRequestFailed,
-            "ACP request `session/resume` timed out after 60s",
-        )
-    )));
-    assert!(!is_missing_external_session_error(&AcpRequestError::Fault(
-        Fault::new(
-            TurnModelRequestFailed,
-            "ACP connection closed during `session/resume`: unknown session",
-        )
-    )));
-}
-
-#[test]
 fn launch_fingerprint_tracks_prompt_and_tool_spec_changes() {
     let home = PathBuf::from("/tmp/fp-home");
     let cwd = PathBuf::from("/tmp/fp-ws");
-    let launch = crate::acp::profile::resolve_agy_launch_with_home(None, &home).unwrap();
+    let mut launch = crate::acp::profile::resolve_agy_launch_with_home(None, &home).unwrap();
     let read_spec = ToolSpec::new(
         "read".parse().unwrap(),
         "read file",
@@ -143,4 +68,16 @@ fn launch_fingerprint_tracks_prompt_and_tool_spec_changes() {
     let fp_tools_changed =
         build_launch_fingerprint(&launch, &cwd, "prompt-v1", &[read_spec, edit_spec]);
     assert_ne!(fp1, fp_tools_changed);
+
+    launch
+        .env
+        .insert("AGY_TEST_SETTING".into(), "value-one".into());
+    let fp_env_added = build_launch_fingerprint(&launch, &cwd, "prompt-v1", &[]);
+    launch
+        .env
+        .insert("AGY_TEST_SETTING".into(), "value-two".into());
+    let fp_env_changed = build_launch_fingerprint(&launch, &cwd, "prompt-v1", &[]);
+    assert_ne!(fp_env_added, fp_env_changed);
+    assert!(!fp_env_changed.contains("AGY_TEST_SETTING"));
+    assert!(!fp_env_changed.contains("value-two"));
 }

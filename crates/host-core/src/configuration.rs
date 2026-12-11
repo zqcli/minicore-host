@@ -251,6 +251,17 @@ impl ConfigurationOwner {
     }
 }
 impl ResourceResolver for ConfigurationOwner {
+    fn compact_external_session(
+        self: Arc<Self>,
+        request: crate::HarnessCompactionRequest,
+    ) -> crate::HarnessCompactionFuture {
+        let snapshot = self.snapshot();
+        Box::pin(async move {
+            Self::resources(&snapshot)?
+                .compact_external_session(request)
+                .await
+        })
+    }
     fn resolve_for_compaction(
         self: Arc<Self>,
         config: SessionConfig,

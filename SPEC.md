@@ -691,7 +691,13 @@ Session 的 pending_interactions 是当前待回答请求列表，没有待回�
 
 压缩经历 preparing、summarizing、merging、committing、finished。压缩提交与其他历史写入共用 Session 写入边界；提交前取消保留原历史，提交先完成则不能宣称已回滚。失败保留可用原历史，提交不确定时核对实际记录，不因取消或报错就假定未写入。手动压缩的操作关联与取消回执按第 6 章处理；实际压缩类型、提交版本核对和取消信号由 Session 与压缩能力接口落实。
 
-普通请求和压缩共用 Runtime 模型调用原语；压缩只提交无工具的完整 ModelRequest，不创建对话 Turn，不取得工具执行权限。每次压缩模型调用初期只尝试一次，真实请求次数和用量单独记入该压缩工作，不计入普通响应序号。
+原生普通请求和压缩共用 Runtime 模型调用原语；压缩只提交无工具的完整 ModelRequest，不创建对话 Turn，不取得工具执行权限。每次压缩模型调用初期只尝试一次，真实请求次数和用量单独记入该压缩工作，不计入普通响应序号。
+
+外部 ACP 后端的手动压缩复用同一个 SessionController 的受理、互斥、取消和保存边界，由后端自身执行压缩。Host 等待会话命令目录明确包含 `compact` 后，通过 `session/prompt` 发送裸 `/compact`，不附加正文、协作状态或可执行工具，也不创建普通 Turn。取消发给原 ACP 会话并等待其真实终结；超时或协议失败关闭该连接，禁止旧请求串入下一次执行。只有带后端 `compactionId` 的 `compaction_update(status=completed)` 确认压缩完成，普通摘要、token 降幅或 `end_turn` 不能单独作为成功证明。
+
+外部成功结果为 `external_compacted`，携带后端检查点 ID、可选摘要和实际已知的压缩前后上下文计数，不伪造原生 `covered_items`。后端 ID 只是观测事实，Host 操作关联仍使用既有 `operation_id`。后端已完成、Host 正在保存观测时阶段为 `committing_external`，不再认领撤销该变化的取消。确认事实作为 `external_compaction` 记录追加到原 Host 历史，原用户、模型和工具记录保持不变；保存失败如实返回故障，不声称后端变化被撤销。后端不提供确认事件时明确报告结果未确认，不自动重发压缩。普通 Turn 内确认的自动压缩事件触发下一个 Turn 的固定前缀刷新，不能由 token 使用量的经验阈值猜测。
+
+ACP 的 mode 只决定 Host 侧会话数据保存：`persistent` 复用现有 metadata/JSONL 并保存恢复所需的外部会话 ID；该 ID 必须先确认保存，再允许发送提示。`memory` 不产生 Host 会话文件，复用原有匿名计费统计，agy 自身是否落盘不受此 mode 控制。恢复必须命中原外部会话，缺失或返回另一个 ID 都报错并保留原 Host 历史，禁止静默新建空后端会话。
 
 压缩的模型调用期限、所属压缩操作及原 Turn 的适用绝对期限明确传入并取最早截止点；提示词准备与压缩分别计时，不用外层 prompt_timeout 隐式截断压缩，也不因分块调用、重试或新输入重置原操作期限。
 

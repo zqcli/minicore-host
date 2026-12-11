@@ -198,25 +198,37 @@ impl HarnessTurnSink for SessionHarnessSink {
         })
     }
 
-    fn record_external_session(&self, reference: ExternalSessionRef) {
-        let mut state = self.session.lock();
-        if state.external.session.as_ref() == Some(&reference) {
-            return;
-        }
-        let Some(active) = state
-            .runner
-            .active
-            .as_mut()
-            .filter(|a| a.info.id == self.turn_id)
-        else {
-            return;
-        };
-        active.info.context_used_tokens = None;
-        active.info.context_window_tokens = None;
-        state.external.session = Some(reference);
-        state.external.context = None;
-        self.session.checkpoint_activity_locked(&mut state);
-        self.session.publish(&mut state);
+    fn record_external_session<'a>(
+        &'a self,
+        reference: ExternalSessionRef,
+    ) -> Pin<Box<dyn Future<Output = Result<(), Fault>> + Send + 'a>> {
+        Box::pin(async move {
+            {
+                let mut state = self.session.lock();
+                let changed = state.external.session.as_ref() != Some(&reference);
+                let active = state
+                    .runner
+                    .active
+                    .as_mut()
+                    .filter(|a| a.info.id == self.turn_id)
+                    .ok_or_else(|| {
+                        err(
+                            FaultKind::SessionTurnNotFound,
+                            "external session has no owning Turn",
+                        )
+                    })?;
+                if changed {
+                    active.info.context_used_tokens = None;
+                    active.info.context_window_tokens = None;
+                    state.external.session = Some(reference);
+                    state.external.context = None;
+                    self.session.publish(&mut state);
+                }
+            }
+            // Keep the reference in memory on failure so the next explicit
+            // attempt saves/resumes the same upstream session.
+            self.session.save_external_session_reference().await
+        })
     }
 
     fn has_pending_steering(&self) -> bool {
@@ -229,19 +241,6 @@ impl HarnessTurnSink for SessionHarnessSink {
     fn report_context_usage(&self, used_tokens: u64, window_tokens: Option<u64>) {
         let mut state = self.session.lock();
         let state = &mut *state;
-        let prev_used = state
-            .external
-            .context
-            .as_ref()
-            .map(|s| s.used_tokens)
-            .or_else(|| {
-                state
-                    .runner
-                    .active
-                    .as_ref()
-                    .filter(|a| a.info.id == self.turn_id)
-                    .and_then(|a| a.info.context_used_tokens)
-            });
         let Some(active) = state
             .runner
             .active
@@ -259,10 +258,6 @@ impl HarnessTurnSink for SessionHarnessSink {
         active.info.context_used_tokens = Some(used_tokens);
         active.info.context_window_tokens = window;
         let mut snapshot_changed = false;
-        let upstream_compacted = same_model
-            && state.external.session.is_some()
-            && prev_used
-                .is_some_and(|p| p >= 40_000 && used_tokens > 0 && used_tokens <= p * 65 / 100);
         if same_model && let Some(reference) = &state.external.session {
             let snap = ExternalContextSnapshot {
                 model: active.context_binding.model.model.clone(),
@@ -276,11 +271,22 @@ impl HarnessTurnSink for SessionHarnessSink {
                 self.session.checkpoint_activity_locked(state);
             }
         }
-        if upstream_compacted {
-            self.session.refresh_prompts_after_compaction_locked(state);
-        }
-        if live_changed || snapshot_changed || upstream_compacted {
+        if live_changed || snapshot_changed {
             self.session.publish(state);
+        }
+    }
+
+    fn report_external_compaction(&self) {
+        let mut state = self.session.lock();
+        if state
+            .runner
+            .active
+            .as_ref()
+            .is_some_and(|active| active.info.id == self.turn_id)
+        {
+            self.session
+                .refresh_prompts_after_compaction_locked(&mut state);
+            self.session.publish(&mut state);
         }
     }
 

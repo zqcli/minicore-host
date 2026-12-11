@@ -82,6 +82,30 @@ impl PreparedModel {
 }
 
 impl ProductionResources {
+    pub(super) async fn prepare_harness_compaction(
+        &self,
+        request: crate::HarnessCompactionRequest,
+    ) -> Result<crate::HarnessCompactionResult, Fault> {
+        self.validate(&request.config)?;
+        let Some(PreparedModel::Agy {
+            provider,
+            provider_model,
+            ..
+        }) = self.models.get(&request.config.model)
+        else {
+            return Err(session_invalid("external compaction requires an agy model"));
+        };
+        let cwd = match &request.config.workspace {
+            Some(selection) => self.workspaces.bind(selection).await?.root().to_path_buf(),
+            None => std::env::current_dir().map_err(|error| {
+                session_invalid(format!("failed to determine working directory: {error}"))
+            })?,
+        };
+        self.agy_sessions
+            .compact_session(request, cwd, provider.clone(), provider_model.clone())
+            .await
+    }
+
     pub(super) async fn build_native_prompt(
         &self,
         config: &SessionConfig,

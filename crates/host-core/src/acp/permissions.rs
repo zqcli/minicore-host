@@ -5,6 +5,7 @@ use crate::{ApprovalRisk, HarnessTurnSink};
 use minicore_host_protocol::{ApprovalMode, BuiltinToolsPolicy};
 use serde_json::{Value, json};
 use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 
 /// Normalized tool identity extracted from an ACP `tool_call` / `tool_call_update`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -154,9 +155,11 @@ pub(super) fn build_permission_handler(
     approval: ApprovalMode,
     builtin_tools: BuiltinToolsPolicy,
     sink: Arc<dyn HarnessTurnSink>,
+    cancellation: CancellationToken,
 ) -> PermissionHandler {
     Arc::new(move |params: Value| {
         let sink = Arc::clone(&sink);
+        let cancellation = cancellation.clone();
         Box::pin(async move {
             let call_id = params
                 .pointer("/toolCall/toolCallId")
@@ -165,7 +168,7 @@ pub(super) fn build_permission_handler(
                 .to_owned();
             // Interactive user questions share `session/request_permission` in AGY;
             // never blindly auto-approve them as tool permissions.
-            if call_id.starts_with("interaction_") {
+            if cancellation.is_cancelled() || call_id.starts_with("interaction_") {
                 return json!({ "outcome": { "outcome": "cancelled" } });
             }
 
@@ -207,7 +210,11 @@ pub(super) fn build_permission_handler(
                         .request_approval(&call_id, tool_name, prompt, ApprovalRisk::Medium)
                         .await
                         .unwrap_or(false);
-                    pick_permission_outcome(&options, approved)
+                    if cancellation.is_cancelled() {
+                        json!({ "outcome": { "outcome": "cancelled" } })
+                    } else {
+                        pick_permission_outcome(&options, approved)
+                    }
                 }
             }
         })
@@ -215,39 +222,49 @@ pub(super) fn build_permission_handler(
 }
 
 fn pick_permission_outcome(options: &[Value], allow: bool) -> Value {
-    let found = options.iter().find(|opt| {
-        let kind = opt
-            .get("kind")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let id = opt
-            .get("optionId")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if allow {
-            kind.contains("allow") || id == "allow" || id.contains("allow_once")
-        } else {
-            kind.contains("reject")
-                || kind.contains("deny")
-                || id == "deny"
-                || id.contains("reject")
-        }
-    });
-    if let Some(option_id) = found
-        .and_then(|o| o.get("optionId"))
-        .and_then(Value::as_str)
-    {
+    // Host approves or rejects this invocation only. Never upgrade that decision
+    // to a persistent rule based on option ordering or opaque option IDs.
+    let kind = if allow { "allow_once" } else { "reject_once" };
+    let option_id = options
+        .iter()
+        .filter(|option| option.get("kind").and_then(Value::as_str) == Some(kind))
+        .filter_map(|option| option.get("optionId").and_then(Value::as_str))
+        .find(|id| !id.is_empty());
+    if let Some(option_id) = option_id {
         json!({ "outcome": { "outcome": "selected", "optionId": option_id } })
-    } else if allow
-        && let Some(first_id) = options
-            .first()
-            .and_then(|o| o.get("optionId"))
-            .and_then(Value::as_str)
-    {
-        json!({ "outcome": { "outcome": "selected", "optionId": first_id } })
     } else {
         json!({ "outcome": { "outcome": "cancelled" } })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permission_decisions_choose_only_single_invocation_options() {
+        let options = vec![
+            json!({"kind": "allow_always", "optionId": "persist-allow"}),
+            json!({"kind": "reject_always", "optionId": "persist-reject"}),
+            json!({"kind": "allow_once", "optionId": "this-allow"}),
+            json!({"kind": "reject_once", "optionId": "this-reject"}),
+        ];
+        for (allow, id) in [(true, "this-allow"), (false, "this-reject")] {
+            assert_eq!(
+                pick_permission_outcome(&options, allow),
+                json!({"outcome": {"outcome": "selected", "optionId": id}}),
+            );
+            for untrusted in [
+                options[..2].to_vec(),
+                vec![json!({"kind": "custom", "optionId": "allow_once"})],
+                vec![json!({"kind": "allow_once"})],
+                Vec::new(),
+            ] {
+                assert_eq!(
+                    pick_permission_outcome(&untrusted, allow),
+                    json!({"outcome": {"outcome": "cancelled"}}),
+                );
+            }
+        }
     }
 }

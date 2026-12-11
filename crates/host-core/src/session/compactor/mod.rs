@@ -1,6 +1,7 @@
 //! One Session owner for manual/automatic compaction admission, cancellation, and barriers.
 pub(super) mod commit;
 pub(super) mod execute;
+mod external;
 pub(super) mod prompt;
 
 use super::*;
@@ -76,7 +77,10 @@ impl CompactionWork {
         }
     }
     pub(super) fn committing(&self) -> bool {
-        matches!(self.activity.state, CompactionState::Committing { .. })
+        matches!(
+            self.activity.state,
+            CompactionState::Committing { .. } | CompactionState::CommittingExternal { .. }
+        )
     }
 }
 
@@ -93,11 +97,11 @@ impl SessionController {
     ) -> Result<CompactReceipt, Fault> {
         self.ensure_executor()?;
         let info = self.info(caller)?;
+        let resolver = self.resources_owned()?;
         let native = if info.config.source.is_native() {
-            let resolver = self.resources_owned()?;
             Some((
                 resolver.compaction_prompts(),
-                resolver.resolve_for_compaction(info.config.clone()),
+                Arc::clone(&resolver).resolve_for_compaction(info.config.clone()),
                 RequestHistory::new(&self.lock())?,
             ))
         } else {
@@ -105,33 +109,13 @@ impl SessionController {
         };
         let (receipt, record) = self.access.accept_business(caller, || {
             let mut state = self.lock();
-            self.check_compact_admissible(&state, info.config_revision, native.is_some())?;
+            self.check_compact_admissible(&state, info.config_revision)?;
             let op_id = request.operation_id;
             let idx = manual_compactions(&state, &op_id).count();
-            let Some((prompts, preparation, snapshot)) = native else {
-                self.refresh_prompts_after_compaction_locked(&mut state);
-                let act = CompactionActivity {
-                    source: CompactionSource::Manual {
-                        operation_id: op_id.clone(),
-                    },
-                    state: CompactionState::Finished {
-                        result: CompactionOutcome::Unchanged,
-                    },
-                    cancellation_requested: false,
-                    utility_usage: Vec::new(),
-                };
-                state.compactor.finished_manual.insert(
-                    (op_id.clone(), idx),
-                    FinishedManualCompaction {
-                        outcome: CompactionOutcome::Unchanged,
-                        cancellation_requested: false,
-                    },
-                );
-                state.compactor.last = Some(act.clone());
-                self.publish(&mut state);
-                return Ok((self.compact_receipt(&state, op_id, &act), None));
-            };
-            if !snapshot.matches(&state) {
+            if native
+                .as_ref()
+                .is_some_and(|(_, _, snapshot)| !snapshot.matches(&state))
+            {
                 return Err(stale());
             }
             let binding = CompactionBinding::Manual {
@@ -139,7 +123,18 @@ impl SessionController {
                 receipt_index: idx,
                 config_revision: info.config_revision,
             };
-            let source = snapshot.snapshot();
+            let (source, previous_coverage) = native.as_ref().map_or_else(
+                || {
+                    (
+                        HistorySnapshot {
+                            revision: state.transcript.position,
+                            items: Arc::from([]),
+                        },
+                        0,
+                    )
+                },
+                |(_, _, snapshot)| (snapshot.snapshot(), snapshot.previous_coverage),
+            );
             let rec = self.admit_compaction_locked(
                 &mut state,
                 &binding,
@@ -147,19 +142,24 @@ impl SessionController {
                     operation_id: op_id.clone(),
                 },
                 source,
-                snapshot.previous_coverage,
+                previous_coverage,
                 CancellationToken::new(),
             );
             let act = &state.compactor.active.as_ref().expect("accepted").activity;
             let receipt = self.compact_receipt(&state, op_id, act);
             self.spawn_compaction_task(&mut state, binding.clone(), true, async move |owner| {
-                owner
-                    .run_manual(&binding, &info.config, snapshot, preparation, prompts)
-                    .await;
+                match native {
+                    Some((prompts, preparation, snapshot)) => {
+                        owner
+                            .run_manual(&binding, &info.config, snapshot, preparation, prompts)
+                            .await
+                    }
+                    None => owner.run_external(&binding, info.config, resolver).await,
+                }
             });
-            Ok((receipt, Some(rec)))
+            Ok((receipt, rec))
         })?;
-        diagnostic::emit(record);
+        record.emit();
         Ok(receipt)
     }
 
@@ -207,12 +207,7 @@ impl SessionController {
         }
     }
 
-    fn check_compact_admissible(
-        &self,
-        state: &SessionState,
-        rev: u64,
-        require_loaded: bool,
-    ) -> Result<(), Fault> {
+    fn check_compact_admissible(&self, state: &SessionState, rev: u64) -> Result<(), Fault> {
         Self::open(state)?;
         self.access.ensure_execution_owned()?;
         if state.lifecycle.host_draining || !state.agent_enabled.load(Ordering::SeqCst) {
@@ -230,7 +225,7 @@ impl SessionController {
                 "Session owns execution, preparation or compaction",
             ));
         }
-        if require_loaded && !state.transcript.loaded {
+        if !state.transcript.loaded {
             return Err(err(
                 FaultKind::SessionHistoryLoadFailed,
                 "load the Session history before compacting",

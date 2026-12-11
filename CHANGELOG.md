@@ -8,6 +8,9 @@ All notable changes to `minicore-host` are documented in this file.
 
 ## Unreleased
 
+- Complete ACP manual compaction through the existing Session controls, with command discovery, cancellation, confirmed external checkpoints, shared Host history/usage recording, and explicit failures for unconfirmed results. Do not turn ordinary summaries or token drops into successful compaction.
+- Reuse Host memory/persistent storage for ACP conversations, confirm external session IDs before submitting prompts, and reject missing or mismatched resume targets instead of silently starting an empty conversation.
+- Validate explicit ACP reasoning changes, include harness environment changes in process reuse, preserve one-time permission decisions and cancellation, and settle unfinished tools from all response waves.
 - Preserve unconfirmed history and write faults across Load, Unload, Close and controlled Shutdown; explicit Resume verifies the original journal before clearing a write fault, including failed cold tree selections with no retained tail.
 - Reconcile usage against confirmed history at startup and before deletion, independently of activity timestamps. Keep queries independent of index fsync, retain the actual writer's lock and data-root lease after waiter cancellation, and bound each flush barrier to one accepted snapshot.
 - **Breaking — Usage index schema v6** records natural-minute buckets for combined peak RPM/TPM. Older indexes fail explicitly and remain untouched; there is no automatic migration or overwrite.

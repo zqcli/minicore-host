@@ -125,39 +125,6 @@ pub(super) struct RpcErrorPayload {
     pub(super) message: String,
 }
 
-/// Structured JSON-RPC error returned by an ACP server, preserving the wire
-/// `code` and `message` alongside the mapped [`Fault`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AcpRpcError {
-    pub method: &'static str,
-    pub code: i64,
-    pub message: String,
-    pub fault: Fault,
-}
-
-/// Failure from an ACP request, distinguishing structured JSON-RPC errors from
-/// transport/timeout/decode faults.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AcpRequestError {
-    Rpc(Box<AcpRpcError>),
-    Fault(Fault),
-}
-
-impl AcpRequestError {
-    pub fn into_fault(self) -> Fault {
-        match self {
-            Self::Rpc(rpc) => rpc.fault,
-            Self::Fault(fault) => fault,
-        }
-    }
-}
-
-impl From<Fault> for AcpRequestError {
-    fn from(fault: Fault) -> Self {
-        Self::Fault(fault)
-    }
-}
-
 pub(super) fn map_rpc_error(method: &str, err: &RpcErrorPayload) -> Fault {
     let lower = err.message.to_ascii_lowercase();
     let kind = if err.code == -32000

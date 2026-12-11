@@ -312,6 +312,10 @@ impl SaveRange {
 pub enum HistoryEntry {
     /// Actual utility model usage without a successful context projection.
     UtilityUsage,
+    /// Confirmed external context change; Host transcript content is retained.
+    ExternalCompaction {
+        compaction: minicore_host_protocol::ExternalCompaction,
+    },
     /// Select a settled route without rewriting any earlier transcript bytes.
     TreeSelected { turn_id: Option<TurnId> },
     Input {
@@ -363,6 +367,7 @@ impl HistoryEntry {
             | Self::Partial { turn_id, .. }
             | Self::TurnFinished { turn_id, .. } => Some(turn_id),
             Self::Summary { .. }
+            | Self::ExternalCompaction { .. }
             | Self::Compaction { .. }
             | Self::TreeSelected { .. }
             | Self::UtilityUsage => None,
@@ -376,6 +381,7 @@ impl HistoryEntry {
             Self::Runtime { item, .. } => Some(item.clone()),
             Self::Summary { summary } => Some(HistoryItem::Summary(summary.clone())),
             Self::Partial { .. }
+            | Self::ExternalCompaction { .. }
             | Self::TurnFinished { .. }
             | Self::Compaction { .. }
             | Self::TreeSelected { .. }

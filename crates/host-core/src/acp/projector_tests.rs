@@ -46,6 +46,7 @@ struct RecordingSink {
     committed: std::sync::Mutex<Vec<HistoryItem>>,
     context_updates: std::sync::Mutex<Vec<(u64, Option<u64>)>>,
     titles: std::sync::Mutex<Vec<String>>,
+    cancel_on_approval: Option<tokio_util::sync::CancellationToken>,
 }
 
 impl HarnessTurnSink for RecordingSink {
@@ -74,9 +75,17 @@ impl HarnessTurnSink for RecordingSink {
         _prompt: String,
         _risk: crate::ApprovalRisk,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, Fault>> + Send + 'a>> {
+        if let Some(cancellation) = &self.cancel_on_approval {
+            cancellation.cancel();
+        }
         Box::pin(async { Ok(true) })
     }
-    fn record_external_session(&self, _reference: minicore_host_protocol::ExternalSessionRef) {}
+    fn record_external_session<'a>(
+        &'a self,
+        _reference: minicore_host_protocol::ExternalSessionRef,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Fault>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
     fn report_context_usage(&self, used_tokens: u64, window_tokens: Option<u64>) {
         self.context_updates
             .lock()
@@ -330,7 +339,7 @@ async fn projector_omits_timing_when_steered_before_first_chunk() {
 }
 
 #[tokio::test]
-async fn projector_finish_synthesizes_non_empty_error_and_cancels_unsettled_mcp_call() {
+async fn projector_finish_cancels_unsettled_mcp_call_from_an_earlier_wave() {
     let sink = Arc::new(RecordingSink::default());
     let correlator = Arc::new(McpCallCorrelator::new());
     let call_token = tokio_util::sync::CancellationToken::new();
@@ -356,6 +365,26 @@ async fn projector_finish_synthesizes_non_empty_error_and_cancels_unsettled_mcp_
         .await
         .unwrap();
     correlator.register_active_call("call_dangling".into(), call_token.clone());
+    // Another parallel tool seals the first assistant wave while this call is
+    // still running, then visible output opens a newer wave.
+    projector
+        .handle_update(&json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_done",
+            "name": "read_file",
+            "status": "completed",
+            "rawInput": {"path": "README.md"},
+            "rawOutput": "read completed"
+        }))
+        .await
+        .unwrap();
+    projector
+        .handle_update(&json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "Partial result"}
+        }))
+        .await
+        .unwrap();
     projector
         .finish(
             Some(&AcpPromptResult {
@@ -374,7 +403,7 @@ async fn projector_finish_synthesizes_non_empty_error_and_cancels_unsettled_mcp_
     let result = items
         .iter()
         .find_map(|item| match item {
-            HistoryItem::ToolResult(r) => Some(r),
+            HistoryItem::ToolResult(r) if r.call_id.as_str() == "call_dangling" => Some(r),
             _ => None,
         })
         .expect("synthesized tool result");
@@ -383,6 +412,34 @@ async fn projector_finish_synthesizes_non_empty_error_and_cancels_unsettled_mcp_
         !result.output.content().as_str().trim().is_empty(),
         "synthesized tool failure must explain why it failed"
     );
+}
+
+#[tokio::test]
+async fn permission_cancellation_wins_before_or_during_approval() {
+    use crate::acp::permissions::build_permission_handler;
+    use minicore_host_protocol::{ApprovalMode, BuiltinToolsPolicy};
+    use tokio_util::sync::CancellationToken;
+
+    for mode in [ApprovalMode::Auto, ApprovalMode::Ask] {
+        let cancellation = CancellationToken::new();
+        if mode == ApprovalMode::Auto {
+            cancellation.cancel();
+        }
+        let sink = Arc::new(RecordingSink {
+            cancel_on_approval: Some(cancellation.clone()),
+            ..RecordingSink::default()
+        });
+        let handler = build_permission_handler(mode, BuiltinToolsPolicy::Allow, sink, cancellation);
+        let result = handler(json!({
+            "toolCall": {"toolCallId": "call_approval", "name": "read_file"},
+            "options": [
+                {"optionId": "allow", "kind": "allow_once"},
+                {"optionId": "reject", "kind": "reject_once"}
+            ]
+        }))
+        .await;
+        assert_eq!(result, json!({"outcome": {"outcome": "cancelled"}}));
+    }
 }
 
 #[test]

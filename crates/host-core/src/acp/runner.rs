@@ -3,7 +3,7 @@
 use crate::acp::{
     mcp::{ActiveTurnMcpSlot, McpCallCorrelator},
     permissions::build_permission_handler,
-    profile::{resolve_agy_launch, sync_minicore_bridge_plugin},
+    profile::prepare_agy_launch,
     projector::AcpTurnProjector,
     protocol::{AcpClient, AcpConfigOption, AcpPromptResult},
     session_pool::{
@@ -71,18 +71,7 @@ impl AgyHarnessRunner {
     }
 
     async fn run_turn_inner(&self, mut request: HarnessTurnRequest) -> Result<(), Fault> {
-        let launch = resolve_agy_launch(self.config.harness.as_ref())?;
-        if launch.uses_bridge_plugin {
-            let gemini_dir = launch.gemini_dir.clone();
-            tokio::task::spawn_blocking(move || sync_minicore_bridge_plugin(&gemini_dir))
-                .await
-                .map_err(|err| {
-                    Fault::new(
-                        FaultKind::SessionInternalUnexpected,
-                        format!("bridge plugin task panicked: {err}"),
-                    )
-                })??;
-        }
+        let launch = prepare_agy_launch(self.config.harness.as_ref()).await?;
 
         let slot = self.manager.session_slot(&request.session_id);
         let mut live_guard = slot.lock().await;
@@ -123,14 +112,17 @@ impl AgyHarnessRunner {
                     self.config.mcp_specs_builder.as_ref(),
                 )
                 .await?;
-            request.sink.record_external_session(ExternalSessionRef {
-                harness: AgentSource::Agy,
-                session_id: opened.acp_session_id.clone(),
-            });
             *live_guard = Some(opened);
         }
 
         let live = live_guard.as_mut().expect("live AGY session initialized");
+        request
+            .sink
+            .record_external_session(ExternalSessionRef {
+                harness: AgentSource::Agy,
+                session_id: live.acp_session_id.clone(),
+            })
+            .await?;
         let active_specs = if live.supports_system_prompt_append {
             mcp_tool_specs
         } else {
@@ -185,6 +177,7 @@ impl AgyHarnessRunner {
             self.config.approval,
             launch.builtin_tools,
             Arc::clone(&request.sink),
+            request.cancellation.clone(),
         );
         live.client
             .attach_session(live.acp_session_id.clone(), update_tx, perm_handler);

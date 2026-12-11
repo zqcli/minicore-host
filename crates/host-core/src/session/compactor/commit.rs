@@ -195,7 +195,7 @@ impl SessionController {
         .await;
     }
 
-    async fn append_compaction_entry(
+    pub(super) async fn append_compaction_entry(
         self: &Arc<Self>,
         binding: &CompactionBinding,
         entry: HistoryRecord,
@@ -314,7 +314,9 @@ impl SessionController {
         if work.committing()
             && !matches!(
                 result,
-                CompactionOutcome::Compacted { .. } | CompactionOutcome::Failed { .. }
+                CompactionOutcome::Compacted { .. }
+                    | CompactionOutcome::ExternalCompacted { .. }
+                    | CompactionOutcome::Failed { .. }
             )
         {
             return Vec::new();
@@ -367,9 +369,14 @@ impl SessionController {
                 },
             );
         }
-        if matches!(result, CompactionOutcome::Compacted { .. })
-            || (matches!(binding, CompactionBinding::Manual { .. })
-                && matches!(result, CompactionOutcome::Unchanged))
+        if matches!(
+            work.activity.state,
+            CompactionState::CommittingExternal { .. }
+        ) || matches!(
+            result,
+            CompactionOutcome::Compacted { .. } | CompactionOutcome::ExternalCompacted { .. }
+        ) || (matches!(binding, CompactionBinding::Manual { .. })
+            && matches!(result, CompactionOutcome::Unchanged))
         {
             self.refresh_prompts_after_compaction_locked(state);
         }

@@ -1,6 +1,8 @@
 //! External Agent Client Protocol (ACP) harness runner, minimal Loopback
 //! Streamable HTTP MCP server, and account quota inspection for `minicore-host`.
 
+mod compaction;
+mod control;
 mod mcp;
 mod permissions;
 mod profile;

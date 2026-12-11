@@ -1,0 +1,63 @@
+use super::*;
+use crate::acp::{compaction, protocol::AcpClient};
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+
+#[tokio::test(start_paused = true)]
+async fn command_catalog_wait_handles_notifications_timeout_cancellation_and_close() {
+    // An idle boundary double supplies real child pipes; frames below exercise
+    // the same dispatcher as stdout without process scheduling races.
+    let client = AcpClient::spawn(
+        if cfg!(windows) { "python" } else { "python3" },
+        &["-c".into(), "import sys; sys.stdin.read()".into()],
+        &std::env::current_dir().unwrap(),
+        &std::env::vars().collect(),
+    )
+    .unwrap();
+    let timeout = Duration::from_secs(5);
+    let wait = client.wait_for_command("late", "compact", timeout);
+    tokio::pin!(wait);
+    assert!(futures_util::poll!(&mut wait).is_pending());
+    dispatch_frame(
+        &client.inner,
+        json!({
+            "method": "session/update",
+            "params": {
+                "sessionId": "late",
+                "update": {
+                    "sessionUpdate": "available_commands_update",
+                    "availableCommands": [{"name": "compact"}]
+                }
+            }
+        }),
+    );
+    assert!(wait.await.unwrap());
+    assert!(
+        !client
+            .wait_for_command("late", "missing", timeout)
+            .await
+            .unwrap()
+    );
+
+    let cancellation = CancellationToken::new();
+    let cancelled = compaction::compact(&client, "cancel", &cancellation, timeout);
+    tokio::pin!(cancelled);
+    assert!(futures_util::poll!(&mut cancelled).is_pending());
+    cancellation.cancel();
+    assert!(matches!(
+        cancelled.await.outcome,
+        Ok(compaction::AcpCompactOutcome::Cancelled)
+    ));
+
+    let expired = client.wait_for_command("timeout", "compact", timeout);
+    tokio::pin!(expired);
+    assert!(futures_util::poll!(&mut expired).is_pending());
+    tokio::time::advance(timeout).await;
+    assert!(expired.await.unwrap_err().message().contains("timed out"));
+
+    let closed = client.wait_for_command("closed", "compact", timeout);
+    tokio::pin!(closed);
+    assert!(futures_util::poll!(&mut closed).is_pending());
+    client.shutdown().await;
+    assert!(closed.await.unwrap_err().message().contains("closed"));
+}

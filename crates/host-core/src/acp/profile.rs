@@ -100,6 +100,24 @@ pub fn resolve_agy_launch(harness: Option<&HarnessConfig>) -> Result<AgyLaunchSp
     resolve_agy_launch_with_home(harness, &user_home)
 }
 
+pub(super) async fn prepare_agy_launch(
+    harness: Option<&HarnessConfig>,
+) -> Result<AgyLaunchSpec, Fault> {
+    let launch = resolve_agy_launch(harness)?;
+    if launch.uses_bridge_plugin {
+        let gemini_dir = launch.gemini_dir.clone();
+        tokio::task::spawn_blocking(move || sync_minicore_bridge_plugin(&gemini_dir))
+            .await
+            .map_err(|error| {
+                Fault::new(
+                    FaultKind::SessionInternalUnexpected,
+                    format!("bridge plugin task panicked: {error}"),
+                )
+            })??;
+    }
+    Ok(launch)
+}
+
 pub fn resolve_agy_launch_with_home(
     harness: Option<&HarnessConfig>,
     user_home: &Path,

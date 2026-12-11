@@ -222,6 +222,12 @@ impl ProductionResources {
 }
 
 impl ResourceResolver for ProductionResources {
+    fn compact_external_session(
+        self: Arc<Self>,
+        request: crate::HarnessCompactionRequest,
+    ) -> crate::HarnessCompactionFuture {
+        Box::pin(async move { self.prepare_harness_compaction(request).await })
+    }
     fn resolve_for_harness<'a>(
         &'a self,
         config: &'a SessionConfig,

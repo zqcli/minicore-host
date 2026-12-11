@@ -250,6 +250,9 @@ pub enum HistoryItemData {
     Summary {
         text: String,
     },
+    ExternalCompaction {
+        compaction: ExternalCompaction,
+    },
     Compaction {
         text: String,
         source_position: u64,

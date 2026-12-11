@@ -56,7 +56,9 @@ fn build_data(src: &SessionIdentity, b: &CompactionBinding, a: &CompactionActivi
             CompactionState::Preparing {} => "preparing",
             CompactionState::Summarizing {} => "summarizing",
             CompactionState::Merging {} => "merging",
-            CompactionState::Committing { .. } => "committing",
+            CompactionState::Committing { .. } | CompactionState::CommittingExternal { .. } => {
+                "committing"
+            }
             CompactionState::Finished { .. } => "finished",
         },
     );
@@ -67,6 +69,7 @@ fn build_data(src: &SessionIdentity, b: &CompactionBinding, a: &CompactionActivi
                 "outcome",
                 match result {
                     CompactionOutcome::Compacted { .. } => "compacted",
+                    CompactionOutcome::ExternalCompacted { .. } => "external_compacted",
                     CompactionOutcome::Unchanged => "unchanged",
                     CompactionOutcome::Cancelled => "cancelled",
                     CompactionOutcome::Failed { .. } => "failed",
@@ -74,6 +77,12 @@ fn build_data(src: &SessionIdentity, b: &CompactionBinding, a: &CompactionActivi
             );
             match result {
                 CompactionOutcome::Compacted { change } => Some(change),
+                CompactionOutcome::ExternalCompacted { compaction } => {
+                    if let Some(tokens) = compaction.context_tokens {
+                        d = set!(d; before_tokens: tokens.before_tokens, after_tokens: tokens.after_tokens);
+                    }
+                    None
+                }
                 CompactionOutcome::Failed { fault } => {
                     d = attach_fault_metadata(d, fault);
                     None

@@ -17,6 +17,13 @@ use std::{
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
+#[path = "resources_agy_acp/compaction.rs"]
+mod compaction;
+#[path = "resources_agy_acp/config.rs"]
+mod config;
+#[path = "resources_agy_acp/storage.rs"]
+mod storage;
+
 const MOCK_AGY_SCRIPT: &str = r#"#!/usr/bin/env python3
 import json
 import os
@@ -124,10 +131,11 @@ state = {
     "steer_msg_id": None,
     "active_msg_id": None,
     "turn_active": False,
+    "compact_cancel": threading.Event(),
 }
 
 def config_options():
-    return [
+    options = [
         {
             "id": "model",
             "category": "model",
@@ -148,6 +156,7 @@ def config_options():
             ],
         },
     ]
+    return options[:1] if os.environ.get("MOCK_AGY_NO_EFFORT") == "1" else options
 
 def discover_mcp():
     url = state["mcp_url"]
@@ -185,10 +194,37 @@ def discover_mcp():
         "agent_schema": next((t.get("inputSchema") for t in tools if t.get("name") == "agent"), None),
     })
 
+def compact_update(sid, update):
+    send_msg({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": update}})
+
+def handle_compact(msg_id, sid):
+    mode = os.environ.get("MOCK_AGY_COMPACT", "completed")
+    stop_reason = "end_turn"
+    if mode == "unconfirmed":
+        compact_update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "I summarized the conversation."}})
+    else:
+        compact_update(sid, {"sessionUpdate": "compaction_update", "compactionId": "cmp-1", "status": "in_progress"})
+        if mode in ("cancel", "timeout"):
+            log_event({"event": "compact_waiting"})
+            if not state["compact_cancel"].wait(timeout=30):
+                return
+            stop_reason = "cancelled"
+            compact_update(sid, {"sessionUpdate": "compaction_update", "compactionId": "cmp-1", "status": "cancelled"})
+        elif mode == "failed":
+            compact_update(sid, {"sessionUpdate": "compaction_update", "compactionId": "cmp-1", "status": "failed", "error": "backend compact failed"})
+        else:
+            compact_update(sid, {"sessionUpdate": "compaction_update", "compactionId": "cmp-1", "status": "completed", "summary": [{"type": "text", "text": "Saved ACP working context."}]})
+    compact_update(sid, {"sessionUpdate": "usage_update", "used": 800, "size": 1000000})
+    send_msg({"jsonrpc": "2.0", "id": msg_id, "result": {"stopReason": stop_reason, "usage": {"inputTokens": 100, "outputTokens": 20, "totalTokens": 120}}})
+
 def handle_prompt(msg_id, params):
     sid = params.get("sessionId", state["session_id"])
     prompt_parts = params.get("prompt", [])
     text = "\n".join(p.get("text", "") for p in prompt_parts if isinstance(p, dict))
+
+    if text == "/compact":
+        handle_compact(msg_id, sid)
+        return
 
     # If a turn is already active, mirror real `agy acp >= 1.5` steering handoff:
     # immediately resolve the superseded prompt with `end_turn` (no usage) and
@@ -491,7 +527,7 @@ while True:
     params = msg.get("params") or {}
 
     if method == "initialize":
-        log_event({"event": "initialize", "argv": sys.argv[1:]})
+        log_event({"event": "initialize", "argv": sys.argv[1:], "clientCapabilities": params.get("clientCapabilities")})
         send_msg({
             "jsonrpc": "2.0",
             "id": msg_id,
@@ -511,14 +547,27 @@ while True:
             "cwd": params.get("cwd"),
             "systemPromptAppend": (((params.get("_meta") or {}).get("antigravity") or {}).get("systemPrompt") or {}).get("append"),
         })
+        resume_fault = ""
+        failure_file = os.environ.get("MOCK_AGY_RESUME_FAULT_FILE", "")
+        if method == "session/resume" and os.path.exists(failure_file):
+            with open(failure_file, encoding="utf-8") as fh:
+                resume_fault = fh.read()
+        if resume_fault == "missing":
+            send_msg({"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32002, "message": "Resource not found"}})
+            continue
         if method == "session/resume" and params.get("sessionId"):
-            state["session_id"] = params["sessionId"]
+            state["session_id"] = "acp-unrelated-session" if resume_fault == "wrong_id" else params["sessionId"]
         servers = params.get("mcpServers") or []
         if servers:
             srv = servers[0]
             state["mcp_url"] = srv.get("url")
             state["mcp_headers"] = {h["name"]: h["value"] for h in (srv.get("headers") or [])}
             threading.Thread(target=discover_mcp, daemon=True).start()
+        commands = [] if os.environ.get("MOCK_AGY_COMPACT") == "unsupported" else [{"name": "compact", "description": "Compact context"}]
+        late_commands = os.environ.get("MOCK_AGY_COMPACT") == "late_commands"
+        if not late_commands:
+            compact_update(state["session_id"], {"sessionUpdate": "available_commands_update", "availableCommands": commands})
+        compact_update(state["session_id"], {"sessionUpdate": "usage_update", "used": 12000, "size": 1000000})
         send_msg({
             "jsonrpc": "2.0",
             "id": msg_id,
@@ -527,12 +576,16 @@ while True:
                 "configOptions": config_options(),
             },
         })
+        if late_commands:
+            log_event({"event": "commands_after_response", "method": method})
+            compact_update(state["session_id"], {"sessionUpdate": "available_commands_update", "availableCommands": commands})
     elif method == "session/set_config_option":
         cid = params.get("configId")
         val = params.get("value")
+        log_event({"event": method, "configId": cid, "value": val})
         if cid == "model":
             state["model"] = val
-        elif cid == "thought_level":
+        elif cid == "thought_level" and os.environ.get("MOCK_AGY_IGNORE_EFFORT") != "1":
             state["thought_level"] = val
         send_msg({
             "jsonrpc": "2.0",
@@ -540,12 +593,15 @@ while True:
             "result": {"configOptions": config_options()},
         })
     elif method == "session/prompt":
+        text = "\n".join(part.get("text", "") for part in params.get("prompt", []) if isinstance(part, dict))
+        log_event({"event": method, "text": text, "sessionId": params.get("sessionId")})
         threading.Thread(target=handle_prompt, args=(msg_id, params), daemon=True).start()
     elif method == "session/close":
         send_msg({"jsonrpc": "2.0", "id": msg_id, "result": {}})
         break
     elif method == "session/cancel":
-        pass
+        log_event({"event": method})
+        state["compact_cancel"].set()
     elif msg_id is not None:
         send_msg({"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32601, "message": "method not found"}})
 "#;
@@ -1217,10 +1273,12 @@ async fn agy_acp_end_to_end_streaming_mcp_tools_usage_prompt_isolation_and_quota
             },
         )
         .unwrap();
+    assert!(!compact_receipt.result.state.finished());
+    let activity = compaction::finished(&host, &caller, &target).await;
     assert!(matches!(
-        compact_receipt.result.state,
+        activity.state,
         CompactionState::Finished {
-            result: CompactionOutcome::Unchanged
+            result: CompactionOutcome::ExternalCompacted { .. }
         }
     ));
     let msg5 = MessageInput {

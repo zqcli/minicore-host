@@ -5,7 +5,8 @@ use super::*;
 use crate::storage::testing::read_history_bytes;
 use crate::storage::{AgentData, AgentRecord, DataRoot, HostRecord, SessionData};
 use crate::{
-    BoundHarnessResources, HarnessResourceFuture, HarnessRunner, HarnessTurnRequest,
+    BoundHarnessResources, HarnessCompactionFuture, HarnessCompactionRequest,
+    HarnessCompactionResult, HarnessResourceFuture, HarnessRunner, HarnessTurnRequest,
     PreparedTurnBinding,
     backend::{JournalHistory, TestAppendFault},
 };
@@ -27,6 +28,8 @@ struct ScriptedModel {
     ordinary: AtomicUsize,
     utility: AtomicUsize,
     external_turns: AtomicUsize,
+    compact_entered: Semaphore,
+    compact_release: Semaphore,
 }
 impl Model for ScriptedModel {
     fn descriptor(&self) -> &ModelDescriptor {
@@ -87,7 +90,8 @@ impl HarnessRunner for ScriptedModel {
             sink.record_external_session(ExternalSessionRef {
                 harness: AgentSource::Agy,
                 session_id: "fixture-external-session".into(),
-            });
+            })
+            .await?;
             sink.begin_model_step(0);
             match self.external_turns.fetch_add(1, Ordering::SeqCst) {
                 0 => {}
@@ -138,6 +142,34 @@ impl ResourceResolver for Resources {
                 runner: self.0.clone(),
                 options: ExecutionOptions::default(),
             }))
+        })
+    }
+    fn compact_external_session(
+        self: Arc<Self>,
+        request: HarnessCompactionRequest,
+    ) -> HarnessCompactionFuture {
+        Box::pin(async move {
+            self.0.compact_entered.add_permits(1);
+            self.0.compact_release.acquire().await.unwrap().forget();
+            // This boundary double reports an already committed checkpoint,
+            // including when the caller requested cancellation meanwhile.
+            Ok(HarnessCompactionResult {
+                outcome: CompactionOutcome::ExternalCompacted {
+                    compaction: ExternalCompaction {
+                        compaction_id: "confirmed-fixture-checkpoint".into(),
+                        summary: Some("Confirmed external summary".into()),
+                        context_tokens: None,
+                    },
+                },
+                context: Some(ExternalContextSnapshot {
+                    model: request.config.model,
+                    external_session_id: request.external_session.session_id,
+                    used_tokens: 200,
+                    window_tokens: Some(4096),
+                }),
+                usage: None,
+                usage_source: None,
+            })
         })
     }
 }
@@ -273,6 +305,8 @@ fn fixture_for(source: AgentSource) -> Fixture {
         ordinary: AtomicUsize::new(0),
         utility: AtomicUsize::new(0),
         external_turns: AtomicUsize::new(0),
+        compact_entered: Semaphore::new(0),
+        compact_release: Semaphore::new(0),
     });
     let backend = Arc::new(GatedJournal {
         inner: Arc::new(JournalHistory::new(store.clone())),
@@ -589,6 +623,153 @@ fn compacted_native_suffix_is_not_current_occupancy_until_a_new_request() {
     let occupancy = context_occupancy(&state, None, "test/model", Some(&history));
     assert_eq!(occupancy.source, ContextOccupancySource::LastRequest);
     assert_eq!(occupancy.used_tokens, Some(250));
+}
+
+#[tokio::test]
+async fn external_compaction_preserves_facts_after_model_update_or_late_cancel() {
+    for update_model in [true, false] {
+        let fixture = fixture_for(AgentSource::Agy);
+        let caller = fixture.connection.caller();
+        let session = &fixture.session;
+        send(&fixture);
+        session.wait_quiescent_owned().await;
+        let before = read(&fixture).await;
+        let history_path = fixture.store.canonical_path().join("history.jsonl");
+        let original = read_history_bytes(&history_path).unwrap();
+        let operation_id = OperationId::new().unwrap();
+        session
+            .compact(
+                &caller,
+                CompactRequest {
+                    target: session.session_ref(),
+                    operation_id: operation_id.clone(),
+                },
+            )
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            fixture.model.compact_entered.acquire(),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+        if update_model {
+            session
+                .update_control(
+                    &caller,
+                    SessionUpdateRequest {
+                        target: session.session_ref(),
+                        operation_id: OperationId::new().unwrap(),
+                        expected_config_revision: before.data.config_revision,
+                        changes: SessionUpdateChanges {
+                            config: SessionConfigPatch {
+                                model: Some("test/other-model".parse().unwrap()),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                    },
+                )
+                .await
+                .unwrap();
+        } else {
+            let receipt = session
+                .compact_cancel(
+                    &caller,
+                    CompactCancelRequest {
+                        target: session.session_ref(),
+                        operation_id: OperationId::new().unwrap(),
+                        target_operation_id: operation_id,
+                    },
+                )
+                .unwrap();
+            assert!(receipt.result.cancel_claimed);
+        }
+        fixture.model.compact_release.add_permits(1);
+        let after =
+            until(&fixture, |context| {
+                context.data.compaction.as_ref().is_some_and(|activity| {
+                    matches!(activity.state, CompactionState::Finished { .. })
+                })
+            })
+            .await;
+        let activity = after.data.compaction.unwrap();
+        assert!(matches!(
+            activity.state,
+            CompactionState::Finished {
+                result: CompactionOutcome::ExternalCompacted { .. }
+            }
+        ));
+        assert_eq!(activity.cancellation_requested, !update_model);
+        assert_eq!(
+            after.data.occupancy.unwrap().used_tokens,
+            (!update_model).then_some(200)
+        );
+        session.wait_quiescent_owned().await;
+        let stored = fixture.store.load().unwrap();
+        assert_eq!(stored.data.external_context.is_none(), update_model);
+        if update_model {
+            assert_eq!(
+                stored.data.effective_config.model.as_str(),
+                "test/other-model"
+            );
+        }
+        let saved = read_history_bytes(history_path).unwrap();
+        assert!(saved.starts_with(&original));
+        let marker: HistoryRecord = serde_json::from_slice(&saved[original.len()..]).unwrap();
+        assert!(matches!(
+            marker.entry,
+            HistoryEntry::ExternalCompaction { .. }
+        ));
+    }
+}
+
+#[tokio::test]
+async fn external_session_reference_save_failure_preserves_id_for_explicit_retry() {
+    let fixture = fixture_for(AgentSource::Agy);
+    let reference = ExternalSessionRef {
+        harness: AgentSource::Agy,
+        session_id: "created-upstream-before-first-prompt".into(),
+    };
+    fixture.session.lock().external.session = Some(reference.clone());
+    let path = fixture.store.canonical_path().join("session.json");
+    let backup = fixture._directory.path().join("original-session.json");
+    std::fs::rename(&path, &backup).unwrap();
+    std::fs::create_dir(&path).unwrap();
+
+    let fault = fixture
+        .session
+        .save_external_session_reference()
+        .await
+        .unwrap_err();
+    assert_eq!(fault.kind(), Some(FaultKind::SessionHistoryWriteFailed));
+    {
+        let state = fixture.session.lock();
+        assert_eq!(state.external.session.as_ref(), Some(&reference));
+        assert!(
+            state
+                .metadata
+                .record_base
+                .as_ref()
+                .unwrap()
+                .data
+                .external_session
+                .is_none()
+        );
+    }
+
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(&backup, &path).unwrap();
+    fixture
+        .session
+        .save_external_session_reference()
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture.store.load().unwrap().data.external_session,
+        Some(reference)
+    );
 }
 
 #[tokio::test]

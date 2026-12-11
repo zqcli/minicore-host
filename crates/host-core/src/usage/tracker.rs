@@ -214,7 +214,9 @@ impl SessionUsageEntry {
                         self.messages.err += 1;
                     }
                 }
-                HistoryEntry::Compaction { .. } | HistoryEntry::UtilityUsage => {
+                HistoryEntry::Compaction { .. }
+                | HistoryEntry::ExternalCompaction { .. }
+                | HistoryEntry::UtilityUsage => {
                     let m = rec_model(r);
                     for u in r.utility_usage.iter().filter_map(|s| s.usage) {
                         self.record_model_call(ts, m.clone(), src, UsageKind::Compaction, u, None);

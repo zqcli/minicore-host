@@ -4,8 +4,8 @@ mod transport;
 mod types;
 
 pub use types::{
-    AcpConfigOption, AcpInitializeResult, AcpPromptResult, AcpRequestError, AcpRpcError,
-    AcpSessionOpened, AcpUsage, PermissionHandler,
+    AcpConfigOption, AcpInitializeResult, AcpPromptResult, AcpSessionOpened, AcpUsage,
+    PermissionHandler,
 };
 
 use minicore_host_protocol::{Fault, FaultKind};
@@ -22,7 +22,7 @@ use std::{
 };
 use tokio::{
     process::Command,
-    sync::{Mutex as AsyncMutex, mpsc, oneshot},
+    sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot},
 };
 use transport::{ClientInner, SessionListener, fail_all_pending, spawn_io_loops, write_json_line};
 use types::{RpcErrorPayload, map_rpc_error};
@@ -36,10 +36,7 @@ pub struct PendingRequest {
 }
 
 impl PendingRequest {
-    pub async fn wait_structured(
-        self,
-        timeout: Option<Duration>,
-    ) -> Result<Value, AcpRequestError> {
+    pub async fn wait(self, timeout: Option<Duration>) -> Result<Value, Fault> {
         let response = match timeout {
             Some(dur) => match tokio::time::timeout(dur, self.rx).await {
                 Ok(res) => res,
@@ -50,14 +47,14 @@ impl PendingRequest {
                         .lock()
                         .expect("pending mutex poisoned")
                         .remove(&self.id);
-                    return Err(AcpRequestError::Fault(Fault::new(
+                    return Err(Fault::new(
                         FaultKind::TurnModelRequestFailed,
                         format!(
                             "ACP request `{}` timed out after {}s",
                             self.method,
                             dur.as_secs()
                         ),
-                    )));
+                    ));
                 }
             },
             None => self.rx.await,
@@ -65,22 +62,9 @@ impl PendingRequest {
 
         match response {
             Ok(Ok(value)) => Ok(value),
-            Ok(Err(rpc_err)) => Err(AcpRequestError::Rpc(Box::new(AcpRpcError {
-                method: self.method,
-                fault: map_rpc_error(self.method, &rpc_err),
-                code: rpc_err.code,
-                message: rpc_err.message,
-            }))),
-            Err(_) => Err(AcpRequestError::Fault(
-                self.client.closed_fault(self.method),
-            )),
+            Ok(Err(rpc_err)) => Err(map_rpc_error(self.method, &rpc_err)),
+            Err(_) => Err(self.client.closed_fault(self.method)),
         }
-    }
-
-    pub async fn wait(self, timeout: Option<Duration>) -> Result<Value, Fault> {
-        self.wait_structured(timeout)
-            .await
-            .map_err(AcpRequestError::into_fault)
     }
 }
 
@@ -92,12 +76,23 @@ pub struct PendingPrompt {
 impl PendingPrompt {
     pub async fn wait(self, timeout: Option<Duration>) -> Result<AcpPromptResult, Fault> {
         let raw = self.inner.wait(timeout).await?;
-        serde_json::from_value(raw).map_err(|err| {
+        let result: AcpPromptResult = serde_json::from_value(raw).map_err(|err| {
             Fault::new(
                 FaultKind::TurnModelUpstreamUnclassified,
                 format!("invalid ACP session/prompt response: {err}"),
             )
-        })
+        })?;
+        if result
+            .stop_reason
+            .as_deref()
+            .is_none_or(|reason| reason.trim().is_empty())
+        {
+            return Err(Fault::new(
+                FaultKind::TurnModelUpstreamUnclassified,
+                "ACP session/prompt response omitted its stopReason",
+            ));
+        }
+        Ok(result)
     }
 }
 
@@ -151,6 +146,8 @@ impl AcpClient {
             pending: Mutex::new(HashMap::new()),
             listeners: Mutex::new(HashMap::new()),
             buffered_usage_updates: Mutex::new(HashMap::new()),
+            session_commands: Mutex::new(HashMap::new()),
+            session_commands_changed: Notify::new(),
             stderr_tail: Mutex::new(String::new()),
             closed: AtomicBool::new(false),
             auth_prompt_seen: AtomicBool::new(false),
@@ -162,6 +159,47 @@ impl AcpClient {
 
     pub fn is_alive(&self) -> bool {
         !self.inner.closed.load(Ordering::SeqCst)
+    }
+
+    /// Latest advertised commands, including announcements before a turn listener
+    /// was attached. `None` means the server has not supplied a command catalog.
+    pub fn supports_command(&self, session_id: &str, command: &str) -> Option<bool> {
+        self.inner
+            .session_commands
+            .lock()
+            .expect("session commands mutex poisoned")
+            .get(session_id)
+            .map(|commands| commands.iter().any(|name| name == command))
+    }
+
+    /// A command catalog may follow the session-open response. Wait for the
+    /// first catalog instead of treating an unannounced capability as absent.
+    pub async fn wait_for_command(
+        &self,
+        session_id: &str,
+        command: &str,
+        timeout: Duration,
+    ) -> Result<bool, Fault> {
+        let wait = async {
+            loop {
+                let changed = self.inner.session_commands_changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                if !self.is_alive() || self.inner.auth_prompt_seen.load(Ordering::SeqCst) {
+                    return Err(self.closed_fault("available_commands_update"));
+                }
+                if let Some(supported) = self.supports_command(session_id, command) {
+                    return Ok(supported);
+                }
+                changed.await;
+            }
+        };
+        tokio::time::timeout(timeout, wait).await.map_err(|_| {
+            Fault::new(
+                FaultKind::TurnModelRequestFailed,
+                "ACP timed out waiting for the session command catalog",
+            )
+        })?
     }
 
     pub fn attach_session(
@@ -225,6 +263,7 @@ impl AcpClient {
                             "writeTextFile": false,
                         },
                         "terminal": false,
+                        "session": { "compaction": {} },
                     }
                 }),
                 Some(timeout),
@@ -256,17 +295,15 @@ impl AcpClient {
         &self,
         params: Value,
         timeout: Duration,
-    ) -> Result<AcpSessionOpened, AcpRequestError> {
+    ) -> Result<AcpSessionOpened, Fault> {
         let value = self
-            .start_request("session/resume", params)
-            .await?
-            .wait_structured(Some(timeout))
+            .request("session/resume", params, Some(timeout))
             .await?;
         serde_json::from_value(value).map_err(|err| {
-            AcpRequestError::Fault(Fault::new(
+            Fault::new(
                 FaultKind::TurnModelUpstreamUnclassified,
                 format!("invalid ACP session/resume response: {err}"),
-            ))
+            )
         })
     }
 
@@ -332,6 +369,11 @@ impl AcpClient {
             .buffered_usage_updates
             .lock()
             .expect("buffered usage updates mutex poisoned")
+            .remove(session_id);
+        self.inner
+            .session_commands
+            .lock()
+            .expect("session commands mutex poisoned")
             .remove(session_id);
         if !self.is_alive() {
             return;

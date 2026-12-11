@@ -23,6 +23,25 @@ pub type QuotaQueryFuture<'a> =
 pub type PromptRefreshFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Option<Arc<dyn PromptProvider>>, Fault>> + Send + 'a>>;
 
+/// Manual backend utility work, without a Turn or tool execution capability.
+pub struct HarnessCompactionRequest {
+    pub session_id: SessionId,
+    pub config: SessionConfig,
+    pub external_session: ExternalSessionRef,
+    pub context: Option<ExternalContextSnapshot>,
+    pub cancellation: CancellationToken,
+}
+
+pub struct HarnessCompactionResult {
+    pub outcome: CompactionOutcome,
+    pub context: Option<ExternalContextSnapshot>,
+    pub usage: Option<minicore_host_runtime::model::Usage>,
+    pub usage_source: Option<ModelUsageSource>,
+}
+
+pub type HarnessCompactionFuture =
+    Pin<Box<dyn Future<Output = Result<HarnessCompactionResult, Fault>> + Send>>;
+
 /// Real-time execution callbacks exposed by `SessionController` to an active
 /// external harness Turn.
 pub trait HarnessTurnSink: Send + Sync + 'static {
@@ -54,9 +73,12 @@ pub trait HarnessTurnSink: Send + Sync + 'static {
         prompt: String,
         risk: ApprovalRisk,
     ) -> Pin<Box<dyn Future<Output = Result<bool, Fault>> + Send + 'a>>;
-    /// Persists the external harness's conversation/session ID on `session.json`
-    /// for subsequent resume across restarts.
-    fn record_external_session(&self, reference: ExternalSessionRef);
+    /// Records the external conversation ID and confirms its Host metadata save
+    /// before submitting a prompt. Memory Sessions only retain the ID in RAM.
+    fn record_external_session<'a>(
+        &'a self,
+        reference: ExternalSessionRef,
+    ) -> Pin<Box<dyn Future<Output = Result<(), Fault>> + Send + 'a>>;
     /// Whether mid-Turn steering inputs are currently ready to be claimed.
     fn has_pending_steering(&self) -> bool {
         false
@@ -74,6 +96,8 @@ pub trait HarnessTurnSink: Send + Sync + 'static {
     /// Records an auto-generated Session title reported by an external harness
     /// (such as ACP `session_info_update`) when the Session has no title yet.
     fn report_external_title(&self, _title: String) {}
+    /// A confirmed backend compaction boundary; occupancy changes alone are not proof.
+    fn report_external_compaction(&self) {}
 }
 
 /// Inputs bound to one public Turn executed by an external agent harness.
@@ -130,6 +154,18 @@ pub trait ResourceResolver: Send + Sync + 'static {
         _binding: PreparedTurnBinding,
     ) -> HarnessResourceFuture<'a> {
         Box::pin(async { Ok(None) })
+    }
+    /// Compacts an existing external conversation using its original backend.
+    fn compact_external_session(
+        self: Arc<Self>,
+        _request: HarnessCompactionRequest,
+    ) -> HarnessCompactionFuture {
+        Box::pin(async {
+            Err(Fault::new(
+                FaultKind::SessionCompactionFailed,
+                "external compaction is not supported by this resource resolver",
+            ))
+        })
     }
     /// Release any live external harness session associated with `session_id`.
     fn close_external_session(&self, _session_id: &SessionId) {}
