@@ -18,6 +18,7 @@ pub(in crate::session) struct ActiveChildHook {
     pub(in crate::session) spec: ChildDelegationSpec,
     pub(in crate::session) on_settled: ChildSettleHook,
     pub(in crate::session) last_outcome: Option<TurnOutcome>,
+    pub(in crate::session) terminal_turn_id: Option<TurnId>,
     pub(in crate::session) last_response_text: Option<String>,
     pub(in crate::session) last_partial_text: Option<String>,
     pub(in crate::session) last_fault: Option<Fault>,
@@ -65,6 +66,7 @@ impl TeamSlot {
             name: Some(spec.member.clone()),
             task_message_id: spec.task_message_id.clone(),
             outcome,
+            terminal_turn_id: None,
         }))
     }
 
@@ -76,6 +78,7 @@ impl TeamSlot {
         if let Some(h) = &mut self.active_child {
             let (resp, part) = extract_turn_texts(records, &result.info.id);
             h.last_outcome = result.info.outcome;
+            h.terminal_turn_id = Some(result.info.id.clone());
             h.last_fault = result.info.fault.clone();
             if resp.is_some() {
                 h.last_response_text = resp;
@@ -201,6 +204,7 @@ impl SessionController {
             spec: spec.clone(),
             on_settled,
             last_outcome: None,
+            terminal_turn_id: None,
             last_response_text: None,
             last_partial_text: None,
             last_fault: None,
@@ -259,13 +263,18 @@ impl SessionController {
         &self,
         origin: &ToolCallRef,
         outcome: Option<TurnOutcome>,
+        terminal_turn_id: Option<TurnId>,
     ) {
         self.mutate_tool_delegations(origin, |delegations| {
             delegations
                 .iter_mut()
-                .filter(|d| d.origin == *origin && d.outcome != outcome)
+                .filter(|d| {
+                    d.origin == *origin
+                        && (d.outcome != outcome || d.terminal_turn_id != terminal_turn_id)
+                })
                 .fold(false, |_, d| {
                     d.outcome = outcome;
+                    d.terminal_turn_id.clone_from(&terminal_turn_id);
                     true
                 })
         });
@@ -402,6 +411,7 @@ impl SessionController {
                 let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
                     (h.on_settled)(ChildSettlement {
                         outcome: h.last_outcome,
+                        terminal_turn_id: h.terminal_turn_id,
                         response_text: h.last_response_text,
                         partial_text: h.last_partial_text,
                         fault: h.last_fault,

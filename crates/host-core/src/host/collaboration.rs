@@ -59,6 +59,7 @@ impl Host {
                 name: Some(spec.member.clone()),
                 task_message_id: spec.task_message_id.clone(),
                 outcome: None,
+                terminal_turn_id: None,
             };
             if parent.is_paused_for_delegation() {
                 child.set_parent_paused(true);
@@ -98,11 +99,12 @@ impl Host {
         &self,
         spec: &ChildDelegationSpec,
         outcome: Option<TurnOutcome>,
+        terminal_turn_id: Option<TurnId>,
         handoff_input: Option<MessageInput>,
     ) -> Result<Option<MessageAccepted>, Fault> {
         let parent = self.session_owned(&spec.parent);
         if let Some(p) = &parent {
-            p.update_delegation_outcome_owned(&spec.origin, outcome);
+            p.update_delegation_outcome_owned(&spec.origin, outcome, terminal_turn_id.clone());
         }
         let Some(input) = handoff_input else {
             return Ok(None);
@@ -135,6 +137,7 @@ impl Host {
                 name: Some(spec.member.clone()),
                 task_message_id: spec.task_message_id.clone(),
                 outcome,
+                terminal_turn_id,
             };
             let (accepted, record) = self.access.accept_internal_owned(|| {
                 parent.deliver_handoff_local(msg, input, &spec.task_message_id, vec![assoc])

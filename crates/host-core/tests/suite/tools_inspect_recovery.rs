@@ -262,6 +262,7 @@ async fn actual_child_input_and_completion_notification_keep_sources_after_resta
         name: Some("persistent-child".into()),
         task_message_id: child_input.message_id.clone(),
         outcome: Some(TurnOutcome::Completed),
+        terminal_turn_id: Some(child_call.source.turn.turn_id.clone()),
     }]);
     let child_result_expected = with_result_identity(child_expected.clone());
     let notification_result_expected = with_result_identity(notification_expected.clone());

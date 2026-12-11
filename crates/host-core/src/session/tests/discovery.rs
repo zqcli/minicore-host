@@ -316,6 +316,7 @@ async fn settled_delegation_updates_outcome_and_saves_typed_notice() {
         name: Some(spec.member.clone()),
         task_message_id: spec.task_message_id.clone(),
         outcome: None,
+        terminal_turn_id: None,
     };
     parent.session.record_delegation_owned(&origin, &initial);
     child.wake_owned();
@@ -326,13 +327,29 @@ async fn settled_delegation_updates_outcome_and_saves_typed_notice() {
         .forget();
     let settlement = gate.settlement.lock().unwrap().clone().unwrap();
     assert_eq!(settlement.outcome, Some(TurnOutcome::Completed));
-    parent
-        .session
-        .update_delegation_outcome_owned(&origin, settlement.outcome);
+    assert_eq!(
+        settlement.terminal_turn_id,
+        child.lock().runner.last_visible_result
+    );
+    assert!(settlement.terminal_turn_id.is_some());
+    parent.session.update_delegation_outcome_owned(
+        &origin,
+        settlement.outcome,
+        settlement.terminal_turn_id.clone(),
+    );
     let terminal = crate::DelegationAssociation {
         outcome: Some(TurnOutcome::Completed),
+        terminal_turn_id: settlement.terminal_turn_id,
         ..initial
     };
+    let mut legacy = serde_json::to_value(&terminal).unwrap();
+    legacy.as_object_mut().unwrap().remove("terminal_turn_id");
+    assert!(
+        serde_json::from_value::<crate::DelegationAssociation>(legacy)
+            .unwrap()
+            .terminal_turn_id
+            .is_none()
+    );
     assert_eq!(
         parent
             .session

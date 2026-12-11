@@ -26,6 +26,7 @@ pub struct ChildDelegationSpec {
 #[derive(Clone, Debug)]
 pub struct ChildSettlement {
     pub outcome: Option<TurnOutcome>,
+    pub terminal_turn_id: Option<TurnId>,
     pub response_text: Option<String>,
     pub partial_text: Option<String>,
     pub fault: Option<Fault>,
@@ -79,10 +80,15 @@ impl TeamHostHandle {
         &self,
         spec: &ChildDelegationSpec,
         outcome: Option<TurnOutcome>,
+        terminal_turn_id: Option<TurnId>,
         handoff_input: Option<MessageInput>,
     ) -> Result<Option<MessageAccepted>, Fault> {
-        self.host()?
-            .deliver_delegation_handoff_owned(spec, outcome, handoff_input)
+        self.host()?.deliver_delegation_handoff_owned(
+            spec,
+            outcome,
+            terminal_turn_id,
+            handoff_input,
+        )
     }
 
     pub(crate) async fn close_session_internal(

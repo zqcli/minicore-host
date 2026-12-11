@@ -267,6 +267,7 @@ async fn same_text_user_and_peer_keep_actual_source_reply_and_bytes_across_resta
         {
             for d in delegations {
                 d["outcome"] = Value::Null;
+                d["terminal_turn_id"] = Value::Null;
             }
         }
     }
@@ -347,6 +348,7 @@ async fn same_text_user_and_peer_keep_actual_source_reply_and_bytes_across_resta
             ) {
                 for d in &mut row.delegations {
                     d.outcome = None;
+                    d.terminal_turn_id = None;
                 }
             }
         }

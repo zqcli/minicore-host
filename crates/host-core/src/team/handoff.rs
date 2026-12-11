@@ -112,10 +112,12 @@ impl TeamManager {
             })
             .flatten();
 
-        let deliver_res =
-            scope
-                .host_handle
-                .deliver_handoff(&spec, settlement.outcome, handoff_input);
+        let deliver_res = scope.host_handle.deliver_handoff(
+            &spec,
+            settlement.outcome,
+            settlement.terminal_turn_id,
+            handoff_input,
+        );
         let delivered = matches!(deliver_res, Ok(Some(_)));
         let deliver_fault = deliver_res.err();
 

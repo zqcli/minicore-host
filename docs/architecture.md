@@ -132,6 +132,10 @@ Consult each crate's `crates/<crate>/README.md` for module-level contracts and
     settlement, or timeout while returning live member summaries.
   - `control` supports `command: "cancel"` (`member`, optional `keep_inbox`) and
     `command: "close"` (`member` or `scope: true`).
+  - Settled delegation associations retain `terminal_turn_id` alongside the
+    first task MessageId. The original tool state and parent result message
+    carry this endpoint, including through history replay, so a preview cannot
+    include a later task that reuses the same child Session.
   - Each root scope enforces a single Host `max_active_team_members` ceiling
     (default 12). Authorized Leads share that pool with the root; the scope
     reserves capacity before creation or admission and reports it in team

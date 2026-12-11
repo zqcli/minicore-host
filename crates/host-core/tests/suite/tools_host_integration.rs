@@ -546,6 +546,7 @@ async fn run_host_delegation(delete_persistent: bool, delete_root: bool) {
     let terminal = notice_row.delegations[0].clone();
     assert_eq!(terminal.origin, launch_row.delegations[0].origin);
     assert_eq!(terminal.outcome, Some(TurnOutcome::Completed));
+    assert!(terminal.terminal_turn_id.is_some());
     let projection = host
         .toolcall_get(&replacement.caller(), &root, &terminal.origin)
         .unwrap();
@@ -682,6 +683,7 @@ async fn run_host_delegation(delete_persistent: bool, delete_root: bool) {
             .and_then(|d| d.first_mut())
         {
             d["outcome"] = serde_json::Value::Null;
+            d["terminal_turn_id"] = serde_json::Value::Null;
         }
         if let Some(launch) = rows_val.as_array_mut().and_then(|items| {
             items
@@ -692,6 +694,7 @@ async fn run_host_delegation(delete_persistent: bool, delete_root: bool) {
             .and_then(|d| d.first_mut())
         {
             d["outcome"] = serde_json::Value::Null;
+            d["terminal_turn_id"] = serde_json::Value::Null;
         }
         assert_eq!(cold_val, rows_val);
         assert!(

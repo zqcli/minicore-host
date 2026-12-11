@@ -1036,6 +1036,27 @@ async fn agent_inbox_separates_from_user_queue_and_batches_blocked_steers_before
     child_turn3.complete("agent follow-up done");
     parent_turn.complete("parent done");
     f.finished(&root.source).await;
+    let notification = f.next(&parent).await;
+    let delegation = f
+        .host
+        .toolcall_get(
+            &caller,
+            &parent,
+            &ToolCallRef {
+                turn_id: root.source.turn.turn_id.clone(),
+                tool_call_id: "delegate-child".parse().unwrap(),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        delegation.data.state.delegations[0]
+            .terminal_turn_id
+            .as_ref(),
+        Some(&child_turn3.source.turn.turn_id),
+        "the task endpoint must include both accepted follow-up Turns"
+    );
+    notification.complete("task result received");
+    f.finished(&notification.source).await;
 }
 
 #[tokio::test]

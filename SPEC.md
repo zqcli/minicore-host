@@ -1740,7 +1740,7 @@ creation receipts retain their typed step facts; already accepted child work
 is never rewritten as rejected or not executed.
 
 The serializable `DelegationAssociation` contains `root`, `parent`, `origin`,
-`child`, `name`, `task_message_id`, and `outcome`. `parent` is the original
+`child`, `name`, `task_message_id`, `outcome`, and optional `terminal_turn_id`. `parent` is the original
 parent `SessionRef` and `origin` its original `ToolCallRef`; a bare
 `ToolCallId` is never globally unique. `root` records the root scope
 `SessionRef`, `name` records the member handle, and `outcome` records the
@@ -1749,6 +1749,13 @@ retaining `inputs`, `completion`, or child output bodies). Acceptance and
 handoff update the original retained ToolCall association using normal state
 revisions; they neither reopen the ToolCall nor replace its immutable result.
 No new task entity, execution loop or event family is added.
+
+`terminal_turn_id` identifies the last finished Turn of the settled task,
+including follow-ups consumed before handoff. Together with `task_message_id`
+it bounds historical previews when the same child Session executes another task.
+It remains absent while the task is active, when no Turn executed, and in older
+records. Clients must not infer a missing endpoint from the child's latest history.
+The endpoint is a recorded fact, not permission to restore or resume execution.
 
 Native history records may carry `delegations` metadata alongside the existing
 unaltered Runtime value. Startup ToolResult records save the facts known at

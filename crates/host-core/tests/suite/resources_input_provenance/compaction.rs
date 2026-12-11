@@ -385,6 +385,7 @@ async fn manual_utility_and_uncovered_inputs_keep_provenance_and_persistent_mark
             ) {
                 for d in &mut row.delegations {
                     d.outcome = None;
+                    d.terminal_turn_id = None;
                 }
             }
         }
