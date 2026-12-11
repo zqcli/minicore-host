@@ -5,10 +5,7 @@ use minicore_host_runtime::{
 };
 use serde_json::Value;
 
-use super::{
-    replay::TextRange,
-    wire::{self, Annotation, Event, Item, Response},
-};
+use super::wire::{self, Annotation, Event, Item, Response};
 use crate::{error, sse};
 
 pub(super) enum FrameOutcome {
@@ -108,8 +105,8 @@ pub(super) struct Output {
 
 pub(super) enum Body {
     Message {
-        phase: Option<String>,
         content: Vec<Part>,
+        native: Item,
     },
     Reasoning {
         summary: Vec<Part>,
@@ -132,15 +129,19 @@ pub(super) enum Body {
 }
 
 impl Body {
-    pub(super) fn accept_snapshot(&mut self, item: Item) {
+    pub(super) fn accept_snapshot(&mut self, mut item: Item) {
         match self {
-            Self::Message { phase, content } => {
-                if item.phase.is_some() {
-                    *phase = item.phase;
+            Self::Message { native, .. } => {
+                if item.phase.is_none() {
+                    item.phase = native.phase.take();
                 }
-                for (part, snapshot) in content.iter_mut().zip(item.content.into_iter().flatten()) {
-                    part.enrich_annotations(snapshot.annotations);
+                if item.role.is_none() {
+                    item.role = native.role.take();
                 }
+                if item.content.as_ref().is_none_or(Vec::is_empty) {
+                    item.content = native.content.take();
+                }
+                *native = item;
             }
             Self::Reasoning { native, .. } => match native {
                 Some(prev) => {
@@ -162,7 +163,6 @@ impl Body {
 pub(super) struct Part {
     pub kind: String,
     pub emitted: bool,
-    pub ranges: Vec<TextRange>,
     pub annotations: Vec<Annotation>,
     pub text_done: bool,
     pub done: bool,
@@ -173,7 +173,6 @@ impl Part {
         Self {
             kind,
             emitted: false,
-            ranges: Vec::new(),
             annotations: Vec::new(),
             text_done: false,
             done: false,

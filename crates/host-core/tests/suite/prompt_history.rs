@@ -25,7 +25,6 @@ use minicore_host_runtime::{
     },
 };
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
@@ -570,24 +569,6 @@ fn records(path: &Path) -> Vec<HistoryRecord> {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()
 }
-fn sha256(bytes: &[u8]) -> String {
-    // A hash subprocess can temporarily inherit another parallel test's locked
-    // file descriptions before exec, extending their locks past the owner's drop.
-    format!("{:x}", Sha256::digest(bytes))
-}
-
-#[test]
-fn fixture_sha256_matches_standard_vectors() {
-    assert_eq!(
-        sha256(b""),
-        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    );
-    assert_eq!(
-        sha256(b"abc"),
-        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-    );
-}
-
 async fn persistent_case(missing: bool, complete: bool) {
     let server = Fixture::start(vec![
         Reply::sse(new_call_reply()),
@@ -620,7 +601,6 @@ async fn persistent_case(missing: bool, complete: bool) {
     } else {
         before
     };
-    let before_hash = sha256(&before);
     let (resources, calls) = resources(&server.endpoint);
     let host = Host::open_persistent(directory.path(), settings(), resources)
         .await
@@ -655,7 +635,7 @@ async fn persistent_case(missing: bool, complete: bool) {
             .count(),
         native.len()
     );
-    assert_eq!(sha256(&read_history_bytes(&file).unwrap()), before_hash);
+    assert_eq!(read_history_bytes(&file).unwrap(), before);
     assert_eq!(server.request_count(), 0);
     assert!(calls.lock().unwrap().is_empty());
     // No output/state/event subscription is opened by this test.
@@ -679,7 +659,6 @@ async fn persistent_case(missing: bool, complete: bool) {
     );
     let after = read_history_bytes(&file).unwrap();
     assert_eq!(&after[..before.len()], before);
-    assert_eq!(sha256(&after[..before.len()]), before_hash);
     assert_eq!(
         records(&file)
             .iter()

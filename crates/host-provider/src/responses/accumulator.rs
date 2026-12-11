@@ -11,7 +11,6 @@ use super::{
         Body, Output, Part, SearchProgress, convert_search_action, web_search_phase_advances,
     },
     finalize::emit_tool_args,
-    replay::{NormalizedSpan, append_range},
     wire::{self, Event, Item, OutputItem},
 };
 
@@ -19,8 +18,6 @@ use super::{
 pub(super) struct Accumulator {
     pub(super) items: Vec<Output>,
     pub(super) incomplete_tool_header: Option<Item>,
-    pub(super) text: NormalizedSpan,
-    pub(super) reasoning_bytes: usize,
     reasoning_source: Option<(usize, bool, usize)>,
     reasoning_ends_newline: bool,
     pub(super) refusal: bool,
@@ -120,8 +117,12 @@ impl Accumulator {
                             return Err(());
                         }
                         Body::Message {
-                            phase: item.phase,
                             content: Vec::new(),
+                            native: Item {
+                                role: Some("assistant".into()),
+                                content: Some(Vec::new()),
+                                ..item.clone()
+                            },
                         }
                     }
                     "reasoning" => Body::Reasoning {
@@ -352,15 +353,30 @@ impl Accumulator {
                 && !self.reasoning_ends_newline
                 && !value.starts_with(['\n', '\r'])
             {
-                self.reasoning_bytes = self.reasoning_bytes.checked_add(1).ok_or(())?;
                 pending.push_back(ModelEvent::reasoning_delta("\n"));
             }
             self.reasoning_source = Some(source);
             self.reasoning_ends_newline = value.ends_with(['\n', '\r']);
-            self.reasoning_bytes = self.reasoning_bytes.checked_add(value.len()).ok_or(())?;
         } else if !reasoning {
-            let range = self.text.push(value)?;
-            append_range(&mut self.parts(index, summary)?[part_index].ranges, range);
+            let Body::Message { native, .. } = &mut self.items[index].body else {
+                return Err(());
+            };
+            let content = native.content.get_or_insert_with(Vec::new);
+            if part_index == content.len() {
+                content.push(wire::Content {
+                    kind: if refusal { "refusal" } else { "output_text" }.into(),
+                    text: (!refusal).then(String::new),
+                    refusal: refusal.then(String::new),
+                    annotations: Vec::new(),
+                });
+            }
+            let part = content.get_mut(part_index).ok_or(())?;
+            let text = if refusal {
+                &mut part.refusal
+            } else {
+                &mut part.text
+            };
+            text.as_mut().ok_or(())?.push_str(value);
         }
         self.refusal |= refusal && !value.is_empty();
         if !value.is_empty() {

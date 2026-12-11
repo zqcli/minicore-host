@@ -95,6 +95,7 @@ impl<'de> Deserialize<'de> for OutputItem {
 pub(super) struct Item {
     #[serde(rename = "type")]
     pub kind: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,

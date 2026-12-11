@@ -211,9 +211,15 @@ fn build_diff(
     let old = before.bytes()?;
     let new = after.bytes()?;
     let mut hash = Sha256::new();
-    for bytes in [scope.as_bytes(), old, new] {
-        hash.update(bytes.len().to_le_bytes());
-        hash.update(bytes);
+    hash.update(scope.len().to_le_bytes());
+    hash.update(scope.as_bytes());
+    // Tool snapshots are immutable and already bound to their journal identity.
+    // Live workspace contents can change between continuation requests.
+    if request.comparison != DiffComparison::ToolBeforeAfter {
+        for bytes in [old, new] {
+            hash.update(bytes.len().to_le_bytes());
+            hash.update(bytes);
+        }
     }
     hash.update(request.context_lines.to_le_bytes());
     hash.update([request.comparison as u8]);

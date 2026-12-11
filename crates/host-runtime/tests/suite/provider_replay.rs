@@ -9,12 +9,11 @@ fn replay() -> ProviderReplay {
 }
 
 #[test]
-fn envelope_bounds_depth_nodes_and_serde_validation() {
+fn envelope_preserves_payload_and_validates_format_and_depth() {
     let payload = json!({"large": "a".repeat(256 * 1024 + 1), "wide": vec![Value::Null; 16_385]});
     let replay = ProviderReplay::new("x", payload.clone()).unwrap();
     assert_eq!(replay.payload(), &payload);
     let wire = serde_json::to_vec(&replay).unwrap();
-    assert_eq!(wire.len(), replay.byte_len());
     assert!(wire.len() > 256 * 1024);
     assert_eq!(
         serde_json::from_slice::<ProviderReplay>(&wire).unwrap(),
@@ -25,8 +24,10 @@ fn envelope_bounds_depth_nodes_and_serde_validation() {
     }
     assert!(ProviderReplay::new("x".repeat(129), Value::Null).is_err());
     assert!(
-        serde_json::from_value::<ProviderReplay>(json!({"format":"x","payload":null,"bytes":0}))
-            .is_err()
+        serde_json::from_value::<ProviderReplay>(
+            json!({"format":"x","payload":null,"unexpected":0})
+        )
+        .is_err()
     );
     let mut deep = Value::Null;
     for _ in 0..MAX_JSON_NESTING {

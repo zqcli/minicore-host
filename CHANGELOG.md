@@ -8,6 +8,8 @@ All notable changes to `minicore-host` are documented in this file.
 
 ## Unreleased
 
+- **Breaking — Responses replay v2** retains completed native message items and projects them directly into subsequent requests. Remove normalized text-range bookkeeping, history slicing/coverage validation, and the unused Runtime replay byte-count serialization. Display parts remain separate from raw provider messages; old range-based v1 replay remains readable as history but is rejected for native continuation without rewriting it.
+- Stop hashing immutable tool-edit snapshot bodies for every diff page; bind those cursors to the existing journal identity and query options. Preserve live workspace diff content checks, avoid hashing a new file-managed Host configuration twice, and replace redundant history-test SHA-256 assertions with direct byte comparisons.
 - Complete ACP manual compaction through the existing Session controls, with command discovery, cancellation, confirmed external checkpoints, shared Host history/usage recording, and explicit failures for unconfirmed results. Do not turn ordinary summaries or token drops into successful compaction.
 - Reuse Host memory/persistent storage for ACP conversations, confirm external session IDs before submitting prompts, and reject missing or mismatched resume targets instead of silently starting an empty conversation.
 - Validate explicit ACP reasoning changes, include harness environment changes in process reuse, preserve one-time permission decisions and cancellation, and settle unfinished tools from all response waves.

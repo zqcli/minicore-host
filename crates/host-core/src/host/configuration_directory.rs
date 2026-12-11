@@ -75,8 +75,6 @@ impl Host {
         .await?;
         let (loaded, cand) =
             load_and_prepare_dir(config_dir.as_ref().to_path_buf(), prepare).await?;
-        let fp = configuration_fingerprint(&loaded.host)
-            .map_err(|e| crate::configuration::invalid(e.to_string()))?;
         let rd = root.clone();
         let prev = disk(FaultKind::HostStorageUnavailable, move || {
             rd.load_host::<HostConfig>()
@@ -89,6 +87,8 @@ impl Host {
                         "inline Host cannot open as file-managed",
                     ));
                 };
+                let fp = configuration_fingerprint(&loaded.host)
+                    .map_err(|e| crate::configuration::invalid(e.to_string()))?;
                 let agents = super::persistent::read_agents(root.host(rec.id.clone())).await?;
                 super::persistent::validate_sources(&agents, Some(&loaded.agents))?;
                 if pfp != &fp {

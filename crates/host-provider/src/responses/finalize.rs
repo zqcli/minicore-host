@@ -8,7 +8,7 @@ use minicore_host_runtime::{
 use super::{
     accumulator::Accumulator,
     events::{Body, Part, SearchProgress, convert_search_action, web_search_terminal_phase},
-    replay::{Replay, ReplayItem, ReplayText},
+    replay::{Replay, ReplayItem},
     wire::{self, Content, IncompleteDetails, OutputItem, ProviderUsage},
 };
 
@@ -296,12 +296,14 @@ impl Accumulator {
                 }
             )
         });
-        if self.text.bytes == 0
-            && self.reasoning_bytes == 0
-            && tool_ids.is_empty()
-            && !has_native_item
-            && !saw_ignored
-        {
+        let has_text = self.items.iter().any(|item| match &item.body {
+            Body::Message { content, .. } => content.iter().any(|part| part.emitted),
+            Body::Reasoning {
+                summary, content, ..
+            } => summary.iter().chain(content).any(|part| part.emitted),
+            _ => false,
+        });
+        if !has_text && tool_ids.is_empty() && !has_native_item && !saw_ignored {
             return Err(());
         }
         Ok((tool_ids, self.refusal))
@@ -319,18 +321,19 @@ impl Accumulator {
         let items = std::mem::take(&mut self.items)
             .into_iter()
             .filter_map(|output| match output.body {
-                Body::Message { phase, content } => Some(ReplayItem::Message {
-                    id: output.id,
-                    phase,
-                    content: content
-                        .into_iter()
-                        .map(|part| ReplayText {
-                            kind: part.kind,
-                            ranges: part.ranges,
-                            annotations: part.annotations,
-                        })
-                        .collect(),
-                }),
+                Body::Message {
+                    mut native,
+                    content,
+                } => {
+                    for (part, snapshot) in
+                        content.into_iter().zip(native.content.iter_mut().flatten())
+                    {
+                        if part.annotations.len() > snapshot.annotations.len() {
+                            snapshot.annotations = part.annotations;
+                        }
+                    }
+                    Some(ReplayItem::Message { item: native })
+                }
                 Body::Tool { call_id, name, .. } => Some(ReplayItem::FunctionCall {
                     id: output.id,
                     call_id: call_id.as_str().to_owned(),

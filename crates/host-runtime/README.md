@@ -1,7 +1,7 @@
 # Internal Host execution
 
 > - **Purpose**: Internal model/tool execution boundaries and structured `diagnostics` pipeline (`diagnostic_events!`, zero Host owner deps).
-> - **Baseline**: `0.17.0` · **Updated**: `2026-12-10`
+> - **Baseline**: `0.17.0` · **Updated**: `2026-12-11`
 > - **Update when**: Execution outcomes, model facts, diagnostics pipeline, or owner handoff contracts change.
 
 This workspace library is derived from minicore-runtime 0.10.0 at
@@ -22,7 +22,8 @@ these facts.
 Assistant history uses one `ModelMessage::Assistant` representation with optional
 provider replay. Canonical parts and opaque replay remain separate; provider
 adapters still validate and project their own replay formats. The established
-serialized assistant formats are unchanged.
+serialized assistant envelope is unchanged. Runtime does not serialize replay
+again to cache an unused byte count; replay contents stay excluded from Debug.
 
 `ModelError` keeps its adapter-sanitized readable cause in `DiagnosticSummary`
 (`diagnostic.message` and `retryable`, with no redundant `DiagnosticCode` or

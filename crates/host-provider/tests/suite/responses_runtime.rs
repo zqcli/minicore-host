@@ -323,7 +323,7 @@ async fn streams_text_reasoning_usage_and_stateless_request() {
     assert_eq!(counts.provider_output_tokens(), Some(9));
     let replay = response.provider_replay().unwrap();
     assert_eq!(replay.payload()["usage"], usage);
-    assert!(!replay.payload().to_string().contains("Hello"));
+    assert_eq!(replay.payload()["items"][1]["item"], script.output[1]);
     assert!(!replay.payload().to_string().contains("provisional-cipher"));
     let next = ModelRequest::new(
         vec![
@@ -435,7 +435,7 @@ async fn responses_parallel_calls_keep_original_ids_and_runtime_arguments() {
 }
 
 #[tokio::test]
-async fn responses_replay_preserves_phase_across_normalized_multibyte_text() {
+async fn responses_replay_preserves_native_text_and_phase_apart_from_normalized_display() {
     let mut script = Script::new();
     script.message("msg_one", Some("commentary"), &["a\r"]);
     script.message("msg_two", Some("final_answer"), &["\nb\t\u{7}🐈"]);
@@ -464,10 +464,142 @@ async fn responses_replay_preserves_phase_across_normalized_multibyte_text() {
     assert!(call(model.as_ref(), next).await.outcome.is_ok());
     let requests = fixture.finish().await;
     let input = &requests[1].body["input"];
-    assert_eq!(input[0]["content"][0]["text"], "a\n");
-    assert_eq!(input[1]["content"][0]["text"], "b\t 🐈");
+    assert_eq!(input[0], script.output[0]);
+    assert_eq!(input[1], script.output[1]);
     assert_eq!(input[0]["phase"], "commentary");
     assert_eq!(input[1]["phase"], "final_answer");
+}
+
+#[tokio::test]
+async fn responses_replay_retains_raw_deltas_and_annotations_when_snapshots_omit_content() {
+    for empty_content in [false, true] {
+        let mut script = Script::new();
+        script.message(
+            "msg_streamed",
+            Some("final_answer"),
+            &["raw\r", "\n\t\u{7}🐈"],
+        );
+        let citation = json!({"type":"file_citation","file_id":"fixture_file","filename":"source.txt","index":0});
+        let mut expected = script.output[0].clone();
+        expected["content"][0]["annotations"] = json!([citation]);
+        let text_done = script
+            .events
+            .iter()
+            .position(|event| event["type"] == "response.output_text.done")
+            .unwrap();
+        script.events.insert(
+            text_done,
+            json!({
+                "type":"response.output_text.annotation.added", "output_index":0,
+                "item_id":"msg_streamed", "content_index":0, "annotation":citation,
+            }),
+        );
+        for event in &mut script.events {
+            if event["type"] == "response.output_item.done" {
+                event["item"].as_object_mut().unwrap().remove("role");
+                if empty_content {
+                    event["item"]["content"] = json!([]);
+                } else {
+                    event["item"].as_object_mut().unwrap().remove("content");
+                }
+            }
+        }
+        script.output[0].as_object_mut().unwrap().remove("role");
+        if empty_content {
+            script.output[0]["content"] = json!([]);
+        } else {
+            script.output[0].as_object_mut().unwrap().remove("content");
+        }
+        script.finish(None);
+        let fixture = Fixture::start(vec![
+            Reply::sse(script.body()),
+            Reply::sse(final_text("next")),
+        ])
+        .await;
+        let model = provider(&fixture.endpoint);
+        let report = call(model.as_ref(), request(false)).await;
+        let response = answer(&report);
+        assert!(
+            matches!(&response.parts()[0], AssistantPart::Text(text) if text.as_ref() == "raw\n\t 🐈")
+        );
+        assert_eq!(
+            response.provider_replay().unwrap().payload()["items"][0]["item"],
+            expected
+        );
+        let next = ModelRequest::new(
+            vec![
+                replay_message(response),
+                ModelMessage::user("continue").unwrap(),
+            ],
+            vec![],
+            ModelLimits::default(),
+            ReasoningPreference::Auto,
+        )
+        .unwrap();
+        assert!(call(model.as_ref(), next).await.outcome.is_ok());
+        let requests = fixture.finish().await;
+        assert_eq!(requests[1].body["input"][0], expected);
+    }
+}
+
+#[tokio::test]
+async fn responses_replay_keeps_native_item_order_when_text_deltas_interleave() {
+    let mut script = Script::new();
+    script.message("msg_first", Some("commentary"), &["a", "A"]);
+    script.message("msg_second", Some("final_answer"), &["b", "B"]);
+    let groups: Vec<Vec<_>> = (0..2)
+        .map(|index| {
+            script
+                .events
+                .iter()
+                .filter(|event| event["output_index"] == index)
+                .cloned()
+                .collect()
+        })
+        .collect();
+    script.events.truncate(1);
+    for (item, event) in [
+        (0, 0),
+        (0, 1),
+        (1, 0),
+        (1, 1),
+        (0, 2),
+        (1, 2),
+        (0, 3),
+        (1, 3),
+        (1, 4),
+        (1, 5),
+        (1, 6),
+        (0, 4),
+        (0, 5),
+        (0, 6),
+    ] {
+        script.events.push(groups[item][event].clone());
+    }
+    script.finish(None);
+    let fixture = Fixture::start(vec![
+        Reply::sse(script.body()),
+        Reply::sse(final_text("next")),
+    ])
+    .await;
+    let model = provider(&fixture.endpoint);
+    let report = call(model.as_ref(), request(false)).await;
+    let response = answer(&report);
+    assert!(matches!(&response.parts()[0], AssistantPart::Text(text) if text.as_ref() == "abAB"));
+    let next = ModelRequest::new(
+        vec![
+            replay_message(response),
+            ModelMessage::user("continue").unwrap(),
+        ],
+        vec![],
+        ModelLimits::default(),
+        ReasoningPreference::Auto,
+    )
+    .unwrap();
+    assert!(call(model.as_ref(), next).await.outcome.is_ok());
+    let requests = fixture.finish().await;
+    assert_eq!(requests[1].body["input"][0], script.output[0]);
+    assert_eq!(requests[1].body["input"][1], script.output[1]);
 }
 
 #[tokio::test]
@@ -495,7 +627,7 @@ async fn responses_runtime_rejects_arguments_once_after_native_terminal_metadata
     assert_eq!(partial.incomplete_tool_calls[0].arguments_text, invalid);
     assert_eq!(
         partial.provider_replay.unwrap().format(),
-        "minicore-host.openai-responses.v1"
+        "minicore-host.openai-responses.v2"
     );
     assert_eq!(fixture.finish().await.len(), 1);
 }
@@ -548,7 +680,7 @@ async fn responses_incomplete_failed_and_eof_keep_partial_without_tool_end() {
             "{\"value\":"
         );
         let replay = partial.provider_replay.unwrap();
-        assert_eq!(replay.format(), "minicore-host.openai-responses.partial.v1");
+        assert_eq!(replay.format(), "minicore-host.openai-responses.partial.v2");
         assert!(replay.payload().to_string().contains("final-cipher"));
         assert!(
             !replay
@@ -600,20 +732,52 @@ async fn responses_mismatched_argument_snapshot_keeps_original_fragments() {
     let index = script.add_call("fc_snapshot", "call_snapshot");
     script.arguments(index, "{\"value\":\"original\"}");
     script.end_call(index);
-    script
-        .events
-        .iter_mut()
-        .find(|event| event["type"] == "response.function_call_arguments.done")
-        .unwrap()["arguments"] = json!("{\"value\":\"changed\"}");
+    for event in &mut script.events {
+        match event["type"].as_str() {
+            Some("response.function_call_arguments.done") => {
+                event["arguments"] = json!("{\"value\":\"changed\"}")
+            }
+            Some("response.output_item.done") => {
+                event["item"]["arguments"] = json!("{\"value\":\"changed\"}")
+            }
+            _ => {}
+        }
+    }
+    script.output[index]["arguments"] = json!("{\"value\":\"changed\"}");
     script.finish(None);
-    let fixture = Fixture::start(vec![Reply::sse(script.body())]).await;
-    let report = call(provider(&fixture.endpoint).as_ref(), request(true)).await;
+    let fixture = Fixture::start(vec![
+        Reply::sse(script.body()),
+        Reply::sse(final_text("next")),
+    ])
+    .await;
+    let model = provider(&fixture.endpoint);
+    let report = call(model.as_ref(), request(true)).await;
     let response = answer(&report);
     assert_eq!(
         response.parts()[0].as_tool_call().unwrap().arguments(),
         &json!({"value":"original"})
     );
-    fixture.finish().await;
+    let next = ModelRequest::new(
+        vec![
+            replay_message(response),
+            ModelMessage::tool_with_outcome(
+                "call_snapshot".parse().unwrap(),
+                ToolOutput::new("actual result").unwrap(),
+                ToolResultOutcome::Success,
+            )
+            .unwrap(),
+        ],
+        specs(),
+        ModelLimits::default(),
+        ReasoningPreference::Auto,
+    )
+    .unwrap();
+    assert!(call(model.as_ref(), next).await.outcome.is_ok());
+    let requests = fixture.finish().await;
+    assert_eq!(
+        requests[1].body["input"][0]["arguments"],
+        "{\"value\":\"original\"}"
+    );
 }
 
 #[tokio::test]
@@ -940,7 +1104,9 @@ async fn responses_cancelled_start_and_incompatible_replay_send_nothing() {
     assert_eq!(error.kind(), ModelErrorKind::Cancelled);
     for format in [
         "minicore-host.openai-chat.v1",
+        "minicore-host.openai-responses.v1",
         "minicore-host.openai-responses.partial.v1",
+        "minicore-host.openai-responses.partial.v2",
     ] {
         let replay = ProviderReplay::new(format, json!({"finish_reason":"stop"})).unwrap();
         let message = ModelMessage::assistant_with_provider_replay(
@@ -1118,8 +1284,13 @@ async fn responses_empty_completion_and_wrong_terminal_status_never_succeed() {
 
 #[tokio::test]
 async fn responses_cross_model_replay_keeps_text_without_native_identity() {
+    let mut script = Script::new();
+    script.message("msg_old", Some("final_answer"), &["saved 🐈"]);
+    script.events.last_mut().unwrap()["item"]["encrypted_content"] = json!("model-bound-message");
+    script.output[0]["encrypted_content"] = json!("model-bound-message");
+    script.finish(None);
     let fixture = Fixture::start(vec![
-        Reply::sse(final_text("saved 🐈")),
+        Reply::sse(script.body()),
         Reply::sse(final_text("next")),
     ])
     .await;
@@ -1145,7 +1316,7 @@ async fn responses_cross_model_replay_keeps_text_without_native_identity() {
         requests[1].body["input"],
         json!([
             {"type":"message","role":"assistant","status":"completed",
-             "content":[{"type":"output_text","text":"saved 🐈","annotations":[]}]},
+             "content":[{"type":"output_text","text":"saved 🐈"}]},
             {"type":"message","role":"user","content":[{"type":"input_text","text":"continue"}]}
         ])
     );
@@ -1205,7 +1376,7 @@ async fn responses_cross_model_replay_drops_reasoning_and_keeps_tool_pairs() {
         requests[1].body["input"],
         json!([
             {"type":"message","role":"assistant","status":"completed",
-             "content":[{"type":"output_text","text":"Checking","annotations":[]}]},
+             "content":[{"type":"output_text","text":"Checking"}]},
             {"type":"function_call","status":"completed","call_id":"call_a","name":"echo","arguments":"{\"value\":\"🐈\"}"},
             {"type":"function_call","status":"completed","call_id":"call_b","name":"echo","arguments":"{\"value\":\"second\"}"},
             {"type":"function_call_output","call_id":"call_a","output":"first actual result"},
@@ -1215,7 +1386,7 @@ async fn responses_cross_model_replay_drops_reasoning_and_keeps_tool_pairs() {
 }
 
 #[tokio::test]
-async fn responses_replay_rejects_invalid_metadata_canonical_text_and_ranges() {
+async fn responses_replay_requires_complete_metadata_and_matching_tool_calls() {
     let mut script = Script::new();
     script.reasoning(true);
     script.message("msg_saved", Some("final_answer"), &["saved"]);
@@ -1231,39 +1402,22 @@ async fn responses_replay_rejects_invalid_metadata_canonical_text_and_ranges() {
         let model = provider_for_model(&fixture.endpoint, target);
         for problem in [
             "status",
-            "text",
-            "ranges",
-            "reasoning",
-            "reasoning_id",
-            "duplicate_id",
-            "phase",
+            "message_status",
             "call_id",
             "call_name",
             "missing_call",
-            "response_id",
             "unknown_field",
         ] {
             let mut payload = response.provider_replay().unwrap().payload().clone();
-            let mut parts = response.parts().to_vec();
+            let parts = response.parts().to_vec();
             match problem {
                 "status" => payload["status"] = json!("incomplete"),
-                "text" => parts[1] = AssistantPart::Text("x".into()),
-                "ranges" => {
-                    payload["items"][1]["content"][0]["ranges"] =
-                        json!([{"start":0,"end":5},{"start":0,"end":5}])
-                }
-                "reasoning" => {
-                    payload["items"].as_array_mut().unwrap().remove(0);
-                }
-                "reasoning_id" => payload["items"][0]["item"]["id"] = json!(""),
-                "duplicate_id" => payload["items"][1]["id"] = json!("rs_original"),
-                "phase" => payload["items"][1]["phase"] = json!("invalid"),
+                "message_status" => payload["items"][1]["item"]["status"] = json!("incomplete"),
                 "call_id" => payload["items"][2]["call_id"] = json!("different_call"),
                 "call_name" => payload["items"][2]["name"] = json!("different_name"),
                 "missing_call" => {
                     payload["items"].as_array_mut().unwrap().pop();
                 }
-                "response_id" => payload["response_id"] = json!(""),
                 "unknown_field" => payload["unknown"] = json!(true),
                 _ => unreachable!(),
             }
@@ -1547,7 +1701,7 @@ async fn stream_fix_incomplete_items_keep_terminal_facts() {
                 );
             }
             let replay = partial.provider_replay.unwrap();
-            assert_eq!(replay.format(), "minicore-host.openai-responses.partial.v1");
+            assert_eq!(replay.format(), "minicore-host.openai-responses.partial.v2");
             assert_eq!(replay.payload()["status"], "incomplete");
             assert_eq!(replay.payload()["usage"], usage);
             assert_eq!(
@@ -1648,7 +1802,7 @@ async fn responses_incomplete_reasoning_preserves_terminal_and_native_partial() 
             );
         }
         let replay = partial.provider_replay.unwrap();
-        assert_eq!(replay.format(), "minicore-host.openai-responses.partial.v1");
+        assert_eq!(replay.format(), "minicore-host.openai-responses.partial.v2");
         assert_eq!(replay.payload()["items"][0]["item"], native);
         assert_eq!(replay.payload()["status"], "incomplete");
         assert_eq!(replay.payload()["usage"], usage);

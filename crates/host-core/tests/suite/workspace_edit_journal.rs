@@ -271,6 +271,22 @@ async fn utf8_diff_fragments_reconstruct_lines_across_multiple_hunks() {
         diff_edit(record.clone(), changed_context, QueryContext::default()).await,
         Err(WorkspaceError::InvalidCursor)
     ));
+    // Identical snapshots in another record or Session have distinct cursors.
+    let mut other_session = EditJournal::new(SessionId::new().unwrap());
+    for other in [&mut journal, &mut other_session] {
+        let reference = other.append(record.as_ref().clone()).unwrap();
+        let mut continued = request(reference.clone(), 4);
+        continued.cursor = pages[0].next_cursor.clone();
+        assert!(matches!(
+            diff_edit(
+                other.get(&reference).unwrap(),
+                continued,
+                QueryContext::default()
+            )
+            .await,
+            Err(WorkspaceError::InvalidCursor)
+        ));
+    }
     let original_cursor = pages[0].next_cursor.clone().unwrap();
     let text = &full.hunks[original_cursor.hunk_index].lines[original_cursor.line_index].text;
     let unicode_start = text

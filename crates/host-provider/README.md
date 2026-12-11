@@ -1,5 +1,9 @@
 # minicore-host-provider
 
+> - **Purpose**: OpenAI-compatible provider transport, streaming and history projection contracts.
+> - **Baseline**: `0.17.0` · **Updated**: `2026-12-11`
+> - **Update when**: Provider wire behavior, replay formats or model request boundaries change.
+
 A `minicore_host_runtime::model::Model` adapter for OpenAI-compatible
 **Chat Completions** and **Responses**, with HTTP SSE and opt-in Responses
 WebSockets. No endpoint is called by construction.
@@ -218,22 +222,35 @@ text. Native completion/usage metadata is emitted before tool ends; Runtime
 alone validates arguments and returns the authoritative complete/partial result.
 No tool from a failed model request becomes executable.
 
-Completed history uses `minicore-host.openai-responses.v1` replay metadata. Native
+Completed history uses `minicore-host.openai-responses.v2` replay metadata. Native
 reasoning IDs, summaries and encrypted content come from `output_item.done`;
 provisional encrypted content in `output_item.added` is never replayed. Original
 function item IDs and call IDs, item order and assistant `phase` are preserved.
-Message content is reconstructed from ranges in Runtime's canonical normalized
-text; function arguments come from Runtime's validated ToolCall. Ordinary text
-and argument bodies are not duplicated in replay metadata. Native metadata stays
-opaque to Runtime and is excluded from diagnostics and public progress.
+Completed native message items are retained and passed back as input, without
+local text checksums, normalized byte ranges, coverage checks or reconstruction
+from display text. This preserves the original message content and annotations;
+Runtime's normalized display parts remain separate, so message text is also
+present in the replay payload. Raw streamed content and annotations are retained
+when completion snapshots omit them. Function arguments still come from Runtime's
+validated ToolCall. Native metadata stays opaque to Runtime and is excluded
+from diagnostics and public progress.
+
+This follows the native-output history approach used by
+[the Responses conversation-state examples](https://developers.openai.com/api/docs/guides/conversation-state.md)
+and [Codex's context manager](https://github.com/openai/codex/blob/0c62cf6cbf623f3518d2b9bf333fc2baef14cb46/codex-rs/core/src/context_manager/history.rs).
+Request projection still handles model changes and actual tool-call identity;
+it does not compare a second reconstruction of each saved message.
 
 The completed format may also appear in a ModelPartial after Runtime rejects an
 argument at tool end; its format tag never proves success. Earlier failures use
-`minicore-host.openai-responses.partial.v1`, preserving completed native reasoning,
+`minicore-host.openai-responses.partial.v2`, preserving completed native reasoning,
 received status/usage, and an invalid tool header where applicable. Partial replay
-is not accepted as complete input. Foreign protocol/model replay, inconsistent
-canonical content, and standalone reasoning without a native item identity are
-rejected locally rather than silently omitted or fabricated.
+is not accepted as complete input. Unsupported replay formats, inconsistent tool
+identities, and standalone reasoning without a native item identity fail before
+submission. Model changes retain ordinary history while dropping model-bound
+reasoning, message IDs/phases and message encrypted content. The old range-based v1 payload is not accepted
+for native continuation; stored history remains readable and is never rewritten
+or automatically migrated.
 
 ## Validation baseline
 

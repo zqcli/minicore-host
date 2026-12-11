@@ -124,7 +124,7 @@ async fn hosted_search_keeps_native_sources_without_dispatching_a_local_tool() {
         let replay = response.provider_replay().unwrap().payload();
         assert_eq!(replay["items"][0]["item"], search);
         assert_eq!(
-            replay["items"][1]["content"][0]["annotations"],
+            replay["items"][1]["item"]["content"][0]["annotations"],
             json!([citation])
         );
 
@@ -355,6 +355,9 @@ async fn responses_accepts_extended_and_indexless_output_text_annotations() {
     let response = answer(&report);
     assert_eq!(response.finish_reason(), ModelFinishReason::Stop);
     let replay = response.provider_replay().unwrap().payload();
-    assert_eq!(replay["items"][0]["content"][0]["annotations"], expected);
+    assert_eq!(
+        replay["items"][0]["item"]["content"][0]["annotations"],
+        expected
+    );
     let _ = fixture.finish().await;
 }
