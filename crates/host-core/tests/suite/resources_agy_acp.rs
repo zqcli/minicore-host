@@ -21,6 +21,8 @@ use std::os::unix::fs::PermissionsExt;
 mod compaction;
 #[path = "resources_agy_acp/config.rs"]
 mod config;
+#[path = "resources_agy_acp/quota.rs"]
+mod quota;
 #[path = "resources_agy_acp/storage.rs"]
 mod storage;
 
@@ -35,6 +37,10 @@ import urllib.request
 
 # Mode 1: `agy usage --json`
 if len(sys.argv) >= 2 and sys.argv[1] == "usage":
+    quota_log = os.environ.get("MOCK_AGY_QUOTA_LOG")
+    if quota_log:
+        with open(quota_log, "a", encoding="utf-8") as fh:
+            fh.write("probe\n")
     payload = {
         "command": {
             "data": {
@@ -46,7 +52,7 @@ if len(sys.argv) >= 2 and sys.argv[1] == "usage":
                             {
                                 "id": "five_hour",
                                 "name": "5-Hour Window",
-                                "remaining_fraction": 0.75,
+                                "remaining_fraction": float(os.environ.get("MOCK_AGY_QUOTA_FRACTION", "0.75")),
                                 "reset_time": "2026-12-08T18:00:00Z",
                             },
                             {

@@ -1,5 +1,4 @@
 use std::fmt;
-use std::io::{self, Write};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -115,13 +114,6 @@ macro_rules! string_newtype_serde {
 }
 pub(crate) use string_newtype_serde;
 
-pub(crate) fn json_bytes(value: &impl Serialize) -> usize {
-    let mut sink = JsonCountingWriter(0);
-    serde_json::to_writer(&mut sink, value)
-        .expect("validated JSON serialization to a counter cannot fail");
-    sink.0
-}
-
 impl AsRef<str> for Text {
     fn as_ref(&self) -> &str {
         self.as_str()
@@ -167,17 +159,4 @@ pub fn validate_json_nesting(value: &serde_json::Value) -> Result<(), ValueError
         Ok(())
     }
     visit(value, 0)
-}
-
-struct JsonCountingWriter(usize);
-
-impl Write for JsonCountingWriter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0 += bytes.len();
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
 }

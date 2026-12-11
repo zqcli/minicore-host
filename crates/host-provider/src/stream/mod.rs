@@ -47,7 +47,15 @@ struct Tool {
     // Only retained when the first argument fragment cannot form a valid start.
     // Started calls hand every fragment directly to Runtime's sole assembler.
     arguments: Option<String>,
-    started: bool,
+    started_id: Option<ToolCallId>,
+}
+
+impl Tool {
+    fn id(&self) -> &str {
+        self.started_id
+            .as_ref()
+            .map_or(&self.id, ToolCallId::as_str)
+    }
 }
 
 impl State {
@@ -96,7 +104,7 @@ impl State {
         // Preserve provider fragments that cannot form one in its existing
         // opaque partial metadata, never by inventing an executable call.
         let headers: Vec<_> = self.tools.iter().enumerate()
-            .filter(|(_, tool)| !tool.started && (!tool.id.is_empty() || !tool.name.is_empty() || tool.arguments.is_some()))
+            .filter(|(_, tool)| tool.started_id.is_none() && (!tool.id.is_empty() || !tool.name.is_empty() || tool.arguments.is_some()))
             .map(|(index, tool)| json!({"index":index, "id_fragment":tool.id, "name_fragment":tool.name, "arguments_fragment":tool.arguments.as_deref().unwrap_or_default()}))
             .collect();
         if headers.is_empty() && self.finish.is_none() && self.raw_usage.is_none() {
@@ -304,18 +312,20 @@ impl State {
                 id: String::new(),
                 name: String::new(),
                 arguments: None,
-                started: false,
+                started_id: None,
             });
         }
         let tool = &mut self.tools[index];
+        let id_changed =
+            tool.started_id.is_none() && delta.id.as_ref().is_some_and(|id| !id.is_empty());
         let function = delta.function.unwrap_or_default();
         let mut arguments = function.arguments;
-        if !tool.started {
+        if tool.started_id.is_none() {
             tool.arguments = arguments.take();
         }
         if let Some(id) = delta.id {
-            if tool.started {
-                if id != tool.id {
+            if tool.started_id.is_some() {
+                if id != tool.id() {
                     return Err(self.malformed("mismatched tool_call id"));
                 }
             } else {
@@ -323,7 +333,7 @@ impl State {
             }
         }
         if let Some(name) = function.name {
-            if tool.started {
+            if tool.started_id.is_some() {
                 if name != tool.name {
                     return Err(self.malformed("mismatched tool_call name"));
                 }
@@ -333,18 +343,24 @@ impl State {
         }
         // These ceilings are Runtime's actual structural ToolCallId/ToolName
         // grammar, not Host execution quotas. Never truncate provider values.
-        if tool.id.len() > 256 || tool.name.len() > 64 {
+        if tool.id().len() > 256 || tool.name.len() > 64 {
             return Err(self.malformed("tool_call id or name exceeds limit"));
         }
-        if self.tools.iter().enumerate().any(|(other, tool)| {
-            other != index && tool.id == self.tools[index].id && !tool.id.is_empty()
-        }) {
+        if id_changed
+            && self
+                .tools
+                .iter()
+                .enumerate()
+                .any(|(other, tool)| other != index && tool.id() == self.tools[index].id())
+        {
             return Err(self.malformed("duplicate tool_call id"));
         }
         // Runtime assigns call_index by ToolCallStart order. Do not silently
         // reorder a provider's incomplete metadata across parallel calls.
         if self.tools[index].arguments.is_some()
-            && self.tools[..index].iter().any(|tool| !tool.started)
+            && self.tools[..index]
+                .iter()
+                .any(|tool| tool.started_id.is_none())
         {
             return Err(self.malformed("tool_call arguments arrived before prior call started"));
         }
@@ -356,7 +372,8 @@ impl State {
                 .name
                 .parse()
                 .map_err(|_| self.error_context.malformed("invalid tool_call name", true))?;
-            tool.started = true;
+            tool.started_id = Some(id.clone());
+            tool.id = String::new();
             self.has_output = true;
             self.pending.push_back(ModelEvent::ToolCallStart {
                 tool_call_id: id,
@@ -365,8 +382,11 @@ impl State {
             arguments = tool.arguments.take();
         }
         if let Some(arguments) = arguments {
-            let id = ToolCallId::new(&tool.id)
-                .map_err(|_| self.error_context.malformed("invalid tool_call id", true))?;
+            let id = tool
+                .started_id
+                .as_ref()
+                .expect("arguments start a tool call")
+                .clone();
             self.pending
                 .push_back(ModelEvent::tool_call_arguments_delta(id, arguments));
         }
@@ -397,7 +417,7 @@ impl State {
         {
             return Err(self.malformed("finish_reason disagrees with tool_calls"));
         }
-        if self.tools.iter().any(|tool| !tool.started) {
+        if self.tools.iter().any(|tool| tool.started_id.is_none()) {
             return Err(self.malformed("incomplete tool_call header at [DONE]"));
         }
         // Preserve the provider's exact finish reason, including future reasons
@@ -417,8 +437,11 @@ impl State {
         // argument object at End. Only the Driver can confirm a full response.
         for tool in &self.tools {
             self.pending.push_back(ModelEvent::ToolCallEnd {
-                tool_call_id: ToolCallId::new(&tool.id)
-                    .map_err(|_| self.malformed("invalid tool_call id at [DONE]"))?,
+                tool_call_id: tool
+                    .started_id
+                    .as_ref()
+                    .expect("complete tool header")
+                    .clone(),
             });
         }
         self.pending.push_back(ModelEvent::Finish { reason });

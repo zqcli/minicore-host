@@ -3,7 +3,7 @@ use crate::compaction::{ContextEstimate, HistorySnapshot};
 use minicore_host_runtime::{
     AssistantHistory, HistoryItem, LoopId, ToolResultHistory,
     model::{
-        ModelDescriptor, ModelEvent, ModelLimits, ModelStartFuture, ModelStream,
+        AssistantPart, ModelDescriptor, ModelEvent, ModelLimits, ModelStartFuture, ModelStream,
         ReasoningPreference, ToolCall,
     },
     tools::{ToolOutput, ToolResultOutcome},
@@ -67,6 +67,69 @@ fn descriptor(reasoning: ReasoningPreference, window: u64) -> ModelDescriptor {
         true,
     )
     .unwrap()
+}
+
+#[test]
+fn candidate_projection_keeps_fixed_prefix_and_tool_tail() {
+    let mut plan = plan(ReasoningPreference::Auto, ModelLimits::default());
+    let call = ToolCall::new(
+        "kept-call".parse().unwrap(),
+        "read".parse().unwrap(),
+        json!({"path": "kept.txt"}),
+        0,
+    )
+    .unwrap();
+    let output = ToolOutput::new("exact tool output").unwrap();
+    let loop_id = LoopId::new().unwrap();
+    let mut history = plan.source.items.to_vec();
+    history.extend([
+        HistoryItem::Assistant(AssistantHistory {
+            loop_id,
+            request_index: 0,
+            model: plan.descriptor.model_ref.clone(),
+            reasoning: ReasoningPreference::Auto,
+            content: vec![AssistantPart::ToolCall(call.clone())],
+            provider_replay: None,
+            finish_reason: ModelFinishReason::ToolCalls,
+            usage: Usage::default(),
+            timing: None,
+        }),
+        HistoryItem::ToolResult(ToolResultHistory {
+            loop_id,
+            request_index: 0,
+            call_id: call.tool_call_id().clone(),
+            tool_name: call.name().clone(),
+            outcome: ToolResultOutcome::Success,
+            output: output.clone(),
+        }),
+    ]);
+    plan.source.items = history.into();
+    let mut messages = vec![ModelMessage::system("Actual bound framework and role").unwrap()];
+    messages.extend_from_slice(plan.original.messages());
+    messages.extend([
+        ModelMessage::assistant(vec![AssistantPart::ToolCall(call.clone())]).unwrap(),
+        ModelMessage::tool_with_outcome(
+            call.tool_call_id().clone(),
+            output,
+            ToolResultOutcome::Success,
+        )
+        .unwrap(),
+    ]);
+    plan.original = plan.original.with_messages(messages).unwrap();
+    plan.message_offset = 1;
+    let summary = SummaryHistory {
+        content: Text::new("Kept summary"),
+    };
+    let projected = plan.project(&summary).unwrap();
+    assert_eq!(projected.messages()[0], plan.original.messages()[0]);
+    assert_eq!(
+        &projected.messages()[2..],
+        &plan.original.messages()[plan.message_offset + plan.covered_end..],
+    );
+    assert_eq!(
+        projected.messages()[1],
+        crate::compaction::plan::summary_message(&summary).unwrap()
+    );
 }
 
 /// The former Value-based encoding is an independent wire-format oracle.

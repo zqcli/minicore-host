@@ -338,7 +338,7 @@ fn usage_less_partials_do_not_poison_totals_breakdowns_or_models() {
 
 #[test]
 fn push_ingestion_is_idempotent_across_overlapping_and_replayed_slices() {
-    let mut tracker = UsageTracker::default();
+    let mut tracker = UsageTracker::new_ready();
     let agent_id = AgentId::new().unwrap();
     let sid = SessionId::new().unwrap();
     let lbl = labels(agent_id.clone(), sid.clone(), false);
@@ -366,9 +366,20 @@ fn push_ingestion_is_idempotent_across_overlapping_and_replayed_slices() {
 
     tracker.record_records(&lbl, &[r0.clone(), r1.clone()]);
     assert!(tracker.dirty);
+    let (generation, _) = tracker.snapshot_for_flush().unwrap();
+    tracker.mark_flushed(generation);
+    tracker.record_records(&lbl, &[r0.clone(), r1.clone()]);
+    assert!(
+        tracker.snapshot_for_flush().is_none(),
+        "replayed facts need no write"
+    );
     // Replay [r0, r1] + append r2, then replay [r1, r2] + append r3.
     tracker.record_records(&lbl, &[r0, r1.clone(), r2.clone()]);
     tracker.record_records(&lbl, &[r1, r2, r3]);
+    assert!(
+        tracker.snapshot_for_flush().is_some(),
+        "new positions need a write"
+    );
 
     let key = UsageTracker::session_key(&agent_id, &sid);
     let entry = tracker.sessions.get(&key).unwrap();
@@ -386,6 +397,24 @@ fn push_ingestion_is_idempotent_across_overlapping_and_replayed_slices() {
     assert_eq!(res.by_tool.len(), 1);
     assert_eq!(res.by_tool[0].calls, 1);
     assert_eq!(res.by_tool[0].ok, 1);
+
+    let (generation, _) = tracker.snapshot_for_flush().unwrap();
+    tracker.mark_flushed(generation);
+    let mut renamed = lbl;
+    renamed.title = Some("renamed after ingestion".into());
+    tracker.record_records(&renamed, &[]);
+    let (generation, snapshot) = tracker.snapshot_for_flush().unwrap();
+    let snapshot = serde_json::to_value(snapshot).unwrap();
+    assert_eq!(
+        snapshot["sessions"][&key]["title"],
+        "renamed after ingestion"
+    );
+    tracker.mark_flushed(generation);
+    tracker.record_records(&renamed, &[]);
+    assert!(
+        tracker.snapshot_for_flush().is_none(),
+        "unchanged labels need no write"
+    );
 }
 
 #[test]

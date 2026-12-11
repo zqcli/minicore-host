@@ -286,6 +286,8 @@ fn unsupported_objects_and_ownership_mismatch_are_not_rewritten() {
         let bad = serde_json::to_vec(&json).unwrap();
         fs::write(&path, &bad).unwrap();
         assert!(f.session.load().is_err());
+        assert!(f.session.read_history().is_err());
+        assert!(f.session.open_journal().is_err());
         assert_eq!(fs::read(&path).unwrap(), bad);
     }
     fs::write(&path, &original).unwrap();
@@ -296,7 +298,7 @@ fn memory_records_create_no_files_and_cannot_open_a_journal() {
     let f = Fixture::new();
     let agent_id = AgentId::new().unwrap();
     let agent = f.host.agent(agent_id.clone(), StorageMode::Memory);
-    let saved = agent
+    agent
         .save(&AgentRecord::new(
             agent_id.clone(),
             f.host.id().clone(),
@@ -311,7 +313,6 @@ fn memory_records_create_no_files_and_cannot_open_a_journal() {
             },
         ))
         .unwrap();
-    assert_eq!(saved.config_revision, 1);
     assert!(matches!(
         agent.session(SessionId::new().unwrap(), StorageMode::Persistent),
         Err(StorageError::InvalidStorageMode)
@@ -525,6 +526,7 @@ fn missing_existing_history_is_not_recreated() {
     let f = Fixture::new();
     fs::remove_file(f.history_path()).unwrap();
     assert!(f.session.load().is_err());
+    assert!(f.session.read_history().is_err());
     assert!(f.session.open_journal().is_err());
     assert!(!f.history_path().exists());
 }
@@ -1372,12 +1374,7 @@ fn concurrent_parent_child_metadata_saves_preserve_confirmed_records() {
                 agent_record.data.config_revision = revision;
                 inline_agent_mut(&mut agent_record).1.role.name =
                     format!("Agent revision {revision}");
-                assert_eq!(
-                    f.agent.save(&agent_record).unwrap(),
-                    ObjectSave {
-                        config_revision: revision,
-                    }
-                );
+                f.agent.save(&agent_record).unwrap();
             }
         });
         let session = scope.spawn(|| {
@@ -1386,12 +1383,7 @@ fn concurrent_parent_child_metadata_saves_preserve_confirmed_records() {
                 session_record.data.config_revision = revision;
                 session_record.data.effective_config.role.name =
                     format!("Session revision {revision}");
-                assert_eq!(
-                    f.session.save(&session_record).unwrap(),
-                    ObjectSave {
-                        config_revision: revision,
-                    }
-                );
+                f.session.save(&session_record).unwrap();
             }
         });
         start.wait();

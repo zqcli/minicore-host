@@ -1,28 +1,27 @@
 # Host Redundancy Review
 
-> - **Purpose**: Record the evidence, scope and smallest follow-up changes from the audit prompted by redundant Responses replay integrity machinery.
+> - **Purpose**: Record the cause, implemented simplifications and retained boundaries from the audit prompted by redundant Responses replay integrity machinery.
 > - **Baseline**: `0.17.0`, audited commit [`bded8d9`](https://github.com/zqcli/minicore-host/commit/bded8d964678c4a36d9714db3109ee9d3efa0d4c) · **Updated**: `2026-12-11`
-> - **Update when**: A finding is implemented, disproved or changes with its relevant contract. Keep reusable engineering rules in [rules.md](rules.md), not in this report.
+> - **Update when**: A finding or its relevant contract changes. Keep reusable engineering rules in [rules.md](rules.md), not in this report.
 
 ## Scope and status
 
-This is a source audit of all five Host workspace crates. Six specialist reviews
+The source audit covered all five Host workspace crates. Six specialist reviews
 covered Runtime/provider; storage/usage/workspace; owners/team/queries;
 RPC/protocol; ACP/resources/configuration; and tools/compaction. Findings were
-deduplicated and their producer-to-consumer paths checked. Tests named below are
-existing behavior coverage or proposed regression checks for a future fix; their
-existence does not mean the redundant implementation has been changed.
+deduplicated and their producer-to-consumer paths checked.
 
-**This change adds rules and an audit record. It does not implement the production
-changes below.** The earlier replay simplification is already in `bded8d9`.
-The cost descriptions identify source-level traversals, allocations or I/O;
+**R01–R16 are implemented.** Three parallel implementation groups and the primary
+reviewer completed the changes and cross-reviewed the affected boundaries. The
+additional prefix, compaction-candidate and quota-key decisions below are also
+implemented. Contract-dependent candidates have explicit keep/remove decisions;
+they are not an instruction to delete every similar-looking check.
+
+The earlier native Responses replay simplification is already in `bded8d9`.
+This follow-up extends the same rules to unused derived values, repeated
+normalization/decoding, oversized intermediate projections, no-op persistence
+and obsolete defense layers. Cost descriptions identify source-level work;
 they are not measured speedups or claims about compiler optimization.
-
-The audit extends beyond SHA-256 to derived fields without readers, repeated
-normalization/decoding, oversized intermediate projections, no-op persistence,
-and obsolete defense layers. A repeated check is not automatically redundant:
-an external input, public mutable value, asynchronous gap or changing filesystem
-can make it necessary again.
 
 ## Why the replay problem happened
 
@@ -39,309 +38,247 @@ representation trade-off. Preparing valid model input remains necessary; the
 unnecessary work was reconstructing native protocol content from a display view
 and checking that reconstruction against another local representation.
 
-The lesson from the code evolution is to ask who needs a derived value and what
-decision changes before optimizing how to compute it. Tests of a digest, range
-bookkeeping or echo receipt cannot themselves establish a production purpose.
-This diagnosis concerns the architecture, not the original authors' intentions.
-The durable rules are [Shared principles 6–9](rules.md#1-shared-engineering-and-design-principles)
+The lesson is to ask who needs a derived value and what decision changes before
+optimizing how to compute it. Tests of a digest, range bookkeeping or echo receipt
+cannot themselves establish a production purpose. This diagnosis concerns the
+architecture, not the original authors' intentions. The durable rules are
+[Shared principles 6–9](rules.md#1-shared-engineering-and-design-principles)
 and the boundary/testing additions in sections 2 and 3.
 
-## Confirmed findings and smallest follow-ups
+## Implemented findings
 
-Priority is relative within this audit: **P1** is observable data loss; **P2** is
-avoidable work on normal execution/query/startup paths; **P3** is low-frequency,
-small-object or diagnostic cleanup. These are implementation candidates, not
-instructions to remove all similar-looking checks in bulk.
+Priority describes the original finding: **P1** is observable data loss; **P2**
+is avoidable work on execution/query/startup paths; **P3** is low-frequency,
+small-object or diagnostic cleanup.
 
-### R01 · P1 · Recursive replay removal can delete tool business data
+### R01 · P1 · Preserve business keys in tool arguments
 
-In [team/history.rs](../crates/host-core/src/team/history.rs),
-`compact_history_items` receives public `HistoryRecordData`, serializes it, then
-`strip_replay_and_cap_strings` recursively removes every `provider_replay` key.
-The public response/partial DTOs have already excluded the actual internal replay
-field. A remaining key can instead be ordinary nested tool arguments or output.
-The extra defense therefore has no internal replay to remove and can alter
-legitimate data shown by `agent inspect` history.
+[team/history.rs](../crates/host-core/src/team/history.rs) no longer recursively
+removes every `provider_replay` key from public history DTOs. Those DTOs already
+exclude internal replay; a remaining structured key can belong to ordinary tool
+arguments. The renamed `cap_content_strings` keeps the actual byte budget, UTF-8
+truncation and pagination behavior. A regression preserves both top-level and
+nested-array business keys. Tool results are text in the current DTO: JSON inside
+their strings was not traversed by this old recursive key-removal code.
 
-Delete only the recursive key removal and rename the string-capping helper.
-Keep its actual byte budget, UTF-8 truncation and pagination semantics. Existing
-team history order/budget tests remain relevant; add a regression that preserves
-a nested business key with this name. Budget serialization has a real consumer
-and is not covered by this deletion.
+### R02 · P2 · Project only the requested output or tool
 
-### R02 · P2 · Small reads and watermarks reconstruct an entire Turn
+[query/output.rs](../crates/host-core/src/session/query/output.rs) selects the
+requested response/channel or tool directly from retained history. It no longer
+reconstructs every response body and tool payload before removing one entry.
+[live_output/baseline.rs](../crates/host-core/src/session/live_output/baseline.rs)
+computes watermarks from borrowed parts and builds tool states without cloning
+arguments/results. [team_slot.rs](../crates/host-core/src/session/team_slot.rs)
+also selects the requested tool state.
 
-[query/output.rs](../crates/host-core/src/session/query/output.rs) calls
-`reconstruct_turn_models(...).remove(index)` for one response/channel/range and
-`reconstruct_turn_tools(...).remove(id)` for one tool. In
-[live_output/baseline.rs](../crates/host-core/src/session/live_output/baseline.rs),
-completed-Turn baselines reconstruct model bodies only to read their lengths,
-and full tool data only to emit states. [team_slot.rs](../crates/host-core/src/session/team_slot.rs)
-also reconstructs all tools for a single completed-tool update. Normal completion
-evicts the live model/tool maps, so this is an ordinary retained-history path.
+The live-body read path remains unchanged. Last-record-wins response selection,
+reasoning/text channel order, empty and opaque-only responses, UTF-8 ranges,
+source/revision facts and tool settlement/delegations remain covered. Selection
+uses the existing records; no new cache or persistent index was added.
 
-Select the requested response/channel or tool directly. Compute watermarks from
-part lengths and tool states without materializing unrelated bodies/arguments.
-Start with a simple target-only projection; no new cache or persistent index is
-needed. This also reduces work performed under the Session owner lock.
-Preserve last-record-wins behavior, partial/complete response indices, empty
-channels, opaque reasoning, UTF-8 range rules and delegation facts. Existing
-query tests cover empty/tool-only responses and queryability after save failure;
-targeted output-watermark and tool-selection coverage is needed when implementing.
+### R03 · P2 · Borrow the first history item for the team tail
 
-### R03 · P2 · A first-item consumer receives a cloned history
+[BoundPrompt::prepare](../crates/host-core/src/runtime_resources/prompt.rs) now
+passes the first borrowed history item to
+[team_tail::project_with_anchors](../crates/host-core/src/runtime_resources/team_tail.rs).
+It no longer collects a cloned history vector whose other items have no reader.
+This removes record/parts traversal and container copies; most payloads were
+already shared through `Arc`. Head markers, anchors and provenance indices still
+govern compaction resets and append-only prompt placement.
 
-[BoundPrompt::prepare](../crates/host-core/src/runtime_resources/prompt.rs)
-unconditionally collects cloned `HistoryItem`s before preparing every Step.
-Its sole reader is the optional team-tail projection, whose
-[project_with_anchors](../crates/host-core/src/runtime_resources/team_tail.rs)
-only reads `history.first()`. With no team tail the entire copy is unused; with
-a tail all but the first item is unused.
-
-Keep the `Copy` history view and pass its first borrowed item. This removes the
-whole-record/parts traversal and container copies. Most text, arguments and
-replay payloads are shared by `Arc`, so this is not a deep copy of every payload.
-Keep the head marker, anchors and provenance indices: they govern compaction
-resets and append-only prompt placement. Existing team-tail and real-Host prefix
-refresh/input-provenance tests constrain those semantics.
-
-### R04 · P2 · Truncated command results clone the discarded full streams
+### R04 · P2 · Avoid cloning discarded command streams
 
 [CommandResult::for_model / for_model_spilled](../crates/host-core/src/local_tools/records.rs)
-construct new stdout/stderr projections, then use `..self.clone()` for the other
-fields. That derived clone includes the original `String`/`Vec<u8>` streams,
-which are immediately discarded. The spilled variant is used for normal bash
-exit and timeout results in [command.rs](../crates/host-core/src/local_tools/command.rs).
+construct results from scalar fields, projected stdout/stderr and a clone of
+`cleanup_errors`. They no longer use `..self.clone()` to copy the complete streams
+and immediately discard them. The borrowed public interface, complete owner
+output, head/tail limits, exact non-UTF-8 bytes, spill files and cleanup facts stay.
 
-Construct the result from scalar fields, projected streams and a clone of
-`cleanup_errors` only. Keep the public borrowed interface. Preserve complete
-owner output, model head/tail limits, exact non-UTF-8 bytes, spill files and real
-process/cleanup facts. Existing large-output, nonzero-exit, timeout and spill
-tests cover the observable behavior; no clone-count test framework is needed.
+### R05 · P2 · Skip duplicate usage bootstrap and unchanged writes
 
-### R05 · P2 · Usage startup repeats a scan and marks unchanged data dirty
+[ensure_usage_ready_owned](../crates/host-core/src/host/usage.rs) reports whether
+this call completed the cold-history bootstrap. Startup skips its second scan
+only in that case. Existing indexes still receive catch-up; an interrupted
+bootstrap remains retryable through the original record-position deduplication.
 
-In [host/usage.rs](../crates/host-core/src/host/usage.rs), a missing index makes
-`ensure_usage_ready_owned` scan cold histories to bootstrap. The startup caller
-then unconditionally scans them again. Cold reads do not populate a shared
-history cache, so this repeats disk reading and decoding before record-position
-deduplication discards already ingested entries.
+[UsageLedger::record_records](../crates/host-core/src/usage/tracker.rs) marks dirty
+only for a new entry, changed labels or an advanced ingestion position. Unchanged
+catch-up does not submit another index write. Position advancement without token
+usage still counts as a change. Dirty generations, writer ownership, root leases
+and flush barriers retain their concurrent-persistence responsibilities.
 
-Separately, [UsageLedger::record_records](../crates/host-core/src/usage/tracker.rs)
-unconditionally calls `mark_dirty`, even when labels and ingested positions are
-unchanged. Opening an already up-to-date index can therefore schedule another
-whole-index write/sync despite adding no facts.
+### R06 · P2 · Decode subscription baselines once
 
-Return a local indication that bootstrap already performed startup catch-up;
-skip only that duplicate scan. Mark dirty only for a new entry, changed labels
-or an advanced ingestion position. Keep the normal catch-up for an existing
-stale index, `dirty_generation`, writer ownership and flush barriers. Do not use
-activity timestamps as a substitute for confirmed-history positions. Existing
-missing-index/restart/deletion and overlapping-ingestion tests are relevant;
-extend the no-op case to check the absence of a newly dirty snapshot.
+[Pending::receive](../crates/host/src/rpc/client.rs) extracts and validates only
+`subscription_id`; the final caller decodes the full baseline once. Existing
+early/late notification correlation and cancellation cleanup remain intact.
+A real-Host relay regression returns a valid ID with a malformed baseline,
+checks that the identified server subscription is unsubscribed, and verifies
+that subsequent subscription and ordinary RPC calls still work.
 
-### R06 · P2 · Subscription correlation decodes the full baseline for an ID
-
-[Pending::receive](../crates/host/src/rpc/client.rs) clones a reply `Value` and
-decodes `SubscribeResult<StateEvent>` only to obtain `subscription_id`. The
-generic `call` then decodes that same complete result again for the caller.
-
-The receiver should extract and validate only the ID; the final consumer should
-decode the full baseline once. Keep early notifications, completed setup
-correlation, late replies after timeout, resync termination and unsubscribe on
-cancellation. After ID-only registration, a failure to decode the remaining
-baseline must trigger `PendingCall` cleanup and unsubscribe the identified
-server subscription. Existing observation ordering/correlation tests cover the
-races; add this malformed-baseline cleanup
-case when implementing. Do not replace these correlation states with a new cache.
-
-### R07 · P2 · TurnResult creates and then recopies disposable DTOs
+### R07 · P2 · Consume temporary TurnResult rows
 
 [retained_result_snapshot](../crates/host-core/src/session/query/mod.rs) and
-[turn_result_snapshot / project_records](../crates/host-core/src/session/transcript/saved.rs)
-first project native records into an owned `Vec<HistoryRecordData>`, then borrow
-that temporary vector and clone its item/partial/delegation contents again.
-The intermediate rows have no other consumer.
+[saved::project_records](../crates/host-core/src/session/transcript/saved.rs)
+use an iterator of owned public rows. The final projection moves item, partial,
+terminal and delegation fields instead of cloning them from a disposable vector.
+Native/public projection, filtering, positions, timestamps, source and usage facts
+remain unchanged across retained and cold results.
 
-Let the final projection consume an iterator of owned rows and move their fields.
-Preserve the native-to-public projection, Turn filtering, recorded usage, tree
-positions and retained/saved result equivalence. The accepted-history-after-save-
-failure and native-position/input-time tests provide actual contract coverage.
+### R08 · P2 · Move owned ACP JSON to its consumer
 
-### R08 · P2 · Owned ACP JSON is copied at each forwarding layer
+[dispatch_frame](../crates/host-core/src/acp/protocol/transport.rs) takes owned
+reply/update fields and moves updates to their listener or pre-attach usage
+buffer. Error precedence, permissions, command discovery and listener races stay.
+[ACP configuration handling](../crates/host-core/src/acp/protocol/mod.rs) likewise
+consumes owned options. [MCP handle_tool_call](../crates/host-core/src/acp/mcp/tools.rs)
+borrows params before cloning only fields needed by the execution task, while
+[wrap_session_context](../crates/host-core/src/runtime_resources/prompt.rs)
+consumes its locally built map. No JSON cache or transport layer was added.
 
-[dispatch_frame](../crates/host-core/src/acp/protocol/transport.rs) owns its `msg`
-but clones `result`, or clones `params` and then `update`; the buffered-usage
-branch clones the update once more. Ordinary streaming updates therefore copy
-the same JSON subtree at multiple levels before dropping their original owner.
+### R09 · P2 · Transfer ACP staging payloads into formal history
 
-Consume those fields with `take`/`remove`, then move the update to its selected
-consumer. Keep error precedence, async permissions, command discovery, usage
-buffering before listener attachment and the original update content. Existing
-command-catalog and real ACP/MCP tests are useful but do not directly cover every
-dispatch branch; any added tests should target those behaviors.
+[commit_wave_assistant](../crates/host-core/src/acp/projector.rs) takes reasoning,
+text and tool arguments from staging. Tracked tool IDs and settlement state stay
+available for later waves, cancellation and final usage. This avoids copying
+argument trees and retaining consumed staging buffers, not every String-to-Arc
+conversion.
 
-The same ownership rule applies to two smaller sites: borrow `params` in
-[MCP handle_tool_call](../crates/host-core/src/acp/mcp/tools.rs) before copying only
-the fields needed by the execution task, and consume the locally created map in
-[wrap_session_context](../crates/host-core/src/runtime_resources/prompt.rs).
-Neither needs another transport abstraction or JSON cache.
+`assistant_committed` is set before the sink call and is not evidence of durable
+acceptance. Projector tests cover rejection before acceptance and acceptance
+followed by an error without duplicate resubmission. The existing real-owner
+save-failure test separately verifies that accepted formal history remains
+queryable after persistence fails. These are distinct layers of coverage.
 
-### R09 · P2 · Submitting ACP waves copies and retains staging payloads
-
-[commit_wave_assistant](../crates/host-core/src/acp/projector.rs) marks a wave
-submitted using `assistant_committed`, then clones reasoning and tool arguments
-and copies text into the formal history. Original arguments remain in the tracked-tool map until the end
-of the Turn, although later settlement only needs its lifecycle fields.
-
-The proposed simplification moves staging content into the history with
-`mem::take` and mutable tool lookup; retain IDs, settlement state and the tracking
-records. This avoids argument-tree copies and retained staging buffers, not every String-to-Arc
-conversion. Preserve assistant-before-tool-result ordering, earlier-wave cleanup,
-final usage and commit-failure handling. The flag is set before the sink call,
-so it is not proof of durable acceptance. Verify both rejection before acceptance
-and acceptance followed by a flush failure before applying the ownership change;
-the existing recording sink always succeeds. Existing pre-steer/multi-wave and
-earlier-wave cancellation tests are the starting point, not coverage of those
-failure cases.
-
-### R10 · P2 · One storage operation reopens the same owner metadata chain
+### R10 · P2 · Reuse one validated directory within a storage operation
 
 [SessionStore::open_journal](../crates/host-core/src/storage/objects.rs) and
-[read_history](../crates/host-core/src/storage/journal/read.rs) call `load` and
-then independently obtain the directory again. Both routes traverse Host/Agent
-ownership metadata; the first also opens the history for existence before the
-actual reader/writer opens it. The immediate repeat performs disk reads and
-strict decoding of the same ancestor records.
+[read_history](../crates/host-core/src/storage/journal/read.rs) obtain the directory
+once and load metadata through a private `load_from_directory` helper. They no
+longer reopen the complete ancestor chain or probe history existence before the
+actual reader/writer opens it. Standalone `load` retains its existence contract.
 
-Within one operation, obtain a validated directory handle once and use a private
-load-from-that-directory path. Preserve checks on the actual handle and file
-identity when opening it. This is a scoped reuse proposal, not permission to
-cache trusted directories indefinitely. Ownership mismatches, path replacement,
-lease/FileStamp checks, atomic writes and unknown external mutations remain real
-boundaries. Storage owner-listing, lease, concurrent-save and mutation-rejection
-tests must still pass.
+The actual metadata/history operations still verify attachment, ownership, schema,
+permissions and file identity. History opening does not create a missing file.
+Lease/FileStamp checks, atomic writes and rejection of changed external files
+remain. Tests explicitly exercise missing history and mismatched Session metadata
+through load, history read and journal open. Reuse is scoped to one operation.
 
-### R11 · P3 · The private configuration helper repeats a public check
+### R11 · P3 · Keep validation at public configuration entries
 
-[HostResourceBuilder](../crates/host-core/src/runtime_resources/builder.rs) passes
-the same unmodified configuration through `prepare`, `prepare_with_sources`, and
-[PreparedHostConfiguration::new](../crates/host-core/src/configuration.rs);
-each calls `HostConfig::validate`. This is startup/reload work, not per-Step work.
+[HostResourceBuilder](../crates/host-core/src/runtime_resources/builder.rs) no
+longer validates the same unmodified configuration in its private helper.
+`prepare` and `prepare_with_credentials` each validate before preparing resources;
+the independently public `PreparedHostConfiguration::new` also validates.
+The ordinary prepare chain drops from three passes to two. Credential, resource
+and tool-declaration checks continue to validate their separate facts.
 
-Keep the check in `prepare`; move the private helper's check into
-`prepare_with_credentials`. Retain the independent check in the public
-`PreparedHostConfiguration::new`. This reduces the ordinary `prepare` chain from
-three passes to two without adding a validated/unchecked wrapper system. Credential,
-resource and tool-declaration checks address different facts and stay.
+### R12 · P3 · Reuse owned configuration and borrow read-only fields
 
-### R12 · P3 · Configuration helpers copy values used only temporarily
+[SessionConfig::from_agent](../crates/host-protocol/src/config/patch.rs) applies
+patches through a private consuming helper. Public borrowed `apply_patch` keeps
+its independent-snapshot and original-on-failure semantics.
+[AgentCreate::validate](../crates/host-protocol/src/message.rs) borrows defaults,
+and [AgentConfigurationResult::validate](../crates/host-protocol/src/reload.rs)
+validates a borrowed key without a temporary copied DTO.
 
-[SessionConfig::from_agent](../crates/host-protocol/src/config/patch.rs) constructs
-an owned configuration and calls borrowed `apply_patch`, which immediately clones
-the entire temporary. A private consuming patch helper lets `from_agent` reuse
-its owned value while public `apply_patch` keeps its independent-snapshot
-semantics. Preserve candidate validation and the original-on-failure contract.
-
-In [AgentCreate::validate](../crates/host-protocol/src/message.rs), borrow the
-optional default-session options instead of cloning them for read-only access.
-In [AgentConfigurationResult::validate](../crates/host-protocol/src/reload.rs),
-validate the borrowed key instead of constructing a temporary DTO containing its
-copy. These are local ownership changes, not a generic validation framework.
-
-### R13 · P3 · Owning constructors are used as throwaway validators
+### R13 · P3 · Validate owned strings without a throwaway allocation
 
 `TryFrom<String>` for [ToolCallId](../crates/host-protocol/src/id.rs) and
-[ModelRef](../crates/host-protocol/src/config/mod.rs) call `Self::new(&value)?`,
-discard the newly allocated `Box<str>`, then consume the original string.
-Use one private borrowed validator from both constructors. Preserve the exact
-grammar. The redundant allocation is the discarded box; `into_boxed_str` can
-reuse the existing string allocation, so do not claim two fresh allocations in
-every case.
+[ModelRef](../crates/host-protocol/src/config/mod.rs) shares a private borrowed
+validator with `new`, then consumes its original string. The accepted grammar
+stays unchanged. The removed allocation was a discarded validation-only box;
+`into_boxed_str` may reuse the caller's allocation.
 
-### R14 · P2/P3 · Known internal decoding paths repeat work
+### R14 · P2/P3 · Remove proven repeated decoding and header work
 
-- [Responses events](../crates/host-provider/src/responses/events.rs): after typed
-  event decoding fails, the fallback parses a `Value`, then
-  [extract_upstream_error](../crates/host-provider/src/error/extract.rs) reparses
-  the same bytes. Reuse a Value-based error extractor while retaining the raw
-  HTTP/plaintext entry. This affects fallback/error/extension handling, not every
-  ordinary token. Preserve top-level error precedence, request IDs, output facts
-  and secret redaction.
-- [AssistantPart / ModelMessage deserialization](../crates/host-runtime/src/model/message.rs):
-  a text part is normalized then immediately rescanned; the replay message branch
-  normalizes its already decoded parts again. Remove only these proven local
-  duplicate passes. Keep final emptiness/tool-order validation and public API
-  checks for independently constructed values.
-- [Chat stream tool headers](../crates/host-provider/src/stream/mod.rs): the fixed
-  tool ID is reconstructed on start, argument deltas and end, while duplicate
-  IDs are scanned across all tools on every delta. Keep the validated ID in the
-  existing started state and check duplicates when a header changes. Preserve
-  fragmented headers, mutation rejection, ordering and non-executable partial
-  calls. Do not add parallel cached state beside the existing state machine.
+- [Responses event fallback](../crates/host-provider/src/responses/events.rs)
+  uses a [Value-based error extractor](../crates/host-provider/src/error/extract.rs)
+  instead of reparsing the same JSON bytes. The raw HTTP/plaintext entry, error
+  precedence, request IDs and secret redaction remain.
+- [AssistantPart / ModelMessage decoding](../crates/host-runtime/src/model/message.rs)
+  no longer rescans a just-normalized part or normalizes already decoded replay
+  parts again. Final message validation and public mutable-value checks remain.
+- [Chat stream tools](../crates/host-provider/src/stream/mod.rs) retain the typed
+  ID in their existing started state. Duplicate-ID scans run when an ID changes;
+  argument-only deltas and end events reuse the validated ID. Fragmented headers,
+  header mutation rejection, ordering and non-executable partial calls stay.
 
-### R15 · P3 · Echo receipts and unused wrappers have no production reader
+### R15 · P3 · Remove echo receipts and unused wrappers
 
-[ObjectSave](../crates/host-core/src/storage/objects.rs) returns the input record's
-`config_revision`. In-repository production callers only need success; tests
-compare the echo to the input. Return `Result<()>` and remove the receipt and
-echo-only assertions, keeping actual persistence/read-back tests. This changes
-the public Rust API, so record that explicitly; it does not change disk or wire
-formats. External consumers cannot be inferred from an in-repository search.
+[ObjectSave](../crates/host-core/src/storage/objects.rs) was only an echo of the
+input `config_revision`. It is removed; `HostStore::save_host`, `AgentStore::save`
+and `SessionStore::{create, create_with_history, save}` now return
+`Result<(), StorageError>`. Real writes, failures and read-back tests remain.
+This is a public Rust API change; disk and wire formats are unchanged.
 
-The `#[allow(dead_code)]` `from_slice`/`from_str` wrappers in
-[strict_json.rs](../crates/host-core/src/storage/strict_json.rs) have no callers
-outside this unused wrapper pair. Remove them without replacing them. This does
-not imply that the used strict decoder or its preservation contract is redundant.
+The unused `strict_json::from_slice`/`from_str` wrapper pair and the redundant
+`load_without_agent` wrapper are also removed. The used strict decoder retains
+its preservation contract, as explained below.
 
-### R16 · P3 · Debug formatting serializes an entire schema to count bytes
+### R16 · P3 · Remove decorative Debug serialization
 
-[ToolSpec::fmt](../crates/host-runtime/src/tools/tool.rs) uses
-[json_bytes](../crates/host-runtime/src/value.rs) to traverse and serialize the
-complete tool schema into a counting writer. Its only consumer is `schema_bytes`
-in Debug output. Remove that decorative measurement and its now-private orphan
-helper; keep name, cheap lengths/key counts and redaction coverage. This runs
-when Debug is formatted, not on every model request.
+[ToolSpec::fmt](../crates/host-runtime/src/tools/tool.rs) no longer serializes a
+whole schema merely to print `schema_bytes`. Its unused `json_bytes` counting
+writer is removed from [value.rs](../crates/host-runtime/src/value.rs). Names,
+cheap lengths/key counts and redaction checks remain. This saves work when Debug
+is formatted; it was not part of every model request.
 
-## Candidates that require a contract or lifecycle decision
+## Resolved contract and lifecycle candidates
 
-| Candidate | Why the extra work exists | Decision needed before simplifying |
-|---|---|---|
-| Storage `strict_json::decode`: decode, re-encode, recursively compare | Rejects unsupported nested fields and normalization/data loss; several nested Runtime types do not enforce the same policy alone | Decide whether native codecs will enforce that policy directly, preserve extensions, or intentionally relax rejection. Removing `preserve` alone changes accepted stored input. Keep duplicate-field/exact-number/corruption tests relevant to the chosen policy. |
-| Recursive public DTO and broad history validation | Public mutable fields and in-process callers can bypass deserialization or change values | Do not remove public full validation merely because wire decoding already checked children. Small repeated checks rarely justify new local/full or trusted/unchecked frameworks. |
-| Chat `ProviderReplay` finish/usage metadata | Next Chat request does not send these fields, but raw diagnostics/partial facts are retained by the current contract | Decide whether those facts need persistence. If unnecessary, remove the complete wrapper path; if needed, document the diagnostic consumer accurately. |
-| Pinned prompt prefix hit still prepares catalog inputs | A Turn builds model strings/subagent text that a pinned context may ignore | Move construction to the existing miss path only if binding-time configuration, capability activation, reload and compaction refresh semantics stay intact. No second cache. |
-| Bridge plugin synchronization before deciding to reuse ACP process | Repeated mkdir/read/compare may also restore externally modified plugin files | Establish when the live backend reads the files and the intended repair policy before restricting synchronization to spawn. |
-| `CompactionCandidate.request` retention | Host does not send that stored request directly, but its construction drives continuation removal/NoProgress and the type is a public API | Separate retaining the field from computing the valid candidate. Preserve post-commit prefix refresh and the public API decision. |
+| Candidate | Decision and concrete reason |
+|---|---|
+| Storage `strict_json::decode` round trip | **Keep.** It enforces unknown nested-field rejection, exact-number preservation and rejection of normalization/data loss across generic Host configuration and Runtime types. Removing it changes accepted stored input; replacing it with field tracking or another decoder would add a new framework. Only unused wrappers were removed. |
+| Recursive public DTO / broad history validation | **Keep public boundaries.** Mutable fields and in-process callers can bypass deserialization. R11–R14 remove proven local repetition without adding trusted/unchecked wrapper types. |
+| Chat `ProviderReplay` finish/usage metadata | **Keep diagnostic and partial facts.** These are not fields sent in the next Chat request; raw unknown finish reasons and partial failure data have a documented diagnostic purpose in the [provider contract](../crates/host-provider/README.md). |
+| Pinned prefix still prepares ignored inputs | **Implemented.** [Native binding](../crates/host-core/src/runtime_resources/harness.rs) checks the existing pinned agent context before building model-name strings and subagent text. Misses retain lazy rendering after capability activation. Existing Sessions stay pinned across Host reloads and refresh at manual/automatic compaction; structural Session updates still invalidate the prefix. No second cache. |
+| Bridge synchronization before ACP process reuse | **Keep.** Existing synchronization also repairs externally modified plugin files before a Turn. Moving it to spawn changes that repair behavior, and there is no established contract that a live backend only reads these files at spawn. No unsupported lifecycle assumption is introduced. |
+| `CompactionCandidate.request` | **Removed.** The candidate no longer retains an unused complete request. Temporary projection still validates the candidate, drives continuation fallback and estimates NoProgress. The Host prepares the next prompt after owner commit and prefix refresh. Removing this public Rust field is an API break, not a storage/wire change. |
 
-An adjacent correctness issue surfaced in [ACP quota caching](../crates/host-core/src/acp/quota.rs):
-the key uses profile/directory/command while probing also depends on auth method
-and explicit environment. Different configurations can share a cached result.
-The cache is useful because it skips a subprocess; review its identity inputs
-separately instead of removing it as redundancy.
+An adjacent correctness issue in [ACP quota caching](../crates/host-core/src/acp/quota.rs)
+is fixed: the private structured key now includes auth method, explicit environment
+and the isolated usage home in addition to profile/directory/command. Configurations
+that probe different accounts/environments no longer share results. The existing
+subprocess cache remains useful. Keys are not serialized or Debug-formatted; real
+mock-AGY process tests check cache separation, reuse and public-response redaction.
 
 ## Mechanisms deliberately retained
 
 | Mechanism | Concrete consumer or changing boundary |
 |---|---|
 | Live workspace content hashes, path/handle checks and repeated pre-write capture | Files/symlinks can change between observation and replacement; prevent stale reads/writes from claiming success. |
-| Host configuration fingerprint, workspace/query identity and ACP process fingerprint | Select publication, cursor scope or process reuse; these are identity/invalidation keys rather than replay self-proof. Release artifact checksums also retain their distribution-integrity purpose. |
-| Storage leases, FileStamp, confirmed-prefix reconciliation and atomic persistence | External mutation, canceled writers and interrupted writes change what can safely be accepted as confirmed state. |
-| Usage ledger, ingestion positions and dirty generations | Actual aggregate queries, deleted/memory-session retention, deduplication and concurrent-flush correctness. R05 targets no-op work around them. |
+| Host configuration fingerprint, workspace/query identity and ACP process fingerprint | Select publication, cursor scope or process reuse; these are identity/invalidation keys. Release checksums retain their distribution-integrity purpose. |
+| Storage leases, FileStamp, confirmed-prefix reconciliation and atomic persistence | External mutation, canceled writers and interrupted writes affect confirmed state. |
+| Usage ledger, ingestion positions and dirty generations | Aggregate queries, deleted/memory-session retention, deduplication and concurrent flush correctness. R05 removes no-op work around them. |
 | Compactor revision/identity/cancellation/snapshot checks | Model work spans an asynchronous interval; configuration, active Turn and history can change before commit. |
-| RPC early/late subscription correlation and output overlap/UTF-8 checks | Real notification/reply ordering, cancellation, reconnect baseline and independently received output ranges. |
-| Native MCP result versus AGY-visible text, and native Responses replay versus display parts | Different consumers and content contracts; AGY text can include a team tail that must not pollute native tool history. |
-| Tool argument parsing, permission/owner admission and process cleanup facts | Convert untrusted tool requests into authorized execution and distinguish request cancellation from actual process/pipe termination. |
-| Tree index, prefix/team-tail state, command catalog and usage-attach buffer | Bounded history navigation, prompt-prefix semantics and real asynchronous capability/listener arrival. |
+| RPC early/late correlation and output overlap/UTF-8 checks | Notification/reply ordering, cancellation, reconnect baselines and independently received ranges. |
+| Native MCP result versus AGY-visible text, and native Responses replay versus display parts | Different consumers; AGY-visible team tails must not pollute native tool history. |
+| Tool parsing, permission/owner admission and process cleanup facts | Convert untrusted requests into authorized execution and distinguish cancellation from actual termination. |
+| Tree index, prefix/team-tail state, command catalog and usage-attach buffer | History navigation, prompt semantics and asynchronous capability/listener arrival. |
 
-## Suggested implementation order
+## Compatibility and verification
 
-1. Fix R01 with a business-key preservation regression.
-2. Remove the direct normal-path waste in R02–R09, grouping changes by owner or
-   transport so existing behavior tests stay focused. Use selection, borrowing,
-   moving and change detection rather than new caches or validation layers.
-3. Handle R10 with filesystem-boundary review; make R11–R16 small independent
-   cleanups and call out the ObjectSave public API change.
-4. Resolve the contract candidates independently. The source audit does not
-   establish that every check in the repository is unnecessary or that any
-   particular percentage of runtime will be saved.
+The follow-up makes two public Rust API changes: storage saves no longer return
+`ObjectSave`, and `CompactionCandidate` no longer exposes `request`. In-repository
+callers are updated; external Rust consumers must adapt if they used those APIs.
+This follow-up changes neither RPC/storage schemas nor dependencies and introduces
+no validation framework, persistent index or additional cache.
+
+The complete [workspace gate](../scripts/check.sh) passes: whitespace, formatting,
+strict Clippy, all targets, doctests and strict rustdoc. Local Linux coverage is
+1,305 unit/integration tests plus 7 doctests. Four existing performance measurements
+and the authenticated live-AGY case remain explicitly ignored; mock-process ACP
+tests do not establish live-account compatibility.
+
+Focused regressions cover business-key preservation, target output/tool projection,
+watermarks, usage no-op writes, malformed subscription cleanup, ACP ownership and
+sink failures, quota identity, storage rejection, prefix refresh and compaction
+projection. Cross-review checked producer/consumer paths and retained owner,
+filesystem and asynchronous boundaries.
+
+An unregistered 2,122-line `session/query/history_tests.rs` file used obsolete APIs
+and did not participate in test execution. It is removed after moving its useful
+repeated-input position/timestamp case into registered `query/saved_tests.rs`;
+current registered tests already cover the other live/cold lifecycle contracts.
+Its deletion is test cleanup and must not be counted as production simplification
+or as removal of 2,122 lines of previously running coverage.

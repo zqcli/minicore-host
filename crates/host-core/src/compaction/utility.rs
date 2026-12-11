@@ -250,8 +250,7 @@ async fn generate_inner(
         }
         None => {}
     }
-    let mut request = plan.project(&summary)?;
-    let mut after_estimated = estimate_request_tokens(&request)?;
+    let mut after_estimated = estimate_request_tokens(&plan.project(&summary)?)?;
     // If re-attaching a verbatim instruction prevents overall token reduction,
     // fall back to the structured summary + continuation note before failing.
     if after_estimated >= plan.original_estimated_tokens && matches!(continuation, Some(Some(_))) {
@@ -259,8 +258,7 @@ async fn generate_inner(
             "{}\n\n{continuation_block}",
             base_summary.content.as_str(),
         ));
-        request = plan.project(&summary)?;
-        after_estimated = estimate_request_tokens(&request)?;
+        after_estimated = estimate_request_tokens(&plan.project(&summary)?)?;
     }
     if after_estimated >= plan.original_estimated_tokens {
         return Err(CompactionError::NoProgress);
@@ -272,7 +270,6 @@ async fn generate_inner(
         source: plan.source.clone(),
         covered_end: plan.covered_end,
         summary,
-        request,
         before_tokens: plan.estimate.input_tokens,
         after_tokens,
         utility_usage: Vec::new(),

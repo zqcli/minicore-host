@@ -161,11 +161,11 @@ impl SessionController {
             return Ok(result);
         }
         let source = self.lock().info.config.source;
-        let rows = saved?
+        let saved = saved?;
+        let rows = saved
             .iter()
-            .map(|r| HistoryRecordData::from_record(r, source))
-            .collect::<Vec<_>>();
-        let (history, partials, terminal) = project_records(id, &rows);
+            .map(|r| HistoryRecordData::from_record(r, source));
+        let (history, partials, terminal) = project_records(id, rows);
         let data = TurnResultData {
             info: None,
             config: None,
@@ -194,34 +194,34 @@ impl SessionController {
 
 pub(in crate::session) fn project_records(
     id: &TurnId,
-    rows: &[HistoryRecordData],
+    rows: impl IntoIterator<Item = HistoryRecordData>,
 ) -> (
     Vec<TurnHistoryItemData>,
     Vec<TurnPartialData>,
     Option<SavedTurnTerminal>,
 ) {
     let (mut history, mut partials, mut terminal) = (Vec::new(), Vec::new(), None);
-    for row in rows.iter().filter(|r| r.turn_id.as_ref() == Some(id)) {
-        match &row.item {
+    for row in rows.into_iter().filter(|r| r.turn_id.as_ref() == Some(id)) {
+        match row.item {
             HistoryItemData::Partial { partial } => partials.push(TurnPartialData {
                 position: row.position,
                 recorded_at: row.recorded_at,
                 response_index: row.response_index.expect("native partial response index"),
-                partial: partial.clone(),
+                partial,
             }),
             HistoryItemData::TurnFinished { terminal: facts } => {
                 terminal = Some(SavedTurnTerminal {
                     position: row.position,
                     recorded_at: row.recorded_at,
-                    terminal: facts.clone(),
+                    terminal: facts,
                 })
             }
-            _ => history.push(TurnHistoryItemData {
-                delegations: row.delegations.clone(),
+            item => history.push(TurnHistoryItemData {
+                delegations: row.delegations,
                 position: row.position,
                 recorded_at: row.recorded_at,
                 response_index: row.response_index,
-                item: row.item.clone(),
+                item,
             }),
         }
     }

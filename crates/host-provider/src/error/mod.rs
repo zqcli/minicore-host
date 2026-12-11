@@ -27,7 +27,9 @@ mod tests;
 use extract::{
     MAX_ERROR_MESSAGE_CHARS, is_context_overflow_code, is_quota_code, redact_and_bound, summary,
 };
-pub(crate) use extract::{UpstreamError, extract_upstream_error, retry_after};
+pub(crate) use extract::{
+    UpstreamError, extract_upstream_error, extract_upstream_error_value, retry_after,
+};
 use transport::find_io_kind;
 pub(crate) use transport::{
     FrameError, TimeoutScope, connect_unavailable_with_message, describe_io_kind, describe_kind,

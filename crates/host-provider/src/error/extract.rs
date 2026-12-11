@@ -127,6 +127,54 @@ impl UpstreamError {
     }
 }
 
+pub(crate) fn extract_upstream_error_value(value: &Value, secrets: &[String]) -> UpstreamError {
+    if value.is_string() {
+        return UpstreamError::from_inner(value, secrets);
+    }
+    let Some(root) = value.as_object() else {
+        return UpstreamError::default();
+    };
+    let top_req = root
+        .get("request_id")
+        .and_then(Value::as_str)
+        .and_then(|v| redact_and_bound(v, secrets, 256));
+    let resp = root.get("response").and_then(Value::as_object);
+    let has_output = resp
+        .and_then(|r| r.get("output"))
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    if let Some(err) = root
+        .get("error")
+        .filter(|v| !v.is_null())
+        .or_else(|| resp.and_then(|r| r.get("error")).filter(|v| !v.is_null()))
+    {
+        let mut out = UpstreamError::from_inner(err, secrets);
+        if out.message.is_none() {
+            out.message = UpstreamError::from_obj(root, secrets, true).message;
+        }
+        out.request_id = out.request_id.or(top_req);
+        out.has_response_output = has_output;
+        return out;
+    }
+    let mut out = UpstreamError::from_obj(root, secrets, false);
+    out.request_id = out.request_id.or(top_req);
+    out.has_response_output = has_output;
+    out.is_error_envelope = match out.raw_type.as_deref() {
+        Some("error") => true,
+        Some(t) => {
+            !t.starts_with("response.")
+                && (t.ends_with("_error") || t.ends_with(".error") || t.ends_with(".failed"))
+                && (out.message.is_some() || out.raw_code.is_some())
+        }
+        None => {
+            !root.contains_key("choices")
+                && !root.contains_key("response")
+                && (out.message.is_some() || out.raw_code.is_some())
+        }
+    };
+    out
+}
+
 /// Unified parser for `{ "error": { ... } }`, `{ "error": "..." }`,
 /// `{ "message", "code" }`, `{ "response": { "error": ... } }`, and plain text.
 pub(crate) fn extract_upstream_error(body: &[u8], secrets: &[String]) -> UpstreamError {
@@ -137,51 +185,7 @@ pub(crate) fn extract_upstream_error(body: &[u8], secrets: &[String]) -> Upstrea
         return UpstreamError::default();
     }
     if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
-        if value.is_string() {
-            return UpstreamError::from_inner(&value, secrets);
-        }
-        let Some(root) = value.as_object() else {
-            return UpstreamError::default();
-        };
-        let top_req = root
-            .get("request_id")
-            .and_then(Value::as_str)
-            .and_then(|v| redact_and_bound(v, secrets, 256));
-        let resp = root.get("response").and_then(Value::as_object);
-        let has_output = resp
-            .and_then(|r| r.get("output"))
-            .and_then(Value::as_array)
-            .is_some_and(|a| !a.is_empty());
-        if let Some(err) = root
-            .get("error")
-            .filter(|v| !v.is_null())
-            .or_else(|| resp.and_then(|r| r.get("error")).filter(|v| !v.is_null()))
-        {
-            let mut out = UpstreamError::from_inner(err, secrets);
-            if out.message.is_none() {
-                out.message = UpstreamError::from_obj(root, secrets, true).message;
-            }
-            out.request_id = out.request_id.or(top_req);
-            out.has_response_output = has_output;
-            return out;
-        }
-        let mut out = UpstreamError::from_obj(root, secrets, false);
-        out.request_id = out.request_id.or(top_req);
-        out.has_response_output = has_output;
-        out.is_error_envelope = match out.raw_type.as_deref() {
-            Some("error") => true,
-            Some(t) => {
-                !t.starts_with("response.")
-                    && (t.ends_with("_error") || t.ends_with(".error") || t.ends_with(".failed"))
-                    && (out.message.is_some() || out.raw_code.is_some())
-            }
-            None => {
-                !root.contains_key("choices")
-                    && !root.contains_key("response")
-                    && (out.message.is_some() || out.raw_code.is_some())
-            }
-        };
-        return out;
+        return extract_upstream_error_value(&value, secrets);
     }
     if trimmed.starts_with(['{', '[']) {
         return UpstreamError::default();

@@ -38,15 +38,6 @@ pub(crate) fn value(bytes: &[u8]) -> Result<Value, String> {
     parse_raw(raw)
 }
 
-#[allow(dead_code)]
-pub(crate) fn from_slice<T: DeserializeOwned + Serialize>(bytes: &[u8]) -> Result<T, String> {
-    decode(value(bytes)?)
-}
-
-#[allow(dead_code)]
-pub(crate) fn from_str<T: DeserializeOwned + Serialize>(text: &str) -> Result<T, String> {
-    from_slice(text.as_bytes())
-}
 fn parse_raw(raw: &RawValue) -> Result<Value, String> {
     let source = raw.get().trim();
     match source.as_bytes().first() {

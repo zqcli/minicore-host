@@ -1,9 +1,7 @@
 //! Read actual retained output and ToolCall facts without changing execution.
-use super::live_output::Body;
-use super::live_output::baseline::{reconstruct_turn_models, reconstruct_turn_tools};
+use super::live_output::baseline::{model_channel_parts, turn_model_parts, turn_tool};
 use super::*;
 use crate::observation::ToolCallData;
-use std::borrow::Cow;
 
 impl SessionController {
     pub(crate) fn output_read(
@@ -17,11 +15,20 @@ impl SessionController {
         self.read_state(caller, |state| {
             request.validate().map_err(|e| Fault::new(FaultKind::SessionOutputRangeInvalid, e.to_string()))?;
             let output = state.live_output.turns.get(turn).ok_or_else(|| Fault::new(FaultKind::SessionTurnNotFound, "Turn output is not retained"))?;
-            let channels: Cow<'_, BTreeMap<String, Body>> = match (response, tool) {
-                (Some(index), None) => output.models.get(&index).map(Cow::Borrowed).or_else(|| {
-                    state.transcript.records.as_deref().and_then(|r| reconstruct_turn_models(r, turn).remove(&index)).map(Cow::Owned)
-                }),
-                (None, Some(id)) => output.tools.get(id).map(|r| Cow::Borrowed(&r.output)).or_else(|| output.finished_tool_outputs.get(id).map(Cow::Borrowed)),
+            let channels = match (response, tool) {
+                (Some(index), None) => match output.models.get(&index) {
+                    Some(channels) => Some(channels),
+                    None => {
+                        let parts = state.transcript.records.as_deref().and_then(|records| {
+                            turn_model_parts(records, turn).rev().find(|(i, _)| *i == index).map(|(_, parts)| parts)
+                        }).ok_or_else(|| Fault::new(FaultKind::SessionOutputNotFound, "output source is not retained"))?;
+                        let text = model_channel_parts(parts, &request.channel)
+                            .ok_or_else(|| Fault::new(FaultKind::SessionOutputNotFound, "output channel is not retained"))?
+                            .collect::<String>();
+                        return read_range(&text, request);
+                    }
+                },
+                (None, Some(id)) => output.tools.get(id).map(|r| &r.output).or_else(|| output.finished_tool_outputs.get(id)),
                 _ => None,
             }.ok_or_else(|| Fault::new(FaultKind::SessionOutputNotFound, "output source is not retained"))?;
             let body = channels.get(&request.channel).ok_or_else(|| Fault::new(FaultKind::SessionOutputNotFound, "output channel is not retained"))?;
@@ -54,9 +61,11 @@ impl SessionController {
                 .tool_mut(turn, tool)
                 .map(|r| r.data.clone())
                 .or_else(|| {
-                    state.transcript.records.as_deref().and_then(|r| {
-                        reconstruct_turn_tools(r, turn, state.runner_revision).remove(tool)
-                    })
+                    state
+                        .transcript
+                        .records
+                        .as_deref()
+                        .and_then(|r| turn_tool(r, turn, tool, state.runner_revision))
                 })
                 .ok_or_else(|| {
                     Fault::new(

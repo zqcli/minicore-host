@@ -172,7 +172,7 @@ async fn stdout_loop(inner: Arc<ClientInner>, stdout: ChildStdout) {
     fail_all_pending(&inner, -32001, "ACP stdout stream closed");
 }
 
-fn dispatch_frame(inner: &Arc<ClientInner>, msg: Value) {
+fn dispatch_frame(inner: &Arc<ClientInner>, mut msg: Value) {
     let has_method = msg.get("method").and_then(Value::as_str).is_some();
     let has_id = msg.get("id").is_some_and(|v| !v.is_null());
 
@@ -194,7 +194,10 @@ fn dispatch_frame(inner: &Arc<ClientInner>, msg: Value) {
                         .to_owned();
                     let _ = tx.send(Err(RpcErrorPayload { code, message }));
                 } else {
-                    let result = msg.get("result").cloned().unwrap_or(Value::Null);
+                    let result = msg
+                        .get_mut("result")
+                        .map(Value::take)
+                        .unwrap_or(Value::Null);
                     let _ = tx.send(Ok(result));
                 }
             }
@@ -202,18 +205,20 @@ fn dispatch_frame(inner: &Arc<ClientInner>, msg: Value) {
         return;
     }
 
-    let Some(method) = msg.get("method").and_then(Value::as_str) else {
+    let Some(Value::String(method)) = msg.get_mut("method").map(Value::take) else {
         return;
     };
-    let params = msg.get("params").cloned().unwrap_or(Value::Null);
+    let mut params = msg
+        .get_mut("params")
+        .map(Value::take)
+        .unwrap_or(Value::Null);
 
     if has_id {
         // Server-initiated request (e.g., `session/request_permission`).
-        let id = msg.get("id").cloned().unwrap_or(Value::Null);
+        let id = msg.get_mut("id").map(Value::take).unwrap_or(Value::Null);
         let inner_clone = Arc::clone(inner);
-        let method_owned = method.to_owned();
         tokio::spawn(async move {
-            let reply = if method_owned == "session/request_permission" {
+            let reply = if method == "session/request_permission" {
                 let sid = params
                     .get("sessionId")
                     .and_then(Value::as_str)
@@ -239,59 +244,57 @@ fn dispatch_frame(inner: &Arc<ClientInner>, msg: Value) {
                     "id": id,
                     "error": {
                         "code": -32601,
-                        "message": format!("method `{method_owned}` is not supported by MiniCore"),
+                        "message": format!("method `{method}` is not supported by MiniCore"),
                     }
                 })
             };
             let _ = write_json_line(&inner_clone, &reply).await;
         });
     } else if method == "session/update" {
+        let Some(update) = params.get_mut("update").map(Value::take) else {
+            return;
+        };
         let sid = params
             .get("sessionId")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        if let Some(update) = params.get("update").cloned() {
-            if !sid.is_empty()
-                && update.get("sessionUpdate").and_then(Value::as_str)
-                    == Some("available_commands_update")
-                && let Some(commands) = update.get("availableCommands").and_then(Value::as_array)
-            {
-                inner
-                    .session_commands
-                    .lock()
-                    .expect("session commands mutex poisoned")
-                    .insert(
-                        sid.to_owned(),
-                        commands
-                            .iter()
-                            .filter_map(|command| command.get("name").and_then(Value::as_str))
-                            .map(str::to_owned)
-                            .collect(),
-                    );
-                inner.session_commands_changed.notify_waiters();
-            }
-            let tx = {
-                let listeners = inner.listeners.lock().expect("listeners mutex poisoned");
-                if let Some(listener) = listeners.get(sid) {
-                    Some(listener.updates.clone())
-                } else {
-                    if !sid.is_empty()
-                        && update.get("sessionUpdate").and_then(Value::as_str)
-                            == Some("usage_update")
-                    {
-                        inner
-                            .buffered_usage_updates
-                            .lock()
-                            .expect("buffered usage updates mutex poisoned")
-                            .insert(sid.to_owned(), update.clone());
-                    }
-                    None
-                }
-            };
-            if let Some(tx) = tx {
-                let _ = tx.send(update);
-            }
+        if !sid.is_empty()
+            && update.get("sessionUpdate").and_then(Value::as_str)
+                == Some("available_commands_update")
+            && let Some(commands) = update.get("availableCommands").and_then(Value::as_array)
+        {
+            inner
+                .session_commands
+                .lock()
+                .expect("session commands mutex poisoned")
+                .insert(
+                    sid.to_owned(),
+                    commands
+                        .iter()
+                        .filter_map(|command| command.get("name").and_then(Value::as_str))
+                        .map(str::to_owned)
+                        .collect(),
+                );
+            inner.session_commands_changed.notify_waiters();
         }
+        let tx = {
+            let listeners = inner.listeners.lock().expect("listeners mutex poisoned");
+            if let Some(listener) = listeners.get(sid) {
+                listener.updates.clone()
+            } else {
+                if !sid.is_empty()
+                    && update.get("sessionUpdate").and_then(Value::as_str) == Some("usage_update")
+                {
+                    inner
+                        .buffered_usage_updates
+                        .lock()
+                        .expect("buffered usage updates mutex poisoned")
+                        .insert(sid.to_owned(), update);
+                }
+                return;
+            }
+        };
+        let _ = tx.send(update);
     }
 }
 

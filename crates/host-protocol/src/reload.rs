@@ -22,7 +22,10 @@ pub struct AgentConfigurationSource {
 }
 impl AgentConfigurationSource {
     pub fn validate(&self) -> Result<(), ValidationError> {
-        if self.key.trim().is_empty() || self.key.contains('\0') {
+        Self::validate_key(&self.key)
+    }
+    fn validate_key(key: &str) -> Result<(), ValidationError> {
+        if key.trim().is_empty() || key.contains('\0') {
             return Err(invalid(
                 "Agent configuration key must be nonblank and contain no NUL",
             ));
@@ -78,7 +81,7 @@ impl AgentConfigurationResult {
                 key
             }
         };
-        AgentConfigurationSource { key: key.clone() }.validate()
+        AgentConfigurationSource::validate_key(key)
     }
 }
 

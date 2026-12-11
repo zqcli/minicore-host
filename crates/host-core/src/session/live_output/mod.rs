@@ -147,13 +147,6 @@ impl Body {
     pub(in crate::session) fn text(&self) -> &str {
         &self.text
     }
-    pub(super) fn from_text(text: String, completed: bool) -> Self {
-        Self {
-            text,
-            non_utf8: false,
-            completed,
-        }
-    }
     pub(super) fn complete(&mut self, text: String) {
         self.text = text;
         self.completed = true;

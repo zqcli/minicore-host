@@ -177,25 +177,33 @@ impl ProductionResources {
             (built, None)
         };
         if let Some((source, capability, scopes)) = agent_binding {
-            let models: Vec<String> = self
-                .models
-                .keys()
-                .map(|model| model.as_str().to_owned())
-                .collect();
             let tail_session = source.session.clone();
             let tail_scopes = Arc::clone(&scopes);
             let tail_capability = capability.clone();
-            let mut context = AgentPromptContext::new(
-                source,
-                models,
-                capability,
-                scopes,
-                Arc::from(self.prompts.effective_subagent()),
-            );
-            if let Some((session_id, key)) = pin_target {
-                context = context.with_prefix_pin(self.session_prefixes.clone(), session_id, key);
+            if let Some(context) = pin_target.as_ref().and_then(|(session_id, key)| {
+                self.session_prefixes
+                    .get_native_agent_context(session_id, key)
+            }) {
+                prompt = prompt.with_pinned_agent_context(context);
+            } else {
+                let models = self
+                    .models
+                    .keys()
+                    .map(|model| model.as_str().to_owned())
+                    .collect();
+                let mut context = AgentPromptContext::new(
+                    source,
+                    models,
+                    capability,
+                    scopes,
+                    Arc::from(self.prompts.effective_subagent()),
+                );
+                if let Some((session_id, key)) = pin_target {
+                    context =
+                        context.with_prefix_pin(self.session_prefixes.clone(), session_id, key);
+                }
+                prompt = prompt.with_agent_context(context);
             }
-            prompt = prompt.with_agent_context(context);
             let session_id = tail_session.session_id.clone();
             let snapshot: Arc<dyn Fn() -> Option<String> + Send + Sync> = Arc::new(move || {
                 tail_scopes.render_current_team_block(&tail_session, &tail_capability)

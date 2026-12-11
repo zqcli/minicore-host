@@ -258,22 +258,30 @@ pub struct CommandResult {
 
 impl CommandResult {
     pub fn for_model(&self) -> Self {
-        Self {
-            stdout: self.stdout.for_model(),
-            stderr: self.stderr.for_model(),
-            ..self.clone()
-        }
+        self.with_streams(self.stdout.for_model(), self.stderr.for_model())
     }
 
     pub fn for_model_spilled(&self, call_id: &ToolCallId) -> Self {
-        Self {
-            stdout: self
-                .stdout
+        self.with_streams(
+            self.stdout
                 .for_model_spilled(call_id, OutputChannel::Stdout),
-            stderr: self
-                .stderr
+            self.stderr
                 .for_model_spilled(call_id, OutputChannel::Stderr),
-            ..self.clone()
+        )
+    }
+
+    fn with_streams(&self, stdout: CommandStream, stderr: CommandStream) -> Self {
+        Self {
+            status: self.status,
+            pid: self.pid,
+            exit_code: self.exit_code,
+            signal: self.signal,
+            process_waited: self.process_waited,
+            cleanup_confirmed: self.cleanup_confirmed,
+            stdout,
+            stderr,
+            file_changes: self.file_changes,
+            cleanup_errors: self.cleanup_errors.clone(),
         }
     }
 }

@@ -53,39 +53,42 @@ impl SessionConfig {
             workspace: defaults.workspace.clone(),
             execution: defaults.execution.clone(),
         }
-        .apply_patch(&overrides.0)
+        .with_patch(&overrides.0)
     }
 
     pub fn apply_patch(&self, patch: &SessionConfigPatch) -> Result<Self, ValidationError> {
-        let mut candidate = self.clone();
+        self.clone().with_patch(patch)
+    }
+
+    fn with_patch(mut self, patch: &SessionConfigPatch) -> Result<Self, ValidationError> {
         if let Some(value) = &patch.role {
-            candidate.role = value.clone();
+            self.role = value.clone();
         }
         if let Some(value) = &patch.instructions {
-            candidate.instructions = value.clone();
+            self.instructions = value.clone();
         }
         if let Some(value) = &patch.model {
-            candidate.model = value.clone();
+            self.model = value.clone();
         }
         if let Some(value) = patch.reasoning {
-            candidate.reasoning = value;
+            self.reasoning = value;
         }
         if let Some(value) = patch.web_search {
-            candidate.web_search = Some(value);
+            self.web_search = Some(value);
         }
         if let Some(value) = &patch.tools {
-            candidate.tools = value.clone();
+            self.tools = value.clone();
         }
         if let Some(value) = &patch.execution {
-            candidate.execution = value.clone();
+            self.execution = value.clone();
         }
         match &patch.workspace {
             NullablePatch::Unchanged => {}
-            NullablePatch::Set(value) => candidate.workspace = Some(value.clone()),
-            NullablePatch::Clear => candidate.workspace = None,
+            NullablePatch::Set(value) => self.workspace = Some(value.clone()),
+            NullablePatch::Clear => self.workspace = None,
         }
-        candidate.validate()?;
-        Ok(candidate)
+        self.validate()?;
+        Ok(self)
     }
 }
 

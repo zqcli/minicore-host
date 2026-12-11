@@ -140,6 +140,10 @@ pub struct ToolCallId(Box<str>);
 impl ToolCallId {
     pub fn new(value: impl AsRef<str>) -> Result<Self, ToolCallIdError> {
         let value = value.as_ref();
+        Self::validate(value)?;
+        Ok(Self(value.into()))
+    }
+    fn validate(value: &str) -> Result<(), ToolCallIdError> {
         if value.is_empty() || value.len() > 256 {
             return Err(ToolCallIdError::InvalidLength);
         }
@@ -149,7 +153,7 @@ impl ToolCallId {
         {
             return Err(ToolCallIdError::NonPrintable);
         }
-        Ok(Self(value.into()))
+        Ok(())
     }
     pub fn as_str(&self) -> &str {
         &self.0
@@ -164,7 +168,7 @@ impl FromStr for ToolCallId {
 impl TryFrom<String> for ToolCallId {
     type Error = ToolCallIdError;
     fn try_from(value: String) -> Result<Self, Self::Error> {
-        Self::new(&value)?;
+        Self::validate(&value)?;
         Ok(Self(value.into_boxed_str()))
     }
 }

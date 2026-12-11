@@ -122,6 +122,7 @@ impl HostResourceBuilder {
         config: HostConfig,
         credentials: HostCredentials,
     ) -> Result<PreparedHostConfiguration, Fault> {
+        config.validate()?;
         self.prepare_with_sources(config, credentials, BTreeMap::new())
             .await
     }
@@ -132,7 +133,6 @@ impl HostResourceBuilder {
         mut credentials: HostCredentials,
         credential_sources: BTreeMap<String, ModelCredentialSource>,
     ) -> Result<PreparedHostConfiguration, Fault> {
-        config.validate()?;
         let scopes = Arc::clone(&self.scopes);
         let preparer = Arc::new(self.clone());
         let workspaces = Arc::clone(&self.workspaces);

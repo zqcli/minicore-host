@@ -68,8 +68,9 @@ impl SessionStore {
     /// Internal full validation for load/resume, not public pagination. Never
     /// returns a prefix after an error and never writes or repairs the file.
     pub fn read_history(&self) -> Result<LoadedHistory, StorageError> {
-        self.load()?;
         let dir = self.directory(false)?;
+        self.load_from_directory(&dir)?;
+        dir.verify_attached()?;
         let file = dir.open_history(false)?;
         let mut file = match FileHandle::shared(file) {
             Ok(file) => file,

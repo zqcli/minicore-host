@@ -128,7 +128,6 @@ pub struct CompactionCandidate {
     pub(crate) source: HistorySnapshot,
     pub(crate) covered_end: usize,
     pub summary: SummaryHistory,
-    pub request: ModelRequest,
     pub before_tokens: u64,
     pub after_tokens: u64,
     pub utility_usage: Vec<crate::compaction::UtilityUsage>,

@@ -242,7 +242,7 @@ pub(super) async fn handle_tool_call(
     write_half.write_all(head.as_bytes()).await?;
     write_half.flush().await?;
 
-    let params = msg.get("params").cloned().unwrap_or(Value::Null);
+    let params = msg.get("params").unwrap_or(&Value::Null);
     let name = params
         .get("name")
         .and_then(Value::as_str)

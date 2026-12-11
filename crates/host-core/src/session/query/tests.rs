@@ -310,23 +310,24 @@ async fn original_config_and_actual_indexes_survive_tool_only_empty_response_and
     let detail = fixture.session.turn_info(&caller, &first).unwrap();
     assert_eq!(detail.config, original);
     assert_eq!(detail.config_revision, 0);
-    fixture.events[0]
-        .send(ModelEvent::ToolCallStart {
-            tool_call_id: "echo-0".parse().unwrap(),
-            tool_name: "echo".parse().unwrap(),
-        })
-        .unwrap();
-    fixture.events[0]
-        .send(ModelEvent::tool_call_arguments_delta(
-            "echo-0".parse().unwrap(),
-            "{}",
-        ))
-        .unwrap();
-    fixture.events[0]
-        .send(ModelEvent::ToolCallEnd {
-            tool_call_id: "echo-0".parse().unwrap(),
-        })
-        .unwrap();
+    for index in 0..2 {
+        let id: ToolCallId = format!("echo-{index}").parse().unwrap();
+        fixture.events[0]
+            .send(ModelEvent::ToolCallStart {
+                tool_call_id: id.clone(),
+                tool_name: "echo".parse().unwrap(),
+            })
+            .unwrap();
+        fixture.events[0]
+            .send(ModelEvent::tool_call_arguments_delta(
+                id.clone(),
+                serde_json::json!({"chosen": index}).to_string(),
+            ))
+            .unwrap();
+        fixture.events[0]
+            .send(ModelEvent::ToolCallEnd { tool_call_id: id })
+            .unwrap();
+    }
     fixture.events[0]
         .send(ModelEvent::Finish {
             reason: ModelFinishReason::ToolCalls,
@@ -352,7 +353,10 @@ async fn original_config_and_actual_indexes_survive_tool_only_empty_response_and
     assert_eq!(continued.config, original);
     assert_eq!(continued.config_revision, 0);
     fixture.events[2]
-        .send(ModelEvent::text_delta("unfinished second Loop"))
+        .send(ModelEvent::reasoning_delta("推理💭"))
+        .unwrap();
+    fixture.events[2]
+        .send(ModelEvent::text_delta("unfinished 第二 Loop"))
         .unwrap();
     // A real stream termination creates the authoritative partial report.
     let sender = fixture.events.remove(2);
@@ -404,7 +408,7 @@ async fn original_config_and_actual_indexes_survive_tool_only_empty_response_and
             .iter()
             .filter_map(|item| item.response_index)
             .collect::<Vec<_>>(),
-        [0, 0, 1]
+        [0, 0, 0, 1]
     );
     assert_eq!(result.data.partials.len(), 1);
     assert_eq!(result.data.partials[0].response_index, 2);
@@ -447,7 +451,7 @@ async fn original_config_and_actual_indexes_survive_tool_only_empty_response_and
     assert_eq!(terminal.model_attempts, [1, 1, 1]);
     // Empty complete projections remain complete, while the readable body of
     // the failed request remains a partial and never adds an Assistant item.
-    for (response_index, expected) in [(0, ""), (1, ""), (2, "unfinished second Loop")] {
+    for (response_index, expected) in [(0, ""), (1, ""), (2, "unfinished 第二 Loop")] {
         let output = fixture
             .session
             .output_read(
@@ -465,6 +469,67 @@ async fn original_config_and_actual_indexes_survive_tool_only_empty_response_and
             .unwrap();
         assert_eq!(output.text, expected);
         assert_eq!(output.end, expected.len() as u64);
+    }
+    let reasoning = fixture
+        .session
+        .output_read(
+            &caller,
+            &first,
+            Some(2),
+            None,
+            &TextReadRequest {
+                channel: "reasoning".into(),
+                start: 0,
+                end: "推理💭".len() as u64,
+                max_bytes: 1,
+            },
+        )
+        .unwrap();
+    assert_eq!(reasoning.text, "推");
+    assert_eq!(reasoning.end, "推".len() as u64);
+    assert!(reasoning.has_more);
+    let (states, positions) = fixture
+        .session
+        .observation_baseline(Some(&first), true, true)
+        .unwrap();
+    let model_positions: BTreeMap<_, _> = positions
+        .into_iter()
+        .filter_map(|position| match position.source {
+            OutputSource::Model { source } => {
+                Some(((source.response_index, position.channel), position.end))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        model_positions,
+        BTreeMap::from([
+            ((0, "text".into()), 0),
+            ((0, "reasoning".into()), 0),
+            ((1, "text".into()), 0),
+            ((1, "reasoning".into()), 0),
+            ((2, "text".into()), "unfinished 第二 Loop".len() as u64),
+            ((2, "reasoning".into()), "推理💭".len() as u64),
+        ])
+    );
+    for index in 0..2 {
+        let id: ToolCallId = format!("echo-{index}").parse().unwrap();
+        let (identity, data) = fixture.session.tool_get(&caller, &first, &id).unwrap();
+        assert_eq!(identity.tool_call_id, id);
+        assert_eq!(data.arguments, serde_json::json!({"chosen": index}));
+        assert_eq!(data.state.response_index, 0);
+        assert_eq!(data.state.state, crate::ToolCallState::Finished);
+        assert_eq!(
+            data.result.unwrap().output.content().as_str(),
+            "actual fixture result"
+        );
+        assert!(states.iter().any(|state| matches!(
+            state,
+            crate::StateEvent::Toolcall { source, data }
+                if source.tool_call_id == id
+                    && data.response_index == 0
+                    && data.state == crate::ToolCallState::Finished
+        )));
     }
     assert!(
         !result

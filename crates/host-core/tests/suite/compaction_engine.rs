@@ -204,7 +204,7 @@ fn data(request: &ModelRequest) -> Value {
 }
 
 #[tokio::test]
-async fn candidate_keeps_exact_tail_fixed_instructions_and_source_evidence() {
+async fn candidate_keeps_exact_tail_and_source_evidence() {
     let usage = Usage::from_optional(Some(81), Some(13), None).with_cache_read_tokens(Some(8));
     let model = ScriptedModel::new(
         1000,
@@ -222,12 +222,6 @@ async fn candidate_keeps_exact_tail_fixed_instructions_and_source_evidence() {
     }));
     assert!(!candidate.matches(&snapshot(vec![user("Changed"), user("Current task")])));
     assert_eq!(candidate.history()[1..], source.items[1..]);
-    assert!(
-        matches!(&candidate.request.messages()[0], ModelMessage::System(text) if text.as_ref() == "Actual bound framework and role")
-    );
-    assert!(
-        matches!(&candidate.request.messages()[2], ModelMessage::User(text) if text.as_ref() == "Current task")
-    );
     assert_eq!(
         candidate.utility_usage,
         vec![UtilityUsage {
@@ -380,14 +374,6 @@ async fn protected_boundary_inside_tool_exchange_rounds_back_and_keeps_pair_exac
     assert_eq!(prepared.covered(), 0..1);
     let candidate = generate(&prepared, &model, context()).await.unwrap();
     assert_eq!(candidate.history()[1..], source.items[1..]);
-    assert!(matches!(
-        candidate.request.messages()[2],
-        ModelMessage::Assistant { .. }
-    ));
-    assert!(matches!(
-        candidate.request.messages()[3],
-        ModelMessage::Tool { .. }
-    ));
 }
 
 #[tokio::test]
@@ -1071,7 +1057,7 @@ async fn hybrid_usage_anchor_locks_known_prefix_and_estimates_only_post_anchor_d
     assert_eq!(automatic.covered(), manual.covered());
     let auto_result = generate(&automatic, &model, context()).await.unwrap();
     let manual_result = generate(&manual, &model, context()).await.unwrap();
-    assert_eq!(auto_result.request, manual_result.request);
+    assert_eq!(auto_result.history(), manual_result.history());
     assert_eq!(auto_result.after_tokens, manual_result.after_tokens);
 
     let invalid_anchor = UsageAnchor {

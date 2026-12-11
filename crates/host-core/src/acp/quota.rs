@@ -9,6 +9,7 @@ use minicore_host_protocol::{AgentSource, Fault};
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -23,11 +24,36 @@ struct CachedQuota {
     row: QuotaProfileRow,
 }
 
+// Private and deliberately not Debug/Serialize: effective environment values
+// participate in probe identity but must never appear in quota responses/logs.
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+struct QuotaKey {
+    profile: String,
+    gemini_dir: PathBuf,
+    command: String,
+    auth_method: String,
+    env: BTreeMap<String, String>,
+    usage_home: Option<PathBuf>,
+}
+
+impl QuotaKey {
+    fn from_launch(spec: &AgyLaunchSpec) -> Self {
+        Self {
+            profile: spec.profile_name.clone(),
+            gemini_dir: spec.gemini_dir.clone(),
+            command: spec.command.clone(),
+            auth_method: spec.auth_method.clone(),
+            env: spec.env.clone(),
+            usage_home: spec.is_isolated_profile.then(|| spec.usage_home.clone()),
+        }
+    }
+}
+
 /// On-demand cached reader for Antigravity profile quota (`usage.quota`).
 /// Never runs background polling timers; only executes when queried.
 #[derive(Clone, Default)]
 pub struct AgyQuotaReader {
-    cache: Arc<Mutex<BTreeMap<String, CachedQuota>>>,
+    cache: Arc<Mutex<BTreeMap<QuotaKey, CachedQuota>>>,
 }
 
 impl AgyQuotaReader {
@@ -40,7 +66,7 @@ impl AgyQuotaReader {
         request: UsageQuotaRequest,
         targets: Vec<QuotaAgentTarget>,
     ) -> Result<UsageQuotaResult, Fault> {
-        let mut grouped: BTreeMap<String, (AgyLaunchSpec, Vec<String>)> = BTreeMap::new();
+        let mut grouped: BTreeMap<QuotaKey, (AgyLaunchSpec, Vec<String>)> = BTreeMap::new();
         for target in targets {
             if target.source != AgentSource::Agy {
                 continue;
@@ -54,12 +80,7 @@ impl AgyQuotaReader {
             {
                 continue;
             }
-            let key = format!(
-                "{}::{}::{}",
-                spec.profile_name,
-                spec.gemini_dir.display(),
-                spec.command
-            );
+            let key = QuotaKey::from_launch(&spec);
             grouped
                 .entry(key)
                 .and_modify(|(_, agents)| {
@@ -98,7 +119,7 @@ impl AgyQuotaReader {
         Ok(UsageQuotaResult { profiles })
     }
 
-    fn cached_fresh(&self, key: &str) -> Option<QuotaProfileRow> {
+    fn cached_fresh(&self, key: &QuotaKey) -> Option<QuotaProfileRow> {
         let guard = self.cache.lock().expect("quota cache mutex poisoned");
         let entry = guard.get(key)?;
         (entry.fetched_at.elapsed() < QUOTA_TTL).then(|| entry.row.clone())

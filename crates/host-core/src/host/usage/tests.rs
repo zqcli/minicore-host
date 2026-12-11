@@ -118,6 +118,22 @@ fn stored_title(root: &std::path::Path, labels: &SessionUsageLabels) -> String {
 }
 
 #[tokio::test]
+async fn unchanged_startup_catchup_does_not_submit_an_index_write() {
+    let (_root, host, _connection, _labels) = fixture().await;
+    assert!(!host.ledger().dirty);
+    let gate = UsageWriteGate::new();
+    let _release = ReleaseOnDrop(gate.clone());
+    *host.usage_write_gate.lock().unwrap() = Some(gate.clone());
+
+    tokio::time::timeout(Duration::from_secs(5), host.initialize_usage_on_open())
+        .await
+        .expect("unchanged confirmed history must not wait for an index writer");
+
+    assert!(gate.entered.try_acquire().is_err());
+    assert!(!host.ledger().dirty);
+}
+
+#[tokio::test]
 async fn cancelled_flush_waiter_keeps_writer_serialized_and_queries_read_memory() {
     let (root, host, connection, mut labels) = fixture().await;
     labels.title = Some("accepted before cancellation".into());

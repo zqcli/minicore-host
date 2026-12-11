@@ -37,6 +37,10 @@ pub struct ModelRef(Box<str>);
 impl ModelRef {
     pub fn new(value: impl AsRef<str>) -> Result<Self, ModelRefError> {
         let value = value.as_ref();
+        Self::validate(value)?;
+        Ok(Self(value.into()))
+    }
+    fn validate(value: &str) -> Result<(), ModelRefError> {
         if value.is_empty() || value.len() > 256 {
             return Err(ModelRefError::InvalidLength);
         }
@@ -45,7 +49,7 @@ impl ModelRef {
         }) {
             return Err(ModelRefError::InvalidGrammar);
         }
-        Ok(Self(value.into()))
+        Ok(())
     }
     pub fn as_str(&self) -> &str {
         &self.0
@@ -60,7 +64,7 @@ impl FromStr for ModelRef {
 impl TryFrom<String> for ModelRef {
     type Error = ModelRefError;
     fn try_from(value: String) -> Result<Self, Self::Error> {
-        Self::new(&value)?;
+        Self::validate(&value)?;
         Ok(Self(value.into_boxed_str()))
     }
 }

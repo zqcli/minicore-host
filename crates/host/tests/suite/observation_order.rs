@@ -1,4 +1,4 @@
-//! A relay only delays genuine Host frames; it never creates business facts.
+//! A relay delays genuine Host frames or corrupts a baseline at the wire boundary.
 use crate::common::*;
 use crate::observation_common::*;
 use minicore_host::*;
@@ -27,7 +27,7 @@ impl Drop for Relay {
         self.server.abort();
     }
 }
-async fn delayed_setup(host: Arc<Host>) -> (HostClient, Relay) {
+async fn delayed_setup(host: Arc<Host>, malformed_baseline: bool) -> (HostClient, Relay) {
     let (to_server, input) = crate::os_pipe::pipe().await.unwrap();
     let (output, from_server) = crate::os_pipe::pipe().await.unwrap();
     let (mut to_client, from_relay) = crate::os_pipe::pipe().await.unwrap();
@@ -50,9 +50,14 @@ async fn delayed_setup(host: Arc<Host>) -> (HostClient, Relay) {
                 }
                 count = reader.read_until(b'\n', &mut bytes) => {
                     if count.unwrap() == 0 { break; }
-                    let value: Value = serde_json::from_slice(&bytes).unwrap();
+                    let mut value: Value = serde_json::from_slice(&bytes).unwrap();
                     if !used && value["result"].get("subscription_id").is_some() {
                         used = true;
+                        if malformed_baseline {
+                            value["result"]["initial_states"] = Value::Null;
+                            bytes = serde_json::to_vec(&value).unwrap();
+                            bytes.push(b'\n');
+                        }
                         held = Some(std::mem::take(&mut bytes));
                         setup_tx.send(value).unwrap();
                     } else {
@@ -86,7 +91,7 @@ async fn real_host_notification_before_subscribe_response_is_buffered_without_cl
     let (host, events, mut started) = setup(1, None);
     let owner = HostClient::in_process(host.clone()).unwrap();
     let session = create(&owner).await;
-    let (client, mut relay) = delayed_setup(host).await;
+    let (client, mut relay) = delayed_setup(host, false).await;
     let pending = {
         let client = client.clone();
         let target = session.target().clone();
@@ -127,7 +132,7 @@ async fn timed_out_setup_is_cleaned_by_its_late_result_without_closing_shared_co
     let (host, events, mut started) = setup(1, None);
     let owner = HostClient::in_process(host.clone()).unwrap();
     let session = create(&owner).await;
-    let (client, mut relay) = delayed_setup(host).await;
+    let (client, mut relay) = delayed_setup(host, false).await;
     let pending = {
         let client = client.clone();
         let target = session.target().clone();
@@ -169,6 +174,48 @@ async fn timed_out_setup_is_cleaned_by_its_late_result_without_closing_shared_co
     );
     assert!(client.info(options(2000)).await.is_ok());
     finish(&events[0]);
+    client.close();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn malformed_subscribe_baseline_releases_its_real_host_subscription() {
+    let (host, _, _) = setup(1, None);
+    let owner = HostClient::in_process(host.clone()).unwrap();
+    let session = create(&owner).await;
+    let (client, mut relay) = delayed_setup(host, true).await;
+    let pending = {
+        let client = client.clone();
+        let target = session.target().clone();
+        tokio::spawn(async move {
+            client
+                .subscribe(
+                    request(scope(&target), &[EventCategory::State]),
+                    options(2000),
+                )
+                .await
+        })
+    };
+    relay.setup.recv().await.unwrap();
+    relay.release.add_permits(1);
+    let error = match pending.await.unwrap() {
+        Ok(_) => panic!("malformed baseline was accepted"),
+        Err(error) => error,
+    };
+    assert!(matches!(error, CallError::Protocol { .. }), "{error:?}");
+    let cleanup = tokio::time::timeout(Duration::from_secs(3), relay.cleanup.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cleanup["result"]["ended"], true);
+    let fresh = client
+        .subscribe(
+            request(scope(session.target()), &[EventCategory::State]),
+            options(2000),
+        )
+        .await
+        .unwrap();
+    assert!(client.info(options(2000)).await.is_ok());
+    drop(fresh);
     client.close();
 }
 

@@ -185,16 +185,14 @@ impl<'de> Deserialize<'de> for AssistantPart {
     where
         D: Deserializer<'de>,
     {
-        let value = match AssistantPartWire::deserialize(deserializer)? {
+        Ok(match AssistantPartWire::deserialize(deserializer)? {
             AssistantPartWire::Text(text) => {
                 Self::Text(Arc::from(normalize_model_text(&text).as_ref()))
             }
             AssistantPartWire::Reasoning(reasoning) => Self::Reasoning(reasoning),
             AssistantPartWire::ToolCall(call) => Self::ToolCall(call),
             AssistantPartWire::WebSearch(call) => Self::WebSearch(call),
-        };
-        value.validate().map_err(serde::de::Error::custom)?;
-        Ok(value)
+        })
     }
 }
 
@@ -490,7 +488,7 @@ impl<'de> Deserialize<'de> for ModelMessage {
                     provider_replay: None,
                 },
                 AssistantMessageWire::Replay(content) => Self::Assistant {
-                    parts: normalize_parts(content.parts),
+                    parts: content.parts,
                     provider_replay: content.provider_replay,
                 },
             },

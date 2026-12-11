@@ -379,9 +379,13 @@ impl AgentCreate {
             return Err(invalid("Agent name must be nonblank"));
         }
         self.config.validate()?;
-        let options = self.default_session.clone().unwrap_or_default();
+        let default_options = SessionOptions::default();
+        let options = self.default_session.as_ref().unwrap_or(&default_options);
         self.mode.session_mode(options.mode)?;
-        crate::SessionConfig::from_agent(&self.config, &options.overrides.unwrap_or_default())?;
+        crate::SessionConfig::from_agent(
+            &self.config,
+            options.overrides.as_ref().unwrap_or(&Default::default()),
+        )?;
         Ok(())
     }
 }

@@ -253,7 +253,7 @@ pub(crate) fn compact_history_items(
     let (mut truncated, mut kept, mut used) = (false, Vec::new(), 0usize);
     for item in items {
         let mut val = encoded(item)?;
-        strip_replay_and_cap_strings(&mut val, &mut truncated);
+        cap_content_strings(&mut val, &mut truncated);
         let size = serde_json::to_string(&val).map_or(0, |s| s.len());
         if !kept.is_empty() && used.saturating_add(size) > budget {
             truncated = true;
@@ -268,10 +268,9 @@ pub(crate) fn compact_history_items(
     Ok((kept, truncated))
 }
 
-fn strip_replay_and_cap_strings(value: &mut Value, truncated: &mut bool) {
+fn cap_content_strings(value: &mut Value, truncated: &mut bool) {
     match value {
         Value::Object(map) => {
-            map.remove("provider_replay");
             for (k, entry) in map.iter_mut() {
                 if k == "content"
                     && let Value::String(text) = entry
@@ -287,12 +286,12 @@ fn strip_replay_and_cap_strings(value: &mut Value, truncated: &mut bool) {
                     *truncated = true;
                     continue;
                 }
-                strip_replay_and_cap_strings(entry, truncated);
+                cap_content_strings(entry, truncated);
             }
         }
         Value::Array(items) => items
             .iter_mut()
-            .for_each(|i| strip_replay_and_cap_strings(i, truncated)),
+            .for_each(|i| cap_content_strings(i, truncated)),
         _ => {}
     }
 }

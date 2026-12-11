@@ -253,8 +253,6 @@ fn tool_spec_debug_redacts_description_and_schema_payload() {
     assert!(debug.contains("secret_tool"));
     assert!(debug.contains("description_bytes: 24"));
     assert!(debug.contains("schema_object_keys: 1"));
-    let schema_bytes = serde_json::to_vec(spec.input_schema()).unwrap().len();
-    assert!(debug.contains(&format!("schema_bytes: {schema_bytes}")));
     for secret in [
         "description-secret-value",
         "secret_property_name",

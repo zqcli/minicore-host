@@ -1,7 +1,7 @@
 //! Observation baselines, history channel reconstruction, and state subscriptions.
 use super::*;
 use crate::observation::*;
-use minicore_host_runtime::model::AssistantPart;
+use minicore_host_runtime::model::{AssistantPart, ToolCall};
 
 impl SessionController {
     pub(crate) fn observation_baseline(
@@ -123,10 +123,10 @@ impl SessionController {
                     .terminal_state
                     .as_ref()
                     .map_or(state.runner_revision, |s| s.runner_revision);
-                for (id, data) in reconstruct_turn_tools(records, &info.id, rev) {
+                for (id, data) in turn_tool_states(records, &info.id, rev, None) {
                     initial.push(StateEvent::Toolcall {
                         source: tool_id(source.clone(), id),
-                        data: data.state,
+                        data,
                     });
                 }
             }
@@ -140,8 +140,23 @@ impl SessionController {
                         ch,
                     );
                 }
-                let models = reconstruct_turn_models(records, &info.id);
-                push_model_watermarks(watermarks, &source, models.iter().map(|(&i, c)| (i, c)));
+                // Later complete/partial records replace earlier output at the same index.
+                let models: BTreeMap<_, _> = turn_model_parts(records, &info.id).collect();
+                for (index, parts) in models {
+                    for channel in ["reasoning", "text"] {
+                        let end = model_channel_parts(parts, channel)
+                            .expect("model channel")
+                            .map(str::len)
+                            .sum::<usize>() as u64;
+                        watermarks.push(OutputPosition {
+                            source: OutputSource::Model {
+                                source: model_id(source.clone(), index),
+                            },
+                            channel: channel.into(),
+                            end,
+                        });
+                    }
+                }
             }
         }
     }
@@ -270,51 +285,58 @@ fn push_watermarks(
     }
 }
 
-pub(in crate::session) fn assistant_model_channels(
-    content: &[AssistantPart],
-    completed: bool,
-) -> BTreeMap<String, Body> {
-    let (text, reasoning) = super::split_content_text(content);
-    BTreeMap::from([
-        ("text".into(), Body::from_text(text, completed)),
-        ("reasoning".into(), Body::from_text(reasoning, completed)),
-    ])
+pub(in crate::session) fn turn_model_parts<'a>(
+    records: &'a [HistoryRecord],
+    turn_id: &'a TurnId,
+) -> impl DoubleEndedIterator<Item = (u64, &'a [AssistantPart])> {
+    records.iter().filter_map(move |r| match &r.entry {
+        HistoryEntry::Runtime {
+            turn_id: tid,
+            response_index,
+            item: HistoryItem::Assistant(a),
+        } if tid == turn_id => Some((u64::from(*response_index), a.content.as_slice())),
+        HistoryEntry::Partial {
+            turn_id: tid,
+            response_index,
+            partial,
+            ..
+        } if tid == turn_id => Some((u64::from(*response_index), partial.content.as_slice())),
+        _ => None,
+    })
 }
 
-pub(in crate::session) fn reconstruct_turn_models(
-    records: &[HistoryRecord],
-    turn_id: &TurnId,
-) -> BTreeMap<u64, BTreeMap<String, Body>> {
-    records
-        .iter()
-        .filter_map(|r| match &r.entry {
-            HistoryEntry::Runtime {
-                turn_id: tid,
-                response_index,
-                item: HistoryItem::Assistant(a),
-            } if tid == turn_id => Some((
-                u64::from(*response_index),
-                assistant_model_channels(&a.content, true),
-            )),
-            HistoryEntry::Partial {
-                turn_id: tid,
-                response_index,
-                partial,
-                ..
-            } if tid == turn_id => Some((
-                u64::from(*response_index),
-                assistant_model_channels(&partial.content, false),
-            )),
-            _ => None,
-        })
-        .collect()
+pub(in crate::session) fn model_channel_parts<'a>(
+    content: &'a [AssistantPart],
+    channel: &'a str,
+) -> Option<impl Iterator<Item = &'a str>> {
+    matches!(channel, "text" | "reasoning").then(|| {
+        content
+            .iter()
+            .filter_map(move |part| match (channel, part) {
+                ("text", AssistantPart::Text(text)) => Some(text.as_ref()),
+                ("reasoning", AssistantPart::Reasoning(reasoning)) => reasoning.text(),
+                _ => None,
+            })
+    })
 }
 
-pub(in crate::session) fn reconstruct_turn_tools(
+fn tool_state(call: &ToolCall, response_index: u32, revision: u64) -> ToolCallStateData {
+    ToolCallStateData {
+        runner_revision: revision,
+        response_index: u64::from(response_index),
+        name: call.name().as_str().into(),
+        state: ToolCallState::Pending,
+        delegations: Vec::new(),
+        outcome: None,
+    }
+}
+
+pub(in crate::session) fn turn_tool_states(
     records: &[HistoryRecord],
     turn_id: &TurnId,
     revision: u64,
-) -> BTreeMap<ToolCallId, ToolCallData> {
+    only: Option<&ToolCallId>,
+) -> BTreeMap<ToolCallId, ToolCallStateData> {
     let mut tools = BTreeMap::new();
     for record in records {
         let HistoryEntry::Runtime {
@@ -331,37 +353,72 @@ pub(in crate::session) fn reconstruct_turn_tools(
         match item {
             HistoryItem::Assistant(a) => {
                 for part in &a.content {
-                    if let AssistantPart::ToolCall(c) = part {
+                    if let AssistantPart::ToolCall(c) = part
+                        && only.is_none_or(|id| id == c.tool_call_id())
+                    {
                         tools
                             .entry(c.tool_call_id().clone())
-                            .or_insert_with(|| ToolCallData {
-                                state: ToolCallStateData {
-                                    runner_revision: revision,
-                                    response_index: u64::from(*response_index),
-                                    name: c.name().as_str().into(),
-                                    state: ToolCallState::Pending,
-                                    delegations: Vec::new(),
-                                    outcome: None,
-                                },
-                                arguments: c.arguments().clone(),
-                                result: None,
-                            });
+                            .or_insert_with(|| tool_state(c, *response_index, revision));
                     }
                 }
             }
             HistoryItem::ToolResult(r) => {
                 if let Some(e) = tools.get_mut(&r.call_id) {
-                    let data: ToolResultData = r.into();
-                    e.state.state = ToolCallState::Finished;
-                    e.state.outcome = Some(data.outcome);
-                    e.state.delegations = record.delegations.clone();
-                    e.result = Some(data);
+                    e.state = ToolCallState::Finished;
+                    e.outcome = Some(r.outcome);
+                    e.delegations = record.delegations.clone();
                 }
             }
             _ => {}
         }
     }
     tools
+}
+
+pub(in crate::session) fn turn_tool(
+    records: &[HistoryRecord],
+    turn_id: &TurnId,
+    call_id: &ToolCallId,
+    revision: u64,
+) -> Option<ToolCallData> {
+    let mut tool: Option<ToolCallData> = None;
+    for record in records {
+        let HistoryEntry::Runtime {
+            turn_id: tid,
+            response_index,
+            item,
+        } = &record.entry
+        else {
+            continue;
+        };
+        if tid != turn_id {
+            continue;
+        }
+        match item {
+            HistoryItem::Assistant(a) if tool.is_none() => {
+                tool = a.content.iter().find_map(|part| match part {
+                    AssistantPart::ToolCall(c) if c.tool_call_id() == call_id => {
+                        Some(ToolCallData {
+                            state: tool_state(c, *response_index, revision),
+                            arguments: c.arguments().clone(),
+                            result: None,
+                        })
+                    }
+                    _ => None,
+                });
+            }
+            HistoryItem::ToolResult(r) if &r.call_id == call_id => {
+                if let Some(tool) = &mut tool {
+                    tool.state.state = ToolCallState::Finished;
+                    tool.state.outcome = Some(r.outcome);
+                    tool.state.delegations = record.delegations.clone();
+                    tool.result = Some(r.into());
+                }
+            }
+            _ => {}
+        }
+    }
+    tool
 }
 
 pub struct SessionSubscription {

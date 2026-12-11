@@ -36,12 +36,12 @@ impl TeamTailRegistry {
     pub(super) fn project_with_anchors(
         &self,
         session_id: &SessionId,
-        history: &[HistoryItem],
+        first_item: Option<&HistoryItem>,
         mut projected: Vec<ModelMessage>,
         latest_block: Option<String>,
     ) -> (Vec<ModelMessage>, Option<Vec<usize>>) {
         let msg_len = projected.len();
-        let first_marker = history.first().map(history_head_marker);
+        let first_marker = first_item.map(history_head_marker);
         let anchors_snapshot = {
             let mut map = self.sessions.lock().expect("team tail mutex poisoned");
             let state = map.entry(session_id.clone()).or_default();

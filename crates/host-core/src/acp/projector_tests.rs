@@ -47,6 +47,14 @@ struct RecordingSink {
     context_updates: std::sync::Mutex<Vec<(u64, Option<u64>)>>,
     titles: std::sync::Mutex<Vec<String>>,
     cancel_on_approval: Option<tokio_util::sync::CancellationToken>,
+    commit_fault: Option<CommitFault>,
+    submissions: std::sync::atomic::AtomicUsize,
+}
+
+#[derive(Clone, Copy)]
+enum CommitFault {
+    BeforeAcceptance,
+    AfterAcceptance,
 }
 
 impl HarnessTurnSink for RecordingSink {
@@ -65,8 +73,22 @@ impl HarnessTurnSink for RecordingSink {
         &'a self,
         items: Vec<HistoryItem>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Fault>> + Send + 'a>> {
-        self.committed.lock().unwrap().extend(items);
-        Box::pin(async { Ok(()) })
+        self.submissions
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if !matches!(self.commit_fault, Some(CommitFault::BeforeAcceptance)) {
+            self.committed.lock().unwrap().extend(items);
+        }
+        let fault = self.commit_fault;
+        Box::pin(async move {
+            if fault.is_some() {
+                Err(Fault::new(
+                    minicore_host_protocol::FaultKind::SessionHistoryWriteFailed,
+                    "scripted sink failure",
+                ))
+            } else {
+                Ok(())
+            }
+        })
     }
     fn request_approval<'a>(
         &'a self,
@@ -94,6 +116,75 @@ impl HarnessTurnSink for RecordingSink {
     }
     fn report_external_title(&self, title: String) {
         self.titles.lock().unwrap().push(title);
+    }
+}
+
+#[tokio::test]
+async fn projector_submission_failures_preserve_accepted_payload_and_do_not_replay_it() {
+    // These sink faults exercise the projector handoff contract. Real owner
+    // acceptance/flush retention is covered by Session's save-failure tests.
+    for fault in [CommitFault::BeforeAcceptance, CommitFault::AfterAcceptance] {
+        let sink = Arc::new(RecordingSink {
+            commit_fault: Some(fault),
+            ..Default::default()
+        });
+        let correlator = Arc::new(McpCallCorrelator::new());
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        let mut projector = AcpTurnProjector::new(
+            LoopId::new().unwrap(),
+            "agy/gemini-4-hydrogen".parse().unwrap(),
+            ReasoningPreference::High,
+            correlator.clone(),
+            sink.clone(),
+        );
+        for update in [
+            json!({"sessionUpdate": "agent_thought_chunk", "text": "Working through the request."}),
+            json!({"sessionUpdate": "agent_message_chunk", "text": "Accepted body."}),
+            json!({"sessionUpdate": "tool_call", "toolCallId": "pending", "name": "mcp_minicore_read", "rawInput": {"path": "Cargo.toml"}}),
+        ] {
+            projector.handle_update(&update).await.unwrap();
+        }
+        correlator.register_active_call("pending".into(), cancellation.clone());
+        let err = projector
+            .handle_update(&json!({
+                "sessionUpdate": "tool_call_update", "toolCallId": "pending", "status": "completed"
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.kind(),
+            Some(minicore_host_protocol::FaultKind::SessionHistoryWriteFailed)
+        );
+        assert!(projector.finish(None, true).await.is_err());
+        assert!(cancellation.is_cancelled());
+        assert!(!projector.has_unsettled_tools());
+        projector.finish(None, true).await.unwrap();
+        assert_eq!(
+            sink.submissions.load(std::sync::atomic::Ordering::SeqCst),
+            2
+        );
+
+        let items = sink.committed.lock().unwrap();
+        if matches!(fault, CommitFault::BeforeAcceptance) {
+            assert!(items.is_empty());
+            continue;
+        }
+        assert_eq!(items.len(), 2);
+        let HistoryItem::Assistant(assistant) = &items[0] else {
+            panic!("assistant must precede tool result")
+        };
+        assert!(
+            matches!(&assistant.content[0], AssistantPart::Reasoning(r) if r.text() == Some("Working through the request."))
+        );
+        assert!(
+            matches!(&assistant.content[1], AssistantPart::Text(t) if t.as_ref() == "Accepted body.")
+        );
+        assert!(
+            matches!(&assistant.content[2], AssistantPart::ToolCall(c) if c.arguments() == &json!({"path": "Cargo.toml"}))
+        );
+        assert!(
+            matches!(&items[1], HistoryItem::ToolResult(r) if r.outcome == ToolResultOutcome::Cancelled)
+        );
     }
 }
 

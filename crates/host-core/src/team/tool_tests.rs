@@ -42,6 +42,45 @@ fn history_projection_preserves_owner_order() {
 }
 
 #[test]
+fn history_projection_preserves_replay_named_tool_arguments() {
+    use minicore_host_runtime::model::{AssistantPart, ModelFinishReason, ToolCall};
+
+    let arguments = serde_json::json!({
+        "provider_replay": {"customer_value": "keep"},
+        "nested": [{"provider_replay": [1, 2, 3]}]
+    });
+    let mut row = history_page("").items.remove(0);
+    row.item = crate::HistoryItemData::Assistant {
+        response: crate::ModelResponseData {
+            model: None,
+            content: vec![AssistantPart::ToolCall(
+                ToolCall::new(
+                    "business-key".parse().unwrap(),
+                    "echo".parse().unwrap(),
+                    arguments.clone(),
+                    0,
+                )
+                .unwrap(),
+            )],
+            finish_reason: ModelFinishReason::ToolCalls,
+            usage: Default::default(),
+            usage_scope: crate::UsageScope::SingleRequest,
+            prompt_tokens: None,
+            generated_tokens: None,
+            timing: None,
+        },
+    };
+    let (items, truncated) =
+        compact_history_items(vec![row], HistoryDirection::Forward, true).unwrap();
+    assert!(!truncated);
+    assert!(items[0]["response"].get("provider_replay").is_none());
+    assert_eq!(
+        items[0]["response"]["content"][0]["data"]["arguments"],
+        arguments
+    );
+}
+
+#[test]
 fn history_budget_keeps_requested_edge_in_owner_order() {
     let page = history_page(&"x".repeat(12 * 1024));
     for (default_page, forward, backward) in [

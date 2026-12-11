@@ -2,7 +2,7 @@ use crate::storage::{
     AgentRecord, HostRecord, SCHEMA_VERSION, SessionJournal, SessionRecord, StorageError,
     filesystem::Directory, strict_json,
 };
-use minicore_host_protocol::{AgentId, ConfigRevision, HostId, SessionId, StorageMode};
+use minicore_host_protocol::{AgentId, HostId, SessionId, StorageMode};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -62,11 +62,6 @@ impl DataRoot {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ObjectSave {
-    pub config_revision: ConfigRevision,
-}
-
 #[derive(Clone)]
 pub struct HostStore {
     root: DataRoot,
@@ -89,19 +84,13 @@ impl HostStore {
         record.data.configuration.validate()?;
         Ok(record)
     }
-    pub fn save_host<C: Serialize>(
-        &self,
-        record: &HostRecord<C>,
-    ) -> Result<ObjectSave, StorageError> {
+    pub fn save_host<C: Serialize>(&self, record: &HostRecord<C>) -> Result<(), StorageError> {
         check_schema(record.schema_version)?;
         record.data.configuration.validate()?;
         if record.id != self.host_id {
             return Err(StorageError::OwnershipMismatch);
         }
-        write_object(&self.root.inner.directory, "host.json", record)?;
-        Ok(ObjectSave {
-            config_revision: record.data.config_revision,
-        })
+        write_object(&self.root.inner.directory, "host.json", record)
     }
     pub fn agent(&self, agent_id: AgentId, mode: StorageMode) -> AgentStore {
         AgentStore {
@@ -214,9 +203,7 @@ impl AgentStore {
     }
     fn check_default(&self, record: &AgentRecord) -> Result<(), StorageError> {
         if let Some(id) = &record.data.default_session_id {
-            let session = self
-                .session(id.clone(), StorageMode::Persistent)?
-                .load_without_agent()?;
+            let session = self.session(id.clone(), StorageMode::Persistent)?.load()?;
             if session.data.closed.is_some() {
                 return Err(StorageError::InvalidObject {
                     reason: "default Session is closed".into(),
@@ -225,19 +212,14 @@ impl AgentStore {
         }
         Ok(())
     }
-    pub fn save(&self, record: &AgentRecord) -> Result<ObjectSave, StorageError> {
+    pub fn save(&self, record: &AgentRecord) -> Result<(), StorageError> {
         self.validate(record)?;
         if self.mode == StorageMode::Memory {
-            return Ok(ObjectSave {
-                config_revision: record.data.config_revision,
-            });
+            return Ok(());
         }
         let dir = self.directory(true)?;
         let filename = self.filename();
-        write_object(&dir, &filename, record)?;
-        Ok(ObjectSave {
-            config_revision: record.data.config_revision,
-        })
+        write_object(&dir, &filename, record)
     }
     pub fn session(
         &self,
@@ -337,20 +319,24 @@ impl SessionStore {
             })?;
         Ok(())
     }
-    fn load_without_agent(&self) -> Result<SessionRecord, StorageError> {
+    pub fn load(&self) -> Result<SessionRecord, StorageError> {
         let dir = self.directory(false)?;
-        let record: SessionRecord = read_object(&dir, "session.json")?;
-        self.validate(&record)?;
+        let record = self.load_from_directory(&dir)?;
         // Missing histories are not silently recreated after an object exists.
         dir.open_file("history.jsonl", false, false)?;
         Ok(record)
     }
-    pub fn load(&self) -> Result<SessionRecord, StorageError> {
-        self.load_without_agent()
+    pub(in crate::storage) fn load_from_directory(
+        &self,
+        dir: &Directory,
+    ) -> Result<SessionRecord, StorageError> {
+        let record = read_object(dir, "session.json")?;
+        self.validate(&record)?;
+        Ok(record)
     }
     /// Initial admission reserves the Session ID with an exclusive directory
     /// creation. Even an empty existing directory is a conflict, not a retry.
-    pub fn create(&self, record: &SessionRecord) -> Result<ObjectSave, StorageError> {
+    pub fn create(&self, record: &SessionRecord) -> Result<(), StorageError> {
         self.create_with_history(record, Vec::new())
     }
     /// Publish a new Session only after its complete inherited native history
@@ -359,12 +345,10 @@ impl SessionStore {
         &self,
         record: &SessionRecord,
         records: Vec<crate::storage::HistoryRecord>,
-    ) -> Result<ObjectSave, StorageError> {
+    ) -> Result<(), StorageError> {
         self.validate(record)?;
         if self.mode == StorageMode::Memory {
-            return Ok(ObjectSave {
-                config_revision: record.data.config_revision,
-            });
+            return Ok(());
         }
         self.agent.load_record()?;
         let parent = self
@@ -390,30 +374,24 @@ impl SessionStore {
             let mut journal = SessionJournal::persistent(self.clone(), dir.clone())?;
             journal.append_batch(records)?;
         }
-        write_object(&dir, "session.json", record)?;
-        Ok(ObjectSave {
-            config_revision: record.data.config_revision,
-        })
+        write_object(&dir, "session.json", record)
     }
     /// Update an existing object. Missing metadata is an error, never creation.
-    pub fn save(&self, record: &SessionRecord) -> Result<ObjectSave, StorageError> {
+    pub fn save(&self, record: &SessionRecord) -> Result<(), StorageError> {
         self.validate(record)?;
         if self.mode == StorageMode::Memory {
-            return Ok(ObjectSave {
-                config_revision: record.data.config_revision,
-            });
+            return Ok(());
         }
         let dir = self.directory(false)?;
         dir.open_file("session.json", false, false)?;
-        write_object(&dir, "session.json", record)?;
-        Ok(ObjectSave {
-            config_revision: record.data.config_revision,
-        })
+        write_object(&dir, "session.json", record)
     }
     /// Open the persistent history writer. Memory Sessions have no disk journal.
     pub fn open_journal(&self) -> Result<SessionJournal, StorageError> {
-        self.load()?;
-        SessionJournal::persistent(self.clone(), self.directory(false)?)
+        let dir = self.directory(false)?;
+        self.load_from_directory(&dir)?;
+        dir.verify_attached()?;
+        SessionJournal::persistent(self.clone(), dir)
     }
     /// Explicit deletion only. No stop, close, unload, or Drop calls this method.
     /// Existing journal writers hold a file lock, so deletion fails until their

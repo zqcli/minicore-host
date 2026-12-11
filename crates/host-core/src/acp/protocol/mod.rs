@@ -314,7 +314,7 @@ impl AcpClient {
         value: &str,
         timeout: Duration,
     ) -> Result<Vec<AcpConfigOption>, Fault> {
-        let raw = self
+        let mut raw = self
             .request(
                 "session/set_config_option",
                 json!({
@@ -326,8 +326,8 @@ impl AcpClient {
             )
             .await?;
         let options = raw
-            .get("configOptions")
-            .cloned()
+            .get_mut("configOptions")
+            .map(Value::take)
             .unwrap_or(Value::Array(Vec::new()));
         serde_json::from_value(options).map_err(|err| {
             Fault::new(

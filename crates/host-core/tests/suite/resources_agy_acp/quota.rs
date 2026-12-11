@@ -1,0 +1,84 @@
+use super::*;
+use minicore_host_core::acp::AgyQuotaReader;
+
+#[tokio::test]
+async fn quota_cache_separates_effective_environment_and_auth_without_exposing_them() {
+    let root = tempfile::tempdir().unwrap();
+    let command = write_mock_agy(root.path());
+    let log = root.path().join("quota-probes");
+    let reader = AgyQuotaReader::new();
+    let target = |name: &str, fraction: &str, auth: &str| QuotaAgentTarget {
+        agent_name: name.into(),
+        source: AgentSource::Agy,
+        harness: Some(HarnessConfig {
+            command: Some(command.display().to_string()),
+            profile_dir: Some(root.path().join("shared-profile").display().to_string()),
+            auth_method: Some(auth.into()),
+            env: BTreeMap::from([
+                ("MOCK_AGY_QUOTA_FRACTION".into(), fraction.into()),
+                ("MOCK_AGY_QUOTA_LOG".into(), log.display().to_string()),
+                (
+                    "MOCK_PRIVATE_SETTING".into(),
+                    "fixture-private-value".into(),
+                ),
+            ]),
+            ..HarnessConfig::default()
+        }),
+    };
+    let first = target("first", "0.2", "oauth-personal");
+    let second = target("second", "0.8", "oauth-personal");
+    let query = || UsageQuotaRequest::default();
+    let result = reader
+        .query(query(), vec![first.clone(), second.clone()])
+        .await
+        .unwrap();
+    assert_eq!(result.profiles.len(), 2);
+    for (name, expected) in [("first", 20.0), ("second", 80.0)] {
+        let row = result
+            .profiles
+            .iter()
+            .find(|row| row.agents == [name])
+            .unwrap();
+        assert_eq!(row.status, QuotaStatus::Ok);
+        assert_eq!(row.groups[0].buckets[0].remaining_pct, expected);
+    }
+
+    let mut same = first.clone();
+    same.agent_name = "same".into();
+    let cached = reader
+        .query(query(), vec![first.clone(), same, second])
+        .await
+        .unwrap();
+    assert_eq!(cached.profiles.len(), 2);
+    assert!(
+        cached
+            .profiles
+            .iter()
+            .any(|row| row.agents == ["first", "same"])
+    );
+    assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 2);
+
+    let changed = reader
+        .query(query(), vec![target("first", "0.4", "oauth-personal")])
+        .await
+        .unwrap();
+    assert_eq!(changed.profiles[0].groups[0].buckets[0].remaining_pct, 40.0);
+    let mixed = reader
+        .query(query(), vec![first, target("api", "0.2", "gemini-api-key")])
+        .await
+        .unwrap();
+    assert_eq!(mixed.profiles.len(), 2);
+    assert_eq!(
+        mixed
+            .profiles
+            .iter()
+            .find(|row| row.agents == ["api"])
+            .unwrap()
+            .status,
+        QuotaStatus::Unavailable,
+    );
+    assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 3);
+    let public = serde_json::to_string(&mixed).unwrap();
+    assert!(!public.contains("MOCK_PRIVATE_SETTING"));
+    assert!(!public.contains("fixture-private-value"));
+}

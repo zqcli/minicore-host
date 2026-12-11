@@ -61,7 +61,6 @@ pub struct ToolSpec(Arc<ToolSpecData>);
 
 impl fmt::Debug for ToolSpec {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let schema_bytes = crate::value::json_bytes(self.input_schema());
         let schema_object_keys = self
             .input_schema()
             .as_object()
@@ -72,7 +71,6 @@ impl fmt::Debug for ToolSpec {
             .field("name", self.name())
             .field("description_bytes", &self.description().byte_len())
             .field("schema_object_keys", &schema_object_keys)
-            .field("schema_bytes", &schema_bytes)
             .finish()
     }
 }

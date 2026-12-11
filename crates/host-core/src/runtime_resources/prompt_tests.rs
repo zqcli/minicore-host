@@ -1,6 +1,6 @@
 use super::*;
 use minicore_host_runtime::history::{SummaryHistory, UserHistory, UserMessageKind};
-use minicore_host_runtime::{LoopId, Text, UserInput};
+use minicore_host_runtime::{HistoryItem, LoopId, Text, UserInput};
 
 fn user_item(text: &str) -> HistoryItem {
     HistoryItem::User(UserHistory {
@@ -27,9 +27,9 @@ fn team_tail_registry_anchors_append_only_and_resets_on_compaction() {
 
     // Step 0: no subagents -> zero overhead, no extra message.
     let u0 = user_item("start");
-    let h0 = vec![u0.clone()];
+    let h0 = [u0.clone()];
     let (out0, idx0) =
-        registry.project_with_anchors(&session_id, &h0, vec![user_msg("start")], None);
+        registry.project_with_anchors(&session_id, h0.first(), vec![user_msg("start")], None);
     assert_eq!(out0, vec![user_msg("start")]);
     assert_eq!(idx0, None);
 
@@ -37,7 +37,7 @@ fn team_tail_registry_anchors_append_only_and_resets_on_compaction() {
     let snap1 = "<current-team>\ncapacity: 1/12 (running=1, idle=0, closed=0)\n- w1 | state=running\n</current-team>";
     let (out1, idx1) = registry.project_with_anchors(
         &session_id,
-        &h0,
+        h0.first(),
         vec![user_msg("start")],
         Some(snap1.to_owned()),
     );
@@ -45,10 +45,10 @@ fn team_tail_registry_anchors_append_only_and_resets_on_compaction() {
     assert_eq!(idx1, Some(vec![0]));
 
     // Step 2: history grows, snapshot unchanged -> snap1 stays anchored at index 1, nothing new appended.
-    let h2 = vec![u0, user_item("follow")];
+    let h2 = [u0, user_item("follow")];
     let (out2, idx2) = registry.project_with_anchors(
         &session_id,
-        &h2,
+        h2.first(),
         vec![user_msg("start"), user_msg("follow")],
         Some(snap1.to_owned()),
     );
@@ -62,7 +62,7 @@ fn team_tail_registry_anchors_append_only_and_resets_on_compaction() {
     let snap2 = "<current-team>\ncapacity: 0/12 (running=0, idle=1, closed=0)\n- w1 | state=idle\n</current-team>";
     let (out3, idx3) = registry.project_with_anchors(
         &session_id,
-        &h2,
+        h2.first(),
         vec![user_msg("start"), user_msg("follow")],
         Some(snap2.to_owned()),
     );
@@ -78,10 +78,10 @@ fn team_tail_registry_anchors_append_only_and_resets_on_compaction() {
     assert_eq!(idx3, Some(vec![0, 2]));
 
     // Step 4: compaction replaces head with Summary -> old anchors cleared, latest snap2 appended cleanly at tail.
-    let compacted = vec![summary_item("sum-1"), user_item("resume")];
+    let compacted = [summary_item("sum-1"), user_item("resume")];
     let (out4, idx4) = registry.project_with_anchors(
         &session_id,
-        &compacted,
+        compacted.first(),
         vec![
             ModelMessage::system("<compaction-summary>\nsum-1\n</compaction-summary>").unwrap(),
             user_msg("resume"),

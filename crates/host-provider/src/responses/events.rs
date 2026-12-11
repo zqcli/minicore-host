@@ -38,7 +38,7 @@ pub(super) fn decode_frame(
         Err(_) => {
             let value: Value = serde_json::from_str(raw)
                 .map_err(|_| error_context.malformed("unparseable Responses event JSON", *seen))?;
-            let extracted = error::extract_upstream_error(raw.as_bytes(), error_context.secrets());
+            let extracted = error::extract_upstream_error_value(&value, error_context.secrets());
             error_context.record_request_id(extracted.request_id.as_deref());
             if extracted.is_error_envelope {
                 *seen |= extracted.has_response_output;

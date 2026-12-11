@@ -70,19 +70,20 @@ impl Host {
     /// persistent histories when `usage/index.json` is absent) before any query
     /// or disk write. Corrupt or unsupported-schema files fail explicitly without
     /// modifying or overwriting the existing file on disk.
-    pub(super) async fn ensure_usage_ready_owned(&self) -> Result<(), Fault> {
+    /// Returns whether this call already caught up cold histories for bootstrap.
+    pub(super) async fn ensure_usage_ready_owned(&self) -> Result<bool, Fault> {
         if self.ledger().is_ready() {
-            return Ok(());
+            return Ok(false);
         }
         let _io = self.usage_io_lock.lock().await;
         if self.ledger().is_ready() {
-            return Ok(());
+            return Ok(false);
         }
         let Some(root) = self.data_root_path() else {
             self.ledger()
                 .load_if_needed(None)
                 .map_err(usage_storage_fault)?;
-            return Ok(());
+            return Ok(false);
         };
         let needs_read = self.ledger().load_state == crate::usage::LedgerLoadState::Unloaded;
         if needs_read {
@@ -97,13 +98,13 @@ impl Host {
                 })?
                 .map_err(usage_storage_fault)?;
             if self.ledger().apply_loaded_index(loaded) {
-                return Ok(());
+                return Ok(false);
             }
         }
         let agents: Vec<_> = self.lock_state().agents.values().cloned().collect();
         self.catch_up_cold_usage(&agents).await?;
         self.ledger().finish_bootstrap();
-        Ok(())
+        Ok(true)
     }
 
     /// Initializes the ledger on persistent Host startup whenever prior Agents
@@ -126,11 +127,13 @@ impl Host {
         if !has_agents && !index_exists {
             return;
         }
-        if self.ensure_usage_ready_owned().await.is_err() {
+        let Ok(bootstrapped) = self.ensure_usage_ready_owned().await else {
             return;
+        };
+        if !bootstrapped {
+            let agents: Vec<_> = self.lock_state().agents.values().cloned().collect();
+            let _ = self.catch_up_cold_usage(&agents).await;
         }
-        let agents: Vec<_> = self.lock_state().agents.values().cloned().collect();
-        let _ = self.catch_up_cold_usage(&agents).await;
         if self.ledger().dirty {
             let _ = self.flush_usage_barrier().await;
         }

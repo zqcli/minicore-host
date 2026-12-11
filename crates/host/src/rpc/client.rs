@@ -139,11 +139,13 @@ impl Pending {
                 if let Some(call) = state.calls.remove(&id) {
                     if let Some(sender) = call.observation {
                         match result.as_ref().ok().and_then(|value| {
-                            serde_json::from_value::<SubscribeResult<StateEvent>>(value.clone())
+                            value
+                                .get("subscription_id")?
+                                .as_str()?
+                                .parse::<SubscriptionId>()
                                 .ok()
                         }) {
-                            Some(baseline) => {
-                                let subscription_id = baseline.subscription_id;
+                            Some(subscription_id) => {
                                 if sender.is_closed()
                                     || call.reply.as_ref().is_none_or(oneshot::Sender::is_closed)
                                 {

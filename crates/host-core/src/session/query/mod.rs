@@ -36,7 +36,7 @@ impl SessionController {
                 Self::available(&state)?;
                 return Ok(None);
             };
-            let rows: Vec<_> = state
+            let rows = state
                 .transcript
                 .records
                 .as_deref()
@@ -47,9 +47,8 @@ impl SessionController {
                     let mut row = HistoryRecordData::from_record(r, result.info.config.source);
                     row.position = state.transcript.tree.position(r.position as usize) as u64;
                     row
-                })
-                .collect();
-            let (history, partials, _) = transcript::saved::project_records(id, &rows);
+                });
+            let (history, partials, _) = transcript::saved::project_records(id, rows);
             Ok(Some(TurnResultSnapshot {
                 source: self.turn_identity(&result.info),
                 data: TurnResultData {

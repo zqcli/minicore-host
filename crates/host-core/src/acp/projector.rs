@@ -412,23 +412,29 @@ impl AcpTurnProjector {
         self.wave.assistant_committed = true;
         let mut content = Vec::new();
         if !self.wave.reasoning.is_empty()
-            && let Ok(reasoning) =
-                ReasoningContent::new(Some(self.wave.reasoning.clone()), None, None, None)
+            && let Ok(reasoning) = ReasoningContent::new(
+                Some(std::mem::take(&mut self.wave.reasoning)),
+                None,
+                None,
+                None,
+            )
         {
             content.push(AssistantPart::Reasoning(reasoning));
         }
         if !self.wave.text.is_empty() {
-            content.push(AssistantPart::Text(Arc::from(self.wave.text.as_str())));
+            content.push(AssistantPart::Text(Arc::from(std::mem::take(
+                &mut self.wave.text,
+            ))));
         }
         let mut emitted_calls: u32 = 0;
         for id in &self.wave.tool_ids {
-            if let Some(tracked) = self.tools.get(id)
+            if let Some(tracked) = self.tools.get_mut(id)
                 && let (Ok(call_id), Ok(tool_name)) = (
                     id.parse::<ToolCallId>(),
                     tracked.tool_name.parse::<ToolName>(),
                 )
                 && let Ok(call) =
-                    ToolCall::new(call_id, tool_name, tracked.arguments.clone(), emitted_calls)
+                    ToolCall::new(call_id, tool_name, tracked.arguments.take(), emitted_calls)
             {
                 emitted_calls = emitted_calls.saturating_add(1);
                 content.push(AssistantPart::ToolCall(call));

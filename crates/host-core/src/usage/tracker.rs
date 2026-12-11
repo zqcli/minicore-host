@@ -433,13 +433,17 @@ impl UsageTracker {
         records: &[HistoryRecord],
     ) {
         let key = Self::session_key(&labels.agent_id, &labels.session_id);
-        let entry = self
-            .sessions
-            .entry(key)
-            .or_insert_with(|| SessionUsageEntry::from_labels(labels));
-        entry.apply_labels(labels);
+        let mut created = false;
+        let entry = self.sessions.entry(key).or_insert_with(|| {
+            created = true;
+            SessionUsageEntry::from_labels(labels)
+        });
+        let labels_changed = entry.apply_labels(labels);
+        let before = entry.ingested_records;
         entry.ingest(records);
-        self.mark_dirty();
+        if created || labels_changed || entry.ingested_records != before {
+            self.mark_dirty();
+        }
     }
 
     pub(crate) fn sync_labels(&mut self, labels: &SessionUsageLabels) {

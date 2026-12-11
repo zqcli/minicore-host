@@ -9,7 +9,6 @@ use crate::workspace::Workspace;
 use crate::{AgentInfo, TurnCapability, TurnSource};
 use minicore_host_protocol::SessionId;
 use minicore_host_runtime::{
-    HistoryItem,
     model::ModelMessage,
     prompt::{PromptFuture, PromptProvider, PromptRequest},
 };
@@ -30,10 +29,10 @@ fn build_host_instructions(framework: &str) -> String {
     wrap_tag("host_instructions", framework)
 }
 
-fn wrap_session_context(payload: &serde_json::Map<String, Value>) -> String {
+fn wrap_session_context(payload: serde_json::Map<String, Value>) -> String {
     format!(
         "<session_context>\n{}\n</session_context>",
-        Value::Object(payload.clone())
+        Value::Object(payload)
     )
 }
 
@@ -181,6 +180,11 @@ impl BoundPrompt {
         self
     }
 
+    pub(super) fn with_pinned_agent_context(mut self, context: Vec<ModelMessage>) -> Self {
+        self.prefix.extend(context);
+        self
+    }
+
     pub(super) fn with_team_tail(
         mut self,
         session_id: SessionId,
@@ -276,7 +280,7 @@ fn render_session_context(
             }),
         );
     }
-    (wrap_session_context(&payload), is_delegated)
+    (wrap_session_context(payload), is_delegated)
 }
 
 /// Structured system prompt assembled for non-native external harnesses (`!source.is_native()`).
@@ -342,13 +346,13 @@ pub(super) fn build_mcp_agent_context_note(
 impl PromptProvider for BoundPrompt {
     fn prepare<'a>(&'a self, request: PromptRequest<'a>) -> PromptFuture<'a> {
         Box::pin(async move {
-            let history_items: Vec<HistoryItem> = request.history.iter().cloned().collect();
+            let first_item = request.history.iter().next();
             let mut prompt = crate::prepare_prompt_history(request).await?;
             let (projected_history, history_indices) = if let Some(tail) = &self.team_tail {
                 let latest = (tail.snapshot)();
                 tail.registry.project_with_anchors(
                     &tail.session_id,
-                    &history_items,
+                    first_item,
                     prompt.messages,
                     latest,
                 )

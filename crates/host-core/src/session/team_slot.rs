@@ -326,14 +326,18 @@ impl SessionController {
             }
             self.publish(&mut s);
             let rev = s.runner_revision;
-            let Some(mut tool) = s.transcript.records.as_deref().and_then(|r| {
-                live_output::baseline::reconstruct_turn_tools(r, &origin.turn_id, rev)
-                    .remove(&origin.tool_call_id)
+            let Some(tool) = s.transcript.records.as_deref().and_then(|r| {
+                live_output::baseline::turn_tool_states(
+                    r,
+                    &origin.turn_id,
+                    rev,
+                    Some(&origin.tool_call_id),
+                )
+                .remove(&origin.tool_call_id)
             }) else {
                 return;
             };
-            tool.state.runner_revision = rev;
-            tool.state
+            tool
         };
         data.runner_revision = s.runner_revision;
         self.pub_state(crate::StateEvent::Toolcall {

@@ -49,6 +49,111 @@ fn seed(fixture: &Fixture) -> TurnId {
         .unwrap();
     id
 }
+
+#[tokio::test]
+async fn duplicate_input_positions_and_received_times_match_retained_and_cold_results() {
+    let mut fixture = fixture(1, true);
+    let caller = fixture.connection.caller();
+    fixture.session.pause(&caller).unwrap();
+    let input = MessageInput {
+        message_id: MessageId::new().unwrap(),
+        mode: MessageMode::Steer,
+        text: "相同输入 🦀".into(),
+        in_reply_to: None,
+    };
+    fixture.session.send(&caller, input.clone()).unwrap();
+    fixture.session.send(&caller, input.clone()).unwrap();
+    let received: Vec<_> = fixture
+        .session
+        .lock()
+        .inbox
+        .messages
+        .iter()
+        .map(|message| message.received_at)
+        .collect();
+    fixture.session.resume(&caller).unwrap();
+    started(&mut fixture).await;
+    fixture.events[0]
+        .send(ModelEvent::text_delta("one response to both inputs"))
+        .unwrap();
+    finish(&fixture.events[0]);
+    until(&fixture, |state| !state.runner.completed.is_empty()).await;
+    let turn = fixture.session.turns(&caller).unwrap().remove(0).id;
+    let request = HistoryReadRequest {
+        cursor: None,
+        limit: 100,
+        direction: HistoryDirection::Forward,
+    };
+    let rows = fixture
+        .session
+        .history_read(&caller, &request)
+        .await
+        .unwrap()
+        .data
+        .items;
+    assert_eq!(
+        rows.iter().map(|row| row.position).collect::<Vec<_>>(),
+        [0, 1, 2, 3]
+    );
+    assert_eq!(received.len(), 2);
+    for (row, received_at) in rows[..2].iter().zip(received) {
+        assert_eq!(row.turn_id.as_ref(), Some(&turn));
+        assert!(matches!(
+            &row.item,
+            HistoryItemData::User { received_at: Some(time), message_id: Some(id), text, .. }
+                if *time == received_at && id == &input.message_id && text == &input.text
+        ));
+        assert!(row.recorded_at >= received_at);
+    }
+    let retained = fixture
+        .session
+        .turn_result_snapshot(&caller, &turn)
+        .await
+        .unwrap();
+    assert_eq!(
+        retained
+            .data
+            .history
+            .iter()
+            .map(|row| row.position)
+            .collect::<Vec<_>>(),
+        [0, 1, 2]
+    );
+    let backend = Arc::new(JournalHistory::new(fixture.store.as_ref().unwrap().clone()));
+    let (cold, connection) = restored(&fixture, backend);
+    fixture.session.begin_host_shutdown_owned(false);
+    fixture
+        .session
+        .release_host_resources_owned()
+        .await
+        .unwrap();
+    let saved = cold
+        .turn_result_snapshot(&connection.caller(), &turn)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&saved.data.history).unwrap(),
+        serde_json::to_value(&retained.data.history).unwrap()
+    );
+    let terminal = saved.data.saved_terminal.unwrap();
+    assert_eq!(terminal.position, 3);
+    assert_eq!(
+        retained.data.info.unwrap().recorded_at,
+        Some(terminal.recorded_at)
+    );
+    let cold_rows = cold
+        .history_read(&connection.caller(), &request)
+        .await
+        .unwrap()
+        .data
+        .items;
+    assert_eq!(
+        serde_json::to_value(cold_rows).unwrap(),
+        serde_json::to_value(rows).unwrap()
+    );
+    assert!(!cold.lock().transcript.loaded);
+}
+
 fn load(session: &Arc<SessionController>, caller: &CallerContext) {
     session
         .control(
