@@ -626,7 +626,7 @@ async fn stdio_reload_deadline_and_disconnects_leave_accepted_reload_consistent(
     let observer = HostClient::in_process(host.clone()).unwrap();
     let reload = preparer.request(config(), 0);
     tokio::time::pause();
-    let calling = {
+    let mut calling = {
         let client = relay.client.clone();
         tokio::spawn(async move {
             client
@@ -639,11 +639,26 @@ async fn stdio_reload_deadline_and_disconnects_leave_accepted_reload_consistent(
                 .await
         })
     };
-    tokio::time::resume();
-    preparer.started().await;
-    tokio::time::pause();
+    // Keep the deadline clock paused across real preparation/stdio work. A
+    // runnable yield prevents auto-advance while the actual I/O barriers wait.
+    loop {
+        tokio::select! {
+            result = &mut calling => panic!("reload completed before preparation: {result:?}"),
+            _ = preparer.started() => break,
+            () = tokio::task::yield_now() => {}
+        }
+    }
     preparer.release.add_permits(1);
-    relay.partial_reply.acquire().await.unwrap().forget();
+    loop {
+        tokio::select! {
+            result = &mut calling => panic!("reload completed before its partial reply: {result:?}"),
+            permit = relay.partial_reply.acquire() => {
+                permit.unwrap().forget();
+                break;
+            }
+            () = tokio::task::yield_now() => {}
+        }
+    }
     tokio::time::advance(Duration::from_millis(39)).await;
     tokio::task::yield_now().await;
     assert!(!calling.is_finished());
