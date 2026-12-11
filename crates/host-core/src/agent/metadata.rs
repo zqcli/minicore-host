@@ -76,7 +76,12 @@ impl AgentOwner {
         }
     }
     fn commit_mem(&self, s: &mut AgentState, next: AgentInfo) -> AgentInfo {
-        s.info = next;
+        // Lifecycle and deletion may advance while the metadata save is in flight.
+        s.info.name = next.name;
+        s.info.config = next.config;
+        s.info.configuration_source = next.configuration_source;
+        s.info.config_revision = next.config_revision;
+        s.info.default_session_id = next.default_session_id;
         *self.agent_prompts.lock().expect("prompts poisoned") = (
             s.info.config.role.clone(),
             s.info.config.instructions.clone(),

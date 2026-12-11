@@ -1,0 +1,197 @@
+use super::*;
+use crate::ResourceFuture;
+use crate::storage::HistoryEntry;
+use minicore_host_runtime::{
+    AssistantHistory, HistoryItem, LoopId,
+    model::{ModelFinishReason, ReasoningPreference, Usage},
+};
+use std::{sync::Condvar, time::Duration};
+use tokio::sync::Semaphore;
+
+pub(crate) struct UsageWriteGate {
+    entered: Semaphore,
+    released: Mutex<bool>,
+    release: Condvar,
+}
+impl UsageWriteGate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            entered: Semaphore::new(0),
+            released: Mutex::new(false),
+            release: Condvar::new(),
+        })
+    }
+    pub(super) fn wait(&self) {
+        self.entered.add_permits(1);
+        let mut released = self.released.lock().unwrap();
+        while !*released {
+            released = self.release.wait(released).unwrap();
+        }
+    }
+    fn open(&self) {
+        *self.released.lock().unwrap() = true;
+        self.release.notify_all();
+    }
+    async fn entered(&self) {
+        tokio::time::timeout(Duration::from_secs(5), self.entered.acquire())
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
+    }
+}
+struct ReleaseOnDrop(Arc<UsageWriteGate>);
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        self.0.open();
+    }
+}
+
+struct UnusedResources;
+impl ResourceResolver for UnusedResources {
+    fn validate(&self, _: &SessionConfig) -> Result<(), Fault> {
+        Ok(())
+    }
+    fn resolve<'a>(&'a self, _: &'a SessionConfig) -> ResourceFuture<'a> {
+        Box::pin(async {
+            Err(Fault::new(
+                FaultKind::SessionResourceMissing,
+                "usage persistence fixture does not execute a model",
+            ))
+        })
+    }
+}
+
+async fn fixture() -> (
+    tempfile::TempDir,
+    Arc<Host>,
+    ConnectionHandle,
+    SessionUsageLabels,
+) {
+    let root = tempfile::tempdir().unwrap();
+    let host = Host::open_persistent(
+        root.path(),
+        HostSettings {
+            name: "usage persistence fixture".into(),
+        },
+        Arc::new(UnusedResources),
+    )
+    .await
+    .unwrap();
+    let connection = host.connect().unwrap();
+    let mut config = AgentConfig::default();
+    config.session_defaults.model = "test/model".parse().unwrap();
+    let created = host
+        .create_agent_async(
+            &connection.caller(),
+            AgentCreate {
+                operation_id: OperationId::new().unwrap(),
+                name: "usage fixture".into(),
+                mode: StorageMode::Persistent,
+                config,
+                default_session: None,
+                initial_message: None,
+            },
+        )
+        .await
+        .unwrap();
+    let session = host
+        .agent(&connection.caller(), &created.agent_id.unwrap())
+        .unwrap()
+        .session(&created.session_id.unwrap())
+        .unwrap();
+    host.ensure_usage_ready_owned().await.unwrap();
+    host.flush_usage_barrier().await.unwrap();
+    let labels = session
+        .usage_live_labels(Some("usage fixture".into()))
+        .unwrap();
+    (root, host, connection, labels)
+}
+
+fn stored_title(root: &std::path::Path, labels: &SessionUsageLabels) -> String {
+    let index: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("usage/index.json")).unwrap()).unwrap();
+    index["sessions"][UsageLedger::session_key(&labels.agent_id, &labels.session_id)]["title"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[tokio::test]
+async fn cancelled_flush_waiter_keeps_writer_serialized_and_queries_read_memory() {
+    let (root, host, connection, mut labels) = fixture().await;
+    labels.title = Some("accepted before cancellation".into());
+    let record = HistoryRecord::at(
+        labels.session_id.clone(),
+        0,
+        Timestamp::now(),
+        HistoryEntry::Runtime {
+            turn_id: TurnId::new().unwrap(),
+            response_index: 0,
+            item: HistoryItem::Assistant(AssistantHistory {
+                loop_id: LoopId::new().unwrap(),
+                request_index: 0,
+                model: "test/model".parse().unwrap(),
+                reasoning: ReasoningPreference::Auto,
+                content: Vec::new(),
+                provider_replay: None,
+                finish_reason: ModelFinishReason::Stop,
+                usage: Usage::new(10, 5, 0).with_provider_total_tokens(Some(15)),
+                timing: None,
+            }),
+        },
+    );
+    host.ledger().record_records(&labels, &[record]);
+    let gate = UsageWriteGate::new();
+    let _release = ReleaseOnDrop(gate.clone());
+    *host.usage_write_gate.lock().unwrap() = Some(gate.clone());
+    let writer = {
+        let host = host.clone();
+        tokio::spawn(async move { host.flush_usage_barrier().await })
+    };
+    gate.entered().await;
+    writer.abort();
+    assert!(writer.await.unwrap_err().is_cancelled());
+    assert!(host.usage_io_lock.try_lock().is_err());
+    assert!(host.ledger().dirty, "cancelled wait cannot confirm a flush");
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        host.usage_query(&connection.caller(), UsageQueryRequest::default()),
+    )
+    .await
+    .expect("query must not wait for the blocked index writer")
+    .unwrap();
+    assert_eq!(result.tokens.total, Some(15));
+    assert_eq!(result.requests_total, 1);
+    assert_eq!(result.top_sessions[0].title, labels.title);
+
+    *host.usage_write_gate.lock().unwrap() = None;
+    gate.open();
+    host.flush_usage_barrier().await.unwrap();
+    assert_eq!(stored_title(root.path(), &labels), labels.title.unwrap());
+    assert!(!host.ledger().dirty);
+}
+
+#[tokio::test]
+async fn flush_barrier_returns_after_accepted_snapshot_and_leaves_new_mutations_dirty() {
+    let (root, host, _connection, mut labels) = fixture().await;
+    labels.title = Some("first snapshot".into());
+    host.ledger().sync_labels(&labels);
+    let gate = UsageWriteGate::new();
+    let _release = ReleaseOnDrop(gate.clone());
+    *host.usage_write_gate.lock().unwrap() = Some(gate.clone());
+    let writer = {
+        let host = host.clone();
+        tokio::spawn(async move { host.flush_usage_barrier().await })
+    };
+    gate.entered().await;
+    labels.title = Some("later mutation".into());
+    host.ledger().sync_labels(&labels);
+    gate.open();
+    writer.await.unwrap().unwrap();
+    assert_eq!(stored_title(root.path(), &labels), "first snapshot");
+    assert!(host.ledger().dirty, "later work belongs to the next pass");
+    host.flush_usage_barrier().await.unwrap();
+    assert_eq!(stored_title(root.path(), &labels), "later mutation");
+    assert!(!host.ledger().dirty);
+}

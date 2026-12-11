@@ -1,7 +1,7 @@
 # Architecture
 
 > - **Purpose**: Workspace module overview, direct ownership hierarchy, crate layering, concurrency boundaries, and core execution invariants.
-> - **Baseline**: `0.17.0` · **Updated**: `2026-12-10`
+> - **Baseline**: `0.17.0` · **Updated**: `2026-12-11`
 > - **Update when**: Adding/splitting crates or major modules, changing lock/ownership boundaries, storage schema, or execution/compaction/usage architecture.
 
 ## Table of Contents
@@ -25,7 +25,7 @@ High-level map of the workspace crates, key internal modules, and tooling script
 | [`crates/host-protocol`](../crates/host-protocol/README.md) | `id.rs`, `rpc.rs`, `ownership.rs`, `message.rs`, `descriptions.rs`, `usage.rs`, `reload.rs`, `receipt.rs`, `session_tree.rs`, `interaction.rs`, `compaction.rs`, `config.rs`, `catalog.rs`, `fault.rs` | Canonical IDs, snapshots, sanitized `HostConfigDescription` & `UsageQuery*`/`UsageQuota*` DTOs, embedded-`target` RPC request/receipt contracts, paged tree/fork, and `Fault`/`CallError` (75 registered `FaultKind` leaves; [error codes](error-codes.md)) |
 | [`crates/host-runtime`](../crates/host-runtime/README.md) | `execution.rs`, `model/`, `tools/`, `history.rs`, `prompt.rs`, `interaction.rs`, `diagnostics/` | Stateless model/tool execution primitives + structured `diagnostics` pipeline (`diagnostic_events!`, zero Host owner deps) |
 | [`crates/host-provider`](../crates/host-provider/README.md) | `request/`, `responses/`, `outbound.rs`, `sse.rs`, `stream.rs`, `config.rs`, `error.rs`, `diagnostics.rs` | OpenAI-compatible Chat Completions & Responses (SSE/WSS) adapters, coarse HTTP-status error classification, and shared rustls root-store / proxy validators |
-| [`crates/host-core`](../crates/host-core/README.md) | `host/`, `agent/`, `session/` (`transcript/`, `runner/`, `live_output/`, `compactor/`, `query/`, `diagnostics/`), `control/`, `config/`, `storage/`, `backend.rs`, `compaction/`, `workspace/`, `local_tools/`, `team/` (`tools/` facade), `acp/` (`runner`, `session_pool`, `projector`, `mcp/`, `protocol/`), `runtime_resources/`, `usage/` | Direct owners (`Host -> AgentOwner -> SessionController`), `SessionState` 13 sub-states, schema v3 atomic JSON/JSONL storage & `HistoryBackend` (`JournalHistory` with tail rollback / `MemoryHistory` with true `session.unload` RAM release), compaction, workspace/Git queries, built-in `read`/`write`/`edit`/`bash` tools, single-track `team/` `agent` delegation tool, modular external ACP harness, resource assembly, and single-ledger event-push `usage/index.json` (schema v5) |
+| [`crates/host-core`](../crates/host-core/README.md) | `host/`, `agent/`, `session/` (`transcript/`, `runner/`, `live_output/`, `compactor/`, `query/`, `diagnostics/`), `control/`, `config/`, `storage/`, `backend.rs`, `compaction/`, `workspace/`, `local_tools/`, `team/` (`tools/` facade), `acp/` (`runner`, `session_pool`, `projector`, `mcp/`, `protocol/`), `runtime_resources/`, `usage/` | Direct owners (`Host -> AgentOwner -> SessionController`), `SessionState` 13 sub-states, schema v3 atomic JSON/JSONL storage & `HistoryBackend` (`JournalHistory` with tail rollback / `MemoryHistory` with true `session.unload` RAM release), compaction, workspace/Git queries, built-in `read`/`write`/`edit`/`bash` tools, single-track `team/` `agent` delegation tool, modular external ACP harness, resource assembly, and single-ledger event-push `usage/index.json` (schema v6) |
 | [`crates/host`](../crates/host/README.md) | `client/`, `rpc/`, `wss.rs`, `operations.rs`, `deadline.rs`, `output.rs`, `main.rs`, `app/` | Typed in-process `HostClient`/`SessionClient`, stdio JSON-RPC, authenticated `serve_wss`/`serve_ws` (`MAX_PREAUTH_WIRE_BYTES = 64 KiB`), and standalone `minicore-host` CLI executable |
 | `scripts/` | `check.sh`, `check-whitespace.sh`, `package-release.py`, `windows-user-tests.ps1`, perf scripts | Local quality gates, release archive packaging and benchmark helpers |
 
@@ -148,7 +148,7 @@ Consult each crate's `crates/<crate>/README.md` for module-level contracts and
 `Host::usage_query` (`usage.query` RPC) owns all cross-session and scoped
 delegation-tree aggregation via single-ledger event-push tracking:
 - Maintains a single incremental ledger at `<data-root>/usage/index.json`
-  (`schema_version: 5`, compact pre-aggregated hourly rollups tracking
+  (`schema_version: 6`, compact pre-aggregated hourly rollups tracking
   per-session `last_activity_ms`, `delegated_by`, `delegation_root`,
   `member_name`, `messages`, and per-model/per-tool rollups). There is no
   separate `usage/ephemeral.jsonl`; on `session.delete`, `agent.delete`, or
@@ -157,6 +157,16 @@ delegation-tree aggregation via single-ledger event-push tracking:
 - Supports optional `root_session` and `session` filters so frontends can
   inspect individual delegated subagents (including reclaimed `memory` tasks)
   and combined root+descendant totals without scanning `<data-root>/sessions`.
+- Bootstrapping, startup reconciliation and deletion catch up confirmed history
+  by record position; display activity timestamps do not establish completeness.
+  Loaded Sessions expose only their confirmed history prefix to this index.
+- Queries read the in-memory ledger after initialization and schedule the existing
+  Host writer. A persistence barrier saves one accepted snapshot; later mutations
+  remain dirty for the next pass. The actual blocking write retains its I/O lock
+  and data-root lease even if its caller stops waiting.
+- Peak RPM/TPM sum the selected sessions and models within each natural minute,
+  then take the maximum. Schema v6 records these minute buckets; unsupported
+  older indexes fail explicitly and remain untouched.
 
 ## Security & credential boundaries
 

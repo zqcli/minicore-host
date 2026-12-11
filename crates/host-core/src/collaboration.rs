@@ -34,6 +34,7 @@ pub struct ChildSettlement {
 
 pub type ChildSettleHook = Arc<dyn Fn(ChildSettlement) + Send + Sync>;
 pub type RootCloseHook = Arc<dyn Fn() + Send + Sync>;
+pub(crate) type SessionIdleHook = Arc<dyn Fn() + Send + Sync>;
 
 /// Cleanup authority for one memory Session created before delegation dispatch is accepted.
 #[derive(Clone)]
@@ -103,6 +104,14 @@ impl TeamHostHandle {
         target: &SessionRef,
     ) -> Result<bool, Fault> {
         self.host()?.reclaim_ephemeral_if_idle_owned(target).await
+    }
+
+    pub(crate) fn bind_idle_hook(&self, target: &SessionRef, hook: SessionIdleHook) {
+        if let Ok(host) = self.host()
+            && let Some(session) = host.session_owned(target)
+        {
+            session.bind_idle_hook_owned(hook);
+        }
     }
 }
 

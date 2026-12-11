@@ -399,7 +399,10 @@ async fn settled_delegation_updates_outcome_and_saves_typed_notice() {
 async fn task071_result_handoff_and_scope_cleanup_are_published_before_waits() {
     let fixture = setup(
         Arc::new(Resources {
-            model: model(vec![final_events("child actual result")]),
+            model: model(vec![
+                final_events("child actual result"),
+                final_events("later peer result"),
+            ]),
             tools: ToolSet::default(),
         }),
         |inner| inner,
@@ -465,6 +468,19 @@ async fn task071_result_handoff_and_scope_cleanup_are_published_before_waits() {
         temporary: false,
     };
     let gate = HandoffGate::new();
+    let child_idle = Arc::new(Semaphore::new(0));
+    let idle_signal = child_idle.clone();
+    let child = Arc::downgrade(&fixture.session);
+    fixture.session.bind_idle_hook_owned(Arc::new(move || {
+        let child = child.upgrade().unwrap();
+        let state = child
+            .state
+            .try_lock()
+            .expect("idle hook runs outside owner lock");
+        assert!(!state.team.handoff_pending);
+        assert!(!state.runner.driver_running);
+        idle_signal.add_permits(1);
+    }));
     fixture
         .session
         .dispatch_delegated_local(&spec, MessageSource::agent(root_ref), message, gate.hook())
@@ -481,6 +497,7 @@ async fn task071_result_handoff_and_scope_cleanup_are_published_before_waits() {
     assert!(snapshot.data.owned_work.result_handoff);
     assert!(snapshot.data.active_turn_id.is_none());
     assert!(snapshot.data.owned_work.tools.is_empty());
+    assert_eq!(child_idle.available_permits(), 0);
     assert!(
         fixture
             .session
@@ -491,9 +508,22 @@ async fn task071_result_handoff_and_scope_cleanup_are_published_before_waits() {
             .result_handoff
     );
     gate.release();
+    tokio::time::timeout(Duration::from_secs(5), child_idle.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
     until(&fixture, |state| !state.team.handoff_pending).await;
     let settlement = gate.settlement.lock().unwrap().take().unwrap();
     assert_eq!(settlement.outcome, Some(TurnOutcome::Completed));
+
+    send(&fixture, "later peer message");
+    tokio::time::timeout(Duration::from_secs(5), child_idle.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    assert_eq!(fixture.session.lock().runner.completed.len(), 2);
 
     root.send_owned(MessageInput {
         message_id: MessageId::new().unwrap(),

@@ -691,7 +691,7 @@ async fn cancelled_session_update_still_commits_memory_and_disk_consistently() {
 }
 
 #[tokio::test]
-async fn cancelled_agent_update_and_set_default_commit_memory_and_disk() {
+async fn cancelled_agent_update_commits_without_overwriting_concurrent_stop() {
     let dir = tempfile::tempdir().unwrap();
     let host_id = HostId::new().unwrap();
     let incarnation = HostIncarnation::new().unwrap();
@@ -767,9 +767,16 @@ async fn cancelled_agent_update_and_set_default_commit_memory_and_disk() {
         !agent.shutdown_status_owned().quiescent,
         "Agent must remain non-quiescent while owned metadata save is running"
     );
+    agent
+        .set_enabled(&caller, false, Some(OperationId::new().unwrap()))
+        .unwrap();
+    assert_eq!(
+        agent.info(&caller).unwrap().lifecycle,
+        AgentLifecycle::Stopping
+    );
     gate.release.add_permits(1);
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        while !agent.shutdown_status_owned().quiescent {
+        while agent.info(&caller).unwrap().lifecycle != AgentLifecycle::Stopped {
             tokio::task::yield_now().await;
         }
     })
@@ -782,6 +789,7 @@ async fn cancelled_agent_update_and_set_default_commit_memory_and_disk() {
     assert_eq!(disk.data.config_revision, 1);
     assert_eq!(mem.name, "renamed despite cancel");
     assert_eq!(mem.config.instructions, "agent instructions persisted");
+    assert!(!agent.enabled.load(Ordering::SeqCst));
     match disk.data.configuration {
         crate::storage::AgentConfiguration::Inline { name, config } => {
             assert_eq!(name, "renamed despite cancel");
@@ -789,4 +797,12 @@ async fn cancelled_agent_update_and_set_default_commit_memory_and_disk() {
         }
         other => panic!("unexpected agent configuration: {other:?}"),
     }
+    agent
+        .set_enabled(&caller, true, Some(OperationId::new().unwrap()))
+        .unwrap();
+    assert_eq!(
+        agent.info(&caller).unwrap().lifecycle,
+        AgentLifecycle::Active
+    );
+    assert!(agent.enabled.load(Ordering::SeqCst));
 }

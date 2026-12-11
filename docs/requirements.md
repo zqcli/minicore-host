@@ -1,7 +1,7 @@
 # Backend Requirements & Bug Tracker
 
 > - **Purpose**: Active feature roadmap and verified backend bugs owned by `minicore-host` (keep items version-free).
-> - **Baseline**: `0.17.0` · **Updated**: `2026-12-10`
+> - **Baseline**: `0.17.0` · **Updated**: `2026-12-11`
 > - **Update when**: Adding a new Host requirement or verified bug, moving status (`[ ]` / `[-]` / `[x]`), or closing completed work.
 > - **Cross-repo**: Terminal frontend → `../minicore-tui/docs/requirements.md` · Web frontend → `../minicore-web/AGENTS.md`
 > - **Status legend**: `[ ]` Planned · `[-]` In progress · `[x]` Completed
@@ -91,7 +91,7 @@
 - [x] **Unified member status inspection & seamless post-settlement `send(member)` continuation** — `inspect(team)` and `inspect(member)` report factual `state` and `can_send` across all members; `send({ target: { kind: "member", member } })` can address retained `idle` members without discarding history. An original direct parent starts a tracked continuation with a final handoff; a teammate sends an ordinary message, not a new delegation. Completions keep monotonic `settled_seq`.
 - [x] **Structured iterative compaction & long-running subagent reliability** — Explicitly disabled `web_search` on compaction utility requests, upgraded summarizer prompt to an iterative structured handoff where newer turns/steering supersede earlier goals, and added turn-scoped source-aware `ContinuationHint` (preserving continuation framing across 2nd+ mid-turn compactions and filtering out `[delegation result]` / peer messages with a 4 KiB verbatim cap).
 - [x] **Cascade `/pause` & `/continue` across delegated subtrees (`PauseReason::ParentPaused`)** — `Host::session_pause` halts active Turns at safe step boundaries and cascades `ParentPaused` to open delegated descendants (including newly registered children under a paused parent); `Host::session_resume` clears `ParentPaused` while preserving any individually paused (`Explicit`) child or subtree, and explicitly resuming a `ParentPaused` child unpauses it directly.
-- [x] **Scoped delegation usage attribution (`usage/index.json` v5 & `root_session`/`session` filters)** — Retained `delegated_by`, `delegation_root`, `member_name`, `messages`, and per-tool `by_tool` counts in the single-ledger `usage/index.json` (with in-place label anonymization on deletion or memory retirement), with optional `root_session` and `session` filters on `UsageQueryRequest`.
+- [x] **Scoped delegation usage attribution (`usage/index.json` v6 & `root_session`/`session` filters)** — Retained `delegated_by`, `delegation_root`, `member_name`, `messages`, and per-tool `by_tool` counts in the single-ledger `usage/index.json` (with in-place label anonymization on deletion or memory retirement), with optional `root_session` and `session` filters on `UsageQueryRequest`.
 - [x] **Default model & automatic stale-session fallback** — Use Host `default_model`, or the first configured model if omitted, on startup/reload for open persisted Sessions whose saved model was removed or renamed, leaving valid and closed Sessions untouched.
 - [x] **`F1` [P1] `agent` delegation tool orchestration overhaul (`H2`, `H3`, `H4`, `H7`, `H8`, `H9`, `H10`)**:
   - `create` guides `resource: "session"` (default `memory`) + inline initial `text` (`H8`, `H10`).
@@ -99,5 +99,5 @@
   - `inspect` exposes compact default summaries + scope-wide `target: { kind: "team" }` (`H3`) and bounded terminal receipts (`lifecycle: "closed"`, `ephemeral_released: true`) for released `memory` children (`H2`).
   - `wait` uses minimal `(timeout_ms?, members?)` parameters and stays immediately wakeable on any `Steer` input or watched member settlement (`H10`).
   - `scope.rs` enforces the `host.json.max_active_team_members` shared cap (default 12, `H4`) and member spawn permission (`H9`), without per-Lead quotas.
-- [x] **`F2` [P1] Native `usage.query` aggregation engine & derived index** — Added read-only `usage.query` RPC, `HostClient::usage_query`, and single-ledger incremental `data_root/usage/index.json` (schema v5, with in-place label anonymization on deletion/retirement) with `by_model`, `by_key` (`provider · api_key_env` only, never secrets), `daily`, `hourly_tokens` and `top_sessions`.
+- [x] **`F2` [P1] Native `usage.query` aggregation engine & derived index** — Added read-only `usage.query` RPC, `HostClient::usage_query`, and single-ledger incremental `data_root/usage/index.json` (schema v6, with in-place label anonymization on deletion/retirement) with `by_model`, `by_key` (`provider · api_key_env` only, never secrets), `daily`, `hourly_tokens` and `top_sessions`.
 - [x] **Per-response telemetry** — Exposed `model` and wall-clock `timing` (`first_token_ms`, `duration_ms`) on `ModelResponseData`.

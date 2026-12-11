@@ -48,12 +48,14 @@ pub struct Host {
     process_changed: tokio::sync::Notify,
     pub(crate) configuration: Arc<ConfigurationOwner>,
     pub(crate) usage_ledger: Mutex<crate::usage::UsageLedger>,
-    usage_io_lock: tokio::sync::Mutex<()>,
+    usage_io_lock: Arc<tokio::sync::Mutex<()>>,
     usage_flush_notify: Arc<tokio::sync::Notify>,
     usage_flush_stopped: AtomicBool,
     logging_health: std::sync::OnceLock<minicore_host_runtime::diagnostics::Health>,
     #[cfg(test)]
     directory_gate: Mutex<Option<Arc<directories::tests::DirectoryGate>>>,
+    #[cfg(test)]
+    usage_write_gate: Mutex<Option<Arc<usage::tests::UsageWriteGate>>>,
 }
 pub(super) struct HostState {
     lifecycle: HostLifecycle,
@@ -138,12 +140,14 @@ impl Host {
             } else {
                 crate::usage::UsageLedger::new_ready()
             }),
-            usage_io_lock: tokio::sync::Mutex::new(()),
+            usage_io_lock: Arc::new(tokio::sync::Mutex::new(())),
             usage_flush_notify: Arc::new(tokio::sync::Notify::new()),
             usage_flush_stopped: AtomicBool::new(false),
             logging_health: std::sync::OnceLock::new(),
             #[cfg(test)]
             directory_gate: Mutex::new(None),
+            #[cfg(test)]
+            usage_write_gate: Mutex::new(None),
             state: Mutex::new(HostState {
                 lifecycle,
                 shutdown_strategy: None,

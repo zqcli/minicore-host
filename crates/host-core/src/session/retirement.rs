@@ -85,7 +85,11 @@ impl SessionController {
 
     pub(crate) fn shutdown_status_owned(&self) -> SessionShutdownStatus {
         let s = self.lock();
-        let quiescent = Self::work_settled(&s);
+        let settled = Self::work_settled(&s);
+        let save_fault = settled
+            .then(|| Self::ensure_history_saved(&s).err())
+            .flatten();
+        let quiescent = settled && save_fault.is_none();
         let drained = quiescent && !s.inbox.has_any_input();
         let fault = s
             .lifecycle
@@ -97,6 +101,7 @@ impl SessionController {
                     .as_ref()
                     .and_then(|a| a.tool_cleanup.fault.clone())
             })
+            .or(save_fault)
             .or_else(|| {
                 (!drained)
                     .then(|| s.lifecycle.block_reason.clone())
@@ -107,6 +112,21 @@ impl SessionController {
             quiescent,
             fault,
         }
+    }
+
+    pub(in crate::session) fn ensure_history_saved(s: &SessionState) -> Result<(), Fault> {
+        if let Some(fault) = s.lifecycle.block_reason.as_ref()
+            && fault.kind() == Some(FaultKind::SessionHistoryWriteFailed)
+        {
+            return Err(fault.clone());
+        }
+        if s.transcript.flushed_position != s.transcript.position {
+            return Err(err(
+                FaultKind::SessionBusy,
+                "Session still owns unconfirmed history",
+            ));
+        }
+        Ok(())
     }
 
     pub(in crate::session) fn work_settled(s: &SessionState) -> bool {
@@ -273,6 +293,7 @@ impl SessionController {
                         )
                     }));
             }
+            Self::ensure_history_saved(&s)?;
             s.transcript.cold_cache = None;
             s.lifecycle.releasing = true;
             take_worker_tasks(&mut s)

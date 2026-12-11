@@ -2,6 +2,7 @@
 use super::*;
 use crate::collaboration::{
     ChildDelegationSpec, ChildSettleHook, ChildSettlement, DelegationAssociation, RootCloseHook,
+    SessionIdleHook,
 };
 use minicore_host_runtime::model::AssistantPart;
 
@@ -29,6 +30,7 @@ pub(in crate::session) struct TeamSlot {
     pub(in crate::session) root_sealed: bool,
     pub(in crate::session) root_seal_token: Option<CancellationToken>,
     pub(in crate::session) root_close_hook: Option<RootCloseHook>,
+    pub(in crate::session) idle_hook: Option<SessionIdleHook>,
     pub(in crate::session) active_child: Option<ActiveChildHook>,
     pub(in crate::session) retained_spec: Option<(ChildDelegationSpec, Option<TurnOutcome>)>,
     pub(in crate::session) handoff_pending: bool,
@@ -361,6 +363,10 @@ impl SessionController {
         self.accept_message_with_delegations_locked(&mut s, input, runtime, source, delegations)
     }
 
+    pub(crate) fn bind_idle_hook_owned(&self, hook: SessionIdleHook) {
+        self.lock().team.idle_hook = Some(hook);
+    }
+
     pub(crate) fn handoff_delegation_owned(&self) {
         loop {
             let (child_hook, root_close, closed) = {
@@ -374,6 +380,13 @@ impl SessionController {
                     .then(|| s.team.active_child.take())
                     .flatten();
                 if child_hook.is_none() && root_close.is_none() {
+                    let idle_hook = Self::idle_for_reclaim_locked(&s)
+                        .then(|| s.team.idle_hook.clone())
+                        .flatten();
+                    drop(s);
+                    if let Some(hook) = idle_hook {
+                        hook();
+                    }
                     return;
                 }
                 if child_hook.is_some() {

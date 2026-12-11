@@ -250,18 +250,29 @@ impl SessionController {
         &self,
         agent_name: Option<String>,
     ) -> Option<SessionUsageLabels> {
+        let state = self.lock();
+        if state.lifecycle.deleting {
+            return None;
+        }
+        Self::labels_from_state(&state, agent_name)
+    }
+
+    pub(crate) fn usage_retention_labels(
+        &self,
+        agent_name: Option<String>,
+    ) -> Option<SessionUsageLabels> {
         Self::labels_from_state(&self.lock(), agent_name)
     }
 
     pub(crate) async fn usage_cold_records(&self) -> Result<Option<Vec<HistoryRecord>>, Fault> {
         let inherited = {
             let state = self.lock();
-            if state.lifecycle.reclaimed || state.lifecycle.deleting {
+            if state.lifecycle.reclaimed {
                 return Ok(None);
             }
             if let Some(records) = &state.transcript.records {
                 return Ok(Some(filter_usage_records(
-                    records,
+                    confirmed_records(records, state.transcript.flushed_position),
                     state.transcript.inherited_len,
                 )));
             }
@@ -269,12 +280,12 @@ impl SessionController {
         };
         let cold = self.backend.read_cold().await?;
         let state = self.lock();
-        if state.lifecycle.reclaimed || state.lifecycle.deleting {
+        if state.lifecycle.reclaimed {
             return Ok(None);
         }
         if let Some(records) = &state.transcript.records {
             return Ok(Some(filter_usage_records(
-                records,
+                confirmed_records(records, state.transcript.flushed_position),
                 state.transcript.inherited_len,
             )));
         }
@@ -285,7 +296,7 @@ impl SessionController {
         state: &SessionState,
         agent_name: Option<String>,
     ) -> Option<SessionUsageLabels> {
-        if state.lifecycle.reclaimed || state.lifecycle.deleting {
+        if state.lifecycle.reclaimed {
             return None;
         }
         Some(SessionUsageLabels {
@@ -355,21 +366,27 @@ impl SessionController {
             let Some(records) = state.transcript.records.as_deref() else {
                 return;
             };
-            let len = records.len() as u64;
-            if ingested.is_some_and(|pos| len <= pos) {
+            if ingested.is_some_and(|pos| state.transcript.flushed_position <= pos) {
                 return;
             }
             let Some(labels) = Self::labels_from_state(&state, None) else {
                 return;
             };
             let min_pos = ingested.unwrap_or(0).max(state.transcript.inherited_len);
-            let tail = filter_usage_records(records, min_pos);
+            let tail = filter_usage_records(
+                confirmed_records(records, state.transcript.flushed_position),
+                min_pos,
+            );
             (!tail.is_empty()).then_some((labels, tail))
         };
         if let Some((labels, tail)) = payload {
             sink.record_records(&labels, &tail);
         }
     }
+}
+
+fn confirmed_records(records: &[HistoryRecord], flushed_position: u64) -> &[HistoryRecord] {
+    &records[..records.partition_point(|record| record.position < flushed_position)]
 }
 
 fn filter_usage_records(records: &[HistoryRecord], inherited_len: u64) -> Vec<HistoryRecord> {

@@ -7,6 +7,9 @@ use crate::usage::{
 };
 use std::sync::atomic::Ordering;
 
+#[cfg(test)]
+pub(super) mod tests;
+
 impl SessionUsageSink for Host {
     fn record_records(&self, labels: &SessionUsageLabels, records: &[HistoryRecord]) {
         self.ledger().record_records_live(labels, records);
@@ -98,7 +101,7 @@ impl Host {
             }
         }
         let agents: Vec<_> = self.lock_state().agents.values().cloned().collect();
-        self.bootstrap_cold_usage(&agents).await?;
+        self.catch_up_cold_usage(&agents).await?;
         self.ledger().finish_bootstrap();
         Ok(())
     }
@@ -143,15 +146,9 @@ impl Host {
                 let Some(labels) = s.usage_live_labels(Some(name.clone())) else {
                     continue;
                 };
-                let needs_scan = {
-                    let key = UsageLedger::session_key(&s.agent_id, &s.id);
-                    let ledger = self.ledger();
-                    match ledger.sessions.get(&key) {
-                        None => true,
-                        Some(entry) => labels.last_activity_ms > entry.last_activity_ms,
-                    }
-                };
-                if needs_scan && let Some(recs) = s.usage_cold_records().await? {
+                // Activity labels may reach disk before the corresponding history.
+                // Reconcile confirmed records; the ledger deduplicates by position.
+                if let Some(recs) = s.usage_cold_records().await? {
                     self.ledger().record_records(&labels, &recs);
                 }
             }
@@ -159,28 +156,31 @@ impl Host {
         Ok(())
     }
 
-    /// Serialized, blocking-pool flush barrier guaranteeing that all currently
-    /// dirty in-memory usage mutations are atomically persisted when this
-    /// future returns `Ok(())`. Never writes while the ledger is not `Ready`.
+    /// Persists one snapshot covering the mutations accepted before this barrier.
+    /// Later mutations remain dirty for the Host worker's next pass. The blocking
+    /// writer owns the I/O guard and data-root lease even if its waiter is dropped.
     pub(super) async fn flush_usage_barrier(&self) -> std::io::Result<()> {
-        let _io = self.usage_io_lock.lock().await;
-        loop {
-            let Some(root) = self.data_root_path() else {
-                return Ok(());
-            };
-            let Some((generation, payload)) = self.ledger().snapshot_for_flush() else {
-                return Ok(());
-            };
-            let path = root.clone();
-            tokio::task::spawn_blocking(move || write_index_file(&path, &payload))
-                .await
-                .map_err(|_| std::io::Error::other("usage flush worker terminated"))??;
-            let mut ledger = self.ledger();
-            ledger.mark_flushed(generation);
-            if !ledger.dirty {
-                return Ok(());
+        let io = Arc::clone(&self.usage_io_lock).lock_owned().await;
+        let Some(store) = self.store() else {
+            return Ok(());
+        };
+        let Some((generation, payload)) = self.ledger().snapshot_for_flush() else {
+            return Ok(());
+        };
+        #[cfg(test)]
+        let gate = self.usage_write_gate.lock().unwrap().clone();
+        tokio::task::spawn_blocking(move || {
+            let _io = io;
+            #[cfg(test)]
+            if let Some(gate) = gate {
+                gate.wait();
             }
-        }
+            write_index_file(store.canonical_path(), &payload)
+        })
+        .await
+        .map_err(|_| std::io::Error::other("usage flush worker terminated"))??;
+        self.ledger().mark_flushed(generation);
+        Ok(())
     }
 
     pub(super) async fn finish_usage_on_shutdown(&self) {
@@ -231,12 +231,10 @@ impl Host {
                 format!("cannot load usage ledger: {}", e.message()),
             )
         })?;
-        let known = self.ledger().sessions.contains_key(&key);
-        if !known
-            && session.storage_mode() == StorageMode::Persistent
+        if session.storage_mode() == StorageMode::Persistent
             && let Some(records) = session.usage_cold_records().await?
             && let Some(labels) =
-                session.usage_live_labels(self.agent_name_owned(&session.agent_id))
+                session.usage_retention_labels(self.agent_name_owned(&session.agent_id))
         {
             self.ledger().record_records(&labels, &records);
         }
@@ -270,20 +268,6 @@ impl Host {
         let _ = self.flush_usage_barrier().await;
     }
 
-    async fn bootstrap_cold_usage(&self, agents: &[Arc<AgentOwner>]) -> Result<(), Fault> {
-        for agent in agents {
-            let name = agent.name_owned();
-            for s in agent.session_handles() {
-                if let Some(recs) = s.usage_cold_records().await?
-                    && let Some(labels) = s.usage_live_labels(Some(name.clone()))
-                {
-                    self.ledger().record_records(&labels, &recs);
-                }
-            }
-        }
-        Ok(())
-    }
-
     pub async fn usage_query(
         &self,
         caller: &CallerContext,
@@ -295,13 +279,7 @@ impl Host {
         let was_ready = self.ledger().is_ready();
         self.ensure_usage_ready_owned().await?;
         if !was_ready && self.ledger().dirty {
-            self.flush_usage_barrier()
-                .await
-                .map_err(usage_storage_fault)?;
-        } else {
-            // Wait for any already in-flight background flush to finish without
-            // initiating a new write (so read queries still succeed during disk faults).
-            let _ = self.usage_io_lock.lock().await;
+            self.schedule_usage_flush();
         }
         let extra: Vec<_> = agents
             .iter()

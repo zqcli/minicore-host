@@ -827,7 +827,7 @@ async fn retired_memory_usage_survives_without_an_earlier_query() {
         drop(host);
         let ledger = std::fs::read_to_string(usage_dir.join("index.json")).unwrap();
         let index: serde_json::Value = serde_json::from_str(&ledger).unwrap();
-        assert_eq!(index["schema_version"], 5);
+        assert_eq!(index["schema_version"], 6);
         assert!(!ledger.contains("private first") && !ledger.contains("private second"));
         assert!(!ledger.contains("private runtime-only title"));
         let reopened = open(directory.path(), resources).await;
@@ -884,6 +884,10 @@ async fn retention_write_failure_logs_child() {
         let (resources, _) =
             resources_with_usage(Usage::new(3000, 0, 0).with_provider_total_tokens(Some(3000)));
         let host = open(directory.path(), resources).await;
+        // Install the disk fault before accepting events, so no background
+        // writer can race creation of the blocking temporary path.
+        let usage_dir = directory.path().join("usage");
+        std::fs::create_dir_all(usage_dir.join("index.json.tmp")).unwrap();
         let connection = host.connect().unwrap();
         let caller = connection.caller();
         let primary = create(&host, &caller, StorageMode::Persistent).await;
@@ -892,11 +896,7 @@ async fn retention_write_failure_logs_child() {
         for text in ["9k total part 1", "9k total part 2", "9k total part 3"] {
             send(&host, &caller, &temporary, text).await;
         }
-        let usage_dir = directory.path().join("usage");
         assert_eq!(usage(&host, &caller).await, 12000);
-        assert_eq!(usage(&host, &caller).await, 12000);
-        std::fs::create_dir_all(&usage_dir).unwrap();
-        std::fs::create_dir(usage_dir.join("index.json.tmp")).unwrap();
         host.session_close(
             &caller,
             SessionCloseRequest {
@@ -974,10 +974,91 @@ async fn send_before_usage_query_after_missing_index_still_bootstraps_cold_histo
 }
 
 #[tokio::test]
+async fn restart_and_deletion_reconcile_usage_when_activity_timestamp_already_matches() {
+    let directory = tempfile::tempdir().unwrap();
+    let index_path = directory.path().join("usage/index.json");
+    let (resources, _) = resources();
+    let host = open(directory.path(), resources.clone()).await;
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+    let target = create(&host, &caller, StorageMode::Persistent).await;
+    send(&host, &caller, &target, "first indexed response").await;
+    stop(&host, &caller).await;
+    drop(connection);
+    drop(host);
+    let mut stale: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&index_path).unwrap()).unwrap();
+
+    let host = open(directory.path(), resources.clone()).await;
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+    send(
+        &host,
+        &caller,
+        &target,
+        "confirmed response after index snapshot",
+    )
+    .await;
+    stop(&host, &caller).await;
+    drop(connection);
+    drop(host);
+    let current: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&index_path).unwrap()).unwrap();
+    let key = format!("{}/{}", target.agent_id, target.session_id);
+    assert!(
+        stale["sessions"][&key]["ingested_records"]
+            .as_u64()
+            .unwrap()
+            < current["sessions"][&key]["ingested_records"]
+                .as_u64()
+                .unwrap()
+    );
+    // A later input label can be persisted before an earlier response append.
+    // Keep the old usage watermark while making its activity label current.
+    stale["sessions"][&key]["last_activity_ms"] =
+        current["sessions"][&key]["last_activity_ms"].clone();
+    std::fs::write(&index_path, serde_json::to_vec(&stale).unwrap()).unwrap();
+
+    let host = open(directory.path(), resources.clone()).await;
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+    assert_eq!(
+        host.session_state(&caller, &target).unwrap().data.residency,
+        Residency::Unloaded,
+        "usage recovery must not load a Runner"
+    );
+    assert_eq!(usage(&host, &caller).await, 32);
+    stop(&host, &caller).await;
+    drop(connection);
+    drop(host);
+
+    // Prevent startup reconciliation, then repair the file while the Host is
+    // open. Deletion itself must fill the known entry's missing confirmed tail.
+    std::fs::write(&index_path, b"{invalid index").unwrap();
+    let host = open(directory.path(), resources).await;
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+    std::fs::write(&index_path, serde_json::to_vec(&stale).unwrap()).unwrap();
+    host.session_delete(
+        &caller,
+        SessionDeleteRequest {
+            target: target.clone(),
+            operation_id: OperationId::new().unwrap(),
+            close: true,
+        },
+    )
+    .unwrap();
+    until(|| host.session_info(&caller, &target).is_err()).await;
+    assert_eq!(usage(&host, &caller).await, 32);
+    stop(&host, &caller).await;
+}
+
+#[tokio::test]
 async fn corrupt_and_unsupported_usage_index_fail_explicitly_without_overwriting() {
     for payload in [
         b"{not valid json".as_slice(),
         br#"{"schema_version":4,"sessions":{},"model_rollups":[],"tool_rollups":[]}"#.as_slice(),
+        br#"{"schema_version":5,"sessions":{},"model_rollups":[],"tool_rollups":[]}"#.as_slice(),
     ] {
         let directory = tempfile::tempdir().unwrap();
         let (resources, _) = resources();

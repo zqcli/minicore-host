@@ -25,7 +25,7 @@ impl SessionController {
         handle
     }
 
-    fn idle_for_reclaim_locked(state: &SessionState) -> bool {
+    pub(in crate::session) fn idle_for_reclaim_locked(state: &SessionState) -> bool {
         state.runner.active.is_none()
             && !state.runner.preparing
             && !state.runner.driver_running

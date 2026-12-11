@@ -1,5 +1,5 @@
 > - **Purpose**: Normative backend, object-ownership, execution, and protocol specification (single source of truth for Host semantics).
-> - **Baseline**: `0.17.0` (design `v4.11.22`) · **Updated**: `2026-12-10`
+> - **Baseline**: `0.17.0` (design `v4.11.22`) · **Updated**: `2026-12-11`
 > - **Update when**: Changing any protocol schema, ownership boundary, Turn/delegation/tree rule, persistence semantics, or acceptance invariant. Keep operational config details in `docs/guide.md`.
 
 **设计基线：v4.11.22｜2026-12-03。** Host 管理自身与直属对象，其他 Host 的连接与调用归工具。对象按直接归属标识，会话内操作复用已有 Session 调用上下文；普通消息正文仅为 text。异步委派采用 DSH 模式：启动工具返回受理事实后结束，子 Session 独立执行，最终结果作为新消息通知原直接父方。主会话与委派子会话遵循统一的权威运行生命周期状态 `SessionStatus`（`idle`／`running`／`waiting_input`／`paused`／`compacting`／`blocked`／`closing`／`closed`）与正交的 `last_outcome`（`completed`／`failed`／`cancelled`）：每轮 Turn 结束后会话回到 `idle` 并保留完整上下文，随时可接受后续消息；仅显式关闭（`closed`）或内存 LRU 回收（`released`）后不可再投递。SessionController 通过可复用的 `InputLanes` 抽象分别持有独立的 User 队列（`next_step` / `next_turn`）与 Agent 队列（`agent_next_step` / `agent_next_turn`），由既有任务唯一驱动完整 Turn，并保持人工优先消费顺序；同 workspace 的内部 Runtime 提供模型调用和工具执行原语。`MessageSource::Agent` 由 Host 权威补齐 `member`、`agent_name`、`role`、`relation` 与 `message_kind`，Agent 来源的 `Input context` 额外附带 `mode` 与 `received_at`。`AgentSummary` 与 `SessionSummary` 暴露 `role`、`status`、`last_outcome` 与双通道排队计数。模型响应结束、Turn 结束和子执行结束分别表达。核心流程保留明确的状态、交接与竞争边界；辅助接口首版提供实际对接所需的基本功能。回执、事件、状态、读取、持久记录、执行交接、配置、错误与交互共用已有身份和类型定义，各自表达对应事实。
@@ -467,7 +467,7 @@ Session 在准备完整模型请求时复用已有历史处理能力；Runtime �
 
 对外声明“已保存”必须有指定记录完整写入及必要持久化同步成功的事实。仅进入内存或写入队列、普通写入返回、当前能读回、客户端已显示、日志 write/flush 成功，都不能单独作为保存确认。
 
-元信息更新（`session.update`、`agent.update`、`agent.set_default_session`）采用直接原子写入：先在磁盘完成临时文件写入、`fsync` 与原子重命名，成功后再提交内存状态并直接返回 `Committed`；若磁盘写入失败，直接向调用方返回 `Err(Fault)`，并保持原有内存状态与 `config_revision` 完整不变，不再维护两阶段半提交状态机（无 `metadata_saving`、`metadata_fault`、`reconcile` 补写）。
+元信息更新（`session.update`、`agent.update`、`agent.set_default_session`）采用直接原子写入：接受后由直接所有者持有保存任务，调用方停止等待不撤销该任务；先在磁盘完成临时文件写入、`fsync` 与原子重命名，成功后再提交本次元数据字段并返回 `Committed`。提交保留并发变化的生命周期等运行状态；若磁盘写入失败，向仍在等待的调用方返回 `Err(Fault)`，并保持原有元数据与 `config_revision` 不变。保存任务纳入停止与资源释放屏障，不维护配置补写或两阶段半提交状态机。
 
 历史批次追加采用原子批写与尾部回滚：每次追加完整记录批次并完成同步；若写入或同步失败，通过 `set_len` 将日志文件回滚到本批写入前长度，保留既有真实执行 outcome，在会话状态上设置 `block_reason`（`SESSION_HISTORY_WRITE_FAILED`）直至显式 `session.resume`，不保留半提交待重放状态，也不自动重跑模型或工具。
 
@@ -490,7 +490,7 @@ persistent Session 的历史按实际消费和产生顺序追加，在以下边�
 
 Host、Agent 和 SessionController 各自持有本方保存工作。存储适配只提供写入和同步事实，不裁定业务完成。SessionController 直接接手模型调用和工具批次的实际结果，追加本批新增完整记录并按上述边界组织本方历史保存；Runtime 不拥有另一份历史，不通过完整记录回调或最终报告再次交付相同记录。耗时 I/O 在业务状态保护之外进行，完成后核对原记录或版本；客户端断线或停止等待不撤销已接受保存，Host force 也不丢弃必要保存及其完成回调。message.send 的 accepted、数据已交给接收方、当前可读与持久化完成分别表达，不为保存标记额外持久化排队输入、所有中间工具输出或 memory 上下文。
 
-写入或同步失败保留真实执行 outcome 和已有可读数据，回滚本次未确认追加的尾部字节（`set_len`），使用 `SESSION_HISTORY_WRITE_FAILED` 等既定错误设置会话 `block_reason` 直至显式 `session.resume`。恢复不调用模型、不重跑工具、不生成第二份业务结果，也不跨重启恢复旧保存工作。
+写入或同步失败保留真实执行 outcome、内存中未确认的原始历史尾部和已有可读数据，回滚本次未确认追加的尾部字节（`set_len`），使用 `SESSION_HISTORY_WRITE_FAILED` 等既定错误设置会话 `block_reason` 直至显式 `session.resume`。确认可以重试时，Resume 只补存原始尾部；需要重开日志时先核对已确认前缀，写入状态不确定时保持阻塞。Load 不覆盖未确认尾部；Close 和受控 Shutdown 也不能把仍有必要历史未保存的会话报告为完成。恢复不调用模型、不重跑工具、不生成第二份业务结果，也不跨重启恢复旧保存工作。
 
 ## 删除与独立数据边界
 
@@ -1379,7 +1379,7 @@ load／unload 管驻留，resume 管允许的后续消费；关闭后的两种 m
 | network.list | Q | 查询内置 `direct` 与用户已配置的命名出口网络配置及当前可用性（脱敏，不含凭据或宿主机绝对路径） |
 | network.select | C | 切换运行时提供商出口网络覆盖（指定单个提供商或省略 `provider` 批量覆盖全部提供商，传 `null` 恢复配置默认），不写入 Session 配置；对后续新绑定资源的 Turn 即时生效，不切换已绑定活动 Turn |
 | tool.list | Q | 查询现有已注册工具，必要时按 Agent／Session 的配置查看启用集合 |
-| usage.query | Q | 查询跨会话及按根会话/单会话（`root_session`/`session`）筛选的 Token、消息、按工具统计、速率、模型、Key 环境变量配置与按天/按小时活跃用量统计（基于单账本事件推送的 `usage/index.json` schema v5 紧凑按小时聚合索引；`session.delete`、`agent.delete` 或临时 `memory` 子方回收后累计用量原地保留在 `usage/index.json` 并抹除标题/成员名等标签，不再单独维护 `usage/ephemeral.jsonl`，只记录实际绑定的非敏感凭证来源） |
+| usage.query | Q | 查询跨会话及按根会话/单会话（`root_session`/`session`）筛选的 Token、消息、按工具统计、速率、模型、Key 环境变量配置与按天/按小时活跃用量统计（基于单账本事件推送的 `usage/index.json` schema v6 紧凑按小时聚合索引；`session.delete`、`agent.delete` 或临时 `memory` 子方回收后累计用量原地保留在 `usage/index.json` 并抹除标题/成员名等标签，不再单独维护 `usage/ephemeral.jsonl`，只记录实际绑定的非敏感凭证来源） |
 | usage.quota | Q | 按需查询外部 Agent harness（如 Antigravity `agy`）各去重 profile 的账号剩余配额与重置时间（带短时 TTL 缓存与 `force` 强制刷新，绝不后台定时轮询） |
 | session.history.read | Q | 按范围读取活动或已保存历史 |
 | session.tree.get | Q | 查询会话的已结束回合树和当前选中的节点 |

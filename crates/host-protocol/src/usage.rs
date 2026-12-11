@@ -163,8 +163,10 @@ pub struct UsageTokenTotals {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct UsageRateTotals {
     pub active_rpm: Option<f64>,
+    /// Largest request count in a natural minute across the selected data.
     pub peak_rpm: Option<u64>,
     pub active_tpm: Option<f64>,
+    /// Largest token count in a natural minute across the selected data.
     pub peak_tpm: Option<u64>,
     pub avg_ttft_ms: Option<f64>,
     pub speed_tok_s: Option<f64>,

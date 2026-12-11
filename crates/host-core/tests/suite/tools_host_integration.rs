@@ -1277,14 +1277,13 @@ async fn immediate_followup_on_handoff_reinstalls_hook_and_auto_reports_second_r
         .forget();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn lru_eviction_skips_retained_member_actively_running_peer_message() {
     struct PeerLruModel {
         descriptor: ModelDescriptor,
         root_round: AtomicUsize,
         a_peer_entered: Arc<Semaphore>,
         a_peer_release: Arc<Semaphore>,
-        a_peer_done: Arc<Semaphore>,
         b_round: AtomicUsize,
     }
     impl Model for PeerLruModel {
@@ -1303,12 +1302,10 @@ async fn lru_eviction_skips_retained_member_actively_running_peer_message() {
             if texts.iter().any(|t| t.contains("peer-work-for-a")) {
                 let entered = self.a_peer_entered.clone();
                 let release = self.a_peer_release.clone();
-                let done = self.a_peer_done.clone();
                 return Box::pin(async move {
                     let events = stream::once(async move {
                         entered.add_permits(1);
                         release.acquire().await.unwrap().forget();
-                        done.add_permits(1);
                         stream::iter([
                             Ok(ModelEvent::text_delta("a-finished-peer-work")),
                             Ok(ModelEvent::Finish {
@@ -1477,7 +1474,6 @@ async fn lru_eviction_skips_retained_member_actively_running_peer_message() {
 
     let a_peer_entered = Arc::new(Semaphore::new(0));
     let a_peer_release = Arc::new(Semaphore::new(0));
-    let a_peer_done = Arc::new(Semaphore::new(0));
     let model = Arc::new(PeerLruModel {
         descriptor: ModelDescriptor::new(
             "test/model".parse().unwrap(),
@@ -1489,7 +1485,6 @@ async fn lru_eviction_skips_retained_member_actively_running_peer_message() {
         root_round: AtomicUsize::new(0),
         a_peer_entered: a_peer_entered.clone(),
         a_peer_release: a_peer_release.clone(),
-        a_peer_done: a_peer_done.clone(),
         b_round: AtomicUsize::new(0),
     });
     // Retain at most 1 completed temporary child: when worker-b settles while
@@ -1572,11 +1567,51 @@ async fn lru_eviction_skips_retained_member_actively_running_peer_message() {
     .await
     .expect("worker-b must settle and trigger LRU check");
 
-    // Release worker-a's peer turn and prove it was NOT cancelled/evicted by LRU.
-    a_peer_release.add_permits(1);
-    tokio::time::timeout(Duration::from_secs(5), a_peer_done.acquire())
-        .await
-        .expect("worker-a must finish its peer message without being killed by LRU eviction")
+    let agent = AgentRef {
+        host_id: host.info(&caller).unwrap().host_id,
+        agent_id: root.agent_id.clone(),
+    };
+    let active = host
+        .sessions(&caller, &agent)
         .unwrap()
-        .forget();
+        .into_iter()
+        .find(|s| s.delegated_by.is_some() && s.active_turn_id.is_some())
+        .expect("worker-a remains active while its model gate is held");
+    let a = SessionRef {
+        agent_id: active.agent_id,
+        session_id: active.id,
+    };
+    let peer_turn = active.active_turn_id.unwrap();
+    // Prove the eviction pass actually ran before releasing A: B must be
+    // reclaimed once its handoff is idle, leaving only the root and busy A.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while host.sessions(&caller, &agent).unwrap().len() != 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("LRU must retry after handoff becomes idle");
+    assert_eq!(
+        host.session_state(&caller, &a).unwrap().data.active_turn_id,
+        Some(peer_turn.clone())
+    );
+
+    a_peer_release.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let state = host.session_state(&caller, &a).unwrap().data;
+            if state.active_turn_id.is_none()
+                && state
+                    .last_result
+                    .as_ref()
+                    .is_some_and(|r| r.turn_id == peer_turn)
+            {
+                assert_eq!(state.last_outcome, Some(TurnOutcome::Completed));
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("worker-a's peer Turn must complete without cancellation or eviction");
 }

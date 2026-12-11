@@ -161,6 +161,7 @@ impl SessionController {
             let mut state = self.lock();
             if let Some(records) = loaded {
                 state.replace_history_locked(records)?;
+                state.transcript.loaded = true;
             }
             let node = request
                 .turn_id

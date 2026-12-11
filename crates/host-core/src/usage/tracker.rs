@@ -1,4 +1,4 @@
-//! Single-ledger event-push usage tracker backed by `data_root/usage/index.json` (v5).
+//! Single-ledger event-push usage tracker backed by `data_root/usage/index.json` (v6).
 //!
 //! Security boundary: attribution identifies the model's actual credential
 //! source (if known), never its credential value.
@@ -24,7 +24,7 @@ use super::bucket::{
 use super::calendar::bucket_hour_ms;
 use super::query;
 
-pub(crate) const INDEX_SCHEMA_VERSION: u32 = 5;
+pub(crate) const INDEX_SCHEMA_VERSION: u32 = 6;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct SessionUsageLabels {
@@ -506,9 +506,17 @@ impl UsageTracker {
             if persisted.ephemeral || persisted.deleted {
                 persisted.clear_labels();
             }
+            push_rollups(
+                &mut model_rollups,
+                key,
+                std::mem::take(&mut persisted.model_rollups),
+            );
+            push_rollups(
+                &mut tool_rollups,
+                key,
+                std::mem::take(&mut persisted.tool_rollups),
+            );
             sessions.insert(key.clone(), persisted);
-            push_rollups(&mut model_rollups, key, &entry.model_rollups);
-            push_rollups(&mut tool_rollups, key, &entry.tool_rollups);
         }
         UsageIndexFile {
             schema_version: INDEX_SCHEMA_VERSION,
@@ -565,6 +573,6 @@ fn rec_model(r: &HistoryRecord) -> String {
         .into()
 }
 
-fn push_rollups<K: Clone, S: Clone>(d: &mut Vec<(String, K, S)>, sk: &str, m: &BTreeMap<K, S>) {
-    d.extend(m.iter().map(|(k, v)| (sk.into(), k.clone(), v.clone())));
+fn push_rollups<K, S>(d: &mut Vec<(String, K, S)>, sk: &str, m: BTreeMap<K, S>) {
+    d.extend(m.into_iter().map(|(k, v)| (sk.into(), k, v)));
 }

@@ -89,6 +89,18 @@ impl TeamManager {
             return;
         };
 
+        if immediate_evict.is_none() && spec.temporary && !settlement.closed {
+            let manager = Arc::downgrade(self);
+            scope.host_handle.bind_idle_hook(
+                &spec.child,
+                Arc::new(move || {
+                    if let Some(manager) = manager.upgrade() {
+                        manager.schedule_lru_pass();
+                    }
+                }),
+            );
+        }
+
         let handoff_input = (!scope_closed && !scope.closing.is_cancelled())
             .then(|| {
                 MessageId::new().ok().map(|id| MessageInput {
@@ -129,28 +141,53 @@ impl TeamManager {
             deliver_fault.as_ref(),
         );
 
-        if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            if let Some(item) = immediate_evict {
-                rt.spawn(
-                    async move {
-                        let _ = item.host_handle.reclaim_temporary(&item.session).await;
-                    }
-                    .with_current_subscriber(),
-                );
-            }
-            if needs_lru_pass {
-                let mgr = Arc::clone(self);
-                rt.spawn(
-                    async move {
-                        mgr.evict_lru_overflow_async().await;
-                    }
-                    .with_current_subscriber(),
-                );
-            }
+        if let Some(item) = immediate_evict
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            rt.spawn(
+                async move {
+                    let _ = item.host_handle.reclaim_temporary(&item.session).await;
+                }
+                .with_current_subscriber(),
+            );
+        }
+        if needs_lru_pass {
+            self.schedule_lru_pass();
         }
     }
 
-    async fn evict_lru_overflow_async(self: Arc<Self>) {
+    fn schedule_lru_pass(self: &Arc<Self>) {
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        {
+            let mut reg = self.registry();
+            if reg.retained_lru.len() <= self.retained_temporary_limit {
+                return;
+            }
+            if reg.lru_running {
+                reg.lru_requested = true;
+                return;
+            }
+            reg.lru_running = true;
+        }
+        let manager = Arc::clone(self);
+        rt.spawn(
+            async move {
+                loop {
+                    manager.evict_lru_overflow_async().await;
+                    let mut reg = manager.registry();
+                    if !std::mem::take(&mut reg.lru_requested) {
+                        reg.lru_running = false;
+                        return;
+                    }
+                }
+            }
+            .with_current_subscriber(),
+        );
+    }
+
+    async fn evict_lru_overflow_async(&self) {
         let mut skipped: HashSet<SessionRef> = HashSet::new();
         loop {
             let candidate = {

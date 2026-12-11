@@ -389,7 +389,7 @@ fn push_ingestion_is_idempotent_across_overlapping_and_replayed_slices() {
 }
 
 #[test]
-fn ephemeral_retirement_strips_labels_or_drops_empty_and_persists_in_v5() {
+fn ephemeral_retirement_strips_labels_or_drops_empty_and_persists_in_v6() {
     let dir = tempfile::tempdir().unwrap();
     let mut tracker = UsageTracker::default();
     assert!(!tracker.load_if_needed(Some(dir.path())).unwrap());

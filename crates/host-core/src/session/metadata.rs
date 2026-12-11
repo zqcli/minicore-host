@@ -243,6 +243,7 @@ impl SessionController {
         _operation: Option<&OperationId>,
     ) -> Result<(), Fault> {
         self.wait_quiescent_owned().await;
+        Self::ensure_history_saved(&self.lock())?;
         if self.store_owned().is_none() {
             return Ok(());
         }

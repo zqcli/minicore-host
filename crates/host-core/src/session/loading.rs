@@ -29,6 +29,7 @@ impl SessionController {
                 "Session still owns execution or compaction work",
             ));
         }
+        Self::ensure_history_saved(state)?;
         state.transcript.cold_cache = None;
         state.runner.preparing = true;
         state.lifecycle.residency = Residency::Loading;
@@ -49,81 +50,76 @@ impl SessionController {
                         "history loader failed unexpectedly",
                     ))
                 });
-            let (records, labels) = {
-                let mut state = owner.state.lock().expect("Session mutex poisoned");
-                let previous = state.lifecycle.lifecycle;
-                let schedule = diagnostics::Schedule::capture(&state);
-                state.runner.preparing = false;
-                let result = result.and_then(|history| state.replace_history_locked(history));
-                let failed = result.as_ref().err().map(|fault| {
-                    diagnostics::history_failed(
-                        minicore_host_runtime::diagnostics::Context {
-                            operation_id: Some(operation.clone()),
-                            ..diagnostic::session_context(&owner.identity())
-                        },
-                        fault,
-                        "load",
-                        state.controller_revision,
-                    )
-                });
-                match result {
-                    Ok(()) => {
-                        state.transcript.loaded = true;
-                        owner.checkpoint_activity_locked(&mut state);
-                        if state.lifecycle.block_reason.as_ref().is_some_and(|f| {
-                            matches!(
-                                f.kind(),
-                                Some(
-                                    FaultKind::SessionHistoryLoadFailed
-                                        | FaultKind::SessionHistoryWriteFailed
-                                )
-                            )
-                        }) {
-                            state.lifecycle.block_reason = None;
+            let (records, labels) =
+                {
+                    let mut state = owner.state.lock().expect("Session mutex poisoned");
+                    let previous = state.lifecycle.lifecycle;
+                    let schedule = diagnostics::Schedule::capture(&state);
+                    state.runner.preparing = false;
+                    let result = result.and_then(|history| state.replace_history_locked(history));
+                    let failed = result.as_ref().err().map(|fault| {
+                        diagnostics::history_failed(
+                            minicore_host_runtime::diagnostics::Context {
+                                operation_id: Some(operation.clone()),
+                                ..diagnostic::session_context(&owner.identity())
+                            },
+                            fault,
+                            "load",
+                            state.controller_revision,
+                        )
+                    });
+                    match result {
+                        Ok(()) => {
+                            state.transcript.loaded = true;
+                            owner.checkpoint_activity_locked(&mut state);
+                            if state.lifecycle.block_reason.as_ref().is_some_and(|f| {
+                                f.kind() == Some(FaultKind::SessionHistoryLoadFailed)
+                            }) {
+                                state.lifecycle.block_reason = None;
+                            }
+                            if state.lifecycle.lifecycle == SessionLifecycle::Open
+                                && !state.lifecycle.host_stopping
+                                && owner.access.execution_allowed_owned()
+                            {
+                                state.lifecycle.load_id.get_or_insert(load_id);
+                                state.lifecycle.residency = Residency::Loaded;
+                                owner.finish_load_resume(&mut state);
+                            } else {
+                                state.lifecycle.resume_after_load = None;
+                                state.lifecycle.residency = Residency::Unloaded;
+                                state.lifecycle.load_id = None;
+                                Self::finish_memory_close(&mut state);
+                            }
                         }
-                        if state.lifecycle.lifecycle == SessionLifecycle::Open
-                            && !state.lifecycle.host_stopping
-                            && owner.access.execution_allowed_owned()
-                        {
-                            state.lifecycle.load_id.get_or_insert(load_id);
-                            state.lifecycle.residency = Residency::Loaded;
-                            owner.finish_load_resume(&mut state);
-                        } else {
+                        Err(fault) => {
                             state.lifecycle.resume_after_load = None;
                             state.lifecycle.residency = Residency::Unloaded;
                             state.lifecycle.load_id = None;
-                            Self::finish_memory_close(&mut state);
+                            state.transcript.loaded = false;
+                            state.lifecycle.block_reason = Some(fault);
                         }
                     }
-                    Err(fault) => {
-                        state.lifecycle.resume_after_load = None;
-                        state.lifecycle.residency = Residency::Unloaded;
-                        state.lifecycle.load_id = None;
-                        state.transcript.loaded = false;
-                        state.lifecycle.block_reason = Some(fault);
-                    }
-                }
-                owner.publish(&mut state);
-                let mut records: Vec<_> = failed
-                    .map(|r| r.published(state.controller_revision, state.runner_revision))
-                    .into_iter()
-                    .collect();
-                records.extend(owner.closed_record(&state, previous));
-                records.extend(owner.scheduling_record(
-                    &state,
-                    schedule,
-                    "load_finished",
-                    Some(&operation),
-                ));
-                records.extend(owner.pause_transition_record(
-                    &state,
-                    schedule,
-                    "load_finished",
-                    Some(&operation),
-                ));
-                let labels = Self::labels_from_state(&state, None);
-                (records, labels)
-            };
+                    owner.publish(&mut state);
+                    let mut records: Vec<_> = failed
+                        .map(|r| r.published(state.controller_revision, state.runner_revision))
+                        .into_iter()
+                        .collect();
+                    records.extend(owner.closed_record(&state, previous));
+                    records.extend(owner.scheduling_record(
+                        &state,
+                        schedule,
+                        "load_finished",
+                        Some(&operation),
+                    ));
+                    records.extend(owner.pause_transition_record(
+                        &state,
+                        schedule,
+                        "load_finished",
+                        Some(&operation),
+                    ));
+                    let labels = Self::labels_from_state(&state, None);
+                    (records, labels)
+                };
             owner.push_usage_labels(labels);
             owner.catch_up_loaded_usage();
             diagnostic::emit(records);
@@ -319,21 +315,14 @@ impl SessionController {
                         .as_ref()
                         .is_some_and(|f| f.kind() == Some(FaultKind::SessionHistoryWriteFailed))
                     {
-                        if state.transcript.flushed_position < state.transcript.position {
-                            if !self.backend.can_retry_append() {
-                                return Err(state
-                                    .lifecycle
-                                    .block_reason
-                                    .clone()
-                                    .expect("checked write fault"));
-                            }
-                            self.start_flush_resume_owned(
-                                &mut state,
-                                request.operation_id.clone(),
-                            )?;
-                        } else {
-                            self.start_load_owned(&mut state, true, request.operation_id.clone())?;
+                        if !self.backend.can_retry_append() {
+                            return Err(state
+                                .lifecycle
+                                .block_reason
+                                .clone()
+                                .expect("checked write fault"));
                         }
+                        self.start_flush_resume_owned(&mut state, request.operation_id.clone())?;
                     } else {
                         if let Some(f) = &state.lifecycle.block_reason {
                             return Err(f.clone());
@@ -353,13 +342,13 @@ impl SessionController {
                     if state.runner.active.is_some()
                         || state.compactor.active.is_some()
                         || state.runner.preparing
-                        || state.transcript.flushed_position != state.transcript.position
                     {
                         return Err(err(
                             FaultKind::SessionBusy,
                             "Session still owns execution or save work",
                         ));
                     }
+                    Self::ensure_history_saved(&state)?;
                     if state.inbox.has_any_input() {
                         state.lifecycle.unloaded_with_input = true;
                     }

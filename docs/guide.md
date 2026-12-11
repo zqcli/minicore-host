@@ -1,7 +1,7 @@
 # Host Configuration & Tool Approval Guide
 
 > - **Purpose**: Operator and user reference for the Host JSON configuration directory, `default_model` fallback, instruction layers, explicit reload, and built-in tool approval.
-> - **Baseline**: `0.17.0` · **Updated**: `2026-12-10`
+> - **Baseline**: `0.17.0` · **Updated**: `2026-12-11`
 > - **Update when**: Changing `host.json`/`agents/*.json`/`roles/*.json` schemas, CLI startup flags, fallback rules, or tool approval policies. Keep protocol semantics in `SPEC.md`.
 
 ## Table of Contents
@@ -352,7 +352,7 @@ participates in the Host shutdown barrier.
 | `agents/<AgentId>.json` | Agent ID, Host ID, configuration source, mode, revision and default Session |
 | `sessions/<SessionId>/session.json` | Session ID, Agent ID, effective config, optional title and first-user preview |
 | `sessions/<SessionId>/history.jsonl` | Canonical native history records |
-| `usage/index.json` | Single-ledger incremental usage index (schema v5, compact hourly rollups incl. delegation attribution & tool/message counts; in-place label anonymization on deletion/retirement) |
+| `usage/index.json` | Single-ledger incremental usage index (schema v6, compact hourly rollups incl. delegation attribution & tool/message counts; in-place label anonymization on deletion/retirement) |
 | `tui/history.jsonl` | Confirmed TUI prompt recall (owned by TUI) |
 
 Object and history schemas are both v3; older schemas and nested Agent/Session

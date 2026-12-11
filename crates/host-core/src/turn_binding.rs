@@ -2,8 +2,7 @@
 //! No capability is decoded from model arguments or persisted history.
 use crate::{
     collaboration::{
-        ChildDelegationSpec, ChildSettleHook, CreationCleanupPermit, DelegationAssociation,
-        RootCloseHook, TeamHostHandle,
+        ChildDelegationSpec, ChildSettleHook, CreationCleanupPermit, RootCloseHook, TeamHostHandle,
     },
     control::{CallerContext, ConnectionRegistry, InternalAuthority},
     session::SessionController,
@@ -281,11 +280,6 @@ impl TurnCapability {
     ) -> Result<MessageAccepted, Fault> {
         self.host()?
             .dispatch_delegated_child_owned(self, spec, input, on_settled)
-    }
-    pub fn record_delegation(&self, origin: &ToolCallRef, association: &DelegationAssociation) {
-        if let Some(owner) = self.authority.owner.upgrade() {
-            owner.record_delegation_owned(origin, association);
-        }
     }
     pub async fn create_session_for_delegation(
         &self,

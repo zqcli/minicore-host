@@ -190,6 +190,8 @@ pub(crate) struct Registry {
     pub pending_creates: HashMap<SessionRef, HashSet<String>>,
     pub retained_lru: VecDeque<(Weak<TeamScope>, SessionRef)>,
     pub evicting: HashSet<SessionRef>,
+    pub lru_running: bool,
+    pub lru_requested: bool,
 }
 
 impl Registry {

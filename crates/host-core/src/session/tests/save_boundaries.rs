@@ -709,6 +709,33 @@ async fn resume_after_journal_rollback_flushes_unsaved_tool_result_without_rerun
         assert_eq!(state.transcript.flushed_position, 2);
         assert_eq!(state.transcript.position, 4);
     }
+    let load_fault = fixture
+        .session
+        .control(
+            &fixture.connection.caller(),
+            SessionControlRequest {
+                target: fixture.session.session_ref(),
+                operation_id: OperationId::new().unwrap(),
+            },
+            SessionControlAction::Load,
+        )
+        .unwrap_err();
+    assert_eq!(
+        load_fault.kind(),
+        Some(FaultKind::SessionHistoryWriteFailed)
+    );
+    assert_eq!(fixture.session.lock().transcript.position, 4);
+    assert_eq!(
+        fixture
+            .session
+            .usage_cold_records()
+            .await
+            .unwrap()
+            .unwrap()
+            .len(),
+        2,
+        "usage must only include the confirmed prefix"
+    );
 
     fixture
         .session
@@ -724,6 +751,16 @@ async fn resume_after_journal_rollback_flushes_unsaved_tool_result_without_rerun
     assert_eq!(tool_calls.load(Ordering::SeqCst), 1, "tool must not rerun");
     let saved = records(&fixture);
     assert_eq!(saved.len(), 4);
+    assert_eq!(
+        fixture
+            .session
+            .usage_cold_records()
+            .await
+            .unwrap()
+            .unwrap()
+            .len(),
+        4
+    );
     assert!(matches!(
         &saved[2].entry,
         HistoryEntry::Runtime {
@@ -735,6 +772,52 @@ async fn resume_after_journal_rollback_flushes_unsaved_tool_result_without_rerun
     let state = fixture.session.state.lock().unwrap();
     assert_eq!(state.transcript.flushed_position, 4);
     assert_eq!(state.transcript.position, 4);
+}
+
+#[tokio::test]
+async fn failed_history_save_blocks_shutdown_release_and_close() {
+    for force in [false, true] {
+        let (fixture, _) = failure_setup(
+            model(vec![final_events("retain the actual response")]),
+            ToolSet::default(),
+            vec![Some(crate::backend::TestAppendFault::NoWrite); 4],
+        );
+        install_metadata_owner(&fixture);
+        send(&fixture, "fail history persistence");
+        until_blocked(&fixture).await;
+        fixture.session.wait_quiescent_owned().await;
+        let retained = fixture.session.lock().transcript.records.clone();
+
+        fixture.session.begin_host_shutdown_owned(force);
+        let status = fixture.session.shutdown_status_owned();
+        assert!(!status.drained);
+        assert!(!status.quiescent);
+        assert_eq!(
+            status.fault.unwrap().kind(),
+            Some(FaultKind::SessionHistoryWriteFailed)
+        );
+        let fault = fixture
+            .session
+            .release_host_resources_owned()
+            .await
+            .unwrap_err();
+        assert_eq!(fault.kind(), Some(FaultKind::SessionHistoryWriteFailed));
+        assert!(!fixture.session.lock().lifecycle.released);
+        assert!(fixture.session.store_owned().is_some());
+
+        fixture
+            .session
+            .begin_close_owned(OperationId::new().unwrap())
+            .unwrap();
+        let fault = fixture.session.finish_close_owned(None).await.unwrap_err();
+        assert_eq!(fault.kind(), Some(FaultKind::SessionHistoryWriteFailed));
+        assert_eq!(
+            fixture.session.lock().lifecycle.lifecycle,
+            SessionLifecycle::Closing
+        );
+        assert_eq!(fixture.session.lock().transcript.records, retained);
+        assert!(fixture.store.load().unwrap().data.closed.is_none());
+    }
 }
 
 struct RecordingUsageSink {
@@ -823,6 +906,78 @@ impl HistoryBackend for UncertainWriteBackend {
     }
     fn can_retry_append(&self) -> bool {
         !self.failed_once.load(Ordering::SeqCst)
+    }
+}
+
+#[tokio::test]
+async fn failed_cold_tree_save_requires_explicit_verified_resume() {
+    for uncertain in [false, true] {
+        let fixture = setup(
+            Arc::new(Resources {
+                model: model(Vec::new()),
+                tools: ToolSet::default(),
+            }),
+            |inner| {
+                if uncertain {
+                    Arc::new(UncertainWriteBackend {
+                        inner,
+                        failed_once: AtomicBool::new(false),
+                    })
+                } else {
+                    inner.inject_next_append_fault(crate::backend::TestAppendFault::NoWrite);
+                    inner
+                }
+            },
+        );
+        let caller = fixture.connection.caller();
+        let fault = fixture
+            .session
+            .tree_select(
+                &caller,
+                SessionTreeSelectRequest {
+                    turn_id: None,
+                    edit_prompt: false,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(fault.kind(), Some(FaultKind::SessionHistoryWriteFailed));
+        until_blocked(&fixture).await;
+        {
+            let state = fixture.session.lock();
+            assert!(state.transcript.loaded);
+            assert_eq!(state.transcript.position, 0);
+            assert_eq!(state.transcript.flushed_position, 0);
+        }
+        for kind in [SessionControlAction::Load, SessionControlAction::Unload] {
+            let fault = fixture
+                .session
+                .control(
+                    &caller,
+                    SessionControlRequest {
+                        target: fixture.session.session_ref(),
+                        operation_id: OperationId::new().unwrap(),
+                    },
+                    kind,
+                )
+                .unwrap_err();
+            assert_eq!(fault.kind(), Some(FaultKind::SessionHistoryWriteFailed));
+        }
+        assert!(!fixture.session.shutdown_status_owned().quiescent);
+        let resumed = fixture.session.resume(&caller);
+        if uncertain {
+            assert_eq!(
+                resumed.unwrap_err().kind(),
+                Some(FaultKind::SessionHistoryWriteFailed)
+            );
+            assert!(fixture.session.lock().lifecycle.block_reason.is_some());
+        } else {
+            resumed.unwrap();
+            until(&fixture, |state| state.lifecycle.block_reason.is_none()).await;
+            fixture.session.wait_quiescent_owned().await;
+            assert!(fixture.session.shutdown_status_owned().drained);
+        }
+        assert!(records(&fixture).is_empty());
     }
 }
 
