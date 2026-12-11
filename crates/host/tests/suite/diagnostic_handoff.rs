@@ -184,8 +184,13 @@ async fn run_handoff_case(close_root: bool) -> CaseResult {
                 match parent_client.state(options()).await {
                     Ok(state) if state.data.lifecycle == SessionLifecycle::Closed => break,
                     Err(CallError::Business(f))
-                        if f.kind() == Some(FaultKind::AgentSessionNotFound) =>
+                        if matches!(
+                            f.kind(),
+                            Some(FaultKind::AgentSessionNotFound | FaultKind::HostAgentNotFound)
+                        ) =>
                     {
+                        // Closing the last memory Session may reclaim its Agent
+                        // before this observation; both ownership levels are terminal.
                         break;
                     }
                     Ok(_) => tokio::task::yield_now().await,
