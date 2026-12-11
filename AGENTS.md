@@ -33,6 +33,7 @@ WSS/stdio transports. Current package version and Rust toolchain live in
 | When working on... | Read |
 |---|---|
 | Engineering, protocol, error-design, testing & Git rules (read before non-trivial work) | [docs/rules.md](docs/rules.md) |
+| Evidence and follow-ups for redundant validation, projection, copying or persistence | [docs/redundancy-review.md](docs/redundancy-review.md) |
 | Quick start, workspace summary & human overview | [README.md](README.md) |
 | Normative execution, ownership or protocol semantics | [SPEC.md](SPEC.md) + relevant `crates/<crate>/README.md` |
 | Error codes (`1xxx–4xxx`), `FaultDetails`, `CallError` & `diagnostic_id` | [docs/error-codes.md](docs/error-codes.md) |
