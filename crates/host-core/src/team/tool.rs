@@ -88,7 +88,7 @@ impl AgentTool {
         let mut start = DelegationStart {
             allow_delegation: action.allow_delegation,
             temporary: false,
-            name: Some(action.member.clone()),
+            name: action.member.clone(),
             reservation: Some(resv),
         };
         let input = MessageInput {
@@ -113,13 +113,10 @@ impl AgentTool {
                 session_id: receipt.session_id.clone().ok_or_else(missing_created_id)?,
             };
             start.temporary = cleanup.is_some();
-            match self.scopes.activate_or_continue_member(
-                &self.capability,
-                dispatch,
-                child,
-                input,
-                start,
-            ) {
+            match self
+                .scopes
+                .start_member(&self.capability, dispatch, child, input, start)
+            {
                 Ok(acc) => {
                     steps.message = Some(CreateStep::Succeeded);
                     receipt.result =
@@ -176,10 +173,10 @@ impl AgentTool {
                 let start = DelegationStart {
                     allow_delegation: Some(allow_delegation),
                     temporary,
-                    name: Some(member),
+                    name: member,
                     reservation: None,
                 };
-                self.scopes.activate_or_continue_member(
+                self.scopes.start_member(
                     &self.capability,
                     DispatchContext::new(origin, &ctx),
                     target,

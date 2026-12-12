@@ -355,7 +355,10 @@ fn decode_action<T: serde::de::DeserializeOwned>(value: Value, action: &str) -> 
 }
 
 pub fn is_reserved_member_name(value: &str) -> bool {
-    matches!(value, "parent" | "children" | "team" | "self" | "member")
+    matches!(
+        value,
+        "parent" | "children" | "team" | "self" | "member" | "root"
+    )
 }
 
 pub fn is_valid_member_name(value: &str) -> bool {

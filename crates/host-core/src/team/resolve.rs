@@ -20,31 +20,13 @@ impl TeamManager {
         caller: &SessionRef,
         target: SendTarget,
     ) -> Result<ResolvedSendTarget, Fault> {
-        let reg = self.registry();
-        let caller_scope = reg.member_scope(caller);
-        let scope = caller_scope
-            .clone()
-            .or_else(|| reg.roots.get(caller).cloned());
         match target {
-            SendTarget::Parent => {
-                let sc = caller_scope.ok_or_else(|| {
-                    invalid("target \"parent\" is only valid inside a delegated child session")
-                })?;
-                let parent = sc
-                    .entries()
-                    .get(caller)
-                    .filter(|e| e.is_active())
-                    .map(|e| e.parent.clone())
-                    .ok_or_else(|| {
-                        Fault::new(
-                            FaultKind::SessionOwnershipMismatch,
-                            "caller no longer belongs to this delegation scope",
-                        )
-                    })?;
-                Ok(ResolvedSendTarget::Message(parent))
-            }
+            SendTarget::Parent => self
+                .resolve_parent_session(caller)
+                .map(ResolvedSendTarget::Message),
             SendTarget::Member(member) => {
-                let sc = scope.ok_or_else(|| {
+                let reg = self.registry();
+                let sc = reg.caller_scope(caller).ok_or_else(|| {
                     invalid("no active delegation scope; create a delegated member first")
                 })?;
                 sc.ensure_open()?;
@@ -155,7 +137,7 @@ impl TeamManager {
             .get(&e.parent.session_id)
             .map(String::as_str)
             .or(Some("root"));
-        let proj = project_entry(e, &agent, p, cap);
+        let proj = project_entry(e, &agent, p, cap, &e.session != caller);
         Ok(MemberInspectTarget::Settled {
             session: e.session.clone(),
             projection: Box::new(proj),
@@ -199,19 +181,29 @@ impl TeamManager {
     }
 }
 
-fn find_member<'a>(
+pub(crate) fn find_member<'a>(
     entries: &'a HashMap<SessionRef, MemberEntry>,
     name: &str,
 ) -> Option<&'a MemberEntry> {
-    entries
-        .values()
-        .find(|e| e.is_active() && e.member == name)
-        .or_else(|| {
-            entries
-                .values()
-                .filter(|e| e.member == name)
-                .max_by_key(|e| e.finished_at_ms.unwrap_or(e.started_at_ms))
-        })
+    let mut settled = None;
+    for e in entries.values().filter(|e| e.member == name) {
+        if e.is_active() {
+            return Some(e);
+        }
+        if settled.is_none_or(|old| member_priority(e) > member_priority(old)) {
+            settled = Some(e);
+        }
+    }
+    settled
+}
+
+pub(crate) fn member_priority(e: &MemberEntry) -> (bool, i64, std::time::Instant, &str) {
+    (
+        e.is_active(),
+        e.finished_at_ms.unwrap_or(e.started_at_ms),
+        e.started_at,
+        e.session.session_id.as_str(),
+    )
 }
 
 fn known_names(entries: &HashMap<SessionRef, MemberEntry>) -> Vec<String> {

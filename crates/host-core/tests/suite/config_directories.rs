@@ -30,6 +30,33 @@ fn minimal(root: &Path) {
 }
 
 #[test]
+fn directory_does_not_echo_malformed_environment_references() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("host.json");
+    let raw = "$TEST_FIXTURE_NOT_A_SECRET-invalid";
+    let check = |host: &Value, field: &str| {
+        write_json(&path, host);
+        let fault = load_config_directory(root.path()).unwrap_err();
+        assert_eq!(fault.kind(), Some(FaultKind::HostConfigInvalid));
+        assert!(fault.message().contains(field));
+        assert!(fault.message().contains("expected $ENV_VAR"));
+        assert!(!fault.to_string().contains(raw));
+        assert!(!serde_json::to_string(&fault).unwrap().contains(raw));
+    };
+    for field in ["proxy", "no_proxy", "ca_cert_file"] {
+        let mut host = default_host_file();
+        host["network"] = json!({"fixture":{(field):raw}});
+        check(&host, field);
+    }
+    let mut host = default_host_file();
+    host["providers"] = json!({"fixture":{
+        "baseurl":"https://example.invalid/v1","api":"responses",
+        "api_key":"$FIXTURE_KEY","headers":{"X-Fixture":raw}
+    }});
+    check(&host, "header value");
+}
+
+#[test]
 fn active_team_member_limit_defaults_and_requires_a_positive_integer() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("host.json");

@@ -10,11 +10,10 @@ use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Weak, atomic::Ordering};
 
-#[derive(Default)]
 pub(crate) struct DelegationStart {
     pub allow_delegation: Option<bool>,
     pub temporary: bool,
-    pub name: Option<String>,
+    pub name: String,
     pub reservation: Option<CreateReservation>,
 }
 
@@ -58,11 +57,6 @@ struct StartPlan {
     prev: Option<MemberEntry>,
 }
 
-enum DispatchPlan {
-    SendDirect,
-    Start(Box<StartPlan>),
-}
-
 impl TeamManager {
     pub(crate) fn reserve_create(
         self: &Arc<Self>,
@@ -84,7 +78,7 @@ impl TeamManager {
             .and_then(|m| m.get(&src.session))
             .filter(|e| e.is_active());
         delegation_depth(&root, &src.session, parent, allow_delegation)?;
-        let res = check_admission(&reg, &root, entries.as_deref(), Some(name), limit);
+        let res = check_admission(&reg, &root, entries.as_deref(), name, limit);
         let active = reg.pending_count(&root) + entries.as_deref().map_or(0, active_count);
         drop(entries);
         if let Err(fault) = res {
@@ -166,7 +160,6 @@ impl TeamManager {
         Ok(scope)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn prepare_dispatch(
         self: &Arc<Self>,
         cap: &TurnCapability,
@@ -174,9 +167,13 @@ impl TeamManager {
         origin: &ToolCallRef,
         target: &SessionRef,
         msg_id: &MessageId,
-        start: &mut DelegationStart,
-        limit: Option<NonZeroUsize>,
-    ) -> Result<DispatchPlan, Fault> {
+        mut start: DelegationStart,
+    ) -> Result<StartPlan, Fault> {
+        let limit = start
+            .reservation
+            .is_none()
+            .then(|| cap.max_active_team_members())
+            .transpose()?;
         let src = cap.source();
         let mut reg = self.registry();
         scope.ensure_open()?;
@@ -196,9 +193,8 @@ impl TeamManager {
             ));
         }
         let mut entries = scope.entries();
-        if let Some(existing) = entries.get(target).filter(|e| e.is_active()) {
-            check_append(Some(start), existing)?;
-            return Ok(DispatchPlan::SendDirect);
+        if entries.get(target).is_some_and(MemberEntry::is_active) {
+            return Err(invalid("delegated member already started another task"));
         }
         let prev = entries.get(target).cloned();
         let parent = entries.get(&src.session).filter(|e| e.is_active());
@@ -207,13 +203,7 @@ impl TeamManager {
             res.release(&mut reg);
         } else {
             let lim = limit.expect("unreserved start has a sampled limit");
-            let res = check_admission(
-                &reg,
-                &scope.root,
-                Some(&entries),
-                start.name.as_deref(),
-                lim,
-            );
+            let res = check_admission(&reg, &scope.root, Some(&entries), &start.name, lim);
             let active = reg.pending_count(&scope.root) + active_count(&entries);
             if let Err(fault) = res {
                 drop(entries);
@@ -222,7 +212,7 @@ impl TeamManager {
                     diagnostics::delegation_capacity_rejected(
                         src,
                         &scope.root,
-                        start.name.as_deref(),
+                        Some(&start.name),
                         active,
                         lim.get(),
                         &fault,
@@ -232,21 +222,14 @@ impl TeamManager {
             }
         }
         reg.retained_lru.retain(|(_, s)| s != target);
-        let member = start
-            .name
-            .clone()
-            .or_else(|| prev.as_ref().map(|p| p.member.clone()))
-            .unwrap_or_else(|| target.session_id.as_str().to_owned());
-        let allow = start
-            .allow_delegation
-            .unwrap_or_else(|| prev.as_ref().is_some_and(|p| p.allow_delegation));
+        let allow = start.allow_delegation.unwrap_or_default();
         let spec = ChildDelegationSpec {
             host_id: src.host_id.clone(),
             host_incarnation: src.host_incarnation.clone(),
             root: scope.root.clone(),
             parent: src.session.clone(),
             child: target.clone(),
-            member,
+            member: start.name,
             task_message_id: msg_id.clone(),
             origin: origin.clone(),
             temporary: start.temporary,
@@ -257,21 +240,21 @@ impl TeamManager {
         );
         reg.members.insert(target.clone(), Arc::downgrade(scope));
         scope.state_changed.notify_waiters();
-        Ok(DispatchPlan::Start(Box::new(StartPlan {
+        Ok(StartPlan {
             spec,
             depth,
             allow,
             prev,
-        })))
+        })
     }
 
-    pub(crate) fn activate_or_continue_member(
+    pub(crate) fn start_member(
         self: &Arc<Self>,
         cap: &TurnCapability,
         dispatch: DispatchContext,
         target: SessionRef,
         input: MessageInput,
-        mut start: DelegationStart,
+        start: DelegationStart,
     ) -> Result<MessageAccepted, Fault> {
         dispatch.check()?;
         cap.check_active()?;
@@ -282,29 +265,19 @@ impl TeamManager {
             ));
         }
         let scope = self.ensure_scope(cap, start.reservation.as_ref().map(|r| &r.root))?;
-        let limit = start
-            .reservation
-            .is_none()
-            .then(|| cap.max_active_team_members())
-            .transpose()?;
-        let (spec, depth, allow, prev) = match self.prepare_dispatch(
+        let StartPlan {
+            spec,
+            depth,
+            allow,
+            prev,
+        } = self.prepare_dispatch(
             cap,
             &scope,
             &dispatch.origin,
             &target,
             &input.message_id,
-            &mut start,
-            limit,
-        )? {
-            DispatchPlan::SendDirect => {
-                let mt = MessageTarget::Session {
-                    agent_id: target.agent_id,
-                    session_id: target.session_id,
-                };
-                return cap.send(SendMessage::new(input, mt));
-            }
-            DispatchPlan::Start(plan) => (plan.spec, plan.depth, plan.allow, plan.prev),
-        };
+            start,
+        )?;
 
         let (mgr, sw, hook_spec) = (Arc::downgrade(self), Arc::downgrade(&scope), spec.clone());
         let on_settled: ChildSettleHook = Arc::new(move |settlement| {
@@ -369,7 +342,7 @@ fn check_admission(
     reg: &Registry,
     root: &SessionRef,
     entries: Option<&HashMap<SessionRef, MemberEntry>>,
-    name: Option<&str>,
+    name: &str,
     limit: NonZeroUsize,
 ) -> Result<(), Fault> {
     if reg.pending_count(root) + entries.map_or(0, active_count) >= limit.get() {
@@ -378,12 +351,11 @@ fn check_admission(
             format!("active team member limit ({limit}) reached"),
         ));
     }
-    if let Some(name) = name
-        && (reg
-            .pending_creates
-            .get(root)
-            .is_some_and(|p| p.contains(name))
-            || entries.is_some_and(|m| m.values().any(|e| e.is_active() && e.member == name)))
+    if reg
+        .pending_creates
+        .get(root)
+        .is_some_and(|p| p.contains(name))
+        || entries.is_some_and(|m| m.values().any(|e| e.is_active() && e.member == name))
     {
         let mut active: Vec<String> = entries
             .map(|m| {
@@ -405,22 +377,6 @@ fn check_admission(
                 active.join(", ")
             ))
         });
-    }
-    Ok(())
-}
-
-fn check_append(start: Option<&DelegationStart>, existing: &MemberEntry) -> Result<(), Fault> {
-    if start.is_some_and(|s| s.allow_delegation.is_some()) {
-        return Err(invalid(
-            "delegation grant fields cannot change an existing relationship",
-        ));
-    }
-    if let Some(name) = start.and_then(|s| s.name.as_deref())
-        && existing.member != name
-    {
-        return Err(invalid(
-            "cannot rename an existing delegated member on append",
-        ));
     }
     Ok(())
 }

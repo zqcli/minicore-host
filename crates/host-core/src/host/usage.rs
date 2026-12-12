@@ -150,8 +150,9 @@ impl Host {
                     continue;
                 };
                 // Activity labels may reach disk before the corresponding history.
-                // Reconcile confirmed records; the ledger deduplicates by position.
-                match s.usage_cold_records().await {
+                // Reconcile after the ledger's confirmed position, not the activity timestamp.
+                let ingested = self.ingested_position(&s.agent_id, &s.id).unwrap_or(0);
+                match s.usage_cold_records(ingested).await {
                     Ok(Some(recs)) => self.ledger().record_records(&labels, &recs),
                     Ok(None) => {}
                     Err(fault) => s.usage_recovery_failed(fault),
@@ -236,7 +237,7 @@ impl Host {
             )
         })?;
         if session.storage_mode() == StorageMode::Persistent
-            && let Some(records) = session.usage_cold_records().await?
+            && let Some(records) = session.usage_cold_records(0).await?
             && let Some(labels) =
                 session.usage_retention_labels(self.agent_name_owned(&session.agent_id))
         {

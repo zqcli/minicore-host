@@ -1,5 +1,5 @@
 > - **Purpose**: Normative backend, object-ownership, execution, and protocol specification (single source of truth for Host semantics).
-> - **Baseline**: `0.17.0` (design `v4.11.22`) · **Updated**: `2026-12-11`
+> - **Baseline**: `0.17.2` (design `v4.11.22`) · **Updated**: `2026-12-12`
 > - **Update when**: Changing any protocol schema, ownership boundary, Turn/delegation/tree rule, persistence semantics, or acceptance invariant. Keep operational config details in `docs/guide.md`.
 
 **设计基线：v4.11.22｜2026-12-03。** Host 管理自身与直属对象，其他 Host 的连接与调用归工具。对象按直接归属标识，会话内操作复用已有 Session 调用上下文；普通消息正文仅为 text。异步委派采用 DSH 模式：启动工具返回受理事实后结束，子 Session 独立执行，最终结果作为新消息通知原直接父方。主会话与委派子会话遵循统一的权威运行生命周期状态 `SessionStatus`（`idle`／`running`／`waiting_input`／`paused`／`compacting`／`blocked`／`closing`／`closed`）与正交的 `last_outcome`（`completed`／`failed`／`cancelled`）：每轮 Turn 结束后会话回到 `idle` 并保留完整上下文，随时可接受后续消息；仅显式关闭（`closed`）或内存 LRU 回收（`released`）后不可再投递。SessionController 通过可复用的 `InputLanes` 抽象分别持有独立的 User 队列（`next_step` / `next_turn`）与 Agent 队列（`agent_next_step` / `agent_next_turn`），由既有任务唯一驱动完整 Turn，并保持人工优先消费顺序；同 workspace 的内部 Runtime 提供模型调用和工具执行原语。`MessageSource::Agent` 由 Host 权威补齐 `member`、`agent_name`、`role`、`relation` 与 `message_kind`，Agent 来源的 `Input context` 额外附带 `mode` 与 `received_at`。`AgentSummary` 与 `SessionSummary` 暴露 `role`、`status`、`last_outcome` 与双通道排队计数。模型响应结束、Turn 结束和子执行结束分别表达。核心流程保留明确的状态、交接与竞争边界；辅助接口首版提供实际对接所需的基本功能。回执、事件、状态、读取、持久记录、执行交接、配置、错误与交互共用已有身份和类型定义，各自表达对应事实。
@@ -1192,7 +1192,7 @@ Host 运行环境的装配代码登记可用工具模块，复用同一声明供
 | wait | 无额外必填业务参数 | `members`（指定等待的成员句柄数组）、`timeout_ms`（默认与上限均为 `120000`） |
 | control | `command`（`"cancel"` 或 `"close"`） | `cancel` 需 `member` 与可选 `keep_inbox`（默认 `false`）；`close` 需 `member` 或在根会话设 `scope:true` |
 
-`create` 必须携带有效首条 `text` 与当前会话协作域活跃期唯一的短句柄 `member`（`^[A-Za-z0-9][A-Za-z0-9._-]{0,59}$`），不接受空对象创建；`member` 同时写入 `DelegationAssociation.name` 与子会话标题；不同主会话的协作域完全隔离，允许使用相同的 `member`，同一主会话内前序 `member` 结算后也可复用。`inspect(target:"team")` 返回实时成员花名册、`delegation_capacity: { used, limit }`、`available_agents` 与 `available_models`（静态 `[System 4]` 前缀在 Turn 内保持不变以保护上游 Prefix Prompt Cache）；查看已回收的 `memory` 成员时返回已结算摘要。
+`create` 必须携带有效首条 `text` 与当前会话协作域活跃期唯一的短句柄 `member`（`^[A-Za-z0-9][A-Za-z0-9._-]{0,59}$`），不接受空对象创建；`member` 同时写入 `DelegationAssociation.name` 与子会话标题；不同主会话的协作域完全隔离，允许使用相同的 `member`，同一主会话内前序 `member` 结算后也可复用。`root` 保留为根会话的显示名，不可作为新成员句柄，也不新增同名投递入口；`parent` 始终指向直属父方。按句柄查找时优先命中当前活跃成员，其次命中最近结算的成员；名单保留历史条目，但旧同名条目与自身不标记为可发送。`inspect(target:"team")` 返回实时成员花名册、`delegation_capacity: { used, limit }`、`available_agents` 与 `available_models`（静态 `[System 4]` 前缀在 Turn 内保持不变以保护上游 Prefix Prompt Cache）；查看已回收的 `memory` 成员时返回已结算摘要。
 
 `wait.timeout_ms` 指本次工具等待的可选业务期限，默认与上限均为 `120000` ms（2 分钟），并与已有执行期限取更早者，仍服从取消。显式传入 `members` 时执行队内成员核对：仅承认本委派范围内活跃或确已结算的成员，不认识、跨团队或调用方自身直接报错；省略 `members` 时，根会话同时监听当前委派域，非根成员仅等待可消费输入。只要当前 Session 有可消费的 `next_step`（`steer`，包括人工或 Agent）输入，`wait` 立即报告 `input_available`；关注的成员中任一原先运行中的成员结算时报告 `child_settled`，全部已结算时报告 `all_settled`（不等同于全部成功），并附带 `members` 状态快照。`wait` 不消费消息，被唤醒后是立即答复处理还是继续 `wait`，交由 Agent 自主判断。
 

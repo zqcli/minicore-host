@@ -142,6 +142,8 @@ struct JournalState {
     #[cfg(test)]
     tree_native_reads: usize,
     #[cfg(test)]
+    cold_native_reads: usize,
+    #[cfg(test)]
     failure: Option<TestAppendFault>,
     #[cfg(test)]
     read_gate: Option<Arc<TestReadGate>>,
@@ -212,6 +214,10 @@ impl HistoryBackend for JournalHistory {
                 return Ok(None);
             }
             cur.maybe_block();
+            #[cfg(test)]
+            {
+                cur.cold_native_reads += 1;
+            }
             Ok(Some(store.read_history().map_err(load_fault)?.records))
         })
     }
@@ -446,6 +452,9 @@ impl JournalHistory {
     }
     pub(crate) fn tree_native_reads(&self) -> usize {
         self.state.lock().unwrap().tree_native_reads
+    }
+    pub(crate) fn cold_native_reads(&self) -> usize {
+        self.state.lock().unwrap().cold_native_reads
     }
     pub(crate) fn gate_cold_read(&self, gate: Arc<TestReadGate>) {
         self.state.lock().unwrap().read_gate = Some(gate);

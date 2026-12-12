@@ -41,7 +41,7 @@ pub(super) fn decode_frame(
             let extracted = error::extract_upstream_error_value(&value, error_context.secrets());
             error_context.record_request_id(extracted.request_id.as_deref());
             if extracted.is_error_envelope {
-                *seen |= extracted.has_response_output;
+                *seen |= extracted.has_response_progress;
                 return Err(error::from_extracted_stream(
                     &extracted,
                     *seen,
@@ -56,12 +56,25 @@ pub(super) fn decode_frame(
         }
     };
     error_context.record_request_id(event.request_id.as_deref());
+    let failed = event.kind == "response.failed"
+        || (event.kind == "response.done"
+            && event
+                .response
+                .as_ref()
+                .is_some_and(|r| r.status == "failed"));
+    let flat_error = event.kind == "error"
+        || (is_flat_error_kind(&event.kind) && (event.message.is_some() || event.code.is_some()));
+    // Failure envelopes do not by themselves acknowledge a request. Output or
+    // usage carried by the same frame does, even before any deltas arrive.
+    if (failed || flat_error || event.error.is_some())
+        && let Some(response) = event.response.as_ref()
+    {
+        *seen |= !response.output.is_empty() || response.usage.is_some();
+    }
     if let Some(value) = event.error.as_ref() {
         return Err(error::provider(value, *seen, error_context));
     }
-    if event.kind == "error"
-        || (is_flat_error_kind(&event.kind) && (event.message.is_some() || event.code.is_some()))
-    {
+    if flat_error {
         let extracted = error::extract_upstream_error(raw.as_bytes(), error_context.secrets());
         return Err(error::from_extracted_stream(
             &extracted,
@@ -69,7 +82,7 @@ pub(super) fn decode_frame(
             error_context,
         ));
     }
-    if event.kind == "response.failed" {
+    if failed {
         let response = event
             .response
             .ok_or_else(|| error_context.malformed("response.failed missing response", *seen))?;

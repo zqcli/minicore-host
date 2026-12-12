@@ -728,7 +728,7 @@ async fn resume_after_journal_rollback_flushes_unsaved_tool_result_without_rerun
     assert_eq!(
         fixture
             .session
-            .usage_cold_records()
+            .usage_cold_records(0)
             .await
             .unwrap()
             .unwrap()
@@ -754,7 +754,7 @@ async fn resume_after_journal_rollback_flushes_unsaved_tool_result_without_rerun
     assert_eq!(
         fixture
             .session
-            .usage_cold_records()
+            .usage_cold_records(0)
             .await
             .unwrap()
             .unwrap()

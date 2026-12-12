@@ -1,7 +1,7 @@
 # minicore-host
 
 > - **Purpose**: Human landing page, quickstart, and top-level documentation index for `minicore-host`.
-> - **Baseline**: `0.17.1` · **Updated**: `2026-12-12`
+> - **Baseline**: `0.17.2` · **Updated**: `2026-12-12`
 > - **Update when**: Quickstart commands, core capabilities, or top-level doc links change. Keep detailed config/approval rules in `docs/guide.md`.
 
 Multi-agent, multi-session Host backend workspace for MiniCore (5 crates). The

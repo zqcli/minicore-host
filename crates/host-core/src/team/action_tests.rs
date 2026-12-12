@@ -139,7 +139,7 @@ fn rejects_unknown_fields_without_echoing_supplied_key() {
 
 #[test]
 fn rejects_reserved_target_keywords_as_member_handles() {
-    for reserved in ["parent", "children", "team", "self", "member"] {
+    for reserved in ["parent", "children", "team", "self", "member", "root"] {
         assert!(!is_valid_member_name(reserved));
         let err = AgentAction::parse(json!({
             "action": "create",

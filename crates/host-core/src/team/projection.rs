@@ -2,8 +2,10 @@ use crate::team::{
     handoff::turn_outcome_str,
     lifecycle::active_count,
     registry::{
-        MemberEntry, PendingInboxCounts, ProjectedMember, TeamManager, TeamScope, available_agents,
+        AvailableAgentEntry, MemberEntry, PendingInboxCounts, ProjectedMember, TeamManager,
+        TeamScope, available_agents,
     },
+    resolve::{find_member, member_priority},
 };
 use crate::{SessionSummary, TurnCapability};
 use minicore_host_protocol::*;
@@ -22,10 +24,12 @@ impl TeamManager {
         let agent = agent_lookup(cap)
             .remove(&target.agent_id)
             .unwrap_or_else(|| target.agent_id.to_string());
-        if target == &sc.root {
-            return Some(project_root(&sc.root, &agent, cap, caller));
-        }
         let entries = sc.entries();
+        if target == &sc.root {
+            let addressable = can_send_to_root(&sc.root, caller, &entries);
+            drop(entries);
+            return Some(project_root(&sc.root, &agent, cap, caller, addressable));
+        }
         let e = entries.get(target)?;
         let names = name_map(&sc.root, &entries);
         Some(project_entry(
@@ -33,6 +37,8 @@ impl TeamManager {
             &agent,
             names.get(&e.parent.session_id).map(String::as_str),
             cap,
+            target != caller
+                && find_member(&entries, &e.member).is_some_and(|m| &m.session == target),
         ))
     }
 
@@ -46,7 +52,13 @@ impl TeamManager {
                 "members": [],
             });
         };
-        let (members, c) = project_scope(&sc, caller, cap, false);
+        let (members, c) = project_scope(
+            &sc,
+            caller,
+            cap,
+            false,
+            &available_agents(cap).unwrap_or_default(),
+        );
         json!({
             "scope_root": sc.root,
             "running_count": c.running,
@@ -75,7 +87,7 @@ impl TeamManager {
         };
         let (scope_root, members, c) = match &scope {
             Some(sc) => {
-                let (m, c) = project_scope(sc, caller, cap, true);
+                let (m, c) = project_scope(sc, caller, cap, true, &agents_list);
                 (sc.root.clone(), m, c)
             }
             None => {
@@ -83,7 +95,7 @@ impl TeamManager {
                     .iter()
                     .find(|a| a.agent_id == caller.agent_id)
                     .map_or_else(|| caller.agent_id.to_string(), |a| a.agent.clone());
-                let root = project_root(caller, &agent, cap, caller);
+                let root = project_root(caller, &agent, cap, caller, false);
                 let c = ScopeCounts::from_members(std::slice::from_ref(&root));
                 (caller.clone(), vec![root], c)
             }
@@ -130,7 +142,13 @@ impl TeamManager {
             drop(entries);
             (sc, used)
         };
-        let (subs, c) = project_scope(&sc, caller, cap, false);
+        let (subs, c) = project_scope(
+            &sc,
+            caller,
+            cap,
+            false,
+            &available_agents(cap).unwrap_or_default(),
+        );
         if subs.is_empty() {
             return None;
         }
@@ -227,11 +245,22 @@ fn inbox(summary: Option<&SessionSummary>) -> PendingInboxCounts {
     )
 }
 
+fn can_send_to_root(
+    root: &SessionRef,
+    caller: &SessionRef,
+    entries: &HashMap<SessionRef, MemberEntry>,
+) -> bool {
+    entries
+        .get(caller)
+        .is_some_and(|e| e.is_active() && &e.parent == root)
+}
+
 fn project_root(
     root: &SessionRef,
     agent: &str,
     cap: &TurnCapability,
     caller: &SessionRef,
+    addressable: bool,
 ) -> ProjectedMember {
     let summary = cap.session_summary(root).ok().flatten();
     let state = summary.as_ref().map_or(
@@ -258,7 +287,7 @@ fn project_root(
             .as_ref()
             .and_then(|s| s.last_outcome)
             .map(|o| turn_outcome_str(o).to_owned()),
-        can_send: !matches!(state, SessionStatus::Closing | SessionStatus::Closed),
+        can_send: addressable && !matches!(state, SessionStatus::Closing | SessionStatus::Closed),
         pending_inbox: inbox(summary.as_ref()),
         elapsed_ms: None,
         started_at_ms: None,
@@ -273,6 +302,7 @@ pub(crate) fn project_entry(
     agent: &str,
     parent_member: Option<&str>,
     cap: &TurnCapability,
+    addressable: bool,
 ) -> ProjectedMember {
     let active = e.is_active();
     let summary = if !active && (e.released || e.closed) {
@@ -306,7 +336,8 @@ pub(crate) fn project_entry(
             .and_then(|s| s.last_outcome)
             .map(|o| turn_outcome_str(o).to_owned())
             .or_else(|| (!active).then(|| e.last_outcome.clone()).flatten()),
-        can_send: (active || (!e.released && !e.closed))
+        can_send: addressable
+            && (active || (!e.released && !e.closed))
             && !matches!(state, SessionStatus::Closing | SessionStatus::Closed),
         pending_inbox: inbox(summary.as_ref()),
         elapsed_ms: active.then(|| e.started_at.elapsed().as_millis() as u64),
@@ -322,20 +353,34 @@ fn project_scope(
     caller: &SessionRef,
     cap: &TurnCapability,
     include_root: bool,
+    agents: &[AvailableAgentEntry],
 ) -> (Vec<ProjectedMember>, ScopeCounts) {
-    let agents = agent_lookup(cap);
-    let agent_name = |id: &AgentId| agents.get(id).cloned().unwrap_or_else(|| id.to_string());
+    let agents: HashMap<_, _> = agents
+        .iter()
+        .map(|e| (&e.agent_id, e.agent.as_str()))
+        .collect();
     let entries = sc.entries();
     let names = name_map(&sc.root, &entries);
     let mut ordered: Vec<&MemberEntry> = entries.values().collect();
     ordered.sort_by_key(|e| (!e.is_active(), e.depth, e.started_at_ms));
+    let mut by_handle: HashMap<&str, &MemberEntry> = HashMap::with_capacity(ordered.len());
+    for &e in &ordered {
+        let current = by_handle.entry(&e.member).or_insert(e);
+        if member_priority(e) > member_priority(current) {
+            *current = e;
+        }
+    }
     let mut members = Vec::with_capacity(usize::from(include_root) + ordered.len());
     if include_root {
         members.push(project_root(
             &sc.root,
-            &agent_name(&sc.root.agent_id),
+            agents
+                .get(&sc.root.agent_id)
+                .copied()
+                .unwrap_or(sc.root.agent_id.as_str()),
             cap,
             caller,
+            can_send_to_root(&sc.root, caller, &entries),
         ));
     }
     for e in ordered {
@@ -345,9 +390,13 @@ fn project_scope(
             .unwrap_or(e.parent.session_id.as_str());
         members.push(project_entry(
             e,
-            &agent_name(&e.session.agent_id),
+            agents
+                .get(&e.session.agent_id)
+                .copied()
+                .unwrap_or(e.session.agent_id.as_str()),
             Some(p),
             cap,
+            &e.session != caller && by_handle[e.member.as_str()].session == e.session,
         ));
     }
     let counts = ScopeCounts::from_members(&members);

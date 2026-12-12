@@ -149,7 +149,6 @@ impl State {
                     .ok_or_else(|| self.malformed("response.done missing response"))?;
                 match response.status.as_str() {
                     "incomplete" => return self.incomplete(response),
-                    "failed" => return self.failed(response),
                     _ => self.complete(Ok(response)),
                 }
             }
@@ -176,11 +175,9 @@ impl State {
             .error
             .as_ref()
             .ok_or_else(|| self.malformed("response.failed missing error"))?;
-        let seen = self.seen || !response.output.is_empty();
-        let failure = error::provider(value, seen, &self.error_context);
+        let failure = error::provider(value, self.seen, &self.error_context);
         self.terminal_metadata(&response, "failed")
             .map_err(|_| self.malformed("response.failed metadata mismatch"))?;
-        self.seen = seen;
         Err(failure)
     }
 

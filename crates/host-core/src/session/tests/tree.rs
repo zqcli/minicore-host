@@ -193,7 +193,7 @@ async fn branch_selection_changes_actual_requests_without_replaying_work() {
     assert_eq!(
         fixture
             .session
-            .usage_cold_records()
+            .usage_cold_records(0)
             .await
             .unwrap()
             .unwrap()

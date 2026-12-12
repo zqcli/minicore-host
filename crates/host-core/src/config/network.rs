@@ -46,9 +46,9 @@ pub fn parse_dollar_value(raw: &str) -> Result<DollarValue<'_>, Fault> {
         if is_valid_env_identifier(env) {
             return Ok(DollarValue::Env(env));
         }
-        return Err(invalid(format!(
-            "invalid environment variable reference {raw:?}"
-        )));
+        return Err(invalid(
+            "invalid environment variable reference; expected $ENV_VAR",
+        ));
     }
     Ok(DollarValue::Literal(Cow::Borrowed(raw)))
 }
@@ -354,7 +354,9 @@ impl NetworkProfile {
             )));
         }
         if let Some(proxy) = &self.proxy {
-            match parse_dollar_value(proxy.trim())? {
+            match parse_dollar_value(proxy.trim())
+                .map_err(|err| invalid(format!("network {name}: proxy: {}", err.message())))?
+            {
                 DollarValue::Env(_) => {}
                 DollarValue::Literal(lit) => {
                     validate_proxy_literal(&lit)
@@ -363,7 +365,9 @@ impl NetworkProfile {
             }
         }
         if let Some(no_proxy) = &self.no_proxy {
-            match parse_dollar_value(no_proxy.trim())? {
+            match parse_dollar_value(no_proxy.trim())
+                .map_err(|err| invalid(format!("network {name}: no_proxy: {}", err.message())))?
+            {
                 DollarValue::Env(_) => {}
                 DollarValue::Literal(lit) => {
                     if lit.chars().any(char::is_control) {
@@ -375,7 +379,9 @@ impl NetworkProfile {
             }
         }
         if let Some(ca_file) = &self.ca_cert_file {
-            match parse_dollar_value(ca_file.trim())? {
+            match parse_dollar_value(ca_file.trim()).map_err(|err| {
+                invalid(format!("network {name}: ca_cert_file: {}", err.message()))
+            })? {
                 DollarValue::Env(_) => {}
                 DollarValue::Literal(lit) => {
                     if lit.trim().is_empty()

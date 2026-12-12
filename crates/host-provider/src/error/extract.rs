@@ -43,7 +43,7 @@ pub(crate) struct UpstreamError {
     pub(super) raw_type: Option<String>,
     pub(super) raw_code: Option<String>,
     pub(crate) is_error_envelope: bool,
-    pub(crate) has_response_output: bool,
+    pub(crate) has_response_progress: bool,
 }
 
 impl UpstreamError {
@@ -76,7 +76,7 @@ impl UpstreamError {
             raw_type,
             raw_code,
             is_error_envelope,
-            has_response_output: false,
+            has_response_progress: false,
         }
     }
 
@@ -139,10 +139,12 @@ pub(crate) fn extract_upstream_error_value(value: &Value, secrets: &[String]) ->
         .and_then(Value::as_str)
         .and_then(|v| redact_and_bound(v, secrets, 256));
     let resp = root.get("response").and_then(Value::as_object);
-    let has_output = resp
-        .and_then(|r| r.get("output"))
-        .and_then(Value::as_array)
-        .is_some_and(|a| !a.is_empty());
+    let has_progress = resp.is_some_and(|r| {
+        r.get("output")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+            || r.get("usage").is_some_and(Value::is_object)
+    });
     if let Some(err) = root
         .get("error")
         .filter(|v| !v.is_null())
@@ -153,12 +155,12 @@ pub(crate) fn extract_upstream_error_value(value: &Value, secrets: &[String]) ->
             out.message = UpstreamError::from_obj(root, secrets, true).message;
         }
         out.request_id = out.request_id.or(top_req);
-        out.has_response_output = has_output;
+        out.has_response_progress = has_progress;
         return out;
     }
     let mut out = UpstreamError::from_obj(root, secrets, false);
     out.request_id = out.request_id.or(top_req);
-    out.has_response_output = has_output;
+    out.has_response_progress = has_progress;
     out.is_error_envelope = match out.raw_type.as_deref() {
         Some("error") => true,
         Some(t) => {

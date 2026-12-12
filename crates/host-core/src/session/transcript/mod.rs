@@ -293,8 +293,11 @@ impl SessionController {
         Self::labels_from_state(&self.lock(), agent_name)
     }
 
-    pub(crate) async fn usage_cold_records(&self) -> Result<Option<Vec<HistoryRecord>>, Fault> {
-        let inherited = {
+    pub(crate) async fn usage_cold_records(
+        &self,
+        ingested: u64,
+    ) -> Result<Option<Vec<HistoryRecord>>, Fault> {
+        let floor = {
             let state = self.lock();
             if state.lifecycle.reclaimed {
                 return Ok(None);
@@ -302,10 +305,10 @@ impl SessionController {
             if let Some(records) = &state.transcript.records {
                 return Ok(Some(filter_usage_records(
                     confirmed_records(records, state.transcript.flushed_position),
-                    state.transcript.inherited_len,
+                    ingested.max(state.transcript.inherited_len),
                 )));
             }
-            state.transcript.inherited_len
+            ingested.max(state.transcript.inherited_len)
         };
         let cold = self.backend.read_cold().await?;
         let state = self.lock();
@@ -315,10 +318,17 @@ impl SessionController {
         if let Some(records) = &state.transcript.records {
             return Ok(Some(filter_usage_records(
                 confirmed_records(records, state.transcript.flushed_position),
-                state.transcript.inherited_len,
+                ingested.max(state.transcript.inherited_len),
             )));
         }
-        Ok(cold.map(|rows| filter_usage_records(&rows, inherited)))
+        drop(state);
+        // read_cold validates the whole journal. Only its owned, uncounted tail
+        // is needed by the ledger; do not clone persisted text or tool results.
+        Ok(cold.map(|mut rows| {
+            rows.drain(..rows.partition_point(|record| record.position < floor));
+            rows.retain(is_usage_record);
+            rows
+        }))
     }
 
     pub(in crate::session) fn labels_from_state(
@@ -422,12 +432,14 @@ fn confirmed_records(records: &[HistoryRecord], flushed_position: u64) -> &[Hist
     &records[..records.partition_point(|record| record.position < flushed_position)]
 }
 
-fn filter_usage_records(records: &[HistoryRecord], inherited_len: u64) -> Vec<HistoryRecord> {
-    records
+fn is_usage_record(record: &HistoryRecord) -> bool {
+    !matches!(record.entry, HistoryEntry::TreeSelected { .. })
+}
+
+fn filter_usage_records(records: &[HistoryRecord], floor: u64) -> Vec<HistoryRecord> {
+    records[records.partition_point(|r| r.position < floor)..]
         .iter()
-        .filter(|r| {
-            r.position >= inherited_len && !matches!(r.entry, HistoryEntry::TreeSelected { .. })
-        })
+        .filter(|r| is_usage_record(r))
         .cloned()
         .collect()
 }

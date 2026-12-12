@@ -81,7 +81,9 @@ fn redact_network_proxies(
         let Some(raw_proxy) = profile.proxy.as_deref() else {
             continue;
         };
-        if let DollarValue::Literal(lit) = parse_dollar_value(raw_proxy.trim())? {
+        if let DollarValue::Literal(lit) = parse_dollar_value(raw_proxy.trim())
+            .map_err(|err| invalid(format!("network {name}: proxy: {}", err.message())))?
+        {
             let mut url = validate_proxy_literal(&lit)
                 .map_err(|err| invalid(format!("network {name}: {err}")))?;
             if !url.username().is_empty() || url.password().is_some() {
@@ -210,7 +212,7 @@ fn parse_header_pair(
     scope: &str,
 ) -> Result<ProviderHeaderEntry, Fault> {
     let name = match parse_dollar_value(raw_name.trim())
-        .map_err(|err| invalid(format!("{scope}: {err}")))?
+        .map_err(|err| invalid(format!("{scope}: header name: {}", err.message())))?
     {
         DollarValue::Env(env) => HeaderStringSource::Env(env.to_owned()),
         DollarValue::Literal(lit) => {
@@ -221,7 +223,7 @@ fn parse_header_pair(
         }
     };
     let value = match parse_dollar_value(raw_val.trim())
-        .map_err(|err| invalid(format!("{scope}: {err}")))?
+        .map_err(|err| invalid(format!("{scope}: header value: {}", err.message())))?
     {
         DollarValue::Env(env) => HeaderValueSource::Env(env.to_owned()),
         DollarValue::Literal(lit) => {

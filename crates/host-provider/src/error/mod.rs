@@ -201,7 +201,7 @@ pub(crate) fn from_extracted_stream(
     let recognized = ext.recognized_stream_kind();
     let kind = recognized.unwrap_or(ModelErrorKind::UpstreamUnclassified);
     let diag = ctx.http_summary(kind, ext.message.as_deref());
-    let err = if seen || ext.has_response_output {
+    let err = if seen || ext.has_response_progress {
         ModelError::started(kind, diag)
     } else {
         match recognized {

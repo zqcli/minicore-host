@@ -8,7 +8,7 @@ use minicore_host_runtime::model::{ModelEvent, ModelMessage};
 use serde_json::json;
 
 impl Fixture {
-    async fn agent(&self) -> SessionRef {
+    pub(super) async fn agent(&self) -> SessionRef {
         let mut config = AgentConfig::default();
         config.session_defaults.tools = vec![ToolBinding {
             name: "agent".into(),

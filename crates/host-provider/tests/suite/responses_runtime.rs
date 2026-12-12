@@ -847,6 +847,87 @@ async fn responses_initial_errors_share_classification_and_retry_lower_bound() {
 }
 
 #[tokio::test]
+async fn responses_failure_aliases_retry_only_before_confirmed_delivery() {
+    let output = json!([{
+        "type":"message","id":"msg_buffered","role":"assistant","status":"completed",
+        "content":[{"type":"output_text","text":"already generated"}]
+    }]);
+    for (frame, sse_event) in [
+        ("response.failed", ""),
+        ("response.done", ""),
+        ("error", ""),
+        ("error", "event: error\n"),
+    ] {
+        for (previous, output, usage, code, expected) in [
+            (false, json!([]), None, "rate_limit_exceeded", None),
+            (
+                false,
+                output.clone(),
+                None,
+                "rate_limit_exceeded",
+                Some(DeliveryState::Started),
+            ),
+            (
+                false,
+                json!([]),
+                Some(json!({"input_tokens":3,"output_tokens":0,"total_tokens":3})),
+                "rate_limit_exceeded",
+                Some(DeliveryState::Started),
+            ),
+            (
+                true,
+                json!([]),
+                None,
+                "rate_limit_exceeded",
+                Some(DeliveryState::Started),
+            ),
+            (
+                false,
+                json!([]),
+                None,
+                "unrecognized",
+                Some(DeliveryState::Unknown),
+            ),
+        ] {
+            let error = json!({"code":code,"message":"fixture rejection"});
+            let mut terminal = json!({
+                "type":frame, "response":{"id":"resp_fixture","status":"failed","output":output,"usage":usage}
+            });
+            if frame == "error" {
+                terminal["error"] = error;
+            } else {
+                terminal["response"]["error"] = error;
+            }
+            let mut text = if previous {
+                Script::new().body()
+            } else {
+                String::new()
+            };
+            // Unlabelled frames use the shared decoder; SSE can also name errors.
+            text.push_str(&format!("{sse_event}data: {terminal}\n\n"));
+            let fixture =
+                Fixture::start(vec![Reply::sse(text), Reply::sse(final_text("retried"))]).await;
+            let report = call_retrying(provider(&fixture.endpoint).as_ref(), request(false)).await;
+            if let Some(delivery) = expected {
+                assert_eq!(report.attempts, 1, "{terminal}");
+                let failure = report.outcome.unwrap_err();
+                assert_eq!(failure.error().delivery(), delivery, "{terminal}");
+                assert_eq!(failure.error().retry_hint(), &RetryHint::Never);
+                assert_eq!(
+                    failure.error().upstream().unwrap().provider_code.as_deref(),
+                    Some(code)
+                );
+                assert_eq!(fixture.finish().await.len(), 1);
+            } else {
+                assert!(report.outcome.is_ok(), "{frame}");
+                assert_eq!(report.attempts, 2, "{frame}");
+                assert_eq!(fixture.finish().await.len(), 2);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn responses_error_and_failed_envelopes_preserve_safe_original_reasons() {
     let message = "Model rejected 参数\nCredential fixture-not-a-real-key is invalid.";
     for payload in [

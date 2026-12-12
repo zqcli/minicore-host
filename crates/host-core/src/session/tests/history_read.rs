@@ -129,3 +129,207 @@ async fn failed_partial_read_and_resume_reload_keep_consistent_history() {
         assert_eq!(model.calls.load(Ordering::SeqCst), 1);
     }
 }
+
+fn seed_cold_turns(count: usize, reason: Option<String>) -> (Fixture, Arc<JournalHistory>) {
+    let mut backend = None;
+    let fixture = setup(
+        Arc::new(Resources {
+            model: model(Vec::new()),
+            tools: ToolSet::default(),
+        }),
+        |journal| {
+            backend = Some(journal.clone());
+            journal
+        },
+    );
+    fixture
+        .store
+        .open_journal()
+        .unwrap()
+        .append_entries(
+            (0..count)
+                .map(|_| HistoryEntry::TurnFinished {
+                    turn_id: TurnId::new().unwrap(),
+                    finished_at: Timestamp::now(),
+                    requests: 0,
+                    tool_rounds: 0,
+                    model_attempts: Vec::new(),
+                    outcome: TurnOutcome::Completed,
+                    reason: reason.clone(),
+                })
+                .collect(),
+        )
+        .unwrap();
+    (fixture, backend.unwrap())
+}
+
+async fn cold_page(
+    fixture: &Fixture,
+    direction: HistoryDirection,
+    cursor: Option<String>,
+    limit: u64,
+) -> HistoryPageData<HistoryRecordData> {
+    fixture
+        .session
+        .history_read(
+            &fixture.connection.caller(),
+            &HistoryReadRequest {
+                direction,
+                cursor,
+                limit,
+            },
+        )
+        .await
+        .unwrap()
+        .data
+}
+
+#[tokio::test]
+async fn cold_history_prefetch_reads_the_adjacent_window_in_both_directions() {
+    let count = 600;
+    let (fixture, backend) = seed_cold_turns(count, None);
+
+    for direction in [HistoryDirection::Forward, HistoryDirection::Backward] {
+        for limit in [100, 256] {
+            let reads = backend.cold_native_reads();
+            let mut boundary = match direction {
+                HistoryDirection::Forward => 0,
+                HistoryDirection::Backward => count,
+            };
+            let mut cursor = None;
+            loop {
+                let page = cold_page(&fixture, direction, cursor, limit as u64).await;
+                let expected = match direction {
+                    HistoryDirection::Forward => boundary..(boundary + limit).min(count),
+                    HistoryDirection::Backward => boundary.saturating_sub(limit)..boundary,
+                };
+                boundary = match direction {
+                    HistoryDirection::Forward => expected.end,
+                    HistoryDirection::Backward => expected.start,
+                };
+                assert_eq!(page.upper_bound, count as u64);
+                assert!(
+                    page.items
+                        .iter()
+                        .map(|r| r.position)
+                        .eq(expected.map(|n| n as u64))
+                );
+                cursor = page.next_cursor;
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            let native_reads = backend.cold_native_reads() - reads;
+            eprintln!(
+                "{direction:?} {limit}, {count} records: {native_reads} native history reads"
+            );
+            assert_eq!(native_reads, 2, "{direction:?} {limit}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn cold_history_partial_consumption_keeps_its_cursor_and_route() {
+    let (fixture, _) = seed_cold_turns(8, None);
+    let caller = fixture.connection.caller();
+    let read = |cursor| HistoryReadRequest {
+        direction: HistoryDirection::Forward,
+        cursor,
+        limit: 4,
+    };
+    let (first, bounds) = fixture
+        .session
+        .history_read_with_cursor(&caller, &read(None))
+        .await
+        .unwrap();
+    let anchor = first.data.items[0].turn_id.clone();
+    // inspect may return only a prefix of the owner's page. The next cursor
+    // still starts at the consumed position, not at the prefetch boundary.
+    let cursor = bounds.after(2).unwrap();
+    let next = fixture
+        .session
+        .history_read(&caller, &read(cursor.clone()))
+        .await
+        .unwrap()
+        .data;
+    assert!(next.items.iter().map(|row| row.position).eq(2..6));
+
+    fixture
+        .session
+        .tree_select(
+            &caller,
+            SessionTreeSelectRequest {
+                turn_id: anchor,
+                edit_prompt: false,
+            },
+        )
+        .await
+        .unwrap();
+    let fault = fixture
+        .session
+        .history_read(&caller, &read(cursor))
+        .await
+        .unwrap_err();
+    assert_eq!(fault.kind(), Some(FaultKind::SessionHistoryCursorInvalid));
+    let branch = fixture
+        .session
+        .history_read(&caller, &read(None))
+        .await
+        .unwrap()
+        .data;
+    assert!(branch.items.iter().map(|row| row.position).eq(0..1));
+    assert!(branch.next_cursor.is_none());
+}
+
+#[tokio::test]
+async fn cold_history_reads_full_requested_page_when_prefetch_exceeds_byte_budget() {
+    let (fixture, backend) = seed_cold_turns(4, Some("x".repeat(1024 * 1024)));
+    let first = cold_page(&fixture, HistoryDirection::Forward, None, 1).await;
+    let next = cold_page(&fixture, HistoryDirection::Forward, first.next_cursor, 2).await;
+    assert!(next.items.iter().map(|row| row.position).eq(1..3));
+    assert!(next.next_cursor.is_some());
+    assert_eq!(backend.cold_native_reads(), 2);
+}
+
+#[tokio::test]
+async fn cold_usage_returns_only_missing_records_but_validates_the_entire_journal() {
+    let (fixture, _) = seed_cold_turns(600, None);
+    let old_tail = fixture.store.read_history().unwrap().records;
+    let last_turn = old_tail.last().unwrap().entry.turn_id().cloned();
+    fixture
+        .store
+        .open_journal()
+        .unwrap()
+        .append_entries(vec![HistoryEntry::TreeSelected { turn_id: last_turn }])
+        .unwrap();
+
+    let pending = fixture
+        .session
+        .usage_cold_records(598)
+        .await
+        .unwrap()
+        .unwrap();
+    eprintln!(
+        "600 owned usage records, 598 already ingested: {} records offered to the ledger",
+        pending.len()
+    );
+    assert_eq!(pending, &old_tail[598..]);
+    assert!(
+        fixture
+            .session
+            .usage_cold_records(600)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
+
+    // An indexed position cannot prove the source still validates.
+    std::fs::write(
+        fixture.store.canonical_path().join("history.jsonl"),
+        b"{corrupt\n",
+    )
+    .unwrap();
+    let err = fixture.session.usage_cold_records(600).await.unwrap_err();
+    assert_eq!(err.kind(), Some(FaultKind::SessionHistoryLoadFailed));
+}

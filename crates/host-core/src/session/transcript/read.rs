@@ -141,17 +141,12 @@ impl SessionController {
         let tree = crate::storage::HistoryTree::from_records(history)
             .map_err(|e| err(FaultKind::SessionHistoryLoadFailed, e.to_string()))?;
         let page = self.history_page(history, &tree, source, window, request)?;
-        let cache = page.0.data.next_cursor.as_ref().and_then(|_| {
-            ColdHistoryCache::capture(
-                history,
-                &tree,
-                page.1.range.start,
-                page.1.range.end,
-                page.1.upper,
-                request.direction,
-                source,
-            )
-        });
+        let cache = page
+            .0
+            .data
+            .next_cursor
+            .as_ref()
+            .and_then(|_| ColdHistoryCache::capture(history, &tree, &page.1, source));
         Ok((page, cache, tree))
     }
 
@@ -320,21 +315,23 @@ impl ColdHistoryCache {
     fn capture(
         history: &[HistoryRecord],
         tree: &crate::storage::HistoryTree,
-        start: usize,
-        end: usize,
-        upper: usize,
-        direction: HistoryDirection,
+        page: &HistoryPageCursor,
         source: AgentSource,
     ) -> Option<Self> {
-        let backward = direction == HistoryDirection::Backward;
-        let count = if backward { end } else { upper - start }.min(Self::MAX_RECORDS);
+        let backward = page.direction == HistoryDirection::Backward;
+        let (edge, available) = if backward {
+            (page.range.start, page.range.start)
+        } else {
+            (page.range.end, page.upper - page.range.end)
+        };
         let (mut budget, mut items) = (CacheByteBudget(Self::MAX_BYTES), Vec::new());
-        for offset in 0..count {
-            let record = &history[tree.route()[if backward {
-                end - offset - 1
+        for offset in 0..available.min(Self::MAX_RECORDS) {
+            let index = if backward {
+                edge - offset - 1
             } else {
-                start + offset
-            }]];
+                edge + offset
+            };
+            let record = &history[tree.route()[index]];
             if serde_json::to_writer(&mut budget, record).is_err() {
                 break;
             }
@@ -345,14 +342,14 @@ impl ColdHistoryCache {
         }
         let start = if backward {
             items.reverse();
-            end - items.len()
+            edge - items.len()
         } else {
-            start
+            edge
         };
         Some(Self {
-            generation: tree.generation(),
+            generation: page.generation,
             start,
-            upper,
+            upper: page.upper,
             items,
         })
     }

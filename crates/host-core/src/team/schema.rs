@@ -12,7 +12,7 @@ pub fn agent_tool_spec() -> ToolSpec {
                 "Mechanics:\n",
                 "- Async & fresh context: `create` spawns a delegated child session and returns acceptance immediately. Each child starts fresh with its config/role and your `text` prompt (plus appended `instructions`), not your conversation history.\n",
                 "- Inheritance & workspace: omitting `agent` uses your Agent config (model, reasoning, web_search, approval policy, workspace); passing `agent` selects an agent from `inspect(target=\"team\").available_agents`. Members sharing a workspace see each other's disk edits immediately.\n",
-                "- Lifecycle & handoff: active -> `idle` (retains full history; `can_send:true`) -> `closed`/`released`. When a child finishes with an empty queue, Host delivers ONLY its final Assistant reply to its direct parent.\n",
+                "- Lifecycle & handoff: active -> `idle` (retains full history) -> `closed`/`released`. Use `can_send` to confirm the current target; a reused handle does not route to older Sessions. When a child finishes with an empty queue, Host delivers ONLY its final Assistant reply to its direct parent.\n",
                 "- Sub-delegation & capacity: only root can set `allow_delegation:true` (default `false`); all active members share one `delegation_capacity` limit (`inspect(target=\"team\")`).\n\n",
                 "Dispatch patterns (state each child's role, scope, and reporting expectation in `text`):\n",
                 "- Orchestrator + Parallel Workers: split work into non-overlapping slices, launch multiple `create` calls concurrently, then `wait` to synthesize.\n",
@@ -49,7 +49,7 @@ fn schema() -> Value {
                 "minLength": 1,
                 "maxLength": 60,
                 "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,59}$",
-                "description": "Team member handle (`[A-Za-z0-9._-]`; excludes reserved target names `parent`, `children`, `team`, `self`, `member`). Required on `create` and `control` (`cancel`, or `close` without `scope:true`); also usable on `send` and `inspect`."
+                "description": "Team member handle (`[A-Za-z0-9._-]`; excludes reserved target names `parent`, `children`, `team`, `self`, `member`, `root`). Required on `create` and `control` (`cancel`, or `close` without `scope:true`); also usable on `send` and `inspect`."
             },
             "text": {
                 "type": "string",

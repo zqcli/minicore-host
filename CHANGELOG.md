@@ -1,12 +1,18 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.17.1` · **Updated**: `2026-12-12`
+> - **Baseline**: `0.17.2` · **Updated**: `2026-12-12`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
 
 ## Unreleased
+
+## 0.17.2 — 2026-12-12
+
+- Unify Team routing and roster target selection, reserve the root label, and remove the unused secondary dispatch path.
+- Prefetch adjacent cold history pages and retain only confirmed, previously unaccounted usage records during recovery.
+- Use the same delivery evidence for equivalent Responses failure frames and avoid echoing invalid environment reference values in configuration faults.
 
 ## 0.17.1 — 2026-12-12
 

@@ -176,10 +176,7 @@ pub(crate) fn session_inspect_json(
                 .last_outcome
                 .map(|o| turn_outcome_str(o).to_owned())
         });
-    let can_send = summary.as_ref().map_or_else(
-        || !matches!(status, SessionStatus::Closing | SessionStatus::Closed),
-        |s| s.can_send,
-    );
+    let can_send = summary.as_ref().is_some_and(|s| s.can_send);
     let steer = snap.data.next_step.len() + snap.data.agent_next_step.len();
     let follow_up = snap.data.next_turn.len() + snap.data.agent_next_turn.len();
     let mut val = json!({
