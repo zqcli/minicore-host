@@ -136,6 +136,7 @@ impl SessionController {
         }
     }
 
+    // The Agent hands off after admission: notifying a parent re-enters the Host gate.
     pub(crate) fn begin_close_owned(
         &self,
         operation: OperationId,
@@ -144,7 +145,6 @@ impl SessionController {
         if let Some(handle) = handle {
             handle.cancel();
         }
-        self.handoff_delegation_owned();
         Ok((receipt, records))
     }
 
@@ -157,7 +157,6 @@ impl SessionController {
                 if let Some(handle) = handle {
                     handle.cancel();
                 }
-                self.handoff_delegation_owned();
                 Ok(Some((receipt, records)))
             }
             Err(f) if f.kind() == Some(FaultKind::SessionBusy) => Ok(None),

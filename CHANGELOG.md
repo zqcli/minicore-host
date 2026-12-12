@@ -1,12 +1,19 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.17.0` · **Updated**: `2026-12-11`
+> - **Baseline**: `0.17.1` · **Updated**: `2026-12-12`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
 
 ## Unreleased
+
+## 0.17.1 — 2026-12-12
+
+- Finish delegated Session handoffs outside the Host admission lock. A rejected dispatch no longer reserves the child, and settlement reports only the latest Turn's response or partial response.
+- Reconcile every healthy Session's confirmed usage even when one history cannot be read. Affected usage scopes return the native history fault instead of silently reporting an incomplete total.
+- Build resident subscription baselines by grouping relevant saved records in one pass. Hash live workspace Diff contents only when continuation requires it.
+- Apply explicit ACP reasoning choices only when the harness advertises and confirms them. Invalidate previous context occupancy on confirmed external compaction; exclude unmetered tool-display waves from usage request counts.
 
 - Apply all 16 findings from the consumer-driven Host redundancy audit: select requested history outputs/tools directly, move owned DTO/ACP payloads, avoid discarded command-stream clones and duplicate usage bootstrap, skip unchanged usage writes, reuse scoped storage directory handles, and remove proven repeated decoding, validation and diagnostic serialization. Keep protocol, filesystem, public mutable-value and asynchronous lifecycle boundaries.
 - Preserve ordinary `provider_replay` keys in tool arguments exposed by Agent history inspection. Decode subscription baselines once while retaining cleanup when a valid subscription ID accompanies a malformed baseline.

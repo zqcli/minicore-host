@@ -3,7 +3,10 @@
 use std::collections::BTreeMap;
 
 use minicore_host_protocol::usage::UsageAmount;
-use minicore_host_runtime::model::{ModelCredentialSource, ModelTiming, ModelUsageSource, Usage};
+use minicore_host_runtime::{
+    AssistantHistory,
+    model::{ModelCredentialSource, ModelFinishReason, ModelTiming, ModelUsageSource, Usage},
+};
 use serde::{Deserialize, Serialize};
 
 use super::calendar::{MINUTE_MS, bucket_hour_ms};
@@ -185,6 +188,11 @@ pub(crate) fn has_reported_usage(usage: &Usage) -> bool {
 
 pub(crate) fn is_zero_placeholder(usage: &Usage) -> bool {
     usage_parts(usage).into_iter().all(|v| v == Some(0))
+}
+
+/// ACP projects tool calls into history before the terminal Turn aggregate.
+pub(crate) fn is_unmetered_tool_wave(response: &AssistantHistory) -> bool {
+    response.finish_reason == ModelFinishReason::ToolCalls && !has_reported_usage(&response.usage)
 }
 
 fn sum_optional<const N: usize>(values: [Option<u64>; N]) -> Option<u64> {

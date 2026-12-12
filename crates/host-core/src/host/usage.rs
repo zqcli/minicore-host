@@ -102,7 +102,7 @@ impl Host {
             }
         }
         let agents: Vec<_> = self.lock_state().agents.values().cloned().collect();
-        self.catch_up_cold_usage(&agents).await?;
+        self.catch_up_cold_usage(&agents).await;
         self.ledger().finish_bootstrap();
         Ok(true)
     }
@@ -132,31 +132,32 @@ impl Host {
         };
         if !bootstrapped {
             let agents: Vec<_> = self.lock_state().agents.values().cloned().collect();
-            let _ = self.catch_up_cold_usage(&agents).await;
+            self.catch_up_cold_usage(&agents).await;
         }
         if self.ledger().dirty {
             let _ = self.flush_usage_barrier().await;
         }
     }
 
-    async fn catch_up_cold_usage(&self, agents: &[Arc<AgentOwner>]) -> Result<(), Fault> {
+    async fn catch_up_cold_usage(&self, agents: &[Arc<AgentOwner>]) {
         for agent in agents {
             let name = agent.name_owned();
             for s in agent.session_handles() {
                 if s.storage_mode() != StorageMode::Persistent {
                     continue;
                 }
-                let Some(labels) = s.usage_live_labels(Some(name.clone())) else {
+                let Some(labels) = s.usage_retention_labels(Some(name.clone())) else {
                     continue;
                 };
                 // Activity labels may reach disk before the corresponding history.
                 // Reconcile confirmed records; the ledger deduplicates by position.
-                if let Some(recs) = s.usage_cold_records().await? {
-                    self.ledger().record_records(&labels, &recs);
+                match s.usage_cold_records().await {
+                    Ok(Some(recs)) => self.ledger().record_records(&labels, &recs),
+                    Ok(None) => {}
+                    Err(fault) => s.usage_recovery_failed(fault),
                 }
             }
         }
-        Ok(())
     }
 
     /// Persists one snapshot covering the mutations accepted before this barrier.
@@ -284,15 +285,15 @@ impl Host {
         if !was_ready && self.ledger().dirty {
             self.schedule_usage_flush();
         }
-        let extra: Vec<_> = agents
-            .iter()
-            .flat_map(|a| {
-                let name = a.name_owned();
-                a.session_handles()
-                    .into_iter()
-                    .filter_map(move |s| s.usage_live_labels(Some(name.clone())))
-            })
-            .collect();
+        let mut extra = Vec::new();
+        for a in agents {
+            let name = a.name_owned();
+            for s in a.session_handles() {
+                if let Some(labels) = s.usage_query_labels(&req, &name)? {
+                    extra.push(labels);
+                }
+            }
+        }
         Ok(self.ledger().query(&req, now_unix_ms(), &extra))
     }
 

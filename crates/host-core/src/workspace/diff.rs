@@ -210,27 +210,36 @@ fn build_diff(
     context.check()?;
     let old = before.bytes()?;
     let new = after.bytes()?;
-    let mut hash = Sha256::new();
-    hash.update(scope.len().to_le_bytes());
-    hash.update(scope.as_bytes());
-    // Tool snapshots are immutable and already bound to their journal identity.
-    // Live workspace contents can change between continuation requests.
-    if request.comparison != DiffComparison::ToolBeforeAfter {
-        for bytes in [old, new] {
-            hash.update(bytes.len().to_le_bytes());
-            hash.update(bytes);
+    // Only a page boundary needs a fingerprint. Validate incoming cursors
+    // before computing hunks, then reuse that digest for any following page.
+    let fingerprint = || {
+        let mut hash = Sha256::new();
+        hash.update(scope.len().to_le_bytes());
+        hash.update(scope.as_bytes());
+        // Tool snapshots are immutable and already bound to their journal identity.
+        // Live workspace contents can change between continuation requests.
+        if request.comparison != DiffComparison::ToolBeforeAfter {
+            for bytes in [old, new] {
+                hash.update(bytes.len().to_le_bytes());
+                hash.update(bytes);
+            }
         }
-    }
-    hash.update(request.context_lines.to_le_bytes());
-    hash.update([request.comparison as u8]);
-    let fingerprint = format!("{:x}", hash.finalize());
-    if request
-        .cursor
-        .as_ref()
-        .is_some_and(|cursor| cursor.fingerprint != fingerprint)
-    {
-        return Err(WorkspaceError::InvalidCursor);
-    }
+        hash.update(request.context_lines.to_le_bytes());
+        hash.update([request.comparison as u8]);
+        format!("{:x}", hash.finalize())
+    };
+    let (start_hunk, start_line, start_byte) = if let Some(cursor) = &request.cursor {
+        if cursor.fingerprint != fingerprint() {
+            return Err(WorkspaceError::InvalidCursor);
+        }
+        (
+            cursor.hunk_index,
+            cursor.line_index,
+            cursor.line_byte_offset,
+        )
+    } else {
+        (0, 0, 0)
+    };
     let mut result = DiffResult {
         origin: if request.comparison == DiffComparison::ToolBeforeAfter {
             ChangeOrigin::Tool
@@ -239,7 +248,7 @@ fn build_diff(
         },
         comparison: request.comparison,
         versions_refreshed: request.comparison != DiffComparison::ToolBeforeAfter,
-        change_ref: request.change_ref.clone(),
+        change_ref: request.change_ref,
         hunks: Vec::new(),
         binary: false,
         stale,
@@ -275,27 +284,20 @@ fn build_diff(
         .last()
         .map_or(0, |op| op.old_range().end.max(op.new_range().end));
     let groups = diff.grouped_ops(request.context_lines.min(available_context));
-    let continued = request.cursor.is_some();
-    let cursor = request.cursor.unwrap_or(DiffCursor {
-        fingerprint: fingerprint.clone(),
-        hunk_index: 0,
-        line_index: 0,
-        line_byte_offset: 0,
-    });
     if groups.is_empty() {
-        if continued {
+        if request.cursor.is_some() {
             return Err(WorkspaceError::InvalidCursor);
         }
         return Ok(result);
     }
-    if cursor.hunk_index >= groups.len() {
+    if start_hunk >= groups.len() {
         return Err(WorkspaceError::InvalidCursor);
     }
     let mut remaining = request.max_bytes;
     let mut next = None;
     // Keep full logical hunk coordinates, but borrow source lines until the
     // requested page needs an owned fragment. Later hunk text is not copied.
-    'pages: for (hi, group) in groups.iter().enumerate().skip(cursor.hunk_index) {
+    'pages: for (hi, group) in groups.iter().enumerate().skip(start_hunk) {
         context.check()?;
         let first_op = group.first().expect("nonempty group");
         let last_op = group.last().expect("nonempty group");
@@ -303,11 +305,7 @@ fn build_diff(
         let new_start = first_op.new_range().start;
         let old_count = last_op.old_range().end - old_start;
         let new_count = last_op.new_range().end - new_start;
-        let first = if hi == cursor.hunk_index {
-            cursor.line_index
-        } else {
-            0
-        };
+        let first = if hi == start_hunk { start_line } else { 0 };
         let mut page = DiffHunk {
             old_start: old_start + usize::from(old_count != 0),
             old_count,
@@ -321,20 +319,18 @@ fn build_diff(
             .enumerate()
             .skip(first)
             .peekable();
-        if hi == cursor.hunk_index {
+        if hi == start_hunk {
             let (_, line) = lines.peek().ok_or(WorkspaceError::InvalidCursor)?;
             let text = line.value();
-            if cursor.line_byte_offset >= text.len()
-                || !text.is_char_boundary(cursor.line_byte_offset)
-            {
+            if start_byte >= text.len() || !text.is_char_boundary(start_byte) {
                 return Err(WorkspaceError::InvalidCursor);
             }
         }
         for (li, line) in lines {
             context.check()?;
             let text = line.value();
-            let start = if hi == cursor.hunk_index && li == cursor.line_index {
-                cursor.line_byte_offset
+            let start = if hi == start_hunk && li == start_line {
+                start_byte
             } else {
                 0
             };
@@ -374,7 +370,9 @@ fn build_diff(
         result.hunks.push(page);
     }
     result.next_cursor = next.map(|(hunk_index, line_index, line_byte_offset)| DiffCursor {
-        fingerprint,
+        fingerprint: request
+            .cursor
+            .map_or_else(fingerprint, |cursor| cursor.fingerprint),
         hunk_index,
         line_index,
         line_byte_offset,

@@ -76,16 +76,11 @@ impl TeamSlot {
         records: &[HistoryRecord],
     ) {
         if let Some(h) = &mut self.active_child {
-            let (resp, part) = extract_turn_texts(records, &result.info.id);
+            (h.last_response_text, h.last_partial_text) =
+                extract_turn_texts(records, &result.info.id);
             h.last_outcome = result.info.outcome;
             h.terminal_turn_id = Some(result.info.id.clone());
             h.last_fault = result.info.fault.clone();
-            if resp.is_some() {
-                h.last_response_text = resp;
-            }
-            if part.is_some() {
-                h.last_partial_text = part;
-            }
         }
         if let Some((_, outcome)) = &mut self.retained_spec {
             *outcome = result.info.outcome;
@@ -187,18 +182,35 @@ impl SessionController {
             ));
         }
         let is_first = s.info.delegated_by.is_none();
-        if is_first {
-            s.info.delegated_by = Some(spec.parent.clone());
-            s.info.delegation_root = Some(spec.root.clone());
-            s.team.member_name = Some(spec.member.clone());
-            s.info.title.get_or_insert_with(|| spec.member.clone());
-        } else if s.info.delegated_by.as_ref() != Some(&spec.parent)
-            || s.info.delegation_root.as_ref() != Some(&spec.root)
+        if !is_first
+            && (s.info.delegated_by.as_ref() != Some(&spec.parent)
+                || s.info.delegation_root.as_ref() != Some(&spec.root))
         {
             return Err(err(
                 FaultKind::SessionOwnershipMismatch,
                 "delegation relationship does not match target Session owner",
             ));
+        }
+        // Complete fallible admission before binding the child, then publish both together.
+        let mut entry = self.prepare_input_locked(&mut s, input, runtime, source, Vec::new())?;
+        if let MessageSource::Agent {
+            relation,
+            message_kind,
+            ..
+        } = &mut entry.source
+        {
+            relation.get_or_insert(AgentMessageRelation::Parent);
+            *message_kind = Some(if is_first {
+                AgentMessageKind::Task
+            } else {
+                AgentMessageKind::Message
+            });
+        }
+        if is_first {
+            s.info.delegated_by = Some(spec.parent.clone());
+            s.info.delegation_root = Some(spec.root.clone());
+            s.team.member_name = Some(spec.member.clone());
+            s.info.title.get_or_insert_with(|| spec.member.clone());
         }
         s.team.active_child = Some(ActiveChildHook {
             spec: spec.clone(),
@@ -210,29 +222,7 @@ impl SessionController {
             last_fault: None,
         });
         s.team.retained_spec = Some((spec.clone(), None));
-        let source = match source {
-            MessageSource::Agent {
-                source,
-                member,
-                agent_name,
-                role,
-                relation,
-                ..
-            } => MessageSource::Agent {
-                source,
-                member,
-                agent_name,
-                role,
-                relation: relation.or(Some(AgentMessageRelation::Parent)),
-                message_kind: Some(if is_first {
-                    AgentMessageKind::Task
-                } else {
-                    AgentMessageKind::Message
-                }),
-            },
-            other => other,
-        };
-        let accepted = self.accept_message_locked(&mut s, input, runtime, source)?;
+        let accepted = self.enqueue_input_locked(&mut s, entry);
         let labels = Self::labels_from_state(&s, None);
         drop(s);
         self.push_usage_labels(labels);
@@ -373,7 +363,8 @@ impl SessionController {
             MessageMode::FollowUp
         };
         input.in_reply_to = Some(task_message_id.clone());
-        self.accept_message_with_delegations_locked(&mut s, input, runtime, source, delegations)
+        let entry = self.prepare_input_locked(&mut s, input, runtime, source, delegations)?;
+        Ok(self.enqueue_input_locked(&mut s, entry))
     }
 
     pub(crate) fn bind_idle_hook_owned(&self, hook: SessionIdleHook) {

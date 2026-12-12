@@ -204,16 +204,17 @@ impl SessionController {
         runtime: UserInput,
         source: MessageSource,
     ) -> Result<(MessageAccepted, Record), Fault> {
-        self.accept_message_with_delegations_locked(state, message, runtime, source, Vec::new())
+        let entry = self.prepare_input_locked(state, message, runtime, source, Vec::new())?;
+        Ok(self.enqueue_input_locked(state, entry))
     }
-    pub(super) fn accept_message_with_delegations_locked(
-        self: &Arc<Self>,
+    pub(super) fn prepare_input_locked(
+        &self,
         state: &mut SessionState,
         message: MessageInput,
         runtime: UserInput,
         source: MessageSource,
         delegations: Vec<DelegationAssociation>,
-    ) -> Result<(MessageAccepted, Record), Fault> {
+    ) -> Result<QueuedInput, Fault> {
         Self::open(state)?;
         self.access.ensure_execution_owned()?;
         if state.lifecycle.host_stopping {
@@ -240,36 +241,43 @@ impl SessionController {
         };
         let channel = source.channel();
         let order = state.inbox.lanes_mut(channel).alloc_order(queue)?;
-        let received_at = Timestamp::now();
-        state.info.last_activity_at = state.info.last_activity_at.max(received_at);
-        if !state.transcript.preview_needs_history
-            && state.info.first_user_preview.is_none()
-            && source == MessageSource::User
-        {
-            state.info.first_user_preview = Some(first_user_preview(&message.text));
-        }
-        let message_index = state.inbox.messages.len();
-        let entry = QueuedInput {
-            message_index,
-            delegations: delegations.clone(),
-            received_at,
-            message: message.clone(),
-            source: source.clone(),
+        Ok(QueuedInput {
+            message_index: state.inbox.messages.len(),
+            delegations,
+            received_at: Timestamp::now(),
+            message,
+            source,
             runtime,
             queue,
             order,
-        };
+        })
+    }
+
+    pub(super) fn enqueue_input_locked(
+        self: &Arc<Self>,
+        state: &mut SessionState,
+        entry: QueuedInput,
+    ) -> (MessageAccepted, Record) {
+        let queue = entry.queue;
+        let message_id = entry.message.message_id.clone();
+        state.info.last_activity_at = state.info.last_activity_at.max(entry.received_at);
+        if !state.transcript.preview_needs_history
+            && state.info.first_user_preview.is_none()
+            && entry.source == MessageSource::User
+        {
+            state.info.first_user_preview = Some(first_user_preview(&entry.message.text));
+        }
         state.inbox.messages.push(MessageRecord {
-            delegations,
-            received_at,
+            delegations: entry.delegations.clone(),
+            received_at: entry.received_at,
             history_position: None,
-            input: message.clone(),
-            source,
+            input: entry.message.clone(),
+            source: entry.source.clone(),
             queue,
-            order,
+            order: entry.order,
             binding: MessageBinding::Queued,
         });
-        state.inbox.lanes_mut(channel).push(entry);
+        state.inbox.lanes_mut(entry.source.channel()).push(entry);
         self.checkpoint_activity_locked(state);
         self.publish(state);
         let record = self.observe_message(
@@ -284,7 +292,7 @@ impl SessionController {
         } else {
             None
         };
-        Ok((
+        (
             MessageAccepted::new(
                 self.host_id.clone(),
                 self.incarnation.clone(),
@@ -292,11 +300,11 @@ impl SessionController {
                     agent_id: self.agent_id.clone(),
                     session_id: self.id.clone(),
                 },
-                message.message_id,
+                message_id,
                 facts,
             ),
             record,
-        ))
+        )
     }
 
     pub(crate) async fn wait_input_owned(

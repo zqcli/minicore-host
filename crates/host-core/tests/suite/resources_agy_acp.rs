@@ -159,9 +159,12 @@ def config_options():
                 {"value": "low", "name": "Low"},
                 {"value": "medium", "name": "Medium"},
                 {"value": "high", "name": "High"},
+                {"value": "max", "name": "Max"},
             ],
         },
     ]
+    if os.environ.get("MOCK_AGY_EXTENDED_EFFORTS"):
+        options[1]["options"].extend([{"value": "disabled"}, {"value": "ultra"}])
     return options[:1] if os.environ.get("MOCK_AGY_NO_EFFORT") == "1" else options
 
 def discover_mcp():
@@ -1134,8 +1137,12 @@ async fn agy_acp_end_to_end_streaming_mcp_tools_usage_prompt_isolation_and_quota
         .usage_query(&caller, UsageQueryRequest::default())
         .await
         .unwrap();
-    // Intermediate ACP tool-call waves carry empty `Usage::default()`, so aggregate
-    // `usage.tokens` marks completeness partial while `by_model` totals exact tokens.
+    // Two projected tool waves, but only one metered ACP turn.
+    assert_eq!(usage.requests_total, 1);
+    assert_eq!(usage.rates.peak_rpm, Some(1));
+    assert_eq!(usage.tokens.total, Some(330));
+    assert_eq!(usage.tokens.total_coverage, None);
+    assert_eq!(usage.messages.tool, 2);
     let model_row = &usage.by_model[0];
     assert_eq!(model_row.input, 200);
     assert_eq!(model_row.output, 60);
@@ -1161,6 +1168,16 @@ async fn agy_acp_end_to_end_streaming_mcp_tools_usage_prompt_isolation_and_quota
         .unwrap();
     let turns2 = settled(&host, &caller, &target, 2).await;
     assert_eq!(turns2[1].outcome, Some(TurnOutcome::Completed));
+    // A genuine terminal response without usage still counts as a request.
+    let usage = host
+        .usage_query(&caller, UsageQueryRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(usage.requests_total, 2);
+    assert_eq!(
+        usage.tokens.total_coverage,
+        Some(UsageTotalCoverage::Partial)
+    );
     let events2 = read_log_events(&log_path);
     let perm_ev = events2
         .iter()

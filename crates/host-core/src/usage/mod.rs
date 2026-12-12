@@ -14,6 +14,7 @@ mod tests;
 
 pub use minicore_host_protocol::usage::*;
 
+pub(crate) use bucket::{is_unmetered_tool_wave, is_zero_placeholder};
 pub(crate) use calendar::now_unix_ms;
 pub(crate) use tracker::{
     LedgerLoadState, SessionUsageLabels, UsageLedger, read_index_file, write_index_file,

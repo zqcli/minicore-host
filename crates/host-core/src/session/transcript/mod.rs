@@ -21,6 +21,8 @@ pub(in crate::session) struct TranscriptState {
     pub(in crate::session) tree: HistoryTree,
     pub(in crate::session) cold_tree: Option<HistoryTree>,
     pub(in crate::session) cold_cache: Option<read::ColdHistoryCache>,
+    /// Cold history failed to reconcile with usage. Not a Runner block or a ledger row.
+    usage_fault: Option<Box<Fault>>,
     pub(in crate::session) loaded: bool,
     pub(in crate::session) preview_needs_history: bool,
 }
@@ -65,6 +67,7 @@ impl TranscriptState {
             tree,
             cold_tree: None,
             cold_cache: None,
+            usage_fault: None,
             loaded: mode == StorageMode::Memory,
             preview_needs_history: false,
         };
@@ -246,15 +249,41 @@ impl SessionController {
         *self.usage_sink.lock().expect("usage sink mutex poisoned") = Some(sink);
     }
 
-    pub(crate) fn usage_live_labels(
+    pub(crate) fn usage_recovery_failed(&self, fault: Fault) {
+        let fault = fault.ensure_diagnostic_id();
+        let mut state = self.lock();
+        let record = diagnostics::history_failed(
+            diagnostic::session_context(&self.identity()),
+            &fault,
+            "usage_recovery",
+            state.controller_revision,
+        );
+        state.transcript.usage_fault = Some(Box::new(fault));
+        drop(state);
+        record.emit();
+    }
+
+    pub(crate) fn usage_query_labels(
         &self,
-        agent_name: Option<String>,
-    ) -> Option<SessionUsageLabels> {
+        request: &crate::usage::UsageQueryRequest,
+        agent_name: &str,
+    ) -> Result<Option<SessionUsageLabels>, Fault> {
         let state = self.lock();
-        if state.lifecycle.deleting {
-            return None;
+        if let Some(fault) = state.transcript.usage_fault.as_deref()
+            && request.includes_session(
+                &self.agent_id,
+                &self.id,
+                state.info.delegated_by.as_ref(),
+                state.info.delegation_root.as_ref(),
+                state.info.delegated_by.is_some(),
+            )
+        {
+            return Err(fault.clone());
         }
-        Self::labels_from_state(&state, agent_name)
+        if state.lifecycle.deleting {
+            return Ok(None);
+        }
+        Ok(Self::labels_from_state(&state, Some(agent_name.to_owned())))
     }
 
     pub(crate) fn usage_retention_labels(
@@ -361,12 +390,13 @@ impl SessionController {
             return;
         };
         let ingested = sink.ingested_position(&self.agent_id, &self.id);
-        let payload = {
-            let state = self.lock();
+        let (labels, tail, recovering) = {
+            let mut state = self.lock();
             let Some(records) = state.transcript.records.as_deref() else {
                 return;
             };
             if ingested.is_some_and(|pos| state.transcript.flushed_position <= pos) {
+                state.transcript.usage_fault = None;
                 return;
             }
             let Some(labels) = Self::labels_from_state(&state, None) else {
@@ -377,10 +407,13 @@ impl SessionController {
                 confirmed_records(records, state.transcript.flushed_position),
                 min_pos,
             );
-            (!tail.is_empty()).then_some((labels, tail))
+            (labels, tail, state.transcript.usage_fault.is_some())
         };
-        if let Some((labels, tail)) = payload {
+        if !tail.is_empty() {
             sink.record_records(&labels, &tail);
+        }
+        if recovering {
+            self.lock().transcript.usage_fault = None;
         }
     }
 }

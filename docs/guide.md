@@ -1,7 +1,7 @@
 # Host Configuration & Tool Approval Guide
 
 > - **Purpose**: Operator and user reference for the Host JSON configuration directory, `default_model` fallback, instruction layers, explicit reload, and built-in tool approval.
-> - **Baseline**: `0.17.0` · **Updated**: `2026-12-11`
+> - **Baseline**: `0.17.1` · **Updated**: `2026-12-12`
 > - **Update when**: Changing `host.json`/`agents/*.json`/`roles/*.json` schemas, CLI startup flags, fallback rules, or tool approval policies. Keep protocol semantics in `SPEC.md`.
 
 ## Table of Contents
@@ -191,9 +191,14 @@ not imply rollback, and Host never retries compaction automatically. See the
 [ACP compaction contract](https://agentclientprotocol.com/protocol/v1/prompt-turn#session-compaction)
 and [upstream agy event-reporting issue](https://github.com/google-antigravity/antigravity-cli/issues/1509).
 Confirmed automatic compaction events also refresh the pinned prompt for the
-next Turn; token-count changes alone do not trigger a refresh.
+next Turn; token-count changes alone do not trigger a refresh. A confirmed
+checkpoint invalidates the old context occupancy until Antigravity reports a
+new value, without resetting cumulative token usage.
 
 Explicit model and reasoning selections must be acknowledged by the backend.
+Reasoning choices must be advertised by the Antigravity session. `auto` leaves
+the harness setting alone; unsupported choices fail without silently selecting
+a different level.
 Changing harness environment variables invalidates the existing process
 fingerprint and resumes the same conversation in a replacement process.
 Tool approvals select only ACP `allow_once` or `reject_once`; Host does not

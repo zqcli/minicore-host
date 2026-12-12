@@ -974,6 +974,77 @@ async fn send_before_usage_query_after_missing_index_still_bootstraps_cold_histo
 }
 
 #[tokio::test]
+async fn usage_recovery_isolates_bad_history_and_catches_up_later_sessions() {
+    for missing in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let index = directory.path().join("usage/index.json");
+        let (resources, _) = resources();
+        let host = open(directory.path(), resources.clone()).await;
+        let caller = host.connect().unwrap();
+        let c = caller.caller();
+        let mut targets = [
+            create(&host, &c, StorageMode::Persistent).await,
+            create(&host, &c, StorageMode::Persistent).await,
+        ];
+        // Startup scans Agents in id order, not creation order.
+        targets.sort_by(|a, b| a.agent_id.cmp(&b.agent_id));
+        let [bad, healthy] = targets;
+        send(&host, &c, &healthy, "already indexed").await;
+        stop(&host, &c).await;
+        let stale = std::fs::read(&index).unwrap();
+
+        let host = open(directory.path(), resources.clone()).await;
+        let caller = host.connect().unwrap();
+        let c = caller.caller();
+        send(&host, &c, &bad, "unindexed A").await;
+        send(&host, &c, &healthy, "unindexed B").await;
+        stop(&host, &c).await;
+        if missing {
+            std::fs::remove_file(&index).unwrap();
+        } else {
+            std::fs::write(&index, stale).unwrap();
+        }
+        let history = directory
+            .path()
+            .join("sessions")
+            .join(bad.session_id.as_str())
+            .join("history.jsonl");
+        let original = std::fs::read(&history).unwrap();
+        std::fs::write(&history, b"{invalid\n").unwrap();
+
+        let host = open(directory.path(), resources).await;
+        let caller = host.connect().unwrap();
+        let c = caller.caller();
+        let scoped = |target: &SessionRef| UsageQueryRequest {
+            session: Some(target.clone()),
+            ..Default::default()
+        };
+        let fault = host
+            .usage_query(&c, UsageQueryRequest::default())
+            .await
+            .unwrap_err();
+        assert_eq!(fault.kind(), Some(FaultKind::SessionHistoryLoadFailed));
+        assert!(fault.diagnostic_id().is_some());
+        assert_eq!(host.usage_query(&c, scoped(&bad)).await.unwrap_err(), fault);
+        assert_eq!(
+            host.usage_query(&c, scoped(&healthy))
+                .await
+                .unwrap()
+                .tokens
+                .total,
+            Some(32)
+        );
+        assert_eq!(std::fs::read(&history).unwrap(), b"{invalid\n");
+
+        // Repair alone is not evidence of recovery: the owner's next load reconciles it.
+        std::fs::write(&history, original).unwrap();
+        send(&host, &c, &bad, "after repair").await;
+        assert_eq!(usage(&host, &c).await, 64);
+        stop(&host, &c).await;
+    }
+}
+
+#[tokio::test]
 async fn restart_and_deletion_reconcile_usage_when_activity_timestamp_already_matches() {
     let directory = tempfile::tempdir().unwrap();
     let index_path = directory.path().join("usage/index.json");

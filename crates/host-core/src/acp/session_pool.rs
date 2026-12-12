@@ -362,29 +362,22 @@ pub(super) async fn apply_model_and_reasoning_strict(
                 )
             })?;
         let offered = effort_opt.values();
-        if !offered.is_empty()
-            && !offered
-                .iter()
-                .any(|v| v.eq_ignore_ascii_case(target_effort))
-        {
-            return Err(Fault::new(
-                FaultKind::SessionConfigInvalid,
-                format!(
-                    "Antigravity model `{provider_model}` does not support reasoning `{target_effort}` (available: {})",
-                    offered.join(", ")
-                ),
-            ));
-        }
         let matched = offered
             .iter()
             .find(|v| v.eq_ignore_ascii_case(target_effort))
-            .map(String::as_str)
-            .unwrap_or(target_effort)
-            .to_owned();
+            .ok_or_else(|| {
+                Fault::new(
+                    FaultKind::SessionConfigInvalid,
+                    format!(
+                        "Antigravity model `{provider_model}` does not support reasoning `{target_effort}` (available: {})",
+                        offered.join(", ")
+                    ),
+                )
+            })?;
         let effort_id = effort_opt.id.clone();
         if effort_opt.current_value.as_deref() != Some(matched.as_str()) {
             let updated = client
-                .session_set_config_option(session_id, &effort_id, &matched, CONFIG_TIMEOUT)
+                .session_set_config_option(session_id, &effort_id, matched, CONFIG_TIMEOUT)
                 .await?;
             if !updated.is_empty() {
                 *config_options = updated;
@@ -410,11 +403,13 @@ pub(super) async fn apply_model_and_reasoning_strict(
 
 fn reasoning_to_agy_effort(pref: ReasoningPreference) -> Option<&'static str> {
     match pref {
-        ReasoningPreference::Auto | ReasoningPreference::Disabled => None,
+        ReasoningPreference::Auto => None,
+        ReasoningPreference::Disabled => Some("disabled"),
         ReasoningPreference::Low => Some("low"),
         ReasoningPreference::Medium => Some("medium"),
         ReasoningPreference::High => Some("high"),
         ReasoningPreference::XHigh => Some("xhigh"),
-        ReasoningPreference::Max | ReasoningPreference::Ultra => Some("max"),
+        ReasoningPreference::Max => Some("max"),
+        ReasoningPreference::Ultra => Some("ultra"),
     }
 }

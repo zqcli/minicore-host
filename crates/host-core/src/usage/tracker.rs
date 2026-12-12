@@ -11,7 +11,7 @@ use std::path::Path;
 use minicore_host_protocol::usage::{UsageMessageTotals, UsageQueryRequest, UsageQueryResult};
 use minicore_host_protocol::{AgentId, SessionId, SessionRef, TurnOutcome};
 use minicore_host_runtime::HistoryItem;
-use minicore_host_runtime::model::{ModelTiming, ModelUsageSource, Usage};
+use minicore_host_runtime::model::{ModelCredentialSource, ModelTiming, ModelUsageSource, Usage};
 use minicore_host_runtime::tools::ToolResultOutcome;
 use serde::{Deserialize, Serialize};
 
@@ -19,7 +19,7 @@ use crate::storage::{HistoryEntry, HistoryRecord};
 
 use super::bucket::{
     ModelRollupKey, ModelRollupStats, ToolRollupKey, ToolRollupStats, UsageKind,
-    has_reported_usage, is_zero_placeholder,
+    has_reported_usage, is_unmetered_tool_wave, is_zero_placeholder,
 };
 use super::calendar::bucket_hour_ms;
 use super::query;
@@ -177,6 +177,13 @@ impl SessionUsageEntry {
                     ..
                 } => {
                     self.messages.assistant += 1;
+                    if matches!(
+                        src.map(|s| &s.credential),
+                        Some(ModelCredentialSource::Profile(_))
+                    ) && is_unmetered_tool_wave(a)
+                    {
+                        continue;
+                    }
                     let m = a.model.as_str().into();
                     self.record_model_call(ts, m, src, UsageKind::Response, a.usage, a.timing);
                 }

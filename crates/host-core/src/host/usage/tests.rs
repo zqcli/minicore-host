@@ -103,7 +103,7 @@ async fn fixture() -> (
     host.ensure_usage_ready_owned().await.unwrap();
     host.flush_usage_barrier().await.unwrap();
     let labels = session
-        .usage_live_labels(Some("usage fixture".into()))
+        .usage_retention_labels(Some("usage fixture".into()))
         .unwrap();
     (root, host, connection, labels)
 }

@@ -7,16 +7,16 @@ async fn agy_reasoning_requires_advertised_and_confirmed_selection() {
     fs::create_dir_all(&workspace).unwrap();
     let mock_bin = write_mock_agy(root.path());
     let builder = HostResourceBuilder::builtins().unwrap();
-    let host = Host::open_configured(
-        root.path().join("host-data"),
-        agy_host_config(&workspace),
-        |cfg| async {
-            builder
-                .prepare_with_credentials(cfg, empty_credentials())
-                .await
-                .map_err(|err| Fault::new(FaultKind::HostConfigInvalid, err.to_string()))
-        },
-    )
+    let mut config = agy_host_config(&workspace);
+    config.models[0]
+        .supported_reasoning
+        .extend([ReasoningPreference::Disabled, ReasoningPreference::Ultra]);
+    let host = Host::open_configured(root.path().join("host-data"), config, |cfg| async {
+        builder
+            .prepare_with_credentials(cfg, empty_credentials())
+            .await
+            .map_err(|err| Fault::new(FaultKind::HostConfigInvalid, err.to_string()))
+    })
     .await
     .unwrap();
     let connection = host.connect().unwrap();
@@ -36,6 +36,30 @@ async fn agy_reasoning_requires_advertised_and_confirmed_selection() {
             Some("kept reasoning"),
         ),
         ("selected", None, ReasoningPreference::High, None),
+        (
+            "disabled",
+            None,
+            ReasoningPreference::Disabled,
+            Some("does not support reasoning `disabled`"),
+        ),
+        (
+            "ultra",
+            None,
+            ReasoningPreference::Ultra,
+            Some("does not support reasoning `ultra`"),
+        ),
+        (
+            "extended-disabled",
+            Some("MOCK_AGY_EXTENDED_EFFORTS"),
+            ReasoningPreference::Disabled,
+            None,
+        ),
+        (
+            "extended-ultra",
+            Some("MOCK_AGY_EXTENDED_EFFORTS"),
+            ReasoningPreference::Ultra,
+            None,
+        ),
         (
             "automatic",
             Some("MOCK_AGY_NO_EFFORT"),

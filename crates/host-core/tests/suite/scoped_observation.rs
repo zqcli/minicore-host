@@ -668,6 +668,34 @@ async fn real_tool_process_output_and_complete_results_have_separate_owners() {
     }
     assert_ne!(turns[0].turn_id, turns[1].turn_id);
     assert_eq!(turns[0].tool_call_id, turns[1].tool_call_id);
+    let baseline = subscribe(
+        &host,
+        &caller,
+        session_scope(&target),
+        &[EventCategory::State, EventCategory::Output],
+    );
+    for call in &turns {
+        assert!(baseline.result().initial_states.iter().any(|entry| matches!(
+            entry, StateEvent::Toolcall { source, data }
+                if source.turn.turn_id == call.turn_id && source.tool_call_id == call.tool_call_id
+                    && data.state == ToolCallState::Finished
+        )));
+        let positions = &baseline.result().output_positions;
+        assert!(
+            positions
+                .iter()
+                .any(|p| matches!(&p.source, OutputSource::Toolcall { source }
+            if source.turn.turn_id == call.turn_id && source.tool_call_id == call.tool_call_id
+                && p.channel == "stdout" && p.end == 7))
+        );
+        assert!(
+            positions
+                .iter()
+                .any(|p| matches!(&p.source, OutputSource::Model { source }
+            if source.turn.turn_id == call.turn_id && source.response_index == 1
+                && p.channel == "text" && p.end == 4))
+        );
+    }
     assert!(
         host.toolcall_get(&caller, &target, &turns[0])
             .unwrap()

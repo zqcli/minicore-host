@@ -100,6 +100,12 @@ impl HarnessRunner for ScriptedModel {
                     sink.report_context_usage(278_862, Some(512_000));
                 }
                 2 => {
+                    sink.report_context_usage(90_000, Some(512_000));
+                    sink.report_external_compaction();
+                    self.compact_entered.add_permits(1);
+                    self.compact_release.acquire().await.unwrap().forget();
+                }
+                3 => {
                     // Both reports arrive before the metadata task can complete.
                     sink.report_context_usage(1, Some(512_000));
                     sink.report_context_usage(0, Some(512_000));
@@ -776,8 +782,25 @@ async fn external_session_reference_save_failure_preserves_id_for_explicit_retry
 async fn external_occupancy_uses_only_reports_and_survives_reopen_until_model_change() {
     let fixture = fixture_for(AgentSource::Agy);
     let caller = fixture.connection.caller();
-    for (index, expected) in [None, Some(278_862), Some(0)].into_iter().enumerate() {
+    for (index, expected) in [None, Some(278_862), None, Some(0)].into_iter().enumerate() {
         send(&fixture);
+        if index == 2 {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                fixture.model.compact_entered.acquire(),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
+            let live = read(&fixture).await.data;
+            assert_eq!(live.active_turn.unwrap().context_used_tokens, None);
+            assert_eq!(
+                live.occupancy.unwrap().source,
+                ContextOccupancySource::Unknown
+            );
+            fixture.model.compact_release.add_permits(1);
+        }
         let settled = until(&fixture, |context| {
             context.data.active_turn.is_none()
                 && context
@@ -895,7 +918,7 @@ async fn external_occupancy_uses_only_reports_and_survives_reopen_until_model_ch
             _ => None,
         })
         .collect::<Vec<_>>();
-    assert_eq!(responses.len(), 3);
+    assert_eq!(responses.len(), 4);
     for response in responses {
         assert_eq!(response.usage_scope, UsageScope::TurnAggregate);
         assert_eq!(response.prompt_tokens, Some(1_820_000));

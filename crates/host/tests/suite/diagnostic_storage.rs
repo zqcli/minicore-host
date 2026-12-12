@@ -215,18 +215,21 @@ async fn real_cold_load_and_metadata_failures_keep_business_state_and_record_onl
         .iter()
         .filter(|row| row["event"] == "session.history_read_failed")
         .collect();
-    assert_eq!(read.len(), 3);
+    assert_eq!(read.len(), 4);
     for row in &read {
         assert_eq!(row["fault_code"], cold_fault.code());
         assert_eq!(row["level"], "ERROR");
         assert_eq!(row["session_id"], target.session_id.as_str());
         assert!(row.get("turn_id").is_none());
     }
+    let mut phases: Vec<_> = read
+        .iter()
+        .map(|row| row["attributes"]["phase"].as_str().unwrap())
+        .collect();
+    phases.sort_unstable();
     assert_eq!(
-        read.iter()
-            .filter(|row| row["attributes"]["phase"] == "cold_read")
-            .count(),
-        1
+        phases,
+        ["cold_read", "load", "prepare_load", "usage_recovery"]
     );
     assert_eq!(
         read.iter()

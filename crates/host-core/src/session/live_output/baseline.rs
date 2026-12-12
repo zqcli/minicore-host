@@ -2,6 +2,7 @@
 use super::*;
 use crate::observation::*;
 use minicore_host_runtime::model::{AssistantPart, ToolCall};
+use std::collections::HashMap;
 
 impl SessionController {
     pub(crate) fn observation_baseline(
@@ -54,17 +55,44 @@ impl SessionController {
             .completed
             .values()
             .map(|r| &r.info)
-            .chain(state.runner.active.iter().map(|a| &a.info));
+            .chain(state.runner.active.iter().map(|a| &a.info))
+            .filter(|i| {
+                turn.is_none_or(|id| id == &i.id)
+                    && visible.as_ref().is_none_or(|v| v.contains(&i.id))
+            });
+        // Only Turns whose live streams were evicted need a transcript projection.
+        // Borrow their entries in append order for this subscription, never the bodies.
+        let mut retained = HashMap::new();
+        if (states || outputs)
+            && let Some(records) = state.transcript.records.as_deref()
+        {
+            for info in turns.clone() {
+                if let Some(obs) = state.live_output.turns.get(&info.id)
+                    && obs.tools.is_empty()
+                    && obs.models.is_empty()
+                {
+                    retained.insert(&info.id, Vec::new());
+                }
+            }
+            if !retained.is_empty() {
+                for record in records {
+                    if let HistoryEntry::Runtime { turn_id, .. }
+                    | HistoryEntry::Partial { turn_id, .. } = &record.entry
+                        && let Some(rows) = retained.get_mut(turn_id)
+                    {
+                        rows.push(record);
+                    }
+                }
+            }
+        }
         let mut found = turn.is_none();
-        for info in turns.filter(|i| {
-            turn.is_none_or(|id| id == &i.id) && visible.as_ref().is_none_or(|v| v.contains(&i.id))
-        }) {
+        for info in turns {
             found = true;
             self.collect_turn_baseline(
                 &state,
                 info,
-                states,
-                outputs,
+                retained.get(&info.id).map(Vec::as_slice),
+                (states, outputs),
                 &mut initial,
                 &mut watermarks,
             );
@@ -82,8 +110,8 @@ impl SessionController {
         &self,
         state: &SessionState,
         info: &TurnInfo,
-        states: bool,
-        outputs: bool,
+        records: Option<&[&HistoryRecord]>,
+        (states, outputs): (bool, bool),
         initial: &mut Vec<StateEvent>,
         watermarks: &mut Vec<OutputPosition>,
     ) {
@@ -97,7 +125,49 @@ impl SessionController {
         let Some(obs) = state.live_output.turns.get(&info.id) else {
             return;
         };
-        if !obs.tools.is_empty() || !obs.models.is_empty() {
+        if let Some(records) = records {
+            if states {
+                let rev = obs
+                    .terminal_state
+                    .as_ref()
+                    .map_or(state.runner_revision, |s| s.runner_revision);
+                for (id, data) in turn_tool_states(records.iter().copied(), &info.id, rev, None) {
+                    initial.push(StateEvent::Toolcall {
+                        source: tool_id(source.clone(), id),
+                        data,
+                    });
+                }
+            }
+            if outputs {
+                for (id, ch) in &obs.finished_tool_outputs {
+                    push_watermarks(
+                        watermarks,
+                        OutputSource::Toolcall {
+                            source: tool_id(source.clone(), id.clone()),
+                        },
+                        ch,
+                    );
+                }
+                // Later complete/partial records replace earlier output at the same index.
+                let models: BTreeMap<_, _> =
+                    turn_model_parts(records.iter().copied(), &info.id).collect();
+                for (index, parts) in models {
+                    for channel in ["reasoning", "text"] {
+                        let end = model_channel_parts(parts, channel)
+                            .expect("model channel")
+                            .map(str::len)
+                            .sum::<usize>() as u64;
+                        watermarks.push(OutputPosition {
+                            source: OutputSource::Model {
+                                source: model_id(source.clone(), index),
+                            },
+                            channel: channel.into(),
+                            end,
+                        });
+                    }
+                }
+            }
+        } else {
             for (id, rec) in &obs.tools {
                 let t = tool_id(source.clone(), id.clone());
                 if states {
@@ -116,47 +186,6 @@ impl SessionController {
             }
             if outputs {
                 push_model_watermarks(watermarks, &source, obs.models.iter().map(|(&i, c)| (i, c)));
-            }
-        } else if let Some(records) = state.transcript.records.as_deref() {
-            if states {
-                let rev = obs
-                    .terminal_state
-                    .as_ref()
-                    .map_or(state.runner_revision, |s| s.runner_revision);
-                for (id, data) in turn_tool_states(records, &info.id, rev, None) {
-                    initial.push(StateEvent::Toolcall {
-                        source: tool_id(source.clone(), id),
-                        data,
-                    });
-                }
-            }
-            if outputs {
-                for (id, ch) in &obs.finished_tool_outputs {
-                    push_watermarks(
-                        watermarks,
-                        OutputSource::Toolcall {
-                            source: tool_id(source.clone(), id.clone()),
-                        },
-                        ch,
-                    );
-                }
-                // Later complete/partial records replace earlier output at the same index.
-                let models: BTreeMap<_, _> = turn_model_parts(records, &info.id).collect();
-                for (index, parts) in models {
-                    for channel in ["reasoning", "text"] {
-                        let end = model_channel_parts(parts, channel)
-                            .expect("model channel")
-                            .map(str::len)
-                            .sum::<usize>() as u64;
-                        watermarks.push(OutputPosition {
-                            source: OutputSource::Model {
-                                source: model_id(source.clone(), index),
-                            },
-                            channel: channel.into(),
-                            end,
-                        });
-                    }
-                }
             }
         }
     }
@@ -286,10 +315,10 @@ fn push_watermarks(
 }
 
 pub(in crate::session) fn turn_model_parts<'a>(
-    records: &'a [HistoryRecord],
+    records: impl IntoIterator<Item = &'a HistoryRecord, IntoIter: DoubleEndedIterator>,
     turn_id: &'a TurnId,
 ) -> impl DoubleEndedIterator<Item = (u64, &'a [AssistantPart])> {
-    records.iter().filter_map(move |r| match &r.entry {
+    records.into_iter().filter_map(move |r| match &r.entry {
         HistoryEntry::Runtime {
             turn_id: tid,
             response_index,
@@ -331,8 +360,8 @@ fn tool_state(call: &ToolCall, response_index: u32, revision: u64) -> ToolCallSt
     }
 }
 
-pub(in crate::session) fn turn_tool_states(
-    records: &[HistoryRecord],
+pub(in crate::session) fn turn_tool_states<'a>(
+    records: impl IntoIterator<Item = &'a HistoryRecord>,
     turn_id: &TurnId,
     revision: u64,
     only: Option<&ToolCallId>,

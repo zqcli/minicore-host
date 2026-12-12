@@ -4,7 +4,7 @@ use crate::support::input_context;
 use gated_host::{Fixture, ModelCall};
 use minicore_host_core::{HostConfig, PreparedHostConfiguration};
 use minicore_host_protocol::*;
-use minicore_host_runtime::model::ModelMessage;
+use minicore_host_runtime::model::{ModelEvent, ModelMessage};
 use serde_json::json;
 
 impl Fixture {
@@ -237,6 +237,137 @@ async fn retained_peer_send_keeps_the_exact_session_and_sender_without_new_deleg
     let notified = f.next(&root).await;
     notified.complete("A result received");
     f.finished(&notified.source).await;
+}
+
+#[tokio::test]
+async fn rejected_continuation_can_be_retried_and_closed_while_paused() {
+    let mut f = Fixture::new();
+    let caller = f.connection.caller();
+    let parent = f.agent().await;
+    let worker = f.agent().await;
+    f.send(&parent, "coordinate");
+    f.next(&parent).await.tool(
+        "launch",
+        json!({"action":"create","agent":worker.agent_id,"member":"worker","text":"review"}),
+    );
+    let (started, first) = f.delegated_calls(&parent).await;
+    let child = first.source.session.clone();
+    let agent = AgentRef {
+        host_id: first.source.host_id.clone(),
+        agent_id: worker.agent_id,
+    };
+    started.complete("waiting");
+    f.finished(&started.source).await;
+    first.complete("reviewed");
+    let notified = f.next(&parent).await;
+
+    f.host
+        .agent_stop(
+            &caller,
+            AgentStopRequest {
+                target: agent.clone(),
+                operation_id: OperationId::new().unwrap(),
+            },
+        )
+        .unwrap();
+    crate::support::retirement::until(|| {
+        (f.host.agent_info(&caller, &agent).unwrap().lifecycle == AgentLifecycle::Stopped)
+            .then_some(())
+    })
+    .await;
+    let follow_up = json!({"action":"send","target":"worker","text":"check again"});
+    notified.tool("rejected", follow_up.clone());
+    let rejected = f.next(&parent).await;
+    assert_eq!(
+        rejected.last_tool_result()["error"]["code"],
+        FaultKind::AgentLifecycleUnavailable.code()
+    );
+    f.host
+        .agent_start(
+            &caller,
+            AgentStartRequest {
+                target: agent,
+                operation_id: OperationId::new().unwrap(),
+            },
+        )
+        .unwrap();
+    let state = f.host.session_state(&caller, &child).unwrap().data;
+    assert!(state.delegation.is_none() && state.agent_next_step.is_empty());
+
+    f.host
+        .session_pause(
+            &caller,
+            SessionControlRequest {
+                target: child.clone(),
+                operation_id: OperationId::new().unwrap(),
+            },
+        )
+        .unwrap();
+    rejected.tool("retry", follow_up);
+    let accepted = f.next(&parent).await;
+    assert_eq!(
+        accepted.last_tool_result()["result"]["delivery"],
+        "accepted"
+    );
+    assert_eq!(
+        accepted.last_tool_result()["session_id"],
+        json!(child.session_id)
+    );
+    accepted.complete("waiting");
+    f.finished(&accepted.source).await;
+
+    // The close must return without holding the admission gate during parent notification.
+    let host = f.host.clone();
+    let close = std::thread::spawn(move || {
+        host.session_close(
+            &caller,
+            SessionCloseRequest {
+                target: child,
+                operation_id: OperationId::new().unwrap(),
+            },
+        )
+    });
+    let notice = f.next(&parent).await;
+    close.join().unwrap().unwrap();
+    assert!(
+        notice
+            .request
+            .messages()
+            .iter()
+            .any(|m| matches!(m, ModelMessage::User(s) if s.contains("status=\"not_executed\"")))
+    );
+    notice.complete("closed");
+    f.finished(&notice.source).await;
+}
+
+#[tokio::test]
+async fn failed_last_turn_does_not_notify_with_earlier_complete_or_partial_text() {
+    let mut f = Fixture::new();
+    let root = f.agent().await;
+    f.send(&root, "coordinate");
+    f.next(&root).await.tool(
+        "launch",
+        json!({"action":"create","member":"worker","text":"test"}),
+    );
+    let (started, first) = f.delegated_calls(&root).await;
+    let child = &first.source.session;
+    started.complete("waiting");
+    f.finished(&started.source).await;
+    f.send(child, "check integration");
+    f.send(child, "check full suite");
+    first.complete("old success");
+    let second = f.next(child).await;
+    second
+        .events
+        .send(ModelEvent::text_delta("old partial"))
+        .unwrap();
+    drop(second);
+    drop(f.next(child).await); // Last stream ends without any text or Finish.
+    let notice = f.next(&root).await;
+    assert!(notice.request.messages().iter().any(|m| matches!(m, ModelMessage::User(s)
+        if s.contains("outcome=\"failed\"") && !s.contains("old success") && !s.contains("old partial"))));
+    notice.complete("failure received");
+    f.finished(&notice.source).await;
 }
 
 #[tokio::test]

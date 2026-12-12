@@ -2,6 +2,7 @@
 use super::*;
 use crate::context::*;
 use crate::session::compactor::ProjectionAtSource;
+use crate::usage::{is_unmetered_tool_wave, is_zero_placeholder};
 
 impl SessionController {
     pub(crate) fn attach_agent_prompts(
@@ -208,7 +209,7 @@ fn context_history(
             let HistoryItem::Assistant(r) = item else {
                 return None;
             };
-            if !source.is_native() && is_zero_placeholder_usage(&r.usage) {
+            if !source.is_native() && (is_unmetered_tool_wave(r) || is_zero_placeholder(&r.usage)) {
                 return None;
             }
             Some(ContextResponseUsage {
@@ -226,21 +227,6 @@ fn context_history(
             })
         }),
     }
-}
-
-fn is_zero_placeholder_usage(u: &minicore_host_runtime::model::Usage) -> bool {
-    [
-        u.provider_total_tokens(),
-        u.provider_input_tokens(),
-        u.provider_output_tokens(),
-        u.input_tokens(),
-        u.output_tokens(),
-        u.reasoning_tokens(),
-        u.cache_read_tokens(),
-        u.cache_write_tokens(),
-    ]
-    .into_iter()
-    .all(|v| v == Some(0))
 }
 
 #[cfg(test)]

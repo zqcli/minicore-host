@@ -278,12 +278,18 @@ impl HarnessTurnSink for SessionHarnessSink {
 
     fn report_external_compaction(&self) {
         let mut state = self.session.lock();
-        if state
+        if let Some(active) = state
             .runner
             .active
-            .as_ref()
-            .is_some_and(|active| active.info.id == self.turn_id)
+            .as_mut()
+            .filter(|active| active.info.id == self.turn_id)
         {
+            // Only a subsequent usage_update can describe the new checkpoint.
+            active.info.context_used_tokens = None;
+            active.info.context_window_tokens = None;
+            if state.external.context.take().is_some() {
+                self.session.checkpoint_activity_locked(&mut state);
+            }
             self.session
                 .refresh_prompts_after_compaction_locked(&mut state);
             self.session.publish(&mut state);
