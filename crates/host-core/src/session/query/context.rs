@@ -8,18 +8,19 @@ impl SessionController {
     pub(crate) fn attach_agent_prompts(
         &self,
         prompts: SharedAgentPrompts,
-        sync_role: bool,
-        sync_instructions: bool,
+        inheritance: PromptInheritance,
     ) {
         *self.agent_prompts.lock().expect("agent prompts poisoned") = Some(prompts);
-        let mut s = self.lock();
-        s.compactor.sync_role = sync_role;
-        s.compactor.sync_instructions = sync_instructions;
+        self.lock().compactor.prompt_inheritance = inheritance;
     }
 
-    pub(crate) fn compaction_prompt_sync_flags(&self) -> (bool, bool) {
-        let s = self.lock();
-        (s.compactor.sync_role, s.compactor.sync_instructions)
+    pub(crate) fn fork_info(
+        &self,
+        caller: &CallerContext,
+    ) -> Result<(SessionInfo, PromptInheritance), Fault> {
+        self.read_state(caller, |s| {
+            Ok((s.info.clone(), s.compactor.prompt_inheritance))
+        })
     }
 
     pub(crate) fn set_source_revision(&self, revision: ConfigRevision) {
@@ -38,10 +39,10 @@ impl SessionController {
         {
             let (role, instructions) = shared.lock().expect("agent prompts poisoned").clone();
             let mut next = state.info.config.clone();
-            if state.compactor.sync_role {
+            if state.compactor.prompt_inheritance.role {
                 next.role = role;
             }
-            if state.compactor.sync_instructions {
+            if state.compactor.prompt_inheritance.instructions {
                 next.instructions = instructions;
             }
             if next != state.info.config {

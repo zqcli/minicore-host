@@ -4,7 +4,7 @@ use minicore_host_core::local_tools::*;
 use minicore_host_core::workspace::{EditOutcome, FileSnapshot, Workspace};
 use minicore_host_runtime::{
     ExecutionOptions, ToolCallId,
-    tools::{ToolBatchStop, ToolError, ToolInvocation, run_tool_batch},
+    tools::{ToolBatchStop, ToolError, ToolInvocation, ToolResultOutcome, run_tool_batch},
 };
 #[cfg(unix)]
 use nix::{
@@ -64,6 +64,7 @@ async fn runtime_nonzero_exit_preserves_complete_stdout_stderr_and_side_effects_
     let report = run_calls(&tools, calls, ExecutionOptions::default()).await;
     tools.finish().await;
     assert_eq!(report.stop, None);
+    assert_eq!(report.results[0].outcome, ToolResultOutcome::Failed);
     let output = outputs(&report);
     assert_eq!(output[0]["status"], "exited");
     assert_eq!(output[0]["exit_code"], 7);
@@ -75,6 +76,7 @@ async fn runtime_nonzero_exit_preserves_complete_stdout_stderr_and_side_effects_
     let commands = records.commands.lock().unwrap();
     assert_eq!(commands.len(), 1);
     assert_eq!(commands[0].0, "shell-42");
+    assert_eq!(commands[0].1.exit_code, Some(7));
     assert!(commands[0].1.process_waited);
     assert!(commands[0].1.cleanup_confirmed);
     gone(commands[0].1.pid);
@@ -83,6 +85,32 @@ async fn runtime_nonzero_exit_preserves_complete_stdout_stderr_and_side_effects_
         "真实 stdout".as_bytes()
     );
     assert_eq!(commands[0].1.stderr.output.as_bytes(), b"real stderr");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn signal_termination_preserves_output_and_allows_the_next_call() {
+    let (_root, tools, _) = fixture().await;
+    let command = "printf before; kill -KILL $$";
+    let calls = vec![
+        ("signal", "bash", json!({"command":command})),
+        ("next", "bash", json!({"command":"printf after"})),
+    ];
+    let report = run_calls(&tools, calls, ExecutionOptions::default()).await;
+    tools.finish().await;
+    assert_eq!(report.stop, None);
+    assert_eq!(report.results[0].outcome, ToolResultOutcome::Failed);
+    assert_eq!(report.results[1].outcome, ToolResultOutcome::Success);
+    let output = outputs(&report);
+    assert_eq!(output[0]["status"], "exited");
+    assert_eq!(output[0].get("exit_code"), Some(&json!(null)));
+    assert_eq!(
+        output[0]["signal"],
+        nix::sys::signal::Signal::SIGKILL as i32
+    );
+    assert_eq!(output[0]["stdout"]["output"]["data"], "before");
+    assert_eq!(output[1]["exit_code"], 0);
+    assert_eq!(output[1]["stdout"]["output"]["data"], "after");
 }
 
 #[tokio::test]

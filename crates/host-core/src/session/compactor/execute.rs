@@ -24,14 +24,15 @@ impl SessionController {
             (w.cancellation.clone(), w.source.clone())
         };
         if source.items.is_empty() {
-            self.complete_compaction(binding, CompactionOutcome::Unchanged, Ok(()));
+            self.complete_compaction(binding, CompactionOutcome::Unchanged, Ok(()))
+                .await;
             return;
         }
         let prepared = tokio::select! {
             _ = cancellation.cancelled() => Err(PromptError::Cancelled),
             r = tokio::time::timeout(DEFAULT_PROMPT_TIMEOUT, preparation) => match r {
                 Ok(Ok(res)) => Ok(res),
-                Ok(Err(f)) => { self.fail_compaction(binding, f); return; }
+                Ok(Err(f)) => { self.fail_compaction(binding, f).await; return; }
                 Err(_) => Err(PromptError::Cancelled),
             },
         };
@@ -39,11 +40,13 @@ impl SessionController {
             self.fail_compaction(
                 binding,
                 failure("compaction preparation cancelled or timed out"),
-            );
+            )
+            .await;
             return;
         };
         let Ok(loop_id) = LoopId::new() else {
-            self.fail_compaction(binding, failure("failed to allocate compaction loop id"));
+            self.fail_compaction(binding, failure("failed to allocate compaction loop id"))
+                .await;
             return;
         };
         let dl = tokio::time::Instant::now() + DEFAULT_PROMPT_TIMEOUT;
@@ -73,8 +76,11 @@ impl SessionController {
                 self.generate_and_commit(binding, plan, resources.model, ctx, &prompts)
                     .await;
             }
-            Ok(_) => self.complete_compaction(binding, CompactionOutcome::Unchanged, Ok(())),
-            Err(fault) => self.fail_compaction(binding, fault),
+            Ok(_) => {
+                self.complete_compaction(binding, CompactionOutcome::Unchanged, Ok(()))
+                    .await
+            }
+            Err(fault) => self.fail_compaction(binding, fault).await,
         }
     }
 

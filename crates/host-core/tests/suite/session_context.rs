@@ -556,6 +556,7 @@ fn seed(path: &Path, pairs: usize, automatic: bool) -> (SessionRef, PathBuf) {
                 mode: StorageMode::Persistent,
                 agent_config_revision: 3,
                 config_revision: 7,
+                prompt_inheritance: Default::default(),
                 effective_config: SessionConfig::from_agent(
                     &config(automatic),
                     &SessionOverrides::default(),

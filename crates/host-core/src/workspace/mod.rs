@@ -10,7 +10,7 @@ mod error;
 
 pub(crate) use binding::{
     SnapshotReadError, capture_file_snapshot, has_git_metadata_component, is_git_metadata_name,
-    is_valid_windows_component, normalize as normalize_relative_path, read_agents_md_sync,
+    is_valid_windows_component, normalize as normalize_relative_path,
 };
 pub use binding::{Workspace, WorkspaceMutation};
 pub use context::QueryContext;

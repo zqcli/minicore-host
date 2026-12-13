@@ -19,8 +19,7 @@ struct PreparedSession {
     mode: StorageMode,
     config: SessionConfig,
     agent_revision: ConfigRevision,
-    sync_role: bool,
-    sync_inst: bool,
+    prompt_inheritance: PromptInheritance,
     fork: Option<SessionForkSeed>,
 }
 
@@ -167,17 +166,15 @@ impl AgentOwner {
             .session_mode(opts.mode)
             .map_err(|e| err(FaultKind::AgentConfigInvalid, e.to_string()))?;
         let ov = opts.overrides.unwrap_or_default();
-        let (config, sync_role, sync_inst) = match &fork {
-            Some(f) => (
-                f.config.clone(),
-                f.sync_role_on_compaction,
-                f.sync_instructions_on_compaction,
-            ),
+        let (config, prompt_inheritance) = match &fork {
+            Some(f) => (f.config.clone(), f.prompt_inheritance),
             None => (
                 SessionConfig::from_agent(&s.info.config, &ov)
                     .map_err(|e| err(FaultKind::SessionConfigInvalid, e.to_string()))?,
-                ov.0.role.is_none(),
-                ov.0.instructions.is_none(),
+                PromptInheritance {
+                    role: ov.0.role.is_none(),
+                    instructions: ov.0.instructions.is_none(),
+                },
             ),
         };
         let prep = PreparedSession {
@@ -188,8 +185,7 @@ impl AgentOwner {
             agent_revision: fork
                 .as_ref()
                 .map_or(s.info.config_revision, |x| x.agent_revision),
-            sync_role,
-            sync_inst,
+            prompt_inheritance,
             fork,
         };
         let steps = SessionCreateSteps {
@@ -336,17 +332,20 @@ impl AgentOwner {
             "resources"
         };
         let session = self
-            .persist_new_session(&prep.id, mode, prep.agent_revision, prep.config, prep.fork)
+            .persist_new_session(
+                &prep.id,
+                mode,
+                prep.agent_revision,
+                prep.config,
+                prep.prompt_inheritance,
+                prep.fork,
+            )
             .await
             .map_err(|f| (save_phase, f))?
             .hold_root(self.root_lease())
             .notify_parent_on_change(Arc::clone(&self.changed));
         session.set_source_revision(prep.agent_revision);
-        session.attach_agent_prompts(
-            Arc::clone(&self.agent_prompts),
-            prep.sync_role,
-            prep.sync_inst,
-        );
+        session.attach_agent_prompts(Arc::clone(&self.agent_prompts), prep.prompt_inheritance);
         if let Some(sink) = self.usage_sink() {
             session.attach_usage_sink(sink);
         }

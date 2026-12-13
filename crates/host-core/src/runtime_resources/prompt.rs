@@ -13,13 +13,7 @@ use minicore_host_runtime::{
     prompt::{PromptFuture, PromptProvider, PromptRequest},
 };
 use serde_json::{Value, json};
-use std::{
-    path::PathBuf,
-    sync::{Arc, OnceLock},
-};
-
-/// Maximum bytes read from a workspace root `AGENTS.md` for top-level Sessions.
-pub(super) const MAX_WORKSPACE_AGENTS_MD_BYTES: usize = 32 * 1024;
+use std::sync::{Arc, OnceLock};
 
 fn wrap_tag(tag: &str, body: &str) -> String {
     format!("<{tag}>\n{}\n</{tag}>", body.trim())
@@ -39,7 +33,7 @@ fn wrap_session_context(payload: serde_json::Map<String, Value>) -> String {
 /// Static Turn-frozen context for Sessions that have the built-in `agent` tool.
 /// Computed on the Turn's first active `PromptProvider::prepare` call and cached
 /// in `OnceLock` (and optionally pinned across Turns/reloads in
-/// `SessionPrefixCache`) so `[System 0..5]` stays byte-for-byte immutable across
+/// `SessionPrefixCache`) so the prefix stays byte-for-byte immutable across
 /// steps and reloads until compaction.
 pub(super) struct AgentPromptContext {
     pub(super) source: TurnSource,
@@ -112,7 +106,7 @@ impl AgentPromptContext {
 
 /// Fixed instruction/workspace messages are assembled once at Turn binding.
 /// Delegation context retains its existing lazy, Turn-frozen snapshot; history
-/// is projected afresh for each Step. New bindings after reload rebuild both.
+/// is projected afresh for each Step. Reload preserves pinned Session prefixes.
 pub(super) struct BoundPrompt {
     prefix: Vec<ModelMessage>,
     // The workspace cache is weak. Keep the shared mutation binding alive for this Turn.
@@ -168,13 +162,6 @@ impl BoundPrompt {
         &self.prefix
     }
 
-    pub(super) fn with_workspace_agents_md(mut self, content: Option<String>) -> Self {
-        if let Some(content) = content {
-            self.prefix.push(ModelMessage::System(Arc::from(content)));
-        }
-        self
-    }
-
     pub(super) fn with_agent_context(mut self, context: AgentPromptContext) -> Self {
         self.agent_context = Some(context);
         self
@@ -198,26 +185,6 @@ impl BoundPrompt {
         });
         self
     }
-}
-
-/// Safely loads `<workspace_root>/AGENTS.md` for top-level (non-delegated) Sessions.
-pub(super) async fn load_workspace_agents_md(root: PathBuf) -> Option<String> {
-    tokio::task::spawn_blocking(move || {
-        let (trimmed, truncated) =
-            crate::workspace::read_agents_md_sync(&root, MAX_WORKSPACE_AGENTS_MD_BYTES)?;
-        Some(if truncated {
-            format!(
-                "<workspace_instructions source=\"AGENTS.md\">\n{trimmed}\n\n[... AGENTS.md truncated at 32 KiB ...]\n</workspace_instructions>"
-            )
-        } else {
-            format!(
-                "<workspace_instructions source=\"AGENTS.md\">\n{trimmed}\n</workspace_instructions>"
-            )
-        })
-    })
-    .await
-    .ok()
-    .flatten()
 }
 
 fn agent_selector(info: &AgentInfo) -> String {

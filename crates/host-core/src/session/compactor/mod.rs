@@ -19,8 +19,7 @@ pub(in crate::session) struct CompactorState {
     pub(in crate::session) last: Option<CompactionActivity>,
     pub(in crate::session) finished_manual:
         BTreeMap<(OperationId, usize), FinishedManualCompaction>,
-    pub(in crate::session) sync_role: bool,
-    pub(in crate::session) sync_instructions: bool,
+    pub(in crate::session) prompt_inheritance: PromptInheritance,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -454,7 +453,9 @@ impl SessionController {
                         .await
                         .is_err()
                     {
-                        owner.fail_compaction(&binding, failure("compaction worker panicked"));
+                        owner
+                            .fail_compaction(&binding, failure("compaction worker panicked"))
+                            .await;
                     }
                     owner.handoff_delegation_owned();
                     if wake_after {

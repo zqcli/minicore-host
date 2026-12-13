@@ -277,13 +277,12 @@ async fn completes_before_model(
     );
     server.request().await;
     let request = server.request().await;
-    assert!(
-        request["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|message| message["role"] == "tool")
-    );
+    let replay = request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "tool" && message["tool_call_id"] == "normal-call")
+        .unwrap();
     let (source, finished) = loop {
         match next(&mut events).await {
             ObservationEvent::Activity(ActivityEvent::ToolFinished { source, data }) => {
@@ -296,6 +295,7 @@ async fn completes_before_model(
         }
     };
     assert_eq!(finished.result.outcome, outcome);
+    assert_eq!(replay["content"], finished.result.output.content().as_str());
     assert_eq!(
         finished
             .output_positions
@@ -316,14 +316,16 @@ async fn completes_before_model(
         .toolcall_get(&caller, &target, &call(&source.turn.turn_id, "normal-call"))
         .unwrap();
     assert_eq!(tool.data.state.state, ToolCallState::Finished);
-    assert_eq!(tool.data.result.unwrap().output, finished.result.output);
+    assert_eq!(tool.data.state.outcome, Some(outcome));
+    let result = tool.data.result.unwrap();
+    assert_eq!(result.outcome, outcome);
+    assert_eq!(result.output, finished.result.output);
     let history = crate::support::all_history(&host, &caller, &target)
         .await
         .unwrap();
-    assert_eq!(
-        native_result(&history, "normal-call").output,
-        finished.result.output
-    );
+    let saved = native_result(&history, "normal-call");
+    assert_eq!(saved.outcome, outcome);
+    assert_eq!(saved.output, finished.result.output);
     gate.add_permits(1);
     assert_eq!(
         settled(&host, &caller, &target, 1).await[0].outcome,
@@ -337,6 +339,17 @@ async fn normal_local_completion_is_public_before_the_next_model_finishes() {
         "bash",
         json!({"command":"printf finished"}),
         ToolResultOutcome::Success,
+        Some(8),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn nonzero_exit_is_public_as_failed_before_the_turn_completes() {
+    completes_before_model(
+        "bash",
+        json!({"command":"printf finished; exit 7"}),
+        ToolResultOutcome::Failed,
         Some(8),
     )
     .await;

@@ -1,7 +1,7 @@
 # Engineering Rules
 
 > - **Purpose**: Single authoritative source of engineering, architecture, protocol, error-handling, verification, and Git rules for `minicore-host`.
-> - **Baseline**: `0.17.0` · **Updated**: `2026-12-11`
+> - **Baseline**: `0.17.3` · **Updated**: `2026-12-13`
 > - **Update when**: Any engineering principle, protocol boundary rule, error-design rule, verification gate, or cross-repo collaboration discipline changes. Keep normative backend semantics in [SPEC.md](../SPEC.md) and build/CI/release procedures in [docs/development.md](development.md).
 
 Read this document before non-trivial implementation work. [AGENTS.md](../AGENTS.md) stays a concise navigation map with top-level red lines; this document consolidates the rules that previously lived across multiple files.
@@ -66,10 +66,9 @@ audit, including checks whose real consumers justify keeping them.
 4. **Zero credential leakage.**
    Never place real credentials or secrets in source code, logs, RPC responses, diagnostics, fixtures, tests, or examples (use `"$ENV_VAR"` in examples).
 5. **Prompt layering by purpose: static configuration prefix vs append-only runtime tail.**
-   Classify prompt context strictly by purpose rather than fear of future edits:
-   - **Configuration information belongs in the static prompt prefix** (`host`, `role`, `agent`, `available_agents`, `available_models`, `workspace`, `AGENTS.md`, and fixed session identity). Do not move configuration out of the prefix merely because it can be edited later.
-   - **MiniCore configuration update model**: configuration edits generally do not take effect inside already-running sessions; brand-new sessions pick up changes immediately on explicit `host.reload` or process restart. Existing sessions keep their bound static prompt prefix pinned in memory across `host.reload` so Prefix KV Cache stays intact, and refresh to the latest Host/Agent/workspace/catalog prefix on their next compaction boundary (automatic compaction or manual `/compact`), unless an explicit `session.update` overrides a session field directly.
-   - **High-frequency, configuration-independent runtime state belongs in the append-only tail** (such as live delegated team member states and runtime collaboration/lifecycle events). Keep such runtime state out of the static prefix, append new updates only at the end of the current request/history, and never mutate previously emitted history entries so earlier prompt prefixes stay byte-for-byte cacheable.
+   - Keep Host instructions, independently optional Role and Agent instructions, the working directory, and applicable Session identity and catalogs in the native prefix. Never auto-read root `AGENTS.md`; Agents read rules for the actual project and task. AGY passes the directory separately via ACP.
+   - After an applied `host.reload` or restart, new Sessions use current prompts. Preserve bound prefixes across reload; refresh Host instructions, inherited instructions and catalogs only after successful manual or automatic compaction. Preserve explicit Session overrides for Role and `instructions` independently across restart and compaction.
+   - Append live team state and lifecycle events without rewriting history. Keep `agent` actions and arguments in [team/schema.rs](../crates/host-core/src/team/schema.rs).
 
 ## 3. Verification, Git, and documentation discipline
 

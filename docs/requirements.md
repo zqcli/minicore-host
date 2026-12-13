@@ -1,7 +1,7 @@
 # Backend Requirements & Bug Tracker
 
 > - **Purpose**: Active feature roadmap and verified backend bugs owned by `minicore-host` (keep items version-free).
-> - **Baseline**: `0.17.0` · **Updated**: `2026-12-11`
+> - **Baseline**: `0.17.3` · **Updated**: `2026-12-13`
 > - **Update when**: Adding a new Host requirement or verified bug, moving status (`[ ]` / `[-]` / `[x]`), or closing completed work.
 > - **Cross-repo**: Terminal frontend → `../minicore-tui/docs/requirements.md` · Web frontend → `../minicore-web/AGENTS.md`
 > - **Status legend**: `[ ]` Planned · `[-]` In progress · `[x]` Completed
@@ -77,10 +77,8 @@
   - **Problem**: Each `session.list` page clones every child handle and projects Sessions before the cursor.
   - **Plan**: Start in the existing ordered map after the exclusive cursor and query bounded candidates outside the Agent lock. Preserve filtering, lookahead, and deleted-cursor semantics; measure the same workload with a large catalog before and after.
 
-- [ ] **`H14` [P2] Report unreadable workspace instructions**
-  - **Location**: `crates/host-core/src/runtime_resources/{prompt,resolver}.rs`
-  - **Problem**: When a top-level Session's workspace `AGENTS.md` exists but cannot be read, the Turn continues as if instructions were absent.
-  - **Plan**: Distinguish missing or empty instructions from read or validation failure using the existing Fault mechanism. Keep containment, the 32 KiB limit, and the current behavior for delegated Sessions.
+- [x] **`H14` [P2] Report unreadable workspace instructions**
+  - **Resolution**: Removed automatic workspace `AGENTS.md` loading. Agents check the rules for each target project through ordinary file tools, which report read failures directly.
 
 ---
 

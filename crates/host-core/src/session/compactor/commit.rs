@@ -161,7 +161,7 @@ impl SessionController {
     ) {
         let fault = fault.ensure_diagnostic_id();
         if !usage.iter().any(|s| s.usage.is_some()) {
-            self.fail_compaction(binding, fault);
+            self.fail_compaction(binding, fault).await;
             return;
         }
         let _guard = self.append_lock.lock().await;
@@ -185,7 +185,7 @@ impl SessionController {
         };
         let Some(record) = record else {
             drop(_guard);
-            self.fail_compaction(binding, stale());
+            self.fail_compaction(binding, stale()).await;
             return;
         };
         let f = fault.clone();
@@ -232,6 +232,9 @@ impl SessionController {
         }
         let saved_ok = save_res.is_ok();
         let diags = {
+            // Prompt refresh changes Session config. Serialize publication with
+            // pending metadata writes, without holding the lock during append.
+            let _io = self.metadata_lock.lock().await;
             let mut state = self.lock();
             match save_res {
                 Ok(()) => {
@@ -274,7 +277,11 @@ impl SessionController {
         saved_ok
     }
 
-    pub(super) fn fail_compaction(self: &Arc<Self>, binding: &CompactionBinding, fault: Fault) {
+    pub(super) async fn fail_compaction(
+        self: &Arc<Self>,
+        binding: &CompactionBinding,
+        fault: Fault,
+    ) {
         let fault = fault.ensure_diagnostic_id();
         self.complete_compaction(
             binding,
@@ -282,17 +289,20 @@ impl SessionController {
                 fault: fault.clone(),
             },
             Err(fault),
-        );
+        )
+        .await;
     }
 
-    pub(super) fn complete_compaction(
+    pub(super) async fn complete_compaction(
         self: &Arc<Self>,
         binding: &CompactionBinding,
         result: CompactionOutcome,
         completion: Result<(), Fault>,
     ) {
-        let records =
-            self.complete_compaction_locked(&mut self.lock(), binding, result, completion);
+        let records = {
+            let _io = self.metadata_lock.lock().await;
+            self.complete_compaction_locked(&mut self.lock(), binding, result, completion)
+        };
         diagnostic::emit(records);
     }
 

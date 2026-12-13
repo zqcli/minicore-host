@@ -107,7 +107,7 @@ async fn actual_tool_completion_and_process_exit_keep_original_ids_and_exclude_p
         assert_eq!(process[0]["attributes"][attribute], command[attribute]);
     }
     assert!(process[0]["attributes"].get("signal").is_none());
-    for (call, outcome) in [("original-shell", "success"), ("original-read", "failed")] {
+    for call in ["original-shell", "original-read"] {
         let finished: Vec<_> = rows
             .iter()
             .filter(|row| row["event"] == "tool.finished" && row["tool_call_id"] == call)
@@ -115,7 +115,7 @@ async fn actual_tool_completion_and_process_exit_keep_original_ids_and_exclude_p
         assert_eq!(finished.len(), 1);
         assert_eq!(finished[0]["turn_id"], turn.as_str());
         assert_eq!(finished[0]["agent_id"], target.agent_id.as_str());
-        assert_eq!(finished[0]["attributes"]["outcome"], outcome);
+        assert_eq!(finished[0]["attributes"]["outcome"], "failed");
         assert_eq!(finished[0]["level"], "DEBUG");
     }
     assert!(rows.iter().all(|row| row["level"] != "ERROR"));

@@ -3,11 +3,17 @@ use super::*;
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn not_started_errors_retry_with_exact_attempts_and_delays() {
     let policy = RetryPolicySnapshot::new(3, Duration::from_secs(2));
+    let upstream = crate::model::ModelUpstreamDetails {
+        retry_after: Some(Duration::from_secs(5)),
+        ..Default::default()
+    };
     let model = ScriptModel::new(
         descriptor(),
         vec![
             Behavior::StartError(retryable_error(None)),
-            Behavior::StartError(retryable_error(Some(Duration::from_secs(5)))),
+            Behavior::StartError(
+                retryable_error(Some(Duration::from_secs(3))).with_upstream(upstream),
+            ),
             Behavior::Events(text_success("done")),
         ],
     );
@@ -354,36 +360,44 @@ async fn one_driver_allows_true_concurrent_model_calls() {
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn explicit_temporary_http_failures_without_output_can_retry() {
+async fn upstream_status_and_retry_after_cannot_authorize_replay() {
     let diag = DiagnosticSummary::static_text("temporary upstream rejection", false);
-    for status in [408, 500, 502, 503, 504, 529] {
+    let source = crate::model::ModelUpstreamDetails {
+        http_status: Some(503),
+        retry_after: Some(Duration::from_secs(2)),
+        ..Default::default()
+    };
+    for error in [
+        ModelError::unknown(ModelErrorKind::UpstreamUnclassified, diag.clone()),
+        ModelError::permanent(
+            ModelErrorKind::ProviderUnavailable,
+            DeliveryState::NotStarted,
+            diag.clone(),
+        ),
+        ModelError::not_started(ModelErrorKind::InvalidRequest, None, diag.clone()),
+        ModelError::not_started(ModelErrorKind::StreamInterrupted, None, diag.clone()),
+        ModelError::not_started(ModelErrorKind::RequestOutcomeUnknown, None, diag.clone()),
+        ModelError::not_started(ModelErrorKind::IncompleteResponse, None, diag),
+    ] {
+        let error = error.with_upstream(source.clone());
         let model = ScriptModel::new(
             descriptor(),
             vec![
-                Behavior::StartError(
-                    ModelError::unknown(ModelErrorKind::UpstreamUnclassified, diag.clone())
-                        .with_upstream(crate::model::ModelUpstreamDetails {
-                            http_status: Some(status),
-                            retry_after: Some(Duration::from_secs(2)),
-                            ..Default::default()
-                        }),
-                ),
+                Behavior::StartError(error.clone()),
                 Behavior::Events(text_success("retried")),
             ],
         );
         let driver = model.driver(&with_retry(RetryPolicySnapshot::new(2, Duration::ZERO)));
         let (progress, _receiver) = progress_channel();
-        let started = tokio::time::Instant::now();
-        let response = driver
+        let actual = driver
             .run(
                 request(),
                 context(CancellationToken::new(), Duration::from_secs(30)),
                 &progress,
             )
             .await
-            .unwrap();
-        assert!(started.elapsed() >= Duration::from_secs(2));
-        assert_text(&response, "retried");
-        assert_eq!(model.starts(), 2);
+            .unwrap_err();
+        assert_eq!(actual, error);
+        assert_eq!(model.starts(), 1);
     }
 }

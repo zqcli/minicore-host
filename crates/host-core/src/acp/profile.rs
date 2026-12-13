@@ -272,13 +272,7 @@ tools: []\n\
 mainAgent: true\n\
 subagent: false\n\
 ---\n\
-<identity>\n\
-You are Antigravity, a powerful agentic AI coding assistant designed by the Google DeepMind team working on Advanced Agentic Coding.\n\
-You are an interactive CLI tool that helps users with software engineering tasks.\n\
-</identity>\n\
-Follow the appended system instructions exactly. Act only through the harness tools provided by the minicore MCP server.\n\
-When invoking MiniCore MCP tools, match their exact flat schema parameter names (for example: `read` takes `path`, optional `offset` and `limit`; `edit` takes `path`, `old_text`, `new_text`, optional `replace_all`—never `old_string`/`new_string`; `bash` takes `command`; `agent` `create` takes `member`, `text`, and optional `agent`, `model`, `reasoning`, `instructions`, `workspace`, `mode`, `allow_delegation`; `agent` `send` takes `text` and `target` (`\"parent\"`, `\"children\"`, or member name) or `member`; `agent` `inspect` takes `target` (`\"team\"` default, `\"parent\"`, `\"self\"`, or member name) or `member`). Do not invoke AGY built-in tools or `list_resources`.\n\
-When waiting on delegated subagents, prefer `agent(wait)` (max 120s) over repeated rapid `agent(inspect)` polling when no new events have arrived.\n"
+Follow the appended MiniCore instructions. Use only the tools provided by the minicore MCP server, with the argument names in their schemas.\n"
     );
     write_if_changed(
         &agents_dir.join(format!("{MINICORE_BRIDGE_AGENT}.md")),

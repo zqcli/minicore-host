@@ -48,46 +48,26 @@ impl RetryPolicySnapshot {
         failure: &ModelDriverFailure,
         deadline: TokioInstant,
     ) -> Option<Duration> {
+        let error = failure.error();
+        let RetryHint::Retryable { retry_after } = *error.retry_hint() else {
+            return None;
+        };
         if attempt + 1 >= self.max_attempts
-            || matches!(
-                failure.error.kind(),
-                ModelErrorKind::Cancelled | ModelErrorKind::Panicked
-            )
             || failure.deadline_source.is_some()
             || failure.partial.is_some()
-            || failure.error.delivery() == DeliveryState::Started
+            || error.delivery() != DeliveryState::NotStarted
+            || !matches!(
+                error.kind(),
+                ModelErrorKind::RateLimited
+                    | ModelErrorKind::Unavailable
+                    | ModelErrorKind::ProviderUnavailable
+                    | ModelErrorKind::Timeout
+                    | ModelErrorKind::TransportUnavailable
+            )
         {
             return None;
         }
-        let retry_after = match failure.error.retry_hint() {
-            RetryHint::Retryable { retry_after }
-                if matches!(
-                    failure.error.kind(),
-                    ModelErrorKind::RateLimited
-                        | ModelErrorKind::ProviderUnavailable
-                        | ModelErrorKind::Timeout
-                        | ModelErrorKind::TransportUnavailable
-                ) =>
-            {
-                *retry_after
-            }
-            RetryHint::Never
-                if matches!(
-                    failure.error.kind(),
-                    ModelErrorKind::Timeout
-                        | ModelErrorKind::ProviderUnavailable
-                        | ModelErrorKind::UpstreamUnclassified
-                ) && failure.error.upstream().is_some_and(|details| {
-                    matches!(details.http_status, Some(408 | 500 | 502 | 503 | 504 | 529))
-                }) =>
-            {
-                failure
-                    .error
-                    .upstream()
-                    .and_then(|source| source.retry_after)
-            }
-            _ => return None,
-        };
+        let retry_after = retry_after.max(error.upstream().and_then(|source| source.retry_after));
         let delay = self.delay_for_retry(attempt, retry_after)?;
         if retry_fits(deadline, delay) {
             Some(delay)

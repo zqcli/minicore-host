@@ -1,7 +1,7 @@
 # Host Configuration & Tool Approval Guide
 
 > - **Purpose**: Operator and user reference for the Host JSON configuration directory, `default_model` fallback, instruction layers, explicit reload, and built-in tool approval.
-> - **Baseline**: `0.17.2` · **Updated**: `2026-12-12`
+> - **Baseline**: `0.17.3` · **Updated**: `2026-12-13`
 > - **Update when**: Changing `host.json`/`agents/*.json`/`roles/*.json` schemas, CLI startup flags, fallback rules, or tool approval policies. Keep protocol semantics in `SPEC.md`.
 
 ## Table of Contents
@@ -342,46 +342,49 @@ UTF-8 `.md` paths relative to `<config-dir>`:
 - Pointing `subagent` at an empty `.md` file explicitly disables subagent
   protocol injection; `compaction` and `compaction_continuation` must be
   nonblank.
-- Role (`roles/*.json`) and Agent (`agents/*.json`) files accept either inline
-  `instructions` or `instructions_file` (never both; JSON `null` is invalid).
+- Role (`roles/*.json`) and Agent (`agents/*.json`) instructions are independently
+  optional. Use `instructions` or `instructions_file`, never both. Omission
+  defaults to `""`; an explicit `""` clears the text. JSON `null` is invalid.
   All prompt file paths across `host.json`, `roles/*.json`, and `agents/*.json`
   resolve relative to `<config-dir>` (e.g. `"prompts/roles/coding.md"`) and
   must stay inside `<config-dir>` after canonicalization.
 - Initial scaffolding (`create_config_directory`) writes starter Markdown files
   under `<config-dir>/prompts/` (`host.md`, `subagent.md`, `compaction.md`,
   `compaction-continuation.md`, and `roles/coding.md`) and references them from
-  `host.json` and `roles/coding.json`. Editing any `.md` file and running
-  `/reload` hot-reloads the new text for subsequent Turns and compactions
-  without restarting Host.
+  `host.json` and `roles/coding.json`. Run `/reload` after editing referenced files.
 
-Prompt assembly builds System messages in order:
-1. **Host** (`prompts.host`, omitted when empty).
-2. **Role + Agent** (`Role.instructions` and `Agent.instructions` concatenated
-   with `\n\n` into a single System message; when `agent(action: "create")`
-   supplies `instructions`, it appends after the target Agent's instructions
-   rather than overwriting them).
-3. **Workspace** (`Workspace directory: <path>`, plus bounded workspace root
-   `AGENTS.md` up to `32 KiB` with canonical containment check on **top-level
-   non-delegated Sessions only**; delegated subagents omit `AGENTS.md`).
-4. **Turn-static session & collaboration context** (only when the built-in
-   `agent` tool is selected; omitted for compaction):
-   - Top-level Sessions receive `available_models` and `available_agents`
-     (`agent` selector = file `key` or dynamic `agent_id`, plus `role`,
-     `description`, `default_model`, `tools`, `self`).
-   - Delegated subagents receive Turn-frozen `delegation` identity (`self`,
-     `parent`, `allow_delegation`) plus
-     `prompts.subagent` (omitted if configured to an empty `.md` file);
-     sub-leaders (`allow_delegation: true`) also receive `available_models` and
-     `available_agents`.
+Ordinary native requests assemble the System prefix in this order:
 
-Session creation copies Role and Agent instructions once; active Turns freeze
-the instruction snapshot (including `[System 4]` collaboration metadata and
-compaction prompts) while `agent(action: "inspect", target: "team")` queries
-live team state on demand. Delegated `create` calls assign a scope-unique
-`member` handle (isolated per root Session and reusable after settlement),
-which is used directly across `send` (`parent` / `children` / `<member>`),
-`inspect` (`team` / `parent` / `self` / `<member>`), `wait(members?, timeout_ms?)`,
-and `control(command: "cancel" | "close", ...)`.
+1. **Host** (`prompts.host`, if nonblank).
+2. **Role and Agent**. Nonblank instructions have separate tags and share one
+   System message, joined by `\n\n`. Delegated `create` instructions append to
+   the target Agent's instructions.
+3. **Workspace**. `<workspace_context>` contains only `Workspace directory: <path>`.
+   Host never automatically reads the workspace root `AGENTS.md`. Top-level and
+   delegated Agents read the rules applicable to the actual project and task.
+4. **Collaboration** (with the built-in `agent` tool, omitted from summaries).
+   `<session_context>` includes Host, Agent and Session IDs. Top-level Sessions
+   and delegates with `allow_delegation: true` also receive `available_models`
+   and `available_agents`. Delegates get `delegation` and any nonblank
+   `prompts.subagent` protocol.
+
+Use `agent(action: "inspect", target: "team")` for live members, capacity and
+catalogs. [team/schema.rs](../crates/host-core/src/team/schema.rs) defines the
+`agent` actions and arguments.
+
+AGY passes the working directory separately through ACP. When supported,
+`systemPrompt.append` adds nonblank Host, Role and Agent instructions and
+applicable collaboration context, without native `<workspace_context>`.
+Otherwise only the MCP `agent` tool description supplies Session context.
+
+New Sessions use the latest prompts after an applied `host.reload` or restart.
+Existing Sessions keep their bound prefix across reload until successful manual
+or automatic compaction refreshes Host instructions, inherited Role and Agent
+instructions, and collaboration catalogs. Explicit Session overrides for Role
+and `instructions` survive independently, even after restart and compaction.
+Manual compaction also refreshes the prefix when no summary is needed (`Unchanged`).
+Older records without inheritance information retain both saved fields. Older
+builds that reject unknown fields cannot read records saved with `prompt_inheritance`.
 
 ## Explicit reload
 

@@ -67,6 +67,7 @@ fn seed(path: &Path) -> (HostId, AgentId, Vec<SessionId>) {
                     mode: StorageMode::Persistent,
                     agent_config_revision: 7,
                     config_revision: 4,
+                    prompt_inheritance: Default::default(),
                     effective_config: SessionConfig::from_agent(
                         &config(),
                         &SessionOverrides::default(),

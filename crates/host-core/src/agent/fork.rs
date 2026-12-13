@@ -6,8 +6,7 @@ use crate::storage::{HistoryRecord, SessionData, SessionRecord};
 pub(super) struct SessionForkSeed {
     pub(super) config: SessionConfig,
     pub(super) agent_revision: ConfigRevision,
-    pub(super) sync_role_on_compaction: bool,
-    pub(super) sync_instructions_on_compaction: bool,
+    pub(super) prompt_inheritance: PromptInheritance,
     pub(super) tree_parent: Option<SessionRef>,
     pub(super) origin: SessionForkOrigin,
     pub(super) records: Vec<HistoryRecord>,
@@ -23,7 +22,7 @@ impl AgentOwner {
         let session = self
             .access
             .accept_business(caller, || self.session(source))?;
-        let info = session.info(caller)?;
+        let (info, prompt_inheritance) = session.fork_info(caller)?;
         let records = session.export_for_fork(caller, req.turn_id.clone()).await?;
         let (op, placement, turn_id, len) = (
             req.operation_id.clone(),
@@ -35,12 +34,10 @@ impl AgentOwner {
             agent_id: self.id.clone(),
             session_id: source.clone(),
         };
-        let (sync_role, sync_inst) = session.compaction_prompt_sync_flags();
         let fork = SessionForkSeed {
             config: info.config,
             agent_revision: info.agent_config_revision,
-            sync_role_on_compaction: sync_role,
-            sync_instructions_on_compaction: sync_inst,
+            prompt_inheritance,
             tree_parent: match placement {
                 SessionForkPlacement::Child => Some(src_ref.clone()),
                 SessionForkPlacement::Sibling => info.tree_parent,
@@ -87,6 +84,7 @@ impl AgentOwner {
         mode: StorageMode,
         agent_revision: ConfigRevision,
         config: SessionConfig,
+        prompt_inheritance: PromptInheritance,
         mut fork: Option<SessionForkSeed>,
     ) -> Result<Arc<SessionController>, Fault> {
         if mode == StorageMode::Persistent {
@@ -116,6 +114,7 @@ impl AgentOwner {
                 agent_config_revision: agent_revision,
                 config_revision: 0,
                 effective_config: config,
+                prompt_inheritance,
                 parent: None,
                 delegation_root: None,
                 external_session: None,

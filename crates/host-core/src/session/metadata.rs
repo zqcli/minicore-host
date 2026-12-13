@@ -136,6 +136,7 @@ impl SessionController {
         d.external_context = state.external.context.clone();
         d.config_revision = state.info.config_revision;
         d.effective_config = state.info.config.clone();
+        d.prompt_inheritance = state.compactor.prompt_inheritance;
     }
 
     fn activity_dirty(&self, state: &SessionState) -> bool {
@@ -433,13 +434,16 @@ impl SessionController {
                 ));
             }
             let rev = next_cfg_rev(s.info.config_revision)?;
-            let cand = self.persistent_candidate(
+            let mut cand = self.persistent_candidate(
                 &s,
                 &config,
                 title.clone(),
                 rev,
                 s.info.config.model != config.model,
             );
+            if let Some(rec) = &mut cand {
+                rec.data.prompt_inheritance.apply(&request.changes.config);
+            }
             (cand, rev)
         };
         self.save_record(candidate.clone()).await?;
@@ -471,10 +475,9 @@ impl SessionController {
         rev: ConfigRevision,
         candidate: Option<SessionRecord>,
     ) -> (Option<crate::usage::SessionUsageLabels>, Record) {
-        s.compactor.sync_role &=
-            request.changes.config.role.is_none() && s.info.config.role == config.role;
-        s.compactor.sync_instructions &= request.changes.config.instructions.is_none()
-            && s.info.config.instructions == config.instructions;
+        s.compactor
+            .prompt_inheritance
+            .apply(&request.changes.config);
         let title_changed = s.info.title != title;
         if s.info.config.model != config.model {
             s.external.context = None;

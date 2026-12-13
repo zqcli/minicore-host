@@ -92,6 +92,7 @@ fn failed_initial_history_sync_keeps_reserved_id_without_publishing_or_recreatin
             agent_config_revision: 1,
             config_revision: 1,
             effective_config: SessionConfig::default(),
+            prompt_inheritance: Default::default(),
             parent: None,
             delegation_root: None,
             closed: None,
@@ -162,6 +163,7 @@ fn partial_explicit_delete_can_continue_while_closed_ownership_record_remains() 
                 agent_config_revision: 1,
                 config_revision: 1,
                 effective_config: SessionConfig::default(),
+                prompt_inheritance: Default::default(),
                 parent: None,
                 delegation_root: None,
                 closed: Some(SessionClosure {

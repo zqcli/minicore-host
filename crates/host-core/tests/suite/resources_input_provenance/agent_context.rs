@@ -258,7 +258,7 @@ async fn registered_but_unselected_agent_adds_no_current_context() {
 }
 
 #[tokio::test]
-async fn workspace_agents_md_scoping_prompt_concat_and_live_team_collaboration() {
+async fn workspace_context_without_agents_md_and_live_team_collaboration() {
     let workspace = tempfile::tempdir().unwrap();
     std::fs::write(
         workspace.path().join("AGENTS.md"),
@@ -310,7 +310,7 @@ async fn workspace_agents_md_scoping_prompt_concat_and_live_team_collaboration()
         None,
     );
 
-    // 1. Root receives combined Role+Agent, Workspace directory, AGENTS.md, and available_agents.
+    // 1. Root receives combined Role+Agent, Workspace directory, and available_agents.
     let root_turn1 = fixture.next().await;
     let root_messages = root_turn1.body["messages"].as_array().unwrap();
     assert!(
@@ -329,10 +329,9 @@ async fn workspace_agents_md_scoping_prompt_concat_and_live_team_collaboration()
             .unwrap()
             .starts_with("<workspace_context>\nWorkspace directory: ")
     );
-    assert_eq!(
-        root_messages[3]["content"],
-        "<workspace_instructions source=\"AGENTS.md\">\nProject guidelines from root AGENTS.md\n</workspace_instructions>"
-    );
+    let root_body = root_turn1.body.to_string();
+    assert!(!root_body.contains("Project guidelines from root AGENTS.md"));
+    assert!(!root_body.contains("<workspace_instructions"));
     let root_ctx = current_context(&root_turn1.body);
     let available = root_ctx["available_agents"].as_array().unwrap();
     assert_eq!(available.len(), 2);
@@ -376,7 +375,7 @@ async fn workspace_agents_md_scoping_prompt_concat_and_live_team_collaboration()
     let root_step2 = root_step2.unwrap();
 
     // 2. Ordinary child auth-api:
-    //    - has combined Role + Agent + appended settings.instructions
+    //    - has combined Role + Agent + appended instructions
     //    - has Workspace directory, NO AGENTS.md
     //    - has Turn-static delegation identity (no available_agents / no available_models / no dynamic team) + protocol
     assert!(
@@ -396,21 +395,12 @@ async fn workspace_agents_md_scoping_prompt_concat_and_live_team_collaboration()
         api_ctx1["delegation"].get("team").is_none(),
         "delegation.team must not live in System prompt (preserves Prefix Prompt Cache)"
     );
-    assert!(
-        api_step1
-            .body
-            .to_string()
-            .contains("Delegated subagent protocol:")
+    let protocol = minicore_host_core::default_subagent_prompt();
+    assert!(!protocol.trim().is_empty());
+    assert_eq!(
+        api_sys1.last().unwrap(),
+        &format!("<subagent_protocol>\n{protocol}\n</subagent_protocol>")
     );
-    assert!(
-        api_sys1
-            .iter()
-            .any(|msg| msg.contains("agent(inspect)") && msg.contains("target:\"team\""))
-    );
-    assert!(api_sys1.iter().any(|msg| {
-        msg.contains("Host automatically hands off ONLY your final Assistant reply to your direct parent")
-            && msg.contains("results from your children are handed off to you rather than automatically to your parent")
-    }));
 
     // auth-api calls wait() before Peer B even exists.
     api_step1.finish(tool_answer("api-wait", "agent", json!({"action": "wait"})));
@@ -620,73 +610,5 @@ async fn workspace_agents_md_scoping_prompt_concat_and_live_team_collaboration()
     }
     noticed_members.sort();
     assert_eq!(noticed_members, vec!["auth-api", "sec-review"]);
-    stop(&host).await;
-}
-
-#[tokio::test]
-async fn workspace_agents_md_truncates_at_32kib_and_blocks_outside_symlink() {
-    let workspace = tempfile::tempdir().unwrap();
-    let big_content = "你".repeat(15_000); // 45,000 UTF-8 bytes (> 32 KiB)
-    std::fs::write(workspace.path().join("AGENTS.md"), &big_content).unwrap();
-
-    let mut fixture = Fixture::start().await;
-    let builder = HostResourceBuilder::builtins().unwrap();
-    let mut configured = config(&fixture.endpoint);
-    configured.workspace_roots = vec![workspace.path().to_str().unwrap().into()];
-    let host = Host::memory_configured(prepared(&builder, configured).await).unwrap();
-    let connection = host.connect().unwrap();
-    let caller = connection.caller();
-
-    let created = host
-        .create_agent_async(
-            &caller,
-            base::request(Vec::new(), base::workspace(workspace.path())),
-        )
-        .await
-        .unwrap();
-    let session = SessionRef {
-        agent_id: created.agent_id.unwrap(),
-        session_id: created.session_id.unwrap(),
-    };
-    send(&host, &caller, &session, MessageMode::FollowUp, "hi", None);
-    let req = fixture.next().await;
-    let agents_msg = req.body["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find_map(|msg| {
-            msg["content"]
-                .as_str()
-                .filter(|s| s.starts_with("<workspace_instructions source=\"AGENTS.md\">"))
-        })
-        .expect("truncated AGENTS.md must be injected");
-    assert!(agents_msg.contains("[... AGENTS.md truncated at 32 KiB ...]"));
-    assert!(agents_msg.len() <= 32 * 1024 + 192);
-    req.finish(answer("ok"));
-    settled(&host, &caller, &session, 1).await;
-
-    // Outside symlink check (Unix): symlink to a file outside workspace must never be read.
-    #[cfg(unix)]
-    {
-        let outside = tempfile::tempdir().unwrap();
-        let secret_file = outside.path().join("secret.md");
-        std::fs::write(&secret_file, "SECRET_OUTSIDE_WORKSPACE").unwrap();
-        std::fs::remove_file(workspace.path().join("AGENTS.md")).unwrap();
-        std::os::unix::fs::symlink(&secret_file, workspace.path().join("AGENTS.md")).unwrap();
-
-        send(
-            &host,
-            &caller,
-            &session,
-            MessageMode::FollowUp,
-            "second",
-            None,
-        );
-        let req2 = fixture.next().await;
-        assert!(!req2.body.to_string().contains("SECRET_OUTSIDE_WORKSPACE"));
-        req2.finish(answer("ok2"));
-        settled(&host, &caller, &session, 2).await;
-    }
-
     stop(&host).await;
 }

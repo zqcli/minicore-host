@@ -95,19 +95,37 @@ impl UpstreamError {
         }
     }
 
-    pub(super) fn has_code(&self, pred: fn(&str) -> bool) -> bool {
+    fn has_code(&self, pred: fn(&str) -> bool) -> bool {
         [self.raw_code.as_deref(), self.raw_type.as_deref()]
             .into_iter()
             .flatten()
             .any(pred)
     }
 
-    pub(super) fn recognized_stream_kind(&self) -> Option<ModelErrorKind> {
+    pub(super) fn permanent_kind(&self) -> Option<ModelErrorKind> {
         if self.has_code(is_quota_code) {
             return Some(ModelErrorKind::QuotaExceeded);
         }
         if self.has_code(is_context_overflow_code) {
             return Some(ModelErrorKind::ContextOverflow);
+        }
+        if self.has_code(|c| matches!(c, "invalid_api_key" | "authentication_error")) {
+            return Some(ModelErrorKind::AuthRejected);
+        }
+        if self.has_code(|c| {
+            matches!(
+                c,
+                "invalid_request_error" | "model_not_found" | "unsupported_transport"
+            )
+        }) {
+            return Some(ModelErrorKind::InvalidRequest);
+        }
+        None
+    }
+
+    pub(super) fn recognized_stream_kind(&self) -> Option<ModelErrorKind> {
+        if let Some(kind) = self.permanent_kind() {
+            return Some(kind);
         }
         [self.raw_code.as_deref(), self.raw_type.as_deref()]
             .into_iter()
@@ -118,10 +136,6 @@ impl UpstreamError {
                 | "server_overloaded"
                 | "server_is_overloaded"
                 | "model_overloaded" => Some(ModelErrorKind::ProviderUnavailable),
-                "invalid_api_key" | "authentication_error" => Some(ModelErrorKind::AuthRejected),
-                "invalid_request_error" | "model_not_found" | "unsupported_transport" => {
-                    Some(ModelErrorKind::InvalidRequest)
-                }
                 _ => None,
             })
     }
@@ -213,14 +227,14 @@ pub(crate) fn extract_upstream_error(body: &[u8], secrets: &[String]) -> Upstrea
     }
 }
 
-pub(super) fn is_quota_code(code: &str) -> bool {
+fn is_quota_code(code: &str) -> bool {
     matches!(
         code,
         "insufficient_quota" | "quota_exceeded" | "billing_hard_limit_reached"
     )
 }
 
-pub(super) fn is_context_overflow_code(code: &str) -> bool {
+fn is_context_overflow_code(code: &str) -> bool {
     matches!(
         code,
         "context_length_exceeded"

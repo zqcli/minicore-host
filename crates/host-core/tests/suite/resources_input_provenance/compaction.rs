@@ -608,6 +608,166 @@ async fn custom_host_compaction_and_subagent_prompts_apply_to_real_requests() {
 }
 
 #[tokio::test]
+async fn manual_compaction_after_restart_refreshes_only_inherited_prompt_fields() {
+    let mut fixture = Fixture::start().await;
+    let root = tempfile::tempdir().unwrap();
+    let builder = HostResourceBuilder::builtins().unwrap();
+    let mut cfg = config(&fixture.endpoint);
+    cfg.models[0].context_window = 4096;
+    let open = async || {
+        Host::open_configured(root.path(), cfg.clone(), |c| async {
+            Ok(prepared(&builder, c).await)
+        })
+        .await
+        .unwrap()
+    };
+    let host = open().await;
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+    let mut request = base::request(vec![], None);
+    request.mode = StorageMode::Persistent;
+    request.config.role.instructions = "ROLE A".into();
+    request.config.instructions = "AGENT A".into();
+    request.config.session_defaults.execution.compaction = CompactionSettings {
+        enabled: false,
+        trigger_percent: 50,
+        target_percent: 20,
+    };
+    let mut role = request.config.role.clone();
+    let created = host.create_agent_async(&caller, request).await.unwrap();
+    let agent = AgentRef {
+        host_id: host.info(&caller).unwrap().host_id,
+        agent_id: created.agent_id.unwrap(),
+    };
+    let custom_instructions = SessionRef {
+        agent_id: agent.agent_id.clone(),
+        session_id: created.session_id.unwrap(),
+    };
+    host.session_update(
+        &caller,
+        SessionUpdateRequest {
+            target: custom_instructions.clone(),
+            operation_id: OperationId::new().unwrap(),
+            expected_config_revision: 0,
+            changes: SessionUpdateChanges {
+                title: NullablePatch::Unchanged,
+                config: SessionConfigPatch {
+                    instructions: Some("SESSION INSTRUCTIONS".into()),
+                    ..Default::default()
+                },
+            },
+        },
+    )
+    .await
+    .unwrap();
+    role.instructions = "SESSION ROLE".into();
+    let created = host
+        .create_session_async(
+            &caller,
+            SessionCreate {
+                operation_id: OperationId::new().unwrap(),
+                target: agent.clone(),
+                mode: Some(StorageMode::Persistent),
+                overrides: Some(SessionOverrides(SessionConfigPatch {
+                    role: Some(role.clone()),
+                    ..Default::default()
+                })),
+                initial_message: None,
+            },
+        )
+        .await
+        .unwrap();
+    let custom_role = SessionRef {
+        agent_id: agent.agent_id.clone(),
+        session_id: created.session_id.unwrap(),
+    };
+    role.instructions = "ROLE B".into();
+    host.agent_update(
+        &caller,
+        AgentUpdateRequest {
+            target: agent,
+            operation_id: OperationId::new().unwrap(),
+            expected_config_revision: 0,
+            changes: AgentUpdateChanges {
+                name: None,
+                config: AgentConfigPatch {
+                    role: Some(role),
+                    instructions: Some("AGENT B".into()),
+                    ..Default::default()
+                },
+            },
+        },
+    )
+    .await
+    .unwrap();
+    stop(&host).await;
+    drop(connection);
+    drop(host);
+
+    let host = open().await;
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+    for (session, old_role, old_instructions, role, instructions) in [
+        (
+            custom_instructions,
+            "ROLE A",
+            "SESSION INSTRUCTIONS",
+            "ROLE B",
+            "SESSION INSTRUCTIONS",
+        ),
+        (
+            custom_role,
+            "SESSION ROLE",
+            "AGENT A",
+            "SESSION ROLE",
+            "AGENT B",
+        ),
+    ] {
+        for turn in 1..=2 {
+            send(
+                &host,
+                &caller,
+                &session,
+                MessageMode::FollowUp,
+                &"manual warmup ".repeat(80),
+                None,
+            );
+            let req = fixture.next().await;
+            assert!(
+                req.is_role_agent(old_role, old_instructions),
+                "{}",
+                req.role()
+            );
+            req.finish(answer(&"manual reply ".repeat(150)));
+            settled(&host, &caller, &session, turn).await;
+        }
+        host.session_compact(
+            &caller,
+            CompactRequest {
+                target: session.clone(),
+                operation_id: OperationId::new().unwrap(),
+            },
+        )
+        .unwrap();
+        fixture.next().await.finish(answer("Manual summary."));
+        compacted(&host, &caller, &session).await;
+        send(
+            &host,
+            &caller,
+            &session,
+            MessageMode::FollowUp,
+            "after compact",
+            None,
+        );
+        let req = fixture.next().await;
+        assert!(req.is_role_agent(role, instructions), "{}", req.role());
+        req.finish(answer("done"));
+        settled(&host, &caller, &session, 3).await;
+    }
+    stop(&host).await;
+}
+
+#[tokio::test]
 async fn pinned_session_prefix_survives_reload_and_refreshes_on_manual_and_automatic_compaction() {
     let mut fixture = Fixture::start().await;
     let builder = HostResourceBuilder::builtins().unwrap();

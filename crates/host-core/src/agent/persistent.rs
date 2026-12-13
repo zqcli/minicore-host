@@ -80,7 +80,7 @@ impl AgentOwner {
             let loaded = disk(FaultKind::SessionHistoryLoadFailed, move || source.load()).await;
             match loaded {
                 Ok(record) => {
-                    let sync_agent_prompts = record.data.parent.is_none();
+                    let inheritance = record.data.prompt_inheritance;
                     let session = SessionController::from_record(
                         record,
                         child_store,
@@ -92,11 +92,7 @@ impl AgentOwner {
                         true, // Old edit snapshots were not durable.
                     )
                     .notify_parent_on_change(Arc::clone(&owner.changed));
-                    session.attach_agent_prompts(
-                        Arc::clone(&owner.agent_prompts),
-                        sync_agent_prompts,
-                        sync_agent_prompts,
-                    );
+                    session.attach_agent_prompts(Arc::clone(&owner.agent_prompts), inheritance);
                     session.attach_usage_sink(usage_sink.clone());
                     owner.lock_state().sessions.insert(id, Arc::clone(&session));
                     session.publish_initial();

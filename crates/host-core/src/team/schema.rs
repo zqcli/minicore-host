@@ -8,23 +8,12 @@ pub fn agent_tool_spec() -> ToolSpec {
         ToolSpec::new(
             "agent".parse().expect("static tool name"),
             concat!(
-                "Collaborate with delegated subagents using `create`, `send`, `inspect`, `wait`, and `control`.\n\n",
-                "Mechanics:\n",
-                "- Async & fresh context: `create` spawns a delegated child session and returns acceptance immediately. Each child starts fresh with its config/role and your `text` prompt (plus appended `instructions`), not your conversation history.\n",
-                "- Inheritance & workspace: omitting `agent` uses your Agent config (model, reasoning, web_search, approval policy, workspace); passing `agent` selects an agent from `inspect(target=\"team\").available_agents`. Members sharing a workspace see each other's disk edits immediately.\n",
-                "- Lifecycle & handoff: active -> `idle` (retains full history) -> `closed`/`released`. Use `can_send` to confirm the current target; a reused handle does not route to older Sessions. When a child finishes with an empty queue, Host delivers ONLY its final Assistant reply to its direct parent.\n",
-                "- Sub-delegation & capacity: only root can set `allow_delegation:true` (default `false`); all active members share one `delegation_capacity` limit (`inspect(target=\"team\")`).\n\n",
-                "Dispatch patterns (state each child's role, scope, and reporting expectation in `text`):\n",
-                "- Orchestrator + Parallel Workers: split work into non-overlapping slices, launch multiple `create` calls concurrently, then `wait` to synthesize.\n",
-                "- Co-working + Background Sidecars: dispatch background child(ren), continue local work, and `wait` only when ready to integrate.\n",
-                "- Interactive Collaboration & Peers: children message `target:\"parent\"` when blocked or `target:\"<teammate>\"` for peer coordination; parent answers with `send`.\n",
-                "- Hierarchical Sub-Team: root passes `allow_delegation:true` to a lead member who spawns and coordinates its own sub-workers.\n\n",
-                "Actions:\n",
-                "- `create`: required `member` handle and nonblank `text` task. Optional `agent`, `model`, `reasoning`, `instructions`, `workspace`, `mode` (`\"memory\"` default or `\"persistent\"`), `allow_delegation`.\n",
-                "- `send`: required nonblank `text` and target (`target:\"parent\"`, `target:\"children\"`, or `target:\"<member>\"` / `member:\"<name>\"`). Optional `mode` (`\"steer\"` default or `\"follow_up\"`), `in_reply_to` (non-broadcast).\n",
-                "- `inspect`: `target` defaults to `\"team\"` (returns live members, capacity, `available_agents`, `available_models`), or `\"parent\"`, `\"self\"`, or `member:\"<name>\"` (with optional `cursor` / `limit` for bounded history).\n",
-                "- `wait`: waits for active children or incoming steer input; optional `members` array and `timeout_ms` (default/max `120000`).\n",
-                "- `control`: required `command`: `\"cancel\"` (`member`, optional `keep_inbox`) or `\"close\"` (`member` or `scope:true`)."
+                "Collaborate with delegated agents. Members share filesystem changes and delegation capacity.\n",
+                "- `create` accepts a task asynchronously. Provide `member` and `text` with the necessary context: a new child has its own instructions and no parent history. Only its final reply is automatically delivered to its direct parent.\n",
+                "- `send` delivers `text` to a target. `steer` can wake a wait; `follow_up` queues for the next Turn. Idle members retain context. A reused handle addresses the current member.\n",
+                "- `inspect` returns live team state, capacity and catalogs, or a specific Session's status and bounded history. Check `can_send` when resuming work.\n",
+                "- `wait` wakes on settlement, new steer input or timeout. Settlement alone does not imply success.\n",
+                "- `control` cancels a Turn or closes a member or scope."
             ),
             schema(),
         )
@@ -121,7 +110,7 @@ fn schema() -> Value {
                     "maxLength": 60,
                     "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,59}$"
                 },
-                "description": "Specific member handles to wait on (`wait` only; omit to wait for active children or incoming steer input)."
+                "description": "Member handles to watch for settlement (`wait` only; exclude yourself). Without `members`, the root watches the entire scope and delegated members wait only for input. Incoming steer input can wake either."
             },
             "timeout_ms": {
                 "type": "integer",

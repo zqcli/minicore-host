@@ -11,6 +11,67 @@ use minicore_host_runtime::{
 use std::time::Duration;
 
 #[tokio::test]
+async fn manual_prompt_refresh_preserves_a_concurrent_persistent_update() {
+    let fixture = setup(
+        UtilityResources::new(UtilityModel::new(vec![], false), ToolSet::default()),
+        |inner| inner,
+    );
+    install_metadata_owner(&fixture);
+    seed_history(&fixture, false, vec![]).await;
+    until(&fixture, |s| !s.metadata.activity_saving).await;
+    let session = &fixture.session;
+    let caller = fixture.connection.caller();
+    let mut role = session.info(&caller).unwrap().config.role;
+    role.instructions = "refreshed role".into();
+    session.attach_agent_prompts(
+        Arc::new(Mutex::new((role.clone(), "agent default".into()))),
+        PromptInheritance {
+            role: true,
+            instructions: true,
+        },
+    );
+    let gate = Arc::new(metadata::MetadataSaveGate {
+        entered: Semaphore::new(0),
+        release: Semaphore::new(0),
+    });
+    session.lock().metadata.save_gate = Some(gate.clone());
+    let update = session.update_control(
+        &caller,
+        SessionUpdateRequest {
+            target: session.session_ref(),
+            operation_id: OperationId::new().unwrap(),
+            expected_config_revision: 0,
+            changes: SessionUpdateChanges {
+                title: NullablePatch::Unchanged,
+                config: SessionConfigPatch {
+                    instructions: Some("session override".into()),
+                    ..Default::default()
+                },
+            },
+        },
+    );
+    tokio::pin!(update);
+    tokio::select! {
+        result = &mut update => panic!("expected a pending save: {result:?}"),
+        _ = gate.entered.acquire() => {}
+    }
+    session.lock().metadata.save_gate = None;
+    start(&fixture);
+    gate.release.add_permits(1);
+    update.await.unwrap();
+    compacted(&fixture).await;
+    until(&fixture, |s| !s.metadata.activity_saving).await;
+    let info = session.info(&caller).unwrap();
+    assert_eq!(info.config.role, role);
+    assert_eq!(info.config.instructions, "session override");
+    assert_eq!(info.config_revision, 2);
+    let saved = fixture.store.load().unwrap().data;
+    assert_eq!(saved.effective_config, info.config);
+    assert_eq!(saved.config_revision, info.config_revision);
+    assert!(saved.prompt_inheritance.role && !saved.prompt_inheritance.instructions);
+}
+
+#[tokio::test]
 async fn compaction_model_rejection_keeps_original_message_and_source() {
     let error = upstream_rejection();
     let model = Arc::new(RejectedModel {

@@ -438,6 +438,7 @@ fn seed(path: &Path, entries: Vec<HistoryEntry>) -> (SessionRef, PathBuf, Vec<Hi
                 mode: StorageMode::Persistent,
                 agent_config_revision: 0,
                 config_revision: 0,
+                prompt_inheritance: Default::default(),
                 effective_config: SessionConfig::from_agent(&config, &SessionOverrides::default())
                     .unwrap(),
                 parent: None,

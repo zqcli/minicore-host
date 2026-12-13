@@ -34,7 +34,8 @@ impl SessionController {
             })
         };
         let Some(request) = request else {
-            self.complete_compaction(binding, CompactionOutcome::Unchanged, Ok(()));
+            self.complete_compaction(binding, CompactionOutcome::Unchanged, Ok(()))
+                .await;
             return;
         };
         if request.cancellation.is_cancelled() {
@@ -42,13 +43,14 @@ impl SessionController {
                 binding,
                 CompactionOutcome::Cancelled,
                 Err(failure("compaction cancelled before backend preparation")),
-            );
+            )
+            .await;
             return;
         }
         let result = match resolver.compact_external_session(request).await {
             Ok(result) => result,
             Err(fault) => {
-                self.fail_compaction(binding, fault);
+                self.fail_compaction(binding, fault).await;
                 return;
             }
         };
@@ -149,7 +151,8 @@ impl SessionController {
                 self.checkpoint_tree().await;
             }
         } else {
-            self.complete_compaction(binding, outcome, fault.map_or(Ok(()), Err));
+            self.complete_compaction(binding, outcome, fault.map_or(Ok(()), Err))
+                .await;
         }
     }
 }

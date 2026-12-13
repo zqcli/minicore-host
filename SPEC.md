@@ -1,5 +1,5 @@
 > - **Purpose**: Normative backend, object-ownership, execution, and protocol specification (single source of truth for Host semantics).
-> - **Baseline**: `0.17.2` (design `v4.11.22`) · **Updated**: `2026-12-12`
+> - **Baseline**: `0.17.3` (design `v4.11.22`) · **Updated**: `2026-12-13`
 > - **Update when**: Changing any protocol schema, ownership boundary, Turn/delegation/tree rule, persistence semantics, or acceptance invariant. Keep operational config details in `docs/guide.md`.
 
 **设计基线：v4.11.22｜2026-12-03。** Host 管理自身与直属对象，其他 Host 的连接与调用归工具。对象按直接归属标识，会话内操作复用已有 Session 调用上下文；普通消息正文仅为 text。异步委派采用 DSH 模式：启动工具返回受理事实后结束，子 Session 独立执行，最终结果作为新消息通知原直接父方。主会话与委派子会话遵循统一的权威运行生命周期状态 `SessionStatus`（`idle`／`running`／`waiting_input`／`paused`／`compacting`／`blocked`／`closing`／`closed`）与正交的 `last_outcome`（`completed`／`failed`／`cancelled`）：每轮 Turn 结束后会话回到 `idle` 并保留完整上下文，随时可接受后续消息；仅显式关闭（`closed`）或内存 LRU 回收（`released`）后不可再投递。SessionController 通过可复用的 `InputLanes` 抽象分别持有独立的 User 队列（`next_step` / `next_turn`）与 Agent 队列（`agent_next_step` / `agent_next_turn`），由既有任务唯一驱动完整 Turn，并保持人工优先消费顺序；同 workspace 的内部 Runtime 提供模型调用和工具执行原语。`MessageSource::Agent` 由 Host 权威补齐 `member`、`agent_name`、`role`、`relation` 与 `message_kind`，Agent 来源的 `Input context` 额外附带 `mode` 与 `received_at`。`AgentSummary` 与 `SessionSummary` 暴露 `role`、`status`、`last_outcome` 与双通道排队计数。模型响应结束、Turn 结束和子执行结束分别表达。核心流程保留明确的状态、交接与竞争边界；辅助接口首版提供实际对接所需的基本功能。回执、事件、状态、读取、持久记录、执行交接、配置、错误与交互共用已有身份和类型定义，各自表达对应事实。
@@ -55,7 +55,7 @@ Host 管 Agent，Agent 管自己的 Session，Agent 内部的 SessionController 
 
 9. **平等同构委派，薄封装通用能力。** 内部按直接归属分工，对外按使用意图组合标准能力：扁平 schema 的 `agent` 工具薄封装 `create`、`send`、`inspect`、`wait`、`control` 五项协作动作，创建委派成员直接携带 `member` 与首条任务 `text`；工具适配层的运行期委派范围复用 Session／Message／ToolCall 引用，不新增公开 Task 实体、Host 子任务调度表或专属传输协议。所有委派节点平等同构，仅由直接委派边定义协作关系；活动成员须由根方明确授予直属派发权限，不得向下转授；协作域内统一采用父指定的会话内唯一 `member` 寻址，支持 `parent`／`children`／`<member>` 正交单发、群发与互发。
 
-10. **提示词前缀缓存友好，职责正交分层。** System prompt 前缀按**静态配置与边界稳定内容**组织并以 `snake_case` 标签分层（`<host_instructions>`、`<role_instructions>`、`<agent_instructions>`、`<workspace_context>`、`<workspace_instructions source="AGENTS.md">`、`<session_context>`、`<subagent_protocol>`），跨轮保持稳定以命中 KV 缓存；配置信息（如 `available_agents`、`available_models`）归属静态前缀，新建会话在 `host.reload` 或重启后立即生效，已有会话在内存中固定既有前缀不因 `host.reload` 破坏缓存，并在下一次压缩（自动压缩或手动 `/compact`）完成后同步所属 Agent 最新角色／指令（不覆盖会话级显式 `session.update`）并重新组装新版前缀。动态运行态事实（如变化中的团队成员列表 `<current-team>`、子委派结果 `<delegation-result ...>`、压缩摘要 `<compaction-summary>` 与续跑提示 `<compaction-resume>`、未结算历史工具记录 `<historical-tool-call>`）采用 `kebab-case` 标签仅在请求尾部只追加（append-only）、永不回改历史前缀，其协议说明写入可见模板 `prompts/host.md`，并配合按需只读工具（`agent(inspect, target:"team")`）拉取实时成员与可用 Agent／模型目录。`Role`（与模型无关的角色定义）与 `Agent`（面向具体模型能力差异的指令）提示词正交拼接、互不覆盖；子代理按职责瘦身（不注入工作区 `AGENTS.md`）。协作礼仪与汇报约束靠提示词引导，身份、执行与生命周期由实际所有者落实，不在内核硬编码拦截。
+10. **提示词前缀缓存友好，职责正交分层。** System prompt 前缀按**静态配置与边界稳定内容**组织并以 `snake_case` 标签分层（`<host_instructions>`、`<role_instructions>`、`<agent_instructions>`、`<workspace_context>`、`<session_context>`、`<subagent_protocol>`），跨轮保持稳定以命中 KV 缓存；配置信息（如 `available_agents`、`available_models`）归属静态前缀，重载与压缩的生效边界见第 2 章。动态运行态事实（如变化中的团队成员列表 `<current-team>`、子委派结果 `<delegation-result ...>`、压缩摘要 `<compaction-summary>` 与续跑提示 `<compaction-resume>`、未结算历史工具记录 `<historical-tool-call>`）采用 `kebab-case` 标签仅在请求尾部只追加（append-only）、永不回改历史前缀，其协议说明写入可见模板 `prompts/host.md`，并配合按需只读工具（`agent(inspect, target:"team")`）拉取实时成员与可用 Agent／模型目录。Role 与 Agent 指令层各自可选，互不覆盖。协作礼仪与汇报约束靠提示词引导，身份、执行与生命周期由实际所有者落实，不在内核硬编码拦截。
 
 11. **临时执行传出结果，观察不参与结算。** `memory` 子方不保存自身 JSONL，Host 不代存结果正文；启动 ToolResult 只记录启动事实，最终结果由委派范围整理为新文本消息按实际接收顺序通知主方，不补写旧 ToolResult，必要数据交出后子方不等待主方落盘、模型阅读或 UI 确认。共享事件设施分发真实状态与流式输出，父模型不逐片接收子流正文；订阅、展示与断线均不决定业务结算或回收，读取只指向实际仍存在的数据。
 
@@ -65,7 +65,7 @@ Host 管 Agent，Agent 管自己的 Session，Agent 内部的 SessionController 
 
 13. **不设业务资源配额，仅保留防泄漏回收与安全护栏。** 不设执行名额、模型或工具调用额度、速率限流及消息／历史／正文／连接的字节或保留时长预算，不做容量预留或容量准入以阻断正常执行。仅允许对**已结束的瞬态内存残留**做有界防泄漏回收（如已完成 `memory` 子会话的全局 64 条 LRU 淘汰，绝不影响运行中任务），以及防失控安全护栏（如每个委派范围共用的活跃成员上限，仅在启动新委派时预留）。
 
-14. **配置按确定边界生效，运行期覆盖不写盘。** Agent 默认值只影响新建 Session（支持缺失模型回退与切换模型时应用目标 `default_reasoning`），已有 Session 显式更新，当前 Turn 保持配置与资源绑定；配置保持最小合理默认值，部分更新、显式清空与数组整体替换经整次校验和配置版本确认后提交，Host 实际变更含需重启项时整次不应用，密钥按成功发布边界生效。运行期动态覆盖（如 `remote` 监听地址覆盖、按 Provider 粒度的 `network.select`）不改写磁盘配置，对后续新绑定资源的 Turn 即时生效，已绑定的活动 Turn 继续沿用原绑定传输，不中途切换。
+14. **配置按确定边界生效，运行期覆盖不写盘。** Agent 的 SessionDefaults 只影响新建 Session（支持缺失模型回退与切换模型时应用目标 `default_reasoning`），已有 Session 的提示词在压缩后按字段刷新，当前 Turn 保持配置与资源绑定；配置保持最小合理默认值，部分更新、显式清空与数组整体替换经整次校验和配置版本确认后提交，Host 实际变更含需重启项时整次不应用，密钥按成功发布边界生效。运行期动态覆盖（如 `remote` 监听地址覆盖、按 Provider 粒度的 `network.select`）不改写磁盘配置，对后续新绑定资源的 Turn 即时生效，已绑定的活动 Turn 继续沿用原绑定传输，不中途切换。
 
 15. **操作权绑定当前连接。** 可信本机入口建立连接上下文，网络入口先验证 Host 密钥；没有操作连接时，第一条完成认证或可信初始化的连接取得本 Host 全部业务操作权，保持到断线、认证失效或接入句柄关闭，其他有效连接只读查看。重连一律按新连接处理，不识别原客户端实例，不设置客户端粘滞、重连凭据或主动抢占；已接受的内部工作继续由原所有者收尾。
 
@@ -147,9 +147,11 @@ type SessionConfig = SessionDefaults & {
 
 Role 不承载模型、工具、工作目录、Host 地址、运行历史或权限策略，也不另设一份 system_prompt。角色工作约定不被解释为访问控制。Agent 名称表示参与者身份，Role 名称表示职责；两个 Agent 可以采用同一 Role 和不同执行配置。Role 文件复用由配置目录加载器解析为同一结构；原生 AgentConfig、SessionConfig 中仍保存完整 Role 值，不建立 Role 运行服务。
 
-普通模型请求依次组装 `HostConfig.prompts.host`、当前 Turn 已绑定的 Session `role.instructions` 与 `Session instructions`（两者均非空时以 `\n\n` 接续合并为同一条 System 消息，不互相覆盖）、Workspace 目录上下文（仅顶层非委派会话自动附带工作区根目录有界 `AGENTS.md`，上限 32 KiB 并拒绝越界符号链接；委派子会话只注入目录路径）、静态协作上下文与 `HostConfig.prompts.effective_subagent()`（仅启用 `agent` 工具的委派子会话注入，空文件视为显式禁用）、历史和本次允许取入的输入。前三层均可省略或为空字符串，空层不产生占位消息，也不建立新的权限等级。指令不反复写入历史；用户任务、同伴消息和工具结果保留各自来源、关联及顺序，临时分工作为任务输入。通过 `agent(create)` 传入 `settings.instructions` 时，在目标 Agent 原有 `instructions` 之后以 `\n\n` 接续追加而不覆盖；`Role.name` 与 `Role.description` 用于 `available_agents` 能力说明，不拼入指令正文；工具声明仍由 tools 字段传递。上下文压缩使用 `HostConfig.prompts.effective_compaction()` 与 `effective_compaction_continuation()`。提供方适配只改变编码形式。
+原生普通模型请求依次组装 Host 指令、Session 的 `role.instructions` 与 `instructions`、工作目录、静态协作上下文、历史和本次允许取入的输入。空白指令层省略；Role 与 Agent 指令分别加标签，均非空时以 `\n\n` 连接为同一条 System 消息。顶层与委派会话的 `<workspace_context>` 都只提供工作目录，不自动注入 `AGENTS.md`；Agent 根据实际项目和任务范围主动读取适用规则。指令不反复写入历史；用户任务、同伴消息和工具结果保留各自来源、关联及顺序，临时分工作为任务输入。通过 `agent(action:"create")` 传入顶层 `instructions` 时，在目标 Agent 原有 `instructions` 之后以 `\n\n` 接续追加而不覆盖；`Role.name` 与 `Role.description` 用于 `available_agents` 能力说明，不拼入指令正文；工具声明仍由 tools 字段传递。上下文压缩使用 `HostConfig.prompts.effective_compaction()` 与 `effective_compaction_continuation()`。提供方适配只改变编码形式。
 
-普通请求实际选择内置 agent 工具时，在上述指令和 Workspace 之后、历史之前加入当前执行与协作上下文：顶层非委派会话包含 `host_id`、`agent_id`、`session_id`、`available_models` 与 `available_agents`（以 `agent` 为唯一模板选择器，文件声明 Agent 为 `key`、动态 Agent 为 `agent_id`，不按 UI 显示名匹配）；普通委派子会话（`allow_delegation:false`）不注入 `available_models` / `available_agents`，仅注入 `delegation`（`self`、`parent`、`allow_delegation`）与精简子代理协作/终态交接协议；获授直属派发权限的子会话（`allow_delegation:true`）还包含 `available_models` / `available_agents`。协作上下文在当前 Turn 首次准备模型请求时生成，同一 Turn 的后续 Step 原样复用；实时成员和状态由 `agent inspect`（`target.kind=team`）按需获取。这些均是后端生成的只读定位事实，不写入历史，不创建新的授权层；未选择内置 agent 的请求和仅做摘要的压缩请求不添加此块。
+原生普通请求选用内置 `agent` 工具时，`<session_context>` 包含 `host_id`、`agent_id`、`session_id`。顶层会话和 `allow_delegation:true` 的子会话还包含 `available_models` 与 `available_agents`（`agent` 选择器为文件声明的 `key` 或动态 Agent 的 `agent_id`）。委派会话另含 `delegation`（`self`、`parent`、`allow_delegation`），随后附加非空的 `<subagent_protocol>`。这些只读上下文不写入历史，不授予权限，摘要请求不添加。实时成员与目录通过 `agent(action:"inspect", target:"team")` 按需获取。
+
+AGY 独立通过 ACP 传递工作目录；支持 `systemPrompt.append` 时追加非空的 Host、Role、Agent 指令及适用的协作上下文，不拼入原生 `<workspace_context>`。不支持时，仅通过 MCP `agent` 工具描述补充会话上下文。
 
 mode 只规定数据是否持久化，不等同于“Turn 结束即销毁”。SessionRecord.parent 和 delegation_root 在首条委派消息实际受理时记录历史关联，供用量等历史查询使用；不改变 Session 归属，不承担恢复执行的作用。活动委派关联由工具适配层的根协作范围持有，包含原直接父 Session、实际子执行、任务消息和发起调用的引用；启动 ToolCall 返回后该关联可以继续存在，重启不从 parent 或历史重建它。
 
@@ -177,7 +179,7 @@ Session 所有者在创建时记录 `created_at`，并维护 `last_activity_at`�
 
 | 变化 | 生效范围 |
 | --- | --- |
-| 更新 Agent 的 Role、instructions 或 SessionDefaults | 只影响之后认领创建的新 Session，已有 Session 不变 |
+| 更新 Agent 的 Role、instructions 或 SessionDefaults | 新 Session 使用新值；已有 Session 仅在压缩成功后同步未显式覆盖的 Role 和 instructions |
 | 显式更新已有 Session 的 Role、instructions 或其他允许执行配置 | 下一 Turn 使用；当前 Turn 的模型调用、重试、工具与压缩沿用原绑定 |
 | 配置更新与 Turn 认领并发 | 由 SessionController 的短时串行边界裁定；先提交配置则新 Turn 用新版本，先绑定 Turn 则本轮继续旧版本 |
 | Host 执行配置热更 | 成功发布后供后续资源绑定使用，已开始的 Turn 保持原配置与实际资源 |
@@ -232,7 +234,7 @@ Agent owner 的运行查询以可空 `configuration_source: {key}` 表达文件�
 
 可热更时，Host 自身配置字段按原规则整份提交，然后逐层更新声明 Agent。不引入跨所有 Agent 的原子事务或补偿回滚：运行期保存失败必须保留已完成事实，`host.reload` 等待全部更新完成并直接返回终态 `HostReloadResult`（`applied`、`partially_applied`、`restart_required`、`failed`），报告各 key 的创建、更新、未变化或失败，不再有解绑结果或滞留轮询回执；新建 Agent 复用原 AgentCreateReceipt 的分阶段结果。密钥发布导致调用连接断开时，已接受的后续 owner 工作仍继续。发布后，仍打开且原模型已移除的 Session 统一迁到 Host 默认模型（未声明则选配置中的首个模型），不按 Agent 默认模型选择。Session 元数据写入失败保留待确认候选与原错误；重载返回 `partially_applied`，携带已生效的 Host 修订、Agent 结果及可选的首个 Session 迁移错误 `session_error`，不假称回滚。
 
-Role 或 Agent 指令更新只改变相关 Agent 以后创建的 Session；已有 Session 显式更新，当前 Turn 保持原绑定。Host 的 `prompts` 更新通过 `/reload` 热生效，可供已有 Session 的后续 Turn 与后续压缩使用（当前 Turn 保持冻结绑定）。Role/Agent 的 `instructions` 省略使用空串，显式空串清空，`null` 拒绝；Session patch 省略保持已有值。每个 Turn 绑定并组装固定提示词前缀，同一 Turn 的后续 Step 复用该前缀，实时历史及新输入继续按请求组装。不逐步回读文件或 Agent 默认配置。初始化后的文件不自动监控，业务重载与 UI 设置保存相互独立。
+`host.reload` 成功应用或 Host 重启后，新 Session 使用最新提示词。重载保留已有 Session 已绑定的静态前缀，跨 Turn 复用；下一次自动或手动压缩成功后，按最新 Host 指令、所属 Agent 的 Role 与 instructions 及协作目录重建前缀。会话显式覆盖的 Role 和 instructions 分别保留，重启后再压缩也不覆盖。Role/Agent 的 `instructions` 省略使用空串，显式空串清空，`null` 拒绝；Session patch 省略保持已有值。历史和新输入按请求组装。初始化后的文件不自动监控，业务重载与 UI 设置保存相互独立。
 
 ## 资源装配与 Host 重载
 
@@ -419,7 +421,7 @@ Host 记录使用基本外形，Agent 记录在外层增加 host_id，Session �
 
 Host data 另保存 config_revision；Agent data 另保存 mode、config_revision、default_session_id。fingerprint 是完整已应用类型值确定性 JSON 编码的 SHA-256 小写十六进制摘要：Host 覆盖 HostConfig，Agent 覆盖 `[name, resolved AgentConfig]`，包括展开后的 Role 正文。源码 JSON 排版或字段顺序不改变摘要；配置实际值变化按 owner 原规则递增版本，未变化的配置重启不增加版本。摘要只用于比较，不提供正文恢复，不新增配置版本库。
 
-Session data 保留独立 effective_config、适用配置版本、可选的 `title` 与 `first_user_preview` 等元数据及已提交管理事实，例如 persistent Session 已明确 closed 的事实。Host 运行编号、LoadId、当前操作端、活动 Turn、两队列和运行期等待等不作为可恢复现场保存。各对象继续读写自己的记录，重启初始化与 JSONL resume 分别按本章规则处理。
+Session data 保留独立 effective_config、适用配置版本、可选的 `title` 与 `first_user_preview` 等元数据及已提交管理事实，例如 persistent Session 已明确 closed 的事实。`prompt_inheritance` 分别记录 `role`、`instructions` 是否随 Agent 刷新。创建或更新时显式指定的字段即使与默认值相同也停止继承；fork 沿用来源会话的设置。缺少该信息的旧记录保留已保存的两个字段。Host 运行编号、LoadId、当前操作端、活动 Turn、两队列和运行期等待等不作为可恢复现场保存。各对象继续读写自己的记录，重启初始化与 JSONL resume 分别按本章规则处理。
 
 ## 数据根目录的独占使用
 
@@ -2148,9 +2150,9 @@ block_reason 至少包含可理解的原因和解除条件。resume 可以核对
 
 ## 有限重试与期限
 
-模型适配复用现有 ModelError，保留 kind、delivery、retry_hint 与诊断；同时依据 HTTP 状态及提供方 type/code 等已识别信息分类，不能只按 429 或 message 文本决定恢复。HTTP 429 无论响应体如何都是拒绝而非处理，归为速率限制。临时速率限制、服务过载、408／425／5xx 网关类状态、传输中断与请求结果未知属于暂时故障，仍须满足剩余尝试及时间条件。余额、消费上限、硬配额、认证、请求无效、上下文超限与没有暂时性 HTTP 状态的未分类原因停止自动重试。Session 将结构化原因映射到统一 Fault，Fault.retry_after_ms 仅为等待建议，不是上层重试授权。
+模型适配通过 ModelError 的 kind、delivery、retry_hint 与诊断表达分类。HTTP 429 视为拒绝；临时限流、过载、408／425／500／502／503／504／529 和发送前连接故障可在确认未开始交付时授权重试。已识别的硬配额、认证、请求无效和上下文超限等永久错误禁止重试。Session 将结构化原因映射到统一 Fault，Fault.retry_after_ms 仅为等待建议，不授权上层重试。
 
-Runtime 共享模型调用原语中的 ModelDriver 是模型自动重试的唯一负责人；首版关闭底层 SDK 的额外自动重试，Host、Agent、Session、压缩和提供方适配不在其外再重试。模型请求除计费外没有外部副作用，安全判定以“重发是否可见”为界：尚未收到任何文字、思考、工具输出或用量，且属于明确可重试的暂时故障，并且仍有剩余尝试与期限，才重新调用当前请求；提供方确认已开始生成（delivery 为 Started）时也不得重试。已收到文字、思考、工具输出或用量后不自动从头重发，以免重复展示或丢失计费事实。有状态请求及上游工具必须由适配器提供可安全重复的依据。重试保持原 Turn、当前请求及其上下文，不重新运行已经完成的业务工具；流中断保留真实 partial，不拼接新的生成。
+Runtime 的 ModelDriver 是模型自动重试的唯一负责人。只有 `NotStarted` 且 `Retryable` 的暂时故障，在没有部分结果并且尝试次数与期限允许时才重发当前请求。`Unknown`、`Started` 或 `Never` 不得凭 HTTP 状态重新授权。已收到文字、思考、工具输出或用量后不自动重发。有状态请求及上游工具必须由适配器提供可安全重复的依据。重试保持原 Turn、当前请求及其上下文，不重新运行已经完成的业务工具；流中断保留真实 partial，不拼接新的生成。
 
 总尝试次数包含首次请求。整次模型调用的期限在首次尝试前确定，取本轮绝对 deadline 与 model_timeout 的更早者；每次尝试和退避等待共同使用该期限，重试不重置它。等待与请求都响应原执行取消。沿用指数退避及当前 30 秒单次重试等待上限；有效 Retry-After 是等待下限，超过该上限或剩余时间不足时停止自动重试，不向下截断后提前请求。次数耗尽或不能继续时保留实际结构化原因，补充实际尝试事实与停止原因，不统一改成 RETRY_FAILED；期限和取消仍按既有真实结果收尾。等待属于原 Turn 的 model 阶段，不新增 retrying 生命周期。
 
@@ -2527,7 +2529,7 @@ interface LoggingStatus {
 
 | 场景 | 必须观察到的事实 |
 | --- | --- |
-| Agent 默认配置更新时已有 Sessions 正在执行 | 只影响之后认领创建的新 Session，已有 Session 的有效配置和当前 Turn 不变 |
+| Agent 默认配置更新时已有 Sessions 正在执行 | 更新本身不改变当前绑定；压缩成功后只同步未显式覆盖的 Role 和 instructions |
 | Session 配置更新与新 Turn 绑定竞争 | 同一 Session 管理边界裁定；更新先提交用新配置，Turn 先绑定则本轮继续旧配置 |
 | S1 在执行中显式修改自身 Role | 当前 Turn 后续模型请求继续用原 Role，下一 Turn 使用新 Role；保留原历史，不改变 Agent 默认值、其他 Session、所属身份或所选模型与工具 |
 | 两次配置更新并发，或校验时收到普通消息 | 更新提交核对配置版本；并发配置冲突保留已生效值，普通业务 revision 变化不误报配置冲突 |
@@ -2946,7 +2948,7 @@ RPC 原能力可从 [分派与方法清单](https://github.com/zqcli/minicore-ag
 - 缺 Role、重复 key、坏 JSON、未知字段、非法资源候选或已有文件 Agent 声明缺失，在写入或发布前报错；离线删除声明不能恢复旧默认值，失败 reload 保留原有效状态与记录。Host restart-required 候选不改变任何 Agent。真实保存失败的部分结果可查询，不伪装全成功，不自动重试。
 - 文件 Agent 普通模板更新拒绝，显式删除沿用真实生命周期和精确子范围且不改声明；声明仍在则后续按声明新建。Session 更新及动态复制遵守原生接口，不复制来源管理元数据。目录/独立 Host 来源不匹配明确拒绝。
 - 集中 Session 存储一次扫描并按 agent_id 交直接 owner，跨 Agent 同 SessionId 创建冲突不覆盖；恢复、默认指针、历史读写、锁与级联删除保持正确归属。不能确定归属的坏元数据不静默丢失，日志路径不能覆盖 sessions。旧格式/旧目录拒绝后原文件不变。
-- Host/Role/Agent 指令为空时不插入占位 System；非空顺序精确为 Host→Role→Agent→Workspace→历史，Role name/description 不代替 instructions。Agent/Session patch、复制、重开与同 Turn 冻结均覆盖新字段。
+- Host/Role/Agent 指令为空时不插入占位 System；原生请求的非空层顺序为 Host→Role→Agent→工作目录→会话上下文→子代理协议→历史，Role name/description 不代替 instructions。Agent/Session patch、复制、重开与同 Turn 冻结均覆盖新字段。
 - TUI 只解析 tui.json，--config-dir 通过 Rust 参数交给内嵌 Host；/reload 不读 Host 候选、不携带 candidate；全部/部分完成均展示真实结果，commands 路径统一，旧 TOML、旧模板命令与旧路径参数无兼容分支。
 - 所有新增行为通过实际 owner、文件系统与受控模型边界验证；全平台 lint/test/package 保持现有门禁，不将受控模型声明为真实上游验证。
 

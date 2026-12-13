@@ -167,9 +167,8 @@ impl ProductionResources {
         let workspace_root = workspace
             .as_ref()
             .map(|workspace| workspace.root().to_path_buf());
-        let (prompt, pending_pin) = self
-            .build_native_prompt(config, binding.as_ref(), workspace.clone(), true)
-            .await;
+        let (prompt, pending_pin) =
+            self.build_native_prompt(config, binding.as_ref(), workspace.clone(), true);
 
         let selected = if config.tools.is_empty() {
             ToolSet::default()
@@ -259,9 +258,8 @@ impl ResourceResolver for ProductionResources {
                 Some(selection) => Some(self.workspaces.bind(selection).await?),
                 None => None,
             };
-            let (prompt, pending_pin) = self
-                .build_native_prompt(config, Some(&binding), workspace, false)
-                .await;
+            let (prompt, pending_pin) =
+                self.build_native_prompt(config, Some(&binding), workspace, false);
             if let Some((session_id, key, prefix)) = pending_pin {
                 self.session_prefixes
                     .set_native_prefix(session_id, key, prefix);

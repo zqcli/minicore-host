@@ -1,6 +1,6 @@
 use crate::control::{CallerContext, ConnectionRegistry};
 use crate::session::SessionController;
-use crate::storage::{AgentRecord, AgentStore};
+use crate::storage::{AgentRecord, AgentStore, PromptInheritance};
 use crate::types::{AgentInfo, SessionLoadFailure};
 use crate::{MemoryHistory, ResourceResolver};
 

@@ -49,6 +49,7 @@ fn fixture() -> (tempfile::TempDir, SessionStore) {
                 agent_config_revision: 1,
                 config_revision: 1,
                 effective_config: SessionConfig::default(),
+                prompt_inheritance: Default::default(),
                 parent: None,
                 delegation_root: None,
                 closed: None,

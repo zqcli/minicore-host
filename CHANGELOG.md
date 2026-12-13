@@ -1,12 +1,20 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.17.2` · **Updated**: `2026-12-12`
+> - **Baseline**: `0.17.3` · **Updated**: `2026-12-13`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
 
 ## Unreleased
+
+## 0.17.3 — 2026-12-13
+
+- Retry eligible pre-delivery rejections, including HTTP 425 and 500, within the original attempt and time budgets. An HTTP status alone no longer overrides an unknown delivery or a permanent failure.
+- Report nonzero Bash exits and signal termination as failed tool results while retaining output, process facts and the ability to continue the Turn.
+- Guide Agents toward targeted file tools, checking prior effects before continuing work, and keeping credentials out of history-based workflows.
+- Keep the working directory in native prompts without automatically reading the root `AGENTS.md`. Top-level and delegated Agents read rules for the project and task at hand.
+- Simplify delegation and AGY bridge prompts. Preserve explicit Session Role and instruction overrides independently through restart, fork and compaction. Older records without inheritance information retain both saved fields.
 
 ## 0.17.2 — 2026-12-12
 

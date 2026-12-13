@@ -24,9 +24,7 @@ mod transport;
 #[cfg(test)]
 mod tests;
 
-use extract::{
-    MAX_ERROR_MESSAGE_CHARS, is_context_overflow_code, is_quota_code, redact_and_bound, summary,
-};
+use extract::{MAX_ERROR_MESSAGE_CHARS, redact_and_bound, summary};
 pub(crate) use extract::{
     UpstreamError, extract_upstream_error, extract_upstream_error_value, retry_after,
 };
@@ -332,23 +330,22 @@ pub(crate) async fn http_json_success(
 pub(crate) fn http_rejection(mut source: ResponseContext, body: &[u8]) -> ModelError {
     let ext = extract_upstream_error(body, source.secrets());
     source.record_request_id(ext.request_id.as_deref());
-    let (kind, retry) = match source.status {
-        401 | 403 => (ModelErrorKind::AuthRejected, false),
-        408 => (ModelErrorKind::Timeout, true),
-        429 if ext.has_code(is_quota_code) => (ModelErrorKind::QuotaExceeded, false),
-        429 => (ModelErrorKind::RateLimited, true),
-        400 | 404 | 413 | 422 if ext.has_code(is_context_overflow_code) => {
-            (ModelErrorKind::ContextOverflow, false)
-        }
-        400 | 404 | 413 | 422 => (ModelErrorKind::InvalidRequest, false),
-        500 => (ModelErrorKind::Unavailable, true),
-        502 | 503 | 504 | 529 => (ModelErrorKind::ProviderUnavailable, true),
-        501..=599 => (ModelErrorKind::Unavailable, true),
-        400..=499 => (ModelErrorKind::InvalidRequest, false),
+    let (kind, retry) = match (source.status, ext.permanent_kind()) {
+        (401 | 403, _) => (ModelErrorKind::AuthRejected, false),
+        (429, Some(ModelErrorKind::QuotaExceeded)) => (ModelErrorKind::QuotaExceeded, false),
+        (429, permanent) => (ModelErrorKind::RateLimited, permanent.is_none()),
+        (_, Some(kind)) => (kind, false),
+        (408, _) => (ModelErrorKind::Timeout, true),
+        (425 | 500, _) => (ModelErrorKind::Unavailable, true),
+        (502 | 503 | 504 | 529, _) => (ModelErrorKind::ProviderUnavailable, true),
+        (500..=599, _) => (ModelErrorKind::Unavailable, false),
+        (400..=499, _) => (ModelErrorKind::InvalidRequest, false),
         _ => (ModelErrorKind::UpstreamUnclassified, false),
     };
     let diag = source.http_summary(kind, ext.message.as_deref());
-    let err = if retry {
+    let err = if ext.has_response_progress && source.status != 429 {
+        ModelError::started(kind, diag)
+    } else if retry {
         ModelError::not_started(kind, source.retry_delay(), diag)
     } else {
         ModelError::permanent(kind, DeliveryState::NotStarted, diag)

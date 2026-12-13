@@ -415,6 +415,7 @@ async fn model_and_tool_primitives_preserve_original_ids_and_history() {
 #[tokio::test]
 async fn malformed_or_truncated_stream_never_becomes_success_or_retries() {
     let cases = vec![
+        String::new(),
         "data: [DONE]\n\n".to_owned(),
         "data: {invalid}\n\n".to_owned(),
         frame(json!({}), Some("stop")) + "data: [DONE]\n\n",
@@ -429,11 +430,16 @@ async fn malformed_or_truncated_stream_never_becomes_success_or_retries() {
             + "data: [DONE]\n\n",
     ];
     for body in cases {
-        let fixture = Fixture::start(vec![Reply::sse(body)]).await;
-        let report = call(provider(&fixture.endpoint), ToolSet::default()).await;
+        let fixture = Fixture::start(vec![Reply::sse(body), Reply::sse(final_text("ok"))]).await;
+        let options = ExecutionOptions {
+            model_retry_attempts: 2,
+            ..call_options()
+        };
+        let report =
+            call_with_options(provider(&fixture.endpoint), ToolSet::default(), options).await;
         let error = failure(&report);
         assert_eq!(*error.retry_hint(), RetryHint::Never);
-        assert!(report.outcome.is_err());
+        assert_eq!(report.attempts, 1);
         assert_eq!(fixture.finish().await.len(), 1);
     }
 }
@@ -472,6 +478,25 @@ async fn runtime_is_the_only_retry_owner_and_retries_transient_rejections_only()
             ModelErrorKind::ProviderUnavailable,
         ),
         (529, json!({}), 2, ModelErrorKind::ProviderUnavailable),
+        (501, json!({}), 1, ModelErrorKind::Unavailable),
+        (
+            500,
+            json!({"error":{"code":"insufficient_quota"}}),
+            1,
+            ModelErrorKind::QuotaExceeded,
+        ),
+        (
+            503,
+            json!({"error":{"type":"invalid_request_error"}}),
+            1,
+            ModelErrorKind::InvalidRequest,
+        ),
+        (
+            500,
+            json!({"response":{"usage":{},"error":{"type":"server_error"}}}),
+            1,
+            ModelErrorKind::Unavailable,
+        ),
         (
             400,
             json!({"error":{"message":"bad request"}}),
@@ -497,6 +522,7 @@ async fn runtime_is_the_only_retry_owner_and_retries_transient_rejections_only()
         };
         let report =
             call_with_options(provider(&fixture.endpoint), ToolSet::default(), options).await;
+        assert_eq!(usize::from(report.attempts), expected);
         if expected == 2 {
             assert!(report.outcome.is_ok());
         } else {
@@ -611,8 +637,11 @@ async fn official_overload_http_still_requires_attempt_and_time_budget() {
 }
 
 #[tokio::test]
-async fn bare_502_503_504_529_408_and_5xx_classify_by_http_status_without_magic_body_phrases() {
+async fn transient_http_rejections_retry_without_magic_body_phrases() {
     for (status, raw_body) in [
+        (408, ""),
+        (425, ""),
+        (500, "{}"),
         (502, ""),
         (503, "{}"),
         (
@@ -640,8 +669,8 @@ async fn bare_502_503_504_529_408_and_5xx_classify_by_http_status_without_magic_
 
     for (status, expected_kind) in [
         (408, ModelErrorKind::Timeout),
+        (425, ModelErrorKind::Unavailable),
         (500, ModelErrorKind::Unavailable),
-        (501, ModelErrorKind::Unavailable),
         (502, ModelErrorKind::ProviderUnavailable),
         (503, ModelErrorKind::ProviderUnavailable),
         (504, ModelErrorKind::ProviderUnavailable),
@@ -2313,8 +2342,8 @@ async fn chat_sse_rejection_and_fallback_keep_source_without_replaying_started_o
 }
 
 #[tokio::test]
-async fn transient_http_retry_after_is_preserved_without_claiming_safe_delivery() {
-    for status in [408, 500, 502, 503, 504, 529] {
+async fn transient_http_rejections_respect_retry_after_cap_and_deadline() {
+    for status in [408, 425, 500, 502, 503, 504, 529] {
         for (timeout, wait) in [(120, 60), (3, 10)] {
             let fixture = Fixture::start(vec![
                 Reply::Full {

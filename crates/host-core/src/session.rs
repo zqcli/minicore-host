@@ -2,7 +2,7 @@ use crate::backend::HistoryBackend;
 use crate::control::{CallerContext, ConnectionRegistry};
 use crate::diagnostics::{self as diagnostic, Record};
 use crate::resources::ResourceResolver;
-use crate::storage::{HistoryEntry, HistoryRecord, SessionRecord, SessionStore};
+use crate::storage::{HistoryEntry, HistoryRecord, PromptInheritance, SessionRecord, SessionStore};
 use crate::types::*;
 use futures_util::FutureExt;
 use minicore_host_protocol::*;

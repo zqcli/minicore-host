@@ -104,6 +104,7 @@ impl Fixture {
                     agent_config_revision: 1,
                     config_revision: 1,
                     effective_config: SessionConfig::default(),
+                    prompt_inheritance: Default::default(),
                     parent: None,
                     delegation_root: None,
                     closed: None,
@@ -271,6 +272,19 @@ fn stable_identity_discovery_and_atomic_object_roundtrip() {
     assert_eq!(root.load_host::<HostConfig>().unwrap().unwrap().id, id);
 }
 #[test]
+fn sessions_without_prompt_inheritance_keep_saved_fields() {
+    let f = Fixture::new();
+    let path = f.session.canonical_path().join("session.json");
+    let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    json["data"]
+        .as_object_mut()
+        .unwrap()
+        .remove("prompt_inheritance");
+    fs::write(path, serde_json::to_vec(&json).unwrap()).unwrap();
+    let flags = f.session.load().unwrap().data.prompt_inheritance;
+    assert!(!flags.role && !flags.instructions);
+}
+#[test]
 fn unsupported_objects_and_ownership_mismatch_are_not_rewritten() {
     let f = Fixture::new();
     let path = f.session.canonical_path().join("session.json");
@@ -337,6 +351,7 @@ fn memory_records_create_no_files_and_cannot_open_a_journal() {
                 agent_config_revision: 1,
                 config_revision: 1,
                 effective_config: SessionConfig::default(),
+                prompt_inheritance: Default::default(),
                 parent: None,
                 delegation_root: None,
                 closed: None,
@@ -1096,6 +1111,7 @@ fn broken_default_session_does_not_block_agent_record_or_healthy_sibling_initial
                 agent_config_revision: 1,
                 config_revision: 1,
                 effective_config: SessionConfig::default(),
+                prompt_inheritance: Default::default(),
                 parent: None,
                 delegation_root: None,
                 closed: None,
@@ -1150,6 +1166,7 @@ fn create_sibling_session(agent: &AgentStore) -> SessionStore {
                 agent_config_revision: 1,
                 config_revision: 1,
                 effective_config: SessionConfig::default(),
+                prompt_inheritance: Default::default(),
                 parent: None,
                 delegation_root: None,
                 closed: None,

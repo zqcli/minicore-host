@@ -20,10 +20,14 @@ fn http_status_classification_and_redacted_passthrough() {
             assert!(matches!(err.retry_hint(), RetryHint::Retryable { .. }));
         }
     }
-    for status in [500_u16, 501] {
+    for status in [425_u16, 500] {
         let err = http_rejection(ResponseContext::fixture(status), b"{}");
         assert_eq!(err.kind(), ModelErrorKind::Unavailable);
         assert!(matches!(err.retry_hint(), RetryHint::Retryable { .. }));
+    }
+    for status in [501_u16, 505, 599] {
+        let err = http_rejection(ResponseContext::fixture(status), b"{}");
+        assert_eq!(*err.retry_hint(), RetryHint::Never);
     }
     assert!(matches!(
         http_rejection(ResponseContext::fixture(408), b"").retry_hint(),

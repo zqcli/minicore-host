@@ -5,7 +5,7 @@ use crate::acp::{AgyHarnessConfig, AgyHarnessRunner, resolve_agy_launch};
 use crate::runtime_resources::{
     prompt::{
         AgentPromptContext, BoundPrompt, PrefixConfigKey, build_external_harness_agent_context,
-        build_external_harness_prompt, build_mcp_agent_context_note, load_workspace_agents_md,
+        build_external_harness_prompt, build_mcp_agent_context_note,
     },
     resolver::{ProductionResources, session_invalid},
 };
@@ -106,7 +106,7 @@ impl ProductionResources {
             .await
     }
 
-    pub(super) async fn build_native_prompt(
+    pub(super) fn build_native_prompt(
         &self,
         config: &SessionConfig,
         binding: Option<&PreparedTurnBinding>,
@@ -116,7 +116,6 @@ impl ProductionResources {
         BoundPrompt,
         Option<(SessionId, PrefixConfigKey, Vec<ModelMessage>)>,
     ) {
-        let is_delegated = binding.is_some_and(PreparedTurnBinding::is_delegated);
         let agent_binding = binding.and_then(|binding| {
             config
                 .tools
@@ -136,37 +135,15 @@ impl ProductionResources {
                 PrefixConfigKey::from_config(config),
             )
         });
-        let workspace_root = workspace
-            .as_ref()
-            .map(|workspace| workspace.root().to_path_buf());
-        let (mut prompt, pending_pin) = if let Some((session_id, key)) = pin_target.as_ref() {
+        let pinned = pin_target.as_ref().and_then(|(session_id, key)| {
             if !use_cache {
                 self.session_prefixes.invalidate(session_id);
+                return None;
             }
-            if use_cache
-                && let Some(pinned) = self.session_prefixes.get_native_prefix(session_id, key)
-            {
-                (BoundPrompt::from_prefix(pinned, workspace), None)
-            } else {
-                let workspace_agents_md = if !is_delegated {
-                    if let Some(root) = &workspace_root {
-                        load_workspace_agents_md(root.clone()).await
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                let built = BoundPrompt::new(
-                    &self.prompts.host,
-                    &config.role.instructions,
-                    &config.instructions,
-                    workspace,
-                )
-                .with_workspace_agents_md(workspace_agents_md);
-                let pin = Some((session_id.clone(), key.clone(), built.prefix().to_vec()));
-                (built, pin)
-            }
+            self.session_prefixes.get_native_prefix(session_id, key)
+        });
+        let (mut prompt, pending_pin) = if let Some(prefix) = pinned {
+            (BoundPrompt::from_prefix(prefix, workspace), None)
         } else {
             let built = BoundPrompt::new(
                 &self.prompts.host,
@@ -174,7 +151,10 @@ impl ProductionResources {
                 &config.instructions,
                 workspace,
             );
-            (built, None)
+            let pin = pin_target
+                .as_ref()
+                .map(|(id, key)| (id.clone(), key.clone(), built.prefix().to_vec()));
+            (built, pin)
         };
         if let Some((source, capability, scopes)) = agent_binding {
             let tail_session = source.session.clone();

@@ -393,12 +393,15 @@ mod native {
         }
         match status {
             CommandStatus::Cancelled => Err(ToolError::Cancelled),
-            // Output gathered before the deadline explains what the command was doing.
-            CommandStatus::TimedOut => crate::local_tools::failed(result.for_model_spilled(&id)),
+            CommandStatus::Exited if result.exit_code == Some(0) => {
+                completed(result.for_model_spilled(&id))
+            }
+            CommandStatus::Exited | CommandStatus::TimedOut => {
+                crate::local_tools::failed(result.for_model_spilled(&id))
+            }
             CommandStatus::Failed => Err(ToolError::internal(
                 "command runner failed without a concrete exit status",
             )),
-            CommandStatus::Exited => completed(result.for_model_spilled(&id)),
         }
     }
 }

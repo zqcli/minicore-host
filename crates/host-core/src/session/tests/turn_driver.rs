@@ -70,8 +70,9 @@ async fn upstream_reason_and_source_survive_turn_result_state_and_saved_terminal
     assert!(
         matches!(&saved.last().unwrap().entry, HistoryEntry::TurnFinished { outcome: TurnOutcome::Failed, reason: Some(reason), .. } if reason == fault.message())
     );
-    // The transient 503 may retry once, then stops without failure-pausing.
-    assert_eq!(model.calls.load(Ordering::SeqCst), 2);
+    // The upstream 503 cannot authorize replay when delivery is unknown.
+    assert_eq!(model.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(result.info.model_attempts, [1]);
     assert!(
         fixture
             .session
