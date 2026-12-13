@@ -1,12 +1,17 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.17.3` · **Updated**: `2026-12-13`
+> - **Baseline**: `0.17.4` · **Updated**: `2026-12-13`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
 
 ## Unreleased
+
+## 0.17.4 — 2026-12-13
+
+- Let embedders exclude their own credential environment variables from local tools across reloads.
+- Release the remote operator when an embedded listener stops, even if its key matches the underlying Host key. The standalone remote configuration is unchanged.
 
 ## 0.17.3 — 2026-12-13
 

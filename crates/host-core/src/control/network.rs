@@ -81,21 +81,23 @@ impl ConnectionRegistry {
         let candidate = candidate.map(AccessKey::new).transpose()?;
         let mut state = self.state.lock().expect("connection mutex poisoned");
         let result = publish()?;
-        let before_matches = {
+        // Stopping an embedded listener must release its operator immediately,
+        // even when the underlying Host happens to use the same key.
+        let stopping = is_override && candidate.is_none() && state.override_network_key.is_some();
+        let revoke = stopping || {
             let new_effective = if is_override {
                 candidate.as_ref().or(state.config_network_key.as_ref())
             } else {
                 state.override_network_key.as_ref().or(candidate.as_ref())
             };
-            Self::keys_equal(state.effective_network_key(), new_effective)
+            !Self::keys_equal(state.effective_network_key(), new_effective)
         };
         if is_override {
             state.override_network_key = candidate;
         } else {
             state.config_network_key = candidate;
         }
-        let changed = !before_matches;
-        let (revoked_connections, released_operator) = if changed {
+        let (revoked_connections, released_operator) = if revoke {
             self.revoke_network_connections(&mut state)
         } else {
             (0, false)
@@ -103,7 +105,7 @@ impl ConnectionRegistry {
         let status = state.network_status();
         let control_revision = state.revision;
         drop(state);
-        if changed {
+        if revoke {
             if revoked_connections > 0 || released_operator {
                 self.emit_control_changed(
                     "network_revoked",

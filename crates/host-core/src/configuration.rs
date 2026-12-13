@@ -116,12 +116,14 @@ pub struct ToolEnvironmentExclusions(Arc<Mutex<BTreeSet<String>>>);
 impl ToolEnvironmentExclusions {
     fn new(config: &HostConfig) -> Self {
         let exclusions = Self(Arc::default());
-        exclusions.include(config);
+        exclusions.include(config.credential_environment_names());
         exclusions
     }
-    pub(crate) fn include(&self, config: &HostConfig) {
-        let mut names = self.0.lock().expect("tool environment mutex poisoned");
-        names.extend(config.credential_environment_names());
+    pub(crate) fn include(&self, names: impl IntoIterator<Item = String>) {
+        self.0
+            .lock()
+            .expect("tool environment mutex poisoned")
+            .extend(names);
     }
     /// Snapshot at child-launch filtering time. The lock is released before
     /// command construction or spawn; already-started children are unaffected.

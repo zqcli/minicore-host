@@ -1,5 +1,5 @@
 > - **Purpose**: Normative backend, object-ownership, execution, and protocol specification (single source of truth for Host semantics).
-> - **Baseline**: `0.17.3` (design `v4.11.22`) · **Updated**: `2026-12-13`
+> - **Baseline**: `0.17.4` (design `v4.11.22`) · **Updated**: `2026-12-13`
 > - **Update when**: Changing any protocol schema, ownership boundary, Turn/delegation/tree rule, persistence semantics, or acceptance invariant. Keep operational config details in `docs/guide.md`.
 
 **设计基线：v4.11.22｜2026-12-03。** Host 管理自身与直属对象，其他 Host 的连接与调用归工具。对象按直接归属标识，会话内操作复用已有 Session 调用上下文；普通消息正文仅为 text。异步委派采用 DSH 模式：启动工具返回受理事实后结束，子 Session 独立执行，最终结果作为新消息通知原直接父方。主会话与委派子会话遵循统一的权威运行生命周期状态 `SessionStatus`（`idle`／`running`／`waiting_input`／`paused`／`compacting`／`blocked`／`closing`／`closed`）与正交的 `last_outcome`（`completed`／`failed`／`cancelled`）：每轮 Turn 结束后会话回到 `idle` 并保留完整上下文，随时可接受后续消息；仅显式关闭（`closed`）或内存 LRU 回收（`released`）后不可再投递。SessionController 通过可复用的 `InputLanes` 抽象分别持有独立的 User 队列（`next_step` / `next_turn`）与 Agent 队列（`agent_next_step` / `agent_next_turn`），由既有任务唯一驱动完整 Turn，并保持人工优先消费顺序；同 workspace 的内部 Runtime 提供模型调用和工具执行原语。`MessageSource::Agent` 由 Host 权威补齐 `member`、`agent_name`、`role`、`relation` 与 `message_kind`，Agent 来源的 `Input context` 额外附带 `mode` 与 `received_at`。`AgentSummary` 与 `SessionSummary` 暴露 `role`、`status`、`last_outcome` 与双通道排队计数。模型响应结束、Turn 结束和子执行结束分别表达。核心流程保留明确的状态、交接与竞争边界；辅助接口首版提供实际对接所需的基本功能。回执、事件、状态、读取、持久记录、执行交接、配置、错误与交互共用已有身份和类型定义，各自表达对应事实。
@@ -1991,6 +1991,8 @@ host.reload 遵守“对象身份与配置”的整体提交规则，并受 Host
 配置发布与旧认证失效使用同一业务边界，网络断开的实际完成不能延后失效。未接受的旧认证请求不得在该边界之后进入业务；此前已由本 Host 的直接所有者接受的工作继续，其内部后续步骤不重新当成客户端新请求；外部调用者随后发起的新请求仍检查当前资格。密钥未变、校验失败、配置冲突或实际变更含需重启项时，不提前切换密钥或撤销旧连接。
 
 密钥更新若使当前操作连接的认证失效，同时释放该连接的操作权；未受影响的可信 stdio 或同进程操作连接继续持有。已接受业务及 Agent／Session 执行继续。使用新密钥重新连接时按新连接先到规则确定资格，不恢复旧关系。发起 reload 的连接也可能断开、未收到回执；已接受更新仍由 Host 管理，之后可按原 operation_id 查询仍存在的操作事实，或读取当前配置状态，不能将断线当作更新失败或自动重做。
+
+嵌入端按需启动的网络入口使用运行时密钥覆盖。关闭该入口并撤销覆盖时，应立即撤销现有网络连接及其操作权，即使底层配置密钥相同。这是停止接入，不是同密钥重载。嵌入端通过环境变量读取密钥时，在接受 Turn 前将变量名加入 Host 的本地工具环境排除集合，重载后仍然有效。
 
 ## TUI 的对象选择与接入职责
 

@@ -76,7 +76,13 @@ async fn published_names_are_cumulative_deduplicated_and_host_local() {
     )))
     .unwrap();
     let view = host.configuration.tool_environment.clone();
-    let original = ["TASK066_MODEL_A", "TASK066_MODEL_B", "TASK066_NETWORK_A"];
+    host.exclude_tool_environment_variable("TASK066_EMBEDDER");
+    let original = [
+        "TASK066_EMBEDDER",
+        "TASK066_MODEL_A",
+        "TASK066_MODEL_B",
+        "TASK066_NETWORK_A",
+    ];
     names(&view, &original);
     let other = Host::memory_configured(prepared(config(&["TASK066_OTHER"], None))).unwrap();
     let other_view = other.configuration.tool_environment.clone();
@@ -95,6 +101,7 @@ async fn published_names_are_cumulative_deduplicated_and_host_local() {
     names(
         &view,
         &[
+            "TASK066_EMBEDDER",
             "TASK066_MODEL_A",
             "TASK066_MODEL_B",
             "TASK066_NETWORK_A",

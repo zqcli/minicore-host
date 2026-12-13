@@ -30,6 +30,14 @@ fn describe_models(snap: &PublishedConfiguration) -> Vec<ModelDescription> {
 }
 
 impl Host {
+    /// Before accepting turns, exclude an embedder credential's environment
+    /// variable name (never its value) from local tool launches for this Host.
+    pub fn exclude_tool_environment_variable(&self, name: &str) {
+        self.configuration
+            .tool_environment
+            .include([name.to_owned()]);
+    }
+
     pub fn config_get(&self, c: &CallerContext) -> Result<HostConfigDescription, Fault> {
         self.access.read(c, || {
             let st = self.config_state();
@@ -389,7 +397,9 @@ impl Host {
                 directories: cand.directories,
                 resources: Some(cand.resources),
             });
-            self.configuration.tool_environment.include(&snap.config);
+            self.configuration
+                .tool_environment
+                .include(snap.config.credential_environment_names());
             Ok(std::mem::replace(&mut st.snapshot, snap))
         });
         match published {

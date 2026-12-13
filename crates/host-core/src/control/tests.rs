@@ -231,7 +231,12 @@ fn local_operator_handoff_reclaim_and_override_survive_config_reload() {
         Some(FaultKind::HostAccessInvalid)
     );
 
-    // Clearing runtime override kicks remote and allows local to reclaim.
+    // Reloading the same key keeps the client; clearing the override still
+    // kicks the remote operator before the terminal reclaims control.
+    registry
+        .publish_network(Some(FIRST.into()), || Ok(()))
+        .unwrap();
+    assert!(registry.accept(&remote.caller(), || Ok(())).is_ok());
     registry.set_network_override(None).unwrap();
     assert_eq!(
         registry.network_status(),
