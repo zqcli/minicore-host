@@ -286,3 +286,28 @@ fn cross_workspace_paths_require_approval_in_ask_and_allow_in_auto() {
         );
     }
 }
+
+#[test]
+fn apply_patch_approves_all_targets_without_echoing_content() {
+    let root = tempfile::tempdir().unwrap();
+    let ask = Policy::new(ApprovalMode::Ask, true, true, Some(root.path().to_owned()));
+    let mut patch = String::from("*** Begin Patch\n");
+    for i in 0..13 {
+        patch.push_str(&format!("*** Add File: new-{i}\n+private text\n"));
+    }
+    patch.push_str("*** Update File: ../external.txt\n@@\n-old\n+new\n*** End Patch");
+    let input = request("apply_patch", json!({"patch":patch}));
+    let extra = request("apply_patch", json!({"patch":patch,"unknown":true}));
+    assert!(matches!(
+        ask.decide(extra.request()).unwrap(),
+        ToolDecision::InvalidInvocation { .. }
+    ));
+    let ToolDecision::RequireApproval { request } = ask.decide(input.request()).unwrap() else {
+        panic!("expected a single approval request")
+    };
+    assert_eq!(request.risk, ApprovalRisk::High);
+    let prompt = request.prompt.as_str();
+    assert_eq!(prompt.lines().count(), 15);
+    assert!(prompt.contains("Update ../external.txt (outside workspace: "));
+    assert!(!prompt.contains("private text"));
+}

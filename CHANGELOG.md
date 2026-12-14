@@ -1,12 +1,17 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.17.4` · **Updated**: `2026-12-13`
+> - **Baseline**: `0.17.5` · **Updated**: `2026-12-14`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
 
 ## Unreleased
+
+## 0.17.5 — 2026-12-14
+
+- Add opt-in native [`apply_patch`](docs/guide.md#multi-file-patches) for
+  exact multi-file text changes with one approval and per-file change records.
 
 ## 0.17.4 — 2026-12-13
 

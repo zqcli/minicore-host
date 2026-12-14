@@ -1,7 +1,10 @@
 #[cfg(windows)]
 use super::windows;
-use super::{EditInput, Failure, WriteInput, canonicalize_best_effort, validate_path_str};
-use crate::local_tools::{Binding, check, completed};
+use super::{
+    EditInput, Failure, PatchInput, WriteInput, canonicalize_best_effort, parse_patch,
+    validate_path_str,
+};
+use crate::local_tools::{Binding, check, completed, failed};
 use crate::workspace::{
     EditOutcome, FileSnapshot, SnapshotReadError, Workspace, capture_file_snapshot,
     has_git_metadata_component, is_git_metadata_name, normalize_relative_path,
@@ -14,6 +17,7 @@ use serde_json::{Value, json};
 #[cfg(not(windows))]
 use std::fs::File;
 use std::{
+    collections::HashSet,
     fs,
     io::{self, Write},
     path::{Component, Path, PathBuf},
@@ -34,7 +38,10 @@ pub(crate) async fn edit(
             "edit text must not contain NUL bytes",
         ));
     }
-    mutate(binding, id, Mutation::Edit(input), context).await
+    mutate(binding, context, move |binding, context| {
+        mutate_sync(binding, &id, Mutation::Edit(input), context)
+    })
+    .await
 }
 
 pub(crate) async fn write(
@@ -48,7 +55,22 @@ pub(crate) async fn write(
             "content must not contain NUL bytes",
         ));
     }
-    mutate(binding, id, Mutation::Write(input), context).await
+    mutate(binding, context, move |binding, context| {
+        mutate_sync(binding, &id, Mutation::Write(input), context)
+    })
+    .await
+}
+
+pub(crate) async fn apply_patch(
+    binding: Arc<Binding>,
+    id: ToolCallId,
+    input: PatchInput,
+    context: ToolContext,
+) -> Result<ToolExecutionOutcome, ToolError> {
+    mutate(binding, context, move |binding, context| {
+        patch_sync(binding, &id, &input.patch, context)
+    })
+    .await
 }
 
 enum Mutation {
@@ -67,9 +89,8 @@ impl Mutation {
 
 async fn mutate(
     binding: Arc<Binding>,
-    id: ToolCallId,
-    input: Mutation,
     context: ToolContext,
+    run: impl FnOnce(&Binding, &ToolContext) -> Result<ToolExecutionOutcome, ToolError> + Send + 'static,
 ) -> Result<ToolExecutionOutcome, ToolError> {
     let guard = tokio::select! {
         biased;
@@ -82,7 +103,7 @@ async fn mutate(
         // The file worker owns the whole source/commit/observation boundary,
         // even if its async waiter is dropped. Other Workspace clones wait.
         let _guard = guard;
-        mutate_sync(&binding, &id, input, &context)
+        run(&binding, &context)
     })
     .await
     .map_err(|err| {
@@ -223,26 +244,122 @@ fn capture(path: &Path, context: Option<&ToolContext>) -> Result<FileSnapshot, F
     })
 }
 
+struct FileChange<'a> {
+    path: &'a str,
+    destination: WriteTarget,
+    before: FileSnapshot,
+}
+
+impl<'a> FileChange<'a> {
+    fn capture(
+        workspace: &Workspace,
+        path: &'a str,
+        context: &ToolContext,
+    ) -> Result<Self, Failure> {
+        check(context)?;
+        let destination = write_target(workspace, path)?;
+        if destination.target.to_str().is_none() {
+            return Err(Failure::Invalid("non-UTF-8 path"));
+        }
+        let before = capture(&destination.target, Some(context))?;
+        Ok(Self {
+            path,
+            destination,
+            before,
+        })
+    }
+
+    // The commit point precedes directory sync. If sync fails, report the
+    // error but still record the replacement/deletion that really happened.
+    fn commit(
+        &self,
+        workspace: &Workspace,
+        bytes: Option<&[u8]>,
+        context: &ToolContext,
+        applied: &mut bool,
+    ) -> Result<(), Failure> {
+        check(context)?;
+        let target = &self.destination.target;
+        let parent = target.parent().expect("validated file has a parent");
+        let temporary = if let Some(bytes) = bytes {
+            fs::create_dir_all(parent)?;
+            let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+            if matches!(self.before, FileSnapshot::Content(_)) {
+                #[cfg(not(windows))]
+                temporary
+                    .as_file()
+                    .set_permissions(fs::metadata(target)?.permissions())?;
+                #[cfg(windows)]
+                windows::preserve_permissions(target, &temporary)?;
+            }
+            for chunk in bytes.chunks(64 * 1024) {
+                check(context)?;
+                temporary.write_all(chunk)?;
+            }
+            temporary.as_file().sync_all()?;
+            Some(temporary)
+        } else {
+            None
+        };
+        check(context)?;
+        // This detects changed targets, not hostile cross-process races.
+        if write_target(workspace, self.path)?.target != *target
+            || capture(target, Some(context))? != self.before
+        {
+            return Err(Failure::Conflict("target changed before commit"));
+        }
+        check(context)?;
+        if let Some(temp) = temporary {
+            if self.before == FileSnapshot::Missing {
+                temp.persist_noclobber(target)
+            } else {
+                temp.persist(target)
+            }
+            .map_err(|error| Failure::Io(error.error))?;
+        } else {
+            fs::remove_file(target)?;
+        }
+        *applied = true;
+        #[cfg(not(windows))]
+        File::open(parent)?.sync_all()?;
+        #[cfg(windows)]
+        windows::sync_directory(parent)?;
+        Ok(())
+    }
+
+    // Cancellation cannot erase an already committed edit. The journal always
+    // identifies the actual absolute path, even outside the workspace.
+    fn observe(self, binding: &Binding, id: &ToolCallId, applied: bool) -> Result<(), ToolError> {
+        let target = self.destination.target;
+        let after = capture(&target, None).unwrap_or(FileSnapshot::Unknown);
+        binding
+            .sink
+            .edit(
+                id,
+                target
+                    .into_os_string()
+                    .into_string()
+                    .expect("validated UTF-8 target"),
+                self.before,
+                after,
+                if applied {
+                    EditOutcome::Applied
+                } else {
+                    EditOutcome::NotApplied
+                },
+            )
+            .map_err(|_| ToolError::internal("failed to record captured file edit"))
+    }
+}
+
 fn mutate_sync(
     binding: &Binding,
     id: &ToolCallId,
     input: Mutation,
     context: &ToolContext,
 ) -> Result<ToolExecutionOutcome, ToolError> {
-    check(context)?;
     let raw_path = input.path().to_owned();
-    let WriteTarget {
-        display_path: path,
-        target,
-    } = match write_target(&binding.workspace, &raw_path) {
-        Ok(value) => value,
-        Err(error) => return error.result(),
-    };
-    let Some(record_path) = target.to_str() else {
-        return Failure::Invalid("non-UTF-8 path").result();
-    };
-    let record_path = record_path.to_owned();
-    let before = match capture(&target, Some(context)) {
+    let file = match FileChange::capture(&binding.workspace, &raw_path, context) {
         Ok(value) => value,
         Err(error) => return error.result(),
     };
@@ -251,7 +368,7 @@ fn mutate_sync(
         let (bytes, replacements) = match input {
             Mutation::Write(input) => (input.content.into_bytes(), None),
             Mutation::Edit(input) => {
-                let FileSnapshot::Content(bytes) = &before else {
+                let FileSnapshot::Content(bytes) = &file.before else {
                     return Err(Failure::Invalid("edit target does not exist"));
                 };
                 let source = std::str::from_utf8(bytes)
@@ -276,66 +393,88 @@ fn mutate_sync(
                 (bytes, Some(count))
             }
         };
-        check(context)?;
-        let parent = target.parent().expect("validated file has a parent");
-        fs::create_dir_all(parent)?;
-        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-        if matches!(before, FileSnapshot::Content(_)) {
-            #[cfg(not(windows))]
-            temporary
-                .as_file()
-                .set_permissions(fs::metadata(&target)?.permissions())?;
-            #[cfg(windows)]
-            windows::preserve_permissions(&target, &temporary)?;
-        }
-        for chunk in bytes.chunks(64 * 1024) {
-            check(context)?;
-            temporary.write_all(chunk)?;
-        }
-        temporary.as_file().sync_all()?;
-        check(context)?;
-        // Detect a changed target before committing. No cross-process lock or
-        // hostile concurrent filesystem mutation is claimed by this local tool.
-        write_target(&binding.workspace, &raw_path)?;
-        if capture(&target, Some(context))? != before {
-            return Err(Failure::Conflict(
-                "target changed before atomic replacement",
-            ));
-        }
-        check(context)?;
-        temporary
-            .persist(&target)
-            .map_err(|error| Failure::Io(error.error))?;
-        applied = true;
-        #[cfg(not(windows))]
-        File::open(parent)?.sync_all()?;
-        #[cfg(windows)]
-        windows::sync_directory(parent)?;
-        Ok(json!({"status":"applied","path":path,"bytes":bytes.len(),"replacements":replacements}))
-    })();
-    // Retain the resolved target even if it is outside the workspace or the
-    // Session later changes its workspace. Approval happens before execution.
-    // Cancellation cannot erase an already committed replacement.
-    let after = capture(&target, None).unwrap_or(FileSnapshot::Unknown);
-    binding
-        .sink
-        .edit(
-            id,
-            record_path,
-            before,
-            after,
-            if applied {
-                EditOutcome::Applied
-            } else {
-                EditOutcome::NotApplied
-            },
+        file.commit(&binding.workspace, Some(&bytes), context, &mut applied)?;
+        Ok(
+            json!({"status":"applied","path":file.destination.display_path,"bytes":bytes.len(),"replacements":replacements}),
         )
-        .map_err(|_| ToolError::internal("failed to record captured file edit"))?;
+    })();
+    file.observe(binding, id, applied)?;
     match result {
         Ok(value) => completed(value),
         Err(Failure::Control(error)) => Err(error),
-        Err(error) => crate::local_tools::failed(
+        Err(error) => failed(
             json!({"status":"failed","write_outcome":if applied { "applied" } else { "not_applied" },"error":error.value()}),
         ),
     }
+}
+
+fn patch_sync(
+    binding: &Binding,
+    id: &ToolCallId,
+    patch: &str,
+    context: &ToolContext,
+) -> Result<ToolExecutionOutcome, ToolError> {
+    let files = match parse_patch(patch) {
+        Ok(files) => files,
+        Err(reason) => return Failure::Invalid(reason).result(),
+    };
+    // Finish every read and match under the same workspace guard before
+    // creating any directories, temporary files or journal records.
+    let mut plan = Vec::with_capacity(files.len());
+    for file in files {
+        let path = file.path;
+        let prepared = FileChange::capture(&binding.workspace, path, context).and_then(|change| {
+            let bytes = file.replacement(&change.before, context)?;
+            Ok((change, bytes))
+        });
+        match prepared {
+            Ok(item) => plan.push(item),
+            Err(Failure::Control(error)) => return Err(error),
+            Err(error) => {
+                return failed(
+                    json!({"status":"failed","failed":path,"applied":[],"error":error.value()}),
+                );
+            }
+        }
+    }
+    let targets: HashSet<_> = plan
+        .iter()
+        .map(|(file, _)| file.destination.target.as_path())
+        .collect();
+    if targets.len() != plan.len()
+        || targets.iter().any(|path| {
+            path.ancestors()
+                .skip(1)
+                .any(|parent| targets.contains(parent))
+        })
+    {
+        return Failure::Invalid("patch paths must be distinct and cannot contain another target")
+            .result();
+    }
+    let mut applied = Vec::with_capacity(plan.len());
+    let mut remaining = plan.into_iter();
+    while let Some((file, bytes)) = remaining.next() {
+        let path = file.path;
+        let mut committed = false;
+        let result = file.commit(
+            &binding.workspace,
+            bytes.as_deref(),
+            context,
+            &mut committed,
+        );
+        file.observe(binding, id, committed)?;
+        if committed {
+            applied.push(path);
+        }
+        if let Err(error) = result {
+            if let Failure::Control(error) = error {
+                return Err(error);
+            }
+            let unattempted: Vec<_> = remaining.map(|(file, _)| file.path).collect();
+            return failed(
+                json!({"status":"failed","applied":applied,"failed":path,"unattempted":unattempted,"error":error.value()}),
+            );
+        }
+    }
+    completed(json!({"status":"applied","applied":applied}))
 }

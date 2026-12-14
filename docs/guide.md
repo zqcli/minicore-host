@@ -1,7 +1,7 @@
 # Host Configuration & Tool Approval Guide
 
 > - **Purpose**: Operator and user reference for the Host JSON configuration directory, `default_model` fallback, instruction layers, explicit reload, and built-in tool approval.
-> - **Baseline**: `0.17.3` · **Updated**: `2026-12-13`
+> - **Baseline**: `0.17.5` · **Updated**: `2026-12-14`
 > - **Update when**: Changing `host.json`/`agents/*.json`/`roles/*.json` schemas, CLI startup flags, fallback rules, or tool approval policies. Keep protocol semantics in `SPEC.md`.
 
 ## Table of Contents
@@ -276,7 +276,7 @@ independent outbound networks simultaneously):
   `"Name: Value"`). Overriding `User-Agent` is allowed; overriding framing/auth
   headers (`Authorization`, `Host`, `Accept`, `Content-Type`, `Content-Length`,
   WebSocket handshake headers) is rejected.
-- **Tool & subagent isolation**: Local tools (`bash`, `read`, `write`, `edit`)
+- **Tool & subagent isolation**: Local tools (`bash`, `read`, `write`, `edit`, `apply_patch`)
   never use outbound `network` profiles, and every `$ENV_VAR` referenced in
   `api_key`, `network` and `headers` is stripped from `bash` child environments.
   Delegated `agent` subagent Sessions automatically follow their resolved
@@ -417,12 +417,11 @@ layouts are rejected without silent conversion.
 
 ## Tool approval policy
 
-The production Host enforces `execution.approval` with three modes:
+The production Host enforces `execution.approval` with two modes:
 
 | Value | Read-only tools | Mutating tools |
 | --- | --- | --- |
 | `ask` (default) | Execute | Wait for one approval per invocation |
-| `read_only` | Execute | Return a denied `ToolResult` without executing |
 | `auto` | Execute | Execute without asking |
 
 `approval` belongs to `AgentConfig.session_defaults.execution` and
@@ -433,12 +432,49 @@ follows whole-field replacement on Session updates and freezes per public Turn.
 ### Tool classification
 
 - **Read-only built-ins**: `read`, plus `agent(inspect)` and `agent(wait)`.
-- **Mutating built-ins**: `write`, `edit`, `bash` (always mutating regardless of
+- **Mutating built-ins**: `write`, `edit`, `apply_patch`, `bash` (always mutating regardless of
   command text), and `agent(create | send | control)`.
 - **External statically registered tools**: conservatively classified as
   mutating even if named `read` or `agent`.
 
 This policy controls trusted compiled tools and is not an OS sandbox.
+
+### Multi-file patches
+
+To opt in, append `{"name":"apply_patch"}` to both tool lists. These are
+excerpts, not replacements for your other settings:
+
+- `host.json`: `{"tools":[{"name":"apply_patch"}]}`
+- `agents/assistant.json`: `{"session_defaults":{"tools":[{"name":"apply_patch"}]}}`
+
+Select a workspace. The tool is available only to native agents: external
+harnesses do not use the native per-call approval policy. In `ask`, a single
+decision covers all listed operations. Deletion or a path outside the workspace
+raises the request to high risk. Denial writes nothing.
+
+The sole argument, `patch`, contains lines like these (not a Git diff):
+
+```text
+*** Begin Patch
+*** Update File: src/main.rs
+@@
+-fn old() {}
++fn new() {}
+*** Add File: notes.txt
++Example
+*** Delete File: obsolete.txt
+*** End Patch
+```
+
+Use one section per file. A hunk starts with `@@` or `@@ exact anchor line`,
+followed by unchanged lines (one space prefix), removals (`-`) and additions
+(`+`). An optional `*** End of File` constrains the final hunk to the end.
+If context is missing or ambiguous, read the file and include unique context.
+There is no move, fuzzy matching or shell fallback. Validation precedes all
+writes, but a filesystem failure during commit may leave earlier changes in
+place. For example, on case-insensitive filesystems, `A.txt` and `a.txt` can
+collide at commit rather than during validation. Check `applied`, `failed` and
+`unattempted` before continuing.
 
 ### Approval interaction flow
 

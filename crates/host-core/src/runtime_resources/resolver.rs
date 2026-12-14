@@ -366,6 +366,11 @@ impl ResourceResolver for ProductionResources {
             )));
         }
         for tool in &config.tools {
+            // External harnesses call MCP directly, outside the native
+            // per-invocation approval that enumerates every patch target.
+            if tool.name == "apply_patch" && !config.source.is_native() {
+                return Err(session_invalid("apply_patch requires a native agent"));
+            }
             if !self.enabled.contains(&tool.name) {
                 return Err(missing(format!("tool {} is not configured", tool.name)));
             }

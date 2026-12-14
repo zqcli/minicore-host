@@ -1,12 +1,13 @@
 //! Per-Turn execution policy (`ask` / `auto`), with workspace-boundary checks
 //! for built-in local tools and validated five-action agent classification.
 //! There is no approval cache or second interaction owner.
-use crate::local_tools::{is_in_output_log_dir, resolve_policy_path};
+use crate::local_tools::{PatchInput, is_in_output_log_dir, parse_patch, resolve_policy_path};
 use crate::tools::AgentAction;
-use minicore_host_protocol::{ApprovalMode, ApprovalRisk, Fault};
+use minicore_host_protocol::{ApprovalMode, ApprovalRisk};
 use minicore_host_runtime::tools::{
     ApprovalRequest, ToolDecision, ToolPolicy, ToolPolicyError, ToolPolicyRequest,
 };
+use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
 const INVALID_CALL_DENIAL: &str = "tool is not allowed by policy";
@@ -38,7 +39,7 @@ impl Policy {
         }
     }
 
-    fn classify(&self, request: &ToolPolicyRequest<'_>) -> Result<PolicyDecision, Fault> {
+    fn classify(&self, request: &ToolPolicyRequest<'_>) -> Result<PolicyDecision, String> {
         let name = request.invocation.tool_name().as_str();
         let arguments = request.invocation.arguments();
         Ok(match name {
@@ -67,6 +68,30 @@ impl Policy {
                     }
                 }
             }
+            "apply_patch" if self.mode == ApprovalMode::Ask => {
+                let input = PatchInput::<&str>::deserialize(arguments)
+                    .map_err(|_| "expected only a patch string")?;
+                let files = parse_patch(input.patch)?;
+                let root = self.workspace_root.as_deref().ok_or("missing workspace")?;
+                let mut risk = ApprovalRisk::Medium;
+                let mut prompt = format!("Allow apply_patch on {} file(s)?", files.len());
+                for file in files {
+                    let resolved = resolve_policy_path(root, file.path)?;
+                    if !resolved.in_workspace || file.is_delete() {
+                        risk = ApprovalRisk::High;
+                    }
+                    prompt.push_str(&format!("\n{} {}", file.operation(), file.path));
+                    if !resolved.in_workspace {
+                        let absolute = resolved
+                            .path
+                            .to_str()
+                            .filter(|s| !s.chars().any(char::is_control))
+                            .ok_or("cannot display resolved patch target")?;
+                        prompt.push_str(&format!(" (outside workspace: {absolute})"));
+                    }
+                }
+                PolicyDecision::RequireApproval { prompt, risk }
+            }
             "bash" => {
                 if let Some(outside) = self.outside_workspace_path(arguments, "cwd", Some(".")) {
                     PolicyDecision::RequireApproval {
@@ -82,7 +107,9 @@ impl Policy {
             }
             // Use the same parser and validation as dispatch, not an unchecked
             // action string that might conceal a mutating or invalid branch.
-            "agent" if self.builtin_agent => match AgentAction::parse(arguments.clone())? {
+            "agent" if self.builtin_agent => match AgentAction::parse(arguments.clone())
+                .map_err(|error| error.message().to_owned())?
+            {
                 AgentAction::Inspect(_) | AgentAction::Wait(_) => PolicyDecision::Allow,
                 AgentAction::Create(_) | AgentAction::Send(_) | AgentAction::Control(_) => {
                     PolicyDecision::RequireApproval {
@@ -124,8 +151,8 @@ impl ToolPolicy for Policy {
             Ok(outcome) => outcome,
             Err(error) => {
                 return ToolDecision::invalid_invocation(format!(
-                    "invalid agent arguments: {}",
-                    error.message()
+                    "invalid {} arguments: {error}",
+                    request.invocation.tool_name().as_str()
                 ));
             }
         };

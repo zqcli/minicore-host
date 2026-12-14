@@ -15,10 +15,12 @@ pub(crate) fn local_tool_spec(name: &str) -> Option<ToolSpec> {
 }
 
 pub(crate) fn is_local_tool_name(name: &str) -> bool {
-    matches!(name, "read" | "edit" | "write" | "bash")
+    LOCAL_TOOL_SPECS
+        .iter()
+        .any(|spec| spec.name().as_str() == name)
 }
 
-static LOCAL_TOOL_SPECS: LazyLock<[ToolSpec; 4]> = LazyLock::new(|| {
+static LOCAL_TOOL_SPECS: LazyLock<[ToolSpec; 5]> = LazyLock::new(|| {
     [
         spec(
             "read",
@@ -49,6 +51,12 @@ static LOCAL_TOOL_SPECS: LazyLock<[ToolSpec; 4]> = LazyLock::new(|| {
                 "content":{"type":"string"}
             }),
             &["path", "content"],
+        ),
+        spec(
+            "apply_patch",
+            "Apply one exact UTF-8 patch to one or more distinct files. Wrap the patch in *** Begin Patch and *** End Patch lines. Use *** Add File: path with +lines, *** Delete File: path, or *** Update File: path with one or more @@ hunks (space for exact context, - for removal, + for insertion). Use unique context; no moves or fuzzy matching. All targets are checked first; writes commit per file in order.",
+            json!({"patch":{"type":"string","minLength":1}}),
+            &["patch"],
         ),
         spec(
             "bash",

@@ -26,7 +26,7 @@ async fn production_compaction_resolver_normalizes_tools_and_rejects_invalid_sel
         SecretApiKey::new("fixture-only").unwrap(),
     )
     .unwrap();
-    let sorted = ["bash", "edit", "read", "write"];
+    let sorted = ["apply_patch", "bash", "edit", "read", "write"];
     let resources = Arc::new(ProductionResources {
         workspaces: Arc::default(),
         models: [(config.model.clone(), PreparedModel::Chat(Arc::new(model)))].into(),
@@ -51,8 +51,8 @@ async fn production_compaction_resolver_normalizes_tools_and_rejects_invalid_sel
     let mut expected = None;
     for names in [
         sorted,
-        ["read", "write", "edit", "bash"],
-        ["write", "read", "edit", "bash"],
+        ["read", "write", "apply_patch", "edit", "bash"],
+        ["write", "read", "edit", "bash", "apply_patch"],
     ] {
         config.tools = names
             .iter()
@@ -101,11 +101,27 @@ async fn production_compaction_resolver_normalizes_tools_and_rejects_invalid_sel
         name: "unknown_tool".into(),
     }];
     let error = resources
-        .resolve_for_compaction(config)
+        .clone()
+        .resolve_for_compaction(config.clone())
         .await
         .err()
         .unwrap();
     assert_eq!(error.kind(), Some(FaultKind::SessionResourceMissing));
+
+    // An external harness must not expose the patch tool through MCP
+    // without the native permission check.
+    let mut resources = Arc::into_inner(resources).unwrap();
+    let model = resources.models.get_mut(&config.model).unwrap();
+    *model = PreparedModel::Agy {
+        descriptor: model.descriptor().clone(),
+        provider: "agy".into(),
+        provider_model: "fixture".into(),
+    };
+    config.source = AgentSource::Agy;
+    config.tools[0].name = "apply_patch".into();
+    let error = resources.validate(&config).unwrap_err();
+    assert_eq!(error.kind(), Some(FaultKind::SessionConfigInvalid));
+    assert!(error.message().contains("apply_patch"));
 }
 
 #[tokio::test]

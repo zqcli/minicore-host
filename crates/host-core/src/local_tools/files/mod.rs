@@ -11,11 +11,13 @@ use minicore_host_runtime::tools::{ToolContext, ToolError, ToolExecutionOutcome}
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+mod patch;
 #[cfg(windows)]
 mod windows;
 mod write_edit;
 
-pub(crate) use write_edit::{edit, write};
+pub(crate) use patch::parse_patch;
+pub(crate) use write_edit::{apply_patch, edit, write};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -50,6 +52,12 @@ pub(crate) struct EditInput {
 pub(crate) struct WriteInput {
     pub(super) path: String,
     pub(super) content: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PatchInput<T = String> {
+    pub(crate) patch: T,
 }
 
 pub(super) enum Failure {

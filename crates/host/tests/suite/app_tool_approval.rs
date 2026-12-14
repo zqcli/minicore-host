@@ -603,3 +603,77 @@ async fn binary_policy_update_is_frozen_through_internal_loops_and_applies_next_
     assert!(!workspace.path().join("continued").exists());
     stop(app).await;
 }
+
+#[tokio::test]
+async fn binary_apply_patch_approves_one_batch_and_records_each_actual_change() {
+    let mut provider = Provider::start().await;
+    let tools = ["apply_patch"];
+    let mut app = App::start(&provider, &tools).await;
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path();
+    fs::write(workspace.join("old"), "旧\r\ntail").unwrap();
+    fs::write(workspace.join("remove"), "delete me").unwrap();
+    let target = create(&mut app, workspace, &tools, None).await;
+    let mut events = interactions(&app, &target).await;
+    app.process
+        .rpc("message.send", message(&target, "patch"))
+        .await;
+    let patch = "*** Begin Patch\n*** Add File: a/b\n+new\n*** Update File: old\n@@\n-旧\n+新\n*** Delete File: remove\n*** End Patch\n";
+    for (call, decision) in [
+        ("deny", ApprovalDecision::Deny),
+        ("allow", ApprovalDecision::AllowOnce),
+    ] {
+        provider
+            .request()
+            .await
+            .answer(tool(call, "apply_patch", json!({"patch":patch})));
+        let (source, id) =
+            pending_with_risk(&mut app, &target, &mut events, call, ApprovalRisk::High).await;
+        let snapshot = app
+            .process
+            .rpc("session.state", json!({"target":target}))
+            .await;
+        let prompt = snapshot["data"]["pending_interactions"][0]["request"]["prompt"]
+            .as_str()
+            .unwrap();
+        assert!(
+            prompt.contains("Add a/b\nUpdate old\nDelete remove"),
+            "{prompt}"
+        );
+        assert!(!workspace.join("a").exists());
+        assert_eq!(
+            fs::read_to_string(workspace.join("old")).unwrap(),
+            "旧\r\ntail"
+        );
+        assert!(workspace.join("remove").exists());
+        approve(&mut app, &target, &source, &id, decision).await;
+    }
+    let reply = provider.request().await;
+    assert_eq!(
+        reply.tool_result("allow")["applied"],
+        json!(["a/b", "old", "remove"])
+    );
+    reply.answer(answer("applied"));
+    assert_eq!(fs::read(workspace.join("a/b")).unwrap(), b"new\n");
+    assert_eq!(
+        fs::read_to_string(workspace.join("old")).unwrap(),
+        "新\r\ntail"
+    );
+    assert!(!workspace.join("remove").exists());
+    let edits = app
+        .process
+        .rpc(
+            "changes.list",
+            json!({"target":target,"request":list("session")}),
+        )
+        .await;
+    let records = edits["data"]["records"].as_array().unwrap();
+    assert_eq!(records.len(), 3);
+    for (index, kind) in ["added", "modified", "deleted"].iter().enumerate() {
+        let record = &records[index];
+        assert_eq!(record["kind"], *kind);
+        assert_eq!(record["change_ref"]["index"], index);
+        assert_eq!(record["change_ref"]["tool_call"]["tool_call_id"], "allow");
+    }
+    stop(app).await;
+}

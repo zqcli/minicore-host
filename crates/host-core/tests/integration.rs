@@ -35,6 +35,8 @@ mod local_tools_file_permissions;
 mod local_tools_files;
 #[path = "suite/local_tools_http_runtime.rs"]
 mod local_tools_http_runtime;
+#[path = "suite/local_tools_patch.rs"]
+mod local_tools_patch;
 #[path = "suite/local_tools_process.rs"]
 mod local_tools_process;
 #[path = "suite/local_tools_runtime_boundary.rs"]

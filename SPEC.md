@@ -1,5 +1,5 @@
 > - **Purpose**: Normative backend, object-ownership, execution, and protocol specification (single source of truth for Host semantics).
-> - **Baseline**: `0.17.4` (design `v4.11.22`) · **Updated**: `2026-12-13`
+> - **Baseline**: `0.17.5` (design `v4.11.22`) · **Updated**: `2026-12-14`
 > - **Update when**: Changing any protocol schema, ownership boundary, Turn/delegation/tree rule, persistence semantics, or acceptance invariant. Keep operational config details in `docs/guide.md`.
 
 **设计基线：v4.11.22｜2026-12-03。** Host 管理自身与直属对象，其他 Host 的连接与调用归工具。对象按直接归属标识，会话内操作复用已有 Session 调用上下文；普通消息正文仅为 text。异步委派采用 DSH 模式：启动工具返回受理事实后结束，子 Session 独立执行，最终结果作为新消息通知原直接父方。主会话与委派子会话遵循统一的权威运行生命周期状态 `SessionStatus`（`idle`／`running`／`waiting_input`／`paused`／`compacting`／`blocked`／`closing`／`closed`）与正交的 `last_outcome`（`completed`／`failed`／`cancelled`）：每轮 Turn 结束后会话回到 `idle` 并保留完整上下文，随时可接受后续消息；仅显式关闭（`closed`）或内存 LRU 回收（`released`）后不可再投递。SessionController 通过可复用的 `InputLanes` 抽象分别持有独立的 User 队列（`next_step` / `next_turn`）与 Agent 队列（`agent_next_step` / `agent_next_turn`），由既有任务唯一驱动完整 Turn，并保持人工优先消费顺序；同 workspace 的内部 Runtime 提供模型调用和工具执行原语。`MessageSource::Agent` 由 Host 权威补齐 `member`、`agent_name`、`role`、`relation` 与 `message_kind`，Agent 来源的 `Input context` 额外附带 `mode` 与 `received_at`。`AgentSummary` 与 `SessionSummary` 暴露 `role`、`status`、`last_outcome` 与双通道排队计数。模型响应结束、Turn 结束和子执行结束分别表达。核心流程保留明确的状态、交接与竞争边界；辅助接口首版提供实际对接所需的基本功能。回执、事件、状态、读取、持久记录、执行交接、配置、错误与交互共用已有身份和类型定义，各自表达对应事实。
@@ -69,7 +69,7 @@ Host 管 Agent，Agent 管自己的 Session，Agent 内部的 SessionController 
 
 15. **操作权绑定当前连接。** 可信本机入口建立连接上下文，网络入口先验证 Host 密钥；没有操作连接时，第一条完成认证或可信初始化的连接取得本 Host 全部业务操作权，保持到断线、认证失效或接入句柄关闭，其他有效连接只读查看。重连一律按新连接处理，不识别原客户端实例，不设置客户端粘滞、重连凭据或主动抢占；已接受的内部工作继续由原所有者收尾。
 
-16. **工具与客户端解耦，凭据与出站网络严格隔离。** 内置与外置工具使用统一的注册、调用与观察契约，默认与客户端形态无关，客户端提供通用展示，确实依赖客户端交互的能力须明确声明（具体扩展边界见第 7 章）。敏感凭据、代理与 CA 路径支持 `$ENV_VAR` 间接引用，严禁泄露到日志、回执、工具输出或子进程环境；出口代理、自定义 CA 与 Header 仅作用于 Provider 层模型通信（天然覆盖多 Provider 并发与子代理模型请求），本地工具（`bash`／`read`／`write`／`edit`）保持直连与凭据隔离。
+16. **工具与客户端解耦，凭据与出站网络严格隔离。** 内置与外置工具使用统一的注册、调用与观察契约，默认与客户端形态无关，客户端提供通用展示，确实依赖客户端交互的能力须明确声明（具体扩展边界见第 7 章）。敏感凭据、代理与 CA 路径支持 `$ENV_VAR` 间接引用，严禁泄露到日志、回执、工具输出或子进程环境；出口代理、自定义 CA 与 Header 仅作用于 Provider 层模型通信（天然覆盖多 Provider 并发与子代理模型请求），本地工具（`bash`／`read`／`write`／`edit`／`apply_patch`）保持直连与凭据隔离。
 
 上述规则及正文已明确的字段约定是实现约束；其余示意类型由工程规格补齐。参数封装、协议编码和模块划分由实施者按既定职责细化，不因接口形式或客户端展示操作新增领域对象、状态机或服务。需要改变已定行为的冲突再单独提出。
 
@@ -1147,11 +1147,13 @@ Host 运行环境的装配代码登记可用工具模块，复用同一声明供
 
 无需重编译的外置包加载器、具体清单格式与文件布局、安装／更新／卸载流程均转入后续扩展，不再作为首版未决或交付前置。插件市场、向所有客户端自动分发和运行中替换工具代码也不在本版实现；不预先指定动态库、脚本引擎或进程协议。
 
-### 内置本地工具边界（`read`、`write`、`edit`、`bash`）
+### 内置本地工具边界（`read`、`write`、`edit`、`apply_patch`、`bash`）
 
-内置工作区工具固定为 `read`、`write`、`edit`、`bash` 四项。本地工具的业务失败（路径不存在或越界、编辑无匹配或多处匹配、参数无效等）以 `ToolExecutionOutcome::Failed` 返回，结构化正文不变，模型与各前端看到同一结果；参数解析失败给出缺失字段或类型约束等具体原因，未知字段只说明期望的字段名，不回显模型提供的名称或取值。`read` 省略 `limit` 时按 2000 行或目录项读取，并以 `next_offset` 明确剩余范围；接受工作区外路径（`ask` 模式下需审批）。`bash` 的完整字节输出仍进入工具记录与观察；交给模型的结果中，单个输出流超过 16 KiB 时保留首尾 8 KiB 头 + 8 KiB 尾并自动落盘保存完整原始日志供 `read` 按页读取。超时的 `bash` 返回带部分输出与 `timed_out` 状态的 failed 结果；工具内部异常、panic 或无效交互契约则通过现有执行停止出口映射为 `TURN_INTERNAL_UNEXPECTED`，不再请求模型继续。当前调用保存真实失败结果，尚未执行的后续调用按取消结清。审批策略异常同样禁止执行并报告实际故障，不能伪装成用户或策略的明确拒绝。
+内置工作区工具固定为 `read`、`write`、`edit`、`apply_patch`、`bash` 五项。本地工具的业务失败（路径不存在或越界、编辑无匹配或多处匹配、参数无效等）以 `ToolExecutionOutcome::Failed` 返回，结构化正文不变，模型与各前端看到同一结果；参数解析失败给出缺失字段或类型约束等具体原因，未知字段只说明期望的字段名，不回显模型提供的名称或取值。`read` 省略 `limit` 时按 2000 行或目录项读取，并以 `next_offset` 明确剩余范围；接受工作区外路径（`ask` 模式下需审批）。`bash` 的完整字节输出仍进入工具记录与观察；交给模型的结果中，单个输出流超过 16 KiB 时保留首尾 8 KiB 头 + 8 KiB 尾并自动落盘保存完整原始日志供 `read` 按页读取。超时的 `bash` 返回带部分输出与 `timed_out` 状态的 failed 结果；工具内部异常、panic 或无效交互契约则通过现有执行停止出口映射为 `TURN_INTERNAL_UNEXPECTED`，不再请求模型继续。当前调用保存真实失败结果，尚未执行的后续调用按取消结清。审批策略异常同样禁止执行并报告实际故障，不能伪装成用户或策略的明确拒绝。
 
 文件编辑与写入在实际 Workspace 与工具调用归属下解析、检查路径并执行，复用现有文件变更锁、原子替换、权限与同步规则。保留原有换行与无末尾换行语义，不做模糊修复、不加入字节或匹配工作量配额。实际 worker 持有资源直到解析、文件工作、前后内容记录和清理完成，取消或截止点不使后台文件写入脱离所有者。执行策略按修改类工具处理，变更记录及结果报告真实效果，不把无法核实的结果报告为已应用，也不假称回滚。
+
+原生 Agent 可显式绑定 `apply_patch({patch})`；外部 Harness 的 MCP 调用不经过原生审批策略，不能选择本工具。补丁只接受单一文本格式的新增、修改和删除；修改基于原文件逐段、有序、唯一、精确匹配。禁止重复目标、移动、模糊匹配和 Shell 回退。`ask` 一次列出所有操作和路径，包含删除或工作区外路径时标为高风险。执行前统一预检，任一冲突均不写入；提交时逐文件复核并记录，同一 ToolCall 下每个实际操作有独立的变更记录。磁盘错误时停止并报告已应用、失败和未尝试的文件，不承诺跨文件事务。格式见[使用指南](docs/guide.md#multi-file-patches)。
 
 ## 客户端展示与交互边界
 
