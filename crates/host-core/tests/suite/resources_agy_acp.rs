@@ -485,6 +485,23 @@ def handle_prompt(msg_id, params):
                 },
             })
 
+        if "PATCH_WORKSPACE" in text:
+            args = {"patch": "*** Begin Patch\n*** Add File: created.txt\n+from AGY\n*** End Patch"}
+            compact_update(sid, {
+                "sessionUpdate": "tool_call", "toolCallId": "patch_1", "status": "in_progress",
+                "name": "mcp_minicore_apply_patch", "rawInput": args,
+            })
+            _, response = mcp_post(state["mcp_url"], state["mcp_headers"], {
+                "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+                "params": {"name": "apply_patch", "arguments": args},
+            })
+            result = response["result"]
+            compact_update(sid, {
+                "sessionUpdate": "tool_call_update", "toolCallId": "patch_1",
+                "status": "failed" if result["isError"] else "completed",
+                "rawOutput": result["content"][0]["text"],
+            })
+
         reply = f"Done [{state['model']}]: file={read_content.strip()} | peers={agents_out.strip()}"
         send_msg({
             "jsonrpc": "2.0",
@@ -875,7 +892,11 @@ async fn agy_acp_end_to_end_streaming_mcp_tools_usage_prompt_isolation_and_quota
     let mock_bin = write_mock_agy(root.path());
     let log_path = root.path().join("mock_agy.jsonl");
 
-    let host_config = agy_host_config(&workspace);
+    let mut host_config = agy_host_config(&workspace);
+    let patch = ToolBinding {
+        name: "apply_patch".into(),
+    };
+    host_config.tools.push(patch.clone());
     let data_dir = root.path().join("host-data");
     fs::create_dir_all(&data_dir).unwrap();
     let builder = HostResourceBuilder::builtins().unwrap();
@@ -941,6 +962,14 @@ async fn agy_acp_end_to_end_streaming_mcp_tools_usage_prompt_isolation_and_quota
 
     // Create the AGY harness agent with a Persistent session so `SessionJournal`
     // validation runs on every wave, tool result, and mid-turn steering handoff.
+    let mut config = agy_agent_config(
+        &workspace,
+        &mock_bin,
+        &profile_dir,
+        "agy/gemini-4-hydrogen",
+        &log_path,
+    );
+    config.session_defaults.tools.push(patch);
     let created = host
         .create_agent_async(
             &caller,
@@ -948,13 +977,7 @@ async fn agy_acp_end_to_end_streaming_mcp_tools_usage_prompt_isolation_and_quota
                 operation_id: OperationId::new().unwrap(),
                 name: "agy-agent".into(),
                 mode: StorageMode::Persistent,
-                config: agy_agent_config(
-                    &workspace,
-                    &mock_bin,
-                    &profile_dir,
-                    "agy/gemini-4-hydrogen",
-                    &log_path,
-                ),
+                config,
                 default_session: None,
                 initial_message: None,
             },
@@ -1081,6 +1104,13 @@ async fn agy_acp_end_to_end_streaming_mcp_tools_usage_prompt_isolation_and_quota
         .find(|e| e["event"] == "mcp_tools_listed")
         .unwrap();
     assert_eq!(listed_ev["init_ok"], true);
+    assert!(
+        listed_ev["names"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|name| name == "apply_patch")
+    );
     let always_load_flags = listed_ev["always_load_flags"].as_array().unwrap();
     assert!(!always_load_flags.is_empty());
     assert!(
@@ -1325,6 +1355,16 @@ async fn agy_acp_end_to_end_streaming_mcp_tools_usage_prompt_isolation_and_quota
         !prompt_append.contains(late_peer_id.as_str())
             && refreshed_append.contains(late_peer_id.as_str()),
         "refreshed systemPrompt.append must include newly created agent {late_peer_id}, got: {refreshed_append}"
+    );
+
+    let rows = storage::turn(&host, &caller, &target, "PATCH_WORKSPACE", 6).await;
+    assert!(matches!(
+        &rows.last().unwrap().item,
+        HistoryItemData::TurnFinished { terminal } if terminal.outcome == TurnOutcome::Completed
+    ));
+    assert_eq!(
+        fs::read_to_string(workspace.join("created.txt")).unwrap(),
+        "from AGY\n"
     );
 
     // On-demand `usage.quota` RPC

@@ -1,5 +1,5 @@
 > - **Purpose**: Normative backend, object-ownership, execution, and protocol specification (single source of truth for Host semantics).
-> - **Baseline**: `0.17.5` (design `v4.11.22`) · **Updated**: `2026-12-14`
+> - **Baseline**: `0.17.6` (design `v4.11.22`) · **Updated**: `2026-12-14`
 > - **Update when**: Changing any protocol schema, ownership boundary, Turn/delegation/tree rule, persistence semantics, or acceptance invariant. Keep operational config details in `docs/guide.md`.
 
 **设计基线：v4.11.22｜2026-12-03。** Host 管理自身与直属对象，其他 Host 的连接与调用归工具。对象按直接归属标识，会话内操作复用已有 Session 调用上下文；普通消息正文仅为 text。异步委派采用 DSH 模式：启动工具返回受理事实后结束，子 Session 独立执行，最终结果作为新消息通知原直接父方。主会话与委派子会话遵循统一的权威运行生命周期状态 `SessionStatus`（`idle`／`running`／`waiting_input`／`paused`／`compacting`／`blocked`／`closing`／`closed`）与正交的 `last_outcome`（`completed`／`failed`／`cancelled`）：每轮 Turn 结束后会话回到 `idle` 并保留完整上下文，随时可接受后续消息；仅显式关闭（`closed`）或内存 LRU 回收（`released`）后不可再投递。SessionController 通过可复用的 `InputLanes` 抽象分别持有独立的 User 队列（`next_step` / `next_turn`）与 Agent 队列（`agent_next_step` / `agent_next_turn`），由既有任务唯一驱动完整 Turn，并保持人工优先消费顺序；同 workspace 的内部 Runtime 提供模型调用和工具执行原语。`MessageSource::Agent` 由 Host 权威补齐 `member`、`agent_name`、`role`、`relation` 与 `message_kind`，Agent 来源的 `Input context` 额外附带 `mode` 与 `received_at`。`AgentSummary` 与 `SessionSummary` 暴露 `role`、`status`、`last_outcome` 与双通道排队计数。模型响应结束、Turn 结束和子执行结束分别表达。核心流程保留明确的状态、交接与竞争边界；辅助接口首版提供实际对接所需的基本功能。回执、事件、状态、读取、持久记录、执行交接、配置、错误与交互共用已有身份和类型定义，各自表达对应事实。
@@ -1153,7 +1153,7 @@ Host 运行环境的装配代码登记可用工具模块，复用同一声明供
 
 文件编辑与写入在实际 Workspace 与工具调用归属下解析、检查路径并执行，复用现有文件变更锁、原子替换、权限与同步规则。保留原有换行与无末尾换行语义，不做模糊修复、不加入字节或匹配工作量配额。实际 worker 持有资源直到解析、文件工作、前后内容记录和清理完成，取消或截止点不使后台文件写入脱离所有者。执行策略按修改类工具处理，变更记录及结果报告真实效果，不把无法核实的结果报告为已应用，也不假称回滚。
 
-原生 Agent 可显式绑定 `apply_patch({patch})`；外部 Harness 的 MCP 调用不经过原生审批策略，不能选择本工具。补丁只接受单一文本格式的新增、修改和删除；修改基于原文件逐段、有序、唯一、精确匹配。禁止重复目标、移动、模糊匹配和 Shell 回退。`ask` 一次列出所有操作和路径，包含删除或工作区外路径时标为高风险。执行前统一预检，任一冲突均不写入；提交时逐文件复核并记录，同一 ToolCall 下每个实际操作有独立的变更记录。磁盘错误时停止并报告已应用、失败和未尝试的文件，不承诺跨文件事务。格式见[使用指南](docs/guide.md#multi-file-patches)。
+原生 Agent 和 AGY 均可显式绑定 `apply_patch({patch})`。补丁只接受单一文本格式的新增、修改和删除；修改基于原文件逐段、有序、唯一、精确匹配。禁止重复目标、移动、模糊匹配和 Shell 回退。原生 `ask` 一次列出所有操作和路径，包含删除或工作区外路径时标为高风险。AGY 与 `edit` 一样通过 MCP 调用，审批取决于外部 Harness 发起的 ACP 权限请求。执行前统一预检，任一冲突均不写入；提交时逐文件复核并记录，同一 ToolCall 下每个实际操作有独立的变更记录。磁盘错误时停止并报告已应用、失败和未尝试的文件，不承诺跨文件事务。格式见[使用指南](docs/guide.md#multi-file-patches)。
 
 ## 客户端展示与交互边界
 

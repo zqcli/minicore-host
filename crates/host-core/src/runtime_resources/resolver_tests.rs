@@ -108,8 +108,6 @@ async fn production_compaction_resolver_normalizes_tools_and_rejects_invalid_sel
         .unwrap();
     assert_eq!(error.kind(), Some(FaultKind::SessionResourceMissing));
 
-    // An external harness must not expose the patch tool through MCP
-    // without the native permission check.
     let mut resources = Arc::into_inner(resources).unwrap();
     let model = resources.models.get_mut(&config.model).unwrap();
     *model = PreparedModel::Agy {
@@ -119,8 +117,17 @@ async fn production_compaction_resolver_normalizes_tools_and_rejects_invalid_sel
     };
     config.source = AgentSource::Agy;
     config.tools[0].name = "apply_patch".into();
+    resources.validate(&config).unwrap();
+
+    let workspace = config.workspace.take();
     let error = resources.validate(&config).unwrap_err();
     assert_eq!(error.kind(), Some(FaultKind::SessionConfigInvalid));
+    assert!(error.message().contains("workspace"));
+
+    config.workspace = workspace;
+    resources.enabled.remove("apply_patch");
+    let error = resources.validate(&config).unwrap_err();
+    assert_eq!(error.kind(), Some(FaultKind::SessionResourceMissing));
     assert!(error.message().contains("apply_patch"));
 }
 

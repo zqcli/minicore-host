@@ -1,12 +1,17 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.17.5` · **Updated**: `2026-12-14`
+> - **Baseline**: `0.17.6` · **Updated**: `2026-12-14`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
 
 ## Unreleased
+
+## 0.17.6 — 2026-12-14
+
+- Allow AGY to select [`apply_patch`](docs/guide.md#multi-file-patches) through
+  the same MCP tool binding and ACP permissions as `edit`.
 
 ## 0.17.5 — 2026-12-14
 

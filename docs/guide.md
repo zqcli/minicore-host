@@ -1,7 +1,7 @@
 # Host Configuration & Tool Approval Guide
 
 > - **Purpose**: Operator and user reference for the Host JSON configuration directory, `default_model` fallback, instruction layers, explicit reload, and built-in tool approval.
-> - **Baseline**: `0.17.5` · **Updated**: `2026-12-14`
+> - **Baseline**: `0.17.6` · **Updated**: `2026-12-14`
 > - **Update when**: Changing `host.json`/`agents/*.json`/`roles/*.json` schemas, CLI startup flags, fallback rules, or tool approval policies. Keep protocol semantics in `SPEC.md`.
 
 ## Table of Contents
@@ -447,10 +447,11 @@ excerpts, not replacements for your other settings:
 - `host.json`: `{"tools":[{"name":"apply_patch"}]}`
 - `agents/assistant.json`: `{"session_defaults":{"tools":[{"name":"apply_patch"}]}}`
 
-Select a workspace. The tool is available only to native agents: external
-harnesses do not use the native per-call approval policy. In `ask`, a single
-decision covers all listed operations. Deletion or a path outside the workspace
-raises the request to high risk. Denial writes nothing.
+Select a workspace. Both native and AGY agents can select `apply_patch`.
+Native `ask` lists all operations and target paths for one decision. Deletion
+or a path outside the workspace raises the request to high risk. Denial writes
+nothing. AGY uses the same MCP binding as `edit`; approval depends on the
+harness requesting ACP permission, not on the native per-call policy.
 
 The sole argument, `patch`, contains lines like these (not a Git diff):
 

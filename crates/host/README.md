@@ -1,7 +1,7 @@
 # MiniCore Host executable and transports
 
 > - **Purpose**: Standalone Host startup, built-ins and transport ownership.
-> - **Baseline**: `0.17.5` · **Updated**: `2026-12-14`
+> - **Baseline**: `0.17.6` · **Updated**: `2026-12-14`
 > - **Update when**: Changing the executable, built-ins or transport behavior.
 
 `minicore-host` assembles the existing Host owners, canonical persistent storage,
@@ -50,7 +50,7 @@ not enable tools:
 `HostConfig.tools` selects available definitions and each Session's `tools`
 selects its bound set, both using entries such as `{"name":"read"}`. The
 template's empty list intentionally enables none. [`apply_patch`](../../docs/guide.md#multi-file-patches)
-is native-only. Local tools require a bound
+is available to native and AGY agents. Local tools require a bound
 workspace; they do not use the process's current directory as a fallback.
 
 `workspace_roots` explicitly enables directory selection before a Session exists.
