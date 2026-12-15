@@ -79,7 +79,7 @@ async fn agy_reasoning_requires_advertised_and_confirmed_selection() {
         config.session_defaults.reasoning = reasoning;
         if let Some(key) = env_key {
             config
-                .harness
+                .external_agent
                 .as_mut()
                 .unwrap()
                 .env

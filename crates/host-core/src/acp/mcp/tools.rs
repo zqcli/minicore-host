@@ -63,7 +63,7 @@ impl McpCallCorrelator {
     }
 
     /// Records a MiniCore MCP tool call reported by ACP (called AFTER
-    /// `HarnessTurnSink::start_tool_call` has registered the `ToolRecord`).
+    /// `ExternalAgentTurnSink::start_tool_call` has registered the `ToolRecord`).
     pub fn register_acp_call(&self, acp_call_id: String, tool_name: String, arguments: Value) {
         self.inner
             .lock()

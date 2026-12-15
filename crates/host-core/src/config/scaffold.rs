@@ -110,7 +110,7 @@ pub fn create_config_directory(
         key: "assistant".into(),
         name: "Assistant".into(),
         source: AgentSource::Native,
-        harness: None,
+        external_agent: None,
         role: "coding".into(),
         instructions: None,
         instructions_file: None,

@@ -1,16 +1,16 @@
-//! Prepared model variants and Turn prompt/harness binding helpers for
+//! Prepared model variants and Turn prompt/external agent binding helpers for
 //! `ProductionResources`.
 
-use crate::acp::{AgyHarnessConfig, AgyHarnessRunner, resolve_agy_launch};
+use crate::acp::{AgyExternalAgentConfig, AgyExternalAgentRunner, resolve_agy_launch};
 use crate::runtime_resources::{
     prompt::{
-        AgentPromptContext, BoundPrompt, PrefixConfigKey, build_external_harness_agent_context,
-        build_external_harness_prompt, build_mcp_agent_context_note,
+        AgentPromptContext, BoundPrompt, PrefixConfigKey, build_external_agent_context,
+        build_external_agent_prompt, build_mcp_agent_context_note,
     },
     resolver::{ProductionResources, session_invalid},
 };
 use crate::workspace::Workspace;
-use crate::{BoundHarnessResources, PreparedTurnBinding, ResourceResolver};
+use crate::{BoundExternalAgentResources, PreparedTurnBinding, ResourceResolver};
 use minicore_host_protocol::{AgentSource, Fault, SessionConfig, SessionId};
 use minicore_host_provider::{OpenAiChatModel, OpenAiResponsesModel, OutboundTransport};
 use minicore_host_runtime::{
@@ -20,10 +20,35 @@ use minicore_host_runtime::{
 };
 use std::{sync::Arc, time::Duration};
 
+#[derive(Clone, Default)]
+pub(super) struct ExternalAgents {
+    agy_sessions: crate::acp::AgySessionManager,
+    agy_quota: crate::acp::AgyQuotaReader,
+}
+
+impl ExternalAgents {
+    pub(super) fn close_session(&self, session_id: &SessionId) {
+        self.agy_sessions.close_session(session_id);
+    }
+
+    pub(super) async fn shutdown(&self) {
+        self.agy_sessions.shutdown_all().await;
+    }
+
+    pub(super) fn query_quota(
+        &self,
+        request: crate::UsageQuotaRequest,
+        targets: Vec<crate::QuotaAgentTarget>,
+    ) -> crate::QuotaQueryFuture<'_> {
+        Box::pin(self.agy_quota.query(request, targets))
+    }
+}
+
 pub(super) enum PreparedModel {
     Chat(Arc<OpenAiChatModel>),
     Responses(Arc<OpenAiResponsesModel>),
-    Agy {
+    External {
+        source: AgentSource,
         descriptor: ModelDescriptor,
         provider: String,
         provider_model: String,
@@ -34,7 +59,7 @@ impl PreparedModel {
     pub(super) fn required_agent_source(&self) -> Option<AgentSource> {
         match self {
             Self::Chat(_) | Self::Responses(_) => None,
-            Self::Agy { .. } => Some(AgentSource::Agy),
+            Self::External { source, .. } => Some(*source),
         }
     }
 
@@ -42,15 +67,16 @@ impl PreparedModel {
         match self {
             Self::Chat(model) => Ok(Arc::clone(model) as Arc<dyn Model>),
             Self::Responses(model) => Ok(Arc::clone(model) as Arc<dyn Model>),
-            Self::Agy {
+            Self::External {
+                source,
                 descriptor,
                 provider,
                 ..
             } => Err(session_invalid(format!(
-                "model {} uses external harness provider {:?} and requires an agent with source {:?}",
+                "model {} uses external agent provider {:?} and requires an agent with source {:?}",
                 descriptor.model_ref,
                 provider,
-                AgentSource::Agy.as_str()
+                source.as_str()
             ))),
         }
     }
@@ -59,7 +85,7 @@ impl PreparedModel {
         match self {
             Self::Chat(model) => model.descriptor(),
             Self::Responses(model) => model.descriptor(),
-            Self::Agy { descriptor, .. } => descriptor,
+            Self::External { descriptor, .. } => descriptor,
         }
     }
 
@@ -76,18 +102,19 @@ impl PreparedModel {
                 .with_outbound(outbound)
                 .map(|client| Arc::new(client) as Arc<dyn Model>)
                 .map_err(|err| session_invalid(format!("network override failed: {err}"))),
-            Self::Agy { .. } => self.as_model(),
+            Self::External { .. } => self.as_model(),
         }
     }
 }
 
 impl ProductionResources {
-    pub(super) async fn prepare_harness_compaction(
+    pub(super) async fn prepare_external_agent_compaction(
         &self,
-        request: crate::HarnessCompactionRequest,
-    ) -> Result<crate::HarnessCompactionResult, Fault> {
+        request: crate::ExternalAgentCompactionRequest,
+    ) -> Result<crate::ExternalAgentCompactionResult, Fault> {
         self.validate(&request.config)?;
-        let Some(PreparedModel::Agy {
+        let Some(PreparedModel::External {
+            source: AgentSource::Agy,
             provider,
             provider_model,
             ..
@@ -101,7 +128,8 @@ impl ProductionResources {
                 session_invalid(format!("failed to determine working directory: {error}"))
             })?,
         };
-        self.agy_sessions
+        self.external_agents
+            .agy_sessions
             .compact_session(request, cwd, provider.clone(), provider_model.clone())
             .await
     }
@@ -193,17 +221,18 @@ impl ProductionResources {
         (prompt, pending_pin)
     }
 
-    pub(super) async fn prepare_harness_turn(
+    pub(super) async fn prepare_external_agent_turn(
         &self,
         config: &SessionConfig,
         binding: PreparedTurnBinding,
-    ) -> Result<Option<BoundHarnessResources>, Fault> {
+    ) -> Result<Option<BoundExternalAgentResources>, Fault> {
         if config.source.is_native() {
             return Ok(None);
         }
         self.validate(config)?;
         let (descriptor, provider, provider_model) = match self.models.get(&config.model) {
-            Some(PreparedModel::Agy {
+            Some(PreparedModel::External {
+                source: AgentSource::Agy,
                 descriptor,
                 provider,
                 provider_model,
@@ -227,7 +256,7 @@ impl ProductionResources {
             })?,
         };
 
-        let harness_session_id = binding.source().session.session_id.clone();
+        let external_agent_session_id = binding.source().session.session_id.clone();
         let agent_context_params =
             config
                 .tools
@@ -244,7 +273,7 @@ impl ProductionResources {
                     )
                 });
 
-        let harness_team_snapshot: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>> =
+        let external_agent_team_snapshot: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>> =
             agent_context_params
                 .as_ref()
                 .map(|(source, _, capability, scopes)| {
@@ -259,9 +288,9 @@ impl ProductionResources {
         let selected = self.bind_tools(&config.tools, binding, workspace.as_ref())?;
 
         // Build MCP tool declarations lazily once the Turn capability is active.
-        // When the harness supports `systemPrompt.append`, collaboration context
+        // When the external agent supports `systemPrompt.append`, collaboration context
         // lives in the system prompt instead of duplicating 2 KB inside `agent`'s
-        // MCP description; harnesses without `systemPrompt.append` fall back to
+        // MCP description; external agents without `systemPrompt.append` fall back to
         // appending the context note onto the MCP `agent` tool description.
         let base_specs: Vec<ToolSpec> = selected.specs().to_vec();
         let mcp_context_params = agent_context_params.clone();
@@ -309,7 +338,7 @@ impl ProductionResources {
         let system_prompt_append_builder: Arc<dyn Fn() -> String + Send + Sync> =
             Arc::new(move || {
                 if let Some(cached) =
-                    session_prefixes.get_external(&harness_session_id, &prefix_key)
+                    session_prefixes.get_external(&external_agent_session_id, &prefix_key)
                 {
                     return cached;
                 }
@@ -317,7 +346,7 @@ impl ProductionResources {
                     agent_context_params
                         .as_ref()
                         .map(|(source, models, capability, scopes)| {
-                            build_external_harness_agent_context(
+                            build_external_agent_context(
                                 source,
                                 models,
                                 capability,
@@ -325,21 +354,21 @@ impl ProductionResources {
                                 &subagent_prompt,
                             )
                         });
-                let built = build_external_harness_prompt(
+                let built = build_external_agent_prompt(
                     &host_prompt,
                     &role_prompt,
                     &agent_instructions,
                     agent_ctx.as_deref(),
                 );
                 session_prefixes.set_external(
-                    harness_session_id.clone(),
+                    external_agent_session_id.clone(),
                     prefix_key.clone(),
                     built.clone(),
                 );
                 built
             });
 
-        let launch = resolve_agy_launch(config.harness.as_deref())?;
+        let launch = resolve_agy_launch(config.external_agent.as_deref())?;
         let usage_source = ModelUsageSource {
             provider,
             credential: ModelCredentialSource::Profile(launch.profile_name),
@@ -357,24 +386,27 @@ impl ProductionResources {
             .validate()
             .map_err(|error| session_invalid(error.to_string()))?;
 
-        let runner = Arc::new(AgyHarnessRunner::new(
-            self.agy_sessions.clone(),
-            AgyHarnessConfig {
+        let runner = AgyExternalAgentRunner::new(
+            self.external_agents.agy_sessions.clone(),
+            AgyExternalAgentConfig {
                 descriptor,
                 provider_model,
                 reasoning: config.reasoning,
                 approval: config.execution.approval,
-                harness: config.harness.as_deref().cloned(),
+                external_agent: config.external_agent.as_deref().cloned(),
                 workspace_cwd,
                 system_prompt_append_builder,
-                team_snapshot_provider: harness_team_snapshot,
+                team_snapshot_provider: external_agent_team_snapshot,
                 usage_source,
                 tools: selected,
                 mcp_specs_builder,
                 tool_timeout: options.tool_timeout,
                 model_timeout: options.model_timeout,
             },
-        ));
-        Ok(Some(BoundHarnessResources { runner, options }))
+        );
+        Ok(Some(BoundExternalAgentResources {
+            runner: Arc::new(runner),
+            options,
+        }))
     }
 }

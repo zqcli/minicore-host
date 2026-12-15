@@ -14,8 +14,8 @@ use tokio_util::sync::CancellationToken;
 pub type ResourceFuture<'a> =
     Pin<Box<dyn Future<Output = Result<BoundResources, Fault>> + Send + 'a>>;
 
-pub type HarnessResourceFuture<'a> =
-    Pin<Box<dyn Future<Output = Result<Option<BoundHarnessResources>, Fault>> + Send + 'a>>;
+pub type ExternalAgentResourceFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Option<BoundExternalAgentResources>, Fault>> + Send + 'a>>;
 
 pub type QuotaQueryFuture<'a> =
     Pin<Box<dyn Future<Output = Result<UsageQuotaResult, Fault>> + Send + 'a>>;
@@ -24,7 +24,7 @@ pub type PromptRefreshFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Option<Arc<dyn PromptProvider>>, Fault>> + Send + 'a>>;
 
 /// Manual backend utility work, without a Turn or tool execution capability.
-pub struct HarnessCompactionRequest {
+pub struct ExternalAgentCompactionRequest {
     pub session_id: SessionId,
     pub config: SessionConfig,
     pub external_session: ExternalSessionRef,
@@ -32,19 +32,19 @@ pub struct HarnessCompactionRequest {
     pub cancellation: CancellationToken,
 }
 
-pub struct HarnessCompactionResult {
+pub struct ExternalAgentCompactionResult {
     pub outcome: CompactionOutcome,
     pub context: Option<ExternalContextSnapshot>,
     pub usage: Option<minicore_host_runtime::model::Usage>,
     pub usage_source: Option<ModelUsageSource>,
 }
 
-pub type HarnessCompactionFuture =
-    Pin<Box<dyn Future<Output = Result<HarnessCompactionResult, Fault>> + Send>>;
+pub type ExternalAgentCompactionFuture =
+    Pin<Box<dyn Future<Output = Result<ExternalAgentCompactionResult, Fault>> + Send>>;
 
 /// Real-time execution callbacks exposed by `SessionController` to an active
-/// external harness Turn.
-pub trait HarnessTurnSink: Send + Sync + 'static {
+/// external agent Turn.
+pub trait ExternalAgentTurnSink: Send + Sync + 'static {
     /// Marks a new model response step (`response_index`) as active (`TurnPhase::Model`).
     fn begin_model_step(&self, response_index: u64);
     /// Streams incremental `"text"` or `"reasoning"` UTF-8 output deltas.
@@ -85,23 +85,23 @@ pub trait HarnessTurnSink: Send + Sync + 'static {
     }
     /// Claims and binds any pending mid-Turn steering inputs into Session history.
     ///
-    /// Called by the harness runner *after* flushing any open uncommitted assistant
+    /// Called by the external agent runner *after* flushing any open uncommitted assistant
     /// wave so pre-steer output is always persisted ahead of the steer input.
     fn claim_steering(&self) -> Option<String> {
         None
     }
     /// Publishes live mid-Turn context window occupancy reported by an external
-    /// harness (such as ACP `usage_update`) without mutating billed history usage.
+    /// external agent (such as ACP `usage_update`) without mutating billed history usage.
     fn report_context_usage(&self, _used_tokens: u64, _window_tokens: Option<u64>) {}
-    /// Records an auto-generated Session title reported by an external harness
+    /// Records an auto-generated Session title reported by an external agent
     /// (such as ACP `session_info_update`) when the Session has no title yet.
     fn report_external_title(&self, _title: String) {}
     /// A confirmed backend compaction boundary; occupancy changes alone are not proof.
     fn report_external_compaction(&self) {}
 }
 
-/// Inputs bound to one public Turn executed by an external agent harness.
-pub struct HarnessTurnRequest {
+/// Inputs bound to one public Turn executed by an external agent.
+pub struct ExternalAgentTurnRequest {
     pub session_id: SessionId,
     pub turn_id: TurnId,
     pub loop_id: LoopId,
@@ -109,25 +109,35 @@ pub struct HarnessTurnRequest {
     pub resume_session_id: Option<String>,
     pub cancellation: CancellationToken,
     /// Wakeup signal emitted when mid-Turn steering inputs become available to
-    /// claim via [`HarnessTurnSink::claim_steering`].
+    /// claim via [`ExternalAgentTurnSink::claim_steering`].
     pub steer_rx: mpsc::UnboundedReceiver<()>,
-    pub sink: Arc<dyn HarnessTurnSink>,
+    pub sink: Arc<dyn ExternalAgentTurnSink>,
 }
 
-/// Turn execution contract implemented by external agent harness integrations
-/// (such as `minicore-host-acp` for Antigravity).
-pub trait HarnessRunner: Send + Sync + 'static {
+/// Features implemented by the driver. A live peer may negotiate fewer features.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ExternalAgentCapabilities {
+    pub system_prompt_append: bool,
+    pub compaction: bool,
+    pub quota: bool,
+}
+
+/// Turn execution contract implemented by external agent integrations.
+pub trait ExternalAgentRunner: Send + Sync + 'static {
+    fn capabilities(&self) -> ExternalAgentCapabilities {
+        ExternalAgentCapabilities::default()
+    }
     fn descriptor(&self) -> &ModelDescriptor;
     fn usage_source(&self) -> Option<&ModelUsageSource>;
     fn run_turn(
         self: Arc<Self>,
-        request: HarnessTurnRequest,
+        request: ExternalAgentTurnRequest,
     ) -> Pin<Box<dyn Future<Output = Result<(), Fault>> + Send>>;
 }
 
 #[derive(Clone)]
-pub struct BoundHarnessResources {
-    pub runner: Arc<dyn HarnessRunner>,
+pub struct BoundExternalAgentResources {
+    pub runner: Arc<dyn ExternalAgentRunner>,
     pub options: ExecutionOptions,
 }
 
@@ -146,20 +156,20 @@ pub trait ResourceResolver: Send + Sync + 'static {
     ) -> ResourceFuture<'a> {
         self.resolve(config)
     }
-    /// Prepare an external harness Turn runner when `!config.source.is_native()`.
-    /// Resolvers without external harness support return `Ok(None)` by default.
-    fn resolve_for_harness<'a>(
+    /// Prepare an external agent Turn runner when `config.source.is_external()`.
+    /// Resolvers without external agent support return `Ok(None)` by default.
+    fn resolve_for_external_agent<'a>(
         &'a self,
         _config: &'a SessionConfig,
         _binding: PreparedTurnBinding,
-    ) -> HarnessResourceFuture<'a> {
+    ) -> ExternalAgentResourceFuture<'a> {
         Box::pin(async { Ok(None) })
     }
     /// Compacts an existing external conversation using its original backend.
     fn compact_external_session(
         self: Arc<Self>,
-        _request: HarnessCompactionRequest,
-    ) -> HarnessCompactionFuture {
+        _request: ExternalAgentCompactionRequest,
+    ) -> ExternalAgentCompactionFuture {
         Box::pin(async {
             Err(Fault::new(
                 FaultKind::SessionCompactionFailed,
@@ -167,7 +177,7 @@ pub trait ResourceResolver: Send + Sync + 'static {
             ))
         })
     }
-    /// Release any live external harness session associated with `session_id`.
+    /// Release any live external agent session associated with `session_id`.
     fn close_external_session(&self, _session_id: &SessionId) {}
     /// Invalidate any cached system-prompt prefix bound to `session_id` so the
     /// next model request reassembles a fresh prefix from current configuration.
@@ -182,7 +192,7 @@ pub trait ResourceResolver: Send + Sync + 'static {
     ) -> PromptRefreshFuture<'a> {
         Box::pin(async { Ok(None) })
     }
-    /// On-demand account quota query for external harness profiles (`usage.quota`).
+    /// On-demand account quota query for external agent profiles (`usage.quota`).
     fn query_quota<'a>(
         &'a self,
         _request: UsageQuotaRequest,

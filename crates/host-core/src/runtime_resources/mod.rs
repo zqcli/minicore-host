@@ -8,7 +8,7 @@
 
 mod approval;
 mod builder;
-mod harness;
+mod external_agent;
 mod prompt;
 mod prompt_cache;
 mod resolver;

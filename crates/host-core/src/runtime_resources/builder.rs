@@ -1,7 +1,7 @@
 //! Prepare immutable Host resource candidates outside owner locks.
 //! One builder shares the collaboration ScopeManager and weak Workspace
 //! bindings across reloads; only explicitly configured credential sources are read.
-use crate::acp::{AgyQuotaReader, AgySessionManager};
+use super::external_agent::ExternalAgents;
 use crate::runtime_resources::{
     prompt::{SessionPrefixCache, TeamTailRegistry},
     resolver::{PreparedModel, ProductionResources, reasoning},
@@ -13,7 +13,7 @@ use crate::{
     HostConfigurationFuture, HostConfigurationPreparer, PreparedHostConfiguration, ProviderApi,
     ProviderHeaderEntry, ProviderSettings, parse_dollar_value,
 };
-use minicore_host_protocol::{Fault, FaultKind, WebSearchMode};
+use minicore_host_protocol::{AgentSource, Fault, FaultKind, WebSearchMode};
 use minicore_host_provider::{
     CustomHeaders, DEFAULT_CONNECT_TIMEOUT, OpenAiChatConfig, OpenAiChatModel,
     OpenAiResponsesConfig, OpenAiResponsesModel, OutboundConfig, OutboundTransport, SecretApiKey,
@@ -27,8 +27,7 @@ use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 pub struct HostResourceBuilder {
     scopes: Arc<ScopeManager>,
     workspaces: Arc<WorkspaceBindings>,
-    agy_sessions: AgySessionManager,
-    agy_quota: AgyQuotaReader,
+    external_agents: ExternalAgents,
     team_tails: TeamTailRegistry,
     session_prefixes: SessionPrefixCache,
 }
@@ -54,7 +53,7 @@ enum PreparedProvider {
         request_timeout: Option<Duration>,
         use_websocket: bool,
     },
-    Agy,
+    External(AgentSource),
 }
 
 impl HostResourceBuilder {
@@ -62,8 +61,7 @@ impl HostResourceBuilder {
         Ok(Self {
             scopes: ScopeManager::new(),
             workspaces: Arc::default(),
-            agy_sessions: AgySessionManager::new(),
-            agy_quota: AgyQuotaReader::new(),
+            external_agents: ExternalAgents::default(),
             team_tails: TeamTailRegistry::default(),
             session_prefixes: SessionPrefixCache::default(),
         })
@@ -71,7 +69,7 @@ impl HostResourceBuilder {
 
     /// Gracefully closes and terminates all live ACP sessions and the shared loopback MCP server.
     pub async fn shutdown(&self) {
-        self.agy_sessions.shutdown_all().await;
+        self.external_agents.shutdown().await;
     }
     /// Explicitly read only the credential environment names in this candidate.
     /// Calling this method does not apply the result to any Host.
@@ -80,7 +78,7 @@ impl HostResourceBuilder {
         let mut provider_keys = BTreeMap::new();
         let mut credential_sources = BTreeMap::new();
         for (name, provider) in &config.providers {
-            if provider.api.is_external_harness() {
+            if provider.api.is_external_agent() {
                 continue;
             }
             let (key, credential) = match config.inline_secrets.provider_key(name) {
@@ -136,8 +134,7 @@ impl HostResourceBuilder {
         let scopes = Arc::clone(&self.scopes);
         let preparer = Arc::new(self.clone());
         let workspaces = Arc::clone(&self.workspaces);
-        let agy_sessions = self.agy_sessions.clone();
-        let agy_quota = self.agy_quota.clone();
+        let external_agents = self.external_agents.clone();
         let team_tails = self.team_tails.clone();
         let session_prefixes = self.session_prefixes.clone();
         tokio::task::spawn_blocking(move || {
@@ -158,8 +155,8 @@ impl HostResourceBuilder {
             );
             let mut prepared_providers = BTreeMap::new();
             for (name, provider) in &config.providers {
-                if provider.api == ProviderApi::Agy {
-                    prepared_providers.insert(name.as_str(), PreparedProvider::Agy);
+                if let Some(source) = provider.api.required_agent_source() {
+                    prepared_providers.insert(name.as_str(), PreparedProvider::External(source));
                     continue;
                 }
                 let key = credentials
@@ -235,8 +232,9 @@ impl HostResourceBuilder {
                         .unwrap_or(ModelCredentialSource::External),
                 };
                 let (model, network_name) = match provider {
-                    PreparedProvider::Agy => (
-                        PreparedModel::Agy {
+                    PreparedProvider::External(source) => (
+                        PreparedModel::External {
+                            source: *source,
                             descriptor,
                             provider: settings.provider.clone(),
                             provider_model: settings.provider_model.clone(),
@@ -305,10 +303,9 @@ impl HostResourceBuilder {
                             })?;
                         (built, network_name.clone())
                     }
-                    PreparedProvider::Http {
-                        api: ProviderApi::Agy,
-                        ..
-                    } => unreachable!("agy providers use PreparedProvider::Agy"),
+                    PreparedProvider::Http { .. } => {
+                        unreachable!("external agents do not use HTTP providers")
+                    }
                 };
                 model_providers.insert(settings.model.clone(), settings.provider.clone());
                 default_networks.insert(settings.model.clone(), network_name);
@@ -342,8 +339,7 @@ impl HostResourceBuilder {
                 enabled: config.tools.iter().map(|tool| tool.name.clone()).collect(),
                 prompts: config.prompts.clone(),
                 model_retries: config.model_retries,
-                agy_sessions,
-                agy_quota,
+                external_agents,
                 team_tails,
                 session_prefixes,
             });

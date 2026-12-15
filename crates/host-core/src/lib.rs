@@ -64,9 +64,10 @@ pub use control::{CallerContext, ConnectionHandle, NetworkStatus};
 pub use host::{Host, HostProcessControl, HostProcessSnapshot, WorkspaceSnapshot};
 pub use minicore_host_protocol::{ApprovalDecision, ApprovalRisk};
 pub use resources::{
-    BoundCompactionResources, BoundHarnessResources, BoundResources, CompactionResourceFuture,
-    HarnessCompactionFuture, HarnessCompactionRequest, HarnessCompactionResult,
-    HarnessResourceFuture, HarnessRunner, HarnessTurnRequest, HarnessTurnSink, PromptRefreshFuture,
+    BoundCompactionResources, BoundExternalAgentResources, BoundResources,
+    CompactionResourceFuture, ExternalAgentCapabilities, ExternalAgentCompactionFuture,
+    ExternalAgentCompactionRequest, ExternalAgentCompactionResult, ExternalAgentResourceFuture,
+    ExternalAgentRunner, ExternalAgentTurnRequest, ExternalAgentTurnSink, PromptRefreshFuture,
     QuotaQueryFuture, ResourceFuture, ResourceResolver,
 };
 pub use session::{SessionSubscription, ToolOutputLease, TurnToolCleanup};

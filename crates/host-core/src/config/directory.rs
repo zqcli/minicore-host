@@ -4,8 +4,8 @@ use crate::config::{
     provider_file::{self, ModelFile, ProviderFile},
 };
 use minicore_host_protocol::{
-    AgentConfig, AgentSource, ApprovalMode, CompactionSettings, ExecutionSettings, Fault,
-    HarnessConfig, ModelRef, ReasoningPreference, Role, SessionDefaults, ToolBinding,
+    AgentConfig, AgentSource, ApprovalMode, CompactionSettings, ExecutionSettings,
+    ExternalAgentConfig, Fault, ModelRef, ReasoningPreference, Role, SessionDefaults, ToolBinding,
     WebSearchMode, WorkspaceRef,
 };
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
@@ -182,7 +182,7 @@ pub(crate) struct AgentFile {
     #[serde(default, skip_serializing_if = "AgentSource::is_native")]
     pub(crate) source: AgentSource,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) harness: Option<HarnessConfig>,
+    pub(crate) external_agent: Option<ExternalAgentConfig>,
     pub(crate) role: String,
     #[serde(
         default,
@@ -386,7 +386,7 @@ pub fn load_config_directory(root: impl AsRef<Path>) -> Result<LoadedConfigurati
             .session_defaults
             .into_defaults(file.source)
             .map_err(|error| file_error(&path, "validate Agent declaration", error))?;
-        if !file.source.is_native() {
+        if file.source.is_external() {
             let model_entry = host
                 .models
                 .iter()
@@ -433,7 +433,7 @@ pub fn load_config_directory(root: impl AsRef<Path>) -> Result<LoadedConfigurati
         }
         let config = AgentConfig {
             source: file.source,
-            harness: file.harness.map(Box::new),
+            external_agent: file.external_agent.map(Box::new),
             role: role.clone(),
             instructions: resolve_instructions(
                 &directory,

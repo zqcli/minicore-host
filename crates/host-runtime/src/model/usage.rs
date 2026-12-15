@@ -14,7 +14,7 @@ pub enum ModelCredentialSource {
     Environment(String),
     Inline,
     External,
-    /// Non-secret external harness profile identifier (e.g., `"default"`, `"account2"`).
+    /// Non-secret external agent profile identifier (e.g., `"default"`, `"account2"`).
     Profile(String),
 }
 

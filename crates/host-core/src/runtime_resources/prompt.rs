@@ -205,7 +205,7 @@ fn instruction_sections(role: &str, instructions: &str) -> Vec<String> {
     out
 }
 
-/// Shared `<session_context>` builder used by native prompts, external harness
+/// Shared `<session_context>` builder used by native prompts, external agent
 /// `systemPrompt.append`, and MCP `agent` tool fallback descriptions.
 fn render_session_context(
     source: &TurnSource,
@@ -250,8 +250,8 @@ fn render_session_context(
     (wrap_session_context(payload), is_delegated)
 }
 
-/// Structured system prompt assembled for non-native external harnesses (`!source.is_native()`).
-pub(super) fn build_external_harness_prompt(
+/// Structured system prompt assembled for external agents (`source.is_external()`).
+pub(super) fn build_external_agent_prompt(
     framework: &str,
     role: &str,
     instructions: &str,
@@ -272,8 +272,8 @@ pub(super) fn build_external_harness_prompt(
 }
 
 /// Runtime `<session_context>` + optional `<subagent_protocol>` section injected
-/// into an external harness's `systemPrompt.append`.
-pub(super) fn build_external_harness_agent_context(
+/// into an external agent's `systemPrompt.append`.
+pub(super) fn build_external_agent_context(
     source: &TurnSource,
     models: &[String],
     capability: &TurnCapability,
@@ -299,7 +299,7 @@ pub(super) fn build_external_harness_agent_context(
 }
 
 /// Fallback runtime agent-directory JSON appended to the MCP `agent` tool's
-/// description ONLY when an external harness does not advertise `systemPrompt.append`.
+/// description ONLY when an external agent does not advertise `systemPrompt.append`.
 pub(super) fn build_mcp_agent_context_note(
     source: &TurnSource,
     models: &[String],

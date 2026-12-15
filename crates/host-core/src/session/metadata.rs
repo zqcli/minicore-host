@@ -188,7 +188,7 @@ impl SessionController {
         let (candidate, from_model, to_model, next_reasoning, next_rev, config) = {
             let s = self.lock();
             if s.lifecycle.lifecycle != SessionLifecycle::Open
-                || !s.info.config.source.is_native()
+                || s.info.config.source.is_external()
                 || s.lifecycle.deleting
                 || s.lifecycle.releasing
                 || s.lifecycle.released

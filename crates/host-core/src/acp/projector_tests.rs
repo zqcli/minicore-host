@@ -57,7 +57,7 @@ enum CommitFault {
     AfterAcceptance,
 }
 
-impl HarnessTurnSink for RecordingSink {
+impl ExternalAgentTurnSink for RecordingSink {
     fn begin_model_step(&self, _response_index: u64) {}
     fn emit_model_delta(&self, _response_index: u64, _channel: &str, _delta: &str) {}
     fn start_tool_call(
@@ -196,7 +196,7 @@ async fn projector_reports_zero_context_usage() {
         "agy/gemini-4-hydrogen".parse().unwrap(),
         ReasoningPreference::High,
         Arc::new(McpCallCorrelator::new()),
-        Arc::clone(&sink) as Arc<dyn HarnessTurnSink>,
+        Arc::clone(&sink) as Arc<dyn ExternalAgentTurnSink>,
     );
     projector
         .handle_update(&json!({
@@ -221,7 +221,7 @@ async fn projector_flushes_pre_steer_wave_reports_live_telemetry_and_omits_multi
         "agy/gemini-4-hydrogen".parse().unwrap(),
         ReasoningPreference::High,
         Arc::new(McpCallCorrelator::new()),
-        Arc::clone(&sink) as Arc<dyn HarnessTurnSink>,
+        Arc::clone(&sink) as Arc<dyn ExternalAgentTurnSink>,
     );
 
     projector
@@ -345,7 +345,7 @@ async fn projector_preserves_timing_on_single_wave_turn() {
         "agy/gemini-4-hydrogen".parse().unwrap(),
         ReasoningPreference::Low,
         Arc::new(McpCallCorrelator::new()),
-        Arc::clone(&sink) as Arc<dyn HarnessTurnSink>,
+        Arc::clone(&sink) as Arc<dyn ExternalAgentTurnSink>,
     );
     projector
         .handle_update(&json!({
@@ -387,7 +387,7 @@ async fn projector_omits_timing_when_steered_before_first_chunk() {
         "agy/gemini-4-hydrogen".parse().unwrap(),
         ReasoningPreference::Low,
         Arc::new(McpCallCorrelator::new()),
-        Arc::clone(&sink) as Arc<dyn HarnessTurnSink>,
+        Arc::clone(&sink) as Arc<dyn ExternalAgentTurnSink>,
     );
     // Steer arrives while wave 0 is still empty.
     projector.mark_steered();
@@ -439,7 +439,7 @@ async fn projector_finish_cancels_unsettled_mcp_call_from_an_earlier_wave() {
         "agy/gemini-4-hydrogen".parse().unwrap(),
         ReasoningPreference::Low,
         Arc::clone(&correlator),
-        Arc::clone(&sink) as Arc<dyn HarnessTurnSink>,
+        Arc::clone(&sink) as Arc<dyn ExternalAgentTurnSink>,
     );
     projector
         .handle_update(&json!({

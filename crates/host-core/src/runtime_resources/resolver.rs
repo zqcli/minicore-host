@@ -1,9 +1,9 @@
 //! Resolve one immutable Session selection into Turn or compaction resources.
 //! Turn preparation alone receives owner capabilities and executable tools;
 //! compaction receives only model resources, declarations and a frozen prompt.
-use crate::acp::{AgyQuotaReader, AgySessionManager};
+use super::external_agent::ExternalAgents;
 use crate::local_tools::{BoundLocalTools, is_local_tool_name, local_tool_spec};
-pub(super) use crate::runtime_resources::harness::PreparedModel;
+pub(super) use crate::runtime_resources::external_agent::PreparedModel;
 use crate::runtime_resources::{
     approval,
     prompt::{BoundPrompt, SessionPrefixCache, TeamTailRegistry},
@@ -13,8 +13,8 @@ use crate::tools::{AgentTool, ScopeManager, agent_tool_spec};
 use crate::workspace::Workspace;
 use crate::{
     BoundCompactionResources, BoundResources, CompactionPrompts, CompactionResourceFuture,
-    HarnessResourceFuture, HostPrompts, PreparedTurnBinding, PromptRefreshFuture, QuotaAgentTarget,
-    QuotaQueryFuture, ResourceFuture, ResourceResolver, UsageQuotaRequest,
+    ExternalAgentResourceFuture, HostPrompts, PreparedTurnBinding, PromptRefreshFuture,
+    QuotaAgentTarget, QuotaQueryFuture, ResourceFuture, ResourceResolver, UsageQuotaRequest,
 };
 use minicore_host_protocol::{
     AgentSource, Fault, FaultKind, ModelRef, ReasoningPreference, SessionConfig, SessionId,
@@ -45,8 +45,7 @@ pub(crate) struct ProductionResources {
     pub(super) enabled: std::collections::BTreeSet<String>,
     pub(super) prompts: HostPrompts,
     pub(super) model_retries: u8,
-    pub(super) agy_sessions: AgySessionManager,
-    pub(super) agy_quota: AgyQuotaReader,
+    pub(super) external_agents: ExternalAgents,
     pub(super) team_tails: TeamTailRegistry,
     pub(super) session_prefixes: SessionPrefixCache,
 }
@@ -223,20 +222,20 @@ impl ProductionResources {
 impl ResourceResolver for ProductionResources {
     fn compact_external_session(
         self: Arc<Self>,
-        request: crate::HarnessCompactionRequest,
-    ) -> crate::HarnessCompactionFuture {
-        Box::pin(async move { self.prepare_harness_compaction(request).await })
+        request: crate::ExternalAgentCompactionRequest,
+    ) -> crate::ExternalAgentCompactionFuture {
+        Box::pin(async move { self.prepare_external_agent_compaction(request).await })
     }
-    fn resolve_for_harness<'a>(
+    fn resolve_for_external_agent<'a>(
         &'a self,
         config: &'a SessionConfig,
         binding: PreparedTurnBinding,
-    ) -> HarnessResourceFuture<'a> {
-        Box::pin(async move { self.prepare_harness_turn(config, binding).await })
+    ) -> ExternalAgentResourceFuture<'a> {
+        Box::pin(async move { self.prepare_external_agent_turn(config, binding).await })
     }
 
     fn close_external_session(&self, session_id: &SessionId) {
-        self.agy_sessions.close_session(session_id);
+        self.external_agents.close_session(session_id);
         self.session_prefixes.invalidate(session_id);
         self.team_tails.remove(session_id);
     }
@@ -251,7 +250,7 @@ impl ResourceResolver for ProductionResources {
         binding: PreparedTurnBinding,
     ) -> PromptRefreshFuture<'a> {
         Box::pin(async move {
-            if !config.source.is_native() {
+            if config.source.is_external() {
                 return Ok(None);
             }
             let workspace = match &config.workspace {
@@ -275,12 +274,11 @@ impl ResourceResolver for ProductionResources {
         request: UsageQuotaRequest,
         targets: Vec<QuotaAgentTarget>,
     ) -> QuotaQueryFuture<'a> {
-        let reader = self.agy_quota.clone();
-        Box::pin(async move { reader.query(request, targets).await })
+        self.external_agents.query_quota(request, targets)
     }
 
     fn shutdown(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
-        Box::pin(self.agy_sessions.shutdown_all())
+        Box::pin(self.external_agents.shutdown())
     }
 
     fn resolve_for_compaction(self: Arc<Self>, config: SessionConfig) -> CompactionResourceFuture {
@@ -348,7 +346,7 @@ impl ResourceResolver for ProductionResources {
                     required.as_str()
                 )));
             }
-            (source, required) if !source.is_native() && required != Some(source) => {
+            (source, required) if source.is_external() && required != Some(source) => {
                 return Err(session_invalid(format!(
                     "{} agent requires a model backed by a {} provider (got {})",
                     source, source, config.model

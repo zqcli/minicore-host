@@ -53,7 +53,7 @@ impl Fixture {
             "agy/gemini-4-hydrogen",
             &self.log,
         );
-        config.harness.as_mut().unwrap().env.insert(
+        config.external_agent.as_mut().unwrap().env.insert(
             "MOCK_AGY_RESUME_FAULT_FILE".into(),
             self.resume_fault.display().to_string(),
         );

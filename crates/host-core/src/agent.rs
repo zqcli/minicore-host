@@ -93,7 +93,7 @@ impl AgentOwner {
         Some(crate::QuotaAgentTarget {
             agent_name: state.info.name.clone(),
             source: state.info.config.source,
-            harness: state.info.config.harness.as_deref().cloned(),
+            external_agent: state.info.config.external_agent.as_deref().cloned(),
         })
     }
     pub(crate) fn new(

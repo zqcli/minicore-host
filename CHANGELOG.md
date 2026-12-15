@@ -1,12 +1,18 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.17.8` · **Updated**: `2026-12-15`
+> - **Baseline**: `0.17.10` · **Updated**: `2026-12-15`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
 
 ## Unreleased
+
+## [0.17.10] - 2026-12-15
+
+- Renamed the Rust configuration, runner and resource APIs for non-native execution to External Agent. Use `AgentSource::is_external()` to identify these sources.
+- **Breaking JSON change:** Rename `harness` to `external_agent` in configuration, saved Agent and Session records, and external session references before upgrading. The old key is rejected.
+- `ExternalAgentCapabilities` reports driver support for system prompt append, compaction and quota queries. Live peers may negotiate fewer features.
 
 ## 0.17.8 — 2026-12-15
 

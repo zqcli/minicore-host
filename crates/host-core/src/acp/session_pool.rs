@@ -137,7 +137,7 @@ impl AgySessionManager {
 
         let supports_system_prompt_append = init.supports_system_prompt_append();
         if !supports_system_prompt_append && !mcp_tool_specs.is_empty() {
-            // Harness does not support `systemPrompt.append`; fall back to
+            // External agent does not support `systemPrompt.append`; fall back to
             // embedding the runtime agent-directory note in MCP `agent` tool docs.
             tenant.update_specs(mcp_specs_builder(true));
         }

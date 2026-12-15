@@ -18,7 +18,7 @@ async fn create(
     );
     config.session_defaults.tools.clear();
     config
-        .harness
+        .external_agent
         .as_mut()
         .unwrap()
         .env

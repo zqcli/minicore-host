@@ -109,10 +109,10 @@ impl SessionController {
         let (done, finished) = tokio::sync::oneshot::channel();
         self.access.accept(caller, || {
             let mut state = self.lock();
-            if !state.info.config.source.is_native() {
+            if state.info.config.source.is_external() {
                 return Err(err(
                     FaultKind::SessionConfigInvalid,
-                    "branch selection is not supported for external harness sessions",
+                    "branch selection is not supported for external agent sessions",
                 ));
             }
             tree_idle(&state)?;

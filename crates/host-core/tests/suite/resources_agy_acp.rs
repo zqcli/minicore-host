@@ -1,4 +1,4 @@
-//! Real Host + `HostResourceBuilder` + `AgyHarnessRunner` + loopback MCP server
+//! Real Host + `HostResourceBuilder` + `AgyExternalAgentRunner` + loopback MCP server
 //! integration tests backed by a scripted mock `agy` executable (no network or
 //! real Antigravity CLI required).
 
@@ -725,13 +725,13 @@ fn agy_agent_config(
     env.insert("MOCK_AGY_LOG".into(), log_path.display().to_string());
     AgentConfig {
         source: AgentSource::Agy,
-        harness: Some(Box::new(HarnessConfig {
+        external_agent: Some(Box::new(ExternalAgentConfig {
             command: Some(mock_bin.display().to_string()),
             profile_dir: Some(profile_dir.display().to_string()),
             include_default_customizations: false,
             builtin_tools: BuiltinToolsPolicy::Deny,
             env,
-            ..HarnessConfig::default()
+            ..ExternalAgentConfig::default()
         })),
         role: Role {
             name: "agy-role".into(),
@@ -934,7 +934,7 @@ async fn agy_acp_end_to_end_streaming_mcp_tools_usage_prompt_isolation_and_quota
         .unwrap();
     let peer_id = peer.agent_id.expect("peer agent created");
 
-    // Native agents must be rejected immediately when selecting an external harness model.
+    // Native agents must be rejected immediately when selecting an external agent model.
     let native_with_agy = host
         .create_agent_async(
             &caller,
@@ -960,7 +960,7 @@ async fn agy_acp_end_to_end_streaming_mcp_tools_usage_prompt_isolation_and_quota
         Some(FaultKind::SessionConfigInvalid)
     );
 
-    // Create the AGY harness agent with a Persistent session so `SessionJournal`
+    // Create the AGY external agent with a Persistent session so `SessionJournal`
     // validation runs on every wave, tool result, and mid-turn steering handoff.
     let mut config = agy_agent_config(
         &workspace,
@@ -1548,11 +1548,11 @@ async fn live_standard_agy_gemini_4_hydrogen_e2e() {
     // Standard AGY profile (`profile_dir: None` => uses $HOME/.gemini)
     let agy_cfg = AgentConfig {
         source: AgentSource::Agy,
-        harness: Some(Box::new(HarnessConfig {
+        external_agent: Some(Box::new(ExternalAgentConfig {
             profile_dir: None,
             include_default_customizations: false,
             builtin_tools: BuiltinToolsPolicy::Deny,
-            ..HarnessConfig::default()
+            ..ExternalAgentConfig::default()
         })),
         role: Role {
             name: "agy".into(),

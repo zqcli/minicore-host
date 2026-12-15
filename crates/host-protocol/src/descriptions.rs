@@ -19,12 +19,12 @@ pub const DIRECT_NETWORK: &str = "direct";
 pub enum ProviderApi {
     ChatCompletions,
     Responses,
-    /// Local Antigravity CLI ACP harness (`agy acp`).
+    /// Local Antigravity CLI ACP external agent (`agy acp`).
     Agy,
 }
 
 impl ProviderApi {
-    /// External harness `AgentSource` required by this provider protocol, or
+    /// External agent `AgentSource` required by this provider protocol, or
     /// `None` for standard native HTTP LLM APIs.
     pub const fn required_agent_source(self) -> Option<AgentSource> {
         match self {
@@ -42,8 +42,8 @@ impl ProviderApi {
         )
     }
 
-    /// Whether this wire protocol represents a local external agent harness rather than an HTTP LLM API.
-    pub const fn is_external_harness(self) -> bool {
+    /// Whether this wire protocol represents a local external agent rather than an HTTP LLM API.
+    pub const fn is_external_agent(self) -> bool {
         self.required_agent_source().is_some()
     }
 

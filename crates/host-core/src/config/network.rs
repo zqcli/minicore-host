@@ -107,7 +107,7 @@ pub(crate) fn validate_literal_header_value(value: &str) -> Result<(), Fault> {
 
 /// Computes the concrete request endpoint URL for a provider `baseurl` and `api`.
 pub fn provider_endpoint(base: &str, api: ProviderApi) -> Option<String> {
-    if api.is_external_harness() {
+    if api.is_external_agent() {
         return None;
     }
     let mut url = url::Url::parse(base).ok()?;
@@ -257,25 +257,25 @@ impl ProviderSettings {
         network_profiles: &BTreeMap<String, NetworkProfile>,
         inline_secrets: &InlineSecrets,
     ) -> Result<(), Fault> {
-        if self.api.is_external_harness() {
+        if self.api.is_external_agent() {
             if !self.baseurl.trim().is_empty() {
                 return Err(invalid(format!(
-                    "provider {name}: external harness provider does not use baseurl"
+                    "provider {name}: external agent provider does not use baseurl"
                 )));
             }
             if !self.api_key_env.is_empty() || inline_secrets.provider_key(name).is_some() {
                 return Err(invalid(format!(
-                    "provider {name}: external harness provider does not use api_key"
+                    "provider {name}: external agent provider does not use api_key"
                 )));
             }
             if self.stream.is_some() {
                 return Err(invalid(format!(
-                    "provider {name}: external harness provider does not use stream"
+                    "provider {name}: external agent provider does not use stream"
                 )));
             }
             if !self.headers.is_empty() {
                 return Err(invalid(format!(
-                    "provider {name}: external harness provider does not use headers"
+                    "provider {name}: external agent provider does not use headers"
                 )));
             }
             return Ok(());

@@ -2,8 +2,9 @@ use crate::ValidationError;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::{
-    AgentConfig, AgentSource, ExecutionSettings, HarnessConfig, ModelRef, ReasoningPreference,
-    Role, SessionConfig, SessionDefaults, ToolBinding, WebSearchMode, WorkspaceRef,
+    AgentConfig, AgentSource, ExecutionSettings, ExternalAgentConfig, ModelRef,
+    ReasoningPreference, Role, SessionConfig, SessionDefaults, ToolBinding, WebSearchMode,
+    WorkspaceRef,
 };
 
 impl AgentConfig {
@@ -11,14 +12,14 @@ impl AgentConfig {
     /// original untouched; ownership/version/resource checks remain with owner.
     pub fn apply_patch(&self, patch: &AgentConfigPatch) -> Result<Self, ValidationError> {
         let source = patch.source.unwrap_or(self.source);
-        let harness = match &patch.harness {
-            NullablePatch::Unchanged => self.harness.clone(),
+        let external_agent = match &patch.external_agent {
+            NullablePatch::Unchanged => self.external_agent.clone(),
             NullablePatch::Set(value) => Some(Box::new(value.clone())),
             NullablePatch::Clear => None,
         };
         let candidate = Self {
             source,
-            harness,
+            external_agent,
             role: patch.role.clone().unwrap_or_else(|| self.role.clone()),
             instructions: patch
                 .instructions
@@ -43,7 +44,7 @@ impl SessionConfig {
         let defaults = &agent.session_defaults;
         Self {
             source: agent.source,
-            harness: agent.harness.clone(),
+            external_agent: agent.external_agent.clone(),
             role: agent.role.clone(),
             instructions: agent.instructions.clone(),
             model: defaults.model.clone(),
@@ -61,6 +62,11 @@ impl SessionConfig {
     }
 
     fn with_patch(mut self, patch: &SessionConfigPatch) -> Result<Self, ValidationError> {
+        match &patch.external_agent {
+            NullablePatch::Unchanged => {}
+            NullablePatch::Set(value) => self.external_agent = Some(Box::new(value.clone())),
+            NullablePatch::Clear => self.external_agent = None,
+        }
         if let Some(value) = &patch.role {
             self.role = value.clone();
         }
@@ -92,7 +98,7 @@ impl SessionConfig {
     }
 }
 
-/// Omission and explicit null differ. Only the workspace field is clearable.
+/// Omission retains the current value; explicit null clears it.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub enum NullablePatch<T> {
     #[default]
@@ -127,6 +133,8 @@ fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Optio
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionConfigPatch {
+    #[serde(default, skip_serializing_if = "NullablePatch::is_unchanged")]
+    pub external_agent: NullablePatch<ExternalAgentConfig>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -174,7 +182,8 @@ pub struct SessionConfigPatch {
 }
 impl SessionConfigPatch {
     pub fn is_empty(&self) -> bool {
-        self.role.is_none()
+        self.external_agent.is_unchanged()
+            && self.role.is_none()
             && self.instructions.is_none()
             && self.model.is_none()
             && self.reasoning.is_none()
@@ -201,7 +210,7 @@ pub struct AgentConfigPatch {
     )]
     pub source: Option<AgentSource>,
     #[serde(default, skip_serializing_if = "NullablePatch::is_unchanged")]
-    pub harness: NullablePatch<HarnessConfig>,
+    pub external_agent: NullablePatch<ExternalAgentConfig>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -224,7 +233,7 @@ pub struct AgentConfigPatch {
 impl AgentConfigPatch {
     pub fn is_empty(&self) -> bool {
         self.source.is_none()
-            && self.harness.is_unchanged()
+            && self.external_agent.is_unchanged()
             && self.role.is_none()
             && self.instructions.is_none()
             && self.session_defaults.is_none()

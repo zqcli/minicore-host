@@ -1,4 +1,4 @@
-//! Shared pause, deadline, cancellation, and steering barriers across native and harness Turns.
+//! Shared pause, deadline, cancellation, and steering barriers across native and external agent Turns.
 use super::*;
 use crate::diagnostics::{self as diagnostic, Record};
 use tokio_util::sync::CancellationToken;

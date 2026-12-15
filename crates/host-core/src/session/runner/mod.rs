@@ -1,5 +1,5 @@
 //! Public Turn scheduling, runner lifecycle, resource preparation, and terminalization.
-pub(super) mod harness;
+pub(super) mod external_agent;
 pub(super) mod interaction;
 pub(super) mod model_fault;
 pub(super) mod native;
@@ -29,7 +29,7 @@ pub(in crate::session) struct RunnerState {
 }
 
 #[derive(Default)]
-pub(in crate::session) struct ExternalHarnessState {
+pub(in crate::session) struct ExternalAgentState {
     pub(in crate::session) session: Option<ExternalSessionRef>,
     pub(in crate::session) context: Option<ExternalContextSnapshot>,
 }
@@ -99,19 +99,19 @@ impl std::ops::Deref for RetainedTurnResult {
 
 pub(in crate::session) enum PreparedTurnResources {
     Native(BoundResources, crate::compaction::CompactionPrompts),
-    Harness(crate::BoundHarnessResources),
+    ExternalAgent(crate::BoundExternalAgentResources),
 }
 impl PreparedTurnResources {
     fn descriptor(&self) -> &minicore_host_runtime::model::ModelDescriptor {
         match self {
             Self::Native(b, _) => b.execution.descriptor(),
-            Self::Harness(b) => b.runner.descriptor(),
+            Self::ExternalAgent(b) => b.runner.descriptor(),
         }
     }
     fn usage_source(&self) -> Option<minicore_host_runtime::model::ModelUsageSource> {
         match self {
             Self::Native(b, _) => b.execution.model().usage_source().cloned(),
-            Self::Harness(b) => b.runner.usage_source().cloned(),
+            Self::ExternalAgent(b) => b.runner.usage_source().cloned(),
         }
     }
 }
@@ -130,14 +130,14 @@ impl SessionController {
                     .await
                     .map(|b| PreparedTurnResources::Native(b, prompts))
             } else {
-                res.resolve_for_harness(config, binding)
+                res.resolve_for_external_agent(config, binding)
                     .await?
-                    .map(PreparedTurnResources::Harness)
+                    .map(PreparedTurnResources::ExternalAgent)
                     .ok_or_else(|| {
                         err(
                             FaultKind::SessionResourceMissing,
                             format!(
-                                "external harness source `{}` is not enabled on this Host",
+                                "external agent source `{}` is not enabled on this Host",
                                 config.source
                             ),
                         )

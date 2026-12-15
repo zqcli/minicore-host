@@ -1,7 +1,7 @@
 //! Projects ACP `session/update` notifications onto MiniCore's standard
-//! `HarnessTurnSink` observations and wave-segmented `HistoryItem` records.
+//! `ExternalAgentTurnSink` observations and wave-segmented `HistoryItem` records.
 
-use crate::HarnessTurnSink;
+use crate::ExternalAgentTurnSink;
 use crate::acp::{
     mcp::{McpCallCorrelator, safe_tool_output},
     permissions::unwrap_acp_tool_call,
@@ -66,7 +66,7 @@ pub struct AcpTurnProjector {
     wave: Wave,
     tools: HashMap<String, TrackedTool>,
     correlator: Arc<McpCallCorrelator>,
-    sink: Arc<dyn HarnessTurnSink>,
+    sink: Arc<dyn ExternalAgentTurnSink>,
 }
 
 impl AcpTurnProjector {
@@ -75,7 +75,7 @@ impl AcpTurnProjector {
         model: ModelRef,
         reasoning: ReasoningPreference,
         correlator: Arc<McpCallCorrelator>,
-        sink: Arc<dyn HarnessTurnSink>,
+        sink: Arc<dyn ExternalAgentTurnSink>,
     ) -> Self {
         Self {
             loop_id,

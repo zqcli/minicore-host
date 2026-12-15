@@ -73,7 +73,7 @@ impl HostClient {
     ) -> Result<UsageQueryResult, CallError> {
         self.call(QueryUsage(request), options).await
     }
-    /// On-demand account quota query for configured external harness profiles.
+    /// On-demand account quota query for configured external agent profiles.
     pub async fn usage_quota(
         &self,
         request: UsageQuotaRequest,

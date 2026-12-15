@@ -32,8 +32,8 @@ impl SessionController {
         resources: PreparedTurnResources,
         binding: crate::PreparedTurnBinding,
     ) {
-        let initial_prompt = if matches!(resources, PreparedTurnResources::Harness(_)) {
-            harness::format_harness_input_batch(&batch)
+        let initial_prompt = if matches!(resources, PreparedTurnResources::ExternalAgent(_)) {
+            external_agent::format_external_agent_input_batch(&batch)
         } else {
             String::new()
         };
@@ -56,8 +56,8 @@ impl SessionController {
                     .catch_unwind()
                     .await
             }
-            PreparedTurnResources::Harness(b) => {
-                AssertUnwindSafe(self.run_harness_steps(&turn_id, b, initial_prompt))
+            PreparedTurnResources::ExternalAgent(b) => {
+                AssertUnwindSafe(self.run_external_agent_steps(&turn_id, b, initial_prompt))
                     .catch_unwind()
                     .await
             }

@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{AgentId, AgentSource, HarnessConfig, SessionId, SessionRef};
+use crate::{AgentId, AgentSource, ExternalAgentConfig, SessionId, SessionRef};
 
 fn default_true() -> bool {
     true
@@ -279,7 +279,7 @@ pub struct UsageQuotaRequest {
     pub profile: Option<String>,
 }
 
-/// Probe status for a single external harness profile.
+/// Probe status for a single external agent profile.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QuotaStatus {
@@ -312,7 +312,7 @@ pub struct QuotaGroupRow {
     pub buckets: Vec<QuotaBucketRow>,
 }
 
-/// Quota snapshot for one deduplicated external harness profile.
+/// Quota snapshot for one deduplicated external agent profile.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct QuotaProfileRow {
     pub source: AgentSource,
@@ -337,10 +337,11 @@ pub struct UsageQuotaResult {
 
 /// Non-secret agent/profile target passed by Host to `ResourceResolver::query_quota`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct QuotaAgentTarget {
     pub agent_name: String,
     pub source: AgentSource,
-    pub harness: Option<HarnessConfig>,
+    pub external_agent: Option<ExternalAgentConfig>,
 }
 
 /// Full structured snapshot returned by `usage.query`.

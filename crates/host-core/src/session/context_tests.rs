@@ -5,9 +5,9 @@ use super::*;
 use crate::storage::testing::read_history_bytes;
 use crate::storage::{AgentData, AgentRecord, DataRoot, HostRecord, SessionData};
 use crate::{
-    BoundHarnessResources, HarnessCompactionFuture, HarnessCompactionRequest,
-    HarnessCompactionResult, HarnessResourceFuture, HarnessRunner, HarnessTurnRequest,
-    PreparedTurnBinding,
+    BoundExternalAgentResources, ExternalAgentCompactionFuture, ExternalAgentCompactionRequest,
+    ExternalAgentCompactionResult, ExternalAgentResourceFuture, ExternalAgentRunner,
+    ExternalAgentTurnRequest, PreparedTurnBinding,
     backend::{JournalHistory, TestAppendFault},
 };
 use minicore_host_runtime::{
@@ -74,7 +74,7 @@ fn reported_response(loop_id: LoopId, prompt_tokens: u64) -> HistoryItem {
     })
 }
 
-impl HarnessRunner for ScriptedModel {
+impl ExternalAgentRunner for ScriptedModel {
     fn descriptor(&self) -> &ModelDescriptor {
         &self.descriptor
     }
@@ -83,12 +83,12 @@ impl HarnessRunner for ScriptedModel {
     }
     fn run_turn(
         self: Arc<Self>,
-        request: HarnessTurnRequest,
+        request: ExternalAgentTurnRequest,
     ) -> Pin<Box<dyn Future<Output = Result<(), Fault>> + Send>> {
         Box::pin(async move {
             let sink = request.sink;
             sink.record_external_session(ExternalSessionRef {
-                harness: AgentSource::Agy,
+                external_agent: AgentSource::Agy,
                 session_id: "fixture-external-session".into(),
             })
             .await?;
@@ -138,13 +138,13 @@ impl ResourceResolver for Resources {
             })
         })
     }
-    fn resolve_for_harness<'a>(
+    fn resolve_for_external_agent<'a>(
         &'a self,
         _: &'a SessionConfig,
         _: PreparedTurnBinding,
-    ) -> HarnessResourceFuture<'a> {
+    ) -> ExternalAgentResourceFuture<'a> {
         Box::pin(async {
-            Ok(Some(BoundHarnessResources {
+            Ok(Some(BoundExternalAgentResources {
                 runner: self.0.clone(),
                 options: ExecutionOptions::default(),
             }))
@@ -152,14 +152,14 @@ impl ResourceResolver for Resources {
     }
     fn compact_external_session(
         self: Arc<Self>,
-        request: HarnessCompactionRequest,
-    ) -> HarnessCompactionFuture {
+        request: ExternalAgentCompactionRequest,
+    ) -> ExternalAgentCompactionFuture {
         Box::pin(async move {
             self.0.compact_entered.add_permits(1);
             self.0.compact_release.acquire().await.unwrap().forget();
             // This boundary double reports an already committed checkpoint,
             // including when the caller requested cancellation meanwhile.
-            Ok(HarnessCompactionResult {
+            Ok(ExternalAgentCompactionResult {
                 outcome: CompactionOutcome::ExternalCompacted {
                     compaction: ExternalCompaction {
                         compaction_id: "confirmed-fixture-checkpoint".into(),
@@ -736,7 +736,7 @@ async fn external_compaction_preserves_facts_after_model_update_or_late_cancel()
 async fn external_session_reference_save_failure_preserves_id_for_explicit_retry() {
     let fixture = fixture_for(AgentSource::Agy);
     let reference = ExternalSessionRef {
-        harness: AgentSource::Agy,
+        external_agent: AgentSource::Agy,
         session_id: "created-upstream-before-first-prompt".into(),
     };
     fixture.session.lock().external.session = Some(reference.clone());

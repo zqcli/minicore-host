@@ -146,7 +146,7 @@ pub(in crate::session) struct SessionState {
     pub(in crate::session) compactor: compactor::CompactorState,
     pub(in crate::session) live_output: live_output::LiveOutputState,
     pub(in crate::session) team: team_slot::TeamSlot,
-    pub(in crate::session) external: runner::ExternalHarnessState,
+    pub(in crate::session) external: runner::ExternalAgentState,
 }
 impl SessionState {
     pub(in crate::session) fn next_runner_rev(&mut self) -> u64 {
@@ -245,7 +245,7 @@ impl SessionController {
             compactor: compactor::CompactorState::default(),
             live_output: live_output::LiveOutputState::new(id.clone(), edits_complete),
             team: team_slot::TeamSlot::default(),
-            external: runner::ExternalHarnessState::default(),
+            external: runner::ExternalAgentState::default(),
         };
         let snapshot = Self::make_snapshot(&state, &host_id, &incarnation, &agent_id, &id);
         let (snapshots, _) = watch::channel(snapshot);

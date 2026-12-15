@@ -1,4 +1,4 @@
-//! Antigravity (`agy acp`) `HarnessRunner` turn execution and steer loop.
+//! Antigravity (`agy acp`) `ExternalAgentRunner` turn execution and steer loop.
 
 use crate::acp::{
     mcp::{ActiveTurnMcpSlot, McpCallCorrelator},
@@ -11,9 +11,9 @@ use crate::acp::{
         build_launch_fingerprint,
     },
 };
-use crate::{HarnessRunner, HarnessTurnRequest, HarnessTurnSink};
+use crate::{ExternalAgentRunner, ExternalAgentTurnRequest, ExternalAgentTurnSink};
 use minicore_host_protocol::{
-    AgentSource, ApprovalMode, ExternalSessionRef, Fault, FaultKind, HarnessConfig,
+    AgentSource, ApprovalMode, ExternalAgentConfig, ExternalSessionRef, Fault, FaultKind,
     ReasoningPreference,
 };
 use minicore_host_runtime::{
@@ -30,13 +30,13 @@ use std::{
 };
 use tokio::sync::mpsc;
 
-/// Static per-Turn configuration handed from `host-resources` to `AgyHarnessRunner`.
-pub struct AgyHarnessConfig {
+/// Static per-Turn configuration handed from `host-resources` to `AgyExternalAgentRunner`.
+pub struct AgyExternalAgentConfig {
     pub descriptor: ModelDescriptor,
     pub provider_model: String,
     pub reasoning: ReasoningPreference,
     pub approval: ApprovalMode,
-    pub harness: Option<HarnessConfig>,
+    pub external_agent: Option<ExternalAgentConfig>,
     pub workspace_cwd: PathBuf,
     /// Builds `systemPrompt.append` lazily once the Turn capability is active so
     /// live `available_agents` and delegation snapshots reflect current Host state.
@@ -47,21 +47,21 @@ pub struct AgyHarnessConfig {
     pub tools: ToolSet,
     /// Builds MCP tool declarations once the Turn capability is active. The `bool`
     /// argument requests appending the fallback agent-directory note onto the MCP
-    /// `agent` description when the harness does not advertise `systemPrompt.append`.
+    /// `agent` description when the external agent does not advertise `systemPrompt.append`.
     pub mcp_specs_builder: Arc<dyn Fn(bool) -> Vec<ToolSpec> + Send + Sync>,
     pub tool_timeout: Duration,
     pub model_timeout: Duration,
 }
 
 /// Executes a single MiniCore public Turn via Antigravity ACP (`agy acp`).
-pub struct AgyHarnessRunner {
+pub struct AgyExternalAgentRunner {
     manager: AgySessionManager,
-    config: AgyHarnessConfig,
+    config: AgyExternalAgentConfig,
     tools: Mutex<ToolSet>,
 }
 
-impl AgyHarnessRunner {
-    pub fn new(manager: AgySessionManager, config: AgyHarnessConfig) -> Self {
+impl AgyExternalAgentRunner {
+    pub fn new(manager: AgySessionManager, config: AgyExternalAgentConfig) -> Self {
         let tools = Mutex::new(config.tools.clone());
         Self {
             manager,
@@ -70,8 +70,8 @@ impl AgyHarnessRunner {
         }
     }
 
-    async fn run_turn_inner(&self, mut request: HarnessTurnRequest) -> Result<(), Fault> {
-        let launch = prepare_agy_launch(self.config.harness.as_ref()).await?;
+    async fn run_turn_inner(&self, mut request: ExternalAgentTurnRequest) -> Result<(), Fault> {
+        let launch = prepare_agy_launch(self.config.external_agent.as_ref()).await?;
 
         let slot = self.manager.session_slot(&request.session_id);
         let mut live_guard = slot.lock().await;
@@ -119,7 +119,7 @@ impl AgyHarnessRunner {
         request
             .sink
             .record_external_session(ExternalSessionRef {
-                harness: AgentSource::Agy,
+                external_agent: AgentSource::Agy,
                 session_id: live.acp_session_id.clone(),
             })
             .await?;
@@ -361,7 +361,7 @@ async fn drain_updates_and_flush_steer(
     live: &mut LiveAgySession,
     update_rx: &mut mpsc::UnboundedReceiver<Value>,
     projector: &mut AcpTurnProjector,
-    sink: &dyn HarnessTurnSink,
+    sink: &dyn ExternalAgentTurnSink,
     team_tail_appender: Option<&(dyn Fn() -> Option<String> + Send + Sync)>,
     timeout: Duration,
     in_flight_prompts: &mut usize,
@@ -486,7 +486,15 @@ fn map_reasoning(pref: ReasoningPreference) -> RuntimeReasoning {
     }
 }
 
-impl HarnessRunner for AgyHarnessRunner {
+impl ExternalAgentRunner for AgyExternalAgentRunner {
+    fn capabilities(&self) -> crate::ExternalAgentCapabilities {
+        crate::ExternalAgentCapabilities {
+            system_prompt_append: true,
+            compaction: true,
+            quota: true,
+        }
+    }
+
     fn descriptor(&self) -> &ModelDescriptor {
         &self.config.descriptor
     }
@@ -497,7 +505,7 @@ impl HarnessRunner for AgyHarnessRunner {
 
     fn run_turn(
         self: Arc<Self>,
-        request: HarnessTurnRequest,
+        request: ExternalAgentTurnRequest,
     ) -> Pin<Box<dyn Future<Output = Result<(), Fault>> + Send>> {
         Box::pin(async move { self.run_turn_inner(request).await })
     }

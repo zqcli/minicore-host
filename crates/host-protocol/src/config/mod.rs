@@ -1,7 +1,7 @@
-mod harness;
+mod external_agent;
 mod patch;
 
-pub use harness::*;
+pub use external_agent::*;
 pub use patch::*;
 
 use crate::{ValidationError, invalid, validated_dto};
@@ -337,7 +337,7 @@ validated_dto!(#[derive(Default)] AgentConfig, AgentConfigWire, "AgentConfigWire
     #[serde(default, skip_serializing_if = "AgentSource::is_native")]
     source: AgentSource,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    harness: Option<Box<HarnessConfig>>,
+    external_agent: Option<Box<ExternalAgentConfig>>,
     role: Role,
     #[serde(default)]
     instructions: String,
@@ -345,13 +345,13 @@ validated_dto!(#[derive(Default)] AgentConfig, AgentConfigWire, "AgentConfigWire
 });
 impl AgentConfig {
     pub fn validate(&self) -> Result<(), ValidationError> {
-        if self.source.is_native() && self.harness.is_some() {
+        if self.source.is_native() && self.external_agent.is_some() {
             return Err(invalid(
-                "harness configuration is only allowed for non-native agent sources",
+                "external agent configuration is only allowed for non-native agent sources",
             ));
         }
-        if let Some(harness) = &self.harness {
-            harness.validate()?;
+        if let Some(external_agent) = &self.external_agent {
+            external_agent.validate()?;
         }
         self.role.validate()?;
         self.session_defaults.validate()
@@ -362,7 +362,7 @@ validated_dto!(SessionConfig, SessionConfigWire, "SessionConfigWire" {
     #[serde(default, skip_serializing_if = "AgentSource::is_native")]
     source: AgentSource,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    harness: Option<Box<HarnessConfig>>,
+    external_agent: Option<Box<ExternalAgentConfig>>,
     role: Role,
     #[serde(default)]
     instructions: String,
@@ -383,13 +383,13 @@ impl Default for SessionConfig {
 }
 impl SessionConfig {
     pub fn validate(&self) -> Result<(), ValidationError> {
-        if self.source.is_native() && self.harness.is_some() {
+        if self.source.is_native() && self.external_agent.is_some() {
             return Err(invalid(
-                "harness configuration is only allowed for non-native session sources",
+                "external agent configuration is only allowed for non-native session sources",
             ));
         }
-        if let Some(harness) = &self.harness {
-            harness.validate()?;
+        if let Some(external_agent) = &self.external_agent {
+            external_agent.validate()?;
         }
         self.role.validate()?;
         validate_session_fields(&self.execution, &self.tools, self.workspace.as_ref())

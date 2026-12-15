@@ -1,6 +1,6 @@
 //! Minimal loopback Streamable HTTP MCP server exposing MiniCore's bound
 //! `ToolSet` (`read`, `write`, `edit`, `bash`, `agent`) directly to external
-//! ACP harnesses without leaving the Host process.
+//! ACP external agents without leaving the Host process.
 
 mod tools;
 

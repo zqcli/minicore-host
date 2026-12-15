@@ -10,7 +10,7 @@ async fn quota_cache_separates_effective_environment_and_auth_without_exposing_t
     let target = |name: &str, fraction: &str, auth: &str| QuotaAgentTarget {
         agent_name: name.into(),
         source: AgentSource::Agy,
-        harness: Some(HarnessConfig {
+        external_agent: Some(ExternalAgentConfig {
             command: Some(command.display().to_string()),
             profile_dir: Some("shared profile".into()),
             auth_method: Some(auth.into()),
@@ -22,7 +22,7 @@ async fn quota_cache_separates_effective_environment_and_auth_without_exposing_t
                     "fixture-private-value".into(),
                 ),
             ]),
-            ..HarnessConfig::default()
+            ..ExternalAgentConfig::default()
         }),
     };
     let first = target("first", "0.2", "oauth-personal");
@@ -83,7 +83,7 @@ async fn quota_cache_separates_effective_environment_and_auth_without_exposing_t
     assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 3);
 
     let mut other = target("other", "0.2", "oauth-personal");
-    other.harness.as_mut().unwrap().app_data_dir = Some("other-app".into());
+    other.external_agent.as_mut().unwrap().app_data_dir = Some("other-app".into());
     let result = reader.query(query(), vec![first, other]).await.unwrap();
     assert_eq!(result.profiles.len(), 2);
     let probes = fs::read_to_string(&log).unwrap();

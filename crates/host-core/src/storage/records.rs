@@ -277,7 +277,7 @@ pub struct SessionData {
     /// Historical root Session of the first accepted delegation scope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegation_root: Option<SessionRef>,
-    /// External harness conversation identity for resume across restarts.
+    /// External agent conversation identity for resume across restarts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_session: Option<ExternalSessionRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

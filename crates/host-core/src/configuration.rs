@@ -255,8 +255,8 @@ impl ConfigurationOwner {
 impl ResourceResolver for ConfigurationOwner {
     fn compact_external_session(
         self: Arc<Self>,
-        request: crate::HarnessCompactionRequest,
-    ) -> crate::HarnessCompactionFuture {
+        request: crate::ExternalAgentCompactionRequest,
+    ) -> crate::ExternalAgentCompactionFuture {
         let snapshot = self.snapshot();
         Box::pin(async move {
             Self::resources(&snapshot)?
@@ -298,15 +298,17 @@ impl ResourceResolver for ConfigurationOwner {
         let snapshot = self.snapshot();
         Box::pin(self.resolved(snapshot, config, Some(binding)))
     }
-    fn resolve_for_harness<'a>(
+    fn resolve_for_external_agent<'a>(
         &'a self,
         config: &'a SessionConfig,
         binding: PreparedTurnBinding,
-    ) -> crate::HarnessResourceFuture<'a> {
+    ) -> crate::ExternalAgentResourceFuture<'a> {
         let snapshot = self.snapshot();
         Box::pin(async move {
             let resources = Self::resources(&snapshot)?;
-            let result = resources.resolve_for_harness(config, binding).await?;
+            let result = resources
+                .resolve_for_external_agent(config, binding)
+                .await?;
             if self.snapshot().revision != snapshot.revision {
                 return Err(Fault::new(
                     FaultKind::SessionConfigConflict,

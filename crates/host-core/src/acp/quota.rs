@@ -71,7 +71,7 @@ impl AgyQuotaReader {
             if target.source != AgentSource::Agy {
                 continue;
             }
-            let spec = match resolve_agy_launch(target.harness.as_ref()) {
+            let spec = match resolve_agy_launch(target.external_agent.as_ref()) {
                 Ok(spec) => spec,
                 Err(_) => continue,
             };

@@ -210,7 +210,8 @@ fn context_history(
             let HistoryItem::Assistant(r) = item else {
                 return None;
             };
-            if !source.is_native() && (is_unmetered_tool_wave(r) || is_zero_placeholder(&r.usage)) {
+            if source.is_external() && (is_unmetered_tool_wave(r) || is_zero_placeholder(&r.usage))
+            {
                 return None;
             }
             Some(ContextResponseUsage {

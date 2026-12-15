@@ -5,6 +5,62 @@ use std::collections::BTreeSet;
 const ID: &str = "9k3m7x2p5v8c4r6t0w1z";
 
 #[test]
+fn external_agent_wire_key_is_strict_across_configuration_and_resume() {
+    fn check<T: serde::de::DeserializeOwned + serde::Serialize>(mut wire: Value) {
+        let parsed: T = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(parsed).unwrap()["external_agent"],
+            wire["external_agent"]
+        );
+        wire["harness"] = wire
+            .as_object_mut()
+            .unwrap()
+            .remove("external_agent")
+            .unwrap();
+        assert!(serde_json::from_value::<T>(wire).is_err());
+    }
+    let mut agent = json!(AgentConfig::default());
+    let mut session = json!(SessionConfig::default());
+    let mut patch = json!({});
+    for wire in [&mut agent, &mut session, &mut patch] {
+        wire["source"] = json!("agy");
+        wire["external_agent"] = json!({"command": "agy"});
+    }
+    check::<AgentConfig>(agent);
+    check::<SessionConfig>(session);
+    check::<AgentConfigPatch>(patch.clone());
+    patch.as_object_mut().unwrap().remove("source");
+    check::<SessionConfigPatch>(patch);
+    check::<QuotaAgentTarget>(json!({"agent_name":"test", "source":"agy", "external_agent":{}}));
+    check::<ExternalSessionRef>(json!({"external_agent":"agy", "session_id":"conversation"}));
+}
+
+#[test]
+fn session_external_agent_patch_replaces_or_clears_launch_settings_only() {
+    let patch: SessionConfigPatch =
+        serde_json::from_value(json!({"external_agent":{"command":"agy"}})).unwrap();
+    assert!(!patch.is_empty());
+    assert!(SessionConfig::default().apply_patch(&patch).is_err());
+    let agent = AgentConfig {
+        source: AgentSource::Agy,
+        ..Default::default()
+    };
+    let config = SessionConfig::from_agent(&agent, &SessionOverrides(patch)).unwrap();
+    assert_eq!(
+        config.external_agent.as_ref().unwrap().command.as_deref(),
+        Some("agy")
+    );
+    assert_eq!(
+        config.apply_patch(&SessionConfigPatch::default()).unwrap(),
+        config
+    );
+    let clear = serde_json::from_value(json!({"external_agent":null})).unwrap();
+    let cleared = config.apply_patch(&clear).unwrap();
+    assert!(cleared.external_agent.is_none());
+    assert_eq!(cleared.source, AgentSource::Agy);
+}
+
+#[test]
 fn ids_are_strict_random_and_opaque() {
     assert_eq!(ID.len(), ID_LENGTH);
     let parsed: HostId = ID.parse().unwrap();

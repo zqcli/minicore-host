@@ -1,7 +1,7 @@
 # Architecture
 
 > - **Purpose**: Workspace module overview, direct ownership hierarchy, crate layering, concurrency boundaries, and core execution invariants.
-> - **Baseline**: `0.17.5` · **Updated**: `2026-12-14`
+> - **Baseline**: `0.17.10` · **Updated**: `2026-12-15`
 > - **Update when**: Adding/splitting crates or major modules, changing lock/ownership boundaries, storage schema, or execution/compaction/usage architecture.
 
 ## Table of Contents
@@ -25,7 +25,7 @@ High-level map of the workspace crates, key internal modules, and tooling script
 | [`crates/host-protocol`](../crates/host-protocol/README.md) | `id.rs`, `rpc.rs`, `ownership.rs`, `message.rs`, `descriptions.rs`, `usage.rs`, `reload.rs`, `receipt.rs`, `session_tree.rs`, `interaction.rs`, `compaction.rs`, `config.rs`, `catalog.rs`, `fault.rs` | Canonical IDs, snapshots, sanitized `HostConfigDescription` & `UsageQuery*`/`UsageQuota*` DTOs, embedded-`target` RPC request/receipt contracts, paged tree/fork, and `Fault`/`CallError` (75 registered `FaultKind` leaves; [error codes](error-codes.md)) |
 | [`crates/host-runtime`](../crates/host-runtime/README.md) | `execution.rs`, `model/`, `tools/`, `history.rs`, `prompt.rs`, `interaction.rs`, `diagnostics/` | Stateless model/tool execution primitives + structured `diagnostics` pipeline (`diagnostic_events!`, zero Host owner deps) |
 | [`crates/host-provider`](../crates/host-provider/README.md) | `request/`, `responses/`, `outbound.rs`, `sse.rs`, `stream.rs`, `config.rs`, `error.rs`, `diagnostics.rs` | OpenAI-compatible Chat Completions & Responses (SSE/WSS) adapters, coarse HTTP-status error classification, and shared rustls root-store / proxy validators |
-| [`crates/host-core`](../crates/host-core/README.md) | `host/`, `agent/`, `session/` (`transcript/`, `runner/`, `live_output/`, `compactor/`, `query/`, `diagnostics/`), `control/`, `config/`, `storage/`, `backend.rs`, `compaction/`, `workspace/`, `local_tools/`, `team/` (`tools/` facade), `acp/` (`runner`, `session_pool`, `projector`, `mcp/`, `protocol/`), `runtime_resources/`, `usage/` | Direct owners (`Host -> AgentOwner -> SessionController`), `SessionState` 13 sub-states, schema v3 atomic JSON/JSONL storage & `HistoryBackend` (`JournalHistory` with tail rollback / `MemoryHistory` with true `session.unload` RAM release), compaction, workspace/Git queries, built-in `read`/`write`/`edit`/`apply_patch`/`bash` tools, single-track `team/` `agent` delegation tool, modular external ACP harness, resource assembly, and single-ledger event-push `usage/index.json` (schema v6) |
+| [`crates/host-core`](../crates/host-core/README.md) | `host/`, `agent/`, `session/` (`transcript/`, `runner/`, `live_output/`, `compactor/`, `query/`, `diagnostics/`), `control/`, `config/`, `storage/`, `backend.rs`, `compaction/`, `workspace/`, `local_tools/`, `team/` (`tools/` facade), `acp/` (`runner`, `session_pool`, `projector`, `mcp/`, `protocol/`), `runtime_resources/`, `usage/` | Direct owners (`Host -> AgentOwner -> SessionController`), `SessionState` 13 sub-states, schema v3 atomic JSON/JSONL storage & `HistoryBackend` (`JournalHistory` with tail rollback / `MemoryHistory` with true `session.unload` RAM release), compaction, workspace/Git queries, built-in `read`/`write`/`edit`/`apply_patch`/`bash` tools, single-track `team/` `agent` delegation tool, modular ACP External Agent driver, resource assembly, and single-ledger event-push `usage/index.json` (schema v6) |
 | [`crates/host`](../crates/host/README.md) | `client/`, `rpc/`, `wss.rs`, `operations.rs`, `deadline.rs`, `output.rs`, `main.rs`, `app/` | Typed in-process `HostClient`/`SessionClient`, stdio JSON-RPC, authenticated `serve_wss`/`serve_ws` (`MAX_PREAUTH_WIRE_BYTES = 64 KiB`), and standalone `minicore-host` CLI executable |
 | `scripts/` | `check.sh`, `check-whitespace.sh`, `package-release.py`, `windows-user-tests.ps1`, perf scripts | Local quality gates, release archive packaging and benchmark helpers |
 
@@ -52,6 +52,8 @@ Host
 - **SessionController** owns the full Turn lifecycle, builds complete model
   requests, drives internal continuation loops directly through `host-runtime`
   model/tool primitives, and serializes persistence checkpoints.
+
+`ResourceResolver::resolve_for_external_agent` binds an `ExternalAgentRunner` for non-native sources. `runtime_resources/external_agent.rs` selects the driver using the model and Session source. The `external_agent` settings configure the driver. `ExternalAgentCapabilities` describes driver support for prompt append, compaction and quota; live ACP negotiation still determines peer support.
 
 ## Crate layering
 

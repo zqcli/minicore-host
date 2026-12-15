@@ -2,7 +2,7 @@
 //! `minicore-bridge` plugin preparation.
 
 use crate::config::{DollarValue, parse_dollar_value};
-use minicore_host_protocol::{BuiltinToolsPolicy, Fault, FaultKind, HarnessConfig};
+use minicore_host_protocol::{BuiltinToolsPolicy, ExternalAgentConfig, Fault, FaultKind};
 use std::{
     collections::BTreeMap,
     fs,
@@ -36,7 +36,7 @@ const SCRUBBED_ENV_EXACT: &[&str] = &[
     "CHROME_CRASHPAD_PIPE_NAME",
 ];
 
-/// Concrete process spawn specification derived from `HarnessConfig`.
+/// Concrete process spawn specification derived from `ExternalAgentConfig`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AgyLaunchSpec {
     pub command: String,
@@ -75,7 +75,7 @@ pub fn resolve_user_home() -> Result<PathBuf, Fault> {
     }
     Err(Fault::new(
         FaultKind::SessionResourceMissing,
-        "cannot determine user home directory for agy harness",
+        "cannot determine user home directory for agy external agent",
     ))
 }
 
@@ -92,16 +92,18 @@ fn clean_base_env() -> BTreeMap<String, String> {
         .collect()
 }
 
-/// Resolves `HarnessConfig` into a concrete `AgyLaunchSpec`.
-pub fn resolve_agy_launch(harness: Option<&HarnessConfig>) -> Result<AgyLaunchSpec, Fault> {
+/// Resolves `ExternalAgentConfig` into a concrete `AgyLaunchSpec`.
+pub fn resolve_agy_launch(
+    external_agent: Option<&ExternalAgentConfig>,
+) -> Result<AgyLaunchSpec, Fault> {
     let user_home = resolve_user_home()?;
-    resolve_agy_launch_with_home(harness, &user_home)
+    resolve_agy_launch_with_home(external_agent, &user_home)
 }
 
 pub(super) async fn prepare_agy_launch(
-    harness: Option<&HarnessConfig>,
+    external_agent: Option<&ExternalAgentConfig>,
 ) -> Result<AgyLaunchSpec, Fault> {
-    let launch = resolve_agy_launch(harness)?;
+    let launch = resolve_agy_launch(external_agent)?;
     if launch.uses_bridge_plugin {
         let gemini_dir = launch.gemini_dir.clone();
         tokio::task::spawn_blocking(move || sync_minicore_bridge_plugin(&gemini_dir))
@@ -117,11 +119,11 @@ pub(super) async fn prepare_agy_launch(
 }
 
 pub fn resolve_agy_launch_with_home(
-    harness: Option<&HarnessConfig>,
+    external_agent: Option<&ExternalAgentConfig>,
     user_home: &Path,
 ) -> Result<AgyLaunchSpec, Fault> {
-    let defaults = HarnessConfig::default();
-    let cfg = harness.unwrap_or(&defaults);
+    let defaults = ExternalAgentConfig::default();
+    let cfg = external_agent.unwrap_or(&defaults);
 
     let command = cfg
         .command
@@ -175,12 +177,12 @@ pub fn resolve_agy_launch_with_home(
         ("default".to_owned(), user_home.join(".gemini"))
     };
 
-    // Apply explicit user-configured harness env overrides (`"$ENV_VAR"` expanded safely).
+    // Apply explicit user-configured external agent env overrides (`"$ENV_VAR"` expanded safely).
     for (key, raw_val) in &cfg.env {
         let resolved = match parse_dollar_value(raw_val).map_err(|err| {
             Fault::new(
                 FaultKind::SessionConfigInvalid,
-                format!("harness env {key:?}: {err}"),
+                format!("external agent env {key:?}: {err}"),
             )
         })? {
             DollarValue::Literal(lit) => lit.into_owned(),
@@ -188,7 +190,7 @@ pub fn resolve_agy_launch_with_home(
                 Fault::new(
                     FaultKind::SessionResourceMissing,
                     format!(
-                        "harness env {key:?} references missing environment variable {env_name}"
+                        "external agent env {key:?} references missing environment variable {env_name}"
                     ),
                 )
             })?,
@@ -260,7 +262,7 @@ pub fn sync_minicore_bridge_plugin(gemini_dir: &Path) -> Result<(), Fault> {
     let agent_md = format!(
         "---\n\
 name: {MINICORE_BRIDGE_AGENT}\n\
-description: \"MiniCore harness bridge: no built-in tools, MiniCore MCP tools only\"\n\
+description: \"MiniCore external agent bridge: no built-in tools, MiniCore MCP tools only\"\n\
 tools: []\n\
 mainAgent: true\n\
 subagent: false\n\
@@ -316,9 +318,9 @@ mod tests {
         let profile = dir.path().join("account2");
         fs::create_dir_all(profile.join("home")).unwrap();
         fs::create_dir_all(profile.join("tmp")).unwrap();
-        let cfg = HarnessConfig {
+        let cfg = ExternalAgentConfig {
             profile_dir: Some(profile.display().to_string()),
-            ..HarnessConfig::default()
+            ..ExternalAgentConfig::default()
         };
         let spec = resolve_agy_launch_with_home(Some(&cfg), dir.path()).unwrap();
         assert_eq!(spec.profile_name, "account2");

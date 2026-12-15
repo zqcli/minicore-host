@@ -100,8 +100,8 @@ fn team_tail_registry_anchors_append_only_and_resets_on_compaction() {
 }
 
 #[test]
-fn external_harness_prompt_wraps_layers_in_snake_case_tags() {
-    let prompt = build_external_harness_prompt(
+fn external_agent_prompt_wraps_layers_in_snake_case_tags() {
+    let prompt = build_external_agent_prompt(
         "HOST RULE",
         "ROLE RULE",
         "AGENT RULE",

@@ -1,7 +1,7 @@
 //! External compaction keeps Host history intact and saves only confirmed facts.
 use super::*;
 use crate::storage::UtilityUsageSample;
-use crate::{HarnessCompactionRequest, HarnessCompactionResult, ResourceResolver};
+use crate::{ExternalAgentCompactionRequest, ExternalAgentCompactionResult, ResourceResolver};
 
 impl SessionController {
     pub(super) async fn run_external(
@@ -25,7 +25,7 @@ impl SessionController {
             let cancellation = work.cancellation.clone();
             work.activity.state = CompactionState::Summarizing {};
             self.publish(&mut state);
-            reference.map(|external_session| HarnessCompactionRequest {
+            reference.map(|external_session| ExternalAgentCompactionRequest {
                 session_id: self.id.clone(),
                 config: config.clone(),
                 external_session,
@@ -62,9 +62,9 @@ impl SessionController {
         self: &Arc<Self>,
         binding: &CompactionBinding,
         config: &SessionConfig,
-        result: HarnessCompactionResult,
+        result: ExternalAgentCompactionResult,
     ) {
-        let HarnessCompactionResult {
+        let ExternalAgentCompactionResult {
             outcome,
             context,
             usage,

@@ -1,5 +1,5 @@
 > - **Purpose**: Normative backend, object-ownership, execution, and protocol specification (single source of truth for Host semantics).
-> - **Baseline**: `0.17.8` (design `v4.11.22`) · **Updated**: `2026-12-15`
+> - **Baseline**: `0.17.10` (design `v4.11.22`) · **Updated**: `2026-12-15`
 > - **Update when**: Changing any protocol schema, ownership boundary, Turn/delegation/tree rule, persistence semantics, or acceptance invariant. Keep operational config details in `docs/guide.md`.
 
 **设计基线：v4.11.22｜2026-12-03。** Host 管理自身与直属对象，其他 Host 的连接与调用归工具。对象按直接归属标识，会话内操作复用已有 Session 调用上下文；普通消息正文仅为 text。异步委派采用 DSH 模式：启动工具返回受理事实后结束，子 Session 独立执行，最终结果作为新消息通知原直接父方。主会话与委派子会话遵循统一的权威运行生命周期状态 `SessionStatus`（`idle`／`running`／`waiting_input`／`paused`／`compacting`／`blocked`／`closing`／`closed`）与正交的 `last_outcome`（`completed`／`failed`／`cancelled`）：每轮 Turn 结束后会话回到 `idle` 并保留完整上下文，随时可接受后续消息；仅显式关闭（`closed`）或内存 LRU 回收（`released`）后不可再投递。SessionController 通过可复用的 `InputLanes` 抽象分别持有独立的 User 队列（`next_step` / `next_turn`）与 Agent 队列（`agent_next_step` / `agent_next_turn`），由既有任务唯一驱动完整 Turn，并保持人工优先消费顺序；同 workspace 的内部 Runtime 提供模型调用和工具执行原语。`MessageSource::Agent` 由 Host 权威补齐 `member`、`agent_name`、`role`、`relation` 与 `message_kind`，Agent 来源的 `Input context` 额外附带 `mode` 与 `received_at`。`AgentSummary` 与 `SessionSummary` 暴露 `role`、`status`、`last_outcome` 与双通道排队计数。模型响应结束、Turn 结束和子执行结束分别表达。核心流程保留明确的状态、交接与竞争边界；辅助接口首版提供实际对接所需的基本功能。回执、事件、状态、读取、持久记录、执行交接、配置、错误与交互共用已有身份和类型定义，各自表达对应事实。
@@ -150,6 +150,8 @@ Role 不承载模型、工具、工作目录、Host 地址、运行历史或权�
 原生普通模型请求依次组装 Host 指令、Session 的 `role.instructions` 与 `instructions`、工作目录、静态协作上下文、历史和本次允许取入的输入。空白指令层省略；Role 与 Agent 指令分别加标签，均非空时以 `\n\n` 连接为同一条 System 消息。顶层与委派会话的 `<workspace_context>` 都只提供工作目录，不自动注入 `AGENTS.md`；Agent 根据实际项目和任务范围主动读取适用规则。指令不反复写入历史；用户任务、同伴消息和工具结果保留各自来源、关联及顺序，临时分工作为任务输入。通过 `agent(action:"create")` 传入顶层 `instructions` 时，在目标 Agent 原有 `instructions` 之后以 `\n\n` 接续追加而不覆盖；`Role.name` 与 `Role.description` 用于 `available_agents` 能力说明，不拼入指令正文；工具声明仍由 tools 字段传递。上下文压缩使用 `HostConfig.prompts.effective_compaction()` 与 `effective_compaction_continuation()`。提供方适配只改变编码形式。
 
 原生普通请求选用内置 `agent` 工具时，`<session_context>` 包含 `host_id`、`agent_id`、`session_id`。顶层会话和 `allow_delegation:true` 的子会话还包含 `available_models` 与 `available_agents`（`agent` 选择器为文件声明的 `key` 或动态 Agent 的 `agent_id`）。委派会话另含 `delegation`（`self`、`parent`、`allow_delegation`），随后附加非空的 `<subagent_protocol>`。这些只读上下文不写入历史，不授予权限，摘要请求不添加。实时成员与目录通过 `agent(action:"inspect", target:"team")` 按需获取。
+
+外部 Agent（External Agent）使用非 `native` 的 `source`，当前支持 `agy`。Agent 和 Session 的可选 `external_agent` 配置仅适用于外部源；更新时可整体替换或用 `null` 清空。持久化外部会话引用使用 `{external_agent, session_id}`，其中 `external_agent` 为源标识。旧键 `harness` 不再接受。
 
 AGY 独立通过 ACP 传递工作目录；支持 `systemPrompt.append` 时追加非空的 Host、Role、Agent 指令及适用的协作上下文，不拼入原生 `<workspace_context>`。不支持时，仅通过 MCP `agent` 工具描述补充会话上下文。
 
@@ -1153,7 +1155,7 @@ Host 运行环境的装配代码登记可用工具模块，复用同一声明供
 
 文件编辑与写入在实际 Workspace 与工具调用归属下解析、检查路径并执行，复用现有文件变更锁、原子替换、权限与同步规则。保留原有换行与无末尾换行语义，不做模糊修复、不加入字节或匹配工作量配额。实际 worker 持有资源直到解析、文件工作、前后内容记录和清理完成，取消或截止点不使后台文件写入脱离所有者。执行策略按修改类工具处理，变更记录及结果报告真实效果，不把无法核实的结果报告为已应用，也不假称回滚。
 
-原生 Agent 和 AGY 均可显式绑定 `apply_patch({patch})`。补丁只接受单一文本格式的新增、修改和删除；修改基于原文件逐段、有序、唯一、精确匹配。禁止重复目标、移动、模糊匹配和 Shell 回退。原生 `ask` 一次列出所有操作和路径，包含删除或工作区外路径时标为高风险。AGY 与 `edit` 一样通过 MCP 调用，审批取决于外部 Harness 发起的 ACP 权限请求。执行前统一预检，任一冲突均不写入；提交时逐文件复核并记录，同一 ToolCall 下每个实际操作有独立的变更记录。磁盘错误时停止并报告已应用、失败和未尝试的文件，不承诺跨文件事务。格式见[使用指南](docs/guide.md#multi-file-patches)。
+原生 Agent 和 AGY 均可显式绑定 `apply_patch({patch})`。补丁只接受单一文本格式的新增、修改和删除；修改基于原文件逐段、有序、唯一、精确匹配。禁止重复目标、移动、模糊匹配和 Shell 回退。原生 `ask` 一次列出所有操作和路径，包含删除或工作区外路径时标为高风险。AGY 与 `edit` 一样通过 MCP 调用，审批取决于外部 Agent 发起的 ACP 权限请求。执行前统一预检，任一冲突均不写入；提交时逐文件复核并记录，同一 ToolCall 下每个实际操作有独立的变更记录。磁盘错误时停止并报告已应用、失败和未尝试的文件，不承诺跨文件事务。格式见[使用指南](docs/guide.md#multi-file-patches)。
 
 ## 客户端展示与交互边界
 
@@ -1418,7 +1420,7 @@ tool.list 描述可选或已启用工具，toolcall.* 描述一次实际执行�
 - 记录按原有物理顺序追加。普通旧会话自然形成线性路线；选择旧的已结束回合（或根）不删除、反做或重新执行后续回合。活动回合和未结算的会话工作不允许切换路线。
 - `session.tree.get` 按完成顺序分页（`offset`、`limit`，最多 256 个节点），返回实际起点 `start_offset`、父节点、深度、短预览和选中节点。省略 `offset` 时返回包含当前选中节点的一页。既有节点的序位不因新回合而改变。客户端按导航请求读取其他页，不要求预取完整树。
 - 持久化会话的树浏览使用可重建的派生索引，不以索引作为正文、续聊、Fork 或 Duplicate 的数据来源。缺失或与当前历史不匹配的索引从权威历史重建。模型上下文和普通历史查询使用当前路线；历史分页不混入切换后的路线。
-- `session.tree.select` 由操作连接发起，仅适用于原生（`Native`）会话；外部 harness 会话（如 `agy`）返回配置无效错误。选择用户提示时，选择该回合之前的路线并返回原提示词作为草稿，不接受或投递一条新消息。
+- `session.tree.select` 由操作连接发起，仅适用于原生（`Native`）会话；外部 Agent 会话（如 `agy`）返回配置无效错误。选择用户提示时，选择该回合之前的路线并返回原提示词作为草稿，不接受或投递一条新消息。
 - `session.fork` 从选定的已结束回合复制该路线到独立 Session。子级派生挂在来源会话下，同级派生保留来源会话的树形父级；来源引用和树形父级独立于委派关系。已复制历史不计入新用量，也不恢复旧工具副作用、待审批、排队输入或委派资格。没有回滚工作区或创建 Git 分支的语义。
 
 ### 目录选择与文件引用

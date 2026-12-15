@@ -1,10 +1,11 @@
-//! External harness Turn adapter bridging `HarnessRunner`/`HarnessTurnSink` onto `SessionController`.
+//! External agent Turn adapter bridging `ExternalAgentRunner`/`ExternalAgentTurnSink` onto `SessionController`.
 use super::interaction::SessionToolHost;
 use super::*;
 use crate::diagnostics::{self as diagnostic};
 use crate::session::live_output::ToolRecord;
 use crate::{
-    ApprovalRisk, BoundHarnessResources, HarnessTurnRequest, HarnessTurnSink, ToolCallState,
+    ApprovalRisk, BoundExternalAgentResources, ExternalAgentTurnRequest, ExternalAgentTurnSink,
+    ToolCallState,
 };
 use minicore_host_runtime::{
     interaction::{InteractionAnswer, InteractionKind, PendingInteraction},
@@ -15,12 +16,12 @@ use std::pin::Pin;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-struct SessionHarnessSink {
+struct SessionExternalAgentSink {
     session: Arc<SessionController>,
     turn_id: TurnId,
 }
 
-impl HarnessTurnSink for SessionHarnessSink {
+impl ExternalAgentTurnSink for SessionExternalAgentSink {
     fn begin_model_step(&self, response_index: u64) {
         let started = {
             let mut state = self.session.lock();
@@ -232,10 +233,11 @@ impl HarnessTurnSink for SessionHarnessSink {
     }
 
     fn has_pending_steering(&self) -> bool {
-        self.session.has_pending_harness_steering(&self.turn_id)
+        self.session
+            .has_pending_external_agent_steering(&self.turn_id)
     }
     fn claim_steering(&self) -> Option<String> {
-        self.session.consume_harness_steering(&self.turn_id)
+        self.session.consume_external_agent_steering(&self.turn_id)
     }
 
     fn report_context_usage(&self, used_tokens: u64, window_tokens: Option<u64>) {
@@ -322,7 +324,7 @@ impl HarnessTurnSink for SessionHarnessSink {
     }
 }
 
-pub(super) fn format_harness_input_batch(batch: &[QueuedInput]) -> String {
+pub(super) fn format_external_agent_input_batch(batch: &[QueuedInput]) -> String {
     batch
         .iter()
         .filter_map(|entry| {
@@ -351,10 +353,10 @@ pub(super) fn format_harness_input_batch(batch: &[QueuedInput]) -> String {
 }
 
 impl SessionController {
-    pub(super) async fn run_harness_steps(
+    pub(super) async fn run_external_agent_steps(
         self: &Arc<Self>,
         turn_id: &TurnId,
-        resources: BoundHarnessResources,
+        resources: BoundExternalAgentResources,
         initial_prompt: String,
     ) -> (TurnOutcome, Option<Fault>) {
         let (loop_id, cancellation, resume_session_id) = {
@@ -364,7 +366,7 @@ impl SessionController {
                 .external
                 .session
                 .as_ref()
-                .filter(|e| e.harness == active.info.config.source)
+                .filter(|e| e.external_agent == active.info.config.source)
                 .map(|e| e.session_id.clone());
             (active.loop_id, active.cancellation.clone(), resume_id)
         };
@@ -387,19 +389,19 @@ impl SessionController {
                 let notified = ws.changed.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                if ws.has_pending_harness_steering(&wt) && steer_tx.send(()).is_err() {
+                if ws.has_pending_external_agent_steering(&wt) && steer_tx.send(()).is_err() {
                     break;
                 }
                 tokio::select! { _ = wstop.cancelled() => break, _ = wtc.cancelled() => break, _ = notified => {} }
             }
         });
-        let sink: Arc<dyn HarnessTurnSink> = Arc::new(SessionHarnessSink {
+        let sink: Arc<dyn ExternalAgentTurnSink> = Arc::new(SessionExternalAgentSink {
             session: Arc::clone(self),
             turn_id: turn_id.clone(),
         });
         let run_result = resources
             .runner
-            .run_turn(HarnessTurnRequest {
+            .run_turn(ExternalAgentTurnRequest {
                 session_id: self.id.clone(),
                 turn_id: turn_id.clone(),
                 loop_id,
@@ -421,11 +423,11 @@ impl SessionController {
         }
     }
 
-    fn has_pending_harness_steering(&self, turn_id: &TurnId) -> bool {
-        self.harness_steering_ready(&self.lock(), turn_id)
+    fn has_pending_external_agent_steering(&self, turn_id: &TurnId) -> bool {
+        self.external_agent_steering_ready(&self.lock(), turn_id)
     }
 
-    fn harness_steering_ready(&self, state: &SessionState, turn_id: &TurnId) -> bool {
+    fn external_agent_steering_ready(&self, state: &SessionState, turn_id: &TurnId) -> bool {
         let has_running_tools = state.live_output.turns.get(turn_id).is_some_and(|out| {
             out.tools
                 .values()
@@ -441,14 +443,14 @@ impl SessionController {
             && state.inbox.has_any_next_step()
     }
 
-    fn consume_harness_steering(&self, turn_id: &TurnId) -> Option<String> {
+    fn consume_external_agent_steering(&self, turn_id: &TurnId) -> Option<String> {
         let (text, records) = {
             let mut state = self.lock();
-            if !self.harness_steering_ready(&state, turn_id) {
+            if !self.external_agent_steering_ready(&state, turn_id) {
                 return None;
             }
             let batch = take_batch(&mut state, false, turn_id);
-            let text = format_harness_input_batch(&batch);
+            let text = format_external_agent_input_batch(&batch);
             let records = self.accept_bound_inputs(&mut state, batch);
             self.publish(&mut state);
             (text, records)

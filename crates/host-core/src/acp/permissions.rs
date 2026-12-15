@@ -1,7 +1,7 @@
 //! ACP tool-call unwrapping and `session/request_permission` handling.
 
 use super::{mcp::MINICORE_MCP_SERVER_NAME, protocol::PermissionHandler};
-use crate::{ApprovalRisk, HarnessTurnSink};
+use crate::{ApprovalRisk, ExternalAgentTurnSink};
 use minicore_host_protocol::{ApprovalMode, BuiltinToolsPolicy};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -154,7 +154,7 @@ fn sanitize_tool_name(raw: &str) -> String {
 pub(super) fn build_permission_handler(
     approval: ApprovalMode,
     builtin_tools: BuiltinToolsPolicy,
-    sink: Arc<dyn HarnessTurnSink>,
+    sink: Arc<dyn ExternalAgentTurnSink>,
     cancellation: CancellationToken,
 ) -> PermissionHandler {
     Arc::new(move |params: Value| {

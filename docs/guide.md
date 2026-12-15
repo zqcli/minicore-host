@@ -1,7 +1,7 @@
 # Host Configuration & Tool Approval Guide
 
 > - **Purpose**: Operator and user reference for the Host JSON configuration directory, `default_model` fallback, instruction layers, explicit reload, and built-in tool approval.
-> - **Baseline**: `0.17.8` · **Updated**: `2026-12-15`
+> - **Baseline**: `0.17.10` · **Updated**: `2026-12-15`
 > - **Update when**: Changing `host.json`/`agents/*.json`/`roles/*.json` schemas, CLI startup flags, fallback rules, or tool approval policies. Keep protocol semantics in `SPEC.md`.
 
 ## Table of Contents
@@ -135,7 +135,7 @@ one provider while keeping unique MiniCore selection `name` aliases:
 | `max_active_team_members` | Positive cap per root delegation scope (default `12`), shared by the root and authorized Leads. Pending admissions and active members count, excluding the root; ordinary messages and settled retained Sessions do not. New admissions use the currently published value, and lower limits do not evict members or invalidate existing reservations. |
 | `default_network` | Optional Host-wide default outbound network name (`"direct"` or a key in `network`); defaults to `"direct"`. |
 | `providers.<key>.baseurl` | Upstream API root including prefixes like `/v1` (no method suffix). HTTPS, or HTTP on numeric loopback only. |
-| `providers.<key>.api` | `chat_completions`, `responses`, or `agy`. Host appends `/chat/completions` or `/responses` for HTTP LLM APIs (`agy` runs the local Antigravity ACP harness). |
+| `providers.<key>.api` | `chat_completions`, `responses`, or `agy`. Host appends `/chat/completions` or `/responses` for HTTP LLM APIs (`agy` runs the local Antigravity ACP External Agent driver). |
 | `providers.<key>.api_key` | Literal key or `$ENV_VAR` (preferred). `${VAR}` and shell interpolation are not supported. |
 | `providers.<key>.stream` | Optional Responses-only transport: `sse` (default) or `wss`. The configured transport is used exclusively, including on retries. |
 | `model_retries` | Host-wide ordinary model retry count after the initial attempt (0–3, defaults to 1). Compaction never retries. |
@@ -155,14 +155,16 @@ for Responses streaming semantics.
 
 ## Antigravity ACP sessions
 
-An Agent with `source: "agy"` uses an `agy` provider and the installed,
+An External Agent with `source: "agy"` uses an `agy` provider and the installed,
 authenticated `agy acp` command. Host retains its ordinary Session owners,
 history, tools and controls; the backend owns the model conversation.
 
-For a second account, set the Agent's top-level `harness.profile_dir` to its
+Use `external_agent` for launch settings, e.g. `{"source":"agy","external_agent":{"command":"agy"}}` in an Agent declaration. Before upgrading, rename the old `harness` key in configuration and saved Agent/Session records, including external session references. The old key is rejected.
+
+For a second account, set the Agent's top-level `external_agent.profile_dir` to its
 profile root, for example `~/.local/share/agy-profiles/account2`. Relative paths
 resolve from the Host working directory, independent of the session workspace. ACP and
-`usage.quota` use its `gemini/` directory and the same `harness.app_data_dir`
+`usage.quota` use its `gemini/` directory and the same `external_agent.app_data_dir`
 (default `antigravity-cli`). Existing `home/` and `tmp/` subdirectories supply
 the process home and temporary directory. Omit `profile_dir` for the default account.
 
@@ -204,9 +206,9 @@ new value, without resetting cumulative token usage.
 
 Explicit model and reasoning selections must be acknowledged by the backend.
 Reasoning choices must be advertised by the Antigravity session. `auto` leaves
-the harness setting alone; unsupported choices fail without silently selecting
+the external agent setting alone; unsupported choices fail without silently selecting
 a different level.
-Changing harness environment variables invalidates the existing process
+Changing external agent environment variables invalidates the existing process
 fingerprint and resumes the same conversation in a replacement process.
 Tool approvals select only ACP `allow_once` or `reject_once`; Host does not
 promote a one-time decision to a permanent permission.
@@ -458,7 +460,7 @@ Select a workspace. Both native and AGY agents can select `apply_patch`.
 Native `ask` lists all operations and target paths for one decision. Deletion
 or a path outside the workspace raises the request to high risk. Denial writes
 nothing. AGY uses the same MCP binding as `edit`; approval depends on the
-harness requesting ACP permission, not on the native per-call policy.
+external agent requesting ACP permission, not on the native per-call policy.
 
 The sole argument, `patch`, contains lines like these (not a Git diff):
 

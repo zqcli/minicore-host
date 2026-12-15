@@ -5,7 +5,7 @@ use super::{
     session_pool::{AgySessionManager, apply_model_and_reasoning_strict, build_launch_fingerprint},
     usage::acp_usage_to_runtime,
 };
-use crate::{HarnessCompactionRequest, HarnessCompactionResult};
+use crate::{ExternalAgentCompactionRequest, ExternalAgentCompactionResult};
 use minicore_host_protocol::{
     AgentSource, CompactionContextTokens, CompactionOutcome, ExternalCompaction,
     ExternalContextSnapshot, Fault, FaultKind,
@@ -16,18 +16,18 @@ use std::{path::PathBuf, time::Duration};
 impl AgySessionManager {
     pub(crate) async fn compact_session(
         &self,
-        request: HarnessCompactionRequest,
+        request: ExternalAgentCompactionRequest,
         cwd: PathBuf,
         provider: String,
         provider_model: String,
-    ) -> Result<HarnessCompactionResult, Fault> {
-        if request.external_session.harness != AgentSource::Agy {
+    ) -> Result<ExternalAgentCompactionResult, Fault> {
+        if request.external_session.external_agent != AgentSource::Agy {
             return Err(Fault::new(
                 FaultKind::SessionCompactionFailed,
                 "external conversation belongs to a different backend",
             ));
         }
-        let launch = prepare_agy_launch(request.config.harness.as_deref()).await?;
+        let launch = prepare_agy_launch(request.config.external_agent.as_deref()).await?;
         let fingerprint = build_launch_fingerprint(&launch, &cwd, "", &[]);
         let slot = self.session_slot(&request.session_id);
         let mut guard = slot.lock().await;
@@ -112,7 +112,7 @@ impl AgySessionManager {
                 CompactionOutcome::Failed { fault }
             }
         };
-        Ok(HarnessCompactionResult {
+        Ok(ExternalAgentCompactionResult {
             outcome,
             context,
             usage: report.usage.as_ref().map(acp_usage_to_runtime),

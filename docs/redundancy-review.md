@@ -1,7 +1,7 @@
 # Host Redundancy Review
 
 > - **Purpose**: Record the cause, implemented simplifications and retained boundaries from the audit prompted by redundant Responses replay integrity machinery.
-> - **Baseline**: `0.17.0`, audited commit [`bded8d9`](https://github.com/zqcli/minicore-host/commit/bded8d964678c4a36d9714db3109ee9d3efa0d4c) · **Updated**: `2026-12-11`
+> - **Baseline**: `0.17.10`, audited commit [`bded8d9`](https://github.com/zqcli/minicore-host/commit/bded8d964678c4a36d9714db3109ee9d3efa0d4c) · **Updated**: `2026-12-15`
 > - **Update when**: A finding or its relevant contract changes. Keep reusable engineering rules in [rules.md](rules.md), not in this report.
 
 ## Scope and status
@@ -231,7 +231,7 @@ is formatted; it was not part of every model request.
 | Storage `strict_json::decode` round trip | **Keep.** It enforces unknown nested-field rejection, exact-number preservation and rejection of normalization/data loss across generic Host configuration and Runtime types. Removing it changes accepted stored input; replacing it with field tracking or another decoder would add a new framework. Only unused wrappers were removed. |
 | Recursive public DTO / broad history validation | **Keep public boundaries.** Mutable fields and in-process callers can bypass deserialization. R11–R14 remove proven local repetition without adding trusted/unchecked wrapper types. |
 | Chat `ProviderReplay` finish/usage metadata | **Keep diagnostic and partial facts.** These are not fields sent in the next Chat request; raw unknown finish reasons and partial failure data have a documented diagnostic purpose in the [provider contract](../crates/host-provider/README.md). |
-| Pinned prefix still prepares ignored inputs | **Implemented.** [Native binding](../crates/host-core/src/runtime_resources/harness.rs) checks the existing pinned agent context before building model-name strings and subagent text. Misses retain lazy rendering after capability activation. Existing Sessions stay pinned across Host reloads and refresh at manual/automatic compaction; structural Session updates still invalidate the prefix. No second cache. |
+| Pinned prefix still prepares ignored inputs | **Implemented.** [Native binding](../crates/host-core/src/runtime_resources/external_agent.rs) checks the existing pinned agent context before building model-name strings and subagent text. Misses retain lazy rendering after capability activation. Existing Sessions stay pinned across Host reloads and refresh at manual/automatic compaction; structural Session updates still invalidate the prefix. No second cache. |
 | Bridge synchronization before ACP process reuse | **Keep.** Existing synchronization also repairs externally modified plugin files before a Turn. Moving it to spawn changes that repair behavior, and there is no established contract that a live backend only reads these files at spawn. No unsupported lifecycle assumption is introduced. |
 | `CompactionCandidate.request` | **Removed.** The candidate no longer retains an unused complete request. Temporary projection still validates the candidate, drives continuation fallback and estimates NoProgress. The Host prepares the next prompt after owner commit and prefix refresh. Removing this public Rust field is an API break, not a storage/wire change. |
 

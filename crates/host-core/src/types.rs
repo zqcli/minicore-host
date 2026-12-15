@@ -149,10 +149,10 @@ pub struct TurnInfo {
     /// Cleanup diagnostics never replace the claimed business outcome/fault.
     #[serde(default)]
     pub cleanup_faults: Vec<Fault>,
-    /// Live context occupancy reported mid-Turn by an external harness (e.g. ACP `usage_update`).
+    /// Live context occupancy reported mid-Turn by an external agent (e.g. ACP `usage_update`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_used_tokens: Option<u64>,
-    /// Context window size reported mid-Turn by an external harness alongside `context_used_tokens`.
+    /// Context window size reported mid-Turn by an external agent alongside `context_used_tokens`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window_tokens: Option<u64>,
 }
