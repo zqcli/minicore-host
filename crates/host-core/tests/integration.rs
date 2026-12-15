@@ -23,6 +23,8 @@ mod deletion_fences;
 mod discovery;
 #[path = "suite/entity_retirement.rs"]
 mod entity_retirement;
+#[path = "suite/extension_golden.rs"]
+mod extension_golden;
 #[path = "suite/history_continuation.rs"]
 mod history_continuation;
 #[path = "suite/host_shutdown.rs"]
