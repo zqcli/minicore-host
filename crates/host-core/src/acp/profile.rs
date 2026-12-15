@@ -48,8 +48,6 @@ pub struct AgyLaunchSpec {
     pub auth_method: String,
     pub builtin_tools: BuiltinToolsPolicy,
     pub uses_bridge_plugin: bool,
-    pub usage_home: PathBuf,
-    pub is_isolated_profile: bool,
 }
 
 /// Expands a leading `~` or `~/` using the current OS user home directory.
@@ -141,44 +139,41 @@ pub fn resolve_agy_launch_with_home(
     let mut env = clean_base_env();
     env.insert("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "true".into());
 
-    let (profile_name, gemini_dir, usage_home, is_isolated_profile) =
-        if let Some(raw_profile) = &cfg.profile_dir {
-            let profile_root = expand_tilde(raw_profile, user_home);
-            let name = profile_root
-                .file_name()
-                .and_then(|s| s.to_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("custom")
-                .to_owned();
-            let gemini_dir = profile_root.join("gemini");
-            let home_dir = profile_root.join("home");
-            let tmp_dir = profile_root.join("tmp");
-            let effective_home = if home_dir.is_dir() {
-                env.insert("HOME".into(), home_dir.display().to_string());
-                env.insert("USERPROFILE".into(), home_dir.display().to_string());
-                home_dir
-            } else {
-                user_home.to_path_buf()
-            };
-            if tmp_dir.is_dir() {
-                env.insert("TMPDIR".into(), tmp_dir.display().to_string());
-            }
-            env.insert("GEMINI_HOME".into(), gemini_dir.display().to_string());
-            env.insert("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".into(), "1".into());
-            env.insert("AGY_ACP_FORCE_FILE_STORAGE".into(), "1".into());
-            // Prevent macOS/OS keyring collision across multiple isolated AGY profiles.
-            env.entry("SSH_CONNECTION".into())
-                .or_insert_with(|| "127.0.0.1 0 127.0.0.1 0".into());
-            (name, gemini_dir, effective_home, true)
-        } else {
-            let gemini_dir = user_home.join(".gemini");
-            (
-                "default".to_owned(),
-                gemini_dir,
-                user_home.to_path_buf(),
-                false,
-            )
-        };
+    let (profile_name, gemini_dir) = if let Some(raw_profile) = &cfg.profile_dir {
+        // ACP runs in the session workspace; quota probes run in the Host directory.
+        let profile_root =
+            std::path::absolute(expand_tilde(raw_profile, user_home)).map_err(|e| {
+                Fault::new(
+                    FaultKind::SessionResourceMissing,
+                    format!("cannot resolve AGY profile directory: {e}"),
+                )
+            })?;
+        let name = profile_root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("custom")
+            .to_owned();
+        let gemini_dir = profile_root.join("gemini");
+        let home_dir = profile_root.join("home");
+        let tmp_dir = profile_root.join("tmp");
+        if home_dir.is_dir() {
+            env.insert("HOME".into(), home_dir.display().to_string());
+            env.insert("USERPROFILE".into(), home_dir.display().to_string());
+        }
+        if tmp_dir.is_dir() {
+            env.insert("TMPDIR".into(), tmp_dir.display().to_string());
+        }
+        env.insert("GEMINI_HOME".into(), gemini_dir.display().to_string());
+        env.insert("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".into(), "1".into());
+        env.insert("AGY_ACP_FORCE_FILE_STORAGE".into(), "1".into());
+        // Prevent macOS/OS keyring collision across multiple isolated AGY profiles.
+        env.entry("SSH_CONNECTION".into())
+            .or_insert_with(|| "127.0.0.1 0 127.0.0.1 0".into());
+        (name, gemini_dir)
+    } else {
+        ("default".to_owned(), user_home.join(".gemini"))
+    };
 
     // Apply explicit user-configured harness env overrides (`"$ENV_VAR"` expanded safely).
     for (key, raw_val) in &cfg.env {
@@ -235,8 +230,6 @@ pub fn resolve_agy_launch_with_home(
         auth_method,
         builtin_tools: cfg.builtin_tools,
         uses_bridge_plugin,
-        usage_home,
-        is_isolated_profile,
     })
 }
 
@@ -341,7 +334,6 @@ mod tests {
             Some("1")
         );
         assert!(spec.env.contains_key("SSH_CONNECTION"));
-        assert!(spec.is_isolated_profile);
     }
 
     #[test]

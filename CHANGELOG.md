@@ -1,12 +1,17 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.17.6` · **Updated**: `2026-12-14`
+> - **Baseline**: `0.17.8` · **Updated**: `2026-12-15`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
 
 ## Unreleased
+
+## 0.17.8 — 2026-12-15
+
+- AGY quota probes use the same Gemini and app-data directories as ACP sessions. Relative profiles resolve from the Host working directory. Separate app-data directories no longer share a cached result.
+- Rust API: `AgyLaunchSpec` no longer exposes `usage_home` or `is_isolated_profile`. Use `env` and `gemini_dir` for the effective launch settings.
 
 ## 0.17.6 — 2026-12-14
 

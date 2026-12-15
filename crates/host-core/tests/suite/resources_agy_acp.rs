@@ -35,12 +35,12 @@ import time
 import urllib.error
 import urllib.request
 
-# Mode 1: `agy usage --json`
-if len(sys.argv) >= 2 and sys.argv[1] == "usage":
+# Mode 1: global profile flags precede `usage --json`.
+if sys.argv[-2:] == ["usage", "--json"]:
     quota_log = os.environ.get("MOCK_AGY_QUOTA_LOG")
     if quota_log:
         with open(quota_log, "a", encoding="utf-8") as fh:
-            fh.write("probe\n")
+            fh.write(json.dumps(sys.argv[1:-2]) + "\n")
     payload = {
         "command": {
             "data": {

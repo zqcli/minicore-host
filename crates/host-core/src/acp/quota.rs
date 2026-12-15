@@ -28,23 +28,23 @@ struct CachedQuota {
 // participate in probe identity but must never appear in quota responses/logs.
 #[derive(Eq, Ord, PartialEq, PartialOrd)]
 struct QuotaKey {
-    profile: String,
+    profile_name: String,
     gemini_dir: PathBuf,
+    app_data_dir: String,
     command: String,
     auth_method: String,
     env: BTreeMap<String, String>,
-    usage_home: Option<PathBuf>,
 }
 
 impl QuotaKey {
-    fn from_launch(spec: &AgyLaunchSpec) -> Self {
+    fn from_launch(spec: AgyLaunchSpec) -> Self {
         Self {
-            profile: spec.profile_name.clone(),
-            gemini_dir: spec.gemini_dir.clone(),
-            command: spec.command.clone(),
-            auth_method: spec.auth_method.clone(),
-            env: spec.env.clone(),
-            usage_home: spec.is_isolated_profile.then(|| spec.usage_home.clone()),
+            profile_name: spec.profile_name,
+            gemini_dir: spec.gemini_dir,
+            app_data_dir: spec.app_data_dir,
+            command: spec.command,
+            auth_method: spec.auth_method,
+            env: spec.env,
         }
     }
 }
@@ -66,7 +66,7 @@ impl AgyQuotaReader {
         request: UsageQuotaRequest,
         targets: Vec<QuotaAgentTarget>,
     ) -> Result<UsageQuotaResult, Fault> {
-        let mut grouped: BTreeMap<QuotaKey, (AgyLaunchSpec, Vec<String>)> = BTreeMap::new();
+        let mut grouped: BTreeMap<QuotaKey, Vec<String>> = BTreeMap::new();
         for target in targets {
             if target.source != AgentSource::Agy {
                 continue;
@@ -80,20 +80,16 @@ impl AgyQuotaReader {
             {
                 continue;
             }
-            let key = QuotaKey::from_launch(&spec);
             grouped
-                .entry(key)
-                .and_modify(|(_, agents)| {
-                    if !agents.contains(&target.agent_name) {
-                        agents.push(target.agent_name.clone());
-                    }
-                })
-                .or_insert_with(|| (spec, vec![target.agent_name]));
+                .entry(QuotaKey::from_launch(spec))
+                .or_default()
+                .push(target.agent_name);
         }
 
         let mut profiles = Vec::with_capacity(grouped.len());
-        for (cache_key, (spec, mut agents)) in grouped {
+        for (cache_key, mut agents) in grouped {
             agents.sort();
+            agents.dedup();
             if !request.force
                 && let Some(cached) = self.cached_fresh(&cache_key)
             {
@@ -102,7 +98,7 @@ impl AgyQuotaReader {
                 profiles.push(row);
                 continue;
             }
-            let row = probe_profile(&spec, agents).await;
+            let row = probe_profile(&cache_key, agents).await;
             self.cache
                 .lock()
                 .expect("quota cache mutex poisoned")
@@ -126,7 +122,7 @@ impl AgyQuotaReader {
     }
 }
 
-async fn probe_profile(spec: &AgyLaunchSpec, agents: Vec<String>) -> QuotaProfileRow {
+async fn probe_profile(spec: &QuotaKey, agents: Vec<String>) -> QuotaProfileRow {
     let checked_at = now_rfc3339();
     if spec.auth_method == "gemini-api-key" || spec.auth_method == "agent-platform" {
         return QuotaProfileRow {
@@ -141,19 +137,18 @@ async fn probe_profile(spec: &AgyLaunchSpec, agents: Vec<String>) -> QuotaProfil
     }
 
     let mut cmd = Command::new(&spec.command);
-    cmd.args(["usage", "--json"])
+    // `usage` reads the global underscore flags, not ACP's subcommand flags.
+    cmd.arg("--gemini_dir")
+        .arg(&spec.gemini_dir)
+        .arg("--app_data_dir")
+        .arg(&spec.app_data_dir)
+        .args(["usage", "--json"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
         .env_clear()
         .envs(&spec.env);
-
-    // Ensure isolated profiles resolve `$HOME/.gemini` consistently for `agy usage`.
-    if spec.is_isolated_profile {
-        cmd.env("HOME", &spec.usage_home)
-            .env("USERPROFILE", &spec.usage_home);
-    }
 
     let output = match tokio::time::timeout(QUOTA_TIMEOUT, cmd.output()).await {
         Ok(Ok(out)) => out,

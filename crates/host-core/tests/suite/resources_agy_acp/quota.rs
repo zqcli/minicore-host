@@ -12,7 +12,7 @@ async fn quota_cache_separates_effective_environment_and_auth_without_exposing_t
         source: AgentSource::Agy,
         harness: Some(HarnessConfig {
             command: Some(command.display().to_string()),
-            profile_dir: Some(root.path().join("shared-profile").display().to_string()),
+            profile_dir: Some("shared profile".into()),
             auth_method: Some(auth.into()),
             env: BTreeMap::from([
                 ("MOCK_AGY_QUOTA_FRACTION".into(), fraction.into()),
@@ -64,7 +64,10 @@ async fn quota_cache_separates_effective_environment_and_auth_without_exposing_t
         .unwrap();
     assert_eq!(changed.profiles[0].groups[0].buckets[0].remaining_pct, 40.0);
     let mixed = reader
-        .query(query(), vec![first, target("api", "0.2", "gemini-api-key")])
+        .query(
+            query(),
+            vec![first.clone(), target("api", "0.2", "gemini-api-key")],
+        )
         .await
         .unwrap();
     assert_eq!(mixed.profiles.len(), 2);
@@ -78,6 +81,23 @@ async fn quota_cache_separates_effective_environment_and_auth_without_exposing_t
         QuotaStatus::Unavailable,
     );
     assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 3);
+
+    let mut other = target("other", "0.2", "oauth-personal");
+    other.harness.as_mut().unwrap().app_data_dir = Some("other-app".into());
+    let result = reader.query(query(), vec![first, other]).await.unwrap();
+    assert_eq!(result.profiles.len(), 2);
+    let probes = fs::read_to_string(&log).unwrap();
+    let gemini = std::env::current_dir()
+        .unwrap()
+        .join("shared profile")
+        .join("gemini");
+    assert_eq!(probes.lines().count(), 4);
+    for (line, app) in probes.lines().rev().zip(["other-app", "antigravity-cli"]) {
+        assert_eq!(
+            serde_json::from_str::<Value>(line).unwrap(),
+            serde_json::json!(["--gemini_dir", gemini, "--app_data_dir", app])
+        );
+    }
     let public = serde_json::to_string(&mixed).unwrap();
     assert!(!public.contains("MOCK_PRIVATE_SETTING"));
     assert!(!public.contains("fixture-private-value"));

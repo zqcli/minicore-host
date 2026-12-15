@@ -1,7 +1,7 @@
 # Host Configuration & Tool Approval Guide
 
 > - **Purpose**: Operator and user reference for the Host JSON configuration directory, `default_model` fallback, instruction layers, explicit reload, and built-in tool approval.
-> - **Baseline**: `0.17.6` · **Updated**: `2026-12-14`
+> - **Baseline**: `0.17.8` · **Updated**: `2026-12-15`
 > - **Update when**: Changing `host.json`/`agents/*.json`/`roles/*.json` schemas, CLI startup flags, fallback rules, or tool approval policies. Keep protocol semantics in `SPEC.md`.
 
 ## Table of Contents
@@ -158,6 +158,13 @@ for Responses streaming semantics.
 An Agent with `source: "agy"` uses an `agy` provider and the installed,
 authenticated `agy acp` command. Host retains its ordinary Session owners,
 history, tools and controls; the backend owns the model conversation.
+
+For a second account, set the Agent's top-level `harness.profile_dir` to its
+profile root, for example `~/.local/share/agy-profiles/account2`. Relative paths
+resolve from the Host working directory, independent of the session workspace. ACP and
+`usage.quota` use its `gemini/` directory and the same `harness.app_data_dir`
+(default `antigravity-cli`). Existing `home/` and `tmp/` subdirectories supply
+the process home and temporary directory. Omit `profile_dir` for the default account.
 
 | Session mode | Host behavior | Antigravity behavior |
 | --- | --- | --- |
