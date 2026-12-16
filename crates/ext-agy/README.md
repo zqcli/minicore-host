@@ -1,7 +1,7 @@
 # minicore-ext-agy
 
 > - **Purpose**: Overview of the Antigravity extension package.
-> - **Baseline**: `0.20.0` · **Updated**: `2026-12-16`
+> - **Baseline**: `0.21.0` · **Updated**: `2026-12-16`
 > - **Update when**: Package registration or profile responsibilities change.
 
 `AgyPackage` registers the Antigravity adapter for the [ACP driver](../ext-acp/README.md)

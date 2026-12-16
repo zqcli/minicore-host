@@ -1,5 +1,5 @@
 > - **Purpose**: Normative backend, object-ownership, execution, and protocol specification (single source of truth for Host semantics).
-> - **Baseline**: `0.20.0` (design `v4.11.22`) · **Updated**: `2026-12-16`
+> - **Baseline**: `0.21.0` (design `v4.11.22`) · **Updated**: `2026-12-16`
 > - **Update when**: Changing any protocol schema, ownership boundary, Turn/delegation/tree rule, persistence semantics, or acceptance invariant. Keep operational config details in `docs/guide.md`.
 
 **设计基线：v4.11.22｜2026-12-03。** Host 管理自身与直属对象，其他 Host 的连接与调用归工具。对象按直接归属标识，会话内操作复用已有 Session 调用上下文；普通消息正文仅为 text。异步委派采用 DSH 模式：启动工具返回受理事实后结束，子 Session 独立执行，最终结果作为新消息通知原直接父方。主会话与委派子会话遵循统一的权威运行生命周期状态 `SessionStatus`（`idle`／`running`／`waiting_input`／`paused`／`compacting`／`blocked`／`closing`／`closed`）与正交的 `last_outcome`（`completed`／`failed`／`cancelled`）：每轮 Turn 结束后会话回到 `idle` 并保留完整上下文，随时可接受后续消息；仅显式关闭（`closed`）或内存 LRU 回收（`released`）后不可再投递。SessionController 通过可复用的 `InputLanes` 抽象分别持有独立的 User 队列（`next_step` / `next_turn`）与 Agent 队列（`agent_next_step` / `agent_next_turn`），由既有任务唯一驱动完整 Turn，并保持人工优先消费顺序；同 workspace 的内部 Runtime 提供模型调用和工具执行原语。`MessageSource::Agent` 由 Host 权威补齐 `member`、`agent_name`、`role`、`relation` 与 `message_kind`，Agent 来源的 `Input context` 额外附带 `mode` 与 `received_at`。`AgentSummary` 与 `SessionSummary` 暴露 `role`、`status`、`last_outcome` 与双通道排队计数。模型响应结束、Turn 结束和子执行结束分别表达。核心流程保留明确的状态、交接与竞争边界；辅助接口首版提供实际对接所需的基本功能。回执、事件、状态、读取、持久记录、执行交接、配置、错误与交互共用已有身份和类型定义，各自表达对应事实。
@@ -17,7 +17,7 @@ Host 管 Agent，Agent 管自己的 Session，Agent 内部的 SessionController 
 | 范围 | 本版安排 |
 | --- | --- |
 | Host 核心 | 对象和配置管理、逐层消息接收、生命周期、存储、状态及结果读取、事件、错误、日志 |
-| 实际对接 | 完成 TUI 与 Runtime 的实际对接，包含通用工具卡片和既有标准交互；57 项已列名本地资源方法，以及客户端认证、连接初始化和操作权规则一并交付 |
+| 实际对接 | 完成 TUI 与 Runtime 的实际对接，包含通用工具卡片和既有标准交互；58 项已列名本地资源方法，以及客户端认证、连接初始化和操作权规则一并交付 |
 | 同 Host 协作 | 同 Agent 的多 Session，以及不同 Agent 之间的创建、投递、观察和控制 |
 | 客户端接入 | 同进程 API、stdio、WSS；不同设备连接同一个 Host 属于本版 |
 | 既有能力 | 保留模型、普通工具、历史、运行交互、上下文压缩、工作区、文件与差异读取等能力，调整归属与接口；工具按独立模块组织，首版随 Host 构建登记 |
@@ -1134,24 +1134,32 @@ Host 运行环境的装配代码登记可用工具模块，复用同一声明供
 
 ## 工具包与加载范围
 
-首版将工具执行代码组织为独立模块，随 Host 编译并静态登记。新增、修改或移除工具代码，需要重新构建、更新 Host 程序并重启生效；本版不承诺安装新包后无需重编译即可使用。后期外置模块仍接入同一登记、声明、执行及观察约定，不因安装方式新增 ToolId、通用任务平台或另一套业务调用协议。
+扩展包以 `ExtensionId` 唯一标识。内置包随 Host 构建，修改其代码须重新构建并重启；外置包由 Host 启动本机进程，无需重编译 Host。两者复用同一登记、声明、执行及观察契约。每包独立收集工具、Hook、命令、外部 Agent 驱动及配额提供方，校验后整体登记。驱动和配额提供方 ID 与包 ID 一致；包 ID 或全局工具名冲突、占用保留工具名均拒绝登记。命令按包寻址。
 
 | 包信息 | 职责 |
 | --- | --- |
 | 包名称、版本 | 标识发行包，不替代模型使用的工具名称，也不作为新增运行期实体 |
-| 后端模块入口 | 指明提供执行能力的模块；首版通过构建期装配登记，后续由所选加载器解释 |
+| 后端模块入口 | 构建期登记的内置模块或本机进程启动配置 |
 | 必要配置与实际依赖 | 仅声明真实运行条件，缺失按既有配置或启动错误处理 |
 | 可选客户端适配入口 | 区分适用的 TUI、GUI、Web 部分，由对应客户端处理；没有专属适配时使用通用展示 |
 
 上述内容确定工具包的最小信息边界，不要求首版新增独立清单文件或冻结 JSON 字段格式；可用现有模块与构建信息表达。工具名称、说明和参数格式仍以 ToolSpec 为单一来源，不在包信息中维护第二份声明；不预建包依赖解析或分发平台。
 
-工具代码更新与配置更新分开。已有工具的可热更配置继续遵守第 2 章 host.reload 规则，需要重启的变更按原规则整次不应用并说明原因，reload 不承担动态代码装载。Session 工具选择从下一 Turn 生效，当前 Turn 保留原绑定；后期安装成功也只登记为 Host 可选能力，不自动加入会话工具列表。
+### 配置与代际切换
 
-例如新增 git_review 工具：将后端代码作为独立模块纳入 Host 构建，重启后完成登记，再由 Session 选择；TUI 通过通用卡片显示调用、输出和结果。未来增加外置加载器后可由安装执行包完成登记，仍沿同一工具契约进入 Runtime；专属审查视图按客户端适配单独提供。
+`host.json.extensions` 以包 ID 为键。`kind` 默认 `builtin`，只能引用已登记包；`process` 不得与内置包同名。`enabled` 默认 true，未列出的已登记内置包仍启用。启用进程包必须配置 `process.command`，可指定 `args`、`cwd`、`env`、启动／调用／退出超时和并发上限；`settings` 为交给插件的对象。内置包不接受 `process`。配置示例见[接入指南](docs/guide.md#configure-packages)。
 
-后续外置发行包可以包含后端执行模块和适用于不同客户端的可选展示适配，分别由对应运行环境加载。Host 侧安装并登记执行部分后，客户端通过标准接口即可完成基础观察，不要求同时安装专属展示；展示与必要交互的首版边界见下一节。
+`grants` 指定能力上限：`tools`、`commands`、`hooks_before_prompt`、`hooks_before_toolcall`、`hooks_observe`、`hooks_observe_payload`、`driver`、`quota`。省略整个对象时内置包默认允许除观察负载外的各项，进程包默认全拒绝；显式对象只允许值为 true 的项。`required` 指定必须实际登记的工具名、命令名、各类 Hook ID 数组及驱动、配额布尔要求，观察负载仅作授权。禁用包不得保留非空要求。超权、缺项、握手失败均使候选配置整体失败，保留原发布结果。
 
-无需重编译的外置包加载器、具体清单格式与文件布局、安装／更新／卸载流程均转入后续扩展，不再作为首版未决或交付前置。插件市场、向所有客户端自动分发和运行中替换工具代码也不在本版实现；不预先指定动态库、脚本引擎或进程协议。
+`host.reload` 可切换已静态登记包的启用状态、装配进程包，并将资源和 Hook 一起发布。Turn 固定使用接纳时取得的一代资源，命令、配额查询与外部压缩也持有代际租约。旧代停止接纳后等待在途工作结束，共用实例在最后一代释放后退出；强制关闭先发取消再等待回收。禁用包仍可发现，贡献不再供新工作使用。目录中禁用来源的 Agent 可保留，不能启动该驱动执行。已知的停用工具可保留选择但不参与执行；进程工具名称只在本次 Host 运行中记忆，禁用后冷启动须同步清理 `tools` 引用。未知工具仍报错。包市场、安装更新与客户端代码分发不属于 Host 职责。
+
+### 本机进程协议与权限
+
+进程用 stdin/stdout 交换逐行 JSON-RPC 2.0，单帧上限 4 MiB。Host 发送 `ext.initialize`（`ext_protocol_version: 1`、`extension_id`、`settings`、授权名称数组 `grants`，Hook 名用点分形式），响应须返回同版本及实际贡献 `tools`、`hooks`、`commands`、`supports_driver`、`supports_quota`；`system_prompt_append` 和 `compaction` 仅适用于驱动。请求按数字 ID 对应唯一 `result` 或 `error`。取消发 `$/cancelRequest`，正常退出通知为 `ext.shutdown`；超时、异常退出或非法帧不得伪造成功。只运行可信程序，进程继承宿主账号权限；Host 从首次启动起排除已知凭据环境变量并禁止经 `env` 重注入，不提供 OS 沙箱。子进程 stderr 不转发，对端 RPC 错误正文不进入诊断。
+
+- `tools.call` 接收 `call_id`、`name`、`arguments`、`workspace`，返回 `status`（`completed` 或 `failed`）与 `output`。`tool.output` 通知以本次 RPC 请求 ID 作为 `invocation_id`，附 `stream` 和 `chunk`；跨 Turn 可重复的模型 `call_id` 不能用于路由。门控与观察分别使用 `hook.before_prompt`、`hook.before_toolcall`、`hook.observe`。观察负载须单独授权。
+- `command.call` 只接收获准命令的上下文，返回 `data` 和可选展示。`quota.query` 只携带查询及本来源目标，必须返回 `profiles`。二者都没有通用 Host 调用权限。
+- `driver.turn.start` 使用当前 Turn 专属 `callback_token`，并发额度与工具及 Hook 分开。仅接受绑定该 Turn 的 `turn.delta`、`turn.remote_session`、`turn.observed_tool`、`turn.execute_host_tool`、`turn.wave_finish`、`turn.try_complete`；伪造或过期令牌无效。观察工具不授权执行；实际 Host 工具由 Host 绑定身份并执行门控与审批。Host 负责远端 Session 绑定的持久化与恢复，`turn.try_complete` 检查待处理引导并由 Host 裁定完成。压缩与关闭分别使用 `driver.session.compact`、`driver.session.close`。
 
 ### 内置本地工具边界（`read`、`write`、`edit`、`apply_patch`、`bash`）
 
@@ -1298,7 +1306,7 @@ agent({ action: "wait", members: ["review"], timeout_ms: 120000 })
 
 ## 范围与交互标记
 
-以下 57 项本地资源方法全部属于首版，完整方法目录只在本章维护（与 `crates/host-protocol/src/catalog.rs` 及 `crates/host/src/operations.rs` 严格一致）。它们只操作当前入口对应 Host 的资源；引用中的 `host_id` 仅校验归属，不按其连接或转发其他 Host，不接收代转发地址，也不预留 Host 间管理方法。异属目标明确拒绝，不能剥离限定后改投本地对象。Host、TUI 与 Runtime 的实际对接要求见“实现路线与验收”。
+以下 58 项本地资源方法全部属于首版，完整方法目录只在本章维护（与 `crates/host-protocol/src/catalog.rs` 及 `crates/host/src/operations.rs` 严格一致）。它们只操作当前入口对应 Host 的资源；引用中的 `host_id` 仅校验归属，不按其连接或转发其他 Host，不接收代转发地址，也不预留 Host 间管理方法。异属目标明确拒绝，不能剥离限定后改投本地对象。Host、TUI 与 Runtime 的实际对接要求见“实现路线与验收”。
 
 已列名方法的数量表示首版功能范围。创建、投递、执行控制、存储、配置提交、认证／操作权及实时事件衔接按正文完整契约实现；对象列表、模型和工具列表、配置查看、工作区／差异读取与诊断摘要只需基本功能，满足当前 TUI 和工具使用即可。列表提供明确顺序、实际需要的筛选与基础分页，长内容按需分段；不为辅助接口提前开发通用查询包装、复杂统计、注册平台或额外生命周期。
 
@@ -1313,19 +1321,22 @@ agent({ action: "wait", members: ["review"], timeout_ms: 120000 })
 
 标记描述交互形式，不决定客户端操作权限。例如 `events.unsubscribe` 属于 C，但取消自己的观察不修改业务执行，不需要取得 Host 操作权；业务写入按实际效果遵守统一操作权规则。
 
-客户端认证、连接初始化、首条有效连接取得操作权及当前控制状态读取也属于首版。57 只统计下表已列名的资源方法。接入初始化沿既有认证与可信连接建立流程返回第 10 章的 `ConnectionInfo`，不新增独立连接业务方法或额外查询步骤；不再设置客户端身份登记或接管入口。
+客户端认证、连接初始化、首条有效连接取得操作权及当前控制状态读取也属于首版。58 只统计下表已列名的资源方法。接入初始化沿既有认证与可信连接建立流程返回第 10 章的 `ConnectionInfo`，不新增独立连接业务方法或额外查询步骤；不再设置客户端身份登记或接管入口。
 
-## Host 管理 4 项
+## Host 管理 6 项
 
 | 接口 | 类型 | 职责 |
 | --- | --- | --- |
 | host.info | Q | Host 身份、当前运行、服务状态、能力与资源、control 字段复用客户端操作权状态，以及轻量日志健康信息 |
 | host.config.get | Q | 返回脱敏、不含凭证明文的 `HostConfigDescription` 只读配置与资源视图 |
-| host.extensions | Q | 只读，参数 `{}`；返回同一已发布快照的 `host_incarnation`、`config_revision` 及按 `id` 排序的 `external_agents`。每项含已注册驱动 `id`、同 ID 配额提供方是否已注册 `supports_quota` 和驱动声明的 `supports_compaction`，不探测实时对端。 |
+| host.extensions | Q | 参数 `{}`；同一快照返回 `host_incarnation`、`config_revision`、`packages` 和 `external_agents`。包描述含 `id`、`kind`、`enabled`、`health`、`tools`、`hook_points`、`commands` 和可选 `external_agent`。驱动列表含 `id`、`supports_quota`、`supports_compaction`，不探测实时对端，不返回启动配置或私有设置。 |
+| extension.call | C | 需操作权，以 `operation_id`、`extension_id`、`command` 调用已启用命令。可提供 `args`、`action`、`cursor`、`session`、`expected_revision` 和 `expected_session_revision`。校验指定版本及命令的 `requires_session`；Session 仅提供上下文，不扩大权限。 |
 | host.reload | C | 重读启动时绑定的配置目录，等待全部应用完成并直接返回终态 `HostReloadResult`；需重启或准备失败时整次不应用；请求只含 `operation_id` 与 `expected_revision` |
 | host.shutdown | C | graceful 完成剩余工作，force 立即停止业务并完成必要保存与清理；接手后返回实际策略与退出状态，后续由 Host 持有；允许升级 force，不降级 |
 
 `host.info` 同时承担轻量健康读取，不另设同义 `ping`／`health`／`describe`。日志健康不增加 Host 生命周期。
+
+`extension.call` 返回 Host 实例、配置版本、操作和命令标识及业务 `data`，可附 `revision_token`、`next_cursor`、`actions` 与 L1 声明式 `view`（`list` 或 `detail`）。动作可要求确认或版本令牌；后续调用以 `action.id`、可选 `item_id` 和 `revision_token` 传回。展示校验失败时移除无效视图或动作，返回 `view_warning` 并保留业务结果。客户端不执行插件代码，不因展示失败重发命令。
 
 ## Agent 管理 8 项
 
@@ -1397,7 +1408,7 @@ load／unload 管驻留，resume 管允许的后续消费；关闭后的两种 m
 | network.select | C | 切换运行时提供商出口网络覆盖（指定单个提供商或省略 `provider` 批量覆盖全部提供商，传 `null` 恢复配置默认），不写入 Session 配置；对后续新绑定资源的 Turn 即时生效，不切换已绑定活动 Turn |
 | tool.list | Q | 查询现有已注册工具，必要时按 Agent／Session 的配置查看启用集合 |
 | usage.query | Q | 查询跨会话及按根会话/单会话（`root_session`/`session`）筛选的 Token、消息、按工具统计、速率、模型、Key 环境变量配置与按天/按小时活跃用量统计（基于单账本事件推送的 `usage/index.json` schema v6 紧凑按小时聚合索引；`session.delete`、`agent.delete` 或临时 `memory` 子方回收后累计用量原地保留在 `usage/index.json` 并抹除标题/成员名等标签，不再单独维护 `usage/ephemeral.jsonl`，只记录实际绑定的非敏感凭证来源） |
-| usage.quota | Q | 按需查询外部 Agent 各 profile 的剩余配额与重置时间。AGY 查询与 ACP 使用相同的 Gemini 和应用数据目录，按两者区分缓存。支持短时 TTL 与 `force` 强制刷新，不后台轮询。 |
+| usage.quota | Q | 按来源分组，只向同 ID 配额提供方发送匹配目标。查询失败或任一行 `source` 不符时丢弃该提供方整批结果，返回归属正确的脱敏 `error` 行，保留其他提供方结果。AGY 与 ACP 共用 Gemini 和应用数据目录，按两者区分缓存，支持短时 TTL 与 `force` 刷新，不后台轮询。 |
 | session.history.read | Q | 按范围读取活动或已保存历史 |
 | session.tree.get | Q | 查询会话的已结束回合树和当前选中的节点 |
 | session.tree.select | C | 切换当前会话的后续上下文路线，不删除或重跑旧回合 |
@@ -2460,7 +2471,7 @@ interface LoggingStatus {
 | 工具只提供进度、实际正文或最终结果中的部分信息 | 分别展示已取得事实，不从进度重建完整输出、不伪造过程；完整结果沿标准交接取得 |
 | 工具结束提示先到或实时进度缺失 | 不从 outcome／output_bytes 拼造结果，不依赖进度判断完成；真实 ToolResult 接手后仍按原调用提供完成事实 |
 | agent 启动调用完成后继续观察子执行 | 结构化关联定位实际子来源，旧 ToolCall 保持完成；多个卡片复用已收数据与订阅，子输出不重复存为父工具输出 |
-| 首版新增、修改或移除工具代码 | 随 Host 重新构建、更新并重启后登记；不将 host.reload 当作动态代码加载器，配置更新仍遵守原生效规则 |
+| 新增、修改或移除工具代码 | 内置代码随 Host 构建并重启；进程包经配置装配，reload 只向新工作发布新一代能力 |
 | 工具包信息与模块声明 | 首版可沿现有构建信息组织，名称、说明与参数格式只以 ToolSpec 为准；无专属客户端适配仍可通用观察 |
 | 工具与客户端解耦 | 没有专属展示或展示失效时，通用卡片仍显示已有输入、状态、实际输出和结果；不重跑工具、不改写执行状态，agent 子执行按真实关联观察。无界面执行，以及 Host 仍运行时折叠、退订或客户端断线，都不改变已接受工作的归属与收尾 |
 | 现有标准交互暂时无人回答或客户端断线 | 按原 pending、答复、取消和期限处理，不直接判工具失败；新的有效操作端可回答仍未结算的原请求，不能将特殊界面依赖误当通用展示替代 |

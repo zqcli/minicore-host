@@ -1,7 +1,7 @@
 # Architecture
 
 > - **Purpose**: Workspace module overview, direct ownership hierarchy, crate layering, concurrency boundaries, and core execution invariants.
-> - **Baseline**: `0.20.0` · **Updated**: `2026-12-16`
+> - **Baseline**: `0.21.0` · **Updated**: `2026-12-16`
 > - **Update when**: Adding/splitting crates or major modules, changing lock/ownership boundaries, storage schema, or execution/compaction/usage architecture.
 
 ## Table of Contents
@@ -55,7 +55,7 @@ Host
   requests, drives internal continuation loops directly through `host-runtime`
   model/tool primitives, and serializes persistence checkpoints.
 
-`ResourceResolver::resolve_for_external_agent` binds an `ExternalAgentRunner` for non-native sources. `runtime_resources/external_agent.rs` selects the driver using the model and Session source. The `external_agent` settings configure the driver. `ExternalAgentCapabilities` describes driver support for prompt append, compaction and quota; live ACP negotiation still determines peer support.
+`ResourceResolver::resolve_for_external_agent` binds an `ExternalAgentRunner` for non-native sources. `runtime_resources/external_agent.rs` selects the driver using the model and Session source. The `external_agent` settings configure the driver. `ExternalAgentCapabilities` describes prompt append and compaction; live ACP negotiation still determines peer support. Discovery derives `supports_quota` from the registered quota provider for that driver ID.
 
 ## Crate layering
 
@@ -77,15 +77,34 @@ host → ext-agy → ext-acp
    Responses SSE/WSS adapters, coarse HTTP-status error classification, and shared
    `load_rustls_root_store` / `validate_proxy_url`).
 3. **Owners and extension contracts**: `host-core` has no `ext-*` dependencies.
-   `ExtensionRegistry` collects in-process packages before publication. Hooks
+   `ExtensionRegistry` collects built-in and process packages before publication. Hooks
    prepare prompt fragments, gate tool calls and observe lifecycle events.
    `ExternalAgentDriver` owns configuration normalization, Turn resolution,
    compaction and cleanup. `ToolProvider` declares tools and binds executors
    without team authority; `QuotaProvider` handles on-demand queries by driver ID.
+   `CommandProvider` receives scoped command context through `extension.call`.
 4. **Packages and assembly**: `ext-acp` implements the driver for an `AcpAdapter`.
    `ext-agy` supplies that adapter and a quota reader. The production assembly
    root is `host`: the CLI and embedders share `default_host_builder()`, which
    starts with built-ins and adds `AgyPackage` when `ext-agy` is enabled.
+
+### Extension lifecycle
+
+`PackageRegistrar` collects each package in isolation. The builder derives a
+candidate from the static registry and `host.json`, starts enabled processes,
+and checks grants, required contributions and name conflicts before publication.
+Discovery reads one configuration snapshot. Disabled packages retain an entry
+but expose no active contributions. A rejected candidate cannot replace the
+active registry.
+
+`ExtensionSupervisor` tracks generations and shared instances. A Turn pins its
+resources, gates and observers together. Commands, quota queries and external
+compaction also hold leases. Reload closes old admission; instances retire
+after their last generation drains. Force shutdown signals cancellation before
+waiting on leases. Driver Turns have a separate concurrency pool so a callback
+can invoke a tool or gate on the same process. Host owns callback routing,
+remote Session persistence and completion. Quota aggregation checks every row's
+source and isolates errors by provider.
 
 Consult each crate's `crates/<crate>/README.md` for module-level contracts and
 [SPEC.md](../SPEC.md) for the complete normative baseline.

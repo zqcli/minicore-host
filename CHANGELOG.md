@@ -1,12 +1,18 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.20.0` · **Updated**: `2026-12-16`
+> - **Baseline**: `0.21.0` · **Updated**: `2026-12-16`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
 
 ## Unreleased
+
+## [0.21.0] - 2026-12-16
+
+- Added `ExtensionId`, atomic package registration and package health and capabilities in `host.extensions`. Configure `enabled`, `grants` and `required` in `host.json`; reload switches built-ins and process packages while in-flight work keeps its generation. Force shutdown cancels before draining.
+- Added supervised stdio JSON-RPC plugins for tools, hooks and commands, with credential environment exclusions from first launch, bounded frames, correlated tool streams, cancellation and child cleanup. Operators can use `extension.call` with optional Session context and declarative list/detail views. Invalid presentation yields a warning without losing command data.
+- Added process drivers with Turn-scoped callbacks, persisted remote Session bindings, separate Turn concurrency and optional compaction. Process quota queries receive only matching targets; failed or misattributed batches produce source-specific error rows alongside healthy results.
 
 ## [0.20.0] - 2026-12-16
 

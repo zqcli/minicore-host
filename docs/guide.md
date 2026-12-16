@@ -1,7 +1,7 @@
 # Host Configuration & Tool Approval Guide
 
 > - **Purpose**: Operator and user reference for the Host JSON configuration directory, `default_model` fallback, instruction layers, explicit reload, and built-in tool approval.
-> - **Baseline**: `0.20.0` · **Updated**: `2026-12-16`
+> - **Baseline**: `0.21.0` · **Updated**: `2026-12-16`
 > - **Update when**: Changing `host.json`/`agents/*.json`/`roles/*.json` schemas, CLI startup flags, fallback rules, or tool approval policies. Keep protocol semantics in `SPEC.md`.
 
 ## Table of Contents
@@ -28,7 +28,7 @@ separate data root.
 
 | Path | Meaning | Reader and owner |
 | --- | --- | --- |
-| `host.json` | Host name, shared instructions, providers, models, `default_model`, team limit, tools, workspace roots, network and logging | `host-core` `config` loader; Host applies values |
+| `host.json` | Host name, shared instructions, providers, models, `default_model`, team limit, extensions, tools, workspace roots, network and logging | `host-core` `config` loader; Host applies values |
 | `agents/*.json` | One declared Agent per file | Loader resolves references; Host and Agent owners apply values |
 | `roles/*.json` | One reusable Role per file | Loader expands the selected Role into each native Agent configuration |
 | `tui.json` | TUI editor, display and terminal preferences | TUI reads, parses and saves locally |
@@ -86,15 +86,91 @@ Append these Cargo options to `cargo build --locked -p minicore-host`:
 
 | Build options | Included resources |
 |---|---|
-| `--no-default-features` | Native providers, tools, team and prompts only |
+| `--no-default-features` | Native resources and process plugin support; no bundled ACP adapter |
 | `--no-default-features --features ext-acp` | Also builds the ACP framework; no adapter is registered automatically |
 | `--no-default-features --features ext-agy` or no options | Enables `ext-acp` and registers the AGY driver and quota reader |
 
-Call `host.extensions` with `{}` (Rust: `HostClient::host_extensions()`) to
-discover registered drivers. Match `external_agents[].id` to the desired source
-and check `supports_quota` and `supports_compaction`. The snapshot includes
-`host_incarnation` and `config_revision`; peer availability and live command
-support are checked separately.
+Call `host.extensions` with `{}` (Rust: `HostClient::host_extensions()`). Inspect
+`packages` for kind, enabled state, health, tools, hook points, commands and
+optional driver capabilities. Match `external_agents[].id` to the desired source
+and check `supports_quota` and `supports_compaction`. The snapshot identifies
+the Host incarnation and config revision; it does not probe live peers.
+
+### Configure packages
+
+Merge this fragment into `host.json` for a default build. Omit `agy` if it
+was not compiled in. Replace the script path with a trusted local file.
+
+```json
+{
+  "extensions": {
+    "agy": { "kind": "builtin", "enabled": false },
+    "panel": {
+      "kind": "process",
+      "process": { "command": "python3", "args": ["-u", "/opt/minicore/panel.py"] },
+      "settings": { "title": "Local status" },
+      "grants": { "commands": true },
+      "required": { "commands": ["show"] }
+    }
+  }
+}
+```
+
+Registered built-ins default to enabled. `kind` defaults to `builtin` and
+`enabled` to `true`. Omitted `grants` allows built-in contributions except
+observer payload access and grants nothing to processes. In an explicit object,
+only `true` grants access. Keys are `tools`, `commands`, `hooks_before_prompt`,
+`hooks_before_toolcall`, `hooks_observe`, `hooks_observe_payload`, `driver` and
+`quota`. `required` takes arrays of tool names, command names or hook IDs under
+the corresponding keys and booleans for `driver` and `quota`. Payload access
+is a grant only. Missing requirements or excess declarations reject the entire
+candidate. Remove requirements when disabling a package.
+
+Apply changes with `host.reload`. Existing Turns keep their bindings; new work
+uses the published generation. Disabled drivers cannot run. Tool registration
+still requires selection in Host and Agent/Session `tools` to reach a Turn.
+During reload Host can recognize a disabled process's previously published
+tools and omit them from execution. **Before a cold start with that process
+disabled, remove its tool names from `host.json` and dependent Agent `tools`
+selections.** The name cache is in memory; unknown tools fail validation.
+Review saved Session selections before reuse. Host does not rewrite them.
+
+### Connect a non-Rust plugin
+
+For the example above, save this minimal command-only plugin as `panel.py`:
+
+```python
+import json, sys
+
+for line in sys.stdin:
+    req = json.loads(line)
+    method = req["method"]
+    if method == "ext.shutdown":
+        break
+    if "id" not in req:
+        continue
+    if method == "ext.initialize":
+        title = req["params"]["settings"]["title"]
+        result = {"ext_protocol_version": 1, "commands": [
+            {"name": "show", "description": "Show status", "requires_session": False}
+        ]}
+    elif method == "command.call" and req["params"]["command"] == "show":
+        result = {"data": {"title": title}}
+    else:
+        raise ValueError("Unexpected request")
+    print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": result}), flush=True)
+```
+
+Use an operator connection to send `extension.call` with a fresh `operation_id`,
+`extension_id: "panel"`, `command: "show"` and optionally `expected_revision`
+from discovery. Read `data` even if a richer plugin returns `view_warning`.
+Any language can implement the [stdio protocol](../SPEC.md#工具包与加载范围).
+Keep stdout exclusively for JSON-RPC. Host discards child stderr. Process
+options include `cwd`, `env`, `startup_timeout_ms` (10000), `call_timeout_ms`
+(30000), `shutdown_timeout_ms` (5000) and `max_concurrency` (4). Host removes
+known credential environment variables and blocks their reintroduction via
+`env`. Other environment variables can be inherited. Plugins run with the
+launching account's OS permissions; grants do not sandbox them.
 
 ## Providers & models
 

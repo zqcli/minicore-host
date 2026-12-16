@@ -1,7 +1,7 @@
 # minicore-ext-acp
 
 > - **Purpose**: Overview of the reusable ACP driver.
-> - **Baseline**: `0.20.0` · **Updated**: `2026-12-16`
+> - **Baseline**: `0.21.0` · **Updated**: `2026-12-16`
 > - **Update when**: Driver responsibilities or adapter registration change.
 
 `AcpDriver` implements the [Host extension contract](../host-core/README.md)
