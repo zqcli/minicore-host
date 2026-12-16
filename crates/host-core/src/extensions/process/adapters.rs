@@ -83,6 +83,13 @@ impl ProcessExtensionInstance {
         registrar: &mut PackageRegistrar,
         allow_observe_payload: bool,
     ) -> Result<(), Fault> {
+        if self.declarations.supports_driver {
+            registrar.register_driver(Arc::new(super::driver::ProcessExternalAgentDriver::new(
+                &self.extension,
+                self.transport.clone(),
+                &self.declarations,
+            )?))?;
+        }
         if !self.declarations.tools.is_empty() {
             registrar.register_tool_provider(self.tool_provider())?;
         }
@@ -129,6 +136,7 @@ fn validate(result: &InitializeResult, grants: &[String]) -> Result<(), Fault> {
     if (!result.tools.is_empty() && !granted("tools"))
         || (!result.commands.is_empty() && !granted("commands"))
         || (result.supports_driver && !granted("driver"))
+        || (!result.supports_driver && (result.system_prompt_append || result.compaction))
         || (result.supports_quota && !granted("quota"))
     {
         return Err(invalid("ungranted extension capability"));

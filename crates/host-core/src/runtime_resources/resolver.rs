@@ -568,7 +568,7 @@ impl ResourceResolver for ProductionResources {
     }
 }
 
-pub(super) fn reasoning(value: ReasoningPreference) -> RuntimeReasoning {
+pub(crate) fn reasoning(value: ReasoningPreference) -> RuntimeReasoning {
     match value {
         ReasoningPreference::Auto => RuntimeReasoning::Auto,
         ReasoningPreference::Disabled => RuntimeReasoning::Disabled,

@@ -1009,3 +1009,339 @@ async fn process_tool_gate_and_observer_follow_real_directory_reload() {
     );
     stop_fixture(&host, &caller).await;
 }
+
+// Each declaration starts its own interpreter. No ACP or MCP dependencies.
+const ECOSYSTEM: &str = r#"
+import json, sys
+mode = sys.argv[1]
+previous = None
+def write(**frame):
+    print(json.dumps(dict(jsonrpc='2.0', **frame)))
+def callback(method, token, bad=False, **params):
+    write(method='turn.'+method, id=method, params=dict(callback_token=token, **params))
+    reply = json.loads(sys.stdin.readline())
+    assert reply['id'] == method and reply['jsonrpc'] == '2.0'
+    if bad:
+        assert reply['error']['code'] == -32602 and 'result' not in reply
+    else:
+        return reply['result']
+for line in sys.stdin:
+    frame = json.loads(line)
+    method, p = frame['method'], frame['params']
+    if method == 'ext.shutdown': break
+    if method == 'driver.session.close': continue
+    if method == 'ext.initialize':
+        plugin = p['extension_id']
+        result = dict(ext_protocol_version=1)
+        if plugin == 'mock':
+            result.update(supports_driver=True,system_prompt_append=True)
+        elif plugin == 'echo':
+            result['tools'] = [dict(name='extension_echo',description='echo',input_schema={'type':'object'})]
+        elif plugin == 'policy':
+            result['hooks'] = [dict(hook_id='check',point='toolcall.before',priority=10)]
+        elif plugin == 'panel':
+            result['commands'] = [dict(name='show',description='Show list',requires_session=False)]
+    elif method == 'tools.call':
+        assert plugin == 'echo' and 'callback_token' not in p and p['call_id'].startswith('hc_')
+        assert not p['arguments']['block']
+        result = dict(status='completed',output='python echo')
+    elif method == 'hook.before_toolcall':
+        assert plugin == 'policy' and p['tool_call_id'].startswith('hc_')
+        result = dict(decision='deny',reason='blocked') if p['arguments']['block'] else dict(decision='allow')
+    elif method == 'command.call':
+        assert plugin == 'panel' and p['command'] == 'show'
+        result = dict(data='available',view=dict(kind='list',title='Tools',items=[dict(id='echo',title='Echo')]))
+    else:
+        assert method == 'driver.turn.start' and plugin == 'mock'
+        token = p['callback_token']
+        assert token != previous and p['input_messages'][0]['content'] and p['session_id'] and p['turn_id']
+        assert isinstance(p['system_prompt_append'],str) and p['host_tool_specs'][0]['name'] == 'extension_echo'
+        if mode == 'security':
+            callback('execute_host_tool',previous or 'forged',bad=True,name='extension_echo',arguments={'block':False})
+        else:
+            if previous is None:
+                assert p['resume_remote_session_id'] is None
+                callback('remote_session',token,remote_session_id='remote-1')
+            else:
+                assert p['resume_remote_session_id'] == 'remote-1'
+            callback('observed_tool',token,name='observed',arguments={},outcome='success',output='peer')
+            tool = callback('execute_host_tool',token,name='extension_echo',arguments={'block':False})
+            assert tool == dict(outcome='success',output='python echo')
+            if mode == 'mixed':
+                blocked = callback('execute_host_tool',token,name='extension_echo',arguments={'block':True})
+                assert blocked['outcome'] == 'denied'
+        write(method='turn.delta',params=dict(callback_token=token,channel='text',delta='streamed'))
+        callback('wave_finish',token,usage=dict(output_tokens=3))
+        if mode == 'mixed':
+            continuation = callback('try_complete',token)
+            assert not continuation['completed'] and 'continue' in continuation['steering']
+            callback('delta',token,channel='text',delta='continued')
+            callback('wave_finish',token)
+        assert callback('try_complete',token)['completed']
+        if mode == 'security':
+            callback('remote_session',token,bad=True,remote_session_id='tampered')
+        previous = token
+        result = {}
+    write(id=frame['id'],result=result)
+"#;
+
+fn driver_directory(mode: &str) -> Directory {
+    let mut dir = Directory::new(None, &[NAME]);
+    let process = json!({"command":"python3","args":["-u","-c",ECOSYSTEM,mode]});
+    dir.file["extensions"] = json!({
+        "mock":{"kind":"process","process":process,"grants":{"driver":true},"required":{"driver":true}},
+        "echo":{"kind":"process","process":process,"grants":{"tools":true},"required":{"tools":[NAME]}}
+    });
+    if mode == "mixed" {
+        dir.file["extensions"]["policy"] = json!({"kind":"process","process":process,
+            "grants":{"hooks_before_toolcall":true},"required":{"hooks_before_toolcall":["check"]}});
+        dir.file["extensions"]["panel"] = json!({"kind":"process","process":process,
+            "grants":{"commands":true},"required":{"commands":["show"]}});
+    }
+    dir
+}
+
+async fn assert_driver_completed(
+    host: &Host,
+    caller: &CallerContext,
+    target: &SessionRef,
+    count: usize,
+) {
+    let turns = settled(host, caller, target, count).await;
+    let turn = &turns[count - 1];
+    assert_eq!(
+        turn.outcome,
+        Some(TurnOutcome::Completed),
+        "Turn {count}: {:?}",
+        turn.fault
+    );
+}
+
+#[tokio::test]
+async fn process_driver_streams_commits_and_resumes_saved_remote_session() {
+    let dir = driver_directory("plain");
+    let host = dir.open(&HostResourceBuilder::builtins().unwrap()).await;
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+    let target = default_target(&host, &caller);
+    let discovery = host.extensions(&caller).unwrap();
+    assert_eq!(discovery.external_agents[0].id.as_str(), "mock");
+    assert_eq!(
+        discovery.packages[1].external_agent.as_ref(),
+        discovery.external_agents.first()
+    );
+    let mut events = host
+        .events_subscribe(
+            &caller,
+            SubscribeRequest {
+                scope: SubscriptionScope::Session {
+                    agent_id: target.agent_id.clone(),
+                    session_id: target.session_id.clone(),
+                },
+                categories: [EventCategory::Output].into_iter().collect(),
+            },
+        )
+        .unwrap();
+    send(&host, &caller, &target, "first");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let ObservationNotification::Event(event) = events.recv().await.unwrap().unwrap()
+                && let ObservationEvent::Activity(ActivityEvent::ModelOutput { data, .. }) =
+                    event.event
+            {
+                assert_eq!(data.text, "streamed");
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_driver_completed(&host, &caller, &target, 1).await;
+    let metadata = dir
+        .root
+        .path()
+        .join("data/sessions")
+        .join(target.session_id.as_str())
+        .join("session.json");
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(metadata).unwrap()).unwrap();
+    assert_eq!(saved["data"]["external_session"]["session_id"], "remote-1");
+    send(&host, &caller, &target, "second");
+    assert_driver_completed(&host, &caller, &target, 2).await;
+    let history = crate::support::all_history(&host, &caller, &target)
+        .await
+        .unwrap();
+    let results: Vec<_> = history
+        .iter()
+        .filter_map(|row| match &row.item {
+            HistoryItemData::ToolResult {
+                tool_call_id,
+                result,
+                ..
+            } => Some((tool_call_id.as_str(), result.output.content().as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        results,
+        [
+            ("po_0", "peer"),
+            ("hc_0", "python echo"),
+            ("po_0", "peer"),
+            ("hc_0", "python echo")
+        ]
+    );
+    let turns: Vec<_> = history
+        .split_inclusive(|row| matches!(row.item, HistoryItemData::TurnFinished { .. }))
+        .collect();
+    assert_eq!(turns.len(), 2);
+    for turn in turns {
+        let [.., assistant, finished] = turn else {
+            panic!("missing final assistant and terminal records");
+        };
+        assert!(
+            matches!(&finished.item, HistoryItemData::TurnFinished { terminal }
+            if terminal.outcome == TurnOutcome::Completed)
+        );
+        let HistoryItemData::Assistant { response } = &assistant.item else {
+            panic!("expected assistant before TurnFinished");
+        };
+        assert_eq!(response.usage.output_tokens(), Some(3));
+        assert!(matches!(response.content.as_slice(),
+            [minicore_host_runtime::model::AssistantPart::Text(text)] if text.as_ref() == "streamed"));
+    }
+    stop_fixture(&host, &caller).await;
+}
+
+struct Decisions(tokio::sync::mpsc::UnboundedSender<ToolDecisionSource>);
+impl ObserveHook for Decisions {
+    fn meta(&self) -> HookMeta<'_> {
+        HookMeta {
+            priority: 0,
+            extension_id: "audit",
+            hook_id: "decision",
+        }
+    }
+    fn points(&self) -> &'static [HookPoint] {
+        &[HookPoint::ToolcallDecided]
+    }
+    fn on_event<'a>(&'a self, ctx: &'a ObserveHookContext) -> HookFuture<'a, ()> {
+        if let ObserveEvent::ToolcallDecided {
+            decision_source, ..
+        } = ctx.event.as_ref()
+        {
+            self.0.send(*decision_source).unwrap();
+        }
+        Box::pin(async {})
+    }
+}
+
+#[tokio::test]
+async fn six_packages_share_driver_gates_approval_observations_and_command() {
+    let dir = driver_directory("mixed");
+    let gate = Echo::new(
+        "rustgate",
+        NAME,
+        ToolcallGateDecision::RequireApproval {
+            prompt: "confirm".into(),
+            risk: ApprovalRisk::Medium,
+        },
+    );
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let builder = HostResourceBuilder::builtins()
+        .unwrap()
+        .with_extension(package("rustgate", |r| {
+            r.register_before_toolcall(gate.clone())
+        }))
+        .unwrap()
+        .with_extension(package("audit", |r| {
+            r.register_observe(Arc::new(Decisions(tx.clone())))
+        }))
+        .unwrap();
+    let host = dir.open(&builder).await;
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+    let target = default_target(&host, &caller);
+    assert_eq!(host.extensions(&caller).unwrap().packages.len(), 6);
+    let mut changes = host.session_states(&caller, &target).unwrap();
+    send(&host, &caller, &target, "go");
+    let interaction_id = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(pending) = host
+                .session_state(&caller, &target)
+                .unwrap()
+                .data
+                .pending_interactions
+                .first()
+            {
+                assert_eq!(pending.tool_call_id.as_str(), "hc_0");
+                break pending.interaction_id.clone();
+            }
+            changes.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    let panel = host
+        .extension_call(&caller, command_request("panel", "show"))
+        .await
+        .unwrap();
+    assert_eq!(panel.data, json!("available"));
+    assert!(matches!(panel.view, Some(ExtensionView::List{items,..}) if items[0].id=="echo"));
+    host.send(
+        &caller,
+        SendMessage::new(
+            MessageInput {
+                message_id: MessageId::new().unwrap(),
+                mode: MessageMode::Steer,
+                text: "continue".into(),
+                in_reply_to: None,
+            },
+            target.clone(),
+        ),
+    )
+    .unwrap();
+    host.answer_interaction(
+        &caller,
+        InteractionAnswerRequest {
+            target: target.clone(),
+            operation_id: OperationId::new().unwrap(),
+            interaction_id,
+            decision: ApprovalDecision::AllowOnce,
+        },
+    )
+    .unwrap();
+    assert_driver_completed(&host, &caller, &target, 1).await;
+    assert_eq!(gate.gates.load(Ordering::SeqCst), 2);
+    for expected in [ToolDecisionSource::User, ToolDecisionSource::Gate] {
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap(),
+            Some(expected)
+        );
+    }
+    stop_fixture(&host, &caller).await;
+}
+
+#[tokio::test]
+async fn process_driver_rejects_forged_and_revoked_callback_tokens() {
+    let dir = driver_directory("security");
+    let host = dir.open(&HostResourceBuilder::builtins().unwrap()).await;
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+    let target = default_target(&host, &caller);
+    for count in 1..=2 {
+        send(&host, &caller, &target, "attempt");
+        assert_driver_completed(&host, &caller, &target, count).await;
+    }
+    let history = crate::support::all_history(&host, &caller, &target)
+        .await
+        .unwrap();
+    assert!(
+        !history
+            .iter()
+            .any(|row| matches!(row.item, HistoryItemData::ToolResult { .. }))
+    );
+    stop_fixture(&host, &caller).await;
+}

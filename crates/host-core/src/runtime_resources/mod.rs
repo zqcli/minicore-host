@@ -16,3 +16,4 @@ mod team_tail;
 mod workspaces;
 
 pub use builder::{HostCredentials, HostResourceBuilder};
+pub(crate) use resolver::reasoning;

@@ -26,6 +26,10 @@ pub struct InitializeResult {
     #[serde(default)]
     pub supports_driver: bool,
     #[serde(default)]
+    pub system_prompt_append: bool,
+    #[serde(default)]
+    pub compaction: bool,
+    #[serde(default)]
     pub supports_quota: bool,
 }
 
@@ -136,7 +140,7 @@ fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Optio
 struct Envelope {
     jsonrpc: String,
     #[serde(default, deserialize_with = "present")]
-    id: Option<u64>,
+    id: Option<RpcId>,
     #[serde(default, deserialize_with = "present")]
     method: Option<String>,
     #[serde(default, deserialize_with = "present")]
@@ -156,7 +160,21 @@ struct RpcError {
     _message: String,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(super) enum RpcId {
+    Number(u64),
+    String(String),
+}
+
+pub(super) struct Callback {
+    pub id: Option<RpcId>,
+    pub method: String,
+    pub params: Box<RawValue>,
+}
+
 pub(super) enum Incoming {
+    Callback(Callback),
     Response {
         id: u64,
         result: Option<Box<RawValue>>,
@@ -176,12 +194,21 @@ pub(super) fn decode(bytes: &[u8]) -> Option<Incoming> {
         frame.result,
         frame.error,
     ) {
-        (Some(id), None, None, result, error) if result.is_some() != error.is_some() => {
+        (Some(RpcId::Number(id)), None, None, result, error)
+            if result.is_some() != error.is_some() =>
+        {
             Some(Incoming::Response { id, result })
         }
         (None, Some("tool.output"), Some(params), None, None) => serde_json::from_str(params.get())
             .ok()
             .map(Incoming::Output),
+        (id, Some(method), Some(params), None, None) if method.starts_with("turn.") => {
+            Some(Incoming::Callback(Callback {
+                id,
+                method: method.to_owned(),
+                params,
+            }))
+        }
         _ => None,
     }
 }

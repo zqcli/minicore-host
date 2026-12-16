@@ -2,7 +2,7 @@ use super::protocol::*;
 use crate::extensions::ExtensionHealth;
 use minicore_host_protocol::{ExtensionHealthState, Fault, FaultKind};
 use minicore_host_runtime::tools::ToolContext;
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{json, value::RawValue};
 use std::{
     collections::BTreeMap,
@@ -69,11 +69,13 @@ struct Pending {
 
 #[derive(Default)]
 struct State {
+    callbacks: BTreeMap<String, mpsc::Sender<Callback>>,
     pending: BTreeMap<u64, Pending>,
     failure: Option<Failure>,
 }
 
 struct Shared {
+    replies: mpsc::Sender<Vec<u8>>,
     state: Mutex<State>,
     slots: Arc<Semaphore>,
     cancellation: Notify,
@@ -82,6 +84,15 @@ struct Shared {
 }
 
 impl Shared {
+    fn reject(&self, id: Option<&RpcId>) -> Result<(), Failure> {
+        if let Some(id) = id {
+            let frame = encode(&json!({"jsonrpc":"2.0","id":id,
+                "error":{"code":-32602,"message":"Turn callback rejected"}}))?;
+            self.replies.try_send(frame).map_err(|_| Failure::Io)?;
+        }
+        Ok(())
+    }
+
     // The supervisor checks deadlines independently of stdin backpressure.
     // A response removes the entry; a stale wake-up just rechecks the map.
     async fn cancellation_expired(&self) {
@@ -106,6 +117,7 @@ impl Shared {
         let pending = {
             let mut state = self.state.lock().unwrap();
             state.failure.get_or_insert(reason);
+            state.callbacks.clear();
             std::mem::take(&mut state.pending)
         };
         self.slots.close();
@@ -126,6 +138,20 @@ impl Shared {
 
     fn dispatch(&self, incoming: Incoming) -> Result<(), Failure> {
         match incoming {
+            Incoming::Callback(callback) => {
+                #[derive(Deserialize)]
+                struct Route {
+                    callback_token: String,
+                }
+                let route = serde_json::from_str::<Route>(callback.params.get()).ok();
+                let state = self.state.lock().unwrap();
+                if let Some(tx) = route.and_then(|r| state.callbacks.get(&r.callback_token)) {
+                    // Never block stdout behind an approval or a nested tool RPC.
+                    tx.try_send(callback).map_err(|_| Failure::Protocol)?;
+                } else {
+                    self.reject(callback.id.as_ref())?;
+                }
+            }
             Incoming::Response { id, result } => {
                 let entry = self
                     .state
@@ -194,6 +220,29 @@ impl Drop for CancelOnDrop<'_> {
     }
 }
 
+pub(super) struct TurnRoute<'a> {
+    shared: &'a Shared,
+    pub token: String,
+    pub rx: mpsc::Receiver<Callback>,
+}
+
+impl Drop for TurnRoute<'_> {
+    fn drop(&mut self) {
+        self.shared
+            .state
+            .lock()
+            .unwrap()
+            .callbacks
+            .remove(&self.token);
+        while let Ok(callback) = self.rx.try_recv() {
+            if self.shared.reject(callback.id.as_ref()).is_err() {
+                self.shared.fail(Failure::Io);
+                break;
+            }
+        }
+    }
+}
+
 pub struct ProcessTransport {
     shared: Arc<Shared>,
     requests: mpsc::Sender<(u64, Vec<u8>)>,
@@ -247,7 +296,9 @@ impl ProcessTransport {
             .map_err(|_| fault("extension process spawn failed"))?;
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
+        let (replies, responses) = mpsc::channel(32);
         let shared = Arc::new(Shared {
+            replies,
             state: Mutex::default(),
             slots: Arc::new(Semaphore::new(config.max_concurrency)),
             cancellation: Notify::new(),
@@ -264,7 +315,7 @@ impl ProcessTransport {
                 &owner,
                 child,
                 stdout,
-                writer(&owner, stdin, rx, controls),
+                writer(&owner, stdin, rx, controls, responses),
                 grace,
             )
             .await;
@@ -278,6 +329,49 @@ impl ProcessTransport {
             call_timeout: config.call_timeout,
             reaped,
         })
+    }
+
+    pub(super) fn turn_route(&self) -> Result<TurnRoute<'_>, Fault> {
+        use minicore_host_protocol::OperationId;
+        // Two independent OS-random 100-bit identifiers, never logged.
+        let token = format!(
+            "{}{}",
+            OperationId::new().map_err(fault)?,
+            OperationId::new().map_err(fault)?
+        );
+        let (tx, rx) = mpsc::channel(32);
+        let mut state = self.shared.state.lock().unwrap();
+        if state.failure.is_some() || state.callbacks.contains_key(&token) {
+            return Err(fault(Failure::Stopped));
+        }
+        state.callbacks.insert(token.clone(), tx);
+        Ok(TurnRoute {
+            shared: &self.shared,
+            token,
+            rx,
+        })
+    }
+
+    pub(super) fn reply(
+        &self,
+        id: &RpcId,
+        result: Option<serde_json::Value>,
+    ) -> Result<(), Failure> {
+        let Some(result) = result else {
+            return self.shared.reject(Some(id));
+        };
+        let frame = encode(&json!({"jsonrpc":"2.0","id":id,"result":result}))?;
+        self.shared.replies.try_send(frame).map_err(|_| Failure::Io)
+    }
+
+    pub(super) fn close_session(&self, session_id: &minicore_host_protocol::SessionId) {
+        if let Ok(frame) = encode(&Notification {
+            jsonrpc: "2.0",
+            method: "driver.session.close",
+            params: json!({"session_id":session_id}),
+        }) {
+            let _ = self.shared.replies.try_send(frame);
+        }
     }
 
     pub fn health(&self) -> ExtensionHealth {
@@ -388,12 +482,14 @@ async fn writer(
     mut stdin: ChildStdin,
     mut requests: mpsc::Receiver<(u64, Vec<u8>)>,
     mut controls: mpsc::Receiver<u64>,
+    mut replies: mpsc::Receiver<Vec<u8>>,
 ) -> Result<(), Failure> {
     loop {
         let bytes = tokio::select! {
             biased;
             _ = shared.shutdown.cancelled() => break,
             Some(id) = controls.recv() => encode(&Notification { jsonrpc: "2.0", method: "$/cancelRequest", params: json!({"id":id}) })?,
+            Some(frame) = replies.recv() => frame,
             Some((id, frame)) = requests.recv() => {
                 let mut state = shared.state.lock().unwrap();
                 let Some(entry) = state.pending.get_mut(&id) else { continue; };

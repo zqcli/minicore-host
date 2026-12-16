@@ -79,7 +79,7 @@ impl ExtensionPackage for ProcessPackage<'_> {
     }
     fn register(&self, registrar: &mut PackageRegistrar) -> Result<(), Fault> {
         let declarations = self.0.declarations();
-        if declarations.supports_driver || declarations.supports_quota {
+        if declarations.supports_quota {
             return Err(invalid("unsupported process extension contribution"));
         }
         // ProcessExtensionInstance also enforces the initialization payload grant.
@@ -353,6 +353,14 @@ impl ExtensionRegistry {
         if let AgentSource::External(id) = source
             && let Some(driver) = self.driver(id)
         {
+            if self.processes.iter().any(|(key, process)| {
+                key.as_str() == id.as_str() && process.health().state != ExtensionHealthState::Ready
+            }) {
+                return Err(Fault::new(
+                    FaultKind::SessionResourceMissing,
+                    format!("external agent process {id} is unavailable"),
+                ));
+            }
             return Ok(driver);
         }
         Err(Fault::new(
