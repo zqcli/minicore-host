@@ -36,7 +36,7 @@ impl Tool for EchoFixture {
     fn execute<'a>(&'a self, invocation: ToolInvocation, context: ToolContext) -> ToolFuture<'a> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move {
-            let text = invocation.arguments["text"].as_str().unwrap();
+            let text = invocation.arguments()["text"].as_str().unwrap();
             assert!(context.emit_output("stdout", text));
             Ok(ToolExecutionOutcome::Completed(
                 ToolOutput::new(text).unwrap(),

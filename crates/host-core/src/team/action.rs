@@ -152,11 +152,11 @@ fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Optio
 }
 
 impl AgentAction {
-    pub fn parse(arguments: Value) -> Result<Self, Fault> {
-        let Value::Object(mut map) = arguments else {
+    pub fn parse(arguments: impl std::borrow::Borrow<Value>) -> Result<Self, Fault> {
+        let Value::Object(map) = arguments.borrow() else {
             return Err(invalid("arguments must be a JSON object"));
         };
-        let action = match map.remove("action") {
+        let action = match map.get("action") {
             Some(Value::String(a)) => a,
             Some(_) => return Err(invalid("action must be a string")),
             None => {
@@ -165,10 +165,9 @@ impl AgentAction {
                 ));
             }
         };
-        let rest = Value::Object(map);
         match action.as_str() {
             "create" => {
-                let w: CreateWire = decode_action(rest, "create")?;
+                let w: CreateWire = decode_action(map, "create")?;
                 validate_member(&w.member)?;
                 if w.text.trim().is_empty() {
                     return Err(invalid("create requires nonblank text"));
@@ -197,7 +196,7 @@ impl AgentAction {
                 }))
             }
             "send" => {
-                let w: SendWire = decode_action(rest, "send")?;
+                let w: SendWire = decode_action(map, "send")?;
                 if w.text.trim().is_empty() {
                     return Err(invalid("send requires nonblank text"));
                 }
@@ -219,7 +218,7 @@ impl AgentAction {
                 }))
             }
             "inspect" => {
-                let w: InspectWire = decode_action(rest, "inspect")?;
+                let w: InspectWire = decode_action(map, "inspect")?;
                 let target = match (w.target.as_deref(), w.member) {
                     (None | Some("team"), None) => InspectTarget::Team,
                     (Some("parent"), None) => InspectTarget::Parent,
@@ -246,7 +245,7 @@ impl AgentAction {
                 }))
             }
             "wait" => {
-                let w: WaitWire = decode_action(rest, "wait")?;
+                let w: WaitWire = decode_action(map, "wait")?;
                 if let Some(members) = &w.members {
                     if members.is_empty() {
                         return Err(invalid("wait members must not be empty when provided"));
@@ -261,7 +260,7 @@ impl AgentAction {
                 }))
             }
             "control" => {
-                let w: ControlWire = decode_action(rest, "control")?;
+                let w: ControlWire = decode_action(map, "control")?;
                 match w.command {
                     ControlCommand::Cancel => {
                         if w.scope == Some(true) {
@@ -330,8 +329,16 @@ fn resolve_member_pair(
     Ok(name)
 }
 
-fn decode_action<T: serde::de::DeserializeOwned>(value: Value, action: &str) -> Result<T, Fault> {
-    serde_json::from_value(value).map_err(|error| {
+fn decode_action<T: serde::de::DeserializeOwned>(
+    map: &serde_json::Map<String, Value>,
+    action: &str,
+) -> Result<T, Fault> {
+    let fields = map
+        .iter()
+        .filter(|(key, _)| key.as_str() != "action")
+        .map(|(key, value)| (key.as_str(), value));
+    let rest = serde::de::value::MapDeserializer::<_, serde_json::Error>::new(fields);
+    T::deserialize(rest).map_err(|error| {
         let msg = error.to_string();
         if msg.starts_with("unknown field ") {
             let fields = match action {

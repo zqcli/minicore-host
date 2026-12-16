@@ -180,7 +180,7 @@ fn gate() -> ToolcallHookContext {
         tool_call_id: ToolCallId::new("gate").unwrap(),
         source: AgentSource::Native,
         tool_name: "echo_test".into(),
-        arguments: json!({}),
+        arguments: json!({}).into(),
         workspace: None,
         cancellation: Default::default(),
     }

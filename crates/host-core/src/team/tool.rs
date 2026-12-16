@@ -366,7 +366,7 @@ impl Tool for AgentTool {
                 turn_id: self.capability.source().turn.turn_id.clone(),
                 tool_call_id: invocation.tool_call_id().clone(),
             };
-            let action = match AgentAction::parse(invocation.arguments) {
+            let action = match AgentAction::parse(invocation.arguments()) {
                 Ok(a) => a,
                 Err(e) => {
                     let out = ToolOutput::new(format!("invalid agent arguments: {}", e.message()))

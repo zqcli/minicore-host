@@ -34,6 +34,7 @@ use minicore_host_runtime::{
         ToolSpec,
     },
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 /// One frozen workspace and narrow, already Turn-bound recording capability.
@@ -295,23 +296,20 @@ impl Tool for LocalTool {
 
     fn execute<'a>(&'a self, invocation: ToolInvocation, context: ToolContext) -> ToolFuture<'a> {
         Box::pin(async move {
-            let ToolInvocation {
-                tool_call_id: id,
-                tool_name,
-                arguments,
-            } = invocation;
             let prepared = (|| {
-                if &tool_name != self.spec.name() {
+                if invocation.tool_name() != self.spec.name() {
                     return Err(Err(ToolError::invalid_invocation(
                         "tool invocation name does not match bound tool",
                     )));
                 }
                 check(&context).map_err(Err)?;
-                Action::parse(self.spec.name().as_str(), arguments).map_err(|message| {
+                let name = self.spec.name().as_str();
+                Action::parse(name, invocation.arguments()).map_err(|message| {
                     // The model can only correct arguments it is told about.
                     rejected("invalid_arguments", format!("invalid arguments: {message}"))
                 })
             })();
+            let id = invocation.tool_call_id;
             let action = match prepared {
                 Ok(action) => action,
                 Err(result) => {
@@ -379,26 +377,16 @@ enum Action {
 }
 
 impl Action {
-    fn parse(name: &str, value: Value) -> Result<Self, String> {
-        let invalid = |error: serde_json::Error| describe(&error.to_string());
+    fn parse(name: &str, value: &Value) -> Result<Self, String> {
         match name {
-            "read" => serde_json::from_value(value)
-                .map(Self::Read)
-                .map_err(invalid),
-            "edit" => serde_json::from_value(value)
-                .map(Self::Edit)
-                .map_err(invalid),
-            "write" => serde_json::from_value(value)
-                .map(Self::Write)
-                .map_err(invalid),
-            "apply_patch" => serde_json::from_value(value)
-                .map(Self::Patch)
-                .map_err(invalid),
-            "bash" => serde_json::from_value(value)
-                .map(Self::Bash)
-                .map_err(invalid),
-            _ => Err(format!("unknown local tool {name}")),
+            "read" => Deserialize::deserialize(value).map(Self::Read),
+            "edit" => Deserialize::deserialize(value).map(Self::Edit),
+            "write" => Deserialize::deserialize(value).map(Self::Write),
+            "apply_patch" => Deserialize::deserialize(value).map(Self::Patch),
+            "bash" => Deserialize::deserialize(value).map(Self::Bash),
+            _ => return Err(format!("unknown local tool {name}")),
         }
+        .map_err(|error| describe(&error.to_string()))
     }
 }
 

@@ -9,7 +9,7 @@ pub struct ToolcallHookContext {
     pub tool_call_id: ToolCallId,
     pub source: AgentSource,
     pub tool_name: String,
-    pub arguments: serde_json::Value,
+    pub arguments: Arc<serde_json::Value>,
     pub workspace: Option<PathBuf>,
     pub cancellation: CancellationToken,
 }
@@ -109,7 +109,7 @@ impl TurnHooks {
                 source: self.agent_source.clone(),
                 workspace: self.workspace.clone(),
                 tool_name: call.tool_name.as_str().into(),
-                arguments: call.arguments.clone(),
+                arguments: call.shared_arguments(),
                 cancellation: cancellation.child_token(),
             })
             .await

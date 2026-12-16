@@ -235,7 +235,7 @@ impl Tool for Echo {
         self.calls.lock().unwrap().push(invocation.clone());
         Box::pin(async move {
             Ok(ToolExecutionOutcome::Completed(
-                ToolOutput::new(format!("echo:{}", invocation.arguments["value"])).unwrap(),
+                ToolOutput::new(format!("echo:{}", invocation.arguments()["value"])).unwrap(),
             ))
         })
     }
@@ -1910,9 +1910,9 @@ async fn large_tool_arguments_and_results_execute_once_and_replay_exactly() {
         tool_exchange(provider(&fixture.endpoint), echo_fixture(calls.clone())).await;
     let invocations = calls.lock().unwrap().clone();
     assert_eq!(invocations.len(), 1);
-    assert_eq!(invocations[0].arguments["value"], value);
+    assert_eq!(invocations[0].arguments()["value"], value);
     assert_eq!(
-        invocations[0].arguments["wide"].as_array().unwrap().len(),
+        invocations[0].arguments()["wide"].as_array().unwrap().len(),
         5_000
     );
     let expected_output = format!("echo:{}", json!(value));

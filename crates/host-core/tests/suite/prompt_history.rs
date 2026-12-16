@@ -671,7 +671,7 @@ async fn persistent_case(missing: bool, complete: bool) {
         let calls = calls.lock().unwrap();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].tool_call_id.as_str(), "new-call-only");
-        assert_eq!(calls[0].arguments, json!({"new":true}));
+        assert_eq!(calls[0].arguments(), &json!({"new":true}));
     }
     let requests = server.finish().await;
     assert_eq!(requests.len(), 2);

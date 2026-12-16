@@ -1,5 +1,6 @@
 use std::fmt::Debug;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use minicore_host_runtime::model::{
     AssistantPart, ModelFinishReason, ModelLimits, ModelMessage, ModelRequest, ModelResponse,
@@ -114,6 +115,23 @@ fn id_values() -> (LoopId, ToolCallId) {
         "lup_00000000000000000000000000000001".parse().unwrap(),
         "call_00000000000000000000000000000001".parse().unwrap(),
     )
+}
+
+#[test]
+fn shared_tool_arguments_preserve_identity_validation_and_redaction() {
+    let (_, id) = id_values();
+    let name = ToolName::from_str("write").unwrap();
+    let args = json!({"content": "do-not-print".repeat(8192)});
+    let call = ToolCall::new(id.clone(), name.clone(), args, 0).unwrap();
+    let invoke = |args| ToolInvocation::from_shared(id.clone(), name.clone(), args);
+    let invocation = invoke(call.shared_arguments()).unwrap();
+    assert!(Arc::ptr_eq(
+        &call.shared_arguments(),
+        &invocation.clone().shared_arguments()
+    ));
+    assert!(!format!("{call:?} {invocation:?}").contains("do-not-print"));
+    assert!(invoke(Arc::new(json!([]))).is_err());
+    assert!(invoke(Arc::new(nested_object(MAX_JSON_NESTING))).is_err());
 }
 
 #[test]

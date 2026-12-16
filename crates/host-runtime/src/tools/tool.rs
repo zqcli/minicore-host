@@ -210,7 +210,7 @@ impl<'de> Deserialize<'de> for ToolOutput {
 pub struct ToolInvocation {
     pub tool_call_id: ToolCallId,
     pub tool_name: ToolName,
-    pub arguments: Value,
+    arguments: Arc<Value>,
 }
 
 #[derive(Deserialize)]
@@ -226,6 +226,14 @@ impl ToolInvocation {
         tool_call_id: ToolCallId,
         tool_name: ToolName,
         arguments: Value,
+    ) -> Result<Self, ToolError> {
+        Self::from_shared(tool_call_id, tool_name, Arc::new(arguments))
+    }
+
+    pub fn from_shared(
+        tool_call_id: ToolCallId,
+        tool_name: ToolName,
+        arguments: Arc<Value>,
     ) -> Result<Self, ToolError> {
         if !arguments.is_object() {
             return Err(ToolError::invalid_invocation(
@@ -252,8 +260,12 @@ impl ToolInvocation {
         &self.tool_name
     }
 
-    pub const fn arguments(&self) -> &Value {
+    pub fn arguments(&self) -> &Value {
         &self.arguments
+    }
+
+    pub fn shared_arguments(&self) -> Arc<Value> {
+        Arc::clone(&self.arguments)
     }
 }
 

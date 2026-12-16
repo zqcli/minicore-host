@@ -255,6 +255,10 @@ impl ToolCall {
         &self.arguments
     }
 
+    pub fn shared_arguments(&self) -> Arc<Value> {
+        Arc::clone(&self.arguments)
+    }
+
     pub const fn call_index(&self) -> u32 {
         self.call_index
     }

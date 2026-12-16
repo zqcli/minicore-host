@@ -135,7 +135,7 @@ impl SessionExternalAgentSink {
                 state.next_runner_rev(),
                 index,
                 call.name().as_str().to_owned(),
-                call.arguments().clone(),
+                call.shared_arguments(),
                 ToolCallState::Pending,
                 None,
             );

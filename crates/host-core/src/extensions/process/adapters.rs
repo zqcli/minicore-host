@@ -318,7 +318,7 @@ impl Tool for ProcessTool {
             if context.deadline <= std::time::Instant::now() {
                 return Err(ToolError::TimedOut);
             }
-            if invocation.tool_name() != self.spec.name() || !invocation.arguments.is_object() {
+            if invocation.tool_name() != self.spec.name() {
                 return Err(ToolError::invalid_invocation(
                     "invalid process tool invocation",
                 ));
@@ -326,7 +326,7 @@ impl Tool for ProcessTool {
             let params = ToolsCallParams {
                 call_id: invocation.tool_call_id.as_str().to_owned(),
                 name: invocation.tool_name.as_str().to_owned(),
-                arguments: invocation.arguments,
+                arguments: invocation.arguments(),
                 workspace: self.workspace.clone(),
             };
             let output = Some(context.clone());

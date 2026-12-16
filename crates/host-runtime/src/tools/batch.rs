@@ -160,8 +160,7 @@ pub async fn run_tool_batch(
                 terminal_tool_result(
                     context.loop_id,
                     context.request_index,
-                    call.tool_call_id(),
-                    call.name(),
+                    call,
                     ToolResultOutcome::Cancelled,
                     "tool batch interrupted",
                 )
@@ -228,8 +227,7 @@ pub async fn run_tool_call(
                 terminal_tool_result(
                     context.loop_id,
                     context.request_index,
-                    call.tool_call_id(),
-                    call.name(),
+                    call,
                     outcome,
                     reason,
                 ),
@@ -275,11 +273,13 @@ async fn execute(
     policy: Option<&dyn ToolPolicy>,
 ) -> Result<ToolResultHistory, ToolBatchStop> {
     let request_index = ctx.context.request_index;
-    let invocation = ToolInvocation {
-        tool_call_id: call.tool_call_id().clone(),
-        tool_name: call.name().clone(),
-        arguments: call.arguments().clone(),
-    };
+    let invocation = ToolInvocation::from_shared(
+        call.tool_call_id().clone(),
+        call.name().clone(),
+        call.shared_arguments(),
+    )
+    .map_err(|error| internal_failure(error.to_string()))
+    .inspect_err(|stop| ctx.report_error(call, stop))?;
 
     let (decision, source) = async {
         let (decision, source) = decide_policy(ctx, policy, &invocation, &enabled.spec).await?;
@@ -353,8 +353,7 @@ async fn execute(
         ToolPort::Failed(reason) => Ok(terminal_tool_result(
             ctx.context.loop_id,
             request_index,
-            call.tool_call_id(),
-            call.name(),
+            call,
             ToolResultOutcome::Failed,
             &reason,
         )),
@@ -584,17 +583,15 @@ fn output_result(
 fn terminal_tool_result(
     id: LoopId,
     request_index: u32,
-    call_id: &ToolCallId,
-    tool_name: &ToolName,
+    call: &ToolCall,
     outcome: ToolResultOutcome,
     message: &str,
 ) -> ToolResultHistory {
-    ToolResultHistory {
-        loop_id: id,
+    output_result(
+        id,
         request_index,
-        call_id: call_id.clone(),
-        tool_name: tool_name.clone(),
+        call,
         outcome,
-        output: ToolOutput::new(message).expect("tool failure text is valid"),
-    }
+        ToolOutput::new(message).expect("tool failure text is valid"),
+    )
 }

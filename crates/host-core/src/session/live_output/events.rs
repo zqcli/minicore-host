@@ -82,7 +82,7 @@ impl SessionController {
                         rev,
                         idx,
                         call.name().as_str().into(),
-                        call.arguments().clone(),
+                        call.shared_arguments(),
                         ToolCallState::Pending,
                         None,
                     );
@@ -274,7 +274,7 @@ impl SessionController {
                 source: tool_source.clone(),
                 data: ToolInvocationData {
                     name: tool.data.state.name.clone(),
-                    arguments: tool.data.arguments.clone(),
+                    arguments: tool.data.arguments.as_ref().clone(),
                 },
             }));
         if transition {

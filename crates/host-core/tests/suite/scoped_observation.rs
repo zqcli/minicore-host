@@ -479,9 +479,8 @@ impl minicore_host_runtime::tools::Tool for GatedFileTool {
         context: minicore_host_runtime::tools::ToolContext,
     ) -> minicore_host_runtime::tools::ToolFuture<'a> {
         Box::pin(async move {
-            let content = tokio::fs::read_to_string(invocation.arguments["path"].as_str().unwrap())
-                .await
-                .unwrap();
+            let path = invocation.arguments()["path"].as_str().unwrap();
+            let content = tokio::fs::read_to_string(path).await.unwrap();
             assert!(context.emit_output("stdout", &content));
             *self.retained_context.lock().unwrap() = Some(context.clone());
             self.entered.send(()).unwrap();

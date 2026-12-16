@@ -73,10 +73,10 @@ pub struct ToolCallStateData {
     pub outcome: Option<ToolResultOutcome>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ToolCallData {
+pub struct ToolCallData<A = serde_json::Value> {
     #[serde(flatten)]
     pub state: ToolCallStateData,
-    pub arguments: serde_json::Value,
+    pub arguments: A,
     pub result: Option<ToolResultData>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]

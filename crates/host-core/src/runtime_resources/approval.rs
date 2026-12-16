@@ -107,17 +107,17 @@ impl Policy {
             }
             // Use the same parser and validation as dispatch, not an unchecked
             // action string that might conceal a mutating or invalid branch.
-            "agent" if self.builtin_agent => match AgentAction::parse(arguments.clone())
-                .map_err(|error| error.message().to_owned())?
-            {
-                AgentAction::Inspect(_) | AgentAction::Wait(_) => PolicyDecision::Allow,
-                AgentAction::Create(_) | AgentAction::Send(_) | AgentAction::Control(_) => {
-                    PolicyDecision::RequireApproval {
-                        prompt: standard_prompt("agent"),
-                        risk: ApprovalRisk::Medium,
+            "agent" if self.builtin_agent => {
+                match AgentAction::parse(arguments).map_err(|error| error.message().to_owned())? {
+                    AgentAction::Inspect(_) | AgentAction::Wait(_) => PolicyDecision::Allow,
+                    AgentAction::Create(_) | AgentAction::Send(_) | AgentAction::Control(_) => {
+                        PolicyDecision::RequireApproval {
+                            prompt: standard_prompt("agent"),
+                            risk: ApprovalRisk::Medium,
+                        }
                     }
                 }
-            },
+            }
             // Treat unknown external tools conservatively as mutating.
             _ => PolicyDecision::RequireApproval {
                 prompt: standard_prompt(name),

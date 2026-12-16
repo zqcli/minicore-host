@@ -58,7 +58,11 @@ impl SessionController {
             let data = state
                 .live_output
                 .tool_mut(turn, tool)
-                .map(|r| r.data.clone())
+                .map(|r| ToolCallData {
+                    state: r.data.state.clone(),
+                    arguments: r.data.arguments.as_ref().clone(),
+                    result: r.data.result.clone(),
+                })
                 .or_else(|| {
                     state
                         .transcript

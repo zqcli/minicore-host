@@ -111,7 +111,7 @@ impl ExternalAgentTurnSink for SessionExternalAgentSink {
             revision,
             response_index,
             name.to_owned(),
-            arguments,
+            arguments.into(),
             ToolCallState::Running,
             Some(Instant::now()),
         );

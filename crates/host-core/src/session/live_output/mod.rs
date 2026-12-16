@@ -166,7 +166,7 @@ pub(super) fn model_id(turn: TurnIdentity, response_index: u64) -> ModelOutputId
 pub(in crate::session) struct ToolRecord {
     pub(in crate::session) history_record: Option<(u64, Timestamp)>,
     pub(in crate::session) started_at: Option<Instant>,
-    pub(in crate::session) data: ToolCallData,
+    pub(in crate::session) data: ToolCallData<Arc<serde_json::Value>>,
     pub(in crate::session) output: BTreeMap<String, Body>,
     pub(in crate::session) owned_output: Option<Arc<AtomicBool>>,
 }
@@ -175,7 +175,7 @@ impl ToolRecord {
         revision: u64,
         response_index: u64,
         name: String,
-        arguments: serde_json::Value,
+        arguments: Arc<serde_json::Value>,
         state: ToolCallState,
         started_at: Option<Instant>,
     ) -> Self {
