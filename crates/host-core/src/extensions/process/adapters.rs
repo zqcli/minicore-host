@@ -236,7 +236,7 @@ impl Tool for ProcessTool {
                 arguments: invocation.arguments,
                 workspace: self.workspace.clone(),
             };
-            let output = Some((params.call_id.clone(), context.clone()));
+            let output = Some(context.clone());
             let result: ToolsCallResult = tokio::select! {
                 biased;
                 _ = context.cancellation.cancelled() => return Err(ToolError::Cancelled),

@@ -26,8 +26,8 @@ def send(**msg):
     print(json.dumps(dict(jsonrpc='2.0', **msg)))
 def reply(req, **result):
     send(id=req['id'], result=result)
-def output(req):
-    send(method='tool.output', params=dict(call_id=req['params']['call_id'],stream='stderr',chunk='started'))
+def output(req, chunk='started'):
+    send(method='tool.output', params=dict(invocation_id=req['id'],stream='stderr',chunk=chunk))
 init = read()
 assert init['method'] == 'ext.initialize' and init['params']['ext_protocol_version'] == 1
 assert 'HOME' not in os.environ and os.environ['FIXTURE_PUBLIC'] == 'ok'
@@ -41,6 +41,8 @@ while True:
         assert 'id' not in req and sys.stdin.read() == ''
         if mode == 'ignore_shutdown':
             import threading
+            if len(sys.argv) > 2:
+                open(sys.argv[2],'w').close()
             threading.Event().wait()
         if len(sys.argv) > 2:
             open(sys.argv[2],'w').write('closed')
@@ -65,10 +67,22 @@ while True:
     if mode == 'crash':
         assert read()['method'] == 'tools.call'
         os._exit(3)
+    if mode == 'overlap':
+        other = read()
+        assert other['method'] == 'tools.call' and other['id'] != req['id']
+        assert req['params']['call_id'] == other['params']['call_id'] == 'same'
+        for item in [other, req]:
+            output(item, item['params']['arguments']['status'])
+        for item in [req, other]:
+            reply(item,status='completed',output='body')
+        continue
     output(req)
-    if mode == 'cancel':
+    if mode in ['cancel','ignore_cancel']:
         cancel = read()
         assert cancel == dict(jsonrpc='2.0',method='$/cancelRequest',params=dict(id=req['id']))
+        if mode == 'ignore_cancel':
+            read()
+            os._exit(4)
         send(id=req['id'],error=dict(code=-32800,message='cancelled'))
         continue
     reply(req,status=req['params']['arguments']['status'],output='body')
@@ -224,6 +238,54 @@ async fn handshake_stream_business_results_hooks_and_graceful_reap() {
 }
 
 #[tokio::test]
+async fn overlapping_calls_with_same_model_id_route_output_by_request() {
+    let mut cfg = config("overlap");
+    cfg.max_concurrency = 2;
+    let instance = launch(cfg).await.unwrap();
+    let tool = tool(&instance);
+    let run = |label: &'static str| {
+        let tool = tool.clone();
+        async move {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let ctx = context()
+                .with_output_sink(Arc::new(move |_, chunk| tx.send(chunk.to_owned()).is_ok()));
+            tool.execute(call("same", label), ctx).await.unwrap();
+            assert_eq!(rx.try_recv().unwrap(), label);
+            assert!(rx.try_recv().is_err());
+        }
+    };
+    timeout(Duration::from_secs(5), async {
+        tokio::join!(run("first"), run("second"));
+    })
+    .await
+    .unwrap();
+    instance.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn force_interrupts_graceful_wait_after_child_receives_shutdown() {
+    let tmp = tempfile::tempdir().unwrap();
+    let marker = tmp.path().join("waiting");
+    let mut cfg = config("ignore_shutdown");
+    cfg.shutdown_timeout = Duration::from_secs(60);
+    cfg.args.push(marker.to_str().unwrap().into());
+    let instance = launch(cfg).await.unwrap();
+    timeout(Duration::from_secs(5), async {
+        let force = async {
+            while !marker.try_exists().unwrap() {
+                tokio::task::yield_now().await;
+            }
+            instance.begin_force_shutdown();
+        };
+        let (result, ()) = tokio::join!(instance.shutdown(), force);
+        result.unwrap();
+    })
+    .await
+    .unwrap();
+    assert_eq!(instance.health().state, ExtensionHealthState::Stopped);
+}
+
+#[tokio::test]
 async fn unresponsive_shutdown_is_killed_and_reaped() {
     let mut cfg = config("ignore_shutdown");
     cfg.shutdown_timeout = Duration::from_millis(100);
@@ -306,6 +368,37 @@ async fn malformed_and_timed_out_gates_deny_without_peer_text() {
         assert!(!reason.is_empty() && !reason.contains("do-not-leak"));
         instance.shutdown().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn ignored_cancel_holds_only_slot_until_supervisor_kills_peer() {
+    let instance = launch(config("ignore_cancel")).await.unwrap();
+    let tool = tool(&instance);
+    let ctx = context();
+    let token = ctx.cancellation.clone();
+    let ctx = ctx.with_output_sink(Arc::new(move |_, _| {
+        token.cancel();
+        true
+    }));
+    timeout(Duration::from_secs(5), async {
+        assert_eq!(
+            tool.execute(call("a", "completed"), ctx).await,
+            Err(ToolError::Cancelled)
+        );
+        // The fixture exits on any subsequent frame, changing the failure reason.
+        assert!(matches!(
+            tool.execute(call("b", "completed"), context()).await,
+            Err(ToolError::Internal(_))
+        ));
+        assert_eq!(
+            instance.health().detail.as_deref(),
+            Some("extension request did not stop after cancellation")
+        );
+        instance.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+    assert_eq!(instance.health().state, ExtensionHealthState::Stopped);
 }
 
 #[tokio::test]

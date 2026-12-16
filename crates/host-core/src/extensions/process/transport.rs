@@ -17,10 +17,12 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
-    sync::{Semaphore, mpsc, oneshot, watch},
-    time::timeout,
+    sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
+    time::{Instant, sleep_until, timeout},
 };
 use tokio_util::sync::CancellationToken;
+
+const CANCEL_GRACE: Duration = Duration::from_millis(500);
 
 #[derive(Clone)]
 pub struct ProcessLaunchConfig {
@@ -48,8 +50,8 @@ pub(super) enum Failure {
     Timeout,
     #[error("extension returned an RPC error")]
     Remote,
-    #[error("duplicate active extension tool call ID")]
-    Duplicate,
+    #[error("extension request did not stop after cancellation")]
+    CancelTimeout,
 }
 
 pub(super) fn fault(reason: impl ToString) -> Fault {
@@ -59,9 +61,10 @@ pub(super) fn fault(reason: impl ToString) -> Fault {
 type Reply = Result<Box<RawValue>, Failure>;
 struct Pending {
     reply: oneshot::Sender<Reply>,
-    call_id: Option<String>,
+    _permit: OwnedSemaphorePermit,
     output: Option<ToolContext>,
     started: bool,
+    cancel_deadline: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -72,22 +75,48 @@ struct State {
 
 struct Shared {
     state: Mutex<State>,
-    slots: Semaphore,
+    slots: Arc<Semaphore>,
+    cancellation: Notify,
     shutdown: CancellationToken,
     failed: CancellationToken,
 }
 
 impl Shared {
-    fn stop(&self, reason: Failure) {
+    // The supervisor checks deadlines independently of stdin backpressure.
+    // A response removes the entry; a stale wake-up just rechecks the map.
+    async fn cancellation_expired(&self) {
+        loop {
+            let deadline = self
+                .state
+                .lock()
+                .unwrap()
+                .pending
+                .values()
+                .filter_map(|entry| entry.cancel_deadline)
+                .min();
+            match deadline {
+                Some(at) if at <= Instant::now() => return,
+                Some(at) => sleep_until(at).await,
+                None => self.cancellation.notified().await,
+            }
+        }
+    }
+
+    fn stop(&self, reason: Failure) -> Option<Instant> {
         let pending = {
             let mut state = self.state.lock().unwrap();
             state.failure.get_or_insert(reason);
             std::mem::take(&mut state.pending)
         };
         self.slots.close();
+        let deadline = pending
+            .values()
+            .filter_map(|entry| entry.cancel_deadline)
+            .min();
         for entry in pending.into_values() {
             let _ = entry.reply.send(Err(reason));
         }
+        deadline
     }
 
     fn fail(&self, reason: Failure) {
@@ -113,16 +142,13 @@ impl Shared {
                     let state = self.state.lock().unwrap();
                     let entry = state
                         .pending
-                        .values()
-                        .find(|p| p.started && p.call_id.as_ref() == Some(&output.call_id))
+                        .get(&output.invocation_id)
+                        .filter(|p| p.started)
                         .ok_or(Failure::Protocol)?;
-                    if entry.reply.is_closed() {
+                    if entry.reply.is_closed() || entry.cancel_deadline.is_some() {
                         return Ok(());
                     }
-                    let Some(ctx) = &entry.output else {
-                        return Ok(());
-                    };
-                    ctx.clone()
+                    entry.output.clone().ok_or(Failure::Protocol)?
                 };
                 let stream = match output.stream {
                     Stream::Stdout => "stdout",
@@ -157,12 +183,14 @@ impl Drop for CancelOnDrop<'_> {
         // A cancelled JSON-RPC request still receives a terminal response. Keep
         // its ID reserved until then, with a hard bound on unresponsive peers.
         let output = entry.output.take();
-        let overflow = state.pending.len() > self.transport.cancel.max_capacity() * 2;
+        entry.cancel_deadline = Some(Instant::now() + CANCEL_GRACE);
         drop(state);
-        drop(output);
-        if overflow || self.transport.cancel.try_send(self.id).is_err() {
+        if self.transport.cancel.try_send(self.id).is_err() {
             shared.fail(Failure::Io);
+        } else {
+            shared.cancellation.notify_one();
         }
+        drop(output);
     }
 }
 
@@ -221,7 +249,8 @@ impl ProcessTransport {
         let stdout = child.stdout.take().expect("piped stdout");
         let shared = Arc::new(Shared {
             state: Mutex::default(),
-            slots: Semaphore::new(config.max_concurrency),
+            slots: Arc::new(Semaphore::new(config.max_concurrency)),
+            cancellation: Notify::new(),
             shutdown: CancellationToken::new(),
             failed: CancellationToken::new(),
         });
@@ -294,14 +323,15 @@ impl ProcessTransport {
         &self,
         method: &'static str,
         params: &P,
-        output: Option<(String, ToolContext)>,
+        output: Option<ToolContext>,
         budget: Duration,
     ) -> Result<R, Failure> {
         timeout(budget, async {
-            let _permit = self
+            let permit = self
                 .shared
                 .slots
-                .acquire()
+                .clone()
+                .acquire_owned()
                 .await
                 .map_err(|_| Failure::Stopped)?;
             let id = self.next.fetch_add(1, Ordering::Relaxed);
@@ -317,17 +347,14 @@ impl ProcessTransport {
                 if let Some(reason) = state.failure {
                     return Err(reason);
                 }
-                let (call_id, output) = output.unzip();
-                if call_id.is_some() && state.pending.values().any(|p| p.call_id == call_id) {
-                    return Err(Failure::Duplicate);
-                }
                 state.pending.insert(
                     id,
                     Pending {
                         reply,
-                        call_id,
+                        _permit: permit,
                         output,
                         started: false,
+                        cancel_deadline: None,
                     },
                 );
             }
@@ -416,29 +443,39 @@ async fn supervise(
     grace: Duration,
 ) -> Result<(), Fault> {
     tokio::pin!(write);
+    let mut write_finished = false;
     tokio::select! {
         biased;
         _ = shared.failed.cancelled() => (),
-        _ = shared.shutdown.cancelled() => {
-            shared.stop(Failure::Stopped);
-            let graceful = async {
-                let _ = write.await;
-                child.wait().await
-            };
-            if let Ok(Ok(_)) = timeout(grace, graceful).await { return Ok(()); }
-        }
+        _ = shared.cancellation_expired() => shared.fail(Failure::CancelTimeout),
+        _ = shared.shutdown.cancelled() => (),
         result = reader(shared, stdout) => shared.fail(result.err().unwrap_or(Failure::Stopped)),
         result = &mut write => {
-            if shared.shutdown.is_cancelled() {
-                shared.stop(Failure::Stopped);
-                if let Ok(Ok(_)) = timeout(grace, child.wait()).await { return Ok(()); }
-            } else {
+            write_finished = true;
+            if !shared.shutdown.is_cancelled() {
                 shared.fail(result.err().unwrap_or(Failure::Io));
             }
         }
         result = child.wait() => {
             shared.fail(Failure::Stopped);
             if result.is_ok() { return Ok(()); }
+        }
+    }
+    if !shared.failed.is_cancelled() {
+        let grace = shared.stop(Failure::Stopped).map_or(grace, |cancel| {
+            grace.min(cancel.saturating_duration_since(Instant::now()))
+        });
+        let graceful = async {
+            if !write_finished {
+                let _ = write.await;
+            }
+            child.wait().await
+        };
+        tokio::select! {
+            _ = shared.failed.cancelled() => (),
+            result = timeout(grace, graceful) => {
+                if let Ok(Ok(_)) = result { return Ok(()); }
+            }
         }
     }
     child

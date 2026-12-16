@@ -63,6 +63,8 @@ pub enum ProcessHookPoint {
 
 #[derive(Serialize, Deserialize)]
 pub struct ToolsCallParams {
+    /// Model-provided ID, scoped to its turn. Echo the enclosing JSON-RPC
+    /// request ID as `tool.output.params.invocation_id` for streaming.
     pub call_id: String,
     pub name: String,
     pub arguments: Value,
@@ -84,7 +86,7 @@ pub enum ToolStatus {
 
 #[derive(Deserialize)]
 pub(super) struct OutputParams {
-    pub call_id: String,
+    pub invocation_id: u64,
     pub stream: Stream,
     pub chunk: String,
 }
