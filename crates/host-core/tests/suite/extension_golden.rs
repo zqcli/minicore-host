@@ -1,119 +1,25 @@
 //! Wire and storage baselines captured on 0.17.10 (6c6d867).
 use crate::support::persistent;
 use minicore_host_core::{
-    AgentInfo, Host, HostConfig,
-    acp::AgyDriver,
-    extensions::ExternalAgentDriver,
-    runtime_resources::HostResourceBuilder,
-    storage::{AgentConfiguration, DataRoot, HistoryEntry, configuration_fingerprint},
+    Host,
+    storage::{DataRoot, HistoryEntry, configuration_fingerprint},
 };
 use minicore_host_protocol::*;
 use serde_json::json;
-use std::{fs, path::Path, time::Duration};
-
-const SHUFFLED: &str = r#"{
-    "agent":"writer", "builtin_tools":"allow", "include_default_customizations":true,
-    "auth_method":"oauth-personal", "env":{"Z":"$LAST","A":"$FIRST"},
-    "args":["--verbose","--debug"], "command":"agy", "app_data_dir":"app", "profile_dir":"profile"
-}"#;
-
-fn normalized(json: &str) -> ExternalAgentConfig {
-    let raw = serde_json::from_str(json).unwrap();
-    AgyDriver::default()
-        .normalize_config(Some(&raw))
-        .unwrap()
-        .unwrap()
-}
-fn agy(options: Option<&str>) -> AgentConfig {
-    AgentConfig {
-        source: AgentSource::External("agy".parse().unwrap()),
-        external_agent: options.map(normalized).map(Box::new),
-        ..persistent::config()
-    }
-}
-
-#[test]
-fn external_agent_bytes() {
-    let canonical = concat!(
-        r#"{"profile_dir":"profile","app_data_dir":"app","command":"agy","args":["--verbose","--debug"],"#,
-        r#""env":{"A":"$FIRST","Z":"$LAST"},"auth_method":"oauth-personal","#,
-        r#""include_default_customizations":true,"builtin_tools":"allow","agent":"writer"}"#,
-    );
-    for input in [SHUFFLED, canonical] {
-        let options: ExternalAgentConfig = normalized(input);
-        assert_eq!(serde_json::to_string(&options).unwrap(), canonical);
-    }
-    let explicit = r#"{"profile_dir":null,"app_data_dir":null,"command":null,"args":[],"env":{},"auth_method":null,"include_default_customizations":false,"builtin_tools":"deny","agent":null}"#;
-    let defaults = ExternalAgentConfig::default();
-    assert_eq!(normalized(explicit), defaults);
-    assert_eq!(serde_json::to_string(&defaults).unwrap(), "{}");
-    let absent = serde_json::to_value(agy(None)).unwrap();
-    assert!(absent.get("external_agent").is_none());
-    assert_eq!(
-        serde_json::to_value(agy(Some(explicit))).unwrap()["external_agent"],
-        json!({})
-    );
-}
-
-const WRITER_FINGERPRINT: &str = "a4bd76ae900495df42b4b12713148cde894cd3281f3b872be486953c314ad72d";
+use std::{fs, time::Duration};
 
 #[test]
 fn configuration_fingerprints() {
     let name = "Writer";
-    for (config, direct, named) in [
-        (
-            persistent::config(),
-            "a2a127c6ec42231c50c458bf5aed19967a3e048940c2a6f9b74cd5364d686188",
-            "fc67efa89b63ce5523f96bda34fac6a15771a99d7fe65c638ff74335960857ed",
-        ),
-        (
-            agy(None),
-            "43b3b0e101b308642cad85abdaa9dba12de7af123b82c7cf2321b62849f65683",
-            "2fd61ad35b16cdea3182f4dc0c8f5b0b9215264e4a5a8acaa87456bea70d31a5",
-        ),
-        (
-            agy(Some("{}")),
-            "4f552911c73836ee4626182f29b1ebcbb33b7af681f27659a0319e12045d7784",
-            "fd7077ea3904a8dfafe69a58a1c3aaee72a5c64c04ac441a0114f85d7ba7aced",
-        ),
-        (
-            agy(Some(r#"{"command":"agy"}"#)),
-            "e17cae3c1004f630e826b9784772ad653834eab30fe6f67cc3514526a380b2cf",
-            "8a976d532061a8e31d79b9922221c7cfe0f158104c4ac3ec0d3babb0a758ed19",
-        ),
-        (
-            agy(Some(SHUFFLED)),
-            "60957101f52370e312a89e3f6a5e1e2c4df2d7343ebf9f5345308744ea3cae13",
-            WRITER_FINGERPRINT,
-        ),
-    ] {
-        assert_eq!(configuration_fingerprint(&config).unwrap(), direct);
-        assert_eq!(configuration_fingerprint(&(&name, &config)).unwrap(), named);
-    }
-}
-
-#[test]
-fn external_agent_patch_semantics() {
-    let agent = agy(Some(SHUFFLED));
-    let session = SessionConfig::from_agent(&agent, &SessionOverrides::default()).unwrap();
-    for (wire, expected) in [
-        ("{}", agent.external_agent.clone()),
-        (r#"{"external_agent":null}"#, None),
-        (
-            r#"{"external_agent":{"command":"new"}}"#,
-            agy(Some(r#"{"command":"new"}"#)).external_agent,
-        ),
-    ] {
-        let a: AgentConfigPatch = serde_json::from_str(wire).unwrap();
-        let s: SessionConfigPatch = serde_json::from_str(wire).unwrap();
-        assert_eq!(serde_json::to_string(&a).unwrap(), wire);
-        assert_eq!(serde_json::to_string(&s).unwrap(), wire);
-        assert_eq!(agent.apply_patch(&a).unwrap().external_agent, expected);
-        assert_eq!(session.apply_patch(&s).unwrap().external_agent, expected);
-    }
-    let legacy = r#"{"harness":{}}"#;
-    assert!(serde_json::from_str::<AgentConfigPatch>(legacy).is_err());
-    assert!(serde_json::from_str::<SessionConfigPatch>(legacy).is_err());
+    let config = persistent::config();
+    assert_eq!(
+        configuration_fingerprint(&config).unwrap(),
+        "a2a127c6ec42231c50c458bf5aed19967a3e048940c2a6f9b74cd5364d686188",
+    );
+    assert_eq!(
+        configuration_fingerprint(&(&name, &config)).unwrap(),
+        "fc67efa89b63ce5523f96bda34fac6a15771a99d7fe65c638ff74335960857ed",
+    );
 }
 
 #[test]
@@ -135,70 +41,52 @@ fn source_and_provider_wire_names() {
     }
 }
 
-async fn boot(data: &Path, config: &Path) -> AgentInfo {
-    let host = Host::open_directory_configured(data, config, |cfg| async move {
-        HostResourceBuilder::builtins()?.prepare(cfg).await
-    })
-    .await
-    .unwrap();
-    let connection = host.connect().unwrap();
-    let caller = connection.caller();
-    let [info]: [AgentInfo; 1] = host.agent_infos(&caller).unwrap().try_into().unwrap();
-    host.shutdown(
-        &caller,
-        HostShutdownRequest {
-            operation_id: OperationId::new().unwrap(),
-            strategy: HostShutdownStrategy::Force,
-        },
-    )
-    .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while host.info(&caller).unwrap().lifecycle != HostLifecycle::Stopped {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    info
-}
-
 #[tokio::test]
-async fn directory_restart_preserves_file_revision_and_reads_v3_external_history() {
+async fn cold_read_v3_external_history_without_driver() {
     let temp = tempfile::tempdir().unwrap();
-    let config = temp.path().join("config");
-    let data = temp.path().join("data");
-    fs::create_dir_all(config.join("roles")).unwrap();
-    fs::create_dir(config.join("agents")).unwrap();
-    let mut host = serde_json::to_value(HostConfig::default()).unwrap();
-    let host_obj = host.as_object_mut().unwrap();
-    host_obj.remove("prompts");
-    host_obj.insert("providers".into(), json!({"agy": {"api": "agy"}}));
-    host_obj.insert(
-        "models".into(),
-        json!([{
-            "name": "test/model",
-            "provider": "agy",
-            "model": "test",
-            "context_window": 128000,
-            "reasoning": ["auto"],
-            "supports_tools": true
-        }]),
-    );
-    fs::write(config.join("host.json"), host.to_string()).unwrap();
-    fs::write(
-        config.join("roles/writer.json"),
-        serde_json::to_vec(&Role::default()).unwrap(),
-    )
-    .unwrap();
-    let file = json!({"key":"writer","name":"Writer","role":"writer","source":"agy",
-        "external_agent":serde_json::from_str::<serde_json::Value>(SHUFFLED).unwrap(),
-        "session_defaults":persistent::config().session_defaults});
-    fs::write(config.join("agents/writer.json"), file.to_string()).unwrap();
-    let initial = boot(&data, &config).await;
-    assert_eq!(initial.config_revision, 0);
-    let id = initial.default_session_id.unwrap();
-
-    // v3 stores the resume reference in session metadata and compaction in JSONL.
+    let data = temp.path();
+    let created = {
+        let host = Host::open_persistent(
+            data,
+            persistent::settings("history"),
+            persistent::resources().0,
+        )
+        .await
+        .unwrap();
+        let connection = host.connect().unwrap();
+        let caller = connection.caller();
+        let created = host
+            .create_agent_async(
+                &caller,
+                AgentCreate {
+                    operation_id: OperationId::new().unwrap(),
+                    name: "writer".into(),
+                    mode: StorageMode::Persistent,
+                    config: persistent::config(),
+                    default_session: None,
+                    initial_message: None,
+                },
+            )
+            .await
+            .unwrap();
+        host.shutdown(
+            &caller,
+            HostShutdownRequest {
+                operation_id: OperationId::new().unwrap(),
+                strategy: HostShutdownStrategy::Force,
+            },
+        )
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while host.info(&caller).unwrap().lifecycle != HostLifecycle::Stopped {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        created
+    };
+    let id = created.session_id.unwrap();
     let dir = data.join("sessions").join(id.as_str());
     let path = dir.join("session.json");
     let mut metadata: serde_json::Value =
@@ -210,24 +98,12 @@ async fn directory_restart_preserves_file_revision_and_reads_v3_external_history
         "entry":{"kind":"external_compaction","data":{"compaction":{"compaction_id":"compact-1","summary":"kept"}}}});
     fs::write(dir.join("history.jsonl"), format!("{record}\n")).unwrap();
 
-    let reopened = boot(&data, &config).await;
-    assert_eq!(reopened.id, initial.id);
-    assert_eq!(reopened.config_revision, 0);
-    assert_eq!(reopened.default_session_id.as_ref(), Some(&id));
     let root = DataRoot::acquire(data).unwrap();
-    let agent = root
-        .host(initial.host_id)
-        .agent(initial.id, StorageMode::Persistent);
-    let saved = agent.load().unwrap().data;
-    assert_eq!(saved.config_revision, 0);
-    assert_eq!(
-        saved.configuration,
-        AgentConfiguration::File {
-            key: "writer".into(),
-            fingerprint: WRITER_FINGERPRINT.into()
-        }
-    );
-    let session = agent.session(id, StorageMode::Persistent).unwrap();
+    let session = root
+        .host(created.host_id)
+        .agent(created.agent_id.unwrap(), StorageMode::Persistent)
+        .session(id, StorageMode::Persistent)
+        .unwrap();
     assert_eq!(
         session.load().unwrap().data.external_session,
         Some(ExternalSessionRef {

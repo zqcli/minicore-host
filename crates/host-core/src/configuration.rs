@@ -290,6 +290,20 @@ impl ResourceResolver for ConfigurationOwner {
         )
     }
 
+    fn snapshot_resolver(&self) -> Result<Option<Arc<dyn ResourceResolver>>, Fault> {
+        Self::resources(&self.snapshot()).map(Some)
+    }
+    fn prepare_external_compaction<'a>(
+        &'a self,
+        request: &'a crate::ExternalAgentCompactionRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Fault>> + Send + 'a>> {
+        let snapshot = self.snapshot();
+        Box::pin(async move {
+            Self::resources(&snapshot)?
+                .prepare_external_compaction(request)
+                .await
+        })
+    }
     fn compact_external_session(
         self: Arc<Self>,
         request: crate::ExternalAgentCompactionRequest,

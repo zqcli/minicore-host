@@ -361,6 +361,29 @@ impl ResourceResolver for ProductionResources {
         }
         Ok(())
     }
+    fn prepare_agent_config(
+        &self,
+        mut config: minicore_host_protocol::AgentConfig,
+    ) -> Result<minicore_host_protocol::AgentConfig, Fault> {
+        let mut effective = SessionConfig::from_agent(
+            &config,
+            &minicore_host_protocol::SessionOverrides::default(),
+        )
+        .map_err(|e| Fault::new(FaultKind::AgentConfigInvalid, e.to_string()))?;
+        if config.source.is_external() {
+            let driver = self
+                .extensions
+                .require(&config.source)
+                .map_err(|e| Fault::new(FaultKind::AgentConfigInvalid, e.message()))?;
+            let normalized = driver
+                .normalize_config(config.external_agent.as_deref())?
+                .map(Box::new);
+            config.external_agent = normalized.clone();
+            effective.external_agent = normalized;
+        }
+        self.validate(&effective)?;
+        Ok(config)
+    }
     fn prepare_session_config(&self, mut config: SessionConfig) -> Result<SessionConfig, Fault> {
         if config.source.is_external() {
             let driver = self.extensions.require(&config.source)?;

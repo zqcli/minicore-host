@@ -804,10 +804,48 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
+name = "minicore-ext-acp"
+version = "0.17.10"
+dependencies = [
+ "futures-util",
+ "getrandom 0.4.3",
+ "minicore-host-core",
+ "minicore-host-protocol",
+ "minicore-host-runtime",
+ "serde",
+ "serde_json",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
+name = "minicore-ext-agy"
+version = "0.17.10"
+dependencies = [
+ "futures-util",
+ "minicore-ext-acp",
+ "minicore-host-core",
+ "minicore-host-protocol",
+ "minicore-host-runtime",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "time",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "minicore-host"
 version = "0.17.10"
 dependencies = [
  "futures-util",
+ "minicore-ext-acp",
+ "minicore-ext-agy",
  "minicore-host-core",
  "minicore-host-protocol",
  "minicore-host-provider",
@@ -828,7 +866,6 @@ name = "minicore-host-core"
 version = "0.17.10"
 dependencies = [
  "futures-util",
- "getrandom 0.4.3",
  "ignore",
  "minicore-host-protocol",
  "minicore-host-provider",

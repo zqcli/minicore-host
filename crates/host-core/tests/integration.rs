@@ -57,8 +57,6 @@ mod process_control;
 mod prompt_history;
 #[path = "suite/resource_resume.rs"]
 mod resource_resume;
-#[path = "suite/resources_agy_acp.rs"]
-mod resources_agy_acp;
 #[path = "suite/resources_input_provenance.rs"]
 mod resources_input_provenance;
 #[path = "suite/resources_local_tools.rs"]

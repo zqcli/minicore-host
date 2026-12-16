@@ -64,7 +64,7 @@ impl HostResourceBuilder {
         package.register(&mut self.extensions)?;
         Ok(self)
     }
-    /// Replace the complete registry, including built-in drivers and hooks.
+    /// Replace the complete registry, including external drivers and hooks.
     pub fn with_extensions(mut self, extensions: ExtensionRegistry) -> Self {
         self.extensions = extensions;
         self
@@ -74,7 +74,7 @@ impl HostResourceBuilder {
         self
     }
     pub fn builtins() -> Result<Self, Fault> {
-        Ok(Self::new(crate::acp::builtins()?))
+        Ok(Self::new(ExtensionRegistry::default()))
     }
     pub fn new(extensions: ExtensionRegistry) -> Self {
         Self {
@@ -86,7 +86,7 @@ impl HostResourceBuilder {
         }
     }
 
-    /// Gracefully closes and terminates all live ACP sessions and the shared loopback MCP server.
+    /// Gracefully shuts down all registered extensions.
     pub async fn shutdown(&self) -> Result<(), Fault> {
         self.extensions.shutdown().await
     }

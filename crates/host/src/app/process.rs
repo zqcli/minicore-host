@@ -4,7 +4,6 @@ use crate::{
     signals::Signals,
     transport,
 };
-use minicore_host_core::runtime_resources::HostResourceBuilder;
 use minicore_host_core::{Host, HostProcessControl, HostProcessSnapshot};
 use minicore_host_protocol::{
     CallError, Fault, FaultKind, HostLifecycle, HostShutdownRequest, HostShutdownStrategy,
@@ -40,7 +39,7 @@ pub async fn run(options: Options, diagnostics: &mut Option<Diagnostics>) -> Res
                 .map_err(|message| Fault::new(FaultKind::HostConfigInvalid, message))?,
             );
             network = transport::prepare(&options, &config.remote).await?;
-            HostResourceBuilder::builtins()?.prepare(config).await
+            minicore_host::default_host_builder()?.prepare(config).await
         })
         .await
         .inspect_err(|fault| {

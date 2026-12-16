@@ -77,6 +77,8 @@ mod diagnostic_tools;
 mod directory_picker;
 #[path = "suite/discovery.rs"]
 mod discovery;
+#[path = "suite/extension_golden.rs"]
+mod extension_golden;
 #[path = "suite/history_partials.rs"]
 mod history_partials;
 #[path = "suite/interaction_answers.rs"]

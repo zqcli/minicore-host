@@ -1,0 +1,31 @@
+[package]
+name = "minicore-ext-acp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Reusable ACP external agent driver and loopback MCP bridge for MiniCore"
+
+[dependencies]
+minicore-host-core.workspace = true
+minicore-host-protocol.workspace = true
+minicore-host-runtime.workspace = true
+futures-util.workspace = true
+getrandom.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+subtle.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
+tokio-util = { workspace = true, features = ["rt"] }
+tracing = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+minicore-host-core = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+await_holding_lock = "deny"

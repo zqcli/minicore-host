@@ -62,7 +62,7 @@ async fn production_compaction_resolver_normalizes_tools_and_rejects_invalid_sel
         "write",
     ];
     let provider = Arc::new(SchemaOnly::default());
-    let mut extensions = crate::acp::builtins().unwrap();
+    let mut extensions = ExtensionRegistry::default();
     extensions.register_tool_provider(provider.clone()).unwrap();
     let resources = Arc::new(ProductionResources {
         workspaces: Arc::default(),
@@ -160,14 +160,11 @@ async fn production_compaction_resolver_normalizes_tools_and_rejects_invalid_sel
     assert_eq!(error.kind(), Some(FaultKind::SessionResourceMissing));
 
     let mut resources = Arc::into_inner(resources).unwrap();
-    let model = resources.models.get_mut(&config.model).unwrap();
-    *model = PreparedModel::External {
-        source: AgentSource::External("agy".parse().unwrap()),
-        descriptor: model.descriptor().clone(),
-        provider: "agy".into(),
-        provider_model: "fixture".into(),
-    };
-    config.source = AgentSource::External("agy".parse().unwrap());
+    config.source = AgentSource::External("unregistered".parse().unwrap());
+    let error = resources.validate(&config).unwrap_err();
+    assert_eq!(error.kind(), Some(FaultKind::SessionResourceMissing));
+    assert!(error.message().contains("not registered"));
+    config.source = AgentSource::Native;
     config.tools[0].name = "apply_patch".into();
     resources.validate(&config).unwrap();
 
@@ -259,7 +256,7 @@ async fn production_resolver_supports_multi_provider_concurrent_networks_and_run
         enabled: Default::default(),
         prompts: HostPrompts::default(),
         model_retries: 1,
-        extensions: crate::acp::builtins().unwrap(),
+        extensions: ExtensionRegistry::default(),
         team_tails: TeamTailRegistry::default(),
         session_prefixes: SessionPrefixCache::default(),
     });
@@ -314,4 +311,26 @@ async fn production_resolver_supports_multi_provider_concurrent_networks_and_run
         .set_network_overrides([("provider_a".into(), "broken_env".into())].into())
         .unwrap_err();
     assert_eq!(err.kind(), Some(FaultKind::HostConfigInvalid));
+}
+
+#[test]
+fn builtin_tool_schemas_are_flat_objects() {
+    let mut specs = crate::local_tools::local_tool_specs().to_vec();
+    specs.push(crate::tools::agent_tool_spec());
+    for spec in specs {
+        let schema = spec.input_schema();
+        assert_eq!(
+            schema.get("type").and_then(serde_json::Value::as_str),
+            Some("object"),
+            "tool `{}` schema must be an object",
+            spec.name()
+        );
+        for forbidden in ["oneOf", "anyOf", "allOf", "$defs"] {
+            assert!(
+                schema.get(forbidden).is_none(),
+                "tool `{}` schema must not have top-level `{forbidden}`",
+                spec.name()
+            );
+        }
+    }
 }

@@ -4,7 +4,6 @@
 //! resolves through Host -> Agent -> SessionController; Runtime is bound to
 //! one Turn and never owns public scheduling.
 
-pub mod acp;
 mod agent;
 mod backend;
 mod collaboration;

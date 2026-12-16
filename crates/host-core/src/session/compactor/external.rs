@@ -16,6 +16,14 @@ impl SessionController {
                 .await;
             return;
         };
+        let resolver = match resolver.snapshot_resolver() {
+            Ok(Some(snapshot)) => snapshot,
+            Ok(None) => resolver,
+            Err(fault) => {
+                self.fail_compaction(binding, fault).await;
+                return;
+            }
+        };
         if let Err(fault) = resolver.prepare_external_compaction(&request).await {
             self.fail_compaction(binding, fault).await;
             return;
