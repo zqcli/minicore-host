@@ -21,5 +21,5 @@ pub use types::{
 
 pub use batch::{
     ToolBatchContext, ToolBatchEvent, ToolBatchHost, ToolBatchReport, ToolBatchStop,
-    ToolCallReport, ToolGateFuture, run_tool_batch, run_tool_call,
+    ToolCallReport, ToolDecisionSource, ToolGateFuture, run_tool_batch, run_tool_call,
 };

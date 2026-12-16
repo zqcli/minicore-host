@@ -1,4 +1,4 @@
-//! In-process lifecycle extensions. Registries are immutable after Host construction.
+//! In-process lifecycle extensions. Registries are immutable after publication.
 //! Callbacks must yield cooperatively. Never log tool arguments or prompt content.
 mod gate;
 mod observe;
@@ -11,6 +11,7 @@ pub use prepare::*;
 use futures_util::FutureExt;
 use minicore_host_protocol::*;
 use std::{
+    collections::BTreeMap,
     panic::AssertUnwindSafe,
     path::PathBuf,
     pin::Pin,
@@ -131,7 +132,7 @@ pub struct HookRegistry {
     observers: Vec<Arc<dyn ObserveHook>>,
     budget: usize,
     capacity: usize,
-    dropped: Arc<AtomicU64>,
+    dropped: BTreeMap<(String, String), Arc<AtomicU64>>,
 }
 impl Default for HookRegistry {
     fn default() -> Self {
@@ -146,7 +147,7 @@ impl HookRegistry {
             observers: vec![],
             budget: MAX_PROMPT_BYTES,
             capacity: 128,
-            dropped: Arc::default(),
+            dropped: BTreeMap::new(),
         }
     }
     pub fn is_empty(&self) -> bool {
@@ -177,12 +178,16 @@ impl HookRegistry {
         register(&mut self.gates, hook, |h| h.meta(), |_, _| true)
     }
     pub fn register_observe(&mut self, hook: Arc<dyn ObserveHook>) -> Result<(), Fault> {
+        let meta = hook.meta();
+        let key = (meta.extension_id.into(), meta.hook_id.into());
         register(
             &mut self.observers,
             hook,
             |h| h.meta(),
             |a, b| a.points().iter().any(|p| b.points().contains(p)),
-        )
+        )?;
+        self.dropped.entry(key).or_default();
+        Ok(())
     }
     /// Merge callbacks atomically, keeping the receiver's budgets and drop counter.
     pub fn merge_from(&mut self, other: &Self) -> Result<(), Fault> {
@@ -222,7 +227,16 @@ impl HookRegistry {
         self
     }
     pub fn dropped_observations(&self) -> u64 {
-        self.dropped.load(Ordering::Relaxed)
+        self.dropped
+            .values()
+            .map(|n| n.load(Ordering::Relaxed))
+            .sum()
+    }
+    pub fn dropped_observations_by_hook(&self) -> BTreeMap<(String, String), u64> {
+        self.dropped
+            .iter()
+            .map(|(k, n)| (k.clone(), n.load(Ordering::Relaxed)))
+            .collect()
     }
 
     pub(crate) fn bind(

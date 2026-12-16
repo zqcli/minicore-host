@@ -176,8 +176,12 @@ impl SessionController {
         let mut active = s.runner.active.take().expect("checked Turn");
         active.info.state = TurnState::Finished;
         let result = TurnResult { info: active.info };
-        let interaction_records =
-            self.observe_finished(&mut s, &result.info, active.deadline_expired);
+        let interaction_records = self.observe_finished(
+            &mut s,
+            &result.info,
+            active.deadline_expired,
+            active._activation.observers.as_deref(),
+        );
         let record = diagnostics::turn_finished(
             &self.turn_identity(&result.info),
             &result.info,

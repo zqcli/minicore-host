@@ -2,6 +2,10 @@
 //!
 //! Credentials are read only by the explicit application preparation step.
 //! Saved values name their source; neither queries nor Debug expose key bytes.
+use crate::extensions::{
+    ExtensionInstance, ExtensionRuntimeSupervisor, GenerationAdmission, GenerationId,
+    GenerationLease,
+};
 use crate::{BoundResources, PreparedTurnBinding, ResourceFuture, ResourceResolver};
 use minicore_host_protocol::*;
 pub use minicore_host_protocol::{HostReloadResult, RestartField};
@@ -45,6 +49,7 @@ pub type HostConfigurationFuture<'a> = std::pin::Pin<
 /// responsible for resolving every configured model and tool before returning.
 /// This object cannot be decoded from business JSON or expose private handles.
 pub struct PreparedHostConfiguration {
+    pub(crate) instances: Vec<(Arc<dyn ExtensionInstance>, Option<String>)>,
     pub(crate) hooks: Arc<crate::HookRegistry>,
     pub(crate) config: HostConfig,
     pub(crate) resources: Arc<dyn ResourceResolver>,
@@ -86,6 +91,7 @@ impl PreparedHostConfiguration {
             ));
         }
         Ok(Self {
+            instances: vec![],
             hooks: Arc::default(),
             directories: Arc::new(
                 crate::workspace::WorkspaceDirectories::prepare(&config.workspace_roots)
@@ -98,7 +104,16 @@ impl PreparedHostConfiguration {
             preparer: None,
         })
     }
-    /// Bind in-process hooks for this Host's lifetime, across configuration reloads.
+    /// Register a physical instance owned by this publication's supervisor.
+    pub fn with_extension_instance(
+        mut self,
+        instance: Arc<dyn ExtensionInstance>,
+        settings_key: Option<String>,
+    ) -> Self {
+        self.instances.push((instance, settings_key));
+        self
+    }
+    /// Bind in-process hooks for this configuration generation.
     pub fn with_hooks(mut self, hooks: Arc<crate::HookRegistry>) -> Self {
         self.hooks = hooks;
         self
@@ -145,6 +160,7 @@ impl ToolEnvironmentExclusions {
 }
 
 pub(crate) struct ConfigurationOwner {
+    pub(crate) supervisor: Arc<ExtensionRuntimeSupervisor>,
     pub(crate) tool_environment: ToolEnvironmentExclusions,
     pub(crate) state: Mutex<ConfigurationState>,
     #[cfg(test)]
@@ -161,6 +177,9 @@ pub(crate) struct ConfigurationState {
     pub(crate) failed_candidate: Option<PreparedHostConfiguration>,
 }
 pub(crate) struct PublishedConfiguration {
+    pub(crate) generation: Option<Arc<GenerationAdmission>>,
+    pub(crate) hooks: Arc<crate::HookRegistry>,
+    pub(crate) observers: Option<Arc<crate::ObserveDispatcher>>,
     pub(crate) config: HostConfig,
     pub(crate) revision: ConfigRevision,
     pub(crate) tools: Vec<ToolSpec>,
@@ -172,14 +191,26 @@ impl ConfigurationOwner {
     pub(crate) fn new(
         candidate: PreparedHostConfiguration,
         revision: ConfigRevision,
-    ) -> (Arc<Self>, Option<String>) {
+    ) -> Result<(Arc<Self>, Option<String>), Fault> {
+        let supervisor = Arc::new(ExtensionRuntimeSupervisor::default());
+        let observers = candidate.hooks.dispatcher()?;
+        let generation = supervisor.reserve(
+            GenerationId(revision),
+            &candidate.instances,
+            Some(Arc::downgrade(&candidate.resources)),
+        )?;
+        supervisor.activate(&generation)?;
         let owner = Arc::new(Self {
+            supervisor,
             tool_environment: ToolEnvironmentExclusions::new(&candidate.config),
             #[cfg(test)]
             save_gate: Mutex::new(None),
             state: Mutex::new(ConfigurationState {
                 preparer: candidate.preparer,
                 snapshot: Arc::new(PublishedConfiguration {
+                    generation: Some(generation),
+                    hooks: candidate.hooks,
+                    observers,
                     config: candidate.config,
                     revision,
                     tools: candidate.tools,
@@ -192,7 +223,22 @@ impl ConfigurationOwner {
                 failed_candidate: None,
             }),
         });
-        (owner, candidate.access_key)
+        Ok((owner, candidate.access_key))
+    }
+    pub(crate) fn acquire_turn(
+        &self,
+    ) -> Result<(Arc<PublishedConfiguration>, GenerationLease), Fault> {
+        let state = self
+            .state
+            .lock()
+            .expect("Host configuration mutex poisoned");
+        let generation = state.snapshot.generation.as_ref().ok_or_else(|| {
+            Fault::new(
+                FaultKind::HostLifecycleUnavailable,
+                "Host resources retired",
+            )
+        })?;
+        Ok((state.snapshot.clone(), generation.acquire()?))
     }
     pub(crate) fn snapshot(&self) -> Arc<PublishedConfiguration> {
         Arc::clone(
@@ -211,6 +257,9 @@ impl ConfigurationOwner {
                 .expect("Host configuration mutex poisoned");
             let prior = &state.snapshot;
             let retired = Arc::new(PublishedConfiguration {
+                generation: None,
+                hooks: Arc::default(),
+                observers: None,
                 config: prior.config.clone(),
                 revision: prior.revision,
                 tools: prior.tools.clone(),
@@ -249,7 +298,11 @@ impl ConfigurationOwner {
     ) -> Result<BoundResources, Fault> {
         let resources = Self::resources(&snapshot)?;
         let result = match binding {
-            Some(binding) => resources.resolve_for_turn(config, binding).await,
+            Some(binding) => {
+                resources
+                    .resolve_for_turn(config, binding.into_resolver_binding())
+                    .await
+            }
             None => resources.resolve(config).await,
         }?;
         if self.snapshot().revision != snapshot.revision {
@@ -352,7 +405,7 @@ impl ResourceResolver for ConfigurationOwner {
         config: &'a SessionConfig,
         binding: PreparedTurnBinding,
     ) -> ResourceFuture<'a> {
-        let snapshot = self.snapshot();
+        let snapshot = binding.snapshot.clone().unwrap_or_else(|| self.snapshot());
         Box::pin(self.resolved(snapshot, config, Some(binding)))
     }
     fn resolve_for_external_agent<'a>(
@@ -360,11 +413,11 @@ impl ResourceResolver for ConfigurationOwner {
         config: &'a SessionConfig,
         binding: PreparedTurnBinding,
     ) -> crate::ExternalAgentResourceFuture<'a> {
-        let snapshot = self.snapshot();
+        let snapshot = binding.snapshot.clone().unwrap_or_else(|| self.snapshot());
         Box::pin(async move {
             let resources = Self::resources(&snapshot)?;
             let result = resources
-                .resolve_for_external_agent(config, binding)
+                .resolve_for_external_agent(config, binding.into_resolver_binding())
                 .await?;
             if self.snapshot().revision != snapshot.revision {
                 return Err(Fault::new(
@@ -390,10 +443,12 @@ impl ResourceResolver for ConfigurationOwner {
         config: &'a SessionConfig,
         binding: PreparedTurnBinding,
     ) -> crate::PromptRefreshFuture<'a> {
-        let snapshot = self.snapshot();
+        let snapshot = binding.snapshot.clone().unwrap_or_else(|| self.snapshot());
         Box::pin(async move {
             let resources = Self::resources(&snapshot)?;
-            resources.refresh_turn_prompt(config, binding).await
+            resources
+                .refresh_turn_prompt(config, binding.into_resolver_binding())
+                .await
         })
     }
     fn query_quota<'a>(
@@ -411,7 +466,11 @@ impl ResourceResolver for ConfigurationOwner {
         &self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Fault>> + Send + '_>> {
         let resources = Self::resources(&self.snapshot());
-        Box::pin(async move { resources?.shutdown().await })
+        Box::pin(async move {
+            self.supervisor.begin_graceful_shutdown();
+            let result = resources?.shutdown().await;
+            self.supervisor.shutdown().await.and(result)
+        })
     }
 }
 pub(crate) fn invalid(message: impl Into<String>) -> Fault {

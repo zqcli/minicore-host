@@ -1,5 +1,6 @@
 use super::*;
 use crate::ActivityEvent;
+pub use minicore_host_runtime::ToolDecisionSource;
 use tokio::sync::mpsc;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -19,6 +20,7 @@ pub enum ObserveEvent {
     },
     ToolcallDecided {
         source: ToolCallIdentity,
+        decision_source: ToolDecisionSource,
         decision: ToolcallGateDecision,
     },
     ToolFinished {
@@ -50,7 +52,8 @@ pub trait ObserveHook: Send + Sync + 'static {
 }
 
 struct Sink {
-    id: String,
+    id: (String, String),
+    dropped: Arc<AtomicU64>,
     points: &'static [HookPoint],
     scope: HookScope,
     tx: mpsc::Sender<ObserveHookContext>,
@@ -59,7 +62,6 @@ struct Sink {
 pub(crate) struct ObserveDispatcher {
     _stop: tokio_util::sync::DropGuard,
     sinks: Vec<Sink>,
-    dropped: Arc<AtomicU64>,
 }
 
 impl HookRegistry {
@@ -77,8 +79,11 @@ impl HookRegistry {
         let stop = CancellationToken::new();
         for hook in &self.observers {
             let (tx, mut rx) = mpsc::channel(self.capacity);
+            let meta = hook.meta();
+            let id = (meta.extension_id.into(), meta.hook_id.into());
             sinks.push(Sink {
-                id: hook.meta().hook_id.into(),
+                dropped: self.dropped[&id].clone(),
+                id,
                 points: hook.points(),
                 scope: hook.scope(),
                 tx,
@@ -101,7 +106,6 @@ impl HookRegistry {
         Ok(Some(Arc::new(ObserveDispatcher {
             _stop: stop.drop_guard(),
             sinks,
-            dropped: self.dropped.clone(),
         })))
     }
 }
@@ -145,8 +149,8 @@ impl ObserveDispatcher {
                     event: event.clone(),
                 })
             {
-                let dropped = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
-                tracing::warn!(hook = sink.id, dropped, %error, "observation dropped");
+                let dropped = sink.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+                tracing::warn!(extension = sink.id.0, hook = sink.id.1, dropped, %error, "observation dropped");
             }
         }
     }

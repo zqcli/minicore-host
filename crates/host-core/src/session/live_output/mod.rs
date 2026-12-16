@@ -205,7 +205,9 @@ impl SessionController {
         self.access.observation.publish(ObservationEvent::State(ev));
     }
     pub(in crate::session) fn pub_act(&self, ev: ActivityEvent) {
-        if let Some(dispatcher) = self.access.observers.upgrade() {
+        if matches!(&ev, ActivityEvent::SessionClosed { .. })
+            && let Some(dispatcher) = self.access.current_observers()
+        {
             dispatcher.activity(&ev);
         }
         self.access
@@ -301,7 +303,7 @@ impl SessionController {
         let mut s = self.lock();
         s.live_output.published = true;
         if let Some(reason) = creation
-            && let Some(dispatcher) = self.access.observers.upgrade()
+            && let Some(dispatcher) = self.access.current_observers()
         {
             dispatcher.publish(crate::ObserveEvent::SessionCreated {
                 source: self.identity(),

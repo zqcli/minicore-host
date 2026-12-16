@@ -316,6 +316,8 @@ pub trait ResourceResolver: Send + Sync + 'static {
     fn compaction_prompts(&self) -> crate::compaction::CompactionPrompts {
         crate::compaction::CompactionPrompts::default()
     }
+    /// Signal outstanding business operations without waiting for cleanup.
+    fn begin_force_shutdown(&self) {}
     /// Gracefully shuts down any subprocesses or background transport resources
     /// owned by this resolver during Host shutdown.
     fn shutdown(&self) -> Pin<Box<dyn Future<Output = Result<(), Fault>> + Send + '_>> {

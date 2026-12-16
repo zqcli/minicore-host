@@ -123,10 +123,18 @@ impl SessionController {
         config: &SessionConfig,
         binding: crate::PreparedTurnBinding,
     ) -> Result<PreparedTurnResources, Fault> {
+        // The owner checks the frozen revision again after async preparation,
+        // before the Session may consume any queued input.
         let res = self.resources_owned()?;
-        let prompts = res.compaction_prompts();
         let fut = async {
             if config.source.is_native() {
+                let prompts = match &binding.snapshot {
+                    Some(snapshot) => {
+                        crate::configuration::ConfigurationOwner::resources(snapshot)?
+                            .compaction_prompts()
+                    }
+                    None => res.compaction_prompts(),
+                };
                 res.resolve_for_turn(config, binding)
                     .await
                     .map(|b| PreparedTurnResources::Native(b, prompts))
@@ -300,7 +308,21 @@ impl SessionController {
                 },
             };
             let mut binding = crate::PreparedTurnBinding::new(&self, source, &self.access);
-            binding.hooks = self.access.hooks.bind(binding.source(), &prep.0);
+            if let Some(owner) = self.access.configuration.upgrade() {
+                let (snapshot, lease) = match owner.acquire_turn() {
+                    Ok(pair) => pair,
+                    Err(fault) => {
+                        if self.handle_resource_refusal(prep.1, fault) {
+                            continue;
+                        }
+                        return;
+                    }
+                };
+                binding.hooks = snapshot.hooks.bind(binding.source(), &prep.0);
+                binding.observers = snapshot.observers.clone();
+                binding.generation_lease = Some(lease);
+                binding.snapshot = Some(snapshot);
+            }
             let resources = match AssertUnwindSafe(self.prepare_resources(&prep.0, binding.clone()))
                 .catch_unwind()
                 .await
@@ -335,6 +357,11 @@ impl SessionController {
                 s.lifecycle.residency = Residency::Loaded;
                 let start_history = s.transcript.runtime_items.len();
                 let (activation, cleanup) = binding.activate();
+                let cancellation = activation
+                    .generation_lease
+                    .as_ref()
+                    .map(|lease| lease.cancellation())
+                    .unwrap_or_default();
                 s.runner.active = Some(ActiveTurn {
                     binding_epoch: s.binding_epoch,
                     started_at: Instant::now(),
@@ -343,7 +370,7 @@ impl SessionController {
                     context_binding,
                     usage_source: resources.usage_source(),
                     loop_id,
-                    cancellation: CancellationToken::new(),
+                    cancellation,
                     bound_inputs: batch.iter().map(|i| i.message.message_id.clone()).collect(),
                     start_history,
                     save_cursor: start_history,

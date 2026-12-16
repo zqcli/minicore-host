@@ -34,7 +34,6 @@ pub use workspace::WorkspaceSnapshot;
 /// In-process entry point. Persistent initialization and memory construction
 /// share the same direct owners, input queues and Runtime execution path.
 pub struct Host {
-    observers: Mutex<Option<Arc<crate::hooks::ObserveDispatcher>>>,
     self_weak: Weak<Self>,
     pub(crate) configuration_directory: std::sync::OnceLock<std::path::PathBuf>,
     id: HostId,
@@ -115,19 +114,16 @@ impl Host {
     ) -> Result<Arc<Self>, Fault> {
         let incarnation = HostIncarnation::new()
             .map_err(|error| Fault::new(FaultKind::HostInternalUnexpected, error.to_string()))?;
-        let observers = candidate.hooks.dispatcher()?;
-        let access = ConnectionRegistry::with_hooks(
+        let (configuration, key) = ConfigurationOwner::new(candidate, revision)?;
+        let access = ConnectionRegistry::with_configuration(
             id.clone(),
             incarnation.clone(),
-            candidate.hooks.clone(),
-            observers.as_ref(),
+            Arc::downgrade(&configuration),
         );
-        let (configuration, key) = ConfigurationOwner::new(candidate, revision);
         access.publish_network(key, || Ok(()))?;
         let resources: Arc<dyn ResourceResolver> = configuration.clone();
         let has_store = store.is_some();
         let owner = Arc::new_cyclic(|weak| Self {
-            observers: Mutex::new(observers),
             self_weak: weak.clone(),
             configuration_directory: std::sync::OnceLock::new(),
             id,

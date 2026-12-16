@@ -62,6 +62,15 @@ pub enum ToolBatchEvent {
 pub type ToolGateFuture<'a> =
     std::pin::Pin<Box<dyn Future<Output = Result<ToolDecision, ToolPolicyError>> + Send + 'a>>;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ToolDecisionSource {
+    HostPolicy,
+    Gate,
+    User,
+    InvalidCall,
+    ExecutionError,
+}
+
 pub trait ToolBatchHost: Send + Sync + 'static {
     /// Optional asynchronous restriction after synchronous policy validation.
     fn tool_gate<'a>(
@@ -76,7 +85,13 @@ pub trait ToolBatchHost: Send + Sync + 'static {
         None
     }
     /// Emits the final executable policy/gate/approval decision once per call.
-    fn on_tool_decided(&self, _call_id: &ToolCallId, _decision: &ToolDecision) {}
+    fn on_tool_decided(
+        &self,
+        _call_id: &ToolCallId,
+        _decision: &ToolDecision,
+        _source: ToolDecisionSource,
+    ) {
+    }
     fn observe(&self, event: ToolBatchEvent);
     /// Registers the exact waiting point before returning, with the owner validating and accepting its answer once.
     fn request_interaction(
@@ -93,12 +108,31 @@ struct Batch<'a> {
     host: &'a dyn ToolBatchHost,
 }
 impl Batch<'_> {
+    fn report_error(&self, call: &ToolCall, stop: &ToolBatchStop) {
+        if let ToolBatchStop::Policy(diag)
+        | ToolBatchStop::Internal(diag)
+        | ToolBatchStop::Interaction(diag) = stop
+        {
+            self.on_tool_decided(
+                call.tool_call_id(),
+                &ToolDecision::Deny {
+                    reason: Text::new(diag.message().as_str()),
+                },
+                ToolDecisionSource::ExecutionError,
+            );
+        }
+    }
     fn observe(&self, event: ToolBatchEvent) {
         let _ = catch_unwind(AssertUnwindSafe(|| self.host.observe(event)));
     }
-    fn on_tool_decided(&self, call_id: &ToolCallId, decision: &ToolDecision) {
+    fn on_tool_decided(
+        &self,
+        call_id: &ToolCallId,
+        decision: &ToolDecision,
+        source: ToolDecisionSource,
+    ) {
         let _ = catch_unwind(AssertUnwindSafe(|| {
-            self.host.on_tool_decided(call_id, decision)
+            self.host.on_tool_decided(call_id, decision, source)
         }));
     }
 }
@@ -175,6 +209,7 @@ pub async fn run_tool_call(
         execute(&ctx, call, enabled, policy).await
     } else {
         Err(policy_failure("tool is not enabled for this request"))
+            .inspect_err(|stop| ctx.report_error(call, stop))
     };
     let (result, stop) = match step {
         Ok(result) => (result, None),
@@ -246,18 +281,27 @@ async fn execute(
         arguments: call.arguments().clone(),
     };
 
-    let decision = match decide_policy(ctx, policy, &invocation, &enabled.spec).await {
-        Ok(ToolDecision::Allow) => {
-            ctx.on_tool_decided(call.tool_call_id(), &ToolDecision::Allow);
-            None
-        }
-        Ok(ToolDecision::InvalidInvocation { reason }) => {
-            ctx.on_tool_decided(
-                call.tool_call_id(),
-                &ToolDecision::InvalidInvocation {
-                    reason: reason.clone(),
-                },
-            );
+    let (decision, source) = async {
+        let (decision, source) = decide_policy(ctx, policy, &invocation, &enabled.spec).await?;
+        let ToolDecision::RequireApproval { request } = decision else {
+            return Ok((decision, source));
+        };
+        let InteractionAnswer::Approval(answer) =
+            wait_interaction(ctx, call, InteractionKind::Approval(request)).await?;
+        let decision = match answer {
+            ApprovalDecision::AllowOnce => ToolDecision::Allow,
+            ApprovalDecision::Deny => ToolDecision::Deny {
+                reason: Text::new("tool execution denied by user"),
+            },
+        };
+        Ok((decision, ToolDecisionSource::User))
+    }
+    .await
+    .inspect_err(|stop| ctx.report_error(call, stop))?;
+    ctx.on_tool_decided(call.tool_call_id(), &decision, source);
+    match decision {
+        ToolDecision::Allow => (),
+        ToolDecision::InvalidInvocation { reason } => {
             return Ok(output_result(
                 ctx.context.loop_id,
                 request_index,
@@ -267,55 +311,21 @@ async fn execute(
                     .expect("validated invocation reason has valid text"),
             ));
         }
-        Ok(ToolDecision::Deny { reason }) => {
-            ctx.on_tool_decided(
-                call.tool_call_id(),
-                &ToolDecision::Deny {
-                    reason: reason.clone(),
-                },
-            );
-            return Ok(denied_result(
+        ToolDecision::Deny { reason } => {
+            let message = if source == ToolDecisionSource::User {
+                "tool denied"
+            } else {
+                reason.as_str()
+            };
+            return Ok(output_result(
                 ctx.context.loop_id,
                 request_index,
                 call,
-                Some(reason),
+                ToolResultOutcome::Denied,
+                ToolOutput::new(message).expect("validated denial reason has valid text"),
             ));
         }
-        Ok(ToolDecision::RequireApproval { request }) => Some(request),
-        Err(stop) => {
-            if let ToolBatchStop::Policy(ref diag) = stop {
-                ctx.on_tool_decided(
-                    call.tool_call_id(),
-                    &ToolDecision::Deny {
-                        reason: Text::new(diag.message().as_str()),
-                    },
-                );
-            }
-            return Err(stop);
-        }
-    };
-
-    if let Some(request) = decision {
-        let answer = wait_interaction(ctx, call, InteractionKind::Approval(request)).await?;
-        match answer {
-            InteractionAnswer::Approval(ApprovalDecision::AllowOnce) => {
-                ctx.on_tool_decided(call.tool_call_id(), &ToolDecision::Allow);
-            }
-            InteractionAnswer::Approval(ApprovalDecision::Deny) => {
-                ctx.on_tool_decided(
-                    call.tool_call_id(),
-                    &ToolDecision::Deny {
-                        reason: Text::new("tool execution denied by user"),
-                    },
-                );
-                return Ok(denied_result(
-                    ctx.context.loop_id,
-                    request_index,
-                    call,
-                    None,
-                ));
-            }
-        }
+        ToolDecision::RequireApproval { .. } => unreachable!("approval settled above"),
     }
 
     match run_tool_port(
@@ -357,7 +367,7 @@ async fn decide_policy(
     policy: Option<&dyn ToolPolicy>,
     invocation: &ToolInvocation,
     spec: &ToolSpec,
-) -> Result<ToolDecision, ToolBatchStop> {
+) -> Result<(ToolDecision, ToolDecisionSource), ToolBatchStop> {
     use ToolDecision::*;
     let cancellation = &ctx.context.cancellation;
     if cancellation.is_cancelled() {
@@ -375,11 +385,14 @@ async fn decide_policy(
             None => Allow,
         };
         base.validate().map_err(policy_error)?;
-        if matches!(base, Deny { .. } | InvalidInvocation { .. }) {
-            return Ok(base);
+        if matches!(base, InvalidInvocation { .. }) {
+            return Ok((base, ToolDecisionSource::InvalidCall));
+        }
+        if matches!(base, Deny { .. }) {
+            return Ok((base, ToolDecisionSource::HostPolicy));
         }
         let Some(gate) = ctx.host.tool_gate(invocation, cancellation) else {
-            return Ok(base);
+            return Ok((base, ToolDecisionSource::HostPolicy));
         };
         let restriction = tokio::select! {
             biased;
@@ -388,7 +401,10 @@ async fn decide_policy(
             result = gate => result.map_err(policy_error)?,
         };
         restriction.validate().map_err(policy_error)?;
-        Ok(match (base, restriction) {
+        if matches!(restriction, InvalidInvocation { .. }) {
+            return Ok((restriction, ToolDecisionSource::InvalidCall));
+        }
+        let decision = match (base, restriction) {
             (base, Allow) => base,
             (RequireApproval { request: a }, RequireApproval { request: b }) => {
                 let risk = if matches!(a.risk, super::ApprovalRisk::High)
@@ -406,7 +422,8 @@ async fn decide_policy(
                 }
             }
             (_, other) => other,
-        })
+        };
+        Ok((decision, ToolDecisionSource::Gate))
     };
     AssertUnwindSafe(evaluate)
         .catch_unwind()
@@ -561,23 +578,6 @@ fn output_result(
         tool_name: call.name().clone(),
         outcome,
         output,
-    }
-}
-
-fn denied_result(
-    id: LoopId,
-    request_index: u32,
-    call: &ToolCall,
-    reason: Option<Text>,
-) -> ToolResultHistory {
-    ToolResultHistory {
-        loop_id: id,
-        request_index,
-        call_id: call.tool_call_id().clone(),
-        tool_name: call.name().clone(),
-        outcome: ToolResultOutcome::Denied,
-        output: ToolOutput::new(reason.as_ref().map_or("tool denied", Text::as_str))
-            .expect("validated denial reason has valid text"),
     }
 }
 

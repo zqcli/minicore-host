@@ -21,6 +21,8 @@ pub trait ExtensionInstance: Send + Sync + 'static {
     fn extension_id(&self) -> &ExtensionId;
     fn kind(&self) -> ExtensionKind;
     fn health(&self) -> ExtensionHealth;
+    /// Signal cancellation without blocking; shutdown confirms cleanup separately.
+    fn begin_force_shutdown(&self) {}
     fn shutdown(&self) -> BoxFuture<'_, Result<(), Fault>>;
 }
 

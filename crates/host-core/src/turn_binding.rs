@@ -27,6 +27,9 @@ pub struct TurnSource {
 /// Candidate binding supplied to the resource assembler before Session claims input.
 #[derive(Clone)]
 pub struct PreparedTurnBinding {
+    pub(crate) snapshot: Option<Arc<crate::configuration::PublishedConfiguration>>,
+    pub(crate) generation_lease: Option<crate::extensions::GenerationLease>,
+    pub(crate) observers: Option<Arc<crate::ObserveDispatcher>>,
     pub(crate) hooks: Option<Arc<crate::hooks::TurnHooks>>,
     capability: TurnCapability,
     cleanup: Arc<Mutex<Option<ToolCleanupHandles>>>,
@@ -35,6 +38,19 @@ pub struct PreparedTurnBinding {
 type ToolCleanupHandles = Vec<Arc<dyn crate::TurnToolCleanup>>;
 
 impl PreparedTurnBinding {
+    /// A resolver may retain the binding after the Turn (including for a
+    /// rejected candidate). Only the runner and activation own the generation;
+    /// handing its snapshot back to the resolver would also create a cycle.
+    pub(crate) fn into_resolver_binding(self) -> Self {
+        Self {
+            snapshot: None,
+            generation_lease: None,
+            observers: None,
+            hooks: None,
+            ..self
+        }
+    }
+
     pub(crate) fn new(
         owner: &Arc<SessionController>,
         source: TurnSource,
@@ -46,6 +62,9 @@ impl PreparedTurnBinding {
             active: AtomicBool::new(false),
         });
         Self {
+            snapshot: None,
+            generation_lease: None,
+            observers: None,
             hooks: None,
             cleanup: Arc::new(Mutex::new(Some(Vec::new()))),
             delegated: owner.is_delegated_owned(),
@@ -102,6 +121,8 @@ impl PreparedTurnBinding {
             .store(true, Ordering::SeqCst);
         (
             ActivationLease {
+                generation_lease: self.generation_lease.clone(),
+                observers: self.observers.clone(),
                 authority: Arc::clone(&self.capability.authority),
                 hooks: self.hooks.clone(),
                 approvals: Arc::default(),
@@ -112,6 +133,8 @@ impl PreparedTurnBinding {
 }
 
 pub(crate) struct ActivationLease {
+    pub(crate) generation_lease: Option<crate::extensions::GenerationLease>,
+    pub(crate) observers: Option<Arc<crate::ObserveDispatcher>>,
     authority: Arc<TurnAuthority>,
     pub(crate) hooks: Option<Arc<crate::hooks::TurnHooks>>,
     pub(crate) approvals: Arc<tokio::sync::Mutex<()>>,

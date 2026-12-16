@@ -171,6 +171,9 @@ impl ExtensionRegistry {
             Ok(result)
         })
     }
+    pub(crate) fn begin_force_shutdown(&self) {
+        self.cancel.cancel();
+    }
     pub(crate) async fn shutdown(&self) -> Result<(), Fault> {
         self.cancel.cancel();
         let mut result = Ok(());

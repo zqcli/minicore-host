@@ -2,9 +2,11 @@
 mod driver;
 mod package;
 mod registry;
+mod supervisor;
 pub use driver::*;
 pub use package::*;
 pub use registry::*;
+pub use supervisor::*;
 mod shutdown_tracker;
 
 pub use crate::resources::ExternalAgentCapabilities;

@@ -315,6 +315,10 @@ impl ResourceResolver for ProductionResources {
         self.extensions.query_quota(request, targets)
     }
 
+    fn begin_force_shutdown(&self) {
+        self.extensions.begin_force_shutdown();
+    }
+
     fn shutdown(
         &self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Fault>> + Send + '_>> {

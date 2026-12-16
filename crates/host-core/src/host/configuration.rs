@@ -350,6 +350,19 @@ impl Host {
         op: Option<&OperationId>,
     ) -> Result<(), Fault> {
         drop(cand.preparer.take());
+        let supervisor = &self.configuration.supervisor;
+        let id = crate::extensions::GenerationId(rev);
+        let (observers, generation) = cand
+            .hooks
+            .dispatcher()
+            .and_then(|observers| {
+                supervisor
+                    .reserve(id, &cand.instances, Some(Arc::downgrade(&cand.resources)))
+                    .map(|generation| (observers, generation))
+            })
+            .inspect_err(|fault| {
+                self.finish_cfg_failure(op, fault.clone(), None, false);
+            })?;
         #[cfg(test)]
         {
             let gate = self.configuration.save_gate.lock().unwrap().clone();
@@ -374,6 +387,7 @@ impl Host {
             })
             .await;
             if let Err(f) = saved {
+                supervisor.retire(generation.id());
                 self.finish_cfg_failure(op, f.clone(), Some(cand), true);
                 return Err(f);
             }
@@ -390,7 +404,11 @@ impl Host {
             let _ = cand
                 .resources
                 .set_network_overrides(st.provider_network_overrides.clone());
+            supervisor.activate(&generation)?;
             let snap = Arc::new(PublishedConfiguration {
+                generation: Some(generation),
+                hooks: cand.hooks,
+                observers,
                 config: cand.config,
                 revision: rev,
                 tools: cand.tools,
@@ -404,11 +422,13 @@ impl Host {
         });
         match published {
             Ok(old) => {
+                supervisor.retire(crate::extensions::GenerationId(old.revision));
                 drop(old);
                 self.changed.notify_waiters();
                 Ok(())
             }
             Err(f) => {
+                supervisor.retire(id);
                 self.finish_cfg_failure(op, f.clone(), None, true);
                 Err(f)
             }

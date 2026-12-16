@@ -51,6 +51,7 @@ impl SessionController {
                         tool_id(source.clone(), result.call_id.clone()),
                         rec,
                         rev,
+                        active._activation.observers.as_deref(),
                     ));
                 }
                 _ => {}
@@ -124,6 +125,7 @@ impl SessionController {
         source: ToolCallIdentity,
         rec: &mut ToolRecord,
         rev: u64,
+        observers: Option<&crate::ObserveDispatcher>,
     ) -> Option<Record> {
         if rec.data.state.state == ToolCallState::Finished
             || rec
@@ -146,7 +148,7 @@ impl SessionController {
             source: source.clone(),
             data: rec.data.state.clone(),
         });
-        self.pub_act(ActivityEvent::ToolFinished {
+        let event = ActivityEvent::ToolFinished {
             source,
             data: ToolFinishedData {
                 history_position,
@@ -154,7 +156,11 @@ impl SessionController {
                 result,
                 output_positions: positions(&rec.output),
             },
-        });
+        };
+        if let Some(dispatcher) = observers {
+            dispatcher.activity(&event);
+        }
+        self.pub_act(event);
         Some(diag)
     }
 
@@ -163,13 +169,9 @@ impl SessionController {
         state: &mut SessionState,
         turn_id: &TurnId,
     ) -> Vec<Record> {
-        let info = &state
-            .runner
-            .active
-            .as_ref()
-            .expect("owned active Turn")
-            .info;
-        let source = self.turn_identity(info);
+        let active = state.runner.active.as_ref().expect("owned active Turn");
+        let observers = active._activation.observers.clone();
+        let source = self.turn_identity(&active.info);
         let rev = state.next_runner_rev();
         state
             .live_output
@@ -179,7 +181,12 @@ impl SessionController {
                 t.tools
                     .iter_mut()
                     .filter_map(|(id, r)| {
-                        self.publish_tool_finished(tool_id(source.clone(), id.clone()), r, rev)
+                        self.publish_tool_finished(
+                            tool_id(source.clone(), id.clone()),
+                            r,
+                            rev,
+                            observers.as_deref(),
+                        )
                     })
                     .collect()
             })
@@ -467,6 +474,7 @@ impl SessionController {
         state: &mut SessionState,
         info: &TurnInfo,
         deadline_expired: bool,
+        observers: Option<&crate::ObserveDispatcher>,
     ) -> Vec<Record> {
         let mut records = Vec::new();
         let rev = state.next_runner_rev();
@@ -520,7 +528,11 @@ impl SessionController {
             source: source.clone(),
             data: data.clone(),
         });
-        self.pub_act(ActivityEvent::TurnFinished { source, data });
+        let event = ActivityEvent::TurnFinished { source, data };
+        if let Some(dispatcher) = observers {
+            dispatcher.activity(&event);
+        }
+        self.pub_act(event);
         records
     }
 }

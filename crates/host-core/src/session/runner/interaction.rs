@@ -31,9 +31,6 @@ impl minicore_host_runtime::tools::ToolBatchHost for SessionToolHost {
     ) -> Option<minicore_host_runtime::tools::ToolGateFuture<'a>> {
         use crate::ToolcallGateDecision::*;
         use minicore_host_runtime::tools::{ApprovalRequest, ToolDecision};
-        if self.session.access.hooks.is_empty() {
-            return None;
-        }
         let state = self.session.lock();
         let Some(active) = state
             .runner
@@ -45,12 +42,11 @@ impl minicore_host_runtime::tools::ToolBatchHost for SessionToolHost {
                 Err(minicore_host_runtime::tools::ToolPolicyError::Cancelled)
             }));
         };
-        let hooks = active
-            ._activation
-            .hooks
-            .as_ref()
-            .filter(|h| h.has_gates())?
-            .clone();
+        let hooks = active._activation.hooks.clone()?;
+        drop(state);
+        if !hooks.has_gates() {
+            return None;
+        }
         Some(Box::pin(async move {
             match hooks.gate(call, cancel).await {
                 Allow => Ok(ToolDecision::Allow),
@@ -68,10 +64,8 @@ impl minicore_host_runtime::tools::ToolBatchHost for SessionToolHost {
         &self,
         call_id: &minicore_host_runtime::ToolCallId,
         decision: &minicore_host_runtime::tools::ToolDecision,
+        decision_source: crate::ToolDecisionSource,
     ) {
-        let Some(dispatcher) = self.session.access.observers.upgrade() else {
-            return;
-        };
         let turn = {
             let state = self.session.lock();
             state
@@ -79,9 +73,16 @@ impl minicore_host_runtime::tools::ToolBatchHost for SessionToolHost {
                 .active
                 .as_ref()
                 .filter(|a| a.info.id == self.turn_id)
-                .map(|a| self.session.turn_identity(&a.info))
+                .and_then(|a| {
+                    Some((
+                        a._activation.observers.clone()?,
+                        self.session.turn_identity(&a.info),
+                    ))
+                })
         };
-        let Some(turn) = turn else { return };
+        let Some((dispatcher, turn)) = turn else {
+            return;
+        };
         let gate_decision = match decision {
             minicore_host_runtime::tools::ToolDecision::Allow => crate::ToolcallGateDecision::Allow,
             minicore_host_runtime::tools::ToolDecision::Deny { reason }
@@ -103,6 +104,7 @@ impl minicore_host_runtime::tools::ToolBatchHost for SessionToolHost {
                 tool_call_id: call_id.clone(),
             },
             decision: gate_decision,
+            decision_source,
         });
     }
 

@@ -88,7 +88,11 @@ impl ToolcallGateDecision {
 
 impl TurnHooks {
     pub(crate) fn has_gates(&self) -> bool {
-        !self.registry.gates.is_empty()
+        let session = &self.source.session;
+        self.registry
+            .gates
+            .iter()
+            .any(|hook| hook.scope().matches(&session.agent_id, &session.session_id))
     }
     pub(crate) async fn gate(
         &self,

@@ -127,6 +127,34 @@ impl ObserveHook for Observer {
     }
 }
 
+struct Decisions(mpsc::UnboundedSender<ToolDecisionSource>);
+impl ObserveHook for Decisions {
+    fn meta(&self) -> HookMeta<'_> {
+        meta("decisions")
+    }
+    fn points(&self) -> &'static [HookPoint] {
+        &[HookPoint::ToolcallDecided]
+    }
+    fn on_event<'a>(&'a self, ctx: &'a ObserveHookContext) -> HookFuture<'a, ()> {
+        Box::pin(async move {
+            let ObserveEvent::ToolcallDecided {
+                decision_source, ..
+            } = ctx.event.as_ref()
+            else {
+                panic!("unexpected observation")
+            };
+            self.0.send(*decision_source).unwrap();
+        })
+    }
+}
+
+async fn decision(rx: &mut mpsc::UnboundedReceiver<ToolDecisionSource>) -> ToolDecisionSource {
+    tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
 async fn fixture(server: &Server, hooks: Arc<HookRegistry>) -> (Arc<Host>, ConnectionHandle) {
     let mut cfg = config(&server.endpoint);
     cfg.tools = selection(&["write"]);
@@ -222,7 +250,10 @@ async fn required_prompt_timeout_fails_before_model() {
 
 #[tokio::test]
 async fn auto_cannot_override_merged_approval_and_observers_receive_the_same_lifecycle() {
-    let mut hooks = HookRegistry::new();
+    let (tx, mut decisions) = mpsc::unbounded_channel();
+    let mut hooks = HookRegistry::new()
+        .with_observe(Arc::new(Decisions(tx)))
+        .unwrap();
     let mut receivers = vec![];
     for name in ["events1", "events2"] {
         let (tx, rx) = mpsc::unbounded_channel();
@@ -263,6 +294,7 @@ async fn auto_cannot_override_merged_approval_and_observers_receive_the_same_lif
         ToolResultOutcome::Success
     );
     assert!(dir.path().join("effect.txt").exists());
+    assert_eq!(decision(&mut decisions).await, ToolDecisionSource::User);
     host.session_close(
         &caller,
         SessionCloseRequest {
@@ -342,12 +374,84 @@ async fn deny_panic_and_timeout_are_fail_closed_and_session_scoped() {
 }
 
 #[tokio::test]
+async fn reload_freezes_turn_hooks_and_reports_the_deciding_generation() {
+    for observe_first in [false, true] {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let mut server = Server::start(vec![
+            (write_call(), Some(gate.clone())),
+            (answer("done"), None),
+            (write_call(), None),
+            (answer("done"), None),
+        ])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, mut first) = mpsc::unbounded_channel();
+        let mut hooks = HookRegistry::new();
+        if observe_first {
+            hooks.register_observe(Arc::new(Decisions(tx))).unwrap();
+        }
+        let (host, conn) = fixture(&server, Arc::new(hooks)).await;
+        let caller = conn.caller();
+        let target = create(&host, &caller, selection(&["write"]), workspace(dir.path())).await;
+        send(&host, &caller, &target, "first");
+        server.request().await;
+        let (tx, mut second) = mpsc::unbounded_channel();
+        let hooks = HookRegistry::new()
+            .with_before_toolcall(Arc::new(Gate("deny", None)))
+            .unwrap()
+            .with_observe(Arc::new(Decisions(tx)))
+            .unwrap();
+        let mut cfg = config(&server.endpoint);
+        cfg.tools = selection(&["write"]);
+        let candidate = prepare(&HostResourceBuilder::builtins().unwrap(), cfg)
+            .await
+            .with_hooks(Arc::new(hooks));
+        assert!(matches!(
+            host.reload_configuration(&caller, 0, candidate)
+                .await
+                .unwrap(),
+            HostReloadResult::Applied {
+                config_revision: 1,
+                ..
+            }
+        ));
+        gate.add_permits(1);
+        assert_eq!(
+            outcome(&host, &caller, &target).await,
+            ToolResultOutcome::Success
+        );
+        if observe_first {
+            assert_eq!(decision(&mut first).await, ToolDecisionSource::HostPolicy);
+        }
+        send(&host, &caller, &target, "second");
+        settled(&host, &caller, &target, 2).await;
+        assert_eq!(decision(&mut second).await, ToolDecisionSource::Gate);
+        let results = all_history(&host, &caller, &target)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|r| match r.item {
+                HistoryItemData::ToolResult { result, .. } => Some(result.outcome),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            results,
+            [ToolResultOutcome::Success, ToolResultOutcome::Denied]
+        );
+    }
+}
+
+#[tokio::test]
 async fn saturated_observer_never_backpressures_turn() {
     let (tx, mut rx) = mpsc::unbounded_channel();
+    let (fast, mut decisions) = mpsc::unbounded_channel();
     let release = Arc::new(Notify::new());
     let hooks = Arc::new(
         HookRegistry::new()
             .with_observe_queue_capacity(1)
+            .with_observe(Arc::new(Decisions(fast)))
+            .unwrap()
             .with_observe(Arc::new(Observer(tx, Some(release.clone()), "events")))
             .unwrap(),
     );
@@ -368,6 +472,17 @@ async fn saturated_observer_never_backpressures_turn() {
         ToolResultOutcome::Success
     );
     assert_eq!(hooks.dropped_observations(), 2);
+    assert_eq!(
+        decision(&mut decisions).await,
+        ToolDecisionSource::HostPolicy
+    );
+    assert_eq!(
+        hooks.dropped_observations_by_hook(),
+        std::collections::BTreeMap::from([
+            (("test".into(), "events".into()), 2),
+            (("test".into(), "decisions".into()), 0),
+        ])
+    );
     release.notify_one();
     assert_eq!(rx.recv().await, Some(HookPoint::ToolcallDecided));
     release.notify_one();

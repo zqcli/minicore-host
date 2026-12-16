@@ -118,6 +118,9 @@ impl Host {
         };
         crate::diagnostics::emit(diag);
         if children.0 != HostLifecycle::Stopped {
+            if receipt.result.strategy == HostShutdownStrategy::Force {
+                self.configuration.supervisor.begin_force_shutdown();
+            }
             let stopping = matches!(children.0, HostLifecycle::Stopping | HostLifecycle::Stopped);
             for c in children.1 {
                 c.begin_host_shutdown_owned(stopping, Some(&receipt.operation_id));
@@ -132,7 +135,7 @@ impl Host {
             let notified = self.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let (lifecycle, children, creating, c_fault) = {
+            let (lifecycle, force, children, creating, c_fault) = {
                 let s = self.lock_state();
                 let cf = s.creations.values().find_map(|r| {
                     creation_save_fault(&r.result.steps.agent)
@@ -140,12 +143,16 @@ impl Host {
                 });
                 (
                     s.lifecycle,
+                    s.shutdown_strategy == Some(HostShutdownStrategy::Force),
                     s.agents.values().cloned().collect::<Vec<_>>(),
                     s.creating + s.deleting + s.directory_writes,
                     cf,
                 )
             };
             let stopping = lifecycle == HostLifecycle::Stopping;
+            if force {
+                self.configuration.supervisor.begin_force_shutdown();
+            }
             let (cfg_saving, cfg_fault) = self.configuration.status();
             let idle = creating == 0 && !cfg_saving;
             let (mut drained, mut quiescent, mut fault) = (idle, idle, c_fault.or(cfg_fault));
@@ -222,10 +229,6 @@ impl Host {
         }
         self.remove_retired_agents_owned();
         self.finish_usage_on_shutdown().await;
-        self.observers
-            .lock()
-            .expect("observers mutex poisoned")
-            .take();
         let resources = self
             .resources
             .lock()

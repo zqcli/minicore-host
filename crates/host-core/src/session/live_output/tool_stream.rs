@@ -83,12 +83,18 @@ impl ToolOutputLease {
             return Err(inactive_output());
         }
         self.live.store(false, Ordering::SeqCst);
+        let observers = s
+            .runner
+            .active
+            .as_ref()
+            .and_then(|a| a._activation.observers.clone());
         let rev = s.next_runner_rev();
         let rec = s
             .live_output
             .tool_mut(&self.source().turn.turn_id, &self.source().tool_call_id)
             .unwrap();
-        let diagnostic = session.publish_tool_finished(self.source().clone(), rec, rev);
+        let diagnostic =
+            session.publish_tool_finished(self.source().clone(), rec, rev, observers.as_deref());
         let transitioned = diagnostic.is_some();
         drop(s);
         if transitioned {

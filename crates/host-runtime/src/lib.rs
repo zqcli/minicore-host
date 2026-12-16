@@ -23,4 +23,5 @@ pub use ids::{IdError, InteractionId, LoopId, ToolCallId, ToolCallIdError};
 pub use interaction::{InteractionAnswer, InteractionKind, PendingInteraction};
 pub use model::ModelRetryProgress;
 pub use time::DeadlineSource;
+pub use tools::ToolDecisionSource;
 pub use value::Text;
