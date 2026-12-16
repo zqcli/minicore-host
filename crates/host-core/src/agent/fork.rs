@@ -23,7 +23,9 @@ impl AgentOwner {
             .access
             .accept_business(caller, || self.session(source))?;
         let (info, prompt_inheritance) = session.fork_info(caller)?;
-        self.resources_owned()?.ensure_driver(&info.config.source)?;
+        self.resources_owned()?
+            .current()?
+            .ensure_driver(&info.config.source)?;
         let records = session.export_for_fork(caller, req.turn_id.clone()).await?;
         let (op, placement, turn_id, len) = (
             req.operation_id.clone(),

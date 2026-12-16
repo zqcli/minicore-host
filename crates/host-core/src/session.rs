@@ -1,7 +1,7 @@
 use crate::backend::HistoryBackend;
+use crate::configuration::OwnerResources;
 use crate::control::{CallerContext, ConnectionRegistry};
 use crate::diagnostics::{self as diagnostic, Record};
-use crate::resources::ResourceResolver;
 use crate::storage::{HistoryEntry, HistoryRecord, PromptInheritance, SessionRecord, SessionStore};
 use crate::types::*;
 use futures_util::FutureExt;
@@ -46,7 +46,7 @@ use runner::runtime_model_fault;
 use tokio_util::sync::CancellationToken;
 
 #[cfg(test)]
-use crate::resources::BoundResources;
+use crate::resources::{BoundResources, ResourceResolver};
 #[cfg(test)]
 use crate::{LoadFuture, MemoryHistory, ResourceFuture, SaveFuture};
 #[cfg(test)]
@@ -177,7 +177,7 @@ pub(crate) struct SessionController {
     host_id: HostId,
     incarnation: HostIncarnation,
     access: Arc<ConnectionRegistry>,
-    resources: Mutex<Option<Arc<dyn ResourceResolver>>>,
+    resources: Mutex<Option<OwnerResources>>,
     agent_prompts: Mutex<Option<SharedAgentPrompts>>,
     backend: Arc<dyn HistoryBackend>,
     state: Mutex<SessionState>,
@@ -200,7 +200,7 @@ impl SessionController {
         incarnation: HostIncarnation,
         config: SessionConfig,
         access: Arc<ConnectionRegistry>,
-        resources: Arc<dyn ResourceResolver>,
+        resources: impl Into<OwnerResources>,
         backend: Arc<dyn HistoryBackend>,
         history: Vec<HistoryItem>,
         agent_enabled: Arc<AtomicBool>,
@@ -258,7 +258,7 @@ impl SessionController {
             host_id,
             incarnation,
             access,
-            resources: Mutex::new(Some(resources)),
+            resources: Mutex::new(Some(resources.into())),
             agent_prompts: Mutex::new(None),
             backend,
             store: Mutex::new(None),

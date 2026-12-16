@@ -97,14 +97,17 @@ impl SessionController {
         self.ensure_executor()?;
         let info = self.info(caller)?;
         let resolver = self.resources_owned()?;
-        resolver.ensure_driver(&info.config.source)?;
         let native = if info.config.source.is_native() {
+            let (resources, lease) = resolver.acquire_leased()?;
+            resources.ensure_driver(&info.config.source)?;
             Some((
-                resolver.compaction_prompts(),
-                Arc::clone(&resolver).resolve_for_compaction(info.config.clone()),
+                resources.compaction_prompts(),
+                resources.resolve_for_compaction(info.config.clone()),
                 RequestHistory::new(&self.lock())?,
+                lease,
             ))
         } else {
+            resolver.current()?.ensure_driver(&info.config.source)?;
             None
         };
         let (receipt, record) = self.access.accept_business(caller, || {
@@ -125,7 +128,7 @@ impl SessionController {
             let idx = manual_compactions(&state, &op_id).count();
             if native
                 .as_ref()
-                .is_some_and(|(_, _, snapshot)| !snapshot.matches(&state))
+                .is_some_and(|(_, _, snapshot, _)| !snapshot.matches(&state))
             {
                 return Err(stale());
             }
@@ -144,7 +147,7 @@ impl SessionController {
                         0,
                     )
                 },
-                |(_, _, snapshot)| (snapshot.snapshot(), snapshot.previous_coverage),
+                |(_, _, snapshot, _)| (snapshot.snapshot(), snapshot.previous_coverage),
             );
             let rec = self.admit_compaction_locked(
                 &mut state,
@@ -171,7 +174,7 @@ impl SessionController {
             let epoch = state.binding_epoch;
             self.spawn_compaction_task(&mut state, binding.clone(), true, async move |owner| {
                 match native {
-                    Some((prompts, preparation, snapshot)) => {
+                    Some((prompts, preparation, snapshot, _lease)) => {
                         owner
                             .run_manual(&binding, &info.config, snapshot, preparation, prompts)
                             .await

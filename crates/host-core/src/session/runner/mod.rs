@@ -130,16 +130,9 @@ impl SessionController {
         let res = self.resources_owned()?;
         let fut = async {
             if config.source.is_native() {
-                let prompts = match &binding.snapshot {
-                    Some(snapshot) => {
-                        crate::configuration::ConfigurationOwner::resources(snapshot)?
-                            .compaction_prompts()
-                    }
-                    None => res.compaction_prompts(),
-                };
                 res.resolve_for_turn(config, binding)
                     .await
-                    .map(|b| PreparedTurnResources::Native(b, prompts))
+                    .map(|(b, prompts)| PreparedTurnResources::Native(b, prompts))
             } else {
                 res.resolve_for_external_agent(config, binding)
                     .await?

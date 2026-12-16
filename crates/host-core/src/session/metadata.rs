@@ -362,6 +362,7 @@ impl SessionController {
             .executor()
             .expect("checked runtime")
             .spawn_blocking(move || {
+                let resolver = resolver.current()?;
                 let config = resolver.prepare_session_config(config)?;
                 let invalidate_remote = orig.config.source != config.source
                     || resolver.classify_config_change(&orig.config, &config)

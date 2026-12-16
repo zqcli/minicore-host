@@ -1,7 +1,7 @@
 //! External compaction keeps Host history intact and saves only confirmed facts.
 use super::*;
 use crate::storage::UtilityUsageSample;
-use crate::{ExternalAgentCompactionRequest, ExternalAgentCompactionResult, ResourceResolver};
+use crate::{ExternalAgentCompactionRequest, ExternalAgentCompactionResult};
 
 impl SessionController {
     pub(super) async fn run_external(
@@ -9,22 +9,14 @@ impl SessionController {
         binding: &CompactionBinding,
         request: Option<ExternalAgentCompactionRequest>,
         epoch: u64,
-        resolver: Arc<dyn ResourceResolver>,
+        resolver: OwnerResources,
     ) {
         let Some(request) = request else {
             self.complete_compaction(binding, CompactionOutcome::Unchanged, Ok(()))
                 .await;
             return;
         };
-        let acquired = match self.access.configuration.upgrade() {
-            Some(owner) => owner
-                .leased_resources()
-                .map(|(resources, lease)| (resources, Some(lease))),
-            None => resolver
-                .snapshot_resolver()
-                .map(|snapshot| (snapshot.unwrap_or(resolver), None)),
-        };
-        let (resolver, _lease) = match acquired {
+        let (resolver, _lease) = match resolver.acquire_leased() {
             Ok(pair) => pair,
             Err(fault) => {
                 self.fail_compaction(binding, fault).await;

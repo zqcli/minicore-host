@@ -431,7 +431,7 @@ impl AgentOwner {
             )
         })?;
         let cfg = rt
-            .spawn_blocking(move || res.prepare_agent_config(cand))
+            .spawn_blocking(move || res.current()?.prepare_agent_config(cand))
             .await
             .map_err(|_| {
                 err(
@@ -550,6 +550,7 @@ impl AgentOwner {
         let (orig, cand) = self.patch_cfg(caller, expected, patch)?;
         let cfg = self
             .resources_owned()?
+            .current()?
             .prepare_agent_config(cand)
             .inspect_err(|f| self.metadata_refusal_record(None, f).emit())?;
         let next = self.stage_cfg(caller, expected, orig.name, cfg, &orig.default_session_id)?;

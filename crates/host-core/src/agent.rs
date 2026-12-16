@@ -1,8 +1,9 @@
+use crate::MemoryHistory;
+use crate::configuration::OwnerResources;
 use crate::control::{CallerContext, ConnectionRegistry};
 use crate::session::SessionController;
 use crate::storage::{AgentRecord, AgentStore, PromptInheritance};
 use crate::types::{AgentInfo, SessionLoadFailure};
-use crate::{MemoryHistory, ResourceResolver};
 
 mod close;
 mod collaboration;
@@ -37,7 +38,7 @@ pub(crate) struct AgentOwner {
     host_id: HostId,
     incarnation: HostIncarnation,
     access: Arc<ConnectionRegistry>,
-    resources: Mutex<Option<Arc<dyn ResourceResolver>>>,
+    resources: Mutex<Option<OwnerResources>>,
     state: Mutex<AgentState>,
     pub(crate) enabled: Arc<AtomicBool>,
     pub(crate) agent_prompts: crate::session::SharedAgentPrompts,
@@ -103,7 +104,7 @@ impl AgentOwner {
         name: String,
         config: AgentConfig,
         access: Arc<ConnectionRegistry>,
-        resources: Arc<dyn ResourceResolver>,
+        resources: impl Into<OwnerResources>,
     ) -> Arc<Self> {
         let info = AgentInfo {
             configuration_source: None,
@@ -134,7 +135,7 @@ impl AgentOwner {
         info: AgentInfo,
         incarnation: HostIncarnation,
         access: Arc<ConnectionRegistry>,
-        resources: Arc<dyn ResourceResolver>,
+        resources: impl Into<OwnerResources>,
         store: Option<AgentStore>,
         root_lease: Option<Arc<dyn Send + Sync>>,
         record_base: Option<AgentRecord>,
@@ -146,7 +147,7 @@ impl AgentOwner {
             host_id: info.host_id.clone(),
             incarnation,
             access,
-            resources: Mutex::new(Some(resources)),
+            resources: Mutex::new(Some(resources.into())),
             enabled: Arc::new(AtomicBool::new(true)),
             agent_prompts: Arc::new(Mutex::new(prompts)),
             store: Mutex::new(store),
@@ -182,7 +183,7 @@ impl AgentOwner {
             }),
         })
     }
-    fn resources_owned(&self) -> Result<Arc<dyn ResourceResolver>, Fault> {
+    fn resources_owned(&self) -> Result<OwnerResources, Fault> {
         self.resources
             .lock()
             .expect("Agent resources mutex poisoned")

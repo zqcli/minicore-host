@@ -63,7 +63,7 @@ impl SessionController {
                 self.checkpoint_activity_locked(state);
             }
         }
-        if let Ok(resolver) = self.resources_owned() {
+        if let Ok(resolver) = self.resources_owned().and_then(|owner| owner.current()) {
             resolver.invalidate_session_prefix(&self.id);
         }
     }

@@ -9,7 +9,7 @@ pub(crate) struct SessionShutdownStatus {
 }
 
 impl SessionController {
-    pub(in crate::session) fn resources_owned(&self) -> Result<Arc<dyn ResourceResolver>, Fault> {
+    pub(in crate::session) fn resources_owned(&self) -> Result<OwnerResources, Fault> {
         self.resources
             .lock()
             .expect("Session resources mutex poisoned")

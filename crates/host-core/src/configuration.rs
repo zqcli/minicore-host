@@ -2,11 +2,13 @@
 //!
 //! Credentials are read only by the explicit application preparation step.
 //! Saved values name their source; neither queries nor Debug expose key bytes.
+#[cfg(test)]
+use crate::ResourceFuture;
 use crate::extensions::{
     ExtensionInstance, ExtensionRuntimeSupervisor, GenerationAdmission, GenerationId,
     GenerationLease,
 };
-use crate::{BoundResources, PreparedTurnBinding, ResourceFuture, ResourceResolver};
+use crate::{BoundExternalAgentResources, BoundResources, PreparedTurnBinding, ResourceResolver};
 use minicore_host_protocol::*;
 pub use minicore_host_protocol::{HostReloadResult, RestartField};
 use minicore_host_runtime::tools::ToolSpec;
@@ -261,9 +263,7 @@ impl ConfigurationOwner {
         })?;
         Ok((state.snapshot.clone(), generation.acquire()?))
     }
-    pub(crate) fn leased_resources(
-        &self,
-    ) -> Result<(Arc<dyn ResourceResolver>, GenerationLease), Fault> {
+    fn leased_resources(&self) -> Result<(Arc<dyn ResourceResolver>, GenerationLease), Fault> {
         let (snapshot, lease) = self.acquire_generation()?;
         Ok((Self::resources(&snapshot)?, lease))
     }
@@ -317,179 +317,127 @@ impl ConfigurationOwner {
             )
         })
     }
-    async fn resolved(
-        &self,
-        snapshot: Arc<PublishedConfiguration>,
-        config: &SessionConfig,
-        binding: Option<PreparedTurnBinding>,
-    ) -> Result<BoundResources, Fault> {
-        let resources = Self::resources(&snapshot)?;
-        let result = match binding {
-            Some(binding) => {
-                resources
-                    .resolve_for_turn(config, binding.into_resolver_binding())
-                    .await
-            }
-            None => resources.resolve(config).await,
-        }?;
-        if self.snapshot().revision != snapshot.revision {
+    pub(crate) fn current(&self) -> Result<Arc<dyn ResourceResolver>, Fault> {
+        Self::resources(&self.snapshot())
+    }
+    fn check_revision(&self, revision: ConfigRevision) -> Result<(), Fault> {
+        if self.snapshot().revision != revision {
             return Err(Fault::new(
                 FaultKind::SessionConfigConflict,
                 "Host resources changed during Turn preparation",
             ));
         }
-        Ok(result)
+        Ok(())
     }
-}
-impl ResourceResolver for ConfigurationOwner {
-    fn extension_packages(&self) -> Vec<ExtensionPackageDescription> {
-        self.snapshot()
-            .resources
-            .as_ref()
-            .map_or_else(Vec::new, |resources| resources.extension_packages())
-    }
-    fn ensure_driver(&self, source: &AgentSource) -> Result<(), Fault> {
-        Self::resources(&self.snapshot())?.ensure_driver(source)
-    }
-    fn prepare_agent_config(&self, config: AgentConfig) -> Result<AgentConfig, Fault> {
-        Self::resources(&self.snapshot())?.prepare_agent_config(config)
-    }
-    fn prepare_session_config(&self, config: SessionConfig) -> Result<SessionConfig, Fault> {
-        Self::resources(&self.snapshot())?.prepare_session_config(config)
-    }
-    fn classify_config_change(
+    pub(crate) async fn query_quota(
         &self,
-        old: &SessionConfig,
-        new: &SessionConfig,
-    ) -> crate::extensions::ExternalConfigChangeEffect {
-        Self::resources(&self.snapshot()).map_or(
-            crate::extensions::ExternalConfigChangeEffect::InvalidateRemote,
-            |resources| resources.classify_config_change(old, new),
-        )
-    }
-
-    fn snapshot_resolver(&self) -> Result<Option<Arc<dyn ResourceResolver>>, Fault> {
-        Self::resources(&self.snapshot()).map(Some)
-    }
-    fn prepare_external_compaction<'a>(
-        &'a self,
-        request: &'a crate::ExternalAgentCompactionRequest,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Fault>> + Send + 'a>> {
-        let snapshot = self.snapshot();
-        Box::pin(async move {
-            Self::resources(&snapshot)?
-                .prepare_external_compaction(request)
-                .await
-        })
-    }
-    fn compact_external_session(
-        self: Arc<Self>,
-        request: crate::ExternalAgentCompactionRequest,
-    ) -> crate::ExternalAgentCompactionFuture {
-        let snapshot = self.snapshot();
-        Box::pin(async move {
-            Self::resources(&snapshot)?
-                .compact_external_session(request)
-                .await
-        })
-    }
-    fn resolve_for_compaction(
-        self: Arc<Self>,
-        config: SessionConfig,
-    ) -> crate::CompactionResourceFuture {
-        let snapshot = self.snapshot();
-        Box::pin(async move {
-            // This accepted utility keeps the selected publication even if a
-            // later Host reload changes resources for future work.
-            Self::resources(&snapshot)?
-                .resolve_for_compaction(config)
-                .await
-        })
-    }
-    fn compaction_prompts(&self) -> crate::compaction::CompactionPrompts {
-        match Self::resources(&self.snapshot()) {
-            Ok(resources) => resources.compaction_prompts(),
-            Err(_) => crate::compaction::CompactionPrompts::default(),
-        }
-    }
-    fn validate(&self, config: &SessionConfig) -> Result<(), Fault> {
-        Self::resources(&self.snapshot())?.validate(config)
-    }
-    fn resolve<'a>(&'a self, config: &'a SessionConfig) -> ResourceFuture<'a> {
-        let snapshot = self.snapshot();
-        Box::pin(self.resolved(snapshot, config, None))
-    }
-    fn resolve_for_turn<'a>(
-        &'a self,
-        config: &'a SessionConfig,
-        binding: PreparedTurnBinding,
-    ) -> ResourceFuture<'a> {
-        let snapshot = binding.snapshot.clone().unwrap_or_else(|| self.snapshot());
-        Box::pin(self.resolved(snapshot, config, Some(binding)))
-    }
-    fn resolve_for_external_agent<'a>(
-        &'a self,
-        config: &'a SessionConfig,
-        binding: PreparedTurnBinding,
-    ) -> crate::ExternalAgentResourceFuture<'a> {
-        let snapshot = binding.snapshot.clone().unwrap_or_else(|| self.snapshot());
-        Box::pin(async move {
-            let resources = Self::resources(&snapshot)?;
-            let result = resources
-                .resolve_for_external_agent(config, binding.into_resolver_binding())
-                .await?;
-            if self.snapshot().revision != snapshot.revision {
-                return Err(Fault::new(
-                    FaultKind::SessionConfigConflict,
-                    "Host resources changed during Turn preparation",
-                ));
-            }
-            Ok(result)
-        })
-    }
-    fn close_external_session(&self, session_id: &SessionId) {
-        if let Ok(resources) = Self::resources(&self.snapshot()) {
-            resources.close_external_session(session_id);
-        }
-    }
-    fn invalidate_session_prefix(&self, session_id: &SessionId) {
-        if let Ok(resources) = Self::resources(&self.snapshot()) {
-            resources.invalidate_session_prefix(session_id);
-        }
-    }
-    fn refresh_turn_prompt<'a>(
-        &'a self,
-        config: &'a SessionConfig,
-        binding: PreparedTurnBinding,
-    ) -> crate::PromptRefreshFuture<'a> {
-        let snapshot = binding.snapshot.clone().unwrap_or_else(|| self.snapshot());
-        Box::pin(async move {
-            let resources = Self::resources(&snapshot)?;
-            resources
-                .refresh_turn_prompt(config, binding.into_resolver_binding())
-                .await
-        })
-    }
-    fn query_quota<'a>(
-        &'a self,
         request: crate::UsageQuotaRequest,
         targets: Vec<crate::DriverQuotaTarget>,
-    ) -> crate::QuotaQueryFuture<'a> {
-        let acquired = self.leased_resources();
-        Box::pin(async move {
-            let (resources, _lease) = acquired?;
-            resources.query_quota(request, targets).await
-        })
+    ) -> Result<crate::UsageQuotaResult, Fault> {
+        let (resources, _lease) = self.leased_resources()?;
+        resources.query_quota(request, targets).await
     }
-    fn shutdown(
+    pub(crate) async fn shutdown(&self) -> Result<(), Fault> {
+        let resources = self.current();
+        self.supervisor.begin_graceful_shutdown();
+        let result = resources?.shutdown().await;
+        self.supervisor.shutdown().await.and(result)
+    }
+}
+
+/// Owners follow publications; a resolver itself always represents one immutable view.
+#[derive(Clone)]
+pub(crate) enum OwnerResources {
+    Published(Arc<ConfigurationOwner>),
+    Direct(Arc<dyn ResourceResolver>),
+}
+impl From<Arc<ConfigurationOwner>> for OwnerResources {
+    fn from(owner: Arc<ConfigurationOwner>) -> Self {
+        Self::Published(owner)
+    }
+}
+impl From<Arc<dyn ResourceResolver>> for OwnerResources {
+    fn from(resources: Arc<dyn ResourceResolver>) -> Self {
+        Self::Direct(resources)
+    }
+}
+#[cfg(test)]
+impl<R: ResourceResolver> From<Arc<R>> for OwnerResources {
+    fn from(resources: Arc<R>) -> Self {
+        Self::Direct(resources)
+    }
+}
+impl OwnerResources {
+    pub(crate) fn current(&self) -> Result<Arc<dyn ResourceResolver>, Fault> {
+        match self {
+            Self::Published(owner) => owner.current(),
+            Self::Direct(resources) => Ok(Arc::clone(resources)),
+        }
+    }
+    pub(crate) fn acquire_leased(
         &self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Fault>> + Send + '_>> {
-        let resources = Self::resources(&self.snapshot());
-        Box::pin(async move {
-            self.supervisor.begin_graceful_shutdown();
-            let result = resources?.shutdown().await;
-            self.supervisor.shutdown().await.and(result)
-        })
+    ) -> Result<(Arc<dyn ResourceResolver>, Option<GenerationLease>), Fault> {
+        match self {
+            Self::Published(owner) => owner.leased_resources().map(|(r, lease)| (r, Some(lease))),
+            Self::Direct(resources) => Ok((Arc::clone(resources), None)),
+        }
+    }
+    pub(crate) async fn resolve_for_turn(
+        &self,
+        config: &SessionConfig,
+        binding: PreparedTurnBinding,
+    ) -> Result<(BoundResources, crate::compaction::CompactionPrompts), Fault> {
+        let owner = match self {
+            Self::Direct(resources) => {
+                let prompts = resources.compaction_prompts();
+                return Ok((resources.resolve_for_turn(config, binding).await?, prompts));
+            }
+            Self::Published(owner) => owner,
+        };
+        let snapshot = binding.snapshot.clone().unwrap_or_else(|| owner.snapshot());
+        let resources = ConfigurationOwner::resources(&snapshot)?;
+        let prompts = resources.compaction_prompts();
+        let result = resources
+            .resolve_for_turn(config, binding.into_resolver_binding())
+            .await?;
+        owner.check_revision(snapshot.revision)?;
+        Ok((result, prompts))
+    }
+    pub(crate) async fn resolve_for_external_agent(
+        &self,
+        config: &SessionConfig,
+        binding: PreparedTurnBinding,
+    ) -> Result<Option<BoundExternalAgentResources>, Fault> {
+        let owner = match self {
+            Self::Direct(r) => return r.resolve_for_external_agent(config, binding).await,
+            Self::Published(owner) => owner,
+        };
+        let snapshot = binding.snapshot.clone().unwrap_or_else(|| owner.snapshot());
+        let result = ConfigurationOwner::resources(&snapshot)?
+            .resolve_for_external_agent(config, binding.into_resolver_binding())
+            .await?;
+        owner.check_revision(snapshot.revision)?;
+        Ok(result)
+    }
+    pub(crate) async fn refresh_turn_prompt(
+        &self,
+        config: &SessionConfig,
+        binding: PreparedTurnBinding,
+    ) -> Result<Option<Arc<dyn minicore_host_runtime::prompt::PromptProvider>>, Fault> {
+        let owner = match self {
+            Self::Direct(r) => return r.refresh_turn_prompt(config, binding).await,
+            Self::Published(owner) => owner,
+        };
+        // An active Turn keeps its publication across reloads, even after compaction.
+        let snapshot = binding.snapshot.clone().unwrap_or_else(|| owner.snapshot());
+        ConfigurationOwner::resources(&snapshot)?
+            .refresh_turn_prompt(config, binding.into_resolver_binding())
+            .await
+    }
+    pub(crate) fn close_external_session(&self, session_id: &SessionId) {
+        if let Ok(resources) = self.current() {
+            resources.close_external_session(session_id);
+        }
     }
 }
 pub(crate) fn invalid(message: impl Into<String>) -> Fault {

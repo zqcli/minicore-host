@@ -167,7 +167,7 @@ impl SessionController {
     pub(crate) fn ensure_input_driver(&self) -> Result<(), Fault> {
         let source = self.lock().info.config.source.clone();
         if source.is_external() {
-            self.resources_owned()?.ensure_driver(&source)?;
+            self.resources_owned()?.current()?.ensure_driver(&source)?;
         }
         Ok(())
     }

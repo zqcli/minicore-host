@@ -243,10 +243,6 @@ pub trait ResourceResolver: Send + Sync + 'static {
         Box::pin(async { Ok(None) })
     }
     /// Compacts an existing external conversation using its original backend.
-    fn snapshot_resolver(&self) -> Result<Option<Arc<dyn ResourceResolver>>, Fault> {
-        Ok(None)
-    }
-    /// Compacts an existing external conversation using its original backend.
     fn prepare_external_compaction<'a>(
         &'a self,
         request: &'a ExternalAgentCompactionRequest,

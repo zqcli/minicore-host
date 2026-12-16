@@ -16,7 +16,7 @@ impl AgentOwner {
         saved: PersistentAgent,
         incarnation: HostIncarnation,
         access: Arc<ConnectionRegistry>,
-        resources: Arc<dyn ResourceResolver>,
+        resources: impl Into<OwnerResources>,
         changed: Arc<tokio::sync::Notify>,
         usage_sink: Weak<dyn crate::usage::SessionUsageSink>,
     ) -> Result<Arc<Self>, Fault> {
@@ -117,7 +117,7 @@ impl AgentOwner {
         store: AgentStore,
         incarnation: HostIncarnation,
         access: Arc<ConnectionRegistry>,
-        resources: Arc<dyn ResourceResolver>,
+        resources: impl Into<OwnerResources>,
     ) -> Arc<Self> {
         let record_base = record.clone();
         let root_lease: Arc<dyn Send + Sync> = Arc::new(store.clone());

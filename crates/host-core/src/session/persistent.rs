@@ -10,7 +10,7 @@ impl SessionController {
         host_id: HostId,
         incarnation: HostIncarnation,
         access: Arc<ConnectionRegistry>,
-        resources: Arc<dyn ResourceResolver>,
+        resources: impl Into<OwnerResources>,
         enabled: Arc<AtomicBool>,
         reopened: bool,
     ) -> Arc<Self> {

@@ -73,7 +73,7 @@ impl Host {
                 // Directory definitions were prepared before fingerprinting.
                 let res = self.resources_owned()?;
                 req.config = rt
-                    .spawn_blocking(move || res.prepare_agent_config(req.config))
+                    .spawn_blocking(move || res.current()?.prepare_agent_config(req.config))
                     .await
                     .map_err(|_| ferr!(HostInternalUnexpected, "validation task ended"))??;
             }

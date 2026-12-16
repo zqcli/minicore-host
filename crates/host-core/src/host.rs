@@ -42,7 +42,7 @@ pub struct Host {
     // Construction mode remains factual after shutdown releases the store.
     mode: StorageMode,
     access: Arc<ConnectionRegistry>,
-    resources: Mutex<Option<Arc<dyn ResourceResolver>>>,
+    resources_released: AtomicBool,
     state: Mutex<HostState>,
     store: Mutex<Option<HostStore>>,
     changed: Arc<tokio::sync::Notify>,
@@ -122,7 +122,6 @@ impl Host {
             Arc::downgrade(&configuration),
         );
         access.publish_network(key, || Ok(()))?;
-        let resources: Arc<dyn ResourceResolver> = configuration.clone();
         let has_store = store.is_some();
         let owner = Arc::new_cyclic(|weak| Self {
             self_weak: weak.clone(),
@@ -135,7 +134,7 @@ impl Host {
                 StorageMode::Memory
             },
             access,
-            resources: Mutex::new(Some(resources)),
+            resources_released: AtomicBool::new(false),
             store: Mutex::new(store),
             changed: Arc::new(tokio::sync::Notify::new()),
             process_changed: tokio::sync::Notify::new(),
@@ -175,17 +174,14 @@ impl Host {
         owner.access.attach_host(&owner);
         Ok(owner)
     }
-    fn resources_owned(&self) -> Result<Arc<dyn ResourceResolver>, Fault> {
-        self.resources
-            .lock()
-            .expect("Host resources mutex poisoned")
-            .clone()
-            .ok_or_else(|| {
-                Fault::new(
-                    FaultKind::HostLifecycleUnavailable,
-                    "Host execution resources were retired",
-                )
-            })
+    fn resources_owned(&self) -> Result<Arc<ConfigurationOwner>, Fault> {
+        if self.resources_released.load(Ordering::Acquire) {
+            return Err(Fault::new(
+                FaultKind::HostLifecycleUnavailable,
+                "Host execution resources were retired",
+            ));
+        }
+        Ok(Arc::clone(&self.configuration))
     }
     fn store(&self) -> Option<HostStore> {
         self.store

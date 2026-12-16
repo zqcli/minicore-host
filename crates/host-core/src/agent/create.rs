@@ -103,7 +103,7 @@ impl AgentOwner {
         let mut span = Some(ctx.span());
         let accepted = (|| {
             if fork.is_none() && source.is_external() {
-                self.resources_owned()?.ensure_driver(&source)?;
+                self.resources_owned()?.current()?.ensure_driver(&source)?;
             }
             let accept = || {
                 self.accept_session_creation(
@@ -327,18 +327,19 @@ impl AgentOwner {
                 .map_err(|f| ("resources", f))?;
         }
         let res = self.resources_owned().map_err(|f| ("resources", f))?;
-        prep.config = tokio::task::spawn_blocking(move || res.prepare_session_config(prep.config))
-            .await
-            .map_err(|_| {
-                (
-                    "resources",
-                    err(
-                        FaultKind::AgentInternalUnexpected,
-                        "Session validation panicked",
-                    ),
-                )
-            })?
-            .map_err(|f| ("resources", f))?;
+        prep.config =
+            tokio::task::spawn_blocking(move || res.current()?.prepare_session_config(prep.config))
+                .await
+                .map_err(|_| {
+                    (
+                        "resources",
+                        err(
+                            FaultKind::AgentInternalUnexpected,
+                            "Session validation panicked",
+                        ),
+                    )
+                })?
+                .map_err(|f| ("resources", f))?;
         if !prep.cfg_creation {
             self.access
                 .ensure_execution_owned()

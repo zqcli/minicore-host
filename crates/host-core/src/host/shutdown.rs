@@ -229,12 +229,7 @@ impl Host {
         }
         self.remove_retired_agents_owned();
         self.finish_usage_on_shutdown().await;
-        let resources = self
-            .resources
-            .lock()
-            .expect("Host resources mutex poisoned")
-            .clone();
-        if let Some(r) = resources
+        if let Ok(r) = self.resources_owned()
             && let Err(fault) = AssertUnwindSafe(async { r.shutdown().await })
                 .catch_unwind()
                 .await
@@ -256,10 +251,7 @@ impl Host {
             self.notify_process();
             return true;
         }
-        self.resources
-            .lock()
-            .expect("Host resources mutex poisoned")
-            .take();
+        self.resources_released.store(true, Ordering::Release);
         self.configuration.retire();
         drop(self.store.lock().expect("Host store mutex poisoned").take());
         {
