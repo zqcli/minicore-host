@@ -45,8 +45,25 @@ pub type ExternalAgentCompactionFuture =
 /// Real-time execution callbacks exposed by `SessionController` to an active
 /// external agent Turn.
 pub trait ExternalAgentTurnSink: Send + Sync + 'static {
-    /// Marks a new model response step (`response_index`) as active (`TurnPhase::Model`).
-    fn begin_model_step(&self, response_index: u64);
+    /// Begin a peer wave and return its authoritative index among all Turn responses.
+    fn begin_model_step(&self, peer_index: u64) -> u32;
+    /// Only this entry admits Host execution. The caller never assigns an execution ID.
+    fn execute_host_tool<'a>(
+        &'a self,
+        name: &'a str,
+        arguments: serde_json::Value,
+        cancel: CancellationToken,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<minicore_host_runtime::ToolResultHistory, Fault>>
+                + Send
+                + 'a,
+        >,
+    >;
+    /// After flushing the current prompt, atomically claim completion or return a continuation.
+    fn try_complete_turn(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<String>, Fault>> + Send + '_>>;
     /// Streams incremental `"text"` or `"reasoning"` UTF-8 output deltas.
     fn emit_model_delta(&self, response_index: u64, channel: &str, delta: &str);
     /// Registers and starts an observed tool call on the active Turn.
@@ -138,6 +155,12 @@ pub trait ExternalAgentRunner: Send + Sync + 'static {
 #[derive(Clone)]
 pub struct BoundExternalAgentResources {
     pub runner: Arc<dyn ExternalAgentRunner>,
+    /// Executable bindings stay on the Session side of the driver boundary.
+    pub tools: Option<(
+        minicore_host_runtime::tools::ToolSet,
+        Arc<dyn minicore_host_runtime::tools::ToolPolicy>,
+        ReasoningPreference,
+    )>,
     pub options: ExecutionOptions,
 }
 

@@ -1,6 +1,8 @@
 use super::*;
 use crate::agent::shutdown::creation_save_fault;
+use futures_util::FutureExt;
 use minicore_host_runtime::diagnostics::Context;
+use std::panic::AssertUnwindSafe;
 use tracing::{Instrument, instrument::WithSubscriber};
 
 impl Host {
@@ -222,10 +224,28 @@ impl Host {
             .resources
             .lock()
             .expect("Host resources mutex poisoned")
-            .take();
-        if let Some(r) = resources {
-            r.shutdown().await;
+            .clone();
+        if let Some(r) = resources
+            && AssertUnwindSafe(async { r.shutdown().await })
+                .catch_unwind()
+                .await
+                .is_err()
+        {
+            let fault = Fault::new(
+                FaultKind::HostInternalUnexpected,
+                "Host resource shutdown panicked",
+            )
+            .ensure_diagnostic_id();
+            self.lock_state().shutdown_fault = Some(fault.clone());
+            self.shutdown_failure_record("resources", mode, op, &fault)
+                .emit();
+            self.notify_process();
+            return true;
         }
+        self.resources
+            .lock()
+            .expect("Host resources mutex poisoned")
+            .take();
         self.configuration.retire();
         drop(self.store.lock().expect("Host store mutex poisoned").take());
         {

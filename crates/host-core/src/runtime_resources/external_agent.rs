@@ -398,14 +398,22 @@ impl ProductionResources {
                 system_prompt_append_builder,
                 team_snapshot_provider: external_agent_team_snapshot,
                 usage_source,
-                tools: selected,
                 mcp_specs_builder,
-                tool_timeout: options.tool_timeout,
                 model_timeout: options.model_timeout,
             },
         );
         Ok(Some(BoundExternalAgentResources {
             runner: Arc::new(runner),
+            tools: Some((
+                selected,
+                Arc::new(super::approval::Policy::new(
+                    config.execution.approval,
+                    true,
+                    true,
+                    workspace.as_ref().map(|ws| ws.root().to_path_buf()),
+                )),
+                super::resolver::reasoning(config.reasoning),
+            )),
             options,
         }))
     }

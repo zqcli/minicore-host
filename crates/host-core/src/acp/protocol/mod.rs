@@ -24,7 +24,7 @@ use tokio::{
     process::Command,
     sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot},
 };
-use transport::{ClientInner, SessionListener, fail_all_pending, spawn_io_loops, write_json_line};
+use transport::{ClientInner, SessionListener, spawn_io_loops, write_json_line};
 use types::{RpcErrorPayload, map_rpc_error};
 
 /// An already-transmitted JSON-RPC request waiting for its server response.
@@ -35,18 +35,23 @@ pub struct PendingRequest {
     rx: oneshot::Receiver<Result<Value, RpcErrorPayload>>,
 }
 
+impl Drop for PendingRequest {
+    fn drop(&mut self) {
+        self.client
+            .inner
+            .pending
+            .lock()
+            .expect("pending mutex poisoned")
+            .remove(&self.id);
+    }
+}
+
 impl PendingRequest {
-    pub async fn wait(self, timeout: Option<Duration>) -> Result<Value, Fault> {
+    pub async fn wait(mut self, timeout: Option<Duration>) -> Result<Value, Fault> {
         let response = match timeout {
-            Some(dur) => match tokio::time::timeout(dur, self.rx).await {
+            Some(dur) => match tokio::time::timeout(dur, &mut self.rx).await {
                 Ok(res) => res,
                 Err(_) => {
-                    self.client
-                        .inner
-                        .pending
-                        .lock()
-                        .expect("pending mutex poisoned")
-                        .remove(&self.id);
                     return Err(Fault::new(
                         FaultKind::TurnModelRequestFailed,
                         format!(
@@ -57,7 +62,7 @@ impl PendingRequest {
                     ));
                 }
             },
-            None => self.rx.await,
+            None => (&mut self.rx).await,
         };
 
         match response {
@@ -141,6 +146,7 @@ impl AcpClient {
 
         let inner = Arc::new(ClientInner {
             stdin: AsyncMutex::new(stdin),
+            force_cancel: Default::default(),
             child: AsyncMutex::new(Some(child)),
             next_id: AtomicU64::new(1),
             pending: Mutex::new(HashMap::new()),
@@ -208,38 +214,48 @@ impl AcpClient {
         updates: mpsc::UnboundedSender<Value>,
         permission: PermissionHandler,
     ) {
-        let buffered = {
-            let mut listeners = self
-                .inner
-                .listeners
-                .lock()
-                .expect("listeners mutex poisoned");
-            let buffered = self
-                .inner
-                .buffered_usage_updates
-                .lock()
-                .expect("buffered usage updates mutex poisoned")
-                .remove(&session_id);
-            listeners.insert(
-                session_id,
-                SessionListener {
-                    updates: updates.clone(),
-                    permission,
-                },
-            );
-            buffered
-        };
-        if let Some(update) = buffered {
+        let mut listeners = self
+            .inner
+            .listeners
+            .lock()
+            .expect("listeners mutex poisoned");
+        if let Some(Some(update)) = self
+            .inner
+            .buffered_usage_updates
+            .lock()
+            .expect("usage mutex poisoned")
+            .insert(session_id.clone(), None)
+        {
             let _ = updates.send(update);
+        }
+        if let Some(old) = listeners.insert(
+            session_id,
+            SessionListener {
+                updates,
+                permission: transport::TurnPermissionBinding {
+                    handler: permission,
+                    detached: Default::default(),
+                },
+            },
+        ) {
+            old.permission.detached.cancel();
         }
     }
 
     pub fn detach_session(&self, session_id: &str) {
-        self.inner
+        let mut listeners = self
+            .inner
             .listeners
             .lock()
-            .expect("listeners mutex poisoned")
-            .remove(session_id);
+            .expect("listeners mutex poisoned");
+        if let Some(listener) = listeners.remove(session_id) {
+            listener.permission.detached.cancel();
+        }
+        self.inner
+            .buffered_usage_updates
+            .lock()
+            .expect("usage mutex poisoned")
+            .insert(session_id.to_owned(), None);
     }
 
     pub async fn initialize(
@@ -366,11 +382,6 @@ impl AcpClient {
     pub async fn session_close(&self, session_id: &str) {
         self.detach_session(session_id);
         self.inner
-            .buffered_usage_updates
-            .lock()
-            .expect("buffered usage updates mutex poisoned")
-            .remove(session_id);
-        self.inner
             .session_commands
             .lock()
             .expect("session commands mutex poisoned")
@@ -387,14 +398,13 @@ impl AcpClient {
             .await;
     }
 
+    pub(super) fn force_close(&self) {
+        transport::force_close(&self.inner);
+    }
+
     pub async fn shutdown(&self) {
-        self.inner.closed.store(true, Ordering::SeqCst);
-        fail_all_pending(&self.inner, -32001, "ACP client shutting down");
-        let mut child_guard = self.inner.child.lock().await;
-        if let Some(mut child) = child_guard.take() {
-            let _ = child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
-        }
+        self.force_close();
+        transport::reap(&self.inner).await;
     }
 
     pub async fn notify(&self, method: &str, params: Value) -> Result<(), Fault> {
@@ -434,21 +444,14 @@ impl AcpClient {
             "method": method,
             "params": params,
         });
-        if let Err(err) = write_json_line(&self.inner, &payload).await {
-            self.inner
-                .pending
-                .lock()
-                .expect("pending mutex poisoned")
-                .remove(&id);
-            return Err(err);
-        }
-
-        Ok(PendingRequest {
+        let pending = PendingRequest {
             client: self.clone(),
             id,
             method,
             rx,
-        })
+        };
+        write_json_line(&self.inner, &payload).await?;
+        Ok(pending)
     }
 
     pub async fn request(

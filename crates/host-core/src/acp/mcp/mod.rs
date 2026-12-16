@@ -1,13 +1,12 @@
-//! Minimal loopback Streamable HTTP MCP server exposing MiniCore's bound
-//! `ToolSet` (`read`, `write`, `edit`, `bash`, `agent`) directly to external
-//! ACP external agents without leaving the Host process.
+//! Loopback Streamable HTTP MCP server. Each accepted connection can use
+//! only the Turn binding that was already mounted when it arrived.
 
 mod tools;
 
 #[cfg(test)]
 mod tests;
 
-pub(crate) use tools::{ActiveTurnMcpSlot, McpCallCorrelator};
+pub(crate) use tools::ActiveTurnMcpSlot;
 
 use minicore_host_protocol::{Fault, FaultKind};
 use minicore_host_runtime::tools::{ToolOutput, ToolSpec};
@@ -37,7 +36,7 @@ const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
 pub(super) struct TenantState {
     secret: String,
     specs: Mutex<Vec<ToolSpec>>,
-    pub(super) active_turn: Mutex<Option<ActiveTurnMcpSlot>>,
+    pub(super) active_turn: Mutex<Option<(u64, ActiveTurnMcpSlot)>>,
     tools_listed: Arc<Notify>,
     tools_listed_count: AtomicU64,
     roots_ready: Arc<Notify>,
@@ -75,35 +74,39 @@ impl McpTenantHandle {
         *self.state.specs.lock().expect("specs mutex poisoned") = specs;
     }
 
-    pub fn install_turn(&self, slot: ActiveTurnMcpSlot) {
-        *self
-            .state
-            .active_turn
-            .lock()
-            .expect("active_turn mutex poisoned") = Some(slot);
-    }
-
-    pub fn clear_turn(&self) {
-        *self
-            .state
-            .active_turn
-            .lock()
-            .expect("active_turn mutex poisoned") = None;
-    }
-
-    /// Returns a drop guard that clears the active turn without borrowing `self`.
-    pub fn clear_turn_guard(&self) -> impl Drop + Send + Sync + use<> {
-        struct Guard(Arc<TenantState>);
+    pub(crate) fn install_turn(
+        &self,
+        mut slot: ActiveTurnMcpSlot,
+    ) -> Result<impl Drop + Send + Sync + use<>, Fault> {
+        struct Guard(Arc<TenantState>, u64);
         impl Drop for Guard {
             fn drop(&mut self) {
-                *self
+                let mut active = self
                     .0
                     .active_turn
                     .lock()
-                    .expect("active_turn mutex poisoned") = None;
+                    .expect("active_turn mutex poisoned");
+                if let Some((_, slot)) = active.take_if(|(seq, _)| *seq == self.1) {
+                    slot.cancellation.cancel();
+                }
             }
         }
-        Guard(Arc::clone(&self.state))
+        let mut active = self
+            .state
+            .active_turn
+            .lock()
+            .expect("active_turn mutex poisoned");
+        let admitted_after_seq = next_seq(&self.server.admission_seq).ok_or_else(|| {
+            Fault::new(
+                FaultKind::SessionInternalUnexpected,
+                "MCP admission sequence exhausted",
+            )
+        })?;
+        slot.cancellation = slot.cancellation.child_token();
+        if let Some((_, old)) = active.replace((admitted_after_seq, slot)) {
+            old.cancellation.cancel();
+        }
+        Ok(Guard(self.state.clone(), admitted_after_seq))
     }
 
     /// Waits briefly until AGY has fetched `tools/list` on this tenant so the
@@ -143,8 +146,20 @@ impl Drop for McpTenantHandle {
 #[derive(Clone)]
 pub struct McpServer {
     addr: SocketAddr,
+    admission_seq: Arc<AtomicU64>,
     tenants: Arc<Mutex<HashMap<String, Arc<TenantState>>>>,
     shutdown: CancellationToken,
+}
+
+fn next_seq(seq: &AtomicU64) -> Option<u64> {
+    let mut current = seq.load(Ordering::SeqCst);
+    loop {
+        let next = current.checked_add(1)?;
+        match seq.compare_exchange_weak(current, next, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(previous) => return Some(previous),
+            Err(observed) => current = observed,
+        }
+    }
 }
 
 impl McpServer {
@@ -165,6 +180,8 @@ impl McpServer {
             Arc::new(Mutex::new(HashMap::new()));
         let shutdown = CancellationToken::new();
 
+        let admission_seq = Arc::new(AtomicU64::new(0));
+        let seq = admission_seq.clone();
         let accept_tenants = Arc::clone(&tenants);
         let accept_shutdown = shutdown.clone();
         tokio::spawn(async move {
@@ -174,10 +191,15 @@ impl McpServer {
                     accepted = listener.accept() => {
                         match accepted {
                             Ok((stream, _)) => {
+                                let Some(conn_seq) = next_seq(&seq) else { break };
                                 let tenants = Arc::clone(&accept_tenants);
                                 let shutdown = accept_shutdown.clone();
                                 tokio::spawn(async move {
-                                    let _ = handle_connection(stream, tenants, shutdown).await;
+                                    tokio::select! {
+                                        biased;
+                                        _ = shutdown.cancelled() => {},
+                                        _ = handle_connection(stream, tenants, conn_seq) => {},
+                                    }
                                 });
                             }
                             Err(_) => break,
@@ -189,6 +211,7 @@ impl McpServer {
 
         Ok(Self {
             addr,
+            admission_seq,
             tenants,
             shutdown,
         })
@@ -241,7 +264,7 @@ fn random_hex(bytes_len: usize) -> Result<String, Fault> {
 async fn handle_connection(
     stream: TcpStream,
     tenants: Arc<Mutex<HashMap<String, Arc<TenantState>>>>,
-    shutdown: CancellationToken,
+    conn_seq: u64,
 ) -> std::io::Result<()> {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
@@ -274,6 +297,31 @@ async fn handle_connection(
         return Ok(());
     }
 
+    let slot = tenant
+        .active_turn
+        .lock()
+        .expect("active_turn mutex poisoned")
+        .as_ref()
+        .filter(|(admitted_after_seq, _)| conn_seq > *admitted_after_seq)
+        .map(|(_, slot)| slot.clone());
+    let turn_cancel = slot
+        .as_ref()
+        .map(|s| s.cancellation.clone())
+        .unwrap_or_default();
+    tokio::select! {
+        biased;
+        _ = turn_cancel.cancelled() => Ok(()),
+        result = handle_authenticated(reader, write_half, headers, tenant, slot) => result,
+    }
+}
+
+async fn handle_authenticated(
+    mut reader: BufReader<tokio::net::tcp::OwnedReadHalf>,
+    mut write_half: tokio::net::tcp::OwnedWriteHalf,
+    headers: HashMap<String, String>,
+    tenant: Arc<TenantState>,
+    slot: Option<ActiveTurnMcpSlot>,
+) -> std::io::Result<()> {
     let body = read_http_body(&mut reader, &headers).await?;
     let Ok(msg) = serde_json::from_slice::<Value>(&body) else {
         let err = json!({
@@ -364,8 +412,7 @@ async fn handle_connection(
             .await?;
         }
         "tools/call" => {
-            tools::handle_tool_call(&mut reader, &mut write_half, &tenant, id, &msg, shutdown)
-                .await?;
+            tools::handle_tool_call(&mut reader, &mut write_half, slot, id, &msg).await?;
         }
         other => {
             let reply = json!({

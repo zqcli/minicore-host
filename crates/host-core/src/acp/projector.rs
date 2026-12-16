@@ -3,9 +3,7 @@
 
 use crate::ExternalAgentTurnSink;
 use crate::acp::{
-    mcp::{McpCallCorrelator, safe_tool_output},
-    permissions::unwrap_acp_tool_call,
-    protocol::AcpPromptResult,
+    mcp::safe_tool_output, permissions::normalize_for_display, protocol::AcpPromptResult,
     usage::acp_usage_to_runtime,
 };
 use minicore_host_protocol::Fault;
@@ -18,13 +16,17 @@ use minicore_host_runtime::{
     tools::{ToolName, ToolResultOutcome},
 };
 use serde_json::{Value, json};
-use std::{collections::HashMap, sync::Arc, time::Instant};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Instant,
+};
 
 struct TrackedTool {
     request_index: u32,
     tool_name: String,
     arguments: Value,
-    is_minicore_mcp: bool,
+    observation_id: String,
     emitted_output_len: usize,
     settled: bool,
 }
@@ -65,7 +67,8 @@ pub struct AcpTurnProjector {
     had_tools_or_prior_waves: bool,
     wave: Wave,
     tools: HashMap<String, TrackedTool>,
-    correlator: Arc<McpCallCorrelator>,
+    stubs: HashSet<String>,
+    registered: Arc<HashSet<String>>,
     sink: Arc<dyn ExternalAgentTurnSink>,
 }
 
@@ -74,7 +77,7 @@ impl AcpTurnProjector {
         loop_id: LoopId,
         model: ModelRef,
         reasoning: ReasoningPreference,
-        correlator: Arc<McpCallCorrelator>,
+        registered: Arc<HashSet<String>>,
         sink: Arc<dyn ExternalAgentTurnSink>,
     ) -> Self {
         Self {
@@ -86,7 +89,8 @@ impl AcpTurnProjector {
             had_tools_or_prior_waves: false,
             wave: Wave::new(0),
             tools: HashMap::new(),
-            correlator,
+            registered,
+            stubs: HashSet::new(),
             sink,
         }
     }
@@ -107,11 +111,15 @@ impl AcpTurnProjector {
     /// steer input so pre-steer text/reasoning stays strictly ahead of the steer
     /// record and is never merged with post-steer tool calls.
     pub async fn flush_open_wave_for_steer(&mut self) -> Result<(), Fault> {
+        self.flush_open_wave(ModelFinishReason::Stop).await
+    }
+
+    async fn flush_open_wave(&mut self, finish_reason: ModelFinishReason) -> Result<(), Fault> {
         self.had_tools_or_prior_waves = true;
         if self.wave.assistant_committed || !self.wave.has_content() || self.has_unsettled_tools() {
             return Ok(());
         }
-        self.commit_wave_assistant(ModelFinishReason::Stop, Usage::default(), None)
+        self.commit_wave_assistant(finish_reason, Usage::default(), None)
             .await
     }
 
@@ -121,7 +129,8 @@ impl AcpTurnProjector {
         }
         if !self.wave.started {
             self.wave.started = true;
-            self.sink
+            self.wave.request_index = self
+                .sink
                 .begin_model_step(u64::from(self.wave.request_index));
         }
     }
@@ -207,27 +216,29 @@ impl AcpTurnProjector {
             .and_then(Value::as_str)
             .unwrap_or("in_progress");
 
+        if self.stubs.contains(call_id) {
+            return Ok(());
+        }
         if !self.tools.contains_key(call_id) {
             self.had_tools_or_prior_waves = true;
+            let normalized = normalize_for_display(update);
+            if normalized.is_minicore_mcp
+                && self.registered.contains(&normalized.tool_name)
+                && !matches!(status, "failed" | "cancelled")
+            {
+                self.stubs.insert(call_id.to_owned());
+                self.flush_open_wave(ModelFinishReason::ToolCalls).await?;
+                return Ok(());
+            }
             self.ensure_open_wave();
-            let normalized = unwrap_acp_tool_call(update);
             let request_index = self.wave.request_index;
-            // Register `ToolRecord` in `SessionController` BEFORE waking any
-            // waiting MCP `tools/call` so `ToolOutputBinding::tool_output_sink`
-            // is guaranteed to find the active tool record immediately.
+            let observation_id = format!("po_{}", self.tools.len());
             self.sink.start_tool_call(
                 u64::from(request_index),
-                call_id,
+                &observation_id,
                 &normalized.tool_name,
                 normalized.arguments.clone(),
             );
-            if normalized.is_minicore_mcp {
-                self.correlator.register_acp_call(
-                    call_id.to_owned(),
-                    normalized.tool_name.clone(),
-                    normalized.arguments.clone(),
-                );
-            }
             self.wave.tool_ids.push(call_id.to_owned());
             self.tools.insert(
                 call_id.to_owned(),
@@ -235,7 +246,7 @@ impl AcpTurnProjector {
                     request_index,
                     tool_name: normalized.tool_name,
                     arguments: normalized.arguments,
-                    is_minicore_mcp: normalized.is_minicore_mcp,
+                    observation_id,
                     emitted_output_len: 0,
                     settled: false,
                 },
@@ -246,7 +257,6 @@ impl AcpTurnProjector {
         // natively through `ToolOutputBinding` directly from MiniCore's execution).
         if let Some(tracked) = self.tools.get_mut(call_id)
             && !tracked.settled
-            && !tracked.is_minicore_mcp
             && matches!(status, "in_progress" | "pending")
             && let Some(text) = extract_tool_output_text(update)
             && text.len() > tracked.emitted_output_len
@@ -255,7 +265,8 @@ impl AcpTurnProjector {
             let delta = &text[tracked.emitted_output_len..];
             tracked.emitted_output_len = text.len();
             if !delta.is_empty() {
-                self.sink.emit_tool_output(call_id, "stdout", delta);
+                self.sink
+                    .emit_tool_output(&tracked.observation_id, "stdout", delta);
             }
         }
 
@@ -290,31 +301,20 @@ impl AcpTurnProjector {
         };
         tracked.settled = true;
         let request_index = tracked.request_index;
-        let fallback_name = tracked.tool_name.clone();
-
-        let (tool_name_str, outcome, output) =
-            if let Some(native) = self.correlator.take_native_result(call_id) {
-                (native.tool_name, native.outcome, native.output)
-            } else {
-                // Cancel any still-running correlated MCP execution immediately
-                // (e.g. when AGY timed out the MCP call on its client side).
-                self.correlator.cancel_call(call_id);
-                let outcome = match status {
-                    "completed" => ToolResultOutcome::Success,
-                    "cancelled" => ToolResultOutcome::Cancelled,
-                    _ => ToolResultOutcome::Failed,
-                };
-                let text = extract_tool_output_text(update).unwrap_or_default();
-                (fallback_name, outcome, safe_tool_output(&text))
-            };
-
-        let runtime_call_id = call_id
+        let outcome = match status {
+            "completed" => ToolResultOutcome::Success,
+            "cancelled" => ToolResultOutcome::Cancelled,
+            _ => ToolResultOutcome::Failed,
+        };
+        let output = safe_tool_output(&extract_tool_output_text(update).unwrap_or_default());
+        let runtime_call_id = tracked
+            .observation_id
             .parse::<ToolCallId>()
-            .unwrap_or_else(|_| "acp_call".parse().expect("valid fallback tool call id"));
-        let runtime_tool_name = tool_name_str
+            .expect("local observation ID");
+        let runtime_tool_name = tracked
+            .tool_name
             .parse::<ToolName>()
-            .unwrap_or_else(|_| "acp_tool".parse().expect("valid fallback tool name"));
-
+            .expect("sanitized display name");
         let item = HistoryItem::ToolResult(ToolResultHistory {
             loop_id: self.loop_id,
             request_index,
@@ -384,7 +384,8 @@ impl AcpTurnProjector {
             if self.wave.has_content() || has_usage {
                 if !self.wave.started {
                     self.wave.started = true;
-                    self.sink
+                    self.wave.request_index = self
+                        .sink
                         .begin_model_step(u64::from(self.wave.request_index));
                 }
                 self.commit_wave_assistant(finish_reason, usage, timing)
@@ -395,7 +396,8 @@ impl AcpTurnProjector {
             // usage-bearing Assistant step so token metrics are recorded once.
             self.wave = Wave::new(self.wave.request_index.saturating_add(1));
             self.wave.started = true;
-            self.sink
+            self.wave.request_index = self
+                .sink
                 .begin_model_step(u64::from(self.wave.request_index));
             self.commit_wave_assistant(finish_reason, usage, timing)
                 .await?;
@@ -430,7 +432,7 @@ impl AcpTurnProjector {
         for id in &self.wave.tool_ids {
             if let Some(tracked) = self.tools.get_mut(id)
                 && let (Ok(call_id), Ok(tool_name)) = (
-                    id.parse::<ToolCallId>(),
+                    tracked.observation_id.parse::<ToolCallId>(),
                     tracked.tool_name.parse::<ToolName>(),
                 )
                 && let Ok(call) =

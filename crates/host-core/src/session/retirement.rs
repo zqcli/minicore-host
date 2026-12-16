@@ -142,9 +142,6 @@ impl SessionController {
     }
 
     pub(crate) async fn release_host_resources_owned(self: &Arc<Self>) -> Result<(), Fault> {
-        if let Ok(resolver) = self.resources_owned() {
-            resolver.close_external_session(&self.id);
-        }
         self.release_resources(false).await?;
         drop(
             self.store
@@ -346,7 +343,10 @@ impl SessionController {
             .lock()
             .expect("Session resources mutex poisoned")
             .take();
-        drop((store, lease, resources));
+        if let Some(resolver) = resources {
+            resolver.close_external_session(&self.id);
+        }
+        drop((store, lease));
         let mut s = self.lock();
         s.lifecycle.releasing = false;
         s.lifecycle.released = true;

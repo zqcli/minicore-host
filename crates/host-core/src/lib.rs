@@ -10,6 +10,7 @@ mod backend;
 mod collaboration;
 pub mod compaction;
 pub mod config;
+pub mod extensions;
 pub mod hooks;
 pub use hooks::*;
 pub mod local_tools;

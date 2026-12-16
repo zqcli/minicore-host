@@ -144,8 +144,18 @@ impl SessionController {
                 previous_coverage,
                 CancellationToken::new(),
             );
-            let act = &state.compactor.active.as_ref().expect("accepted").activity;
-            let receipt = self.compact_receipt(&state, op_id, act);
+            let work = state.compactor.active.as_ref().expect("accepted");
+            let receipt = self.compact_receipt(&state, op_id, &work.activity);
+            let external = state.external.session.clone().map(|external_session| {
+                crate::ExternalAgentCompactionRequest {
+                    session_id: self.id.clone(),
+                    config: info.config.clone(),
+                    external_session,
+                    context: state.external.context.clone(),
+                    cancellation: work.cancellation.clone(),
+                }
+            });
+            let epoch = state.binding_epoch;
             self.spawn_compaction_task(&mut state, binding.clone(), true, async move |owner| {
                 match native {
                     Some((prompts, preparation, snapshot)) => {
@@ -153,7 +163,11 @@ impl SessionController {
                             .run_manual(&binding, &info.config, snapshot, preparation, prompts)
                             .await
                     }
-                    None => owner.run_external(&binding, info.config, resolver).await,
+                    None => {
+                        owner
+                            .run_external(&binding, external, epoch, resolver)
+                            .await
+                    }
                 }
             });
             Ok((receipt, rec))

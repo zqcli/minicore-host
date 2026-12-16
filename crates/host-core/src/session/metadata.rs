@@ -147,7 +147,7 @@ impl SessionController {
         })
     }
 
-    fn record(&self, state: &SessionState) -> SessionRecord {
+    pub(in crate::session) fn record(&self, state: &SessionState) -> SessionRecord {
         let mut r = state
             .metadata
             .record_base
@@ -157,10 +157,17 @@ impl SessionController {
         r
     }
 
-    async fn save_record(&self, candidate: Option<SessionRecord>) -> Result<(), Fault> {
-        if let Some(saved) = candidate
-            && let Some(store) = self.store_owned()
-        {
+    pub(in crate::session) async fn save_record(
+        &self,
+        candidate: Option<SessionRecord>,
+    ) -> Result<(), Fault> {
+        if let Some(saved) = candidate {
+            let store = self.store_owned().ok_or_else(|| {
+                err(
+                    FaultKind::SessionHistoryWriteFailed,
+                    "Session metadata store is unavailable",
+                )
+            })?;
             #[cfg(test)]
             let gate = self.lock().metadata.save_gate.clone();
             #[cfg(test)]
@@ -226,12 +233,13 @@ impl SessionController {
             if !host_config.model_supports_web_search(fallback) {
                 cfg.web_search = None;
             }
-            let cand = self.persistent_candidate(&s, &cfg, s.info.title.clone(), rev, true);
+            let cand = self.persistent_candidate(&s, &cfg, s.info.title.clone(), rev);
             (cand, from, to, nr, rev, cfg)
         };
         self.save_record(candidate.clone()).await?;
         let labels = {
             let mut s = self.lock();
+            s.binding_epoch += 1;
             s.external.context = None;
             s.info.config = config;
             s.info.config_revision = next_rev;
@@ -434,13 +442,7 @@ impl SessionController {
                 ));
             }
             let rev = next_cfg_rev(s.info.config_revision)?;
-            let mut cand = self.persistent_candidate(
-                &s,
-                &config,
-                title.clone(),
-                rev,
-                s.info.config.model != config.model,
-            );
+            let mut cand = self.persistent_candidate(&s, &config, title.clone(), rev);
             if let Some(rec) = &mut cand {
                 rec.data.prompt_inheritance.apply(&request.changes.config);
             }
@@ -479,7 +481,8 @@ impl SessionController {
             .prompt_inheritance
             .apply(&request.changes.config);
         let title_changed = s.info.title != title;
-        if s.info.config.model != config.model {
+        if binding_changed(&s.info.config, &config) {
+            s.binding_epoch += 1;
             s.external.context = None;
         }
         s.info.config = config;
@@ -519,11 +522,10 @@ impl SessionController {
         config: &SessionConfig,
         title: Option<String>,
         rev: u64,
-        clear_ext_ctx: bool,
     ) -> Option<SessionRecord> {
         (state.info.mode == StorageMode::Persistent).then(|| {
             let mut rec = self.record(state);
-            if clear_ext_ctx {
+            if binding_changed(&state.info.config, config) {
                 rec.data.external_context = None;
             }
             rec.data.effective_config = config.clone();
@@ -532,6 +534,10 @@ impl SessionController {
             rec
         })
     }
+}
+
+fn binding_changed(current: &SessionConfig, next: &SessionConfig) -> bool {
+    current.model != next.model || current.external_agent != next.external_agent
 }
 
 fn next_cfg_rev(rev: u64) -> Result<u64, Fault> {

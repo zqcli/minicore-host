@@ -4,7 +4,7 @@ use super::{mcp::MINICORE_MCP_SERVER_NAME, protocol::PermissionHandler};
 use crate::{ApprovalRisk, ExternalAgentTurnSink};
 use minicore_host_protocol::{ApprovalMode, BuiltinToolsPolicy};
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 use tokio_util::sync::CancellationToken;
 
 /// Normalized tool identity extracted from an ACP `tool_call` / `tool_call_update`.
@@ -18,7 +18,7 @@ pub struct NormalizedToolCall {
 /// Unwraps AGY's MCP tool call wrappers (`call_mcp_tool` with
 /// `ServerName == "minicore"` or direct `mcp_minicore_<tool>`) into MiniCore's
 /// canonical tool name and argument object.
-pub fn unwrap_acp_tool_call(update: &Value) -> NormalizedToolCall {
+pub fn normalize_for_display(update: &Value) -> NormalizedToolCall {
     let raw_name = update
         .get("name")
         .and_then(Value::as_str)
@@ -110,12 +110,65 @@ pub fn unwrap_acp_tool_call(update: &Value) -> NormalizedToolCall {
     }
 }
 
-/// Checks whether an ACP `session/request_permission` payload targets MiniCore's MCP server.
-pub fn is_minicore_mcp_permission(request: &Value) -> bool {
-    let Some(tool_call) = request.get("toolCall") else {
+// This route only lets the peer reach the MCP server. The Host decides there.
+fn classify_permission(request: &Value, registered: &HashSet<String>) -> bool {
+    let call = &request["toolCall"];
+    if call["toolCallId"]
+        .as_str()
+        .is_none_or(|id| id.trim().is_empty())
+        || request["options"]
+            .as_array()
+            .and_then(|options| once_option(options, "allow_once"))
+            .is_none()
+    {
+        return false;
+    }
+    let Some(raw) = call["name"].as_str() else {
         return false;
     };
-    unwrap_acp_tool_call(tool_call).is_minicore_mcp
+    let input = call.get("rawInput").or_else(|| call.get("args"));
+    if input.is_some_and(|v| !v.is_object())
+        || (call.get("rawInput").is_some() && call.get("args").is_some())
+    {
+        return false;
+    }
+    let input = input.unwrap_or(&Value::Null);
+    let name = if raw == "call_mcp_tool" {
+        if input["ServerName"] != MINICORE_MCP_SERVER_NAME
+            || ["Arguments", "arguments"]
+                .iter()
+                .any(|key| input.get(*key).is_some_and(|a| !a.is_object()))
+        {
+            return false;
+        }
+        input["ToolName"].as_str()
+    } else {
+        raw.strip_prefix("mcp_minicore_")
+            .or_else(|| raw.strip_prefix("minicore:"))
+    };
+    let Some(name) = name.filter(|name| registered.contains(*name)) else {
+        return false;
+    };
+    [request, call, input].iter().all(|v| {
+        ["ServerName", "serverName", "server_name"]
+            .iter()
+            .all(|key| {
+                v.get(*key)
+                    .is_none_or(|server| server == MINICORE_MCP_SERVER_NAME)
+            })
+            && ["ToolName", "toolName", "tool_name"]
+                .iter()
+                .all(|key| v.get(*key).is_none_or(|tool| tool == name))
+    })
+}
+
+fn once_option<'a>(options: &'a [Value], kind: &str) -> Option<&'a str> {
+    let mut matches = options.iter().filter(|o| o["kind"] == kind);
+    let id = matches.next()?["optionId"].as_str()?;
+    (!id.trim().is_empty()
+        && matches.next().is_none()
+        && options.iter().filter(|o| o["optionId"] == id).count() == 1)
+        .then_some(id)
 }
 
 fn normalize_arguments(value: Value) -> Value {
@@ -123,7 +176,7 @@ fn normalize_arguments(value: Value) -> Value {
         Value::Object(mut map) => {
             // AGY injects a synthetic `toolSummary` field into eager MCP tool
             // calls and strips it before forwarding to `tools/call`. Remove it
-            // here so argument correlation and tool cards match native payloads.
+            // here to keep display payloads concise.
             map.remove("toolSummary");
             Value::Object(map)
         }
@@ -156,8 +209,10 @@ pub(super) fn build_permission_handler(
     builtin_tools: BuiltinToolsPolicy,
     sink: Arc<dyn ExternalAgentTurnSink>,
     cancellation: CancellationToken,
+    registered: Arc<HashSet<String>>,
 ) -> PermissionHandler {
     Arc::new(move |params: Value| {
+        let is_minicore = classify_permission(&params, &registered);
         let sink = Arc::clone(&sink);
         let cancellation = cancellation.clone();
         Box::pin(async move {
@@ -172,40 +227,31 @@ pub(super) fn build_permission_handler(
                 return json!({ "outcome": { "outcome": "cancelled" } });
             }
 
-            let is_minicore = is_minicore_mcp_permission(&params);
             let options = params
                 .get("options")
                 .and_then(Value::as_array)
-                .cloned()
+                .map(Vec::as_slice)
                 .unwrap_or_default();
 
-            if !is_minicore && builtin_tools == BuiltinToolsPolicy::Deny {
-                return pick_permission_outcome(&options, false);
+            if is_minicore {
+                return pick_permission_outcome(options, true);
+            }
+            if builtin_tools == BuiltinToolsPolicy::Deny {
+                return pick_permission_outcome(options, false);
             }
 
             match approval {
-                ApprovalMode::Auto => pick_permission_outcome(&options, true),
+                ApprovalMode::Auto => pick_permission_outcome(options, true),
                 ApprovalMode::Ask => {
-                    let unwrapped = params
-                        .get("toolCall")
-                        .map(unwrap_acp_tool_call)
-                        .filter(|norm| !norm.tool_name.is_empty());
-                    let raw_tool_name = params
+                    let tool_name = params
                         .pointer("/toolCall/name")
                         .and_then(Value::as_str)
                         .unwrap_or("acp_tool");
-                    let tool_name = unwrapped
-                        .as_ref()
-                        .map(|norm| norm.tool_name.as_str())
-                        .unwrap_or(raw_tool_name);
-                    let fallback_title = params
+                    let title = params
                         .pointer("/toolCall/title")
                         .and_then(Value::as_str)
                         .unwrap_or(tool_name);
-                    let prompt = match unwrapped.as_ref().filter(|n| n.is_minicore_mcp) {
-                        Some(norm) => format!("Allow tool `{}` for this call?", norm.tool_name),
-                        None => format!("Allow Antigravity action: {fallback_title}?"),
-                    };
+                    let prompt = format!("Allow Antigravity action `{tool_name}`: {title}?");
                     let approved = sink
                         .request_approval(&call_id, tool_name, prompt, ApprovalRisk::Medium)
                         .await
@@ -213,7 +259,7 @@ pub(super) fn build_permission_handler(
                     if cancellation.is_cancelled() {
                         json!({ "outcome": { "outcome": "cancelled" } })
                     } else {
-                        pick_permission_outcome(&options, approved)
+                        pick_permission_outcome(options, approved)
                     }
                 }
             }
@@ -225,11 +271,7 @@ fn pick_permission_outcome(options: &[Value], allow: bool) -> Value {
     // Host approves or rejects this invocation only. Never upgrade that decision
     // to a persistent rule based on option ordering or opaque option IDs.
     let kind = if allow { "allow_once" } else { "reject_once" };
-    let option_id = options
-        .iter()
-        .filter(|option| option.get("kind").and_then(Value::as_str) == Some(kind))
-        .filter_map(|option| option.get("optionId").and_then(Value::as_str))
-        .find(|id| !id.is_empty());
+    let option_id = once_option(options, kind);
     if let Some(option_id) = option_id {
         json!({ "outcome": { "outcome": "selected", "optionId": option_id } })
     } else {

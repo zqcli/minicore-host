@@ -147,6 +147,7 @@ pub(in crate::session) struct SessionState {
     pub(in crate::session) live_output: live_output::LiveOutputState,
     pub(in crate::session) team: team_slot::TeamSlot,
     pub(in crate::session) external: runner::ExternalAgentState,
+    pub(in crate::session) binding_epoch: u64,
 }
 impl SessionState {
     pub(in crate::session) fn next_runner_rev(&mut self) -> u64 {
@@ -218,6 +219,7 @@ impl SessionController {
             ..Default::default()
         };
         let state = SessionState {
+            binding_epoch: 0,
             info: SessionInfo {
                 created_at,
                 last_activity_at: created_at,

@@ -4,6 +4,7 @@
 use super::types::{PermissionHandler, RpcErrorPayload};
 use minicore_host_protocol::{Fault, FaultKind};
 use serde_json::{Value, json};
+use std::time::Duration;
 use std::{
     collections::HashMap,
     sync::{
@@ -16,26 +17,33 @@ use tokio::{
     process::{Child, ChildStderr, ChildStdin, ChildStdout},
     sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot},
 };
+use tokio_util::sync::CancellationToken;
 
 const MAX_STDOUT_LINE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_STDERR_TAIL_BYTES: usize = 8 * 1024;
 const AUTH_STDOUT_PREFIX: &str = "Open the following link to authenticate the ACP server:";
 
 #[derive(Clone)]
+pub(super) struct TurnPermissionBinding {
+    pub(super) handler: PermissionHandler,
+    pub(super) detached: CancellationToken,
+}
+
 pub(super) struct SessionListener {
     pub(super) updates: mpsc::UnboundedSender<Value>,
-    pub(super) permission: PermissionHandler,
+    pub(super) permission: TurnPermissionBinding,
 }
 
 pub(super) struct ClientInner {
+    pub(super) force_cancel: CancellationToken,
     pub(super) stdin: AsyncMutex<ChildStdin>,
     pub(super) child: AsyncMutex<Option<Child>>,
     pub(super) next_id: AtomicU64,
     pub(super) pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value, RpcErrorPayload>>>>,
     pub(super) listeners: Mutex<HashMap<String, SessionListener>>,
-    /// Latest `usage_update` received for a session while no turn listener was attached
-    /// (for example during `session/new`, `session/resume`, or config updates).
-    pub(super) buffered_usage_updates: Mutex<HashMap<String, Value>>,
+    /// Only the initial (session/new or load) generation is replayable.
+    /// None permanently closes the setup window for this session ID.
+    pub(super) buffered_usage_updates: Mutex<HashMap<String, Option<Value>>>,
     /// Command catalogs can arrive during session creation/resume, before any
     /// listener exists, and remain valid until replaced by another announcement.
     pub(super) session_commands: Mutex<HashMap<String, Vec<String>>>,
@@ -59,7 +67,11 @@ pub(super) fn spawn_io_loops(
 
     let read_inner = Arc::clone(inner);
     tokio::spawn(async move {
-        stdout_loop(read_inner, stdout).await;
+        tokio::select! {
+            _ = read_inner.force_cancel.cancelled() => {},
+            _ = stdout_loop(read_inner.clone(), stdout) => {},
+        }
+        reap(&read_inner).await;
     });
 }
 
@@ -96,20 +108,63 @@ pub(super) async fn write_json_line(inner: &ClientInner, value: &Value) -> Resul
         )
     })?;
     bytes.push(b'\n');
-    let mut stdin = inner.stdin.lock().await;
-    stdin.write_all(&bytes).await.map_err(|err| {
+    // Dropping a write future may leave a partial JSON line in the pipe.
+    struct Writing<'a>(Option<&'a ClientInner>);
+    impl Drop for Writing<'_> {
+        fn drop(&mut self) {
+            if let Some(inner) = self.0 {
+                force_close(inner);
+            }
+        }
+    }
+    let write = async {
+        let mut stdin = inner.stdin.lock().await;
+        let mut guard = Writing(Some(inner));
+        if inner.force_cancel.is_cancelled() {
+            return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+        }
+        stdin.write_all(&bytes).await?;
+        stdin.flush().await?;
+        guard.0 = None;
+        Ok(())
+    };
+    let result = tokio::select! {
+        biased;
+        _ = inner.force_cancel.cancelled() => Err(std::io::Error::from(std::io::ErrorKind::Interrupted)),
+        res = tokio::time::timeout(Duration::from_secs(5), write) => {
+            res.unwrap_or_else(|_| Err(std::io::Error::from(std::io::ErrorKind::TimedOut)))
+        }
+    };
+    result.map_err(|err| {
+        force_close(inner);
         Fault::new(
             FaultKind::TurnModelRequestFailed,
-            format!("failed to write to ACP stdin: {err}"),
+            format!("failed to write ACP stdin: {err}"),
         )
-    })?;
-    stdin.flush().await.map_err(|err| {
-        Fault::new(
-            FaultKind::TurnModelRequestFailed,
-            format!("failed to flush ACP stdin: {err}"),
-        )
-    })?;
-    Ok(())
+    })
+}
+
+pub(super) fn force_close(inner: &ClientInner) {
+    inner.closed.store(true, Ordering::SeqCst);
+    inner.force_cancel.cancel();
+    fail_all_pending(inner, -32001, "ACP transport closed");
+}
+
+pub(super) async fn reap(inner: &ClientInner) {
+    let mut child = inner.child.lock().await;
+    let Some(process) = child.as_mut() else {
+        return;
+    };
+    if let Err(err) = process.start_kill() {
+        tracing::error!(%err,"failed to kill ACP process");
+    }
+    match tokio::time::timeout(Duration::from_secs(3), process.wait()).await {
+        Ok(Ok(_)) => {
+            child.take();
+        }
+        Ok(Err(err)) => tracing::error!(%err,"failed to reap ACP process"),
+        Err(_) => tracing::error!("timed out reaping ACP process"),
+    }
 }
 
 pub(super) fn fail_all_pending(inner: &ClientInner, code: i64, message: &str) {
@@ -169,6 +224,7 @@ async fn stdout_loop(inner: Arc<ClientInner>, stdout: ChildStdout) {
         }
     }
     inner.closed.store(true, Ordering::SeqCst);
+    inner.force_cancel.cancel();
     fail_all_pending(&inner, -32001, "ACP stdout stream closed");
 }
 
@@ -216,22 +272,28 @@ fn dispatch_frame(inner: &Arc<ClientInner>, mut msg: Value) {
     if has_id {
         // Server-initiated request (e.g., `session/request_permission`).
         let id = msg.get_mut("id").map(Value::take).unwrap_or(Value::Null);
+        let sid = params
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let binding = inner
+            .listeners
+            .lock()
+            .expect("listeners mutex poisoned")
+            .get(sid)
+            .map(|l| l.permission.clone());
         let inner_clone = Arc::clone(inner);
         tokio::spawn(async move {
             let reply = if method == "session/request_permission" {
-                let sid = params
-                    .get("sessionId")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let handler = inner_clone
-                    .listeners
-                    .lock()
-                    .expect("listeners mutex poisoned")
-                    .get(sid)
-                    .map(|l| Arc::clone(&l.permission));
-                let result = match handler {
-                    Some(h) => h(params).await,
-                    None => json!({ "outcome": { "outcome": "cancelled" } }),
+                let cancelled = || json!({"outcome":{"outcome":"cancelled"}});
+                let result = match binding {
+                    Some(binding) => tokio::select! {
+                        biased;
+                        _ = binding.detached.cancelled() => cancelled(),
+                        _ = inner_clone.force_cancel.cancelled() => return,
+                        reply = async { (binding.handler)(params).await } => reply,
+                    },
+                    None => cancelled(),
                 };
                 json!({
                     "jsonrpc": "2.0",
@@ -285,11 +347,13 @@ fn dispatch_frame(inner: &Arc<ClientInner>, mut msg: Value) {
                 if !sid.is_empty()
                     && update.get("sessionUpdate").and_then(Value::as_str) == Some("usage_update")
                 {
-                    inner
+                    let mut usage = inner
                         .buffered_usage_updates
                         .lock()
-                        .expect("buffered usage updates mutex poisoned")
-                        .insert(sid.to_owned(), update);
+                        .expect("buffered usage updates mutex poisoned");
+                    if !matches!(usage.get(sid), Some(None)) {
+                        usage.insert(sid.to_owned(), Some(update));
+                    }
                 }
                 return;
             }

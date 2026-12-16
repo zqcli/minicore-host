@@ -168,9 +168,8 @@ impl SessionController {
         else {
             return Err(inactive_output());
         };
-        let (call, is_native, turn_id_ref) = (
+        let (call, turn_id_ref) = (
             invocation.tool_call_id.clone(),
-            active.info.config.source.is_native(),
             self.turn_identity(&active.info),
         );
         let rec = s
@@ -181,7 +180,7 @@ impl SessionController {
             .filter(|r| {
                 r.data.result.is_none()
                     && r.data.state.name == invocation.tool_name.as_str()
-                    && (!is_native || r.data.arguments == invocation.arguments)
+                    && r.data.arguments == invocation.arguments
                     && r.owned_output
                         .as_ref()
                         .is_none_or(|l| l.load(Ordering::SeqCst))

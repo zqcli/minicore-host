@@ -63,6 +63,42 @@ async fn dispatcher_preserves_response_errors_permissions_and_buffered_updates()
             .unwrap(),
         params
     );
+    dispatch_frame(
+        &client.inner,
+        json!({"id":"stale","method":"session/request_permission","params":params}),
+    );
+    client.detach_session("session");
+    dispatch_frame(
+        &client.inner,
+        json!({"method":"session/update","params":{"sessionId":"session","update":usage}}),
+    );
+    let (next, mut next_updates) = mpsc::unbounded_channel();
+    let (calls, mut calls_rx) = mpsc::unbounded_channel();
+    client.attach_session(
+        "session".into(),
+        next,
+        Arc::new(move |params| {
+            calls.send(params).unwrap();
+            Box::pin(async { Value::Null })
+        }),
+    );
+    assert!(next_updates.try_recv().is_err());
+    let live_request = json!({"sessionId":"session","toolCall":{"toolCallId":"next"}});
+    dispatch_frame(
+        &client.inner,
+        json!({"id":"new","method":"session/request_permission","params":live_request}),
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), calls_rx.recv())
+            .await
+            .unwrap(),
+        Some(live_request)
+    );
+    assert!(requested.try_recv().is_err());
+    let pending = client.start_request("test", Value::Null).await.unwrap();
+    assert_eq!(client.inner.pending.lock().unwrap().len(), 1);
+    drop(pending);
+    assert!(client.inner.pending.lock().unwrap().is_empty());
     client.shutdown().await;
 }
 
@@ -123,4 +159,26 @@ async fn command_catalog_wait_handles_notifications_timeout_cancellation_and_clo
     assert!(futures_util::poll!(&mut closed).is_pending());
     client.shutdown().await;
     assert!(closed.await.unwrap_err().message().contains("closed"));
+}
+
+#[tokio::test]
+async fn force_close_interrupts_a_blocked_writer_and_reaps_without_stdin() {
+    let client = AcpClient::spawn(
+        if cfg!(windows) { "python" } else { "python3" },
+        &["-c".into(), "import sys; sys.stdin.read()".into()],
+        &std::env::current_dir().unwrap(),
+        &std::env::vars().collect(),
+    )
+    .unwrap();
+    let _blocked = client.inner.stdin.lock().await;
+    let request = client.start_request("blocked", Value::Null);
+    tokio::pin!(request);
+    assert!(futures_util::poll!(&mut request).is_pending());
+    assert_eq!(client.inner.pending.lock().unwrap().len(), 1);
+    client.force_close();
+    assert!(request.await.is_err());
+    assert!(!client.is_alive());
+    assert!(client.inner.pending.lock().unwrap().is_empty());
+    client.shutdown().await;
+    assert!(client.inner.child.lock().await.is_none());
 }

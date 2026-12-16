@@ -1,6 +1,6 @@
 use super::*;
 use crate::acp::{
-    permissions::unwrap_acp_tool_call, protocol::AcpUsage, usage::acp_usage_to_runtime,
+    permissions::normalize_for_display, protocol::AcpUsage, usage::acp_usage_to_runtime,
 };
 
 #[test]
@@ -16,7 +16,7 @@ fn unwraps_call_mcp_tool_for_minicore_server() {
             "Arguments": { "command": "git status" }
         }
     });
-    let norm = unwrap_acp_tool_call(&update);
+    let norm = normalize_for_display(&update);
     assert!(norm.is_minicore_mcp);
     assert_eq!(norm.tool_name, "bash");
     assert_eq!(norm.arguments, json!({ "command": "git status" }));
@@ -58,7 +58,26 @@ enum CommitFault {
 }
 
 impl ExternalAgentTurnSink for RecordingSink {
-    fn begin_model_step(&self, _response_index: u64) {}
+    fn begin_model_step(&self, index: u64) -> u32 {
+        index as u32
+    }
+    fn execute_host_tool<'a>(
+        &'a self,
+        _: &'a str,
+        _: Value,
+        _: tokio_util::sync::CancellationToken,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<ToolResultHistory, Fault>> + Send + 'a>,
+    > {
+        unreachable!()
+    }
+    fn try_complete_turn(
+        &self,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Option<String>, Fault>> + Send + '_>,
+    > {
+        unreachable!()
+    }
     fn emit_model_delta(&self, _response_index: u64, _channel: &str, _delta: &str) {}
     fn start_tool_call(
         &self,
@@ -128,13 +147,11 @@ async fn projector_submission_failures_preserve_accepted_payload_and_do_not_repl
             commit_fault: Some(fault),
             ..Default::default()
         });
-        let correlator = Arc::new(McpCallCorrelator::new());
-        let cancellation = tokio_util::sync::CancellationToken::new();
         let mut projector = AcpTurnProjector::new(
             LoopId::new().unwrap(),
             "agy/gemini-4-hydrogen".parse().unwrap(),
             ReasoningPreference::High,
-            correlator.clone(),
+            Default::default(),
             sink.clone(),
         );
         for update in [
@@ -144,7 +161,6 @@ async fn projector_submission_failures_preserve_accepted_payload_and_do_not_repl
         ] {
             projector.handle_update(&update).await.unwrap();
         }
-        correlator.register_active_call("pending".into(), cancellation.clone());
         let err = projector
             .handle_update(&json!({
                 "sessionUpdate": "tool_call_update", "toolCallId": "pending", "status": "completed"
@@ -156,7 +172,6 @@ async fn projector_submission_failures_preserve_accepted_payload_and_do_not_repl
             Some(minicore_host_protocol::FaultKind::SessionHistoryWriteFailed)
         );
         assert!(projector.finish(None, true).await.is_err());
-        assert!(cancellation.is_cancelled());
         assert!(!projector.has_unsettled_tools());
         projector.finish(None, true).await.unwrap();
         assert_eq!(
@@ -195,7 +210,7 @@ async fn projector_reports_zero_context_usage() {
         LoopId::new().unwrap(),
         "agy/gemini-4-hydrogen".parse().unwrap(),
         ReasoningPreference::High,
-        Arc::new(McpCallCorrelator::new()),
+        Default::default(),
         Arc::clone(&sink) as Arc<dyn ExternalAgentTurnSink>,
     );
     projector
@@ -220,7 +235,7 @@ async fn projector_flushes_pre_steer_wave_reports_live_telemetry_and_omits_multi
         LoopId::new().unwrap(),
         "agy/gemini-4-hydrogen".parse().unwrap(),
         ReasoningPreference::High,
-        Arc::new(McpCallCorrelator::new()),
+        Default::default(),
         Arc::clone(&sink) as Arc<dyn ExternalAgentTurnSink>,
     );
 
@@ -344,7 +359,7 @@ async fn projector_preserves_timing_on_single_wave_turn() {
         LoopId::new().unwrap(),
         "agy/gemini-4-hydrogen".parse().unwrap(),
         ReasoningPreference::Low,
-        Arc::new(McpCallCorrelator::new()),
+        Default::default(),
         Arc::clone(&sink) as Arc<dyn ExternalAgentTurnSink>,
     );
     projector
@@ -386,7 +401,7 @@ async fn projector_omits_timing_when_steered_before_first_chunk() {
         LoopId::new().unwrap(),
         "agy/gemini-4-hydrogen".parse().unwrap(),
         ReasoningPreference::Low,
-        Arc::new(McpCallCorrelator::new()),
+        Default::default(),
         Arc::clone(&sink) as Arc<dyn ExternalAgentTurnSink>,
     );
     // Steer arrives while wave 0 is still empty.
@@ -430,15 +445,13 @@ async fn projector_omits_timing_when_steered_before_first_chunk() {
 }
 
 #[tokio::test]
-async fn projector_finish_cancels_unsettled_mcp_call_from_an_earlier_wave() {
+async fn projector_finish_seals_unsettled_observation_from_an_earlier_wave() {
     let sink = Arc::new(RecordingSink::default());
-    let correlator = Arc::new(McpCallCorrelator::new());
-    let call_token = tokio_util::sync::CancellationToken::new();
     let mut projector = AcpTurnProjector::new(
         LoopId::new().unwrap(),
         "agy/gemini-4-hydrogen".parse().unwrap(),
         ReasoningPreference::Low,
-        Arc::clone(&correlator),
+        Default::default(),
         Arc::clone(&sink) as Arc<dyn ExternalAgentTurnSink>,
     );
     projector
@@ -455,7 +468,6 @@ async fn projector_finish_cancels_unsettled_mcp_call_from_an_earlier_wave() {
         }))
         .await
         .unwrap();
-    correlator.register_active_call("call_dangling".into(), call_token.clone());
     // Another parallel tool seals the first assistant wave while this call is
     // still running, then visible output opens a newer wave.
     projector
@@ -486,15 +498,11 @@ async fn projector_finish_cancels_unsettled_mcp_call_from_an_earlier_wave() {
         )
         .await
         .unwrap();
-    assert!(
-        call_token.is_cancelled(),
-        "settling dangling MCP tool call must cancel its active execution token"
-    );
     let items = sink.committed.lock().unwrap();
     let result = items
         .iter()
         .find_map(|item| match item {
-            HistoryItem::ToolResult(r) if r.call_id.as_str() == "call_dangling" => Some(r),
+            HistoryItem::ToolResult(r) if r.call_id.as_str() == "po_0" => Some(r),
             _ => None,
         })
         .expect("synthesized tool result");
@@ -520,7 +528,13 @@ async fn permission_cancellation_wins_before_or_during_approval() {
             cancel_on_approval: Some(cancellation.clone()),
             ..RecordingSink::default()
         });
-        let handler = build_permission_handler(mode, BuiltinToolsPolicy::Allow, sink, cancellation);
+        let handler = build_permission_handler(
+            mode,
+            BuiltinToolsPolicy::Allow,
+            sink,
+            cancellation,
+            Default::default(),
+        );
         let result = handler(json!({
             "toolCall": {"toolCallId": "call_approval", "name": "read_file"},
             "options": [
@@ -544,7 +558,7 @@ fn unwrap_eager_mcp_tool_call_strips_synthetic_tool_summary() {
             "toolSummary": "Inspect team status"
         }
     });
-    let norm = unwrap_acp_tool_call(&update);
+    let norm = normalize_for_display(&update);
     assert!(norm.is_minicore_mcp);
     assert_eq!(norm.tool_name, "agent");
     assert_eq!(
@@ -561,11 +575,63 @@ fn unwrap_eager_mcp_tool_call_strips_synthetic_tool_summary() {
             "toolSummary": "Edit lib.rs"
         }
     });
-    let norm2 = unwrap_acp_tool_call(&title_only);
+    let norm2 = normalize_for_display(&title_only);
     assert!(norm2.is_minicore_mcp);
     assert_eq!(norm2.tool_name, "edit");
     assert_eq!(
         norm2.arguments,
         json!({ "path": "src/lib.rs", "old_text": "a", "new_text": "b" })
     );
+}
+
+#[tokio::test]
+async fn only_unambiguous_registered_routes_can_bypass_builtin_deny() {
+    use crate::acp::permissions::build_permission_handler;
+    use minicore_host_protocol::{ApprovalMode, BuiltinToolsPolicy};
+    for mode in [ApprovalMode::Ask, ApprovalMode::Auto] {
+        let handler = build_permission_handler(
+            mode,
+            BuiltinToolsPolicy::Deny,
+            Arc::new(RecordingSink::default()),
+            Default::default(),
+            Arc::new(HashSet::from(["read".into()])),
+        );
+        for (call, id) in [
+            (
+                json!({"name":"call_mcp_tool","rawInput":{"ServerName":"minicore","ToolName":"read","Arguments":{}}}),
+                "yes",
+            ),
+            (json!({"name":"minicore:read"}), "yes"),
+            (json!({"name":"mcp_minicore_read"}), "yes"),
+            (json!({"title":"Run mcp_minicore_read"}), "no"),
+            (
+                json!({"name":"mcp_minicore_read","rawInput":{"ServerName":"other"}}),
+                "no",
+            ),
+            (json!({"name":"minicore:read","rawInput":[]}), "no"),
+            (json!({"name":"minicore:unknown"}), "no"),
+            (
+                json!({"name":"call_mcp_tool","rawInput":{"ServerName":"minicore","ToolName":"read","Arguments":null}}),
+                "no",
+            ),
+            (
+                json!({"name":"call_mcp_tool","rawInput":{"ServerName":"minicore","serverName":"other","ToolName":"read"}}),
+                "no",
+            ),
+            (
+                json!({"name":"other","rawInput":{"ServerName":"minicore","ToolName":"read"}}),
+                "no",
+            ),
+        ] {
+            let mut request = json!({"toolCall":call,"options":[{"optionId":"yes","kind":"allow_once"},{"optionId":"no","kind":"reject_once"}]});
+            assert_eq!(handler(request.clone()).await["outcome"]["optionId"], "no");
+            request["toolCall"]["toolCallId"] = json!("remote");
+            assert_eq!(handler(request.clone()).await["outcome"]["optionId"], id);
+            request["options"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"optionId":"extra","kind":"allow_once"}));
+            assert_eq!(handler(request).await["outcome"]["optionId"], "no");
+        }
+    }
 }

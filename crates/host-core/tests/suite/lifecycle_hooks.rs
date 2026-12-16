@@ -105,6 +105,7 @@ struct Observer(
 );
 const POINTS: &[HookPoint] = &[
     HookPoint::SessionCreated,
+    HookPoint::ToolcallDecided,
     HookPoint::ToolcallFinished,
     HookPoint::TurnFinished,
     HookPoint::SessionClosed,
@@ -366,9 +367,9 @@ async fn saturated_observer_never_backpressures_turn() {
         outcome(&host, &caller, &target).await,
         ToolResultOutcome::Success
     );
-    assert_eq!(hooks.dropped_observations(), 1);
+    assert_eq!(hooks.dropped_observations(), 2);
     release.notify_one();
-    assert_eq!(rx.recv().await, Some(HookPoint::ToolcallFinished));
+    assert_eq!(rx.recv().await, Some(HookPoint::ToolcallDecided));
     release.notify_one();
 }
 

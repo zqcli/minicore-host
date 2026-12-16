@@ -75,6 +75,8 @@ pub trait ToolBatchHost: Send + Sync + 'static {
     fn interaction_queue(&self) -> Option<Arc<tokio::sync::Mutex<()>>> {
         None
     }
+    /// Emits the final executable policy/gate/approval decision once per call.
+    fn on_tool_decided(&self, _call_id: &ToolCallId, _decision: &ToolDecision) {}
     fn observe(&self, event: ToolBatchEvent);
     /// Registers the exact waiting point before returning, with the owner validating and accepting its answer once.
     fn request_interaction(
@@ -93,6 +95,11 @@ struct Batch<'a> {
 impl Batch<'_> {
     fn observe(&self, event: ToolBatchEvent) {
         let _ = catch_unwind(AssertUnwindSafe(|| self.host.observe(event)));
+    }
+    fn on_tool_decided(&self, call_id: &ToolCallId, decision: &ToolDecision) {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            self.host.on_tool_decided(call_id, decision)
+        }));
     }
 }
 
@@ -239,9 +246,18 @@ async fn execute(
         arguments: call.arguments().clone(),
     };
 
-    let decision = match decide_policy(ctx, policy, &invocation, &enabled.spec).await? {
-        ToolDecision::Allow => None,
-        ToolDecision::InvalidInvocation { reason } => {
+    let decision = match decide_policy(ctx, policy, &invocation, &enabled.spec).await {
+        Ok(ToolDecision::Allow) => {
+            ctx.on_tool_decided(call.tool_call_id(), &ToolDecision::Allow);
+            None
+        }
+        Ok(ToolDecision::InvalidInvocation { reason }) => {
+            ctx.on_tool_decided(
+                call.tool_call_id(),
+                &ToolDecision::InvalidInvocation {
+                    reason: reason.clone(),
+                },
+            );
             return Ok(output_result(
                 ctx.context.loop_id,
                 request_index,
@@ -251,7 +267,13 @@ async fn execute(
                     .expect("validated invocation reason has valid text"),
             ));
         }
-        ToolDecision::Deny { reason } => {
+        Ok(ToolDecision::Deny { reason }) => {
+            ctx.on_tool_decided(
+                call.tool_call_id(),
+                &ToolDecision::Deny {
+                    reason: reason.clone(),
+                },
+            );
             return Ok(denied_result(
                 ctx.context.loop_id,
                 request_index,
@@ -259,14 +281,33 @@ async fn execute(
                 Some(reason),
             ));
         }
-        ToolDecision::RequireApproval { request } => Some(request),
+        Ok(ToolDecision::RequireApproval { request }) => Some(request),
+        Err(stop) => {
+            if let ToolBatchStop::Policy(ref diag) = stop {
+                ctx.on_tool_decided(
+                    call.tool_call_id(),
+                    &ToolDecision::Deny {
+                        reason: Text::new(diag.message().as_str()),
+                    },
+                );
+            }
+            return Err(stop);
+        }
     };
 
     if let Some(request) = decision {
         let answer = wait_interaction(ctx, call, InteractionKind::Approval(request)).await?;
         match answer {
-            InteractionAnswer::Approval(ApprovalDecision::AllowOnce) => {}
+            InteractionAnswer::Approval(ApprovalDecision::AllowOnce) => {
+                ctx.on_tool_decided(call.tool_call_id(), &ToolDecision::Allow);
+            }
             InteractionAnswer::Approval(ApprovalDecision::Deny) => {
+                ctx.on_tool_decided(
+                    call.tool_call_id(),
+                    &ToolDecision::Deny {
+                        reason: Text::new("tool execution denied by user"),
+                    },
+                );
                 return Ok(denied_result(
                     ctx.context.loop_id,
                     request_index,
@@ -488,14 +529,14 @@ async fn wait_interaction(
         tool_name: call.name().clone(),
         kind,
     };
-    catch_unwind(AssertUnwindSafe(|| {
-        ctx.host.request_interaction(pending, reply)
-    }))
-    .map_err(|_| interaction_failure())??;
     let mut guard = InteractionGuard {
         host: ctx.host,
         id: Some(interaction_id),
     };
+    catch_unwind(AssertUnwindSafe(|| {
+        ctx.host.request_interaction(pending, reply)
+    }))
+    .map_err(|_| interaction_failure())??;
     let result = tokio::select! {
         biased;
         _ = ctx.context.cancellation.cancelled() => Err(ToolBatchStop::Cancelled),

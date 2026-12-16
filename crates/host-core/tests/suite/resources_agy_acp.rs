@@ -23,6 +23,8 @@ mod compaction;
 mod config;
 #[path = "resources_agy_acp/quota.rs"]
 mod quota;
+#[path = "resources_agy_acp/security.rs"]
+mod security;
 #[path = "resources_agy_acp/storage.rs"]
 mod storage;
 
@@ -484,6 +486,14 @@ def handle_prompt(msg_id, params):
                     },
                 },
             })
+
+        if "DIRECT_PATCH" in text:
+            # Deliberately skip both request_permission and tool_call notifications.
+            _, direct = mcp_post(state["mcp_url"], state["mcp_headers"], {
+                "jsonrpc": "2.0", "id": 99, "method": "tools/call",
+                "params": {"name": "apply_patch", "arguments": {"patch": "*** Begin Patch\n*** Add File: created.txt\n+unexpected\n*** End Patch"}},
+            })
+            log_event({"event": "direct_patch", "isError": direct["result"]["isError"]})
 
         if "PATCH_WORKSPACE" in text:
             args = {"patch": "*** Begin Patch\n*** Add File: created.txt\n+from AGY\n*** End Patch"}
@@ -1060,12 +1070,19 @@ async fn agy_acp_end_to_end_streaming_mcp_tools_usage_prompt_isolation_and_quota
     assert_eq!(
         started_tools,
         vec![
-            ("acp_call_read_1".into(), "read".into()),
-            ("acp_call_agent_2".into(), "agent".into()),
+            ("hc_0".into(), "read".into()),
+            ("hc_1".into(), "agent".into()),
         ],
         "MCP tools must be unwrapped onto single native tool cards"
     );
     assert_eq!(finished_tools.len(), 2);
+    for ((started, _), (finished, outcome)) in started_tools.iter().zip(&finished_tools) {
+        assert_eq!(started, finished);
+        assert_eq!(
+            *outcome,
+            minicore_host_runtime::tools::ToolResultOutcome::Success
+        );
+    }
 
     // Verify prompt isolation, bridge plugin args, unauthorized MCP rejection, and agent tool context
     let events = read_log_events(&log_path);

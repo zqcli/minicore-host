@@ -44,7 +44,7 @@ impl TranscriptState {
                     pending.extend(tool_keys(a));
                 }
                 HistoryItem::ToolResult(r) => {
-                    pending.remove(&(r.request_index, &r.call_id));
+                    pending.remove(&(r.request_index, &r.call_id, &r.tool_name));
                 }
                 _ => {}
             }
@@ -55,10 +55,15 @@ impl TranscriptState {
                     if a.loop_id == loop_id && u64::from(a.request_index) == next =>
                 {
                     next += 1;
-                    pending.extend(tool_keys(a));
+                    for key in tool_keys(a) {
+                        if !pending.insert(key) {
+                            return Err(stale_history());
+                        }
+                    }
                 }
                 HistoryItem::ToolResult(r)
-                    if r.loop_id == loop_id && pending.remove(&(r.request_index, &r.call_id)) => {}
+                    if r.loop_id == loop_id
+                        && pending.remove(&(r.request_index, &r.call_id, &r.tool_name)) => {}
                 _ => return Err(stale_history()),
             }
         }
@@ -102,9 +107,15 @@ impl TranscriptState {
 
 fn tool_keys(
     a: &minicore_host_runtime::AssistantHistory,
-) -> impl Iterator<Item = (u32, &minicore_host_runtime::ToolCallId)> {
+) -> impl Iterator<
+    Item = (
+        u32,
+        &minicore_host_runtime::ToolCallId,
+        &minicore_host_runtime::tools::ToolName,
+    ),
+> {
     a.content.iter().filter_map(move |part| match part {
-        AssistantPart::ToolCall(call) => Some((a.request_index, call.tool_call_id())),
+        AssistantPart::ToolCall(call) => Some((a.request_index, call.tool_call_id(), call.name())),
         _ => None,
     })
 }

@@ -64,6 +64,47 @@ impl minicore_host_runtime::tools::ToolBatchHost for SessionToolHost {
     fn observe(&self, event: minicore_host_runtime::tools::ToolBatchEvent) {
         self.session.observe_tool_event(&self.turn_id, event);
     }
+    fn on_tool_decided(
+        &self,
+        call_id: &minicore_host_runtime::ToolCallId,
+        decision: &minicore_host_runtime::tools::ToolDecision,
+    ) {
+        let Some(dispatcher) = self.session.access.observers.upgrade() else {
+            return;
+        };
+        let turn = {
+            let state = self.session.lock();
+            state
+                .runner
+                .active
+                .as_ref()
+                .filter(|a| a.info.id == self.turn_id)
+                .map(|a| self.session.turn_identity(&a.info))
+        };
+        let Some(turn) = turn else { return };
+        let gate_decision = match decision {
+            minicore_host_runtime::tools::ToolDecision::Allow => crate::ToolcallGateDecision::Allow,
+            minicore_host_runtime::tools::ToolDecision::Deny { reason }
+            | minicore_host_runtime::tools::ToolDecision::InvalidInvocation { reason } => {
+                crate::ToolcallGateDecision::Deny {
+                    reason: reason.as_str().to_owned(),
+                }
+            }
+            minicore_host_runtime::tools::ToolDecision::RequireApproval { request } => {
+                crate::ToolcallGateDecision::RequireApproval {
+                    prompt: request.prompt.as_str().to_owned(),
+                    risk: request.risk,
+                }
+            }
+        };
+        dispatcher.publish(crate::ObserveEvent::ToolcallDecided {
+            source: ToolCallIdentity {
+                turn,
+                tool_call_id: call_id.clone(),
+            },
+            decision: gate_decision,
+        });
+    }
 
     fn request_interaction(
         &self,
@@ -179,6 +220,72 @@ impl minicore_host_runtime::tools::ToolBatchHost for SessionToolHost {
 }
 
 impl SessionController {
+    /// Serialized Turn-level approval wait shared by external peer builtin tools.
+    pub(in crate::session) async fn wait_serialized_approval(
+        self: &Arc<Self>,
+        turn_id: &TurnId,
+        call_id: minicore_host_runtime::ToolCallId,
+        tool_name: minicore_host_runtime::tools::ToolName,
+        prompt: String,
+        risk: minicore_host_runtime::tools::ApprovalRisk,
+        cancellation: &tokio_util::sync::CancellationToken,
+    ) -> Result<bool, Fault> {
+        use minicore_host_runtime::interaction::{
+            InteractionAnswer, InteractionKind, PendingInteraction,
+        };
+        use minicore_host_runtime::tools::{ApprovalRequest, ToolBatchHost};
+        let queue = {
+            let state = self.lock();
+            state
+                .runner
+                .active
+                .as_ref()
+                .filter(|a| a.info.id == *turn_id)
+                .map(|a| a._activation.approvals.clone())
+        }
+        .ok_or_else(|| err(FaultKind::SessionTurnNotFound, "Turn is no longer active"))?;
+        let _permit = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return Ok(false),
+            permit = queue.lock_owned() => permit,
+        };
+        if cancellation.is_cancelled() {
+            return Ok(false);
+        }
+        let request = ApprovalRequest::new(prompt, risk)
+            .map_err(|e| err(FaultKind::SessionInternalUnexpected, e.to_string()))?;
+        let interaction_id = InteractionId::new()
+            .map_err(|e| err(FaultKind::SessionInternalUnexpected, e.to_string()))?;
+        let pending = PendingInteraction {
+            interaction_id: interaction_id.clone(),
+            tool_call_id: call_id,
+            tool_name,
+            kind: InteractionKind::Approval(request),
+        };
+        let host = SessionToolHost {
+            session: Arc::clone(self),
+            turn_id: turn_id.clone(),
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        struct FinishGuard(SessionToolHost, InteractionId);
+        impl Drop for FinishGuard {
+            fn drop(&mut self) {
+                self.0.finish_interaction(self.1.clone());
+            }
+        }
+        let _guard = FinishGuard(host, interaction_id);
+        if _guard.0.request_interaction(pending, tx).is_err() {
+            return Ok(false);
+        }
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => Ok(false),
+            answer = rx => Ok(matches!(
+                answer,
+                Ok(InteractionAnswer::Approval(ApprovalDecision::AllowOnce))
+            )),
+        }
+    }
     pub(crate) fn answer_interaction(
         &self,
         caller: &CallerContext,

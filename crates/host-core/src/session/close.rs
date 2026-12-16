@@ -47,9 +47,6 @@ impl SessionController {
         operation: OperationId,
         idle_only: bool,
     ) -> Result<(SessionCloseReceipt, Option<CancellationToken>, Vec<Record>), Fault> {
-        if !idle_only && let Ok(resolver) = self.resources_owned() {
-            resolver.close_external_session(&self.id);
-        }
         let mut state = self.lock();
         Self::available(&state)?;
         if idle_only && !Self::idle_for_reclaim_locked(&state) {
@@ -88,7 +85,7 @@ impl SessionController {
             },
         };
         drop(state);
-        if idle_only && let Ok(resolver) = self.resources_owned() {
+        if let Ok(resolver) = self.resources_owned() {
             resolver.close_external_session(&self.id);
         }
         Ok((receipt, handle, records))

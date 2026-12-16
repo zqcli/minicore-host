@@ -145,6 +145,7 @@ impl ResourceResolver for Resources {
     ) -> ExternalAgentResourceFuture<'a> {
         Box::pin(async {
             Ok(Some(BoundExternalAgentResources {
+                tools: None,
                 runner: self.0.clone(),
                 options: ExecutionOptions::default(),
             }))
@@ -630,6 +631,97 @@ fn compacted_native_suffix_is_not_current_occupancy_until_a_new_request() {
     let occupancy = context_occupancy(&state, None, "test/model", Some(&history));
     assert_eq!(occupancy.source, ContextOccupancySource::LastRequest);
     assert_eq!(occupancy.used_tokens, Some(250));
+}
+
+async fn external_fixture_with_occupancy() -> Fixture {
+    let fixture = fixture_for(AgentSource::Agy);
+    for _ in 0..2 {
+        send(&fixture);
+        fixture.session.wait_quiescent_owned().await;
+    }
+    let saved = fixture.store.load().unwrap();
+    assert_eq!(saved.data.external_context.unwrap().used_tokens, 278_862);
+    fixture
+}
+
+fn request_external_compaction(fixture: &Fixture) {
+    fixture
+        .session
+        .compact(
+            &fixture.connection.caller(),
+            CompactRequest {
+                target: fixture.session.session_ref(),
+                operation_id: OperationId::new().unwrap(),
+            },
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn external_compaction_clears_durable_occupancy_before_dispatch() {
+    let fixture = external_fixture_with_occupancy().await;
+    request_external_compaction(&fixture);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        fixture.model.compact_entered.acquire(),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .forget();
+    assert!(
+        fixture
+            .store
+            .load()
+            .unwrap()
+            .data
+            .external_context
+            .is_none()
+    );
+    assert_eq!(
+        read(&fixture).await.data.occupancy.unwrap().source,
+        ContextOccupancySource::Unknown
+    );
+    fixture.model.compact_release.add_permits(1);
+    fixture.session.wait_quiescent_owned().await;
+    assert_eq!(
+        fixture
+            .store
+            .load()
+            .unwrap()
+            .data
+            .external_context
+            .unwrap()
+            .used_tokens,
+        200
+    );
+}
+
+#[tokio::test]
+async fn external_compaction_metadata_failure_prevents_dispatch() {
+    let fixture = external_fixture_with_occupancy().await;
+    let path = fixture.store.canonical_path().join("session.json");
+    let backup = fixture._directory.path().join("original-session.json");
+    std::fs::rename(&path, &backup).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    fixture.model.compact_release.add_permits(1);
+    request_external_compaction(&fixture);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        fixture.session.wait_quiescent_owned(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fixture.model.compact_entered.available_permits(), 0);
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(&backup, &path).unwrap();
+    let data = read(&fixture).await.data;
+    assert!(
+        matches!(data.compaction.unwrap().state, CompactionState::Finished {
+        result: CompactionOutcome::Failed { fault }
+    } if fault.kind() == Some(FaultKind::SessionHistoryWriteFailed))
+    );
+    assert_eq!(data.occupancy.unwrap().used_tokens, Some(278_862));
 }
 
 #[tokio::test]

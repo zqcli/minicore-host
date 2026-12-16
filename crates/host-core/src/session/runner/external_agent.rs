@@ -1,4 +1,5 @@
 //! External agent Turn adapter bridging `ExternalAgentRunner`/`ExternalAgentTurnSink` onto `SessionController`.
+mod coordinator;
 use super::interaction::SessionToolHost;
 use super::*;
 use crate::diagnostics::{self as diagnostic};
@@ -7,24 +8,26 @@ use crate::{
     ApprovalRisk, BoundExternalAgentResources, ExternalAgentTurnRequest, ExternalAgentTurnSink,
     ToolCallState,
 };
-use minicore_host_runtime::{
-    interaction::{InteractionAnswer, InteractionKind, PendingInteraction},
-    model::ModelCallEvent,
-    tools::{ApprovalDecision, ApprovalRequest, ToolBatchHost, ToolName},
-};
+use coordinator::ExternalTurnCoordinator;
+use minicore_host_runtime::{model::ModelCallEvent, tools::ToolName};
 use std::pin::Pin;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 struct SessionExternalAgentSink {
     session: Arc<SessionController>,
     turn_id: TurnId,
+    resources: BoundExternalAgentResources,
+    cancellation: CancellationToken,
+    coordinator: ExternalTurnCoordinator,
 }
 
 impl ExternalAgentTurnSink for SessionExternalAgentSink {
-    fn begin_model_step(&self, response_index: u64) {
+    fn begin_model_step(&self, _: u64) -> u32 {
+        let mut state = self.session.lock();
+        let active = state.runner.active.as_ref().expect("owned Turn");
+        let response_index = active.info.requests;
         let started = {
-            let mut state = self.session.lock();
             self.session.enter_model_step_locked(
                 &mut state,
                 &self.turn_id,
@@ -33,9 +36,31 @@ impl ExternalAgentTurnSink for SessionExternalAgentSink {
                 1,
             )
         };
+        drop(state);
         if let Some((source, loop_id, model)) = started {
             SessionController::emit_model_started(&source, loop_id, response_index, &model);
         }
+        u32::try_from(response_index).expect("Turn request index")
+    }
+
+    fn execute_host_tool<'a>(
+        &'a self,
+        name: &'a str,
+        arguments: serde_json::Value,
+        cancel: CancellationToken,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<minicore_host_runtime::ToolResultHistory, Fault>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(self.execute(name, arguments, cancel))
+    }
+    fn try_complete_turn(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<String>, Fault>> + Send + '_>> {
+        Box::pin(self.complete())
     }
 
     fn emit_model_delta(&self, response_index: u64, channel: &str, delta: &str) {
@@ -57,6 +82,9 @@ impl ExternalAgentTurnSink for SessionExternalAgentSink {
         name: &str,
         arguments: serde_json::Value,
     ) {
+        if !call_id.starts_with("po_") {
+            return;
+        }
         let Ok(id) = ToolCallId::new(call_id) else {
             return;
         };
@@ -110,6 +138,9 @@ impl ExternalAgentTurnSink for SessionExternalAgentSink {
         if channel.is_empty() || text.is_empty() {
             return;
         }
+        if !call_id.starts_with("po_") {
+            return;
+        }
         let Ok(id) = ToolCallId::new(call_id) else {
             return;
         };
@@ -140,62 +171,30 @@ impl ExternalAgentTurnSink for SessionExternalAgentSink {
         &'a self,
         items: Vec<HistoryItem>,
     ) -> Pin<Box<dyn Future<Output = Result<(), Fault>> + Send + 'a>> {
-        Box::pin(async move { self.session.save_history(&self.turn_id, &items).await })
+        Box::pin(self.commit(items))
     }
 
     fn request_approval<'a>(
         &'a self,
-        call_id: &'a str,
+        _call_id: &'a str,
         tool_name: &'a str,
         prompt: String,
         risk: ApprovalRisk,
     ) -> Pin<Box<dyn Future<Output = Result<bool, Fault>> + Send + 'a>> {
         Box::pin(async move {
-            let Ok(interaction_id) = minicore_host_runtime::InteractionId::new() else {
-                return Ok(false);
-            };
-            let runtime_call_id = call_id
-                .parse::<minicore_host_runtime::ToolCallId>()
-                .unwrap_or_else(|_| "acp_call".parse().expect("fallback call id"));
-            let runtime_tool_name = tool_name
+            let name = tool_name
                 .parse::<ToolName>()
                 .unwrap_or_else(|_| "acp_tool".parse().expect("fallback tool name"));
-            let Ok(request) = ApprovalRequest::new(prompt, risk) else {
-                return Ok(false);
-            };
-            let pending = PendingInteraction {
-                interaction_id: interaction_id.clone(),
-                tool_call_id: runtime_call_id,
-                tool_name: runtime_tool_name,
-                kind: InteractionKind::Approval(request),
-            };
-            let (tx, rx) = oneshot::channel();
-            let host = SessionToolHost {
-                session: Arc::clone(&self.session),
-                turn_id: self.turn_id.clone(),
-            };
-            if host.request_interaction(pending, tx).is_err() {
-                return Ok(false);
-            }
-            let cancellation = self
-                .session
-                .lock()
-                .runner
-                .active
-                .as_ref()
-                .filter(|a| a.info.id == self.turn_id)
-                .map(|a| a.cancellation.clone());
-            let answer = match cancellation {
-                Some(token) => {
-                    tokio::select! { ans = rx => ans.ok(), _ = token.cancelled() => None }
-                }
-                None => rx.await.ok(),
-            };
-            host.finish_interaction(interaction_id);
-            Ok(matches!(
-                answer,
-                Some(InteractionAnswer::Approval(ApprovalDecision::AllowOnce))
-            ))
+            self.session
+                .wait_serialized_approval(
+                    &self.turn_id,
+                    self.coordinator.permission_id(),
+                    name,
+                    prompt,
+                    risk,
+                    &self.cancellation,
+                )
+                .await
         })
     }
 
@@ -221,6 +220,7 @@ impl ExternalAgentTurnSink for SessionExternalAgentSink {
                 if changed {
                     active.info.context_used_tokens = None;
                     active.info.context_window_tokens = None;
+                    state.binding_epoch += 1;
                     state.external.session = Some(reference);
                     state.external.context = None;
                     self.session.publish(&mut state);
@@ -395,9 +395,19 @@ impl SessionController {
                 tokio::select! { _ = wstop.cancelled() => break, _ = wtc.cancelled() => break, _ = notified => {} }
             }
         });
+        struct AbortOnDrop(tokio::task::JoinHandle<()>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let mut steer_task = AbortOnDrop(steer_task);
         let sink: Arc<dyn ExternalAgentTurnSink> = Arc::new(SessionExternalAgentSink {
             session: Arc::clone(self),
             turn_id: turn_id.clone(),
+            cancellation: cancellation.clone(),
+            resources: resources.clone(),
+            coordinator: ExternalTurnCoordinator::default(),
         });
         let run_result = resources
             .runner
@@ -413,7 +423,21 @@ impl SessionController {
             })
             .await;
         watcher_cancel.cancel();
-        let _ = steer_task.await;
+        let _ = (&mut steer_task.0).await;
+        if let Some(claimed) = self
+            .lock()
+            .runner
+            .active
+            .as_ref()
+            .filter(|a| &a.info.id == turn_id)
+            .and_then(|a| {
+                a.info
+                    .outcome
+                    .map(|outcome| (outcome, a.info.fault.clone()))
+            })
+        {
+            return claimed;
+        }
         let stopped = self.turn_stopped(turn_id, resources.options.deadline);
         match run_result {
             Ok(()) if stopped => (TurnOutcome::Cancelled, None),
@@ -440,7 +464,7 @@ impl SessionController {
                 .active
                 .as_ref()
                 .is_some_and(|a| &a.info.id == turn_id && a.info.state == TurnState::Running)
-            && state.inbox.has_any_next_step()
+            && state.inbox.user.has_next_step()
     }
 
     fn consume_external_agent_steering(&self, turn_id: &TurnId) -> Option<String> {

@@ -1,7 +1,7 @@
 //! Antigravity (`agy acp`) `ExternalAgentRunner` turn execution and steer loop.
 
 use crate::acp::{
-    mcp::{ActiveTurnMcpSlot, McpCallCorrelator},
+    mcp::ActiveTurnMcpSlot,
     permissions::build_permission_handler,
     profile::prepare_agy_launch,
     projector::AcpTurnProjector,
@@ -11,23 +11,18 @@ use crate::acp::{
         build_launch_fingerprint,
     },
 };
-use crate::{ExternalAgentRunner, ExternalAgentTurnRequest, ExternalAgentTurnSink};
+use crate::{ExternalAgentRunner, ExternalAgentTurnRequest};
+use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use minicore_host_protocol::{
     AgentSource, ApprovalMode, ExternalAgentConfig, ExternalSessionRef, Fault, FaultKind,
     ReasoningPreference,
 };
 use minicore_host_runtime::{
     model::{ModelDescriptor, ModelUsageSource, ReasoningPreference as RuntimeReasoning},
-    tools::{ToolOutputEmitter, ToolSet, ToolSpec},
+    tools::ToolSpec,
 };
 use serde_json::Value;
-use std::{
-    future::Future,
-    path::PathBuf,
-    pin::Pin,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{future::Future, path::PathBuf, pin::Pin, sync::Arc, time::Duration};
 use tokio::sync::mpsc;
 
 /// Static per-Turn configuration handed from `host-resources` to `AgyExternalAgentRunner`.
@@ -44,12 +39,10 @@ pub struct AgyExternalAgentConfig {
     /// Renders the latest `<current-team>` block once subagents exist in scope.
     pub team_snapshot_provider: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
     pub usage_source: ModelUsageSource,
-    pub tools: ToolSet,
     /// Builds MCP tool declarations once the Turn capability is active. The `bool`
     /// argument requests appending the fallback agent-directory note onto the MCP
     /// `agent` description when the external agent does not advertise `systemPrompt.append`.
     pub mcp_specs_builder: Arc<dyn Fn(bool) -> Vec<ToolSpec> + Send + Sync>,
-    pub tool_timeout: Duration,
     pub model_timeout: Duration,
 }
 
@@ -57,17 +50,11 @@ pub struct AgyExternalAgentConfig {
 pub struct AgyExternalAgentRunner {
     manager: AgySessionManager,
     config: AgyExternalAgentConfig,
-    tools: Mutex<ToolSet>,
 }
 
 impl AgyExternalAgentRunner {
     pub fn new(manager: AgySessionManager, config: AgyExternalAgentConfig) -> Self {
-        let tools = Mutex::new(config.tools.clone());
-        Self {
-            manager,
-            config,
-            tools,
-        }
+        Self { manager, config }
     }
 
     async fn run_turn_inner(&self, mut request: ExternalAgentTurnRequest) -> Result<(), Fault> {
@@ -86,27 +73,22 @@ impl AgyExternalAgentRunner {
         );
 
         let needs_spawn = live_guard.as_ref().is_none_or(|live| {
-            !live.client.is_alive() || live.launch_fingerprint != launch_fingerprint
+            !live.client.is_alive()
+                || request.resume_session_id.as_ref() != Some(&live.acp_session_id)
+                || live.launch_fingerprint != launch_fingerprint
         });
         if needs_spawn {
-            let previous_acp_session_id = if let Some(old) = live_guard.take() {
-                let prev_id = old.acp_session_id.clone();
+            if let Some(old) = live_guard.take() {
                 old.client.session_close(&old.acp_session_id).await;
                 old.client.shutdown().await;
-                Some(prev_id)
-            } else {
-                None
-            };
-            let effective_resume_id = previous_acp_session_id
-                .as_deref()
-                .or(request.resume_session_id.as_deref());
+            }
             let opened = self
                 .manager
                 .open_session(
                     &launch,
                     &self.config.workspace_cwd,
                     launch_fingerprint,
-                    effective_resume_id,
+                    request.resume_session_id.as_deref(),
                     &system_prompt_append,
                     &mcp_tool_specs,
                     self.config.mcp_specs_builder.as_ref(),
@@ -116,6 +98,16 @@ impl AgyExternalAgentRunner {
         }
 
         let live = live_guard.as_mut().expect("live AGY session initialized");
+        // A dropped driver (including unwind) cannot leave a reusable session.
+        struct Dirty(Option<AcpClient>);
+        impl Drop for Dirty {
+            fn drop(&mut self) {
+                if let Some(client) = &self.0 {
+                    client.force_close();
+                }
+            }
+        }
+        let mut dirty = Dirty(Some(live.client.clone()));
         request
             .sink
             .record_external_session(ExternalSessionRef {
@@ -128,6 +120,12 @@ impl AgyExternalAgentRunner {
         } else {
             (self.config.mcp_specs_builder)(true)
         };
+        let registered: Arc<std::collections::HashSet<String>> = Arc::new(
+            active_specs
+                .iter()
+                .map(|s| s.name().as_str().to_owned())
+                .collect(),
+        );
         live.tenant.update_specs(active_specs);
 
         // Enforce requested model and reasoning strictly (zero fallback!).
@@ -140,8 +138,6 @@ impl AgyExternalAgentRunner {
         )
         .await?;
 
-        let correlator = Arc::new(McpCallCorrelator::new());
-        let bound_tools = self.tools.lock().expect("tools mutex poisoned").clone();
         let team_tail_appender: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>> =
             self.config.team_snapshot_provider.as_ref().map(|provider| {
                 let provider = Arc::clone(provider);
@@ -156,21 +152,11 @@ impl AgyExternalAgentRunner {
                     Some(current)
                 }) as Arc<dyn Fn() -> Option<String> + Send + Sync>
             });
-        let emitter_sink = Arc::clone(&request.sink);
-        let output_emitter: ToolOutputEmitter = Arc::new(move |call_id, channel, text| {
-            emitter_sink.emit_tool_output(call_id.as_str(), channel, text);
-            true
-        });
-        live.tenant.install_turn(ActiveTurnMcpSlot {
-            tools: bound_tools,
-            tool_timeout: self.config.tool_timeout,
+        let turn_guard = live.tenant.install_turn(ActiveTurnMcpSlot {
+            sink: Arc::clone(&request.sink),
             cancellation: request.cancellation.clone(),
-            correlator: Arc::clone(&correlator),
-            output_emitter: Some(output_emitter),
             team_tail_appender: team_tail_appender.clone(),
-        });
-
-        let _turn_guard = live.tenant.clear_turn_guard();
+        })?;
 
         let (update_tx, mut update_rx) = mpsc::unbounded_channel();
         let perm_handler = build_permission_handler(
@@ -178,6 +164,7 @@ impl AgyExternalAgentRunner {
             launch.builtin_tools,
             Arc::clone(&request.sink),
             request.cancellation.clone(),
+            registered.clone(),
         );
         live.client
             .attach_session(live.acp_session_id.clone(), update_tx, perm_handler);
@@ -186,244 +173,117 @@ impl AgyExternalAgentRunner {
             request.loop_id,
             self.config.descriptor.model_ref.clone(),
             map_reasoning(self.config.reasoning),
-            Arc::clone(&correlator),
+            registered,
             Arc::clone(&request.sink),
         );
 
-        let (prompt_done_tx, mut prompt_done_rx) = mpsc::unbounded_channel();
-        let mut in_flight_prompts: usize = 0;
-        let mut prompt_seq = 0_u64;
-        let mut cancel_sent = false;
-        let mut updates_open = true;
-        let mut steer_open = true;
-        let mut pending_steer_signal = false;
-        let mut best_result: Option<(u64, AcpPromptResult)> = None;
+        let mut prompts = Prompts::default();
+        let mut best_result = None;
         let mut usage_seq = 0;
-        let mut last_error: Option<Fault> = None;
         let timeout = self.config.model_timeout;
-
-        let turn_outcome: Result<AcpPromptResult, Fault> = async {
-            // Write `session/prompt` sequentially on stdin before spawning its
-            // response waiter so server processing order matches `prompt_seq`.
-            spawn_prompt_waiter(
-                &live.client,
-                &live.acp_session_id,
-                &request.prompt_text,
-                team_tail_appender.as_deref(),
-                timeout,
-                &mut in_flight_prompts,
-                &mut prompt_seq,
-                &prompt_done_tx,
-            )
-            .await?;
-
-            let prompt_outcome = loop {
+        let team = team_tail_appender.as_deref();
+        let result: Result<(), Fault> = async {
+            prompts
+                .send(live, &request.prompt_text, team, timeout)
+                .await?;
+            loop {
                 tokio::select! {
                     biased;
-                    maybe_update = update_rx.recv(), if updates_open => {
-                        let Some(update) = maybe_update else {
-                            updates_open = false;
+                    _ = request.cancellation.cancelled() => {
+                        live.client.session_cancel(&live.acp_session_id).await;
+                        return Err(cancelled());
+                    }
+                    Some((seq, response)) = prompts.pending.next() => {
+                        select_prompt_result(&mut best_result, &mut usage_seq, seq, response?);
+                        if !prompts.pending.is_empty() {
                             continue;
+                        }
+                        // The reader queues notifications before delivering the response.
+                        while let Ok(update) = update_rx.try_recv() {
+                            apply_config_update(&update, &mut live.config_options);
+                            projector.handle_update(&update).await?;
+                        }
+                        let result = finish_prompt_result(best_result.take(), None, false)?;
+                        if result.stop_reason.as_deref() == Some("cancelled") {
+                            return Err(cancelled());
+                        }
+                        projector.finish(Some(&result), false).await?;
+                        let Some(text) = request.sink.try_complete_turn().await? else {
+                            return Ok(());
                         };
+                        projector.mark_steered();
+                        prompts.send(live, &text, team, timeout).await?;
+                    }
+                    Some(update) = update_rx.recv() => {
                         apply_config_update(&update, &mut live.config_options);
                         projector.handle_update(&update).await?;
-                        if pending_steer_signal && !cancel_sent && !projector.has_unsettled_tools() {
-                            let _ = drain_updates_and_flush_steer(
-                                live,
-                                &mut update_rx,
-                                &mut projector,
-                                request.sink.as_ref(),
-                                team_tail_appender.as_deref(),
-                                timeout,
-                                &mut in_flight_prompts,
-                                &mut prompt_seq,
-                                &prompt_done_tx,
-                                cancel_sent,
-                            )
-                            .await?;
-                            if !projector.has_unsettled_tools() {
-                                pending_steer_signal = false;
-                            }
-                        }
                     }
-                    maybe_steer = request.steer_rx.recv(), if steer_open && !cancel_sent => {
-                        let Some(()) = maybe_steer else {
-                            steer_open = false;
-                            continue;
-                        };
-                        let dispatched = drain_updates_and_flush_steer(
-                            live,
-                            &mut update_rx,
-                            &mut projector,
-                            request.sink.as_ref(),
-                            team_tail_appender.as_deref(),
-                            timeout,
-                            &mut in_flight_prompts,
-                            &mut prompt_seq,
-                            &prompt_done_tx,
-                            cancel_sent,
-                        )
-                        .await?;
-                        if !dispatched && projector.has_unsettled_tools() {
-                            pending_steer_signal = true;
-                        }
-                    }
-                    maybe_done = prompt_done_rx.recv() => {
-                        let Some((seq, res)) = maybe_done else {
-                            break Err(Fault::new(
-                                FaultKind::TurnModelRequestFailed,
-                                "Antigravity prompt task terminated unexpectedly",
-                            ));
-                        };
-                        in_flight_prompts = in_flight_prompts.saturating_sub(1);
-                        match res {
-                            Ok(r) => select_prompt_result(&mut best_result, &mut usage_seq, seq, r),
-                            Err(err) => {
-                                if !live.client.is_alive() {
-                                    break Err(err);
-                                }
-                                last_error = Some(err);
-                            }
-                        }
-                        if in_flight_prompts > 0 {
+                    Some(()) = request.steer_rx.recv() => {
+                        if projector.has_unsettled_tools() || !request.sink.has_pending_steering() {
                             continue;
                         }
-                        if last_error.is_none()
-                            && best_result.is_some()
-                            && drain_updates_and_flush_steer(
-                                live,
-                                &mut update_rx,
-                                &mut projector,
-                                request.sink.as_ref(),
-                                team_tail_appender.as_deref(),
-                                timeout,
-                                &mut in_flight_prompts,
-                                &mut prompt_seq,
-                                &prompt_done_tx,
-                                cancel_sent,
-                            )
-                            .await?
-                        {
-                            continue;
+                        projector.flush_open_wave_for_steer().await?;
+                        if let Some(text) = request.sink.claim_steering() {
+                            projector.mark_steered();
+                            prompts.send(live, &text, team, timeout).await?;
                         }
-                        break finish_prompt_result(best_result, last_error, cancel_sent);
-                    }
-                    _ = request.cancellation.cancelled(), if !cancel_sent => {
-                        cancel_sent = true;
-                        live.client.session_cancel(&live.acp_session_id).await;
                     }
                 }
-            };
-
-            // Drain any trailing notifications queued before `session/prompt` settled.
-            while let Ok(update) = update_rx.try_recv() {
-                projector.handle_update(&update).await?;
             }
-            prompt_outcome
         }
         .await;
-
         live.client.detach_session(&live.acp_session_id);
-        let client_alive = live.client.is_alive();
-        drop(_turn_guard);
-
-        match turn_outcome {
-            Ok(result) => {
-                let cancelled = cancel_sent || result.stop_reason.as_deref() == Some("cancelled");
-                projector.finish(Some(&result), cancelled).await?;
-                if !client_alive {
-                    live_guard.take();
-                }
-                if cancelled {
-                    return Err(Fault::new(
-                        FaultKind::TurnModelRequestFailed,
-                        "Antigravity turn was cancelled",
-                    ));
-                }
-                Ok(())
+        drop(turn_guard);
+        if result.is_err() {
+            let flush = projector
+                .finish(None, request.cancellation.is_cancelled())
+                .await;
+            if let Some(old) = live_guard.take() {
+                old.client.shutdown().await;
             }
-            Err(err) => {
-                let _ = projector.finish(None, cancel_sent).await;
-                // Shut down and drop the ACP client whenever a turn fails or times
-                // out so still-running server prompts cannot leak updates into the
-                // next turn; the next turn respawns and resumes cleanly.
-                if let Some(old) = live_guard.take() {
-                    old.client.shutdown().await;
-                }
-                Err(err)
-            }
+            flush?;
         }
+        dirty.0 = None;
+        result
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn drain_updates_and_flush_steer(
-    live: &mut LiveAgySession,
-    update_rx: &mut mpsc::UnboundedReceiver<Value>,
-    projector: &mut AcpTurnProjector,
-    sink: &dyn ExternalAgentTurnSink,
-    team_tail_appender: Option<&(dyn Fn() -> Option<String> + Send + Sync)>,
-    timeout: Duration,
-    in_flight_prompts: &mut usize,
-    prompt_seq: &mut u64,
-    prompt_done_tx: &mpsc::UnboundedSender<(u64, Result<AcpPromptResult, Fault>)>,
-    cancel_sent: bool,
-) -> Result<bool, Fault> {
-    while let Ok(trailing) = update_rx.try_recv() {
-        apply_config_update(&trailing, &mut live.config_options);
-        projector.handle_update(&trailing).await?;
-    }
-    if cancel_sent || projector.has_unsettled_tools() || !sink.has_pending_steering() {
-        return Ok(false);
-    }
-    projector.mark_steered();
-    projector.flush_open_wave_for_steer().await?;
-    let mut dispatched = false;
-    while let Some(steer_text) = sink.claim_steering() {
-        spawn_prompt_waiter(
-            &live.client,
-            &live.acp_session_id,
-            &steer_text,
-            team_tail_appender,
-            timeout,
-            in_flight_prompts,
-            prompt_seq,
-            prompt_done_tx,
-        )
-        .await?;
-        dispatched = true;
-    }
-    Ok(dispatched)
+fn cancelled() -> Fault {
+    Fault::new(
+        FaultKind::TurnModelRequestFailed,
+        "Antigravity turn was cancelled",
+    )
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn spawn_prompt_waiter(
-    client: &AcpClient,
-    session_id: &str,
-    prompt_text: &str,
-    team_tail_appender: Option<&(dyn Fn() -> Option<String> + Send + Sync)>,
-    timeout: Duration,
-    in_flight: &mut usize,
-    prompt_seq: &mut u64,
-    prompt_done_tx: &mpsc::UnboundedSender<(u64, Result<AcpPromptResult, Fault>)>,
-) -> Result<(), Fault> {
-    let effective_prompt = match team_tail_appender.and_then(|f| f()) {
-        Some(block) if prompt_text.is_empty() => block,
-        Some(block) => format!("{prompt_text}\n\n{block}"),
-        None => prompt_text.to_owned(),
-    };
-    let pending = client
-        .start_session_prompt(session_id, &effective_prompt)
-        .await?;
-    *prompt_seq += 1;
-    *in_flight += 1;
-    let seq = *prompt_seq;
-    let tx = prompt_done_tx.clone();
-    tokio::spawn(async move {
-        let res = pending.wait(Some(timeout)).await;
-        let _ = tx.send((seq, res));
-    });
-    Ok(())
+#[derive(Default)]
+struct Prompts {
+    seq: u64,
+    pending: FuturesUnordered<BoxFuture<'static, (u64, Result<AcpPromptResult, Fault>)>>,
+}
+impl Prompts {
+    async fn send(
+        &mut self,
+        live: &LiveAgySession,
+        text: &str,
+        team: Option<&(dyn Fn() -> Option<String> + Send + Sync)>,
+        timeout: Duration,
+    ) -> Result<(), Fault> {
+        let prompt = match team.and_then(|f| f()) {
+            Some(block) if text.is_empty() => block,
+            Some(block) => format!("{text}\n\n{block}"),
+            None => text.to_owned(),
+        };
+        let pending = live
+            .client
+            .start_session_prompt(&live.acp_session_id, &prompt)
+            .await?;
+        self.seq += 1;
+        let seq = self.seq;
+        self.pending.push(Box::pin(
+            async move { (seq, pending.wait(Some(timeout)).await) },
+        ));
+        Ok(())
+    }
 }
 
 fn select_prompt_result(
