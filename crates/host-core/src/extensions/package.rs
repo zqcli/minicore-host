@@ -40,6 +40,7 @@ pub(super) struct PackageContributions {
     pub quota: Option<(ExternalAgentId, Arc<dyn QuotaProvider>)>,
     pub tools: ToolBindings,
     pub hooks: HookRegistry,
+    pub hook_ids: crate::config::ExtensionRequirements,
 }
 
 /// A package can only stage its own declarations. Any rejected declaration
@@ -132,7 +133,12 @@ impl PackageRegistrar {
 
     pub fn register_before_prompt(&mut self, hook: Arc<dyn BeforePromptHook>) -> Result<(), Fault> {
         self.stage(hook.meta().extension_id, |pending| {
-            pending.hooks.register_before_prompt(hook.clone())
+            pending.hooks.register_before_prompt(hook.clone())?;
+            pending
+                .hook_ids
+                .hooks_before_prompt
+                .push(hook.meta().hook_id.into());
+            Ok(())
         })
     }
     pub fn register_before_toolcall(
@@ -140,12 +146,22 @@ impl PackageRegistrar {
         hook: Arc<dyn BeforeToolcallHook>,
     ) -> Result<(), Fault> {
         self.stage(hook.meta().extension_id, |pending| {
-            pending.hooks.register_before_toolcall(hook.clone())
+            pending.hooks.register_before_toolcall(hook.clone())?;
+            pending
+                .hook_ids
+                .hooks_before_toolcall
+                .push(hook.meta().hook_id.into());
+            Ok(())
         })
     }
     pub fn register_observe(&mut self, hook: Arc<dyn ObserveHook>) -> Result<(), Fault> {
         self.stage(hook.meta().extension_id, |pending| {
-            pending.hooks.register_observe(hook.clone())
+            pending.hooks.register_observe(hook.clone())?;
+            pending
+                .hook_ids
+                .hooks_observe
+                .push(hook.meta().hook_id.into());
+            Ok(())
         })
     }
 }

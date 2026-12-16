@@ -51,6 +51,75 @@ pub(crate) struct ProductionResources {
 }
 
 impl ProductionResources {
+    fn validate_selection(&self, config: &SessionConfig) -> Result<(), Fault> {
+        config
+            .validate()
+            .map_err(|error| session_invalid(error.to_string()))?;
+        let model = self.models.get(&config.model).ok_or_else(|| {
+            let available: Vec<&str> = self
+                .models
+                .keys()
+                .map(minicore_host_protocol::ModelRef::as_str)
+                .collect();
+            if available.is_empty() {
+                missing(format!("model {} is not configured", config.model))
+            } else {
+                missing(format!(
+                    "model {} is not configured (available: {})",
+                    config.model,
+                    available.join(", ")
+                ))
+            }
+        })?;
+        match (&config.source, model.required_agent_source()) {
+            (AgentSource::Native, Some(required)) => {
+                return Err(session_invalid(format!(
+                    "model {} requires an agent with source {:?} and cannot be used with native agents",
+                    config.model,
+                    required.as_str()
+                )));
+            }
+            (source, required) if source.is_external() && required != Some(source) => {
+                return Err(session_invalid(format!(
+                    "{} agent requires a model backed by a {} provider (got {})",
+                    source, source, config.model
+                )));
+            }
+            _ => {}
+        }
+        if !model
+            .descriptor()
+            .supports_reasoning(reasoning(config.reasoning))
+        {
+            return Err(session_invalid(format!(
+                "model {} does not support the selected reasoning preference",
+                config.model
+            )));
+        }
+        for tool in &config.tools {
+            if !self.enabled.contains(&tool.name) {
+                return Err(missing(format!("tool {} is not configured", tool.name)));
+            }
+        }
+        if !config.tools.is_empty() && !model.descriptor().supports_tools {
+            return Err(session_invalid(format!(
+                "model {} does not support tools",
+                config.model
+            )));
+        }
+        if Self::requires_local(&config.tools) && config.workspace.is_none() {
+            return Err(session_invalid(
+                "local tools require a configured workspace",
+            ));
+        }
+        if let Some(workspace) = &config.workspace
+            && !Path::new(&workspace.path).is_absolute()
+        {
+            return Err(session_invalid("workspace path must be absolute"));
+        }
+        Ok(())
+    }
+
     pub(super) fn tool_spec(extensions: &ExtensionRegistry, name: &str) -> Option<ToolSpec> {
         if name == "agent" {
             Some(agent_tool_spec())
@@ -84,6 +153,9 @@ impl ProductionResources {
         };
         let mut builder = ToolSet::builder();
         for selection in selections {
+            if self.dormant_tool(&selection.name) {
+                continue;
+            }
             if selection.name == "agent" {
                 builder.register(AgentTool::new(
                     binding.capability(),
@@ -241,6 +313,21 @@ impl ProductionResources {
 }
 
 impl ResourceResolver for ProductionResources {
+    fn dormant_tool(&self, name: &str) -> bool {
+        self.enabled.contains(name) && self.extensions.dormant_tool(name)
+    }
+    fn prepare_directory_agent_config(
+        &self,
+        config: minicore_host_protocol::AgentConfig,
+    ) -> Result<minicore_host_protocol::AgentConfig, Fault> {
+        if !self.extensions.dormant_source(&config.source) {
+            return self.prepare_agent_config(config);
+        }
+        let effective = SessionConfig::from_agent(&config, &Default::default())
+            .map_err(|e| Fault::new(FaultKind::AgentConfigInvalid, e.to_string()))?;
+        self.validate_selection(&effective)?;
+        Ok(config)
+    }
     fn extension_packages(&self) -> Vec<minicore_host_protocol::ExtensionPackageDescription> {
         self.extensions.package_descriptions()
     }
@@ -339,6 +426,7 @@ impl ResourceResolver for ProductionResources {
             let mut tools = config
                 .tools
                 .iter()
+                .filter(|selection| !self.dormant_tool(&selection.name))
                 .map(|selection| {
                     Self::tool_spec(&self.extensions, &selection.name).ok_or_else(|| {
                         missing(format!("tool {} is not registered", selection.name))
@@ -428,74 +516,8 @@ impl ResourceResolver for ProductionResources {
     }
     fn validate(&self, config: &SessionConfig) -> Result<(), Fault> {
         self.ensure_driver(&config.source)?;
-        config
-            .validate()
-            .map_err(|error| session_invalid(error.to_string()))?;
-        let model = self.models.get(&config.model).ok_or_else(|| {
-            let available: Vec<&str> = self
-                .models
-                .keys()
-                .map(minicore_host_protocol::ModelRef::as_str)
-                .collect();
-            if available.is_empty() {
-                missing(format!("model {} is not configured", config.model))
-            } else {
-                missing(format!(
-                    "model {} is not configured (available: {})",
-                    config.model,
-                    available.join(", ")
-                ))
-            }
-        })?;
-        match (&config.source, model.required_agent_source()) {
-            (AgentSource::Native, Some(required)) => {
-                return Err(session_invalid(format!(
-                    "model {} requires an agent with source {:?} and cannot be used with native agents",
-                    config.model,
-                    required.as_str()
-                )));
-            }
-            (source, required) if source.is_external() && required != Some(source) => {
-                return Err(session_invalid(format!(
-                    "{} agent requires a model backed by a {} provider (got {})",
-                    source, source, config.model
-                )));
-            }
-            _ => {}
-        }
-        if !model
-            .descriptor()
-            .supports_reasoning(reasoning(config.reasoning))
-        {
-            return Err(session_invalid(format!(
-                "model {} does not support the selected reasoning preference",
-                config.model
-            )));
-        }
-        for tool in &config.tools {
-            if !self.enabled.contains(&tool.name) {
-                return Err(missing(format!("tool {} is not configured", tool.name)));
-            }
-        }
-        if !config.tools.is_empty() && !model.descriptor().supports_tools {
-            return Err(session_invalid(format!(
-                "model {} does not support tools",
-                config.model
-            )));
-        }
-        if Self::requires_local(&config.tools) && config.workspace.is_none() {
-            return Err(session_invalid(
-                "local tools require a configured workspace",
-            ));
-        }
-        if let Some(workspace) = &config.workspace
-            && !Path::new(&workspace.path).is_absolute()
-        {
-            return Err(session_invalid("workspace path must be absolute"));
-        }
-        Ok(())
+        self.validate_selection(config)
     }
-
     fn check_network(&self, name: &str) -> Result<(), Fault> {
         match self.networks.get(name) {
             Some(Ok(_)) => Ok(()),

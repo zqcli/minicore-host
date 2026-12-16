@@ -28,6 +28,7 @@ pub struct HostResourceBuilder {
     scopes: Arc<ScopeManager>,
     workspaces: Arc<WorkspaceBindings>,
     extensions: ExtensionRegistry,
+    environment: crate::ToolEnvironmentExclusions,
     team_tails: TeamTailRegistry,
     session_prefixes: SessionPrefixCache,
 }
@@ -80,6 +81,7 @@ impl HostResourceBuilder {
         Self {
             scopes: ScopeManager::new(),
             workspaces: Arc::default(),
+            environment: Default::default(),
             extensions,
             team_tails: TeamTailRegistry::default(),
             session_prefixes: SessionPrefixCache::default(),
@@ -147,25 +149,62 @@ impl HostResourceBuilder {
     async fn prepare_with_sources(
         &self,
         config: HostConfig,
+        credentials: HostCredentials,
+        credential_sources: BTreeMap<String, ModelCredentialSource>,
+    ) -> Result<PreparedHostConfiguration, Fault> {
+        let mut extensions = self.extensions.candidate(&config)?;
+        let launched = extensions
+            .launch_processes(&config, &self.environment)
+            .await;
+        let processes = extensions.pending_processes();
+        let result = match launched {
+            Ok(()) => {
+                self.assemble(config, credentials, credential_sources, extensions)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(mut candidate) => {
+                candidate.environment = self.environment.clone();
+                if let Some(processes) = processes {
+                    for process in &processes.instances {
+                        candidate = candidate.with_extension_instance(process.clone(), None);
+                    }
+                    candidate.pending_processes = Some(processes);
+                }
+                Ok(candidate)
+            }
+            Err(fault) => {
+                if let Some(processes) = processes {
+                    processes.abort().await?;
+                }
+                Err(fault)
+            }
+        }
+    }
+
+    async fn assemble(
+        &self,
+        config: HostConfig,
         mut credentials: HostCredentials,
         credential_sources: BTreeMap<String, ModelCredentialSource>,
+        extensions: ExtensionRegistry,
     ) -> Result<PreparedHostConfiguration, Fault> {
         let scopes = Arc::clone(&self.scopes);
         let preparer = Arc::new(self.clone());
         let workspaces = Arc::clone(&self.workspaces);
-        let extensions = self.extensions.clone();
+        let hooks = extensions.hooks.clone();
         let team_tails = self.team_tails.clone();
         let session_prefixes = self.session_prefixes.clone();
         tokio::task::spawn_blocking(move || {
             let mut selected_specs = Vec::new();
             for selection in &config.tools {
+                if extensions.dormant_tool(&selection.name) {
+                    continue;
+                }
                 let spec = ProductionResources::tool_spec(&extensions, &selection.name)
-                    .ok_or_else(|| {
-                        invalid(format!(
-                            "tool {} is not statically registered",
-                            selection.name
-                        ))
-                    })?;
+                    .ok_or_else(|| invalid(format!("tool {} is not registered", selection.name)))?;
                 selected_specs.push(spec);
             }
             let mut networks: BTreeMap<String, Result<OutboundTransport, Fault>> = BTreeMap::new();
@@ -176,9 +215,11 @@ impl HostResourceBuilder {
             let mut prepared_providers = BTreeMap::new();
             for (name, provider) in &config.providers {
                 if let Some(source) = provider.api.required_agent_source() {
-                    extensions
-                        .require(&source)
-                        .map_err(|e| invalid(format!("provider {name}: {}", e.message())))?;
+                    if !extensions.dormant_source(&source) {
+                        extensions
+                            .require(&source)
+                            .map_err(|e| invalid(format!("provider {name}: {}", e.message())))?;
+                    }
                     prepared_providers.insert(name.as_str(), PreparedProvider::External(source));
                     continue;
                 }
@@ -366,13 +407,9 @@ impl HostResourceBuilder {
                 team_tails,
                 session_prefixes,
             });
-            PreparedHostConfiguration::new(config, resources, selected_specs, access_key).map(
-                |candidate| {
-                    candidate
-                        .with_hooks(preparer.extensions.hooks.clone())
-                        .with_preparer(preparer)
-                },
-            )
+            let candidate =
+                PreparedHostConfiguration::new(config, resources, selected_specs, access_key)?;
+            Ok(candidate.with_hooks(hooks).with_preparer(preparer))
         })
         .await
         .map_err(|_| invalid("resource preparation worker did not finish"))?

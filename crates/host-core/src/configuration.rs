@@ -49,6 +49,8 @@ pub type HostConfigurationFuture<'a> = std::pin::Pin<
 /// responsible for resolving every configured model and tool before returning.
 /// This object cannot be decoded from business JSON or expose private handles.
 pub struct PreparedHostConfiguration {
+    pub(crate) pending_processes: Option<crate::extensions::PendingProcesses>,
+    pub(crate) environment: ToolEnvironmentExclusions,
     pub(crate) instances: Vec<(Arc<dyn ExtensionInstance>, Option<String>)>,
     pub(crate) hooks: Arc<crate::HookRegistry>,
     pub(crate) config: HostConfig,
@@ -84,13 +86,21 @@ impl PreparedHostConfiguration {
         tools.sort_by(|a, b| a.name().cmp(b.name()));
         let names: BTreeSet<_> = tools.iter().map(|tool| tool.name().as_str()).collect();
         if names.len() != tools.len()
-            || names != config.tools.iter().map(|tool| tool.name.as_str()).collect()
+            || names
+                != config
+                    .tools
+                    .iter()
+                    .map(|tool| tool.name.as_str())
+                    .filter(|name| !resources.dormant_tool(name))
+                    .collect()
         {
             return Err(invalid(
                 "prepared tool declarations differ from configured selections",
             ));
         }
         Ok(Self {
+            pending_processes: None,
+            environment: ToolEnvironmentExclusions::default(),
             instances: vec![],
             hooks: Arc::default(),
             directories: Arc::new(
@@ -103,6 +113,12 @@ impl PreparedHostConfiguration {
             access_key,
             preparer: None,
         })
+    }
+    pub(crate) async fn abort_processes(&self) -> Result<(), Fault> {
+        if let Some(processes) = &self.pending_processes {
+            processes.abort().await?;
+        }
+        Ok(())
     }
     /// Register a physical instance owned by this publication's supervisor.
     pub fn with_extension_instance(
@@ -133,14 +149,9 @@ impl PreparedHostConfiguration {
 /// It contains names only, never credential values. Successful publications
 /// add names for the Host lifetime; removing a configured source does not make
 /// its inherited process value available to later child commands again.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct ToolEnvironmentExclusions(Arc<Mutex<BTreeSet<String>>>);
 impl ToolEnvironmentExclusions {
-    fn new(config: &HostConfig) -> Self {
-        let exclusions = Self(Arc::default());
-        exclusions.include(config.credential_environment_names());
-        exclusions
-    }
     pub(crate) fn include(&self, names: impl IntoIterator<Item = String>) {
         self.0
             .lock()
@@ -200,9 +211,15 @@ impl ConfigurationOwner {
             Some(Arc::downgrade(&candidate.resources)),
         )?;
         supervisor.activate(&generation)?;
+        if let Some(processes) = candidate.pending_processes {
+            processes.published();
+        }
+        candidate
+            .environment
+            .include(candidate.config.credential_environment_names());
         let owner = Arc::new(Self {
             supervisor,
-            tool_environment: ToolEnvironmentExclusions::new(&candidate.config),
+            tool_environment: candidate.environment,
             #[cfg(test)]
             save_gate: Mutex::new(None),
             state: Mutex::new(ConfigurationState {

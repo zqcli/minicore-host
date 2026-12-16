@@ -89,6 +89,7 @@ pub fn create_config_directory(
         }],
         tools: tools.clone(),
         model_retries: crate::config::host::default_model_retries(),
+        extensions: BTreeMap::new(),
         max_active_team_members: DEFAULT_MAX_ACTIVE_TEAM_MEMBERS,
         workspace_roots: vec![workspace.clone()],
         network: BTreeMap::new(),

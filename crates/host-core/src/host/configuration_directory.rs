@@ -29,17 +29,18 @@ where
         })??;
     let cand = prepare(loaded.host.clone()).await?;
     if cand.config != loaded.host {
+        cand.abort_processes().await?;
         return Err(crate::configuration::invalid(
             "resource preparation changed directory values",
         ));
     }
     let res = cand.resources.clone();
-    loaded.agents = tokio::task::spawn_blocking(move || {
+    let agents = tokio::task::spawn_blocking(move || {
         loaded
             .agents
             .into_iter()
             .map(|mut a| {
-                a.config = res.prepare_agent_config(a.config)?;
+                a.config = res.prepare_directory_agent_config(a.config)?;
                 Ok(a)
             })
             .collect::<Result<Vec<_>, Fault>>()
@@ -50,7 +51,15 @@ where
             FaultKind::HostInternalUnexpected,
             "Agent validation panicked",
         )
-    })??;
+    })
+    .and_then(|result| result);
+    loaded.agents = match agents {
+        Ok(agents) => agents,
+        Err(fault) => {
+            cand.abort_processes().await?;
+            return Err(fault);
+        }
+    };
     Ok((loaded, cand))
 }
 
@@ -167,9 +176,16 @@ impl Host {
     > {
         let (loaded, cand) =
             load_and_prepare_dir(dir, move |h| async move { prep.prepare(h).await }).await?;
-        let existing = self.configured_agents_owned()?;
+        let existing = match self.configured_agents_owned() {
+            Ok(existing) => existing,
+            Err(fault) => {
+                cand.abort_processes().await?;
+                return Err(fault);
+            }
+        };
         for key in existing.keys() {
             if !loaded.agents.iter().any(|d| &d.key == key) {
+                cand.abort_processes().await?;
                 return Err(crate::configuration::invalid(format!(
                     "missing Agent declaration for key {key}"
                 )));

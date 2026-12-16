@@ -91,9 +91,12 @@ impl Host {
         c: &CallerContext,
         sel: &[ToolBinding],
     ) -> Result<Vec<ToolSpec>, Fault> {
-        let avail = self.tool_list(c)?;
+        let snapshot = self.access.read(c, || Ok(self.configuration.snapshot()))?;
+        let resources = ConfigurationOwner::resources(&snapshot)?;
+        let avail = &snapshot.tools;
         let mut res: Vec<_> = sel
             .iter()
+            .filter(|b| !resources.dormant_tool(&b.name))
             .map(|b| {
                 avail
                     .iter()
@@ -167,7 +170,7 @@ impl Host {
                     Ok(w) => w,
                     Err(f) => return owner.finish_cfg_failure(Some(&op_id), f, None, false),
                 };
-                if let Some(r) = owner.check_restart(&loaded.host, expected, Some(&op_id)) {
+                if let Some(r) = owner.check_restart(&cand, expected, Some(&op_id)).await {
                     return r;
                 }
                 let rev = expected + 1;
@@ -206,13 +209,18 @@ impl Host {
         cand: PreparedHostConfiguration,
     ) -> Result<HostReloadResult, Fault> {
         if self.configuration_directory.get().is_some() {
+            cand.abort_processes().await?;
             return Err(cfg_err(
                 FaultKind::HostMethodUnavailable,
                 "directory-bound Hosts reload via host.reload",
             ));
         }
-        if let Some(res) = self.claim_configuration(caller, expected, Some(&cand.config), None)? {
-            return Ok(res);
+        match self.claim_configuration(caller, expected, Some(&cand.config), None) {
+            Ok(None) => {}
+            result => {
+                cand.abort_processes().await?;
+                return result.map(|res| res.expect("restart required"));
+            }
         }
         let (owner, store) = (Arc::clone(self), self.store());
         self.run_cfg_task(async move {
@@ -223,15 +231,22 @@ impl Host {
         .await?
     }
 
-    fn check_restart(
+    async fn check_restart(
         &self,
-        cfg: &HostConfig,
+        candidate: &PreparedHostConfiguration,
         rev: ConfigRevision,
         op: Option<&OperationId>,
     ) -> Option<HostReloadResult> {
-        let fields = self.configuration.snapshot().config.restart_changes(cfg);
+        let fields = self
+            .configuration
+            .snapshot()
+            .config
+            .restart_changes(candidate.config());
         if fields.is_empty() {
             return None;
+        }
+        if let Err(fault) = candidate.abort_processes().await {
+            return Some(self.finish_cfg_failure(op, fault, None, false));
         }
         let rec = self.reload_restart_required_record(op, rev, &fields);
         self.config_state().saving = false;
@@ -352,17 +367,19 @@ impl Host {
         drop(cand.preparer.take());
         let supervisor = &self.configuration.supervisor;
         let id = crate::extensions::GenerationId(rev);
-        let (observers, generation) = cand
-            .hooks
-            .dispatcher()
-            .and_then(|observers| {
-                supervisor
-                    .reserve(id, &cand.instances, Some(Arc::downgrade(&cand.resources)))
-                    .map(|generation| (observers, generation))
-            })
-            .inspect_err(|fault| {
+        let prepared = cand.hooks.dispatcher().and_then(|observers| {
+            supervisor
+                .reserve(id, &cand.instances, Some(Arc::downgrade(&cand.resources)))
+                .map(|generation| (observers, generation))
+        });
+        let (observers, generation) = match prepared {
+            Ok(prepared) => prepared,
+            Err(fault) => {
+                let fault = cand.abort_processes().await.err().unwrap_or(fault);
                 self.finish_cfg_failure(op, fault.clone(), None, false);
-            })?;
+                return Err(fault);
+            }
+        };
         #[cfg(test)]
         {
             let gate = self.configuration.save_gate.lock().unwrap().clone();
@@ -405,6 +422,9 @@ impl Host {
                 .resources
                 .set_network_overrides(st.provider_network_overrides.clone());
             supervisor.activate(&generation)?;
+            if let Some(processes) = cand.pending_processes {
+                processes.published();
+            }
             let snap = Arc::new(PublishedConfiguration {
                 generation: Some(generation),
                 hooks: cand.hooks,

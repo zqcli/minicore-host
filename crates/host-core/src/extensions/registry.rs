@@ -3,15 +3,25 @@ use super::{
     QuotaProvider,
     package::{ToolBindings, invalid},
 };
-use crate::{HookRegistry, QuotaQueryFuture, UsageQuotaRequest, UsageQuotaResult};
+use super::{
+    ExtensionInstance, ExtensionInstanceId,
+    process::{EXT_PROTOCOL_VERSION, InitializeParams, ProcessExtensionInstance},
+};
+use crate::{
+    HookRegistry, QuotaQueryFuture, UsageQuotaRequest, UsageQuotaResult,
+    config::{ExtensionDeclaration, ExtensionRequirements},
+};
 use minicore_host_protocol::{
     AgentSource, ExtensionHealthState, ExtensionId, ExtensionKind, ExtensionPackageDescription,
     ExternalAgentCapabilityDescription, ExternalAgentId, Fault, FaultKind, HostIncarnation,
     SessionId,
 };
 use std::{
-    collections::BTreeMap,
-    sync::{Arc, Mutex},
+    collections::{BTreeMap, BTreeSet},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use tokio_util::sync::CancellationToken;
 
@@ -22,13 +32,222 @@ pub struct ExtensionRegistry {
     drivers: BTreeMap<ExternalAgentId, Arc<dyn ExternalAgentDriver>>,
     quotas: BTreeMap<ExternalAgentId, Arc<dyn QuotaProvider>>,
     packages: BTreeMap<ExtensionId, ExtensionPackageDescription>,
+    package_hooks: BTreeMap<ExtensionId, (HookRegistry, ExtensionRequirements)>,
+    standalone_hooks: Arc<HookRegistry>,
+    processes: BTreeMap<ExtensionId, Arc<ProcessExtensionInstance>>,
+    known_tools: Arc<Mutex<BTreeMap<ExtensionId, Vec<String>>>>,
+    dormant_tools: BTreeSet<String>,
     pub(crate) tools: ToolBindings,
     pub(crate) hooks: Arc<HookRegistry>,
     sessions: Arc<Mutex<BTreeMap<SessionId, ExternalSessionKey>>>,
     cancel: CancellationToken,
 }
 
+// Only newly spawned processes belong to a candidate. Static drivers and any
+// shared instances supplied by an embedder must survive preparation failure.
+pub(crate) struct PendingProcesses {
+    pub(crate) instances: Vec<Arc<ProcessExtensionInstance>>,
+    known_tools: Arc<Mutex<BTreeMap<ExtensionId, Vec<String>>>>,
+}
+impl PendingProcesses {
+    pub(crate) async fn abort(&self) -> Result<(), Fault> {
+        let mut result = Ok(());
+        for process in &self.instances {
+            result = result.and(process.shutdown().await);
+        }
+        result
+    }
+    pub(crate) fn published(self) {
+        let mut known = self.known_tools.lock().unwrap();
+        for process in self.instances {
+            let names = process
+                .declarations()
+                .tools
+                .iter()
+                .map(|s| s.name().as_str().to_owned())
+                .collect();
+            known.insert(process.extension_id().clone(), names);
+        }
+    }
+}
+
+struct ProcessPackage<'a>(&'a ProcessExtensionInstance);
+impl ExtensionPackage for ProcessPackage<'_> {
+    fn id(&self) -> ExtensionId {
+        self.0.extension_id().clone()
+    }
+    fn register(&self, registrar: &mut PackageRegistrar) -> Result<(), Fault> {
+        let declarations = self.0.declarations();
+        if declarations.supports_driver
+            || declarations.supports_quota
+            || !declarations.commands.is_empty()
+        {
+            return Err(invalid("unsupported process extension contribution"));
+        }
+        // ProcessExtensionInstance also enforces the initialization payload grant.
+        self.0.register_with(registrar, true)
+    }
+}
+
 impl ExtensionRegistry {
+    fn disabled(&self, id: &str) -> bool {
+        self.packages
+            .values()
+            .any(|p| !p.enabled && p.id.as_str() == id)
+    }
+    pub(crate) fn dormant_source(&self, source: &AgentSource) -> bool {
+        source.is_external() && self.disabled(source.as_str())
+    }
+    pub(crate) fn dormant_tool(&self, name: &str) -> bool {
+        self.dormant_tools.contains(name)
+    }
+    pub(crate) fn pending_processes(&self) -> Option<PendingProcesses> {
+        (!self.processes.is_empty()).then(|| PendingProcesses {
+            instances: self.processes.values().cloned().collect(),
+            known_tools: self.known_tools.clone(),
+        })
+    }
+
+    // The builder owns a full immutable registration. Keep driver close routes
+    // and cancellation shared, but publish only active execution contributions.
+    pub(crate) fn candidate(&self, config: &crate::HostConfig) -> Result<Self, Fault> {
+        let mut next = self.clone();
+        for (id, decl) in &config.extensions {
+            if self.packages.contains_key(id) != (decl.kind == ExtensionKind::Builtin) {
+                return Err(invalid(format!(
+                    "unknown builtin or conflicting process extension {id}"
+                )));
+            }
+            if decl.enabled {
+                if decl.kind == ExtensionKind::Builtin {
+                    self.authorize(id, decl)?;
+                }
+                continue;
+            }
+            if let Some(package) = self.packages.get(id) {
+                for name in &package.tools {
+                    next.tools.remove(name);
+                    next.dormant_tools.insert(name.clone());
+                }
+                next.quotas.retain(|key, _| key.as_str() != id.as_str());
+                next.package_hooks.remove(id);
+            } else if let Some(names) = self.known_tools.lock().unwrap().get(id) {
+                next.dormant_tools.extend(names.iter().cloned());
+            }
+            next.packages.insert(
+                id.clone(),
+                ExtensionPackageDescription {
+                    id: id.clone(),
+                    kind: decl.kind,
+                    enabled: false,
+                    health: ExtensionHealthState::Disabled,
+                    tools: vec![],
+                    hook_points: vec![],
+                    commands: vec![],
+                    external_agent: None,
+                },
+            );
+        }
+        if next.package_hooks.len() != self.package_hooks.len() {
+            next.hooks = self.standalone_hooks.clone();
+            for (hooks, _) in next.package_hooks.values() {
+                Arc::make_mut(&mut next.hooks).merge_from(hooks)?;
+            }
+        }
+        Ok(next)
+    }
+
+    fn authorize(&self, id: &ExtensionId, decl: &ExtensionDeclaration) -> Result<(), Fault> {
+        let pkg = &self.packages[id];
+        let (_, hooks) = &self.package_hooks[id];
+        let g = &decl.grants;
+        let r = &decl.required;
+        for (name, granted, required, actual) in [
+            ("tools", g.tools, &r.tools, &pkg.tools),
+            (
+                "hooks.before_prompt",
+                g.hooks_before_prompt,
+                &r.hooks_before_prompt,
+                &hooks.hooks_before_prompt,
+            ),
+            (
+                "hooks.before_toolcall",
+                g.hooks_before_toolcall,
+                &r.hooks_before_toolcall,
+                &hooks.hooks_before_toolcall,
+            ),
+            (
+                "hooks.observe",
+                g.hooks_observe,
+                &r.hooks_observe,
+                &hooks.hooks_observe,
+            ),
+        ] {
+            if !granted && !actual.is_empty() {
+                return Err(invalid(format!("extension {id} exceeds grants for {name}")));
+            }
+            if let Some(missing) = required.iter().find(|key| !actual.contains(key)) {
+                return Err(invalid(format!(
+                    "extension {id} missing required {name} {missing}"
+                )));
+            }
+        }
+        for (name, granted, required, actual) in [
+            ("driver", g.driver, r.driver, pkg.external_agent.is_some()),
+            (
+                "quota",
+                g.quota,
+                r.quota,
+                self.quotas.keys().any(|key| key.as_str() == id.as_str()),
+            ),
+        ] {
+            if actual && !granted || required && !actual {
+                return Err(invalid(format!(
+                    "extension {id} violates grants or requirements for {name}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn launch_processes(
+        &mut self,
+        config: &crate::HostConfig,
+        history: &crate::ToolEnvironmentExclusions,
+    ) -> Result<(), Fault> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        for (id, decl) in &config.extensions {
+            if !decl.enabled || decl.kind != ExtensionKind::Process {
+                continue;
+            }
+            let mut excluded = history.names();
+            excluded.extend(config.credential_environment_names());
+            let params = InitializeParams {
+                ext_protocol_version: EXT_PROTOCOL_VERSION,
+                extension_id: id.to_string(),
+                settings: serde_json::to_value(&decl.settings)
+                    .map_err(|_| invalid("invalid extension settings"))?,
+                grants: decl.grants.names(),
+            };
+            let process = Arc::new(
+                ProcessExtensionInstance::launch(
+                    ExtensionInstanceId(NEXT.fetch_add(1, Ordering::Relaxed)),
+                    decl.process.as_ref().expect("validated process").into(),
+                    &excluded,
+                    params,
+                )
+                .await?,
+            );
+            self.processes.insert(id.clone(), process.clone());
+            self.register_package(&ProcessPackage(&process))?;
+            self.packages.get_mut(id).unwrap().kind = ExtensionKind::Process;
+            self.authorize(id, decl)?;
+        }
+        self.dormant_tools
+            .retain(|name| !self.tools.contains_key(name));
+        Ok(())
+    }
+
     pub fn register_package(&mut self, package: &dyn ExtensionPackage) -> Result<(), Fault> {
         let id = package.id();
         if self.packages.contains_key(&id) {
@@ -71,16 +290,30 @@ impl ExtensionRegistry {
             self.quotas.insert(key, quota);
         }
         self.tools.extend(pending.tools);
+        self.package_hooks
+            .insert(id.clone(), (pending.hooks, pending.hook_ids));
         self.packages.insert(id, description);
         Ok(())
     }
     pub fn merge_hooks(&mut self, mut hooks: Arc<HookRegistry>) -> Result<(), Fault> {
+        let mut standalone = hooks.clone();
         Arc::make_mut(&mut hooks).merge_from(&self.hooks)?;
+        Arc::make_mut(&mut standalone).merge_from(&self.standalone_hooks)?;
+        self.standalone_hooks = standalone;
         self.hooks = hooks;
         Ok(())
     }
     pub fn package_descriptions(&self) -> Vec<ExtensionPackageDescription> {
-        self.packages.values().cloned().collect()
+        self.packages
+            .values()
+            .cloned()
+            .map(|mut package| {
+                if let Some(process) = self.processes.get(&package.id) {
+                    package.health = process.health().state;
+                }
+                package
+            })
+            .collect()
     }
     pub fn has_quota_provider(&self, id: &ExternalAgentId) -> bool {
         self.quotas.contains_key(id)
@@ -92,6 +325,9 @@ impl ExtensionRegistry {
             .collect()
     }
     pub fn driver(&self, id: &ExternalAgentId) -> Option<&dyn ExternalAgentDriver> {
+        if self.disabled(id.as_str()) {
+            return None;
+        }
         self.drivers.get(id).map(Arc::as_ref)
     }
     pub(crate) fn require(&self, source: &AgentSource) -> Result<&dyn ExternalAgentDriver, Fault> {
@@ -136,7 +372,7 @@ impl ExtensionRegistry {
             .expect("external session registry poisoned")
             .remove(id);
         if let Some(key) = key
-            && let Some(driver) = self.driver(&key.driver_id)
+            && let Some(driver) = self.drivers.get(&key.driver_id)
         {
             driver.close_session(&key);
         }

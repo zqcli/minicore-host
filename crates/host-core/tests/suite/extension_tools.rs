@@ -485,3 +485,384 @@ async fn native_and_mcp_share_policy_hook_and_approval() {
         .await;
     }
 }
+
+// Exercise the actual host.json parser, publication path and persistent Agent.
+struct Directory {
+    root: tempfile::TempDir,
+    file: serde_json::Value,
+}
+impl Directory {
+    fn new(server: Option<&Server>, tools: &[&str]) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("config");
+        std::fs::create_dir_all(config.join("roles")).unwrap();
+        std::fs::create_dir(config.join("agents")).unwrap();
+        std::fs::write(
+            config.join("roles/test.json"),
+            serde_json::to_vec(&Role::default()).unwrap(),
+        )
+        .unwrap();
+        let provider = match server {
+            Some(server) => {
+                json!({"api":"chat_completions","baseurl":baseurl(&server.endpoint),"api_key":"synthetic-fixture"})
+            }
+            None => json!({"api":"mock"}),
+        };
+        let mut agent = json!({"key":"worker", "name":"Test", "role":"test",
+            "session_defaults":{"model":"test/model", "tools":selection(tools),"approval":"auto"}});
+        if server.is_none() {
+            agent["source"] = json!("mock");
+        }
+        std::fs::write(config.join("agents/test.json"), agent.to_string()).unwrap();
+        let file = json!({"name":"Test", "logging": LogSettings::default(), "tools":selection(tools),
+            "providers":{"fixture":provider},"models":[{"name":"test/model","provider":"fixture",
+            "model":"fixture","context_window":128000,"reasoning":["auto"],"supports_tools":true}]});
+        Self { root, file }
+    }
+    fn save(&self) {
+        std::fs::write(
+            self.root.path().join("config/host.json"),
+            self.file.to_string(),
+        )
+        .unwrap();
+    }
+    async fn open(&self, builder: &HostResourceBuilder) -> Arc<Host> {
+        self.save();
+        Host::open_directory_configured(
+            self.root.path().join("data"),
+            self.root.path().join("config"),
+            |cfg| builder.prepare(cfg),
+        )
+        .await
+        .unwrap()
+    }
+    async fn reload(&self, host: &Arc<Host>, caller: &CallerContext) -> HostReloadResult {
+        self.save();
+        host.reload(
+            caller,
+            HostReloadRequest {
+                operation_id: OperationId::new().unwrap(),
+                expected_revision: host.config_get(caller).unwrap().config_revision,
+            },
+        )
+        .await
+        .unwrap()
+    }
+    async fn apply(&self, host: &Arc<Host>, caller: &CallerContext) {
+        let result = self.reload(host, caller).await;
+        assert!(
+            matches!(result, HostReloadResult::Applied { .. }),
+            "{result:?}"
+        );
+    }
+}
+fn default_target(host: &Host, caller: &CallerContext) -> SessionRef {
+    let [info]: [AgentInfo; 1] = host.agent_infos(caller).unwrap().try_into().unwrap();
+    SessionRef {
+        agent_id: info.id,
+        session_id: info.default_session_id.unwrap(),
+    }
+}
+async fn stop_fixture(host: &Arc<Host>, caller: &CallerContext) {
+    host.shutdown(
+        caller,
+        HostShutdownRequest {
+            operation_id: OperationId::new().unwrap(),
+            strategy: HostShutdownStrategy::Force,
+        },
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while host.info(caller).unwrap().lifecycle != HostLifecycle::Stopped {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn hot_toggle_removes_only_the_disabled_packages_tools_and_gates() {
+    let a = Echo::new(
+        "alpha",
+        "alpha_echo",
+        ToolcallGateDecision::Deny {
+            reason: "blocked".into(),
+        },
+    );
+    let b = Echo::new("beta", NAME, ToolcallGateDecision::Allow);
+    let builder = HostResourceBuilder::builtins()
+        .unwrap()
+        .with_extension(package("alpha", |r| {
+            r.register_tool_provider(a.clone())?;
+            r.register_before_toolcall(a.clone())
+        }))
+        .unwrap()
+        .with_extension(package("beta", |r| r.register_tool_provider(b.clone())))
+        .unwrap();
+    let mut server = Server::start(
+        (1..=3)
+            .flat_map(|n| {
+                [
+                    (tool_answer(&format!("call-{n}"), NAME, json!({})), None),
+                    (answer("done"), None),
+                ]
+            })
+            .collect(),
+    )
+    .await;
+    let mut dir = Directory::new(Some(&server), &[NAME, "alpha_echo"]);
+    let host = dir.open(&builder).await;
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+    let target = default_target(&host, &caller);
+    for (n, enabled) in [(1, true), (2, false), (3, true)] {
+        if n > 1 {
+            dir.file["extensions"] = json!({"alpha":{"enabled":enabled}});
+            dir.apply(&host, &caller).await;
+        }
+        let packages = host.extensions(&caller).unwrap().packages;
+        assert_eq!(packages[0].enabled, enabled);
+        assert_eq!(
+            packages[0].health,
+            if enabled {
+                ExtensionHealthState::Ready
+            } else {
+                ExtensionHealthState::Disabled
+            }
+        );
+        assert_eq!(packages[1].health, ExtensionHealthState::Ready);
+        send(&host, &caller, &target, "echo");
+        let model_request = server.request().await;
+        assert_eq!(
+            model_request["tools"].as_array().unwrap().len(),
+            if enabled { 2 } else { 1 }
+        );
+        server.request().await;
+        assert_eq!(
+            settled(&host, &caller, &target, n).await[n - 1].outcome,
+            Some(TurnOutcome::Completed)
+        );
+        assert_eq!(a.gates.load(Ordering::SeqCst), if n == 3 { 2 } else { 1 });
+        assert_eq!(b.executions.load(Ordering::SeqCst), usize::from(n >= 2));
+    }
+    stop_fixture(&host, &caller).await;
+}
+
+#[tokio::test]
+async fn invalid_grants_and_missing_required_gate_reject_the_entire_reload() {
+    let builder = HostResourceBuilder::builtins()
+        .unwrap()
+        .with_extension(package("fixture", |r| {
+            r.register_tool_provider(Echo::new("fixture", NAME, ToolcallGateDecision::Allow))
+        }))
+        .unwrap();
+    let server = Server::start(vec![]).await;
+    let mut dir = Directory::new(Some(&server), &[NAME]);
+    let host = dir.open(&builder).await;
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+    let initial = host.extensions(&caller).unwrap();
+    for extensions in [
+        json!({"fixture":{"enabled":false,"required":{"tools":[NAME]}}}),
+        json!({"fixture":{"required":{"hooks_before_toolcall":["missing"]}}}),
+        json!({"fixture":{"grants":{}}}),
+        json!({"typo":{"enabled":false}}),
+    ] {
+        dir.file["extensions"] = extensions;
+        let HostReloadResult::Failed { error, .. } = dir.reload(&host, &caller).await else {
+            panic!("invalid extension was published")
+        };
+        assert_eq!(error.kind(), Some(FaultKind::HostConfigInvalid));
+        assert_eq!(host.extensions(&caller).unwrap(), initial);
+    }
+    stop_fixture(&host, &caller).await;
+}
+
+#[tokio::test]
+async fn dormant_external_agent_preserves_history_and_recovers_on_reenable() {
+    let builder = HostResourceBuilder::builtins()
+        .unwrap()
+        .with_extension(package("mock", |r| {
+            r.register_driver(Arc::new(MockDriver("mock".parse().unwrap())))
+        }))
+        .unwrap()
+        .with_extension(package("fixture", |r| {
+            r.register_tool_provider(Echo::new("fixture", NAME, ToolcallGateDecision::Allow))
+        }))
+        .unwrap();
+    let mut dir = Directory::new(None, &[NAME]);
+    let host = dir.open(&builder).await;
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+    let target = default_target(&host, &caller);
+    send(&host, &caller, &target, "first");
+    assert_eq!(
+        settled(&host, &caller, &target, 1).await[0].outcome,
+        Some(TurnOutcome::Completed)
+    );
+    let history = crate::support::all_history(&host, &caller, &target)
+        .await
+        .unwrap();
+    dir.file["extensions"] = json!({"mock":{"enabled":false}});
+    dir.apply(&host, &caller).await;
+    assert!(host.extensions(&caller).unwrap().external_agents.is_empty());
+    let error = host
+        .send(
+            &caller,
+            SendMessage::new(
+                MessageInput {
+                    message_id: MessageId::new().unwrap(),
+                    mode: MessageMode::FollowUp,
+                    text: "blocked".into(),
+                    in_reply_to: None,
+                },
+                target.clone(),
+            ),
+        )
+        .unwrap_err();
+    assert_eq!(error.kind(), Some(FaultKind::SessionResourceMissing));
+    let after = crate::support::all_history(&host, &caller, &target)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(after).unwrap(),
+        serde_json::to_value(history).unwrap()
+    );
+    dir.file["extensions"] = json!({"mock":{"enabled":true,"required":{"driver":true}}});
+    dir.apply(&host, &caller).await;
+    send(&host, &caller, &target, "second");
+    let turns = settled(&host, &caller, &target, 2).await;
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[1].outcome, Some(TurnOutcome::Completed));
+    stop_fixture(&host, &caller).await;
+}
+
+const PROCESS_FIXTURE: &str = r#"
+import json, sys
+def log(event):
+    with open(sys.argv[1], 'a') as out:
+        print(event, file=out)
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request['method']
+    if method == 'ext.shutdown':
+        assert sys.stdin.read() == ''
+        log('shutdown')
+        break
+    p = request['params']
+    if method == 'ext.initialize':
+        assert p['settings'] == {'mode':'fixture'}
+        assert set(p['grants']) == {'tools','hooks.before_toolcall','hooks.observe'}
+        result = dict(ext_protocol_version=1,
+            tools=[dict(name='extension_echo',description='echo',input_schema={'type':'object'})],
+            hooks=[dict(hook_id='policy',point='toolcall.before'),dict(hook_id='audit',point='toolcall.finished')])
+    elif method == 'hook.before_toolcall':
+        result = dict(decision='deny', reason='blocked') if p['arguments']['block'] else dict(decision='allow')
+        log(result['decision'])
+    elif method == 'hook.observe':
+        assert 'payload' not in p
+        log('observe')
+        result = {}
+    else:
+        assert method == 'tools.call' and not p['arguments']['block']
+        log('execute')
+        result = dict(status='completed',output='echo from python')
+    print(json.dumps(dict(jsonrpc='2.0',id=request['id'],result=result)))
+"#;
+
+async fn wait_for_event(path: &std::path::Path, event: &str) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if std::fs::read_to_string(path).is_ok_and(|log| log.lines().any(|line| line == event))
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn process_tool_gate_and_observer_follow_real_directory_reload() {
+    let server = Server::start(vec![
+        (tool_answer("allowed", NAME, json!({"block":false})), None),
+        (tool_answer("denied", NAME, json!({"block":true})), None),
+        (answer("done"), None),
+    ])
+    .await;
+    let mut dir = Directory::new(Some(&server), &[NAME]);
+    let log = dir.root.path().join("events");
+    let builder = HostResourceBuilder::builtins().unwrap();
+    dir.file["extensions"] = json!({"python":{
+        "kind":"process", "settings":{"mode":"fixture"},
+        "grants":{"tools":true,"hooks_before_toolcall":true,"hooks_observe":true},
+        "required":{"tools":[NAME],"hooks_before_toolcall":["policy"],"hooks_observe":["audit"]},
+        "process":{"command":"python3","args":["-u","-c",PROCESS_FIXTURE,log]}
+    }});
+    let host = dir.open(&builder).await;
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+    let target = default_target(&host, &caller);
+    let package = host.extensions(&caller).unwrap().packages.remove(0);
+    assert_eq!(package.kind, ExtensionKind::Process);
+    assert_eq!(package.tools, [NAME]);
+    send(&host, &caller, &target, "echo");
+    assert_eq!(
+        settled(&host, &caller, &target, 1).await[0].outcome,
+        Some(TurnOutcome::Completed)
+    );
+    let history = crate::support::all_history(&host, &caller, &target)
+        .await
+        .unwrap();
+    let outcomes: Vec<_> = history
+        .iter()
+        .filter_map(|r| match &r.item {
+            HistoryItemData::ToolResult { result, .. } => Some(result.outcome),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        outcomes,
+        [ToolResultOutcome::Success, ToolResultOutcome::Denied]
+    );
+    wait_for_event(&log, "observe").await;
+    let rejected_log = dir.root.path().join("rejected");
+    dir.file["extensions"]["python"]["process"]["args"][3] = json!(rejected_log);
+    dir.file["extensions"]["python"]["required"]["hooks_before_prompt"] = json!(["missing"]);
+    assert!(matches!(
+        dir.reload(&host, &caller).await,
+        HostReloadResult::Failed { .. }
+    ));
+    assert_eq!(
+        std::fs::read_to_string(&rejected_log).unwrap(),
+        "shutdown\n"
+    );
+    assert_eq!(
+        host.extensions(&caller).unwrap().packages[0].health,
+        ExtensionHealthState::Ready
+    );
+    dir.file["extensions"] = json!({"python":{"kind":"process","enabled":false}});
+    dir.apply(&host, &caller).await;
+    assert!(
+        host.tool_list_for_session(&caller, &target)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        host.extensions(&caller).unwrap().packages[0].health,
+        ExtensionHealthState::Disabled
+    );
+    wait_for_event(&log, "shutdown").await;
+    let events = std::fs::read_to_string(log).unwrap();
+    assert_eq!(
+        events
+            .lines()
+            .filter(|line| *line != "observe")
+            .collect::<Vec<_>>(),
+        ["allow", "execute", "deny", "shutdown"]
+    );
+    stop_fixture(&host, &caller).await;
+}

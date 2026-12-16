@@ -167,6 +167,14 @@ pub struct BoundExternalAgentResources {
 /// The application composes resources. An immutable result is bound for the
 /// whole public Turn. No default substitution.
 pub trait ResourceResolver: Send + Sync + 'static {
+    /// Configured tool whose owning extension is explicitly disabled.
+    fn dormant_tool(&self, _name: &str) -> bool {
+        false
+    }
+    /// Validate saved directory references independently from execution admission.
+    fn prepare_directory_agent_config(&self, config: AgentConfig) -> Result<AgentConfig, Fault> {
+        self.prepare_agent_config(config)
+    }
     fn extension_packages(&self) -> Vec<ExtensionPackageDescription> {
         Vec::new()
     }

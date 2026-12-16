@@ -5,6 +5,7 @@
 //! belong to the Host and its direct owners.
 
 mod directory;
+mod extensions;
 mod host;
 mod network;
 mod paths;
@@ -13,6 +14,7 @@ mod provider_file;
 mod scaffold;
 
 pub use directory::{AgentDefinition, LoadedConfiguration, load_config_directory};
+pub use extensions::*;
 pub use host::*;
 pub use network::*;
 pub use paths::{ConfigPaths, resolve_config_paths};

@@ -56,7 +56,9 @@ pub struct HostConfig {
     #[doc(hidden)]
     #[serde(skip)]
     pub inline_secrets: InlineSecrets,
-    /// Available selections from the statically compiled tool registry.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extensions: BTreeMap<ExtensionId, super::ExtensionDeclaration>,
+    /// Available selections from core and extension tools.
     pub tools: Vec<ToolBinding>,
     /// Maximum active delegated members in each root team (not its root).
     #[serde(default = "default_max_active_team_members")]
@@ -82,6 +84,7 @@ impl Default for HostConfig {
             models: Vec::new(),
             model_retries: default_model_retries(),
             inline_secrets: InlineSecrets::default(),
+            extensions: BTreeMap::new(),
             tools: Vec::new(),
             max_active_team_members: DEFAULT_MAX_ACTIVE_TEAM_MEMBERS,
             workspace_roots: Vec::new(),
@@ -214,6 +217,7 @@ impl HostConfig {
             }
         }
         self.remote.validate()?;
+        self.validate_extensions()?;
         if let LogOutput::File { path } = &self.logging.output
             && (!Path::new(path).is_absolute() || path.contains('\0'))
         {
