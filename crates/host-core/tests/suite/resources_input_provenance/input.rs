@@ -764,7 +764,7 @@ async fn stored_partial_is_not_fabricated_into_later_complete_model_context() {
         .turn_result_snapshot(&caller, &target, &first.id)
         .await
         .unwrap();
-    assert_eq!(result.data.partials.len(), 1);
+    assert_eq!(result.partials().len(), 1);
     let next = send(
         &host,
         &caller,

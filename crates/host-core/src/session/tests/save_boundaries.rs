@@ -642,10 +642,10 @@ async fn usage_only_failed_request_is_saved_and_cold_read_without_invented_text(
         .turn_result_snapshot(&connection.caller(), &turn_id)
         .await
         .unwrap();
-    assert_eq!(saved.data.partials.len(), 1);
-    assert!(saved.data.partials[0].partial.content.is_empty());
+    assert_eq!(saved.partials().len(), 1);
+    assert!(saved.partials()[0].partial.content.is_empty());
     assert_eq!(
-        saved.data.partials[0]
+        saved.partials()[0]
             .partial
             .usage
             .as_ref()

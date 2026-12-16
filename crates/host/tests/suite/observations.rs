@@ -100,8 +100,8 @@ async fn typed_pipes_and_tls_share_real_scoped_push_snapshots_and_history() {
         let snapshot = wait_turn(&session, &end.turn_id, options(2000))
             .await
             .unwrap();
-        assert_eq!(snapshot.source, end);
-        let snapshot_state = snapshot.data.info.as_ref().unwrap();
+        assert_eq!(snapshot.identity(), end);
+        let snapshot_state = snapshot.info().unwrap();
         assert_eq!(snapshot_state.state, TurnState::Finished);
         let baseline = client
             .subscribe(
@@ -135,7 +135,7 @@ async fn typed_pipes_and_tls_share_real_scoped_push_snapshots_and_history() {
             serde_json::to_value(state.1).unwrap(),
             serde_json::to_value(expected).unwrap()
         );
-        assert_eq!(state.0, &snapshot.source);
+        assert_eq!(state.0, &snapshot.identity());
         let mut buffer = OutputBuffer::new(OutputSource::Model { source }, "text".into());
         assert!(
             buffer.position(
@@ -497,10 +497,7 @@ async fn actual_disconnect_and_key_rotation_publish_control_without_promoting_re
         .turn_result(turn, options(2000))
         .await
         .unwrap();
-    assert_eq!(
-        result.data.info.as_ref().unwrap().outcome,
-        Some(TurnOutcome::Completed)
-    );
+    assert_eq!(result.info().unwrap().outcome, Some(TurnOutcome::Completed));
     replacement.close();
     let closed = control(&mut local, false).await;
     assert!(closed.revision > occupied.revision);

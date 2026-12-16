@@ -256,9 +256,8 @@ async fn branch_selection_changes_actual_requests_without_replaying_work() {
         .unwrap();
     assert_eq!(
         retained
-            .data
-            .history
-            .iter()
+            .history()
+            .into_iter()
             .map(|row| row.position)
             .collect::<Vec<_>>(),
         [3, 4]

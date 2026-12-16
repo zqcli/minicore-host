@@ -75,13 +75,7 @@ async fn seed(
         message.text = BODY.repeat(65);
         session.send(message, options()).await.unwrap();
         assert_eq!(
-            latest_result(&session, idx)
-                .await
-                .data
-                .info
-                .as_ref()
-                .unwrap()
-                .outcome,
+            latest_result(&session, idx).await.info().unwrap().outcome,
             Some(TurnOutcome::Completed)
         );
     }
@@ -458,13 +452,13 @@ async fn real_compaction_boundaries_preserve_original_saves_identities_and_lock_
         session.send(input(), options()).await.unwrap();
         let turn = latest_result(&session, prior).await;
         assert_eq!(
-            turn.data.info.as_ref().unwrap().outcome,
+            turn.info().unwrap().outcome,
             Some(TurnOutcome::Completed)
         );
         let automatic = finished(&session).await;
         assert!(
             matches!(&automatic.source, CompactionSource::Automatic { turn_id, load_id, .. }
-            if turn_id == &turn.source.turn_id && load_id == turn.source.load_id.as_ref().unwrap())
+            if turn_id == &turn.turn_id && load_id == turn.load_id().unwrap())
         );
         assert_eq!(http.count(), 4);
         probe.disarm();
@@ -478,14 +472,12 @@ async fn real_compaction_boundaries_preserve_original_saves_identities_and_lock_
         session.send(input(), options()).await.unwrap();
         let automatic_failure = latest_result(&session, prior).await;
         assert_eq!(
-            automatic_failure.data.info.as_ref().unwrap().outcome,
+            automatic_failure.info().unwrap().outcome,
             Some(TurnOutcome::Failed)
         );
         assert_eq!(
             automatic_failure
-                .data
-                .info
-                .as_ref()
+                .info()
                 .unwrap()
                 .fault
                 .as_ref()
@@ -502,14 +494,12 @@ async fn real_compaction_boundaries_preserve_original_saves_identities_and_lock_
             panic!("automatic utility must fail")
         };
         assert_eq!(
-            automatic_failure.data.info.as_ref().unwrap().fault.as_ref(),
+            automatic_failure.info().unwrap().fault.as_ref(),
             Some(&original_fault)
         );
         assert_eq!(
             automatic_failure
-                .data
-                .info
-                .as_ref()
+                .info()
                 .unwrap()
                 .fault
                 .as_ref()
@@ -546,14 +536,12 @@ async fn real_compaction_boundaries_preserve_original_saves_identities_and_lock_
         ));
         let automatic_saved = wait_turn(&session, &automatic_save_turn).await;
         assert_eq!(
-            automatic_saved.data.info.as_ref().unwrap().outcome,
+            automatic_saved.info().unwrap().outcome,
             Some(TurnOutcome::Failed)
         );
         assert_eq!(
             automatic_saved
-                .data
-                .info
-                .as_ref()
+                .info()
                 .unwrap()
                 .fault
                 .as_ref()
@@ -624,7 +612,7 @@ async fn real_compaction_boundaries_preserve_original_saves_identities_and_lock_
     let automatic_errors: Vec<_> = rows
         .iter()
         .filter(|row| {
-            row["level"] == "ERROR" && row["turn_id"] == automatic_failure.source.turn_id.as_str()
+            row["level"] == "ERROR" && row["turn_id"] == automatic_failure.turn_id.as_str()
         })
         .collect();
     assert_eq!(
@@ -731,8 +719,7 @@ async fn real_compaction_boundaries_preserve_original_saves_identities_and_lock_
     let auto_rows: Vec<_> = rows
         .iter()
         .filter(|row| {
-            row["component"] == "session.compaction"
-                && row["turn_id"] == turn.source.turn_id.as_str()
+            row["component"] == "session.compaction" && row["turn_id"] == turn.turn_id.as_str()
         })
         .collect();
     for event in [
@@ -746,10 +733,7 @@ async fn real_compaction_boundaries_preserve_original_saves_identities_and_lock_
         );
     }
     for row in auto_rows {
-        assert_eq!(
-            row["load_id"],
-            turn.source.load_id.as_ref().unwrap().as_str()
-        );
+        assert_eq!(row["load_id"], turn.load_id().unwrap().as_str());
         assert!(row["attributes"]["loop_id"].is_string());
         assert_eq!(row["attributes"]["request_index"], 0);
         assert_eq!(row["attributes"]["response_index"], 0);

@@ -32,12 +32,12 @@ fn assert_no_runtime_keys(value: &Value) {
         _ => {}
     }
 }
-fn assert_receiver(value: &Value, expected: &SessionIdentity) {
+fn assert_receiver(value: &Value, expected: &SessionIdentity, payload: &str) {
     assert_eq!(value["host_id"], json!(expected.host_id));
     assert_eq!(value["host_incarnation"], json!(expected.host_incarnation));
     assert_eq!(value["agent_id"], json!(expected.agent_id));
     assert_eq!(value["session_id"], json!(expected.session_id));
-    assert!(value.get("data").is_some());
+    let payload = value[payload].as_object().expect("query payload");
     for key in [
         "host_id",
         "host_incarnation",
@@ -46,14 +46,11 @@ fn assert_receiver(value: &Value, expected: &SessionIdentity) {
         "turn_id",
         "message_id",
     ] {
-        assert!(
-            value["data"].get(key).is_none(),
-            "duplicate outer identity {key}"
-        );
+        assert!(!payload.contains_key(key), "duplicate outer identity {key}");
     }
     if value.get("load_id").is_some() {
         assert!(
-            value["data"].get("load_id").is_none(),
+            !payload.contains_key("load_id"),
             "duplicate outer identity load_id"
         );
     }
@@ -98,8 +95,8 @@ async fn turn_result_carries_original_bound_config_and_current_host_after_update
             .await
             .unwrap(),
     );
-    assert_eq!(completed["data"]["info"]["config_revision"], json!(0));
-    assert_eq!(completed["data"].get("config"), Some(&value(original)));
+    assert_eq!(completed["info"]["config_revision"], json!(0));
+    assert_eq!(completed.get("config"), Some(&value(original)));
 
     let (mut peer, server) = raw(host);
     peer.initialize().await;
@@ -117,10 +114,15 @@ async fn turn_result_carries_original_bound_config_and_current_host_after_update
         "host_incarnation",
         "agent_id",
         "session_id",
-        "data",
+        "turn_id",
+        "load_id",
+        "info",
+        "config",
+        "records",
     ] {
         assert!(result.get(field).is_some(), "missing {field}");
     }
+    assert_eq!(result["origin"], "retained");
     server.abort();
 }
 
@@ -155,7 +157,7 @@ async fn query_identity_and_values_match_over_real_pipes_for_readonly_and_replac
     resources.model.started.acquire().await.unwrap().forget();
     let turn = running(&session).await;
     let state = value(observed.state(options(2000)).await.unwrap());
-    assert_receiver(&state, &expected);
+    assert_receiver(&state, &expected, "data");
     let load = state["data"]["load_id"].clone();
     assert!(load.is_string());
     let states = reader
@@ -199,11 +201,13 @@ async fn query_identity_and_values_match_over_real_pipes_for_readonly_and_replac
             .unwrap(),
     );
     assert_eq!(observed_result, result);
-    assert_receiver(&result, &expected);
+    assert_receiver(&result, &expected, "info");
     assert_eq!(result["turn_id"], json!(turn));
     assert_eq!(result["load_id"], load);
-    assert_eq!(result["data"]["info"]["outcome"], "completed");
-    assert_eq!(result["data"]["history"][1]["response_index"], 0);
+    assert_eq!(result["origin"], "retained");
+    assert_eq!(result["info"]["outcome"], "completed");
+    assert_eq!(result["records"][1]["record"], "item");
+    assert_eq!(result["records"][1]["response_index"], 0);
 
     let other = replacement
         .create_session(
@@ -304,18 +308,14 @@ async fn raw_result_keeps_complete_and_partial_indexes_within_one_turn() {
         .await
         .unwrap();
     let waited = wait_turn(&session, &turn, options(2000)).await.unwrap();
-    assert_eq!(waited.source, identity);
-    assert_eq!(
-        waited.data.info.as_ref().unwrap().outcome,
-        Some(TurnOutcome::Cancelled)
-    );
-    assert_eq!(waited.data.partials.len(), 1);
-    assert_eq!(waited.data.partials[0].response_index, 1);
+    assert_eq!(waited.identity(), identity);
+    assert_eq!(waited.info().unwrap().outcome, Some(TurnOutcome::Cancelled));
+    assert_eq!(waited.partials().len(), 1);
+    assert_eq!(waited.partials()[0].response_index, 1);
     assert_eq!(
         waited
-            .data
-            .history
-            .iter()
+            .history()
+            .into_iter()
             .filter_map(|item| item.response_index)
             .collect::<Vec<_>>(),
         [0]
@@ -485,12 +485,9 @@ async fn sdk_drop_cleanup_reply_proves_both_pipe_close_orders() {
         }
         resources.model.finish.add_permits(1);
         let result = wait_turn(&session, &turn, options(2000)).await.unwrap();
-        assert_eq!(
-            result.data.info.as_ref().unwrap().outcome,
-            Some(TurnOutcome::Completed)
-        );
+        assert_eq!(result.info().unwrap().outcome, Some(TurnOutcome::Completed));
         assert!(
-            value(&result.data.history)
+            value(result.history())
                 .to_string()
                 .contains("fixture output")
         );

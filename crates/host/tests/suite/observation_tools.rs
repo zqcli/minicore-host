@@ -272,7 +272,7 @@ async fn observed_and_unobserved_runs_preserve_native_content_and_cold_rpc_recor
             }
         ));
         assert_eq!(page.data.items[1].response_index, Some(0));
-        for item in &retained.data.history {
+        for item in &retained.history() {
             let row = &page.data.items[item.position as usize];
             assert_eq!(item.recorded_at, row.recorded_at);
             assert_eq!(item.response_index, row.response_index);
@@ -288,7 +288,7 @@ async fn observed_and_unobserved_runs_preserve_native_content_and_cold_rpc_recor
         assert_eq!(terminal.tool_rounds, 0);
         assert_eq!(terminal.model_attempts, [1]);
         assert_eq!(terminal.outcome, TurnOutcome::Completed);
-        let terminal_state = retained.data.info.as_ref().unwrap();
+        let terminal_state = retained.info().unwrap();
         assert_eq!(terminal_state.history_position, Some(2));
         assert_eq!(
             terminal_state.recorded_at,
@@ -308,7 +308,7 @@ async fn observed_and_unobserved_runs_preserve_native_content_and_cold_rpc_recor
                     }
                     ObservationEvent::Activity(ActivityEvent::TurnFinished { source, data }) => {
                         assert!(model_finished);
-                        assert_eq!(source, retained.source);
+                        assert_eq!(source, retained.identity());
                         assert_eq!(data.history_position, terminal_state.history_position);
                         assert_eq!(data.recorded_at, terminal_state.recorded_at);
                         assert_eq!(data.finished_at, terminal_state.finished_at);
@@ -380,13 +380,13 @@ async fn observed_and_unobserved_runs_preserve_native_content_and_cold_rpc_recor
             .turn_result(turn.clone(), options(2000))
             .await
             .unwrap();
-        assert!(cold_result.source.load_id.is_none());
-        assert!(cold_result.data.info.is_none());
+        assert!(cold_result.load_id().is_none());
+        assert!(cold_result.info().is_none());
         assert_eq!(
-            serde_json::to_value(&cold_result.data.history).unwrap(),
-            serde_json::to_value(&retained.data.history).unwrap()
+            serde_json::to_value(cold_result.history()).unwrap(),
+            serde_json::to_value(retained.history()).unwrap()
         );
-        let cold_terminal = cold_result.data.saved_terminal.unwrap();
+        let cold_terminal = cold_result.saved_terminal().cloned().unwrap();
         assert_eq!(
             cold_terminal.position,
             terminal_state.history_position.unwrap()

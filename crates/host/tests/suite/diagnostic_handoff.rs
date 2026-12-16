@@ -147,13 +147,13 @@ async fn run_handoff_case(close_root: bool) -> CaseResult {
     let turn1 = active_turn(&parent_client).await;
     let turn1_result = wait_turn(&parent_client, &turn1).await;
     assert_eq!(
-        turn1_result.data.info.as_ref().unwrap().outcome,
+        turn1_result.info().unwrap().outcome,
         Some(TurnOutcome::Completed)
     );
 
     // Inspect recorded DelegationAssociation on Turn 1's tool result.
     let mut associations = Vec::new();
-    for item in &turn1_result.data.history {
+    for item in &turn1_result.history() {
         associations.extend(item.delegations.iter().cloned());
     }
     assert_eq!(associations.len(), 1);
@@ -206,10 +206,7 @@ async fn run_handoff_case(close_root: bool) -> CaseResult {
     } else {
         child_gate.add_permits(1);
         let turn2 = latest_result(&parent_client, 1).await;
-        assert_eq!(
-            turn2.data.info.as_ref().unwrap().outcome,
-            Some(TurnOutcome::Completed)
-        );
+        assert_eq!(turn2.info().unwrap().outcome, Some(TurnOutcome::Completed));
         let page = parent_client
             .history(
                 HistoryReadRequest {

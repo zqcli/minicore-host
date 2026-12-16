@@ -333,14 +333,9 @@ impl Host {
             session: s.result.steps.session,
             message: s.result.steps.message,
         };
-        r.result = match s.result.queue {
-            Some(q) => {
-                let mut f = MessageAcceptedFacts::new(
-                    q,
-                    s.result.controller_revision.expect("accepted revision"),
-                );
-                (f.load_id, f.start_error) = (s.result.load_id, s.result.start_error);
-                AgentCreateResult::accepted(steps, f).expect("accepted child receipt")
+        r.result = match s.result.accepted {
+            Some(facts) => {
+                AgentCreateResult::accepted(steps, facts).expect("accepted child receipt")
             }
             None => AgentCreateResult::without_delivery(steps),
         };

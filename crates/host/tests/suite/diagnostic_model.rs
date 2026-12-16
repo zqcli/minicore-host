@@ -61,11 +61,11 @@ async fn actual_model_attempts_usage_and_source_measured_wait_are_turn_bound() {
             let target = target(&created);
             let done = latest_result(&client.session(target.clone()), 0).await;
             assert_eq!(
-                done.data.info.as_ref().unwrap().model_attempts,
+                done.info().unwrap().model_attempts,
                 if mode == 1 { vec![1] } else { vec![3] }
             );
             assert_eq!(
-                done.data.info.as_ref().unwrap().outcome,
+                done.info().unwrap().outcome,
                 Some(if mode == 2 {
                     TurnOutcome::Failed
                 } else {
@@ -73,21 +73,11 @@ async fn actual_model_attempts_usage_and_source_measured_wait_are_turn_bound() {
                 })
             );
             if mode == 2 {
-                assert_eq!(
-                    done.data
-                        .info
-                        .as_ref()
-                        .unwrap()
-                        .fault
-                        .as_ref()
-                        .unwrap()
-                        .code(),
-                    4201
-                );
+                assert_eq!(done.info().unwrap().fault.as_ref().unwrap().code(), 4201);
             }
             stop(&host).await;
             assert_eq!(http.finish().await.len(), if mode == 1 { 1 } else { 3 });
-            completed.push((mode, target, done.source.turn_id));
+            completed.push((mode, target, done.turn_id));
         }
         completed
     }

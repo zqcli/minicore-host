@@ -1521,13 +1521,11 @@ async fn session_pause_halts_active_turn_between_tool_and_next_model_step_and_re
         .unwrap();
     complete(&events[1], "resumed and done");
     let finished = finish(&mut sub).await;
-    let turn = host
+    let snapshot = host
         .turn_result_snapshot(&caller, &target, &finished.turn_id)
         .await
-        .unwrap()
-        .data
-        .info
         .unwrap();
+    let turn = snapshot.info().unwrap();
     assert_eq!(turn.outcome, Some(TurnOutcome::Completed));
     assert_eq!(turn.requests, 2);
     assert_eq!(turn.tool_rounds, 1);
@@ -1614,13 +1612,11 @@ async fn session_pause_during_model_halts_before_tool_batch_and_cancel_cleans_up
         .unwrap();
     assert!(cancel.result.cancel_claimed);
     let finished = finish(&mut sub).await;
-    let turn = host
+    let snapshot = host
         .turn_result_snapshot(&caller, &target, &finished.turn_id)
         .await
-        .unwrap()
-        .data
-        .info
         .unwrap();
+    let turn = snapshot.info().unwrap();
     assert_eq!(turn.outcome, Some(TurnOutcome::Cancelled));
     assert!(
         arrivals.try_recv().is_err(),

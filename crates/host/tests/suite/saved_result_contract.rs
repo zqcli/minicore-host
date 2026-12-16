@@ -62,10 +62,10 @@ async fn saved_result_shares_exact_contract_on_typed_stdio_and_wss() {
     let turn = running(&original).await;
     resources.model.finish.add_permits(1);
     let live = wait_turn(&original, &turn, options(3000)).await.unwrap();
-    let history = value(&live.data.history);
-    let old_identity = live.source;
-    assert!(live.data.info.is_some() && live.data.config.is_some());
-    assert!(live.data.saved_terminal.is_none());
+    let history = value(live.history());
+    let old_identity = live.identity();
+    assert!(live.info().is_some() && live.config().is_some());
+    assert!(live.saved_terminal().is_none());
     stopped(&original_client).await;
     original_client.close();
     drop(original);
@@ -128,24 +128,26 @@ async fn saved_result_shares_exact_contract_on_typed_stdio_and_wss() {
                 .turn_result(turn.clone(), options(3000))
                 .await
                 .unwrap();
-            assert_eq!(result.source.turn_id, old_identity.turn_id);
+            assert_eq!(result.turn_id, old_identity.turn_id);
             assert_ne!(
-                result.source.session.host_incarnation,
+                result.session.host_incarnation,
                 old_identity.session.host_incarnation
             );
-            assert_eq!(result.source.session.host_id, old_identity.session.host_id);
-            assert_eq!(result.source.session.agent_id, target.agent_id);
-            assert_eq!(result.source.session.session_id, target.session_id);
-            assert!(result.source.load_id.is_none());
-            assert!(result.data.info.is_none() && result.data.config.is_none());
-            let saved = result.data.saved_terminal.as_ref().unwrap();
+            assert_eq!(result.session.host_id, old_identity.session.host_id);
+            assert_eq!(result.session.agent_id, target.agent_id);
+            assert_eq!(result.session.session_id, target.session_id);
+            assert!(result.load_id().is_none());
+            assert!(result.info().is_none() && result.config().is_none());
+            let saved = result.saved_terminal().unwrap();
             assert_eq!(saved.outcome, TurnOutcome::Completed);
             assert!(saved.reason.is_none());
-            assert_eq!(value(&result.data.history), history);
+            assert_eq!(value(result.history()), history);
             let wire = value(&result);
             assert!(wire.get("load_id").is_none());
-            assert!(wire["data"].get("info").is_none());
-            assert!(wire["data"].get("config").is_none());
+            assert_eq!(wire["origin"], "saved");
+            assert_eq!(wire["terminal"]["outcome"], "completed");
+            assert!(wire.get("info").is_none());
+            assert!(wire.get("config").is_none());
             if let Some(expected) = &expected {
                 assert_eq!(&wire, expected);
             } else {

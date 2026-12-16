@@ -150,9 +150,7 @@ async fn accepted_creation_wait(rpc: bool, session_creation: bool, abandon: bool
         wait_turn(&session, &turn, options(2_000))
             .await
             .unwrap()
-            .data
-            .info
-            .as_ref()
+            .info()
             .unwrap()
             .outcome,
         Some(TurnOutcome::Completed)

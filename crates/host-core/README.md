@@ -194,7 +194,7 @@ shared transport operation table.
 
 `Host::turn_result_snapshot` also reads actual saved terminal results after
 persistent reopen, without restoring old execution. Retained results include
-their original state/config/LoadId; saved-only results carry `saved_terminal`
+their original state/config/LoadId (`origin: retained`); saved-only results carry `terminal`
 and stored content, not invented execution metadata. Current active/finalizing
 ownership takes precedence over disk reads (see `src/query.rs`).
 

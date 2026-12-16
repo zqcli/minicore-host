@@ -55,7 +55,7 @@ async fn agent_stop_records_only_its_first_actual_child_claim_with_original_oper
         ));
         let done = wait_turn(&session, &turn).await;
         assert_eq!(
-            done.data.info.unwrap().outcome,
+            done.info().cloned().unwrap().outcome,
             Some(TurnOutcome::Cancelled)
         );
         let repeat = OperationId::new().unwrap();

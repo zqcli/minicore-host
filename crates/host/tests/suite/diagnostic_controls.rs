@@ -104,7 +104,7 @@ async fn scheduling_and_cancel_records_use_committed_facts_and_only_first_claims
             }
             let done = wait_turn(&session, &turn).await;
             assert_eq!(
-                done.data.info.unwrap().outcome,
+                done.info().cloned().unwrap().outcome,
                 Some(TurnOutcome::Cancelled)
             );
             stop(&host).await;

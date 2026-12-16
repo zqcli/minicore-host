@@ -116,7 +116,7 @@ async fn real_cold_load_and_metadata_failures_keep_business_state_and_record_onl
                 .unwrap();
             let finished = latest_result(&session, 1).await;
             assert_eq!(
-                finished.data.info.as_ref().unwrap().outcome,
+                finished.info().unwrap().outcome,
                 Some(TurnOutcome::Completed)
             );
             assert_eq!(http.count(), 2);

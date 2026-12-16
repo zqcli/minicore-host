@@ -395,25 +395,21 @@ async fn original_config_and_actual_indexes_survive_tool_only_empty_response_and
         .turn_result_snapshot(&caller, &first)
         .await
         .unwrap();
-    assert_eq!(result.source, first_source);
-    assert_eq!(result.data.config.as_ref().unwrap(), &original);
-    assert_eq!(result.data.info.as_ref().unwrap().config_revision, 0);
-    assert_eq!(
-        result.data.info.as_ref().unwrap().outcome,
-        Some(TurnOutcome::Failed)
-    );
+    assert_eq!(result.identity(), first_source);
+    assert_eq!(result.config().unwrap(), &original);
+    assert_eq!(result.info().unwrap().config_revision, 0);
+    assert_eq!(result.info().unwrap().outcome, Some(TurnOutcome::Failed));
     assert_eq!(
         result
-            .data
-            .history
-            .iter()
+            .history()
+            .into_iter()
             .filter_map(|item| item.response_index)
             .collect::<Vec<_>>(),
         [0, 0, 0, 1]
     );
-    assert_eq!(result.data.partials.len(), 1);
-    assert_eq!(result.data.partials[0].response_index, 2);
-    assert_eq!(result.data.history.len(), raw_history.len());
+    assert_eq!(result.partials().len(), 1);
+    assert_eq!(result.partials()[0].response_index, 2);
+    assert_eq!(result.history().len(), raw_history.len());
     let rows = fixture
         .session
         .history_read(
@@ -428,12 +424,12 @@ async fn original_config_and_actual_indexes_survive_tool_only_empty_response_and
         .unwrap()
         .data
         .items;
-    assert!(result.data.saved_terminal.is_none());
-    for item in &result.data.history {
+    assert!(result.saved_terminal().is_none());
+    for item in &result.history() {
         assert_eq!(rows[item.position as usize].turn_id.as_ref(), Some(&first));
         assert_eq!(rows[item.position as usize].recorded_at, item.recorded_at);
     }
-    let partial = &result.data.partials[0];
+    let partial = result.partials()[0];
     assert_eq!(
         rows[partial.position as usize].recorded_at,
         partial.recorded_at
@@ -443,7 +439,7 @@ async fn original_config_and_actual_indexes_survive_tool_only_empty_response_and
     let HistoryItemData::TurnFinished { terminal } = &terminal_row.item else {
         panic!("actual memory terminal")
     };
-    let state = result.data.info.as_ref().unwrap();
+    let state = result.info().unwrap();
     assert_eq!(state.history_position, Some(terminal_row.position));
     assert_eq!(state.recorded_at, Some(terminal_row.recorded_at));
     assert_eq!(state.finished_at, Some(terminal.finished_at));
@@ -534,9 +530,8 @@ async fn original_config_and_actual_indexes_survive_tool_only_empty_response_and
     }
     assert!(
         !result
-            .data
-            .history
-            .iter()
+            .history()
+            .into_iter()
             .any(|item| matches!(item.item, HistoryItemData::Partial { .. }))
     );
     assert_public(&result);
@@ -560,16 +555,12 @@ async fn original_config_and_actual_indexes_survive_tool_only_empty_response_and
         .turn_result_snapshot(&caller, &second)
         .await
         .unwrap();
-    assert_eq!(second.data.info.as_ref().unwrap().config_revision, 1);
-    assert_eq!(
-        second.data.config.as_ref().unwrap().role.name,
-        "next Turn binding"
-    );
+    assert_eq!(second.info().unwrap().config_revision, 1);
+    assert_eq!(second.config().unwrap().role.name, "next Turn binding");
     assert_eq!(
         second
-            .data
-            .history
-            .iter()
+            .history()
+            .into_iter()
             .filter_map(|item| item.response_index)
             .collect::<Vec<_>>(),
         [0]
@@ -580,10 +571,9 @@ async fn original_config_and_actual_indexes_survive_tool_only_empty_response_and
             .turn_result_snapshot(&caller, &first)
             .await
             .unwrap()
-            .data
-            .config
+            .config()
             .unwrap(),
-        original
+        &original
     );
     let (states, _) = fixture
         .session
@@ -650,14 +640,11 @@ async fn accepted_complete_history_stays_queryable_across_save_failure_without_r
         .turn_result_snapshot(&caller, &turn)
         .await
         .unwrap();
-    assert_eq!(result.data.config.as_ref().unwrap(), &original);
-    assert_eq!(
-        result.data.info.as_ref().unwrap().outcome,
-        Some(TurnOutcome::Completed)
-    );
-    assert!(result.data.partials.is_empty());
-    assert_eq!(result.data.history.len(), 2);
-    assert_eq!(result.data.history[1].response_index, Some(0));
+    assert_eq!(result.config().unwrap(), &original);
+    assert_eq!(result.info().unwrap().outcome, Some(TurnOutcome::Completed));
+    assert!(result.partials().is_empty());
+    assert_eq!(result.history().len(), 2);
+    assert_eq!(result.history()[1].response_index, Some(0));
     assert_public(&result);
     let after = read_history_bytes(&path).unwrap();
     assert_eq!(after, before);

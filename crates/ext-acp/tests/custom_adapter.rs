@@ -117,17 +117,13 @@ async fn custom_acp_turn_on_core_only_host() {
     let snapshot = host.extensions(&caller).unwrap();
     assert_eq!(snapshot.packages.len(), 1);
     assert_eq!(snapshot.packages[0].id.as_str(), id.as_str());
+    assert!(!snapshot.packages[0].quota);
     assert_eq!(
-        snapshot.packages[0].external_agent.as_ref(),
-        snapshot.external_agents.first()
-    );
-    assert_eq!(
-        snapshot.external_agents,
-        vec![ExternalAgentCapabilityDescription {
+        snapshot.packages[0].external_agent,
+        Some(ExternalAgentCapabilityDescription {
             id: id.clone(),
-            supports_compaction: false,
-            supports_quota: false
-        }]
+            supports_compaction: false
+        })
     );
     let created = host
         .create_agent_async(

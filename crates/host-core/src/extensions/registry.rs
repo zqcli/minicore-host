@@ -140,6 +140,7 @@ impl ExtensionRegistry {
                     tools: vec![],
                     hook_points: vec![],
                     commands: vec![],
+                    quota: false,
                     external_agent: None,
                 },
             );
@@ -283,10 +284,10 @@ impl ExtensionRegistry {
                 .values()
                 .map(|entry| entry.description.clone())
                 .collect(),
+            quota: pending.quota.is_some(),
             external_agent: pending.driver.as_ref().map(|(id, driver)| {
                 ExternalAgentCapabilityDescription {
                     id: id.clone(),
-                    supports_quota: pending.quota.is_some(),
                     supports_compaction: driver.capabilities().compaction,
                 }
             }),
@@ -333,12 +334,6 @@ impl ExtensionRegistry {
     }
     pub fn has_quota_provider(&self, id: &ExternalAgentId) -> bool {
         self.quotas.contains_key(id)
-    }
-    pub(crate) fn external_agent_capabilities(&self) -> Vec<ExternalAgentCapabilityDescription> {
-        self.packages
-            .values()
-            .filter_map(|package| package.external_agent.clone())
-            .collect()
     }
     pub fn driver(&self, id: &ExternalAgentId) -> Option<&dyn ExternalAgentDriver> {
         if self.disabled(id.as_str()) {

@@ -1,8 +1,8 @@
 //! The Session owner's user and agent input queues and explicit removal of unconsumed input.
 use crate::{
-    AgentId, ControllerRevision, HostId, HostIncarnation, InputChannel, InputQueue, MessageId,
-    MessageInput, MessageSource, OperationId, SessionId, SessionRef, Timestamp, ValidationError,
-    invalid,
+    AgentId, ControllerRevision, DelegationAssociation, HostId, HostIncarnation, InputChannel,
+    InputQueue, MessageId, MessageInput, MessageSource, OperationId, SessionId, SessionRef,
+    Timestamp, ValidationError, invalid,
 };
 use serde::{Deserialize, Serialize};
 
@@ -15,6 +15,8 @@ pub struct QueuedInputRecord {
     pub order: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub received_at: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delegations: Vec<DelegationAssociation>,
 }
 validated_dto!(InputList, InputListWire, "InputListWire" {
     host_id: HostId,

@@ -136,7 +136,7 @@ async fn call_outcome(app: &mut App, target: &Value, turn: &Value, call: &str, e
 
 async fn complete(app: &mut App, target: &Value, turn: &Value) {
     let result = app.process.wait_turn_result(target, turn).await;
-    assert_eq!(result["data"]["info"]["outcome"], "completed");
+    assert_eq!(result["info"]["outcome"], "completed");
 }
 
 async fn no_agent_mutation(app: &mut App) {
@@ -459,7 +459,7 @@ async fn cancel_waiting_approval(force: bool) {
             .process
             .wait_turn_result(&target, &json!(source.turn.turn_id))
             .await;
-        assert_eq!(result["data"]["info"]["outcome"], "cancelled");
+        assert_eq!(result["info"]["outcome"], "cancelled");
         loop {
             if let ObservationEvent::Activity(ActivityEvent::InteractionResolved {
                 interaction_id,
@@ -567,12 +567,9 @@ async fn binary_policy_update_is_frozen_through_internal_loops_and_applies_next_
         .await
         .answer(answer("public Turn finished"));
     let first_result = app.process.wait_turn_result(&target, &turn).await;
-    assert_eq!(first_result["data"]["info"]["outcome"], "completed");
-    assert_eq!(first_result["data"]["info"]["config_revision"], 0);
-    assert_eq!(
-        first_result["data"]["config"]["execution"]["approval"],
-        "ask"
-    );
+    assert_eq!(first_result["info"]["outcome"], "completed");
+    assert_eq!(first_result["info"]["config_revision"], 0);
+    assert_eq!(first_result["config"]["execution"]["approval"], "ask");
     app.process
         .rpc(
             "message.send",
@@ -594,12 +591,9 @@ async fn binary_policy_update_is_frozen_through_internal_loops_and_applies_next_
     assert_ne!(next_turn, turn);
     last.answer(answer("next public Turn finished"));
     let second_result = app.process.wait_turn_result(&target, &next_turn).await;
-    assert_eq!(second_result["data"]["info"]["outcome"], "completed");
-    assert_eq!(second_result["data"]["info"]["config_revision"], 1);
-    assert_eq!(
-        second_result["data"]["config"]["execution"]["approval"],
-        "auto"
-    );
+    assert_eq!(second_result["info"]["outcome"], "completed");
+    assert_eq!(second_result["info"]["config_revision"], 1);
+    assert_eq!(second_result["config"]["execution"]["approval"], "auto");
     assert!(!workspace.path().join("continued").exists());
     stop(app).await;
 }

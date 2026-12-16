@@ -109,15 +109,17 @@ async fn completed(host: &Host, caller: &CallerContext, target: &SessionRef) -> 
         .turn_result_snapshot(caller, target, &turn_id)
         .await
         .unwrap();
-    let state = snap.data.info.unwrap();
+    let state = snap.info().cloned().unwrap();
+    let load_id = snap.load_id().cloned().unwrap();
+    let config = snap.config().cloned().unwrap();
     TurnResult {
         info: TurnInfo {
-            id: snap.source.turn_id,
-            session_id: snap.source.session.session_id,
-            load_id: snap.source.load_id.unwrap(),
+            id: snap.turn_id,
+            session_id: snap.session.session_id,
+            load_id,
             state: state.state,
             config_revision: state.config_revision,
-            config: snap.data.config.unwrap(),
+            config,
             outcome: state.outcome,
             requests: state.requests,
             tool_rounds: state.tool_rounds,
@@ -774,7 +776,7 @@ async fn default_session_real_file_failure_keeps_published_agent_receipt() {
     ));
     assert_eq!(receipt.result.steps.message, Some(CreateStep::NotAttempted));
     assert!(receipt.message_id.is_some());
-    assert!(receipt.result.delivery.is_none());
+    assert!(receipt.result.accepted.is_none());
     assert!(
         directory
             .path()
@@ -1578,7 +1580,7 @@ async fn review_check_real_save_failure_preserves_completed_outcome() {
         .turn_result_snapshot(&caller, &target, &turn_id)
         .await
         .unwrap();
-    let info = snap.data.info.unwrap();
+    let info = snap.info().cloned().unwrap();
     assert_eq!(info.state, TurnState::Finished);
     assert_eq!(info.outcome, Some(TurnOutcome::Completed));
     assert!(info.fault.is_none());
@@ -1909,7 +1911,7 @@ async fn review_create_check_stop_waits_for_accepted_creation() {
         receipt.result.steps.message,
         Some(CreateStep::Failed { .. })
     ));
-    assert!(receipt.result.delivery.is_none());
+    assert!(receipt.result.accepted.is_none());
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while host.agent_info(&caller, &target).unwrap().lifecycle != AgentLifecycle::Stopped {
             tokio::task::yield_now().await;
@@ -2557,9 +2559,9 @@ async fn review_meta_check_confirmed_update_does_not_rebind_active_turn() {
     let first_snap = crate::support::wait_turn(&host, &caller, &target, &first_id)
         .await
         .unwrap();
-    assert_eq!(first_snap.data.info.as_ref().unwrap().config_revision, 4);
+    assert_eq!(first_snap.info().unwrap().config_revision, 4);
     assert_eq!(
-        first_snap.data.info.as_ref().unwrap().outcome,
+        first_snap.info().unwrap().outcome,
         Some(TurnOutcome::Completed)
     );
     let second_id = host
@@ -2573,7 +2575,7 @@ async fn review_meta_check_confirmed_update_does_not_rebind_active_turn() {
     let second_snap = crate::support::wait_turn(&host, &caller, &target, &second_id)
         .await
         .unwrap();
-    let second_info = second_snap.data.info.unwrap();
+    let second_info = second_snap.info().cloned().unwrap();
     assert_eq!(second_info.config_revision, 5);
     assert_eq!(second_info.outcome, Some(TurnOutcome::Completed));
     assert_eq!(

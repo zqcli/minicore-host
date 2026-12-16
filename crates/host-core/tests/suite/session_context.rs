@@ -1215,8 +1215,7 @@ async fn automatic_compaction_on_continuation_uses_public_response_index_everywh
         host.turn_result_snapshot(&caller, &target, &turn)
             .await
             .unwrap()
-            .data
-            .info
+            .info()
             .unwrap()
             .requests,
         2

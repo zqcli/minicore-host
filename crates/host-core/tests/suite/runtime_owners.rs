@@ -353,7 +353,7 @@ async fn turn_has_message(
         .turn_result_snapshot(caller, target, turn_id)
         .await
         .unwrap();
-    snap.data.history.iter().any(|row| {
+    snap.history().iter().any(|row| {
         matches!(
             &row.item,
             HistoryItemData::User { message_id: Some(m), .. } if m == id

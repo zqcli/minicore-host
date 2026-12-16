@@ -2,20 +2,49 @@
 use super::*;
 use serde_json::{Value, json};
 
-fn retained() -> TurnResultSnapshot {
-    TurnResultSnapshot {
-        source: TurnIdentity {
-            session: SessionIdentity {
-                host_id: HostId::new().unwrap(),
-                host_incarnation: HostIncarnation::new().unwrap(),
-                agent_id: AgentId::new().unwrap(),
-                session_id: SessionId::new().unwrap(),
-            },
-            turn_id: TurnId::new().unwrap(),
-            load_id: Some(LoadId::new().unwrap()),
+fn session() -> SessionIdentity {
+    SessionIdentity {
+        host_id: HostId::new().unwrap(),
+        host_incarnation: HostIncarnation::new().unwrap(),
+        agent_id: AgentId::new().unwrap(),
+        session_id: SessionId::new().unwrap(),
+    }
+}
+
+fn terminal() -> SavedTurnTerminal {
+    SavedTurnTerminal {
+        position: 9,
+        recorded_at: Timestamp::now(),
+        terminal: crate::TurnTerminalData {
+            finished_at: Timestamp::now(),
+            requests: 0,
+            tool_rounds: 0,
+            model_attempts: Vec::new(),
+            outcome: TurnOutcome::Completed,
+            reason: None,
         },
-        data: TurnResultData {
-            info: Some(TurnStateData {
+    }
+}
+
+fn user(position: u64) -> TurnRecordData {
+    TurnRecordData::Item(TurnHistoryItemData {
+        delegations: Vec::new(),
+        position,
+        recorded_at: Timestamp::now(),
+        response_index: None,
+        item: HistoryItemData::Summary {
+            text: "fixture".into(),
+        },
+    })
+}
+
+fn retained(records: Vec<TurnRecordData>) -> TurnResultSnapshot {
+    TurnResultSnapshot {
+        session: session(),
+        turn_id: TurnId::new().unwrap(),
+        origin: TurnResultOrigin::Retained {
+            load_id: LoadId::new().unwrap(),
+            info: Box::new(TurnStateData {
                 history_position: None,
                 recorded_at: None,
                 finished_at: None,
@@ -33,93 +62,70 @@ fn retained() -> TurnResultSnapshot {
                 context_used_tokens: None,
                 context_window_tokens: None,
             }),
-            config: Some(SessionConfig::default()),
-            saved_terminal: None,
-            history: Vec::new(),
-            partials: Vec::new(),
+            config: Box::new(SessionConfig::default()),
+            records,
         },
     }
 }
 
-fn saved() -> TurnResultSnapshot {
-    let mut value = retained();
-    value.source.load_id = None;
-    value.data.info = None;
-    value.data.config = None;
-    value.data.saved_terminal = Some(SavedTurnTerminal {
-        position: 0,
-        recorded_at: Timestamp::now(),
-        terminal: crate::TurnTerminalData {
-            finished_at: Timestamp::now(),
-            requests: 0,
-            tool_rounds: 0,
-            model_attempts: Vec::new(),
-            outcome: TurnOutcome::Completed,
-            reason: None,
+fn saved(records: Vec<TurnRecordData>) -> TurnResultSnapshot {
+    TurnResultSnapshot {
+        session: session(),
+        turn_id: TurnId::new().unwrap(),
+        origin: TurnResultOrigin::Saved {
+            terminal: terminal(),
+            records,
         },
-    });
-    value
+    }
 }
 
 #[test]
 fn retained_and_saved_results_keep_their_distinct_wire_shapes() {
-    for fixture in [retained(), saved()] {
+    for fixture in [retained(vec![user(1), user(2)]), saved(vec![user(1)])] {
         let value = serde_json::to_value(&fixture).unwrap();
         let read: TurnResultSnapshot = serde_json::from_value(value.clone()).unwrap();
         assert_eq!(serde_json::to_value(read).unwrap(), value);
-        let retained = fixture.data.info.is_some();
-        assert_eq!(value.get("load_id").is_some(), retained);
-        assert_eq!(value["data"].get("info").is_some(), retained);
-        assert_eq!(value["data"].get("config").is_some(), retained);
-        assert_eq!(value["data"].get("saved_terminal").is_some(), !retained);
+        let live = fixture.info().is_some();
+        assert_eq!(value["origin"], if live { "retained" } else { "saved" });
+        assert_eq!(value.get("load_id").is_some(), live);
+        assert_eq!(value.get("info").is_some(), live);
+        assert_eq!(value.get("config").is_some(), live);
+        assert_eq!(value.get("terminal").is_some(), !live);
+        assert_eq!(value["records"][0]["record"], "item");
     }
 }
 
 #[test]
-fn result_metadata_rejects_every_missing_or_mixed_branch() {
-    let live = serde_json::to_value(retained().data).unwrap();
-    let saved = serde_json::to_value(saved().data).unwrap();
-    for mask in 0..8 {
-        let mut value = json!({"history": [], "partials": []});
-        for (bit, key, source) in [
-            (1, "info", &live),
-            (2, "config", &live),
-            (4, "saved_terminal", &saved),
-        ] {
-            if mask & bit != 0 {
-                value[key] = source[key].clone();
-            }
-        }
-        assert_eq!(
-            serde_json::from_value::<TurnResultData>(value).is_ok(),
-            matches!(mask, 3 | 4),
-            "metadata combination {mask}"
-        );
+fn origin_rejects_missing_or_mixed_fields() {
+    let live = serde_json::to_value(retained(Vec::new())).unwrap();
+    let cold: Value = serde_json::to_value(saved(Vec::new())).unwrap();
+    for key in ["load_id", "info", "config"] {
+        let mut value = live.clone();
+        value.as_object_mut().unwrap().remove(key);
+        assert!(serde_json::from_value::<TurnResultSnapshot>(value).is_err());
+    }
+    let mut value = cold.clone();
+    value.as_object_mut().unwrap().remove("terminal");
+    assert!(serde_json::from_value::<TurnResultSnapshot>(value).is_err());
+    let mut value = cold;
+    value["origin"] = json!("retained");
+    assert!(serde_json::from_value::<TurnResultSnapshot>(value).is_err());
+}
+
+#[test]
+fn records_must_be_strictly_ordered_by_position() {
+    for positions in [[2, 1], [3, 3]] {
+        let fixture = saved(positions.into_iter().map(user).collect());
+        let value = serde_json::to_value(&fixture).unwrap();
+        assert!(serde_json::from_value::<TurnResultSnapshot>(value).is_err());
     }
 }
 
 #[test]
-fn result_identity_rejects_a_missing_or_invented_load() {
-    let mut live = serde_json::to_value(retained()).unwrap();
-    let load = live.as_object_mut().unwrap().remove("load_id").unwrap();
-    assert!(serde_json::from_value::<TurnResultSnapshot>(live).is_err());
-    let mut saved: Value = serde_json::to_value(saved()).unwrap();
-    saved["load_id"] = load;
-    assert!(serde_json::from_value::<TurnResultSnapshot>(saved).is_err());
-}
-
-#[test]
-fn invalid_public_result_values_cannot_be_serialized_as_success() {
-    let mut fixture = retained();
-    fixture.data.info = None;
-    assert!(serde_json::to_value(&fixture.data).is_err());
-    assert!(serde_json::to_value(&fixture).is_err());
-    fixture.data.config = None;
-    assert!(serde_json::to_value(&fixture.data).is_err());
-    let mut fixture = saved();
-    fixture.source.load_id = Some(LoadId::new().unwrap());
-    assert!(serde_json::to_value(&fixture).is_err());
-    let mut fixture = retained();
-    fixture.source.load_id = None;
-    assert!(serde_json::to_value(&fixture).is_err());
+fn accessors_split_records_without_reordering() {
+    let result = retained(vec![user(1), user(4)]);
+    assert_eq!(result.history().len(), 2);
+    assert!(result.partials().is_empty());
+    assert_eq!(result.identity().load_id.as_ref(), result.load_id());
+    assert!(saved(Vec::new()).identity().load_id.is_none());
 }

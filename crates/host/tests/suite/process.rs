@@ -158,7 +158,7 @@ async fn stdio_message_executes_production_http_adapter_and_persists_real_output
     let turn_id = child.active_turn(&target).await;
     http.finish_response();
     let result = child.wait_turn_result(&target, &turn_id).await;
-    assert_eq!(result["data"]["info"]["outcome"], "completed");
+    assert_eq!(result["info"]["outcome"], "completed");
     assert!(result.to_string().contains("actual local HTTP response"));
     let mut other = agent_request();
     other["config"]["session_defaults"]["model"] = json!("fixture/other");
@@ -174,7 +174,7 @@ async fn stdio_message_executes_production_http_adapter_and_persists_real_output
     let other_turn = child.active_turn(&other_target).await;
     http.finish_response();
     let result = child.wait_turn_result(&other_target, &other_turn).await;
-    assert_eq!(result["data"]["info"]["outcome"], "completed");
+    assert_eq!(result["info"]["outcome"], "completed");
     child.send("host.shutdown", shutdown("graceful"));
     let output = child.finish().await;
     assert!(output.status.success());
@@ -350,8 +350,7 @@ async fn stdio_eof_releases_only_connection_and_wss_observes_accepted_work_then_
         .unwrap();
     assert_eq!(
         settled
-            .data
-            .info
+            .info()
             .expect("the current-run result retains its execution metadata")
             .outcome,
         Some(TurnOutcome::Completed)

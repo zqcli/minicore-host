@@ -16,7 +16,6 @@ use crate::{
 #[serde(deny_unknown_fields)]
 pub struct ExternalAgentCapabilityDescription {
     pub id: ExternalAgentId,
-    pub supports_quota: bool,
     pub supports_compaction: bool,
 }
 
@@ -54,17 +53,17 @@ pub struct ExtensionPackageDescription {
     pub tools: Vec<String>,
     pub hook_points: Vec<String>,
     pub commands: Vec<ExtensionCommandDescription>,
+    /// Package contributes a quota provider (independent of any driver).
+    pub quota: bool,
     pub external_agent: Option<ExternalAgentCapabilityDescription>,
 }
 
-/// Extension packages and external agent capabilities from one published Host configuration.
+/// Extension packages from one published Host configuration.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostExtensionsSnapshot {
     pub host_incarnation: HostIncarnation,
     pub config_revision: ConfigRevision,
-    pub external_agents: Vec<ExternalAgentCapabilityDescription>,
-    #[serde(default)]
     pub packages: Vec<ExtensionPackageDescription>,
 }
 

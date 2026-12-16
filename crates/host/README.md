@@ -345,16 +345,17 @@ The list describes actual routing, not complete product acceptance. Ordinary
 operations share `src/operations.rs`; `events.subscribe` uses the real client/RPC
 subscription path. Lists retain basic current-owner results. `turn.result` returns
 actual Host/incarnation/target identity and a `data` envelope. Results project
-complete native history and separate unfinished partials, exposing actual public
+position-ordered `records` (complete native items and unfinished partials), exposing actual public
 response indexes but no Runtime Loop IDs, request indexes or provider replay
 payloads. These snapshots read the existing direct owner and do not extend
 memory retention.
 
 After persistent reopen, `turn.result` can project saved terminal
-content without loading or restarting execution. Retained results contain
-`data.info` and `data.config` with their original LoadId; saved-only results use
-`data.saved_terminal` instead and omit LoadId. Invalid mixed/missing branches
-are rejected, not filled with invented configuration or counters.
+content without loading or restarting execution. Results are discriminated by
+`origin`: `retained` carries `load_id`, `info` and `config`; `saved` carries the
+single durable `terminal` and no LoadId. `records` are strictly ordered by
+`position`. Invalid mixed/missing branches are rejected, not filled with
+invented configuration or counters.
 
 `session.history.read` takes `{ target, request: { cursor, limit } }` and returns
 `SessionHistorySnapshot`; it reads real retained/cold persistent history without

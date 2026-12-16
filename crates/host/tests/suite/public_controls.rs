@@ -762,7 +762,7 @@ async fn active_turn_and_continuation_keep_actual_old_resources_next_turn_uses_c
     );
     old.model.finish.add_permits(1);
     let first_result = wait_turn(&session, &turn, options(3000)).await.unwrap();
-    assert_eq!(first_result.data.info.as_ref().unwrap().config_revision, 0);
+    assert_eq!(first_result.info().unwrap().config_revision, 0);
     entered(&new.model.started).await;
     let next = running(&session).await;
     assert_eq!(old.model.calls.load(Ordering::SeqCst), 2);
@@ -779,7 +779,7 @@ async fn active_turn_and_continuation_keep_actual_old_resources_next_turn_uses_c
     );
     new.model.finish.add_permits(1);
     let next_result = wait_turn(&session, &next, options(3000)).await.unwrap();
-    assert_eq!(next_result.data.info.as_ref().unwrap().config_revision, 1);
+    assert_eq!(next_result.info().unwrap().config_revision, 1);
     client.close();
 }
 

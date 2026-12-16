@@ -243,7 +243,7 @@ async fn four_packages_compose_and_are_discovered_in_id_order() {
     let connection = host.connect().unwrap();
     let caller = connection.caller();
     let snapshot = host.extensions(&caller).unwrap();
-    assert!(snapshot.external_agents.is_empty());
+    assert!(snapshot.packages.iter().all(|p| p.external_agent.is_none()));
     let packages = &snapshot.packages;
     assert_eq!(
         packages.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
@@ -710,7 +710,13 @@ async fn dormant_external_agent_preserves_history_and_recovers_on_reenable() {
         .unwrap();
     dir.file["extensions"] = json!({"mock":{"enabled":false}});
     dir.apply(&host, &caller).await;
-    assert!(host.extensions(&caller).unwrap().external_agents.is_empty());
+    assert!(
+        host.extensions(&caller)
+            .unwrap()
+            .packages
+            .iter()
+            .all(|p| p.external_agent.is_none())
+    );
     let error = host
         .send(
             &caller,
@@ -1208,9 +1214,9 @@ async fn process_quota_is_discovered_and_queried_for_configured_agents() {
     let discovery = host.extensions(&caller).unwrap();
     assert!(
         discovery
-            .external_agents
+            .packages
             .iter()
-            .any(|d| d.id.as_str() == "mock" && d.supports_quota)
+            .any(|p| p.id.as_str() == "mock" && p.quota)
     );
     let result = host
         .usage_quota(
@@ -1240,10 +1246,12 @@ async fn process_driver_streams_commits_and_resumes_saved_remote_session() {
     let caller = connection.caller();
     let target = default_target(&host, &caller);
     let discovery = host.extensions(&caller).unwrap();
-    assert_eq!(discovery.external_agents[0].id.as_str(), "mock");
     assert_eq!(
-        discovery.packages[1].external_agent.as_ref(),
-        discovery.external_agents.first()
+        discovery.packages[1]
+            .external_agent
+            .as_ref()
+            .map(|d| d.id.as_str()),
+        Some("mock")
     );
     let mut events = host
         .events_subscribe(

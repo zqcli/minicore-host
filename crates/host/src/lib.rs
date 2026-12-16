@@ -27,6 +27,9 @@ mod rpc;
 mod wss;
 
 pub use client::{ClientSubscription, HostClient, HostService, SessionClient};
+pub use minicore_host_core::{Host, runtime_resources::HostResourceBuilder};
+/// Stable wire contract for embedded frontends; Host owner internals stay in `host-core`.
+pub use minicore_host_protocol as protocol;
 pub use minicore_host_protocol::{ToolListRequest, ToolListTarget};
 pub use operations::SUPPORTED_METHODS;
 pub use output::OutputBuffer;

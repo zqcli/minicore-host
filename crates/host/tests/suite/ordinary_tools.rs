@@ -241,8 +241,8 @@ async fn binary_tools_produce_exact_files_native_results_and_canonical_sources()
 
     last.answer(answer("real tool sequence complete"));
     let result = app.process.wait_turn_result(&target, &turn).await;
-    assert_eq!(result["data"]["info"]["outcome"], "completed");
-    assert_eq!(result["data"]["info"]["cleanup_faults"], json!([]));
+    assert_eq!(result["info"]["outcome"], "completed");
+    assert_eq!(result["info"]["cleanup_faults"], json!([]));
     let before = history(&mut app.process, &target).await;
     for id in ["write", "read", "edit", "bash"] {
         assert_eq!(history_result(&before, id)["outcome"], "success");
@@ -501,8 +501,8 @@ async fn binary_turns_keep_frozen_shared_roots_and_changes_reject_wrong_sources(
     new_final.answer(answer("new provider completed"));
     for (target, turn) in [(&target, &old_turn), (&sibling, &new_turn)] {
         let result = app.process.wait_turn_result(target, turn).await;
-        assert_eq!(result["data"]["info"]["outcome"], "completed");
-        assert_eq!(result["data"]["info"]["config_revision"], 0);
+        assert_eq!(result["info"]["outcome"], "completed");
+        assert_eq!(result["info"]["config_revision"], 0);
     }
     app.process
         .rpc(
@@ -523,8 +523,8 @@ async fn binary_turns_keep_frozen_shared_roots_and_changes_reject_wrong_sources(
     assert_ne!(later_turn, old_turn);
     next.answer(answer("new binding complete"));
     let later = app.process.wait_turn_result(&target, &later_turn).await;
-    assert_eq!(later["data"]["info"]["outcome"], "completed");
-    assert_eq!(later["data"]["info"]["config_revision"], 1);
+    assert_eq!(later["info"]["outcome"], "completed");
+    assert_eq!(later["info"]["config_revision"], 1);
     app.process.send("host.shutdown", shutdown("graceful"));
     let stopped = app.process.finish().await;
     assert!(stopped.status.success());

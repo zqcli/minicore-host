@@ -1055,7 +1055,7 @@ async fn compaction_prompt_cancellation_fences_terminal_handoff_then_commits_mar
         .await
         .unwrap();
     assert!(matches!(
-        &snapshot.data.history[..],
+        &snapshot.history()[..],
         [crate::TurnHistoryItemData {
             item: crate::HistoryItemData::User { text, .. },
             ..
@@ -1128,7 +1128,7 @@ async fn compaction_automatic_af_rebuild_uses_new_projection_and_preserves_queue
         .turn_result_snapshot(&fixture.connection.caller(), &turn_id)
         .await
         .unwrap();
-    assert_eq!(snapshot.data.history.len(), 3);
+    assert_eq!(snapshot.history().len(), 3);
 }
 
 struct VerboseTool {
@@ -1359,7 +1359,7 @@ async fn compaction_long_public_turn_covers_its_own_saved_tool_batches_without_r
         .turn_result_snapshot(&fixture.connection.caller(), &turn_id)
         .await
         .unwrap();
-    assert_eq!(snapshot.data.history.len(), 8);
+    assert_eq!(snapshot.history().len(), 8);
     assert!(model.utility_calls.load(Ordering::SeqCst) > 0);
     assert_eq!(
         model
@@ -2063,7 +2063,7 @@ async fn automatic_compaction_preserves_bound_input_positions_and_cold_snapshot(
             .turn_result_snapshot(&caller, turn)
             .await
             .unwrap();
-        for item in &result.data.history {
+        for item in &result.history() {
             assert_eq!(rows[item.position as usize].turn_id.as_ref(), Some(turn));
             assert_eq!(rows[item.position as usize].recorded_at, item.recorded_at);
         }
@@ -2151,13 +2151,13 @@ async fn automatic_compaction_preserves_bound_input_positions_and_cold_snapshot(
             .turn_result_snapshot(&connection.caller(), turn)
             .await
             .unwrap();
-        assert!(saved.source.load_id.is_none());
+        assert!(saved.load_id().is_none());
         assert_eq!(
-            serde_json::to_value(saved.data.history).unwrap(),
-            serde_json::to_value(original.data.history).unwrap()
+            serde_json::to_value(saved.history()).unwrap(),
+            serde_json::to_value(original.history()).unwrap()
         );
-        let terminal = saved.data.saved_terminal.unwrap();
-        let state = original.data.info.unwrap();
+        let terminal = saved.saved_terminal().cloned().unwrap();
+        let state = original.info().cloned().unwrap();
         assert_eq!(state.history_position, Some(terminal.position));
         assert_eq!(state.recorded_at, Some(terminal.recorded_at));
         assert_eq!(state.finished_at, Some(terminal.finished_at));

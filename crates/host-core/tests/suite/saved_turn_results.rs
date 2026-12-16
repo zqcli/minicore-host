@@ -337,37 +337,27 @@ impl Rig {
     }
 }
 fn assert_saved(saved: &TurnResultSnapshot, original: &TurnResultSnapshot, reason: &Value) {
-    assert_eq!(saved.source.turn_id, original.source.turn_id);
-    assert_eq!(
-        saved.source.session.host_id,
-        original.source.session.host_id
-    );
+    assert_eq!(saved.turn_id, original.turn_id);
+    assert_eq!(saved.session.host_id, original.session.host_id);
     assert_ne!(
-        saved.source.session.host_incarnation,
-        original.source.session.host_incarnation
+        saved.session.host_incarnation,
+        original.session.host_incarnation
     );
-    assert_eq!(
-        saved.source.session.agent_id,
-        original.source.session.agent_id
-    );
-    assert_eq!(
-        saved.source.session.session_id,
-        original.source.session.session_id
-    );
-    assert!(saved.source.load_id.is_none());
-    assert!(saved.data.info.is_none() && saved.data.config.is_none());
-    let terminal = saved.data.saved_terminal.as_ref().unwrap();
-    assert_eq!(
-        Some(terminal.outcome),
-        original.data.info.as_ref().unwrap().outcome
-    );
+    assert_eq!(saved.session.agent_id, original.session.agent_id);
+    assert_eq!(saved.session.session_id, original.session.session_id);
+    assert!(saved.load_id().is_none());
+    assert!(saved.info().is_none() && saved.config().is_none());
+    let terminal = saved.saved_terminal().unwrap();
+    assert_eq!(Some(terminal.outcome), original.info().unwrap().outcome);
     assert_eq!(value(&terminal.reason), *reason);
-    assert_eq!(value(&saved.data.history), value(&original.data.history));
-    assert_eq!(value(&saved.data.partials), value(&original.data.partials));
+    assert_eq!(value(&saved.history()), value(&original.history()));
+    assert_eq!(value(&saved.partials()), value(&original.partials()));
     let wire = value(saved);
     assert!(wire.get("load_id").is_none());
-    assert!(wire["data"].get("info").is_none());
-    assert!(wire["data"].get("config").is_none());
+    assert_eq!(wire["origin"], "saved");
+    assert_eq!(wire["terminal"], value(terminal));
+    assert!(wire.get("info").is_none());
+    assert!(wire.get("config").is_none());
     for key in ["\"loop_id\":", "\"request_index\":", "\"provider_replay\":"] {
         assert!(!wire.to_string().contains(key));
     }
@@ -396,16 +386,15 @@ async fn persisted_turn_result_remains_queryable_without_restoring_execution() {
     let turn = rig.send("save this result").await;
     let original = rig.wait(&turn).await;
     assert_eq!(
-        original.data.info.as_ref().unwrap().outcome,
+        original.info().unwrap().outcome,
         Some(TurnOutcome::Completed)
     );
-    assert!(original.data.saved_terminal.is_none());
-    assert!(value(&original)["data"].get("saved_terminal").is_none());
+    assert!(original.saved_terminal().is_none());
+    assert!(value(&original).get("terminal").is_none());
     assert_eq!(
         original
-            .data
-            .history
-            .iter()
+            .history()
+            .into_iter()
             .filter_map(|item| item.response_index)
             .collect::<Vec<_>>(),
         [0, 0, 1]
@@ -436,9 +425,9 @@ async fn persisted_turn_result_remains_queryable_without_restoring_execution() {
     let new_turn = rig.send("only this new input may execute").await;
     let new_result = rig.wait(&new_turn).await;
     assert_ne!(new_turn, turn);
-    assert_ne!(new_result.source.load_id, original.source.load_id);
+    assert_ne!(new_result.load_id().cloned(), original.load_id().cloned());
     assert_eq!(
-        new_result.data.info.as_ref().unwrap().outcome,
+        new_result.info().unwrap().outcome,
         Some(TurnOutcome::Completed)
     );
     let after_new = rig.bytes();
@@ -542,17 +531,17 @@ async fn partial_restart(cancel: bool) {
     }
     let original = rig.wait(&turn).await;
     assert_eq!(
-        original.data.info.as_ref().unwrap().outcome,
+        original.info().unwrap().outcome,
         Some(if cancel {
             TurnOutcome::Cancelled
         } else {
             TurnOutcome::Failed
         })
     );
-    assert_eq!(original.data.partials.len(), 1);
-    assert_eq!(original.data.partials[0].response_index, 0);
-    assert!(value(&original.data.partials).to_string().contains(partial));
-    assert_eq!(original.data.history.len(), 1);
+    assert_eq!(original.partials().len(), 1);
+    assert_eq!(original.partials()[0].response_index, 0);
+    assert!(value(&original.partials()).to_string().contains(partial));
+    assert_eq!(original.history().len(), 1);
     let before = rig.bytes();
     let reason = saved_reason(&before, &turn);
     assert!(reason.is_string());

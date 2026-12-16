@@ -268,8 +268,8 @@ async fn binary_cancel_drains_real_buffered_tails_before_tool_and_turn_completio
         assert_eq!(read["load_id"], json!(source.turn.load_id));
     }
     let result = app.process.wait_turn_result(&target, &turn).await;
-    assert_eq!(result["data"]["info"]["outcome"], "cancelled");
-    assert_eq!(result["data"]["info"]["cleanup_faults"], json!([]));
+    assert_eq!(result["info"]["outcome"], "cancelled");
+    assert_eq!(result["info"]["cleanup_faults"], json!([]));
     let history = history(&mut app.process, &target).await;
     assert_eq!(
         history_result(&history, "cancel-call"),

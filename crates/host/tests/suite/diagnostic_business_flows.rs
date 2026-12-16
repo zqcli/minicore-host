@@ -451,7 +451,7 @@ async fn phase1_diagnostics_cover_core_business_flows_without_leaking_private_co
             .unwrap();
         let turn1_done = wait_turn(&main_session, &turn_id).await;
         assert_eq!(
-            turn1_done.data.info.as_ref().unwrap().outcome,
+            turn1_done.info().unwrap().outcome,
             Some(TurnOutcome::Completed)
         );
 
@@ -528,7 +528,7 @@ async fn phase1_diagnostics_cover_core_business_flows_without_leaking_private_co
         child_gate.add_permits(1);
         let turn2_done = latest_result(&main_session, prior).await;
         assert_eq!(
-            turn2_done.data.info.as_ref().unwrap().outcome,
+            turn2_done.info().unwrap().outcome,
             Some(TurnOutcome::Completed)
         );
         main_http.finish().await;

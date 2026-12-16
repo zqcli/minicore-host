@@ -338,11 +338,6 @@ impl ResourceResolver for ProductionResources {
     ) -> Option<&crate::extensions::CommandBinding> {
         self.extensions.command(id, name)
     }
-    fn external_agent_capabilities(
-        &self,
-    ) -> Vec<minicore_host_protocol::ExternalAgentCapabilityDescription> {
-        self.extensions.external_agent_capabilities()
-    }
     fn prepare_external_compaction<'a>(
         &'a self,
         request: &'a crate::ExternalAgentCompactionRequest,

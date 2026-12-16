@@ -149,7 +149,7 @@ async fn result_rows(f: &Fixture, source: &TurnSource) -> Vec<Value> {
         )
         .await
         .unwrap();
-    user_rows(serde_json::to_value(result.data.history).unwrap())
+    user_rows(serde_json::to_value(result.history()).unwrap())
 }
 
 #[tokio::test]
@@ -184,7 +184,7 @@ async fn actual_child_input_and_completion_notification_keep_sources_after_resta
     };
     assert_eq!(parent_call.source.session, parent);
     let launch = parent_call.last_tool_result();
-    assert_eq!(launch["result"]["delivery"], "accepted");
+    assert_eq!(launch["result"]["accepted"]["delivery"], "accepted");
     let child = child_call.source.session.clone();
     assert_eq!(launch["session_id"], json!(child.session_id));
     let child_input = MessageInput {

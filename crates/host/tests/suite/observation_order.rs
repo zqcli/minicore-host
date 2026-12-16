@@ -384,10 +384,7 @@ async fn stopped_os_pipe_reader_does_not_block_real_owner_completion() {
         .unwrap();
     finish(&events[0]);
     let result = wait_turn(&session, &turn, options(5000)).await.unwrap();
-    assert_eq!(
-        result.data.info.as_ref().unwrap().outcome,
-        Some(TurnOutcome::Completed)
-    );
+    assert_eq!(result.info().unwrap().outcome, Some(TurnOutcome::Completed));
     let text = session
         .turn_output(
             turn,

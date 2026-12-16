@@ -156,17 +156,13 @@ mod agy {
         assert_eq!(package.kind, ExtensionKind::Builtin);
         assert_eq!(package.health, ExtensionHealthState::Ready);
         assert!(package.enabled);
+        assert!(package.quota);
         assert_eq!(
-            package.external_agent.as_ref(),
-            extensions.external_agents.first()
-        );
-        assert_eq!(
-            extensions.external_agents,
-            vec![ExternalAgentCapabilityDescription {
+            package.external_agent,
+            Some(ExternalAgentCapabilityDescription {
                 id: "agy".parse().unwrap(),
-                supports_quota: true,
                 supports_compaction: true
-            }]
+            })
         );
         let [info]: [AgentInfo; 1] = host.agent_infos(&caller).unwrap().try_into().unwrap();
         host.shutdown(
@@ -311,7 +307,12 @@ async fn core_only_assembly_preserves_native_prompts_and_tools() {
     let connection = host.connect().unwrap();
     let caller = connection.caller();
     let extensions = host.extensions(&caller).unwrap();
-    assert!(extensions.external_agents.is_empty());
+    assert!(
+        extensions
+            .packages
+            .iter()
+            .all(|p| p.external_agent.is_none())
+    );
     assert!(extensions.packages.is_empty());
     let tools = host.tool_list(&caller).unwrap();
     assert_eq!(

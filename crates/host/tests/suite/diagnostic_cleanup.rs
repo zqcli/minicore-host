@@ -172,19 +172,8 @@ async fn independent_cleanup_failures_do_not_replace_primary_or_falsely_finish_o
             drop(sub);
             if confirmed {
                 let result = wait_turn(&session, &turn).await;
-                assert_eq!(
-                    result
-                        .data
-                        .info
-                        .as_ref()
-                        .unwrap()
-                        .fault
-                        .as_ref()
-                        .unwrap()
-                        .code(),
-                    4204
-                );
-                assert_eq!(result.data.info.as_ref().unwrap().cleanup_faults.len(), 1);
+                assert_eq!(result.info().unwrap().fault.as_ref().unwrap().code(), 4204);
+                assert_eq!(result.info().unwrap().cleanup_faults.len(), 1);
                 stop(&host).await;
             } else {
                 assert_eq!(turn_state.state, TurnState::Finalizing);

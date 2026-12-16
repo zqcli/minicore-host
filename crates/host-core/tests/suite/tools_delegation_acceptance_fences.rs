@@ -53,7 +53,7 @@ async fn shorthand_create_and_inspect_use_the_calling_session_defaults() {
         json!(child.session_id)
     );
     assert_eq!(
-        accepted.last_tool_result()["result"]["delivery"],
+        accepted.last_tool_result()["result"]["accepted"]["delivery"],
         "accepted"
     );
     let info = f.host.session_info(&f.connection.caller(), &child).unwrap();
@@ -529,7 +529,7 @@ async fn root_and_lead_share_the_live_team_limit_without_a_direct_child_limit() 
     let (coordinating, created_worker) = f.delegated_calls(&lead).await;
     assert_eq!(created_worker.source.session.agent_id, lead.agent_id);
     assert_eq!(
-        coordinating.last_tool_result()["result"]["delivery"],
+        coordinating.last_tool_result()["result"]["accepted"]["delivery"],
         "accepted"
     );
 
@@ -539,7 +539,7 @@ async fn root_and_lead_share_the_live_team_limit_without_a_direct_child_limit() 
     );
     let (coordinating, third_worker) = f.delegated_calls(&lead).await;
     assert_eq!(
-        coordinating.last_tool_result()["result"]["delivery"],
+        coordinating.last_tool_result()["result"]["accepted"]["delivery"],
         "accepted"
     );
 
@@ -629,7 +629,7 @@ async fn root_and_lead_share_the_live_team_limit_without_a_direct_child_limit() 
     );
     let (coordinating, reserve_call) = f.delegated_calls(&lead).await;
     assert_eq!(
-        coordinating.last_tool_result()["result"]["delivery"],
+        coordinating.last_tool_result()["result"]["accepted"]["delivery"],
         "accepted"
     );
     created_worker.complete("created worker done");
@@ -656,7 +656,7 @@ async fn nested_child_accepts_scope_followup_after_temporary_parent_is_reclaimed
     let intermediate = intermediate_call.source.session.clone();
     let created = root_call.last_tool_result();
     assert_eq!(created["session_id"], json!(intermediate.session_id));
-    assert_eq!(created["result"]["delivery"], "accepted");
+    assert_eq!(created["result"]["accepted"]["delivery"], "accepted");
     intermediate_call.tool(
         "nested-start",
         json!({"action":"create", "member":"leaf", "text":"independent child task"}),
@@ -829,8 +829,7 @@ async fn nested_child_accepts_scope_followup_after_temporary_parent_is_reclaimed
             )
             .await
             .unwrap()
-            .data
-            .info
+            .info()
             .unwrap()
             .outcome,
         Some(TurnOutcome::Completed)
@@ -872,8 +871,7 @@ async fn rejected_agent_send_is_failed_tool_without_failing_parent_turn() {
             .turn_result_snapshot(&f.connection.caller(), &parent, &root.source.turn.turn_id)
             .await
             .unwrap()
-            .data
-            .info
+            .info()
             .unwrap()
             .outcome,
         Some(TurnOutcome::Completed)

@@ -231,11 +231,8 @@ async fn cancelled_partial_keeps_order_through_paging_unload_reload_and_restart(
             .await
             .unwrap();
         let result = wait_turn(&session, &original, options(3000)).await.unwrap();
-        assert_eq!(
-            result.data.info.as_ref().unwrap().outcome,
-            Some(TurnOutcome::Cancelled)
-        );
-        assert_eq!(result.data.partials.len(), 1);
+        assert_eq!(result.info().unwrap().outcome, Some(TurnOutcome::Cancelled));
+        assert_eq!(result.partials().len(), 1);
         let accepted = pages(&session, 1).await;
         assert_eq!(accepted.as_array().unwrap().len(), 3);
         for row in accepted.as_array().unwrap() {
@@ -244,21 +241,18 @@ async fn cancelled_partial_keeps_order_through_paging_unload_reload_and_restart(
         }
         assert_eq!(accepted[1]["kind"], "partial");
         assert_eq!(accepted[1]["response_index"], 0);
-        assert_eq!(accepted[1]["position"], result.data.partials[0].position);
+        assert_eq!(accepted[1]["position"], result.partials()[0].position);
         assert_eq!(
             accepted[1]["recorded_at"],
-            value(result.data.partials[0].recorded_at)
+            value(result.partials()[0].recorded_at)
         );
-        assert_eq!(
-            accepted[1]["partial"],
-            value(&result.data.partials[0].partial)
-        );
+        assert_eq!(accepted[1]["partial"], value(&result.partials()[0].partial));
         assert_eq!(accepted[2]["kind"], "turn_finished");
         assert_eq!(accepted[2]["outcome"], "cancelled");
         assert_eq!(accepted[2]["requests"], 1);
         assert_eq!(accepted[2]["tool_rounds"], 0);
         assert_eq!(accepted[2]["model_attempts"], value(vec![1_u8]));
-        let terminal_state = result.data.info.as_ref().unwrap();
+        let terminal_state = result.info().unwrap();
         assert_eq!(
             accepted[2]["position"],
             value(terminal_state.history_position.unwrap())
@@ -378,17 +372,11 @@ async fn cancelled_partial_keeps_order_through_paging_unload_reload_and_restart(
             .turn_result(original.clone(), options(3000))
             .await
             .unwrap();
-        assert!(saved_result.source.load_id.is_none());
-        assert!(saved_result.data.info.is_none());
-        assert_eq!(
-            value(&saved_result.data.history),
-            value(&result.data.history)
-        );
-        assert_eq!(
-            value(&saved_result.data.partials),
-            value(&result.data.partials)
-        );
-        let saved_terminal = saved_result.data.saved_terminal.unwrap();
+        assert!(saved_result.load_id().is_none());
+        assert!(saved_result.info().is_none());
+        assert_eq!(value(saved_result.history()), value(result.history()));
+        assert_eq!(value(saved_result.partials()), value(result.partials()));
+        let saved_terminal = saved_result.saved_terminal().cloned().unwrap();
         assert_eq!(
             saved_terminal.position,
             terminal_state.history_position.unwrap()

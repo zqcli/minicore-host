@@ -130,10 +130,7 @@ async fn preparation_refusal_preserves_original_queued_input_without_invented_tu
                     .await
                     .unwrap();
                 let result = latest_result(&session, 0).await;
-                assert_eq!(
-                    result.data.info.as_ref().unwrap().outcome,
-                    Some(TurnOutcome::Completed)
-                );
+                assert_eq!(result.info().unwrap().outcome, Some(TurnOutcome::Completed));
                 assert_eq!(http.finish().await.len(), 1);
                 stop(&host).await;
             } else {

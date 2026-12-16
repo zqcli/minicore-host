@@ -273,15 +273,15 @@ async fn host_preserves_large_input_role_response_and_next_turn_history() {
     assert_eq!(empty.kind(), Some(FaultKind::SessionInputInvalid));
     let input_message = message(&input);
     let first = send_turn(&host, &caller, &target, &input_message, 0).await;
-    let info = first.data.info.as_ref().unwrap();
+    let info = first.info().unwrap();
     assert_eq!(info.outcome, Some(TurnOutcome::Completed));
-    assert!(first.data.partials.is_empty());
-    assert_eq!(first.data.history.len(), 2);
+    assert!(first.partials().is_empty());
+    assert_eq!(first.history().len(), 2);
     assert!(
-        matches!(&first.data.history[0].item, HistoryItemData::User { text, .. } if text == &input)
+        matches!(&first.history()[0].item, HistoryItemData::User { text, .. } if text == &input)
     );
     assert!(matches!(
-        &first.data.history[1].item,
+        &first.history()[1].item,
         HistoryItemData::Assistant { response }
             if matches!(
                 &response.content[0],
@@ -291,7 +291,7 @@ async fn host_preserves_large_input_role_response_and_next_turn_history() {
     let follow_up = message("follow-up");
     let second = send_turn(&host, &caller, &target, &follow_up, 1).await;
     assert_eq!(
-        second.data.info.unwrap().outcome,
+        second.info().cloned().unwrap().outcome,
         Some(TurnOutcome::Completed)
     );
     assert_eq!(
@@ -336,19 +336,19 @@ async fn host_keeps_large_http_partial_without_fabricating_history_or_completion
     let (host, connection, target) = http_host(&server.endpoint, "Keep partials exact").await;
     let caller = connection.caller();
     let result = send_turn(&host, &caller, &target, &message("partial response"), 0).await;
-    let info = result.data.info.as_ref().unwrap();
+    let info = result.info().unwrap();
     assert_eq!(info.outcome, Some(TurnOutcome::Failed));
     assert!(info.fault.is_some());
     assert_eq!(info.requests, 1);
-    assert_eq!(result.data.history.len(), 1);
+    assert_eq!(result.history().len(), 1);
     assert!(matches!(
-        &result.data.history[0].item,
+        &result.history()[0].item,
         HistoryItemData::User { .. }
     ));
-    assert_eq!(result.data.partials.len(), 1);
-    assert_eq!(result.data.partials[0].response_index, 0);
+    assert_eq!(result.partials().len(), 1);
+    assert_eq!(result.partials()[0].response_index, 0);
     assert!(matches!(
-        &result.data.partials[0].partial.content[0],
+        &result.partials()[0].partial.content[0],
         minicore_host_runtime::model::AssistantPart::Text(text) if text.as_ref() == partial
     ));
     assert_eq!(

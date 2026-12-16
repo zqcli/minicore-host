@@ -783,7 +783,7 @@ async fn cancellation_after_old_history_projection_keeps_real_partial_and_origin
     let result = crate::support::wait_turn(&host, &caller, &target, &turn_id)
         .await
         .unwrap();
-    let info = result.data.info.unwrap();
+    let info = result.info().cloned().unwrap();
     assert_eq!(info.outcome, Some(TurnOutcome::Cancelled));
     assert!(calls.lock().unwrap().is_empty());
     let history = crate::support::all_history(&host, &caller, &target)
@@ -795,9 +795,9 @@ async fn cancellation_after_old_history_projection_keeps_real_partial_and_origin
     );
     let after = read_history_bytes(&file).unwrap();
     assert_eq!(&after[..before.len()], before);
-    assert_eq!(result.data.partials.len(), 1);
+    assert_eq!(result.partials().len(), 1);
     assert_eq!(
-        text(&result.data.partials[0].partial.content[0]),
+        text(&result.partials()[0].partial.content[0]),
         "new genuine partial"
     );
     assert_eq!(

@@ -27,6 +27,7 @@ impl QueuedInput {
             queue: self.queue,
             order: self.order,
             received_at: Some(self.received_at),
+            delegations: self.delegations.clone(),
         }
     }
 }

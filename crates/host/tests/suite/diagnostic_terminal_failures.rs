@@ -69,7 +69,7 @@ async fn primary_failure_is_recorded_and_write_failure_blocks_session_until_resu
         std::fs::write(&history, b"").unwrap();
         gate.add_permits(1);
         let finished = wait_turn(&session, &turn).await;
-        let info = finished.data.info.as_ref().unwrap();
+        let info = finished.info().unwrap();
         assert_eq!(info.outcome, Some(TurnOutcome::Failed));
         assert_eq!(info.fault.as_ref().unwrap().code(), 4204);
         assert_eq!(health.snapshot().status, LoggingState::Ok);
@@ -177,14 +177,11 @@ async fn primary_failure_is_recorded_and_write_failure_blocks_session_until_resu
     assert_eq!(done["attributes"]["outcome"], "failed");
     assert!(done["attributes"]["duration_ms"].is_u64());
     for row in [primary, save, done] {
-        assert_eq!(row["host_id"], finished.source.session.host_id.as_str());
+        assert_eq!(row["host_id"], finished.session.host_id.as_str());
         assert_eq!(row["agent_id"], target.agent_id.as_str());
         assert_eq!(row["session_id"], target.session_id.as_str());
         assert_eq!(row["turn_id"], turn.as_str());
-        assert_eq!(
-            row["load_id"],
-            finished.source.load_id.as_ref().unwrap().as_str()
-        );
+        assert_eq!(row["load_id"], finished.load_id().unwrap().as_str());
     }
     assert_eq!(
         rows.iter()

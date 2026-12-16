@@ -288,7 +288,7 @@ async fn cancellation_after_binding_before_model_keeps_each_input_once_without_m
         .await
         .unwrap();
     assert!(matches!(
-        &snapshot.data.history[..],
+        &snapshot.history()[..],
         [crate::TurnHistoryItemData {
             item: HistoryItemData::User { .. },
             ..

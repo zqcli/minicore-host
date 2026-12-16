@@ -161,8 +161,8 @@ async fn duplicate_message_ids_bind_independently_and_remain_removable_while_que
             .retained_result_snapshot(&caller, turn)
             .unwrap()
             .unwrap();
-        assert_eq!(result.data.history.len(), 2);
-        let input = &result.data.history[0];
+        assert_eq!(result.history().len(), 2);
+        let input = result.history()[0];
         assert_eq!(input.position, position);
         assert!(
             matches!(&input.item, HistoryItemData::User {message_id: Some(bound), text, ..} if bound == &id && text == expected)

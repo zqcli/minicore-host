@@ -135,14 +135,16 @@ fn accepted_initial_message_includes_all_acceptance_facts() {
     let mut value = create_receipt();
     value["message_id"] = json!(ID);
     value["result"]["steps"]["message"] = json!({"status":"succeeded"});
-    value["result"]["delivery"] = json!("accepted");
-    value["result"]["queue"] = json!("next-turn");
-    value["result"]["controller_revision"] = json!(1);
+    value["result"]["accepted"] =
+        json!({"delivery":"accepted","queue":"next-turn","controller_revision":1});
     let receipt: AgentCreateReceipt = serde_json::from_value(value.clone()).unwrap();
     receipt.validate_call_return().unwrap();
     for key in ["delivery", "queue", "controller_revision"] {
         let mut bad = value.clone();
-        bad["result"].as_object_mut().unwrap().remove(key);
+        bad["result"]["accepted"]
+            .as_object_mut()
+            .unwrap()
+            .remove(key);
         assert!(
             serde_json::from_value::<AgentCreateReceipt>(bad).is_err(),
             "{key}"
@@ -170,12 +172,15 @@ fn invalid_creation_combinations_fail_both_wire_directions() {
         "start_error",
     ] {
         let mut wire = create_receipt();
-        wire["result"][key] = json!("unexpected");
+        wire["result"]["accepted"][key] = json!("unexpected");
         assert!(
             serde_json::from_value::<AgentCreateReceipt>(wire).is_err(),
             "{key}"
         );
     }
+    let mut wire = create_receipt();
+    wire["result"]["accepted"] = accepted()["result"].clone();
+    assert!(serde_json::from_value::<AgentCreateReceipt>(wire).is_err());
     let mut receipt: AgentCreateReceipt = serde_json::from_value(create_receipt()).unwrap();
     receipt.session_id = None;
     assert!(receipt.validate().is_err());

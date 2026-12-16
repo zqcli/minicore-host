@@ -194,9 +194,8 @@ async fn live_process_output_preserves_split_utf8_ranges_source_identity_and_nat
         .unwrap();
     let later_tool: Value = serde_json::from_str(
         later_result
-            .data
-            .history
-            .iter()
+            .history()
+            .into_iter()
             .find_map(|row| match &row.item {
                 HistoryItemData::ToolResult {
                     tool_call_id,

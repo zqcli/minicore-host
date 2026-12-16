@@ -1,6 +1,6 @@
 use crate::{
-    AgentId, Delivery, Fault, HostId, HostIncarnation, InputQueue, LoadId, MessageAcceptedFacts,
-    MessageId, OperationId, Revision, SessionId, ValidationError, invalid,
+    AgentId, Delivery, Fault, HostId, HostIncarnation, MessageAcceptedFacts, MessageId,
+    OperationId, SessionId, ValidationError, invalid,
 };
 use serde::{Deserialize, Serialize};
 
@@ -82,28 +82,12 @@ pub struct SessionCreateSteps {
 crate::validated_dto!(AgentCreateResult, AgentCreateResultWire, "AgentCreateResultWire" {
     steps: AgentCreateSteps,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
-    delivery: Option<Delivery>,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
-    queue: Option<InputQueue>,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
-    controller_revision: Option<Revision>,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
-    load_id: Option<LoadId>,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
-    start_error: Option<Fault>,
+    accepted: Option<MessageAcceptedFacts>,
 });
 crate::validated_dto!(SessionCreateResult, SessionCreateResultWire, "SessionCreateResultWire" {
     steps: SessionCreateSteps,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
-    delivery: Option<Delivery>,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
-    queue: Option<InputQueue>,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
-    controller_revision: Option<Revision>,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
-    load_id: Option<LoadId>,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
-    start_error: Option<Fault>,
+    accepted: Option<MessageAcceptedFacts>,
 });
 
 impl AgentCreateResult {
@@ -117,23 +101,12 @@ impl AgentCreateResult {
         if let Some(message) = &self.steps.message {
             validate_order(&self.steps.session, message)?;
         }
-        validate_delivery(
-            self.steps.message.as_ref(),
-            self.delivery,
-            self.queue,
-            self.controller_revision,
-            self.load_id.is_some(),
-            self.start_error.is_some(),
-        )
+        validate_delivery(self.steps.message.as_ref(), self.accepted.as_ref())
     }
     pub fn without_delivery(steps: AgentCreateSteps) -> Self {
         Self {
             steps,
-            delivery: None,
-            queue: None,
-            controller_revision: None,
-            load_id: None,
-            start_error: None,
+            accepted: None,
         }
     }
     pub fn accepted(
@@ -142,11 +115,7 @@ impl AgentCreateResult {
     ) -> Result<Self, ValidationError> {
         let result = Self {
             steps,
-            delivery: Some(facts.delivery),
-            queue: Some(facts.queue),
-            controller_revision: Some(facts.controller_revision),
-            load_id: facts.load_id,
-            start_error: facts.start_error,
+            accepted: Some(facts),
         };
         result.validate()?;
         Ok(result)
@@ -162,23 +131,12 @@ impl SessionCreateResult {
         if let Some(message) = &self.steps.message {
             validate_order(&self.steps.session, message)?;
         }
-        validate_delivery(
-            self.steps.message.as_ref(),
-            self.delivery,
-            self.queue,
-            self.controller_revision,
-            self.load_id.is_some(),
-            self.start_error.is_some(),
-        )
+        validate_delivery(self.steps.message.as_ref(), self.accepted.as_ref())
     }
     pub fn without_delivery(steps: SessionCreateSteps) -> Self {
         Self {
             steps,
-            delivery: None,
-            queue: None,
-            controller_revision: None,
-            load_id: None,
-            start_error: None,
+            accepted: None,
         }
     }
     pub fn accepted(
@@ -187,11 +145,7 @@ impl SessionCreateResult {
     ) -> Result<Self, ValidationError> {
         let result = Self {
             steps,
-            delivery: Some(facts.delivery),
-            queue: Some(facts.queue),
-            controller_revision: Some(facts.controller_revision),
-            load_id: facts.load_id,
-            start_error: facts.start_error,
+            accepted: Some(facts),
         };
         result.validate()?;
         Ok(result)
@@ -218,25 +172,18 @@ fn validate_order(previous: &CreateStep, next: &CreateStep) -> Result<(), Valida
 }
 fn validate_delivery(
     message: Option<&CreateStep>,
-    delivery: Option<Delivery>,
-    queue: Option<InputQueue>,
-    revision: Option<Revision>,
-    load: bool,
-    start_error: bool,
+    accepted: Option<&MessageAcceptedFacts>,
 ) -> Result<(), ValidationError> {
-    let accepted = message.is_some_and(CreateStep::succeeded);
-    if accepted {
-        if delivery != Some(Delivery::Accepted) || queue.is_none() || revision.is_none() {
-            return Err(invalid(
-                "a succeeded message step requires all acceptance facts",
-            ));
-        }
-    } else if delivery.is_some() || queue.is_some() || revision.is_some() || load || start_error {
-        return Err(invalid(
+    match (message.is_some_and(CreateStep::succeeded), accepted) {
+        (true, Some(facts)) if facts.delivery == Delivery::Accepted => Ok(()),
+        (true, _) => Err(invalid(
+            "a succeeded message step requires all acceptance facts",
+        )),
+        (false, None) => Ok(()),
+        (false, Some(_)) => Err(invalid(
             "an unaccepted or unrequested message cannot carry acceptance facts",
-        ));
+        )),
     }
-    Ok(())
 }
 
 crate::validated_dto!(AgentCreateReceipt, AgentCreateReceiptWire, "AgentCreateReceiptWire" {

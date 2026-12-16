@@ -303,7 +303,7 @@ async fn audit_explicit_resume_reloads_history_after_write_failure_without_rerun
     .unwrap()
     .unwrap();
     assert_eq!(
-        next.data.info.unwrap().outcome,
+        next.info().cloned().unwrap().outcome,
         Some(TurnOutcome::Completed)
     );
     assert_eq!(calls.load(Ordering::SeqCst), 2);

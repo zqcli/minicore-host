@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     HistoryItemData, HistoryRecordData, SavedTurnTerminal, TurnHistoryItemData, TurnPartialData,
-    TurnResultData, TurnResultSnapshot, TurnTerminalData,
+    TurnRecordData, TurnResultOrigin, TurnResultSnapshot, TurnTerminalData,
 };
 
 impl HistoryItemData {
@@ -165,29 +165,21 @@ impl SessionController {
         let rows = saved
             .iter()
             .map(|r| HistoryRecordData::from_record(r, &source));
-        let (history, partials, terminal) = project_records(id, rows);
-        let data = TurnResultData {
-            info: None,
-            config: None,
-            saved_terminal: Some(terminal.ok_or_else(|| {
-                err(
-                    FaultKind::SessionTurnNotFound,
-                    "Turn is not available in this Session",
-                )
-            })?),
-            history,
-            partials,
-        };
+        let (records, terminal) = project_records(id, rows);
+        let terminal = terminal.ok_or_else(|| {
+            err(
+                FaultKind::SessionTurnNotFound,
+                "Turn is not available in this Session",
+            )
+        })?;
         if let Some(result) = self.retained_result_snapshot(caller, id)? {
             return Ok(result);
         }
+        let identity = self.identity();
         Ok(TurnResultSnapshot {
-            source: TurnIdentity {
-                session: self.identity(),
-                turn_id: id.clone(),
-                load_id: None,
-            },
-            data,
+            session: identity,
+            turn_id: id.clone(),
+            origin: TurnResultOrigin::Saved { terminal, records },
         })
     }
 }
@@ -195,20 +187,18 @@ impl SessionController {
 pub(in crate::session) fn project_records(
     id: &TurnId,
     rows: impl IntoIterator<Item = HistoryRecordData>,
-) -> (
-    Vec<TurnHistoryItemData>,
-    Vec<TurnPartialData>,
-    Option<SavedTurnTerminal>,
-) {
-    let (mut history, mut partials, mut terminal) = (Vec::new(), Vec::new(), None);
+) -> (Vec<TurnRecordData>, Option<SavedTurnTerminal>) {
+    let (mut records, mut terminal) = (Vec::new(), None);
     for row in rows.into_iter().filter(|r| r.turn_id.as_ref() == Some(id)) {
         match row.item {
-            HistoryItemData::Partial { partial } => partials.push(TurnPartialData {
-                position: row.position,
-                recorded_at: row.recorded_at,
-                response_index: row.response_index.expect("native partial response index"),
-                partial,
-            }),
+            HistoryItemData::Partial { partial } => {
+                records.push(TurnRecordData::Partial(TurnPartialData {
+                    position: row.position,
+                    recorded_at: row.recorded_at,
+                    response_index: row.response_index.expect("native partial response index"),
+                    partial,
+                }))
+            }
             HistoryItemData::TurnFinished { terminal: facts } => {
                 terminal = Some(SavedTurnTerminal {
                     position: row.position,
@@ -216,14 +206,14 @@ pub(in crate::session) fn project_records(
                     terminal: facts,
                 })
             }
-            item => history.push(TurnHistoryItemData {
+            item => records.push(TurnRecordData::Item(TurnHistoryItemData {
                 delegations: row.delegations,
                 position: row.position,
                 recorded_at: row.recorded_at,
                 response_index: row.response_index,
                 item,
-            }),
+            })),
         }
     }
-    (history, partials, terminal)
+    (records, terminal)
 }

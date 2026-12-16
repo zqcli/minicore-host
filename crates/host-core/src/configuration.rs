@@ -348,14 +348,6 @@ impl ResourceResolver for ConfigurationOwner {
             .as_ref()
             .map_or_else(Vec::new, |resources| resources.extension_packages())
     }
-    fn external_agent_capabilities(&self) -> Vec<ExternalAgentCapabilityDescription> {
-        self.snapshot()
-            .resources
-            .as_ref()
-            .map_or_else(Vec::new, |resources| {
-                resources.external_agent_capabilities()
-            })
-    }
     fn ensure_driver(&self, source: &AgentSource) -> Result<(), Fault> {
         Self::resources(&self.snapshot())?.ensure_driver(source)
     }

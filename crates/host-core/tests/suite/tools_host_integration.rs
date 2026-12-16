@@ -351,9 +351,8 @@ async fn run_host_delegation(delete_persistent: bool, delete_root: bool) {
         .await
         .unwrap();
     let tool = parent
-        .data
-        .history
-        .iter()
+        .history()
+        .into_iter()
         .find_map(|row| match &row.item {
             HistoryItemData::ToolResult {
                 tool_call_id,
@@ -365,7 +364,7 @@ async fn run_host_delegation(delete_persistent: bool, delete_root: bool) {
         .unwrap();
     assert_eq!(tool.0.as_str(), "upstream-delegate");
     let launch: Value = serde_json::from_str(tool.1.output.content().as_str()).unwrap();
-    assert_eq!(launch["result"]["delivery"], "accepted");
+    assert_eq!(launch["result"]["accepted"]["delivery"], "accepted");
     let (context, body) = child_request
         .messages()
         .iter()
@@ -486,9 +485,8 @@ async fn run_host_delegation(delete_persistent: bool, delete_root: bool) {
         .await
         .unwrap();
     let notification = continued
-        .data
-        .history
-        .iter()
+        .history()
+        .into_iter()
         .find_map(|row| match &row.item {
             HistoryItemData::User { text, .. } if text.starts_with("<delegation-result ") => {
                 Some(text.clone())
@@ -513,9 +511,8 @@ async fn run_host_delegation(delete_persistent: bool, delete_root: bool) {
         .await
         .unwrap();
     let original_tool = original
-        .data
-        .history
-        .iter()
+        .history()
+        .into_iter()
         .find_map(|row| match &row.item {
             HistoryItemData::ToolResult { result, .. } => Some(result),
             _ => None,
@@ -796,9 +793,8 @@ async fn all_five_actions_execute_through_real_owners_and_one_runtime_turn() {
         .await
         .unwrap();
     let outputs = result
-        .data
-        .history
-        .iter()
+        .history()
+        .into_iter()
         .filter_map(|row| match &row.item {
             HistoryItemData::ToolResult {
                 tool_call_id,

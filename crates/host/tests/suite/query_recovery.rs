@@ -98,12 +98,9 @@ async fn assert_retained(
         .turn_result(turn.clone(), options(5000))
         .await
         .unwrap();
-    assert_eq!(result.source, expected.source);
-    assert_eq!(
-        value(result.data.info.as_ref().unwrap()),
-        value(&expected.data)
-    );
-    assert_eq!(result.data.config.as_ref().unwrap(), original_config);
+    assert_eq!(result.identity(), expected.source);
+    assert_eq!(value(result.info().unwrap()), value(&expected.data));
+    assert_eq!(result.config().unwrap(), original_config);
     let baseline = client
         .subscribe(subscription(session, &turn), options(5000))
         .await
@@ -139,12 +136,12 @@ async fn assert_saved(client: &HostClient, session: &SessionClient, expected: &T
         .turn_result(turn.clone(), options(5000))
         .await
         .unwrap();
-    assert_eq!(result.source.session, expected.source.session);
-    assert_eq!(result.source.turn_id, expected.source.turn_id);
-    assert!(result.source.load_id.is_none());
-    assert!(result.data.info.is_none());
-    assert!(result.data.config.is_none());
-    let saved = result.data.saved_terminal.as_ref().unwrap();
+    assert_eq!(result.session, expected.source.session);
+    assert_eq!(result.turn_id, expected.source.turn_id);
+    assert!(result.load_id().is_none());
+    assert!(result.info().is_none());
+    assert!(result.config().is_none());
+    let saved = result.saved_terminal().unwrap();
     assert_eq!(Some(saved.outcome), expected.data.outcome);
     let Err(err) = client
         .subscribe(subscription(session, &turn), options(5000))
@@ -230,11 +227,8 @@ async fn finished_transition_owns_a_revision_and_all_queries_keep_it_during_late
     assert_retained(&reader, &observed, &finished, &original).await;
     resources.model.finish.add_permits(1);
     let second_result = wait_turn(&session, &second, options(5000)).await.unwrap();
-    assert_eq!(second_result.source.load_id, finished.source.load_id);
-    assert_eq!(
-        second_result.data.config.as_ref().unwrap().role.name,
-        "next Turn only"
-    );
+    assert_eq!(second_result.load_id().cloned(), finished.source.load_id);
+    assert_eq!(second_result.config().unwrap().role.name, "next Turn only");
     assert_retained(&reader, &observed, &finished, &original).await;
     server.close(&reader, Some(Duration::from_secs(5))).await;
 }
@@ -293,7 +287,7 @@ async fn persistent_unload_reload_preserves_original_terminal_revision_and_load(
     assert_saved(&reader, &observed, &finished).await;
     resources.model.finish.add_permits(1);
     let next_result = wait_turn(&session, &next, options(5000)).await.unwrap();
-    assert_eq!(next_result.source.load_id, loaded.data.load_id);
+    assert_eq!(next_result.load_id().cloned(), loaded.data.load_id);
     assert_saved(&reader, &observed, &finished).await;
     server.close(&reader, Some(Duration::from_secs(5))).await;
 }
@@ -414,10 +408,7 @@ async fn retained_query_cleanup_proves_both_pipe_close_orders() {
         let next = running(&session).await;
         resources.model.finish.add_permits(1);
         let result = wait_turn(&session, &next, options(5000)).await.unwrap();
-        assert_eq!(
-            result.data.info.as_ref().unwrap().outcome,
-            Some(TurnOutcome::Completed)
-        );
+        assert_eq!(result.info().unwrap().outcome, Some(TurnOutcome::Completed));
         assert_retained(&owner, &session, &finished, &original).await;
     }
 }

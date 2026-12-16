@@ -153,7 +153,7 @@ async fn first_agent_call_uses_only_bound_http_context_and_receives_real_child_c
                 .unwrap();
             let receipt: Value = serde_json::from_str(tool["content"].as_str().unwrap()).unwrap();
             assert_eq!(receipt["member"], "child-1");
-            assert_eq!(receipt["result"]["delivery"], "accepted");
+            assert_eq!(receipt["result"]["accepted"]["delivery"], "accepted");
             assert_eq!(receipt["result"]["steps"]["message"]["status"], "succeeded");
             // After delegation, parent's next step appends `<current-team>` at the very tail.
             let tail = next_msgs.last().unwrap();

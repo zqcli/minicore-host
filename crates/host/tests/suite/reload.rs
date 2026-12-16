@@ -489,11 +489,11 @@ async fn canonical_wss_rotation_keeps_an_accepted_http_turn_and_next_turn_binds_
         .await
         .unwrap();
     assert_eq!(
-        first_result.data.info.as_ref().unwrap().outcome,
+        first_result.info().unwrap().outcome,
         Some(TurnOutcome::Completed)
     );
     assert!(
-        serde_json::to_string(&first_result.data.history)
+        serde_json::to_string(&first_result.history())
             .unwrap()
             .contains("A finished after rotation")
     );
@@ -505,11 +505,11 @@ async fn canonical_wss_rotation_keeps_an_accepted_http_turn_and_next_turn_binds_
         .await
         .unwrap();
     assert_eq!(
-        second_result.data.info.as_ref().unwrap().outcome,
+        second_result.info().unwrap().outcome,
         Some(TurnOutcome::Completed)
     );
     assert!(
-        serde_json::to_string(&second_result.data.history)
+        serde_json::to_string(&second_result.history())
             .unwrap()
             .contains("B finished")
     );

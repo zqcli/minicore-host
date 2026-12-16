@@ -150,7 +150,7 @@ async fn send(host: &Host, caller: &CallerContext, target: &SessionRef, text: &s
             && host
                 .turn_result_snapshot(caller, target, &turn_id)
                 .await
-                .is_ok_and(|snap| snap.data.info.is_some())
+                .is_ok_and(|snap| snap.info().is_some())
         {
             before_count += 1;
         }
@@ -312,8 +312,7 @@ async fn memory_copy_keeps_selected_native_context_but_starts_fresh_execution_an
         host.turn_result_snapshot(&caller, &child, &first)
             .await
             .unwrap()
-            .data
-            .info
+            .info()
             .is_none()
     );
     assert_eq!(

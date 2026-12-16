@@ -306,7 +306,7 @@ async fn reject_duplicate(mode: StorageMode, continuation: bool) {
         .await
         .unwrap();
     assert_original(&fixture.session, target(turn_id.clone()), "first").await;
-    let info = result.data.info.as_ref().unwrap();
+    let info = result.info().unwrap();
     assert_eq!(info.state, TurnState::Finished);
     assert_eq!(info.outcome, Some(TurnOutcome::Failed));
     let fault = info.fault.as_ref().unwrap();
@@ -327,9 +327,8 @@ async fn reject_duplicate(mode: StorageMode, continuation: bool) {
         "invalid response cannot issue another request"
     );
     let calls: Vec<_> = result
-        .data
-        .history
-        .iter()
+        .history()
+        .into_iter()
         .flat_map(|entry| match &entry.item {
             HistoryItemData::Assistant { response } => response
                 .content
@@ -345,8 +344,8 @@ async fn reject_duplicate(mode: StorageMode, continuation: bool) {
         "reconciliation must not accept an invalid report suffix"
     );
     assert_eq!(calls[0].tool_call_id().as_str(), RAW_ID);
-    assert_eq!(result.data.partials.len(), 1);
-    let partial = &result.data.partials[0];
+    assert_eq!(result.partials().len(), 1);
+    let partial = result.partials()[0];
     assert_eq!(partial.response_index, second as u64);
     assert!(
         partial.partial.incomplete_tool_calls.is_empty(),
@@ -421,10 +420,10 @@ async fn reject_duplicate(mode: StorageMode, continuation: bool) {
         assert_eq!(value(history.data), value(cold.data));
         let saved = session.turn_result(turn_id, options(3000)).await.unwrap();
         assert_eq!(
-            saved.data.saved_terminal.unwrap().outcome,
+            saved.saved_terminal().cloned().unwrap().outcome,
             TurnOutcome::Failed
         );
-        assert_eq!(value(saved.data.partials), value(result.data.partials));
+        assert_eq!(value(saved.partials()), value(result.partials()));
         stop(&client).await;
     }
 }
@@ -451,7 +450,7 @@ async fn different_public_turns_allow_same_raw_tool_id() {
             .await
             .unwrap();
         assert_eq!(
-            result.data.info.unwrap().outcome,
+            result.info().cloned().unwrap().outcome,
             Some(TurnOutcome::Completed)
         );
         turns.push(turn);
@@ -479,10 +478,10 @@ async fn partial_id_and_pre_delivery_retry_do_not_reserve_a_tool_identity() {
         .await
         .unwrap();
     assert_eq!(
-        partial.data.info.unwrap().outcome,
+        partial.info().cloned().unwrap().outcome,
         Some(TurnOutcome::Failed)
     );
-    assert_eq!(partial.data.partials.len(), 1);
+    assert_eq!(partial.partials().len(), 1);
     assert_eq!(fixture.tool.calls.load(Ordering::SeqCst), 0);
     assert!(
         fixture
@@ -511,7 +510,7 @@ async fn partial_id_and_pre_delivery_retry_do_not_reserve_a_tool_identity() {
     let result = wait_turn(&fixture.session, &next_turn, options(3000))
         .await
         .unwrap();
-    let info = result.data.info.unwrap();
+    let info = result.info().cloned().unwrap();
     assert_eq!(info.outcome, Some(TurnOutcome::Completed));
     assert_eq!(info.model_attempts, vec![2, 1]);
     assert_eq!(fixture.tool.calls.load(Ordering::SeqCst), 1);

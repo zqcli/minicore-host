@@ -830,16 +830,18 @@ async fn settled(
                         active_race = true;
                         break;
                     };
-                    let Some(state) = snap.data.info else {
+                    let Some(state) = snap.info().cloned() else {
                         continue;
                     };
+                    let load_id = snap.load_id().cloned().expect("live Turn LoadId");
+                    let config = snap.config().cloned().expect("live Turn config");
                     infos.push(TurnInfo {
-                        id: snap.source.turn_id,
-                        session_id: snap.source.session.session_id,
-                        load_id: snap.source.load_id.expect("live Turn LoadId"),
+                        id: snap.turn_id,
+                        session_id: snap.session.session_id,
+                        load_id,
                         state: state.state,
                         config_revision: state.config_revision,
-                        config: snap.data.config.expect("live Turn config"),
+                        config,
                         outcome: state.outcome,
                         requests: state.requests,
                         tool_rounds: state.tool_rounds,

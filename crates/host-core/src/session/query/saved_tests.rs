@@ -113,9 +113,8 @@ async fn duplicate_input_positions_and_received_times_match_retained_and_cold_re
         .unwrap();
     assert_eq!(
         retained
-            .data
-            .history
-            .iter()
+            .history()
+            .into_iter()
             .map(|row| row.position)
             .collect::<Vec<_>>(),
         [0, 1, 2]
@@ -133,13 +132,13 @@ async fn duplicate_input_positions_and_received_times_match_retained_and_cold_re
         .await
         .unwrap();
     assert_eq!(
-        serde_json::to_value(&saved.data.history).unwrap(),
-        serde_json::to_value(&retained.data.history).unwrap()
+        serde_json::to_value(saved.history()).unwrap(),
+        serde_json::to_value(retained.history()).unwrap()
     );
-    let terminal = saved.data.saved_terminal.unwrap();
+    let terminal = saved.saved_terminal().cloned().unwrap();
     assert_eq!(terminal.position, 3);
     assert_eq!(
-        retained.data.info.unwrap().recorded_at,
+        retained.info().cloned().unwrap().recorded_at,
         Some(terminal.recorded_at)
     );
     let cold_rows = cold
@@ -244,11 +243,11 @@ async fn saved_read_during_loaded_journal_before_owner_publication_never_waits_f
     .unwrap()
     .unwrap();
     assert_eq!(
-        saved.data.saved_terminal.unwrap().outcome,
+        saved.saved_terminal().cloned().unwrap().outcome,
         TurnOutcome::Failed
     );
     assert!(
-        saved.data.history.is_empty(),
+        saved.history().is_empty(),
         "do not assign the unbound global summary to this Turn"
     );
     assert!(session.state.lock().unwrap().runner.completed.is_empty());
@@ -436,7 +435,7 @@ async fn saved_results_keep_public_response_indexes_within_one_public_turn() {
         .collect();
     assert_eq!(loops.len(), 2);
     assert_eq!(loops[0], loops[1]);
-    assert_eq!(live.data.partials[0].response_index, 2);
+    assert_eq!(live.partials()[0].response_index, 2);
     let store = fixture.store.as_ref().unwrap();
     let before = read_history_bytes(store.canonical_path().join("history.jsonl")).unwrap();
     // Create only a new metadata owner and read backend, not an old execution.
@@ -455,29 +454,25 @@ async fn saved_results_keep_public_response_indexes_within_one_public_turn() {
             loaded(&session).await;
         }
         let saved = session.turn_result_snapshot(&caller, &id).await.unwrap();
+        assert_eq!(saved.saved_terminal().unwrap().outcome, TurnOutcome::Failed);
         assert_eq!(
-            saved.data.saved_terminal.as_ref().unwrap().outcome,
-            TurnOutcome::Failed
+            serde_json::to_value(saved.history()).unwrap(),
+            serde_json::to_value(live.history()).unwrap()
         );
         assert_eq!(
-            serde_json::to_value(&saved.data.history).unwrap(),
-            serde_json::to_value(&live.data.history).unwrap()
-        );
-        assert_eq!(
-            serde_json::to_value(&saved.data.partials).unwrap(),
-            serde_json::to_value(&live.data.partials).unwrap()
+            serde_json::to_value(saved.partials()).unwrap(),
+            serde_json::to_value(live.partials()).unwrap()
         );
         assert_eq!(
             saved
-                .data
-                .history
-                .iter()
+                .history()
+                .into_iter()
                 .filter_map(|item| item.response_index)
                 .collect::<Vec<_>>(),
             [0, 0, 1]
         );
-        assert_eq!(saved.data.partials[0].response_index, 2);
-        assert!(saved.source.load_id.is_none());
+        assert_eq!(saved.partials()[0].response_index, 2);
+        assert!(saved.load_id().is_none());
         assert!(session.state.lock().unwrap().runner.completed.is_empty());
         assert!(session.state.lock().unwrap().live_output.turns.is_empty());
         assert!(fixture.started.try_recv().is_err());

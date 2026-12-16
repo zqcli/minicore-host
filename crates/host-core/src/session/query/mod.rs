@@ -5,7 +5,7 @@ mod output;
 mod tool_edits;
 
 use super::*;
-use crate::{TurnResultData, TurnResultSnapshot};
+use crate::{TurnResultOrigin, TurnResultSnapshot};
 
 impl SessionController {
     pub(in crate::session) fn retained_result_snapshot(
@@ -49,15 +49,16 @@ impl SessionController {
                     row.position = state.transcript.tree.position(r.position as usize) as u64;
                     row
                 });
-            let (history, partials, _) = transcript::saved::project_records(id, rows);
+            let (records, _) = transcript::saved::project_records(id, rows);
+            let identity = self.turn_identity(&result.info);
             Ok(Some(TurnResultSnapshot {
-                source: self.turn_identity(&result.info),
-                data: TurnResultData {
-                    info: Some(Self::retained_turn_state(&state, &result.info)),
-                    config: Some(result.info.config.clone()),
-                    saved_terminal: None,
-                    history,
-                    partials,
+                session: identity.session,
+                turn_id: identity.turn_id,
+                origin: TurnResultOrigin::Retained {
+                    load_id: identity.load_id.expect("retained Turn has a LoadId"),
+                    info: Box::new(Self::retained_turn_state(&state, &result.info)),
+                    config: Box::new(result.info.config.clone()),
+                    records,
                 },
             }))
         })

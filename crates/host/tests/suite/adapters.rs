@@ -125,7 +125,12 @@ async fn typed_service_runtime_and_stdio_query_parity() {
         extensions.config_revision,
         local.config(options(2_000)).await.unwrap().config_revision
     );
-    assert!(extensions.external_agents.is_empty());
+    assert!(
+        extensions
+            .packages
+            .iter()
+            .all(|p| p.external_agent.is_none())
+    );
     assert!(extensions.packages.is_empty());
     assert_eq!(remote.host_extensions().await.unwrap(), extensions);
     let typed_session = local.session(target.clone());
@@ -135,11 +140,8 @@ async fn typed_service_runtime_and_stdio_query_parity() {
     let result = wait_turn(&typed_session, &turn, options(2_000))
         .await
         .unwrap();
-    assert_eq!(
-        result.data.info.as_ref().unwrap().outcome,
-        Some(TurnOutcome::Completed)
-    );
-    assert!(!result.data.history.is_empty());
+    assert_eq!(result.info().unwrap().outcome, Some(TurnOutcome::Completed));
+    assert!(!result.history().is_empty());
     assert_eq!(
         value(local.info(options(2_000)).await.unwrap()),
         value(remote.info(options(2_000)).await.unwrap())
@@ -221,9 +223,7 @@ async fn actual_os_pipes_multiplex_cancel_and_queries() {
         wait_turn(&session, &turn, options(5_000))
             .await
             .unwrap()
-            .data
-            .info
-            .as_ref()
+            .info()
             .unwrap()
             .outcome,
         Some(TurnOutcome::Cancelled)
@@ -629,9 +629,7 @@ async fn dropping_last_client_handle_releases_only_the_connection() {
         wait_turn(&replacement.session(target), &turn, options(2_000))
             .await
             .unwrap()
-            .data
-            .info
-            .as_ref()
+            .info()
             .unwrap()
             .outcome,
         Some(TurnOutcome::Completed)

@@ -250,9 +250,7 @@ async fn accepted_creation_survives_timeout_disconnect_and_key_rotation() {
             wait_turn(&session, &turn, options(2_000))
                 .await
                 .unwrap()
-                .data
-                .info
-                .as_ref()
+                .info()
                 .unwrap()
                 .outcome,
             Some(TurnOutcome::Completed)

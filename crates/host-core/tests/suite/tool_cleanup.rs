@@ -412,8 +412,8 @@ async fn terminal(
     crate::support::wait_turn(host, caller, target, turn)
         .await
         .unwrap()
-        .data
-        .info
+        .info()
+        .cloned()
         .unwrap()
 }
 async fn wait_turn_state(

@@ -185,9 +185,6 @@ pub trait ResourceResolver: Send + Sync + 'static {
     ) -> Option<&crate::extensions::CommandBinding> {
         None
     }
-    fn external_agent_capabilities(&self) -> Vec<ExternalAgentCapabilityDescription> {
-        Vec::new()
-    }
     fn ensure_driver(&self, source: &AgentSource) -> Result<(), Fault> {
         if source.is_external() {
             return Err(Fault::new(

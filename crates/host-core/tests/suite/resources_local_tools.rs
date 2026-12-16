@@ -68,7 +68,7 @@ fn result_json(history: &[HistoryRecordData], id: &str) -> Value {
     ));
     serde_json::from_str(result.output.content().as_str()).unwrap()
 }
-fn turn_native_result<'a>(history: &'a [TurnHistoryItemData], id: &str) -> &'a ToolResultData {
+fn turn_native_result<'a>(history: &[&'a TurnHistoryItemData], id: &str) -> &'a ToolResultData {
     let results: Vec<_> = history
         .iter()
         .filter_map(|row| match &row.item {
@@ -395,7 +395,7 @@ async fn repeated_provider_call_ids_keep_distinct_turn_results_and_edit_records(
             .turn_result_snapshot(&caller, &target, &turn.id)
             .await
             .unwrap();
-        let native = turn_native_result(&result.data.history, "same-id");
+        let native = turn_native_result(&result.history(), "same-id");
         let record = host
             .toolcall_get(&caller, &target, &call(&turn.id, "same-id"))
             .unwrap();

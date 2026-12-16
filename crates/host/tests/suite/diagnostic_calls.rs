@@ -76,7 +76,7 @@ async fn actual_typed_and_rpc_calls_keep_original_metadata_and_never_duplicate_t
         let local_session = local.session(local_target.clone());
         let completed = latest_result(&local_session, 0).await;
         assert_eq!(
-            completed.data.info.as_ref().unwrap().outcome,
+            completed.info().unwrap().outcome,
             Some(TurnOutcome::Completed)
         );
         local_session.state(options()).await.unwrap();
@@ -95,14 +95,12 @@ async fn actual_typed_and_rpc_calls_keep_original_metadata_and_never_duplicate_t
         let remote_session = remote.session(remote_target.clone());
         let failed = latest_result(&remote_session, 0).await;
         assert_eq!(
-            failed.data.info.as_ref().unwrap().outcome,
+            failed.info().unwrap().outcome,
             Some(TurnOutcome::Failed)
         );
         assert_eq!(
             failed
-                .data
-                .info
-                .as_ref()
+                .info()
                 .unwrap()
                 .fault
                 .as_ref()
@@ -188,9 +186,9 @@ async fn actual_typed_and_rpc_calls_keep_original_metadata_and_never_duplicate_t
         .unwrap();
         gate.add_permits(1);
         let resumed = latest_result(&remote_session, prior_finished).await;
-        assert_eq!(resumed.source.turn_id, turn);
+        assert_eq!(resumed.turn_id, turn);
         assert_eq!(
-            resumed.data.info.as_ref().unwrap().outcome,
+            resumed.info().unwrap().outcome,
             Some(TurnOutcome::Completed)
         );
         assert_eq!(http.count(), 3);
@@ -252,9 +250,9 @@ async fn actual_typed_and_rpc_calls_keep_original_metadata_and_never_duplicate_t
     assert_eq!(bound_inputs.len(), 3);
     assert_eq!(turns.len(), 3);
     for (message, source) in [
-        (&local_message, &completed.source),
-        (&remote_message, &failed.source),
-        (&pending, &resumed.source),
+        (&local_message, &completed.identity()),
+        (&remote_message, &failed.identity()),
+        (&pending, &resumed.identity()),
     ] {
         let input: Vec<_> = accepted
             .iter()
@@ -314,7 +312,11 @@ async fn actual_typed_and_rpc_calls_keep_original_metadata_and_never_duplicate_t
         .filter(|row| row["component"] == "session.runtime" && row["event"] == "model.started")
         .collect();
     assert_eq!(starts.len(), 3);
-    for source in [&completed.source, &failed.source, &resumed.source] {
+    for source in [
+        &completed.identity(),
+        &failed.identity(),
+        &resumed.identity(),
+    ] {
         let started: Vec<_> = starts
             .iter()
             .filter(|row| row["turn_id"] == source.turn_id.as_str())
@@ -461,7 +463,7 @@ async fn actual_typed_and_rpc_calls_keep_original_metadata_and_never_duplicate_t
         assert_eq!(accepted.result.delivery, Delivery::Accepted);
         let completed = latest_result(&remote_session, prior).await;
         assert_eq!(
-            completed.data.info.as_ref().unwrap().outcome,
+            completed.info().unwrap().outcome,
             Some(TurnOutcome::Completed)
         );
         assert_eq!(http.count(), 4);

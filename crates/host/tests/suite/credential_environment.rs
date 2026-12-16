@@ -142,8 +142,8 @@ async fn binary_keeps_configured_credentials_out_of_tool_output_and_persistent_h
     let next_body = next.body.clone();
     next.answer(answer("environment check complete"));
     let completed = process.wait_turn_result(&target, &turn).await;
-    assert_eq!(completed["data"]["info"]["outcome"], "completed");
-    assert_eq!(completed["data"]["info"]["cleanup_faults"], json!([]));
+    assert_eq!(completed["info"]["outcome"], "completed");
+    assert_eq!(completed["info"]["cleanup_faults"], json!([]));
     let before = history(&mut process, &target).await;
     assert_eq!(history_result(&before, CALL), &finished);
     process.send("host.shutdown", shutdown("graceful"));
