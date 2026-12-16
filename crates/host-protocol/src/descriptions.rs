@@ -8,8 +8,8 @@ use std::net::SocketAddr;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AgentSource, ConfigRevision, ExternalAgentId, HostIncarnation, ModelRef, ReasoningPreference,
-    WebSearchMode,
+    AgentSource, ConfigRevision, ExtensionId, ExternalAgentId, HostIncarnation, ModelRef,
+    ReasoningPreference, WebSearchMode,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -20,13 +20,52 @@ pub struct ExternalAgentCapabilityDescription {
     pub supports_compaction: bool,
 }
 
-/// External agent capabilities from one published Host configuration.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtensionKind {
+    Builtin,
+    Process,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtensionHealthState {
+    Ready,
+    Disabled,
+    Degraded,
+    Stopped,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtensionCommandDescription {
+    pub name: String,
+    pub description: String,
+    pub requires_session: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtensionPackageDescription {
+    pub id: ExtensionId,
+    pub kind: ExtensionKind,
+    pub enabled: bool,
+    pub health: ExtensionHealthState,
+    pub tools: Vec<String>,
+    pub hook_points: Vec<String>,
+    pub commands: Vec<ExtensionCommandDescription>,
+    pub external_agent: Option<ExternalAgentCapabilityDescription>,
+}
+
+/// Extension packages and external agent capabilities from one published Host configuration.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostExtensionsSnapshot {
     pub host_incarnation: HostIncarnation,
     pub config_revision: ConfigRevision,
     pub external_agents: Vec<ExternalAgentCapabilityDescription>,
+    #[serde(default)]
+    pub packages: Vec<ExtensionPackageDescription>,
 }
 
 /// Built-in reserved outbound network name representing a direct connection

@@ -150,6 +150,16 @@ mod agy {
         let connection = host.connect().unwrap();
         let caller = connection.caller();
         let extensions = host.extensions(&caller).unwrap();
+        assert_eq!(extensions.packages.len(), 1);
+        let package = &extensions.packages[0];
+        assert_eq!(package.id.as_str(), "agy");
+        assert_eq!(package.kind, ExtensionKind::Builtin);
+        assert_eq!(package.health, ExtensionHealthState::Ready);
+        assert!(package.enabled);
+        assert_eq!(
+            package.external_agent.as_ref(),
+            extensions.external_agents.first()
+        );
         assert_eq!(
             extensions.external_agents,
             vec![ExternalAgentCapabilityDescription {
@@ -300,7 +310,9 @@ async fn core_only_assembly_preserves_native_prompts_and_tools() {
     .unwrap();
     let connection = host.connect().unwrap();
     let caller = connection.caller();
-    assert!(host.extensions(&caller).unwrap().external_agents.is_empty());
+    let extensions = host.extensions(&caller).unwrap();
+    assert!(extensions.external_agents.is_empty());
+    assert!(extensions.packages.is_empty());
     let tools = host.tool_list(&caller).unwrap();
     assert_eq!(
         tools

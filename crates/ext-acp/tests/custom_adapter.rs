@@ -65,6 +65,9 @@ impl AcpAdapter for Echo {
     }
 }
 impl ExtensionPackage for Echo {
+    fn id(&self) -> ExtensionId {
+        self.0.clone().try_into().unwrap()
+    }
     fn register(&self, registrar: &mut ExtensionRegistrar) -> Result<(), Fault> {
         registrar.register_driver(Arc::new(AcpDriver::new(Arc::new(Self(self.0.clone())))))
     }
@@ -111,8 +114,15 @@ async fn custom_acp_turn_on_core_only_host() {
     .unwrap();
     let connection = host.connect().unwrap();
     let caller = connection.caller();
+    let snapshot = host.extensions(&caller).unwrap();
+    assert_eq!(snapshot.packages.len(), 1);
+    assert_eq!(snapshot.packages[0].id.as_str(), id.as_str());
     assert_eq!(
-        host.extensions(&caller).unwrap().external_agents,
+        snapshot.packages[0].external_agent.as_ref(),
+        snapshot.external_agents.first()
+    );
+    assert_eq!(
+        snapshot.external_agents,
         vec![ExternalAgentCapabilityDescription {
             id: id.clone(),
             supports_compaction: false,

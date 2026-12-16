@@ -1,7 +1,9 @@
 //! In-process extension contracts. A tool binding conveys no team authority.
 mod driver;
+mod package;
 mod registry;
 pub use driver::*;
+pub use package::*;
 pub use registry::*;
 mod shutdown_tracker;
 

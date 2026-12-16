@@ -43,6 +43,7 @@ async fn typed_service_runtime_and_stdio_query_parity() {
         local.config(options(2_000)).await.unwrap().config_revision
     );
     assert!(extensions.external_agents.is_empty());
+    assert!(extensions.packages.is_empty());
     assert_eq!(remote.host_extensions().await.unwrap(), extensions);
     let typed_session = local.session(target.clone());
     let rpc_session = remote.session(target);

@@ -262,6 +262,12 @@ impl ConfigurationOwner {
     }
 }
 impl ResourceResolver for ConfigurationOwner {
+    fn extension_packages(&self) -> Vec<ExtensionPackageDescription> {
+        self.snapshot()
+            .resources
+            .as_ref()
+            .map_or_else(Vec::new, |resources| resources.extension_packages())
+    }
     fn external_agent_capabilities(&self) -> Vec<ExternalAgentCapabilityDescription> {
         self.snapshot()
             .resources

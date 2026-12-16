@@ -7,6 +7,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Default)]
 struct SchemaOnly(AtomicUsize);
+impl crate::extensions::ExtensionPackage for Arc<SchemaOnly> {
+    fn id(&self) -> minicore_host_protocol::ExtensionId {
+        "fixture".parse().unwrap()
+    }
+    fn register(&self, registrar: &mut crate::extensions::PackageRegistrar) -> Result<(), Fault> {
+        registrar.register_tool_provider(self.clone())
+    }
+}
 impl crate::extensions::ToolProvider for SchemaOnly {
     fn extension_id(&self) -> &str {
         "fixture"
@@ -63,7 +71,7 @@ async fn production_compaction_resolver_normalizes_tools_and_rejects_invalid_sel
     ];
     let provider = Arc::new(SchemaOnly::default());
     let mut extensions = ExtensionRegistry::default();
-    extensions.register_tool_provider(provider.clone()).unwrap();
+    extensions.register_package(&provider).unwrap();
     let resources = Arc::new(ProductionResources {
         workspaces: Arc::default(),
         models: [(config.model.clone(), PreparedModel::Chat(Arc::new(model)))].into(),

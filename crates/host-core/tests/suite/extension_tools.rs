@@ -22,15 +22,20 @@ use std::{
 
 const NAME: &str = "extension_echo";
 
-struct Package(Arc<Echo>);
-impl ExtensionPackage for Package {
-    fn register(&self, registry: &mut ExtensionRegistrar) -> Result<(), Fault> {
-        registry.register_tool_provider(self.0.clone())?;
-        registry.set_hooks(Arc::new(
-            HookRegistry::new().with_before_toolcall(self.0.clone())?,
-        ));
-        Ok(())
+struct Package<F>(&'static str, F);
+impl<F: Fn(&mut PackageRegistrar) -> Result<(), Fault>> ExtensionPackage for Package<F> {
+    fn id(&self) -> ExtensionId {
+        self.0.parse().unwrap()
     }
+    fn register(&self, registrar: &mut PackageRegistrar) -> Result<(), Fault> {
+        (self.1)(registrar)
+    }
+}
+fn package(
+    id: &'static str,
+    register: impl Fn(&mut PackageRegistrar) -> Result<(), Fault>,
+) -> impl ExtensionPackage {
+    Package(id, register)
 }
 
 #[derive(Clone)]
@@ -38,6 +43,7 @@ struct Echo {
     extension_id: &'static str,
     spec: ToolSpec,
     decision: ToolcallGateDecision,
+    trace: Option<tokio::sync::mpsc::UnboundedSender<&'static str>>,
     gates: Arc<AtomicUsize>,
     executions: Arc<AtomicUsize>,
 }
@@ -52,6 +58,7 @@ impl Echo {
             )
             .unwrap(),
             decision,
+            trace: None,
             gates: Arc::default(),
             executions: Arc::default(),
         })
@@ -77,6 +84,9 @@ impl Tool for Echo {
         &self.spec
     }
     fn execute<'a>(&'a self, _: ToolInvocation, _: ToolContext) -> ToolFuture<'a> {
+        if let Some(tx) = &self.trace {
+            tx.send("tool").unwrap();
+        }
         self.executions.fetch_add(1, Ordering::SeqCst);
         Box::pin(async {
             Ok(ToolExecutionOutcome::Completed(
@@ -98,22 +108,170 @@ impl BeforeToolcallHook for Echo {
         ctx: &'a ToolcallHookContext,
     ) -> HookFuture<'a, ToolcallGateDecision> {
         assert_eq!(ctx.tool_name, NAME);
+        if let Some(tx) = &self.trace {
+            tx.send("gate").unwrap();
+        }
         self.gates.fetch_add(1, Ordering::SeqCst);
         Box::pin(async { self.decision.clone() })
     }
 }
 
 #[test]
-fn refuses_reserved_identity_names_and_duplicate_extensions() {
+fn rejects_impersonation_duplicates_and_conflicts_atomically() {
     let mut registry = ExtensionRegistry::default();
-    registry
-        .register_tool_provider(Echo::new("fixture", NAME, ToolcallGateDecision::Allow))
+    let echo = |id, name: &str| Echo::new(id, name, ToolcallGateDecision::Allow);
+    let original = package("fixture", |r| {
+        r.register_tool_provider(echo("fixture", NAME))?;
+        r.register_before_toolcall(echo("fixture", NAME))
+    });
+    registry.register_package(&original).unwrap();
+    let baseline = registry.package_descriptions();
+    for err in [
+        registry.register_package(&original),
+        registry.register_package(&package("other", |r| {
+            r.register_tool_provider(echo("other", "read"))
+        })),
+        registry.register_package(&package("other", |r| {
+            r.register_tool_provider(echo("other", NAME))
+        })),
+        registry.register_package(&package("other", |r| {
+            r.register_tool_provider(echo("fixture", "new_tool"))
+        })),
+        registry.register_package(&package("other", |r| {
+            r.register_tool_provider(echo("other", "new_tool"))?;
+            let _ = r.register_before_toolcall(echo("fixture", NAME));
+            Ok(())
+        })),
+        registry.register_package(&package("other", |r| {
+            r.register_driver(Arc::new(MockDriver("mock".parse().unwrap())))
+        })),
+    ] {
+        assert_eq!(err.unwrap_err().kind(), Some(FaultKind::HostConfigInvalid));
+    }
+    assert_eq!(registry.package_descriptions(), baseline);
+    let hooks = HookRegistry::new()
+        .with_before_toolcall(echo("other", NAME))
+        .unwrap()
+        .with_before_toolcall(echo("fixture", NAME))
         .unwrap();
-    for (id, name) in [("core", "new_tool"), ("fixture", "read"), ("other", NAME)] {
-        let error = registry
-            .register_tool_provider(Echo::new(id, name, ToolcallGateDecision::Allow))
-            .unwrap_err();
-        assert_eq!(error.kind(), Some(FaultKind::HostConfigInvalid));
+    assert_eq!(
+        registry.merge_hooks(Arc::new(hooks)).unwrap_err().kind(),
+        Some(FaultKind::HostConfigInvalid)
+    );
+    registry
+        .register_package(&package("other", |r| {
+            r.register_tool_provider(echo("other", "new_tool"))?;
+            r.register_before_toolcall(echo("other", NAME))
+        }))
+        .unwrap();
+}
+
+struct Trace(tokio::sync::mpsc::UnboundedSender<&'static str>);
+impl BeforePromptHook for Trace {
+    fn meta(&self) -> HookMeta<'_> {
+        HookMeta {
+            priority: 0,
+            extension_id: "prompt",
+            hook_id: "prepare",
+        }
+    }
+    fn before_prompt<'a>(
+        &'a self,
+        _: &'a PromptHookContext,
+    ) -> HookFuture<'a, Result<Option<String>, String>> {
+        self.0.send("prompt").unwrap();
+        Box::pin(async { Ok(Some("added by package".into())) })
+    }
+}
+impl ObserveHook for Trace {
+    fn meta(&self) -> HookMeta<'_> {
+        HookMeta {
+            priority: 0,
+            extension_id: "observer",
+            hook_id: "finished",
+        }
+    }
+    fn points(&self) -> &'static [HookPoint] {
+        &[HookPoint::ToolcallFinished]
+    }
+    fn on_event<'a>(&'a self, _: &'a ObserveHookContext) -> HookFuture<'a, ()> {
+        self.0.send("observer").unwrap();
+        Box::pin(async {})
+    }
+}
+
+#[tokio::test]
+async fn four_packages_compose_and_are_discovered_in_id_order() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let traced = |id| {
+        let mut echo = Echo::new(id, NAME, ToolcallGateDecision::Allow);
+        Arc::make_mut(&mut echo).trace = Some(tx.clone());
+        echo
+    };
+    let builder = HostResourceBuilder::builtins()
+        .unwrap()
+        .with_extension(package("tool", |r| {
+            r.register_tool_provider(traced("tool"))
+        }))
+        .unwrap()
+        .with_extension(package("gate", |r| {
+            r.register_before_toolcall(traced("gate"))
+        }))
+        .unwrap()
+        .with_extension(package("observer", |r| {
+            r.register_observe(Arc::new(Trace(tx.clone())))
+        }))
+        .unwrap()
+        .with_extension(package("prompt", |r| {
+            r.register_before_prompt(Arc::new(Trace(tx.clone())))
+        }))
+        .unwrap()
+        .with_hooks(Arc::default())
+        .unwrap();
+    let server = Server::start(vec![
+        (tool_answer("echo-call", NAME, json!({})), None),
+        (answer("done"), None),
+    ])
+    .await;
+    let mut cfg = config(&server.endpoint);
+    cfg.tools = selection(&[NAME]);
+    let host = Host::memory_configured(prepare(&builder, cfg).await).unwrap();
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+    let snapshot = host.extensions(&caller).unwrap();
+    assert!(snapshot.external_agents.is_empty());
+    let packages = &snapshot.packages;
+    assert_eq!(
+        packages.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+        ["gate", "observer", "prompt", "tool"]
+    );
+    assert!(packages.iter().all(|p| p.external_agent.is_none()
+        && p.enabled
+        && p.health == ExtensionHealthState::Ready
+        && p.kind == ExtensionKind::Builtin));
+    assert_eq!(packages[0].hook_points, ["toolcall.before"]);
+    assert_eq!(packages[1].hook_points, ["toolcall.finished"]);
+    assert_eq!(packages[2].hook_points, ["prompt.before"]);
+    assert_eq!(packages[3].tools, [NAME]);
+    let mut creation = request(selection(&[NAME]), None);
+    creation.config.session_defaults.execution.approval = ApprovalMode::Auto;
+    let created = host.create_agent_async(&caller, creation).await.unwrap();
+    let target = SessionRef {
+        agent_id: created.agent_id.unwrap(),
+        session_id: created.session_id.unwrap(),
+    };
+    send(&host, &caller, &target, "echo");
+    assert_eq!(
+        settled(&host, &caller, &target, 1).await[0].outcome,
+        Some(TurnOutcome::Completed)
+    );
+    for expected in ["prompt", "gate", "tool", "observer"] {
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap(),
+            Some(expected)
+        );
     }
 }
 
@@ -200,7 +358,9 @@ async fn exercise(
     let mut cfg = if external {
         let id: ExternalAgentId = "mock".parse().unwrap();
         registry
-            .register_driver(Arc::new(MockDriver(id.clone())))
+            .register_package(&package("mock", |r| {
+                r.register_driver(Arc::new(MockDriver(id.clone())))
+            }))
             .unwrap();
         creation.config.source = AgentSource::External(id.clone());
         let mut cfg = config("");
@@ -220,7 +380,10 @@ async fn exercise(
     };
     cfg.tools = selection(&[NAME]);
     let builder = HostResourceBuilder::new(registry)
-        .with_extension(Package(tool.clone()))
+        .with_extension(package("fixture", |r| {
+            r.register_tool_provider(tool.clone())?;
+            r.register_before_toolcall(tool.clone())
+        }))
         .unwrap();
     let candidate = if external {
         builder.prepare(cfg).await.unwrap()

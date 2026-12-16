@@ -61,7 +61,7 @@ impl HostResourceBuilder {
         mut self,
         package: impl crate::extensions::ExtensionPackage,
     ) -> Result<Self, Fault> {
-        package.register(&mut self.extensions)?;
+        self.extensions.register_package(&package)?;
         Ok(self)
     }
     /// Replace the complete registry, including external drivers and hooks.
@@ -69,9 +69,9 @@ impl HostResourceBuilder {
         self.extensions = extensions;
         self
     }
-    pub fn with_hooks(mut self, hooks: Arc<crate::HookRegistry>) -> Self {
-        self.extensions.set_hooks(hooks);
-        self
+    pub fn with_hooks(mut self, hooks: Arc<crate::HookRegistry>) -> Result<Self, Fault> {
+        self.extensions.merge_hooks(hooks)?;
+        Ok(self)
     }
     pub fn builtins() -> Result<Self, Fault> {
         Ok(Self::new(ExtensionRegistry::default()))

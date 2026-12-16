@@ -241,6 +241,9 @@ impl ProductionResources {
 }
 
 impl ResourceResolver for ProductionResources {
+    fn extension_packages(&self) -> Vec<minicore_host_protocol::ExtensionPackageDescription> {
+        self.extensions.package_descriptions()
+    }
     fn external_agent_capabilities(
         &self,
     ) -> Vec<minicore_host_protocol::ExternalAgentCapabilityDescription> {

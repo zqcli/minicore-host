@@ -44,6 +44,46 @@ impl<'de> Deserialize<'de> for ExternalAgentId {
     }
 }
 
+/// Package identity. Existing external agent IDs have a wider grammar.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(try_from = "ExternalAgentId")]
+pub struct ExtensionId(Box<str>);
+impl ExtensionId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+impl AsRef<str> for ExtensionId {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+impl fmt::Display for ExtensionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+impl FromStr for ExtensionId {
+    type Err = ValidationError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::try_from(s.parse::<ExternalAgentId>()?)
+    }
+}
+impl TryFrom<ExternalAgentId> for ExtensionId {
+    type Error = ValidationError;
+    fn try_from(id: ExternalAgentId) -> Result<Self, Self::Error> {
+        if !id.as_str().as_bytes()[0].is_ascii_alphanumeric()
+            || matches!(
+                id.as_str(),
+                "core" | "host" | "system" | "default" | "builtin" | "process" | "all"
+            )
+        {
+            return Err(invalid("invalid or reserved extension id"));
+        }
+        Ok(Self(id.0))
+    }
+}
+
 /// Execution backend source for an Agent/Session.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub enum AgentSource {
@@ -128,4 +168,38 @@ pub struct ExternalContextSnapshot {
     pub used_tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_tokens: Option<u64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn package_ids_are_stricter_than_external_agent_ids() {
+        for name in [
+            "",
+            "A",
+            "é",
+            "a.b",
+            "native",
+            "chat_completions",
+            "responses",
+            &"a".repeat(65),
+        ] {
+            assert!(name.parse::<ExtensionId>().is_err());
+        }
+        for name in [
+            "_a", "-a", "core", "host", "system", "default", "builtin", "process", "all",
+        ] {
+            let agent: ExternalAgentId = name.parse().unwrap();
+            assert!(serde_json::from_value::<ExtensionId>(serde_json::json!(name)).is_err());
+            assert!(ExtensionId::try_from(agent).is_err());
+        }
+        for name in ["0", "a_2-3", &"a".repeat(64)] {
+            let id: ExtensionId = name.parse().unwrap();
+            let value = serde_json::to_value(&id).unwrap();
+            assert_eq!(value, name);
+            assert_eq!(serde_json::from_value::<ExtensionId>(value).unwrap(), id);
+        }
+    }
 }

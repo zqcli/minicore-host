@@ -1,23 +1,19 @@
 use super::{
-    DriverQuotaTarget, ExternalAgentDriver, ExternalSessionKey, QuotaProvider, ToolProvider,
+    DriverQuotaTarget, ExtensionPackage, ExternalAgentDriver, ExternalSessionKey, PackageRegistrar,
+    QuotaProvider,
+    package::{ToolBindings, invalid},
 };
-use crate::{HookRegistry, QuotaQueryFuture, ToolId, UsageQuotaRequest, UsageQuotaResult};
+use crate::{HookRegistry, QuotaQueryFuture, UsageQuotaRequest, UsageQuotaResult};
 use minicore_host_protocol::{
-    AgentSource, ExternalAgentCapabilityDescription, ExternalAgentId, Fault, FaultKind,
-    HostIncarnation, SessionId,
+    AgentSource, ExtensionHealthState, ExtensionId, ExtensionKind, ExtensionPackageDescription,
+    ExternalAgentCapabilityDescription, ExternalAgentId, Fault, FaultKind, HostIncarnation,
+    SessionId,
 };
-use minicore_host_runtime::tools::ToolSpec;
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
 };
 use tokio_util::sync::CancellationToken;
-
-pub trait ExtensionPackage {
-    fn register(&self, registrar: &mut ExtensionRegistrar) -> Result<(), Fault>;
-}
-
-pub type ExtensionRegistrar = ExtensionRegistry;
 
 /// Registration requires exclusive access. Published candidates share driver
 /// instances and their close routing across configuration reloads.
@@ -25,70 +21,75 @@ pub type ExtensionRegistrar = ExtensionRegistry;
 pub struct ExtensionRegistry {
     drivers: BTreeMap<ExternalAgentId, Arc<dyn ExternalAgentDriver>>,
     quotas: BTreeMap<ExternalAgentId, Arc<dyn QuotaProvider>>,
-    pub(crate) tools: BTreeMap<String, (ToolId, ToolSpec, Arc<dyn ToolProvider>)>,
+    packages: BTreeMap<ExtensionId, ExtensionPackageDescription>,
+    pub(crate) tools: ToolBindings,
     pub(crate) hooks: Arc<HookRegistry>,
     sessions: Arc<Mutex<BTreeMap<SessionId, ExternalSessionKey>>>,
     cancel: CancellationToken,
 }
 
 impl ExtensionRegistry {
-    pub fn register_driver(&mut self, driver: Arc<dyn ExternalAgentDriver>) -> Result<(), Fault> {
-        let id = driver.id().clone();
-        if self.drivers.contains_key(&id) {
-            return Err(invalid(format!("duplicate external agent driver {id}")));
+    pub fn register_package(&mut self, package: &dyn ExtensionPackage) -> Result<(), Fault> {
+        let id = package.id();
+        if self.packages.contains_key(&id) {
+            return Err(invalid(format!("duplicate extension package {id}")));
         }
-        self.drivers.insert(id, driver);
+        let pending = PackageRegistrar::collect(package, id.clone())?;
+        if let Some(name) = pending
+            .tools
+            .keys()
+            .find(|name| self.tools.contains_key(*name))
+        {
+            return Err(invalid(format!("duplicate extension tool {name}")));
+        }
+        // Driver and quota IDs must equal the unique package ID. There is no
+        // independent registration path that can claim either slot.
+        let description = ExtensionPackageDescription {
+            id: id.clone(),
+            kind: ExtensionKind::Builtin,
+            enabled: true,
+            health: ExtensionHealthState::Ready,
+            tools: pending.tools.keys().cloned().collect(),
+            hook_points: pending.hooks.hook_points(),
+            commands: Vec::new(),
+            external_agent: pending.driver.as_ref().map(|(id, driver)| {
+                ExternalAgentCapabilityDescription {
+                    id: id.clone(),
+                    supports_quota: pending.quota.is_some(),
+                    supports_compaction: driver.capabilities().compaction,
+                }
+            }),
+        };
+        // The atomic hook merge is the last fallible step.
+        if !pending.hooks.is_empty() {
+            Arc::make_mut(&mut self.hooks).merge_from(&pending.hooks)?;
+        }
+        if let Some((key, driver)) = pending.driver {
+            self.drivers.insert(key, driver);
+        }
+        if let Some((key, quota)) = pending.quota {
+            self.quotas.insert(key, quota);
+        }
+        self.tools.extend(pending.tools);
+        self.packages.insert(id, description);
         Ok(())
     }
-    pub fn register_quota(
-        &mut self,
-        id: ExternalAgentId,
-        provider: Arc<dyn QuotaProvider>,
-    ) -> Result<(), Fault> {
-        if self.quotas.contains_key(&id) {
-            return Err(invalid(format!("duplicate quota provider {id}")));
-        }
-        self.quotas.insert(id, provider);
+    pub fn merge_hooks(&mut self, mut hooks: Arc<HookRegistry>) -> Result<(), Fault> {
+        Arc::make_mut(&mut hooks).merge_from(&self.hooks)?;
+        self.hooks = hooks;
         Ok(())
+    }
+    pub fn package_descriptions(&self) -> Vec<ExtensionPackageDescription> {
+        self.packages.values().cloned().collect()
     }
     pub fn has_quota_provider(&self, id: &ExternalAgentId) -> bool {
         self.quotas.contains_key(id)
     }
     pub(crate) fn external_agent_capabilities(&self) -> Vec<ExternalAgentCapabilityDescription> {
-        self.drivers
+        self.packages
             .values()
-            .map(|driver| ExternalAgentCapabilityDescription {
-                id: driver.id().clone(),
-                supports_quota: self.has_quota_provider(driver.id()),
-                supports_compaction: driver.capabilities().compaction,
-            })
+            .filter_map(|package| package.external_agent.clone())
             .collect()
-    }
-    pub fn register_tool_provider(&mut self, provider: Arc<dyn ToolProvider>) -> Result<(), Fault> {
-        let extension_id = provider.extension_id();
-        if matches!(extension_id.trim(), "" | "core") {
-            return Err(invalid("invalid or reserved tool extension id"));
-        }
-        // ToolSpec already carries a validated ToolName. Publish all names atomically.
-        let mut pending = BTreeMap::new();
-        for spec in provider.specs() {
-            let id = ToolId {
-                extension_id: extension_id.to_owned(),
-                name: spec.name().clone(),
-            };
-            let name = id.name.as_str();
-            if id.is_reserved() || self.tools.contains_key(name) || pending.contains_key(name) {
-                return Err(invalid(format!(
-                    "reserved or duplicate extension tool {name}"
-                )));
-            }
-            pending.insert(name.to_owned(), (id, spec, Arc::clone(&provider)));
-        }
-        self.tools.append(&mut pending);
-        Ok(())
-    }
-    pub fn set_hooks(&mut self, hooks: Arc<HookRegistry>) {
-        self.hooks = hooks;
     }
     pub fn driver(&self, id: &ExternalAgentId) -> Option<&dyn ExternalAgentDriver> {
         self.drivers.get(id).map(Arc::as_ref)
@@ -185,10 +186,6 @@ impl ExtensionRegistry {
         result
     }
 }
-fn invalid(message: impl Into<String>) -> Fault {
-    Fault::new(FaultKind::HostConfigInvalid, message)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -211,6 +208,15 @@ mod tests {
         }
     }
 
+    impl ExtensionPackage for Arc<Probe> {
+        fn id(&self) -> ExtensionId {
+            self.0.as_str().parse().unwrap()
+        }
+        fn register(&self, registrar: &mut PackageRegistrar) -> Result<(), Fault> {
+            registrar.register_quota(self.0.as_str().parse().unwrap(), self.clone())
+        }
+    }
+
     #[tokio::test]
     async fn routes_only_matching_quota_targets_with_the_full_request() {
         let mut registry = ExtensionRegistry::default();
@@ -226,9 +232,9 @@ mod tests {
         ];
         for name in ["one", "two"] {
             let id: ExternalAgentId = name.parse().unwrap();
-            let source = AgentSource::External(id.clone());
+            let source = AgentSource::External(id);
             let probe = Arc::new(Probe(source.clone(), AtomicUsize::default()));
-            registry.register_quota(id, probe.clone()).unwrap();
+            registry.register_package(&probe).unwrap();
             probes.push(probe);
             targets.push(target(source));
         }

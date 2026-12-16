@@ -167,6 +167,9 @@ pub struct BoundExternalAgentResources {
 /// The application composes resources. An immutable result is bound for the
 /// whole public Turn. No default substitution.
 pub trait ResourceResolver: Send + Sync + 'static {
+    fn extension_packages(&self) -> Vec<ExtensionPackageDescription> {
+        Vec::new()
+    }
     fn external_agent_capabilities(&self) -> Vec<ExternalAgentCapabilityDescription> {
         Vec::new()
     }

@@ -14,6 +14,7 @@ impl Host {
             host_incarnation: self.incarnation.clone(),
             config_revision: snapshot.revision,
             external_agents: resources.external_agent_capabilities(),
+            packages: resources.extension_packages(),
         })
     }
     pub(crate) fn agent_summary(

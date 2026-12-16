@@ -124,6 +124,7 @@ impl HookScope {
     }
 }
 
+#[derive(Clone)]
 pub struct HookRegistry {
     prompts: Vec<Arc<dyn BeforePromptHook>>,
     gates: Vec<Arc<dyn BeforeToolcallHook>>,
@@ -152,24 +153,64 @@ impl HookRegistry {
         self.prompts.is_empty() && self.gates.is_empty() && self.observers.is_empty()
     }
     pub fn with_before_prompt(mut self, hook: Arc<dyn BeforePromptHook>) -> Result<Self, Fault> {
-        register(&mut self.prompts, hook, |h| h.meta(), |_, _| true)?;
+        self.register_before_prompt(hook)?;
         Ok(self)
     }
     pub fn with_before_toolcall(
         mut self,
         hook: Arc<dyn BeforeToolcallHook>,
     ) -> Result<Self, Fault> {
-        register(&mut self.gates, hook, |h| h.meta(), |_, _| true)?;
+        self.register_before_toolcall(hook)?;
         Ok(self)
     }
     pub fn with_observe(mut self, hook: Arc<dyn ObserveHook>) -> Result<Self, Fault> {
+        self.register_observe(hook)?;
+        Ok(self)
+    }
+    pub fn register_before_prompt(&mut self, hook: Arc<dyn BeforePromptHook>) -> Result<(), Fault> {
+        register(&mut self.prompts, hook, |h| h.meta(), |_, _| true)
+    }
+    pub fn register_before_toolcall(
+        &mut self,
+        hook: Arc<dyn BeforeToolcallHook>,
+    ) -> Result<(), Fault> {
+        register(&mut self.gates, hook, |h| h.meta(), |_, _| true)
+    }
+    pub fn register_observe(&mut self, hook: Arc<dyn ObserveHook>) -> Result<(), Fault> {
         register(
             &mut self.observers,
             hook,
             |h| h.meta(),
             |a, b| a.points().iter().any(|p| b.points().contains(p)),
-        )?;
-        Ok(self)
+        )
+    }
+    /// Merge callbacks atomically, keeping the receiver's budgets and drop counter.
+    pub fn merge_from(&mut self, other: &Self) -> Result<(), Fault> {
+        let mut merged = self.clone();
+        for hook in &other.prompts {
+            merged.register_before_prompt(hook.clone())?;
+        }
+        for hook in &other.gates {
+            merged.register_before_toolcall(hook.clone())?;
+        }
+        for hook in &other.observers {
+            merged.register_observe(hook.clone())?;
+        }
+        *self = merged;
+        Ok(())
+    }
+    pub(crate) fn hook_points(&self) -> Vec<String> {
+        let mut points = std::collections::BTreeSet::new();
+        if !self.prompts.is_empty() {
+            points.insert(HookPoint::BeforePrompt.as_str());
+        }
+        if !self.gates.is_empty() {
+            points.insert(HookPoint::BeforeToolcall.as_str());
+        }
+        for hook in &self.observers {
+            points.extend(hook.points().iter().map(|point| point.as_str()));
+        }
+        points.into_iter().map(str::to_owned).collect()
     }
     /// Maximum UTF-8 bytes for any fragment and for all accepted fragments combined.
     pub fn with_prompt_budget(mut self, bytes: usize) -> Self {
