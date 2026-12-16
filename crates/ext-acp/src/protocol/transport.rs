@@ -3,17 +3,18 @@
 
 use super::types::{PermissionHandler, RpcErrorPayload};
 use minicore_host_protocol::{Fault, FaultKind};
+use minicore_host_runtime::framing::{LineRead, read_bounded_line};
 use serde_json::{Value, json};
 use std::time::Duration;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStderr, ChildStdin, ChildStdout},
     sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot},
 };
@@ -50,7 +51,7 @@ pub(super) struct ClientInner {
     /// listener exists, and remain valid until replaced by another announcement.
     pub(super) session_commands: Mutex<HashMap<String, Vec<String>>>,
     pub(super) session_commands_changed: Notify,
-    pub(super) stderr_tail: Mutex<String>,
+    pub(super) stderr_tail: StderrTail,
     pub(super) closed: AtomicBool,
     pub(super) auth_prompt_seen: AtomicBool,
 }
@@ -64,7 +65,7 @@ pub(super) fn spawn_io_loops(
     if let Some(stderr) = stderr {
         let err_inner = Arc::clone(inner);
         tasks.push(tokio::spawn(async move {
-            stderr_loop(err_inner, stderr).await;
+            stderr_loop(&err_inner.stderr_tail, stderr).await;
         }));
     }
 
@@ -79,28 +80,37 @@ pub(super) fn spawn_io_loops(
     tasks
 }
 
-async fn stderr_loop(inner: Arc<ClientInner>, stderr: ChildStderr) {
-    let mut reader = BufReader::new(stderr);
-    let mut line = String::new();
-    while let Ok(n) = reader.read_line(&mut line).await {
+#[derive(Default)]
+pub(super) struct StderrTail(Mutex<VecDeque<u8>>);
+
+impl StderrTail {
+    pub(super) fn snapshot(&self) -> String {
+        let mut tail = self.0.lock().expect("stderr tail mutex poisoned");
+        let mut bytes: &[u8] = tail.make_contiguous();
+        // The head may fall in the middle of a UTF-8 scalar after eviction.
+        while matches!(bytes.first(), Some(0x80..=0xbf)) {
+            bytes = &bytes[1..];
+        }
+        let text = String::from_utf8_lossy(bytes);
+        // Replacement characters may expand malformed diagnostics.
+        let mut cut = text.len().saturating_sub(MAX_STDERR_TAIL_BYTES);
+        while !text.is_char_boundary(cut) {
+            cut += 1;
+        }
+        text[cut..].to_owned()
+    }
+}
+
+async fn stderr_loop(tail: &StderrTail, mut stderr: impl AsyncRead + Unpin) {
+    let mut buf = [0; 4096];
+    while let Ok(n) = stderr.read(&mut buf).await {
         if n == 0 {
             break;
         }
-        {
-            let mut tail = inner
-                .stderr_tail
-                .lock()
-                .expect("stderr tail mutex poisoned");
-            tail.push_str(&line);
-            if tail.len() > MAX_STDERR_TAIL_BYTES {
-                let mut cut = tail.len() - MAX_STDERR_TAIL_BYTES;
-                while !tail.is_char_boundary(cut) {
-                    cut += 1;
-                }
-                tail.drain(..cut);
-            }
-        }
-        line.clear();
+        let mut tail = tail.0.lock().expect("stderr tail mutex poisoned");
+        let cut = (tail.len() + n).saturating_sub(MAX_STDERR_TAIL_BYTES);
+        tail.drain(..cut);
+        tail.extend(&buf[..n]);
     }
 }
 
@@ -217,13 +227,10 @@ async fn stdout_loop(inner: Arc<ClientInner>, stdout: ChildStdout) {
     let mut buf = Vec::with_capacity(4096);
     loop {
         buf.clear();
-        match reader.read_until(b'\n', &mut buf).await {
-            Ok(0) => break,
-            Ok(_) => {
-                if buf.len() > MAX_STDOUT_LINE_BYTES {
-                    tracing::warn!("ACP stdout line exceeded limit; closing transport");
-                    break;
-                }
+        match read_bounded_line(&mut reader, &mut buf, MAX_STDOUT_LINE_BYTES).await {
+            Ok(LineRead::Eof) | Err(_) => break,
+            // ACP counts the newline itself against its wire limit.
+            Ok(LineRead::Line) if buf.len() <= MAX_STDOUT_LINE_BYTES => {
                 let Ok(line) = std::str::from_utf8(&buf) else {
                     continue;
                 };
@@ -252,7 +259,10 @@ async fn stdout_loop(inner: Arc<ClientInner>, stdout: ChildStdout) {
                 };
                 dispatch_frame(&inner, msg);
             }
-            Err(_) => break,
+            Ok(_) => {
+                tracing::warn!("ACP stdout line exceeded limit; closing transport");
+                break;
+            }
         }
     }
     inner.closed.store(true, Ordering::SeqCst);
@@ -392,6 +402,43 @@ fn dispatch_frame(inner: &Arc<ClientInner>, mut msg: Value) {
         };
         let _ = tx.send(update);
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn oversized_stdout_closes_before_newline_or_eof() {
+    use crate::protocol::AcpClient;
+
+    let script = format!(
+        "import sys; sys.stdout.buffer.write(b'x' * {}); sys.stdout.flush(); sys.stdin.read()",
+        MAX_STDOUT_LINE_BYTES + 1
+    );
+    let client = AcpClient::spawn(
+        if cfg!(windows) { "python" } else { "python3" },
+        &["-c".into(), script],
+        &std::env::current_dir().unwrap(),
+        &std::env::vars().collect(),
+        "ACP authentication required",
+        None,
+    )
+    .unwrap();
+    let closed = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.inner.force_cancel.cancelled(),
+    )
+    .await;
+    client.shutdown().await.unwrap();
+    closed.expect("oversized stdout must close even when the writer keeps the pipe open");
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn stderr_keeps_a_bounded_utf8_suffix_without_newlines() {
+    let tail = StderrTail::default();
+    let input = "界".repeat(10_000);
+    stderr_loop(&tail, input.as_bytes()).await;
+    assert_eq!(tail.0.lock().unwrap().len(), MAX_STDERR_TAIL_BYTES);
+    assert_eq!(tail.snapshot(), "界".repeat(MAX_STDERR_TAIL_BYTES / 3));
 }
 
 #[cfg(test)]

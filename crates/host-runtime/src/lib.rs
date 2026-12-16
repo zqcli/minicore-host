@@ -1,6 +1,7 @@
 pub mod diagnostics;
 pub mod error;
 pub mod execution;
+pub mod framing;
 pub mod history;
 mod ids;
 pub mod interaction;

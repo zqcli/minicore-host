@@ -163,7 +163,7 @@ impl AcpClient {
             buffered_usage_updates: Mutex::new(HashMap::new()),
             session_commands: Mutex::new(HashMap::new()),
             session_commands_changed: Notify::new(),
-            stderr_tail: Mutex::new(String::new()),
+            stderr_tail: Default::default(),
             closed: AtomicBool::new(false),
             auth_prompt_seen: AtomicBool::new(false),
         });
@@ -510,13 +510,8 @@ impl AcpClient {
                 self.inner.auth_message,
             );
         }
-        let tail = self
-            .inner
-            .stderr_tail
-            .lock()
-            .expect("stderr tail mutex poisoned")
-            .trim()
-            .to_owned();
+        let tail = self.inner.stderr_tail.snapshot();
+        let tail = tail.trim();
         if tail.is_empty() {
             Fault::new(
                 FaultKind::TurnModelRequestFailed,

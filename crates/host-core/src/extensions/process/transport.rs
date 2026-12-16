@@ -1,6 +1,7 @@
 use super::protocol::*;
 use crate::extensions::ExtensionHealth;
 use minicore_host_protocol::{ExtensionHealthState, Fault, FaultKind};
+use minicore_host_runtime::framing::{LineRead, read_bounded_line};
 use minicore_host_runtime::tools::ToolContext;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{json, value::RawValue};
@@ -15,7 +16,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
     sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
     time::{Instant, sleep_until, timeout},
@@ -525,20 +526,16 @@ async fn reader(shared: &Shared, stdout: ChildStdout) -> Result<(), Failure> {
     let mut bytes = Vec::new();
     loop {
         bytes.clear();
-        let n = (&mut input)
-            .take((MAX_FRAME_BYTES + 1) as u64)
-            .read_until(b'\n', &mut bytes)
+        match read_bounded_line(&mut input, &mut bytes, MAX_FRAME_BYTES)
             .await
-            .map_err(|_| Failure::Io)?;
-        if n == 0 {
-            return Err(Failure::Stopped);
+            .map_err(|_| Failure::Io)?
+        {
+            LineRead::Eof => return Err(Failure::Stopped),
+            LineRead::Oversized => return Err(Failure::Oversized),
+            LineRead::Line => {}
         }
         if bytes.pop() != Some(b'\n') {
-            return Err(if n > MAX_FRAME_BYTES {
-                Failure::Oversized
-            } else {
-                Failure::Protocol
-            });
+            return Err(Failure::Protocol);
         }
         shared.dispatch(decode(&bytes).ok_or(Failure::Protocol)?)?;
     }

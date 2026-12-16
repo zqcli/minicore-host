@@ -20,10 +20,17 @@ use tokio_util::sync::CancellationToken;
 const QUOTA_TTL: Duration = Duration::from_secs(60);
 const QUOTA_TIMEOUT: Duration = Duration::from_secs(30);
 
-#[derive(Clone)]
 struct CachedQuota {
     fetched_at: Instant,
-    row: QuotaProfileRow,
+    probe: ProbeResult,
+}
+
+#[derive(Clone)]
+struct ProbeResult {
+    status: QuotaStatus,
+    checked_at: String,
+    message: Option<String>,
+    groups: Vec<QuotaGroupRow>,
 }
 
 // Private and deliberately not Debug/Serialize: effective environment values
@@ -86,6 +93,11 @@ impl AgyQuotaReader {
         request: UsageQuotaRequest,
         targets: Vec<DriverQuotaTarget>,
     ) -> Result<UsageQuotaResult, Fault> {
+        {
+            let mut cache = self.cache.lock().expect("quota cache mutex poisoned");
+            let now = Instant::now();
+            cache.retain(|_, entry| now.duration_since(entry.fetched_at) < QUOTA_TTL);
+        }
         let mut grouped: BTreeMap<QuotaKey, Vec<String>> = BTreeMap::new();
         let mut profiles = Vec::new();
         for target in targets {
@@ -130,47 +142,52 @@ impl AgyQuotaReader {
         for (cache_key, mut agents) in grouped {
             agents.sort();
             agents.dedup();
-            if !request.force
+            let profile = cache_key.profile_name.clone();
+            let probe = if !request.force
                 && let Some(cached) = self.cached_fresh(&cache_key)
             {
-                let mut row = cached;
-                row.agents = agents;
-                profiles.push(row);
-                continue;
-            }
-            let row = probe_profile(&cache_key, agents).await;
-            self.cache
-                .lock()
-                .expect("quota cache mutex poisoned")
-                .insert(
-                    cache_key,
-                    CachedQuota {
-                        fetched_at: Instant::now(),
-                        row: row.clone(),
-                    },
-                );
-            profiles.push(row);
+                cached
+            } else {
+                let probe = probe_profile(&cache_key).await;
+                self.cache
+                    .lock()
+                    .expect("quota cache mutex poisoned")
+                    .insert(
+                        cache_key,
+                        CachedQuota {
+                            fetched_at: Instant::now(),
+                            probe: probe.clone(),
+                        },
+                    );
+                probe
+            };
+            profiles.push(QuotaProfileRow {
+                source: super::adapter::source(),
+                profile,
+                agents,
+                status: probe.status,
+                checked_at: Some(probe.checked_at),
+                message: probe.message,
+                groups: probe.groups,
+            });
         }
         profiles.sort_by(|a, b| a.profile.cmp(&b.profile));
         Ok(UsageQuotaResult { profiles })
     }
 
-    fn cached_fresh(&self, key: &QuotaKey) -> Option<QuotaProfileRow> {
+    fn cached_fresh(&self, key: &QuotaKey) -> Option<ProbeResult> {
         let guard = self.cache.lock().expect("quota cache mutex poisoned");
         let entry = guard.get(key)?;
-        (entry.fetched_at.elapsed() < QUOTA_TTL).then(|| entry.row.clone())
+        (entry.fetched_at.elapsed() < QUOTA_TTL).then(|| entry.probe.clone())
     }
 }
 
-async fn probe_profile(spec: &QuotaKey, agents: Vec<String>) -> QuotaProfileRow {
+async fn probe_profile(spec: &QuotaKey) -> ProbeResult {
     let checked_at = now_rfc3339();
     if spec.auth_method == "gemini-api-key" || spec.auth_method == "agent-platform" {
-        return QuotaProfileRow {
-            source: super::adapter::source(),
-            profile: spec.profile_name.clone(),
-            agents,
+        return ProbeResult {
             status: QuotaStatus::Unavailable,
-            checked_at: Some(checked_at),
+            checked_at,
             message: Some("API key / Agent Platform auth has no account quota buckets".into()),
             groups: Vec::new(),
         };
@@ -193,23 +210,17 @@ async fn probe_profile(spec: &QuotaKey, agents: Vec<String>) -> QuotaProfileRow 
     let output = match tokio::time::timeout(QUOTA_TIMEOUT, cmd.output()).await {
         Ok(Ok(out)) => out,
         Ok(Err(_)) => {
-            return QuotaProfileRow {
-                source: super::adapter::source(),
-                profile: spec.profile_name.clone(),
-                agents,
+            return ProbeResult {
                 status: QuotaStatus::Error,
-                checked_at: Some(checked_at),
+                checked_at,
                 message: Some("failed to invoke agy usage".into()),
                 groups: Vec::new(),
             };
         }
         Err(_) => {
-            return QuotaProfileRow {
-                source: super::adapter::source(),
-                profile: spec.profile_name.clone(),
-                agents,
+            return ProbeResult {
                 status: QuotaStatus::Error,
-                checked_at: Some(checked_at),
+                checked_at,
                 message: Some("agy usage timed out after 30s".into()),
                 groups: Vec::new(),
             };
@@ -225,33 +236,24 @@ async fn probe_profile(spec: &QuotaKey, agents: Vec<String>) -> QuotaProfileRow 
         } else {
             QuotaStatus::Error
         };
-        return QuotaProfileRow {
-            source: super::adapter::source(),
-            profile: spec.profile_name.clone(),
-            agents,
+        return ProbeResult {
             status,
-            checked_at: Some(checked_at),
+            checked_at,
             message: Some("agy usage returned non-zero status".into()),
             groups: Vec::new(),
         };
     }
 
     match parse_agy_usage_json(&stdout) {
-        Ok(groups) => QuotaProfileRow {
-            source: super::adapter::source(),
-            profile: spec.profile_name.clone(),
-            agents,
+        Ok(groups) => ProbeResult {
             status: QuotaStatus::Ok,
-            checked_at: Some(checked_at),
+            checked_at,
             message: None,
             groups,
         },
-        Err(reason) => QuotaProfileRow {
-            source: super::adapter::source(),
-            profile: spec.profile_name.clone(),
-            agents,
+        Err(reason) => ProbeResult {
             status: QuotaStatus::Error,
-            checked_at: Some(checked_at),
+            checked_at,
             message: Some(reason),
             groups: Vec::new(),
         },
@@ -340,6 +342,36 @@ fn now_rfc3339() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn query_evicts_expired_keys_even_without_current_targets() {
+        let reader = AgyQuotaReader::new();
+        for (name, age) in [("expired", QUOTA_TTL), ("fresh", Duration::ZERO)] {
+            let key = QuotaKey {
+                profile_name: name.into(),
+                gemini_dir: PathBuf::new(),
+                app_data_dir: String::new(),
+                command: String::new(),
+                auth_method: "gemini-api-key".into(),
+                env: BTreeMap::new(),
+            };
+            let probe = probe_profile(&key).await;
+            reader.cache.lock().unwrap().insert(
+                key,
+                CachedQuota {
+                    fetched_at: Instant::now() - age,
+                    probe,
+                },
+            );
+        }
+        reader
+            .query(UsageQuotaRequest::default(), Vec::new())
+            .await
+            .unwrap();
+        let cache = reader.cache.lock().unwrap();
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.keys().next().unwrap().profile_name, "fresh");
+    }
 
     #[test]
     fn parses_real_agy_usage_json_and_strips_epoch_reset() {

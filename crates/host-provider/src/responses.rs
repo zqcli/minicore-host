@@ -1,13 +1,11 @@
 //! Stateless Responses adapter with shared event semantics for HTTP/SSE and WebSocket.
 
-use std::{fmt, sync::Arc, time::Instant};
+use std::{fmt, sync::Arc};
 
-use futures_util::{StreamExt, stream as futures_stream};
 use minicore_host_runtime::model::{
-    Model, ModelCallContext, ModelDescriptor, ModelError, ModelErrorKind, ModelRequest,
-    ModelStartFuture, ModelStream, ModelUsageSource,
+    Model, ModelCallContext, ModelDescriptor, ModelError, ModelRequest, ModelStartFuture,
+    ModelUsageSource, WebSearchMode,
 };
-use tracing::Instrument;
 
 use crate::{
     OpenAiChatModel, OpenAiResponsesConfig, ProviderConfigError, SecretApiKey, diagnostics, error,
@@ -28,7 +26,6 @@ pub struct OpenAiResponsesModel {
     connection: OpenAiChatModel,
     websocket_endpoint: Option<reqwest::Url>,
     websocket_pool: Arc<websocket::SessionPool>,
-    request_timeout: Option<std::time::Duration>,
     web_search: Option<bool>,
 }
 
@@ -45,7 +42,6 @@ impl OpenAiResponsesModel {
         config: OpenAiResponsesConfig,
         key: SecretApiKey,
     ) -> Result<Self, ProviderConfigError> {
-        let request_timeout = config.request_timeout;
         let web_search = config.web_search;
         let use_websocket = config.use_websocket;
         let mut connection = OpenAiChatModel::build(config.into_connection(), key, true)?;
@@ -74,7 +70,6 @@ impl OpenAiResponsesModel {
             connection,
             websocket_endpoint,
             websocket_pool: Arc::new(websocket::SessionPool::new()),
-            request_timeout,
             web_search,
         })
     }
@@ -103,7 +98,6 @@ impl OpenAiResponsesModel {
             websocket_endpoint: self.websocket_endpoint.clone(),
             // Never share pooled sockets across distinct outbound transports.
             websocket_pool: Arc::new(websocket::SessionPool::new()),
-            request_timeout: self.request_timeout,
             web_search: self.web_search,
         })
     }
@@ -112,23 +106,10 @@ impl OpenAiResponsesModel {
         &self,
         request: ModelRequest,
         context: ModelCallContext,
+        timeout_scope: error::TimeoutScope,
         diagnostic: &mut diagnostics::Request,
-    ) -> Result<ModelStream, ModelError> {
-        if context.cancellation.is_cancelled() {
-            return Err(error::local_with_message(
-                ModelErrorKind::Cancelled,
-                "model request cancelled",
-            ));
-        }
-        if Instant::now() >= context.deadline {
-            return Err(error::local_with_message(
-                ModelErrorKind::Timeout,
-                error::TimeoutScope::ModelDeadline.describe("model request"),
-            ));
-        }
-        let (deadline, timeout_scope) =
-            error::TimeoutScope::for_request(context.deadline, self.request_timeout);
-        use minicore_host_runtime::model::WebSearchMode;
+    ) -> Result<stream::State, ModelError> {
+        let deadline = tokio::time::Instant::from_std(context.deadline);
         let search = match request.web_search() {
             None => self.web_search,
             Some(WebSearchMode::Off) => None,
@@ -146,7 +127,7 @@ impl OpenAiResponsesModel {
                 prompt_cache_key,
             )
         };
-        if let Some(endpoint) = &self.websocket_endpoint {
+        let (source, error_context) = if let Some(endpoint) = &self.websocket_endpoint {
             let lease = websocket::start(
                 &self.websocket_pool,
                 &self.connection,
@@ -159,36 +140,23 @@ impl OpenAiResponsesModel {
             )
             .await?;
             let error_context = lease.error_context().clone();
-            let state = stream::State::new(
-                stream::Source::websocket(lease),
-                error_context,
-                context.cancellation.clone(),
-                deadline,
-                timeout_scope,
-                self.connection.provider_model.clone(),
-            );
-            return first_stream(state, diagnostic).await;
-        }
-        let body = encode(false)?;
-        let context = ModelCallContext {
-            deadline: deadline.into_std(),
-            ..context
+            (stream::Source::websocket(lease), error_context)
+        } else {
+            let response = self
+                .connection
+                .send(encode(false)?, &context, timeout_scope, diagnostic, false)
+                .await?;
+            let error_context = error::ResponseContext::new(&response, &self.connection.secrets);
+            (stream::Source::sse(response), error_context)
         };
-        let response = self
-            .connection
-            .send(body, &context, timeout_scope, diagnostic, false)
-            .await?;
-        let error_context = error::ResponseContext::new(&response, &self.connection.secrets);
-        let source = stream::Source::sse(response);
-        let state = stream::State::new(
+        Ok(stream::State::new(
             source,
             error_context,
             context.cancellation,
             deadline,
             timeout_scope,
             self.connection.provider_model.clone(),
-        );
-        first_stream(state, diagnostic).await
+        ))
     }
 }
 
@@ -198,24 +166,6 @@ fn with_scheme(endpoint: &reqwest::Url, scheme: &str) -> reqwest::Url {
         .set_scheme(scheme)
         .expect("supported transport schemes");
     endpoint
-}
-
-async fn first_stream(
-    state: stream::State,
-    diagnostic: &mut diagnostics::Request,
-) -> Result<ModelStream, ModelError> {
-    let (first, state) = stream::next(state).await.ok_or_else(|| {
-        error::unknown_with_message(
-            ModelErrorKind::IncompleteResponse,
-            "model stream ended before emitting any events",
-        )
-    })?;
-    let first = first?;
-    diagnostic.observe_event(&first);
-    Ok(Box::pin(
-        futures_stream::once(async move { Ok(first) })
-            .chain(futures_stream::unfold(state, stream::next)),
-    ))
 }
 
 impl Model for OpenAiResponsesModel {
@@ -232,38 +182,21 @@ impl Model for OpenAiResponsesModel {
         request: ModelRequest,
         context: ModelCallContext,
     ) -> ModelStartFuture<'a> {
-        Box::pin(async move {
-            let mut diagnostic = diagnostics::Request::start(
-                &context,
-                diagnostics::RequestMetadata {
-                    api: "responses",
-                    stream_transport: if self.websocket_endpoint.is_some() {
-                        "wss"
-                    } else {
-                        "sse"
-                    },
-                    model: self.connection.descriptor.model_ref.as_str().to_owned(),
-                    provider: self
-                        .connection
-                        .usage_source
-                        .as_ref()
-                        .map(|source| source.provider.clone()),
-                    network: self.connection.outbound.name().map(str::to_owned),
-                },
-            );
-            let span = diagnostic.span();
-            let result = self
-                .start_request(request, context, &mut diagnostic)
-                .instrument(span)
-                .await;
-            match result {
-                Ok(stream) => Ok(diagnostic.observe(stream)),
-                Err(error) => {
-                    diagnostic.failed(&error);
-                    Err(error)
-                }
-            }
-        })
+        Box::pin(crate::startup::start(
+            &self.connection,
+            context,
+            "responses",
+            if self.websocket_endpoint.is_some() {
+                "wss"
+            } else {
+                "sse"
+            },
+            async move |context, scope, diagnostic| {
+                self.start_request(request, context, scope, diagnostic)
+                    .await
+            },
+            stream::next,
+        ))
     }
 }
 

@@ -13,6 +13,7 @@ mod outbound;
 mod request;
 mod responses;
 mod sse;
+mod startup;
 mod stream;
 
 pub use config::{
@@ -24,16 +25,14 @@ pub use outbound::{
 };
 pub use responses::OpenAiResponsesModel;
 
-use std::{fmt, sync::Arc, time::Instant};
+use std::{fmt, sync::Arc};
 
-use futures_util::{StreamExt, stream as futures_stream};
 use minicore_host_runtime::model::{
     Model, ModelCallContext, ModelDescriptor, ModelError, ModelErrorKind, ModelRequest,
-    ModelStartFuture, ModelStream, ModelUsageSource,
+    ModelStartFuture, ModelUsageSource,
 };
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use tokio::time::Instant as TokioInstant;
-use tracing::Instrument;
 
 /// OpenAI caps `prompt_cache_key` at 64 Unicode characters (matching `pi`'s
 /// `OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH`).
@@ -187,26 +186,10 @@ impl OpenAiChatModel {
         &self,
         request: ModelRequest,
         context: ModelCallContext,
+        timeout_scope: error::TimeoutScope,
         diagnostic: &mut diagnostics::Request,
-    ) -> Result<ModelStream, ModelError> {
-        if context.cancellation.is_cancelled() {
-            return Err(error::local_with_message(
-                ModelErrorKind::Cancelled,
-                "model request cancelled",
-            ));
-        }
-        if Instant::now() >= context.deadline {
-            return Err(error::local_with_message(
-                ModelErrorKind::Timeout,
-                error::TimeoutScope::ModelDeadline.describe("model request"),
-            ));
-        }
-        let (deadline, timeout_scope) =
-            error::TimeoutScope::for_request(context.deadline, self.request_timeout);
-        let context = ModelCallContext {
-            deadline: deadline.into_std(),
-            ..context
-        };
+    ) -> Result<stream::State, ModelError> {
+        let deadline = TokioInstant::from_std(context.deadline);
         let prompt_cache_key = is_openai_endpoint(&self.endpoint)
             .then(|| clamp_prompt_cache_key(context.session_id.as_deref()))
             .flatten();
@@ -219,26 +202,12 @@ impl OpenAiChatModel {
         let response = self
             .send(body, &context, timeout_scope, diagnostic, true)
             .await?;
-        let state = stream::State::new(
+        Ok(stream::State::new(
             response,
             context.cancellation,
             deadline,
             timeout_scope,
             &self.secrets,
-        );
-        // Initial explicit SSE rejections must reach start(), before Runtime
-        // consumes a model event. Never retry a partially observed generation.
-        let (first, state) = stream::next(state).await.ok_or_else(|| {
-            error::unknown_with_message(
-                ModelErrorKind::IncompleteResponse,
-                "model stream ended before emitting any events",
-            )
-        })?;
-        let first = first?;
-        diagnostic.observe_event(&first);
-        Ok(Box::pin(
-            futures_stream::once(async move { Ok(first) })
-                .chain(futures_stream::unfold(state, stream::next)),
         ))
     }
 
@@ -334,33 +303,17 @@ impl Model for OpenAiChatModel {
         request: ModelRequest,
         context: ModelCallContext,
     ) -> ModelStartFuture<'a> {
-        Box::pin(async move {
-            let mut diagnostic = diagnostics::Request::start(
-                &context,
-                diagnostics::RequestMetadata {
-                    api: "chat_completions",
-                    stream_transport: "sse",
-                    model: self.descriptor.model_ref.as_str().to_owned(),
-                    provider: self
-                        .usage_source
-                        .as_ref()
-                        .map(|source| source.provider.clone()),
-                    network: self.outbound.name().map(str::to_owned),
-                },
-            );
-            let span = diagnostic.span();
-            let result = self
-                .start_request(request, context, &mut diagnostic)
-                .instrument(span)
-                .await;
-            match result {
-                Ok(stream) => Ok(diagnostic.observe(stream)),
-                Err(error) => {
-                    diagnostic.failed(&error);
-                    Err(error)
-                }
-            }
-        })
+        Box::pin(crate::startup::start(
+            self,
+            context,
+            "chat_completions",
+            "sse",
+            async move |context, scope, diagnostic| {
+                self.start_request(request, context, scope, diagnostic)
+                    .await
+            },
+            stream::next,
+        ))
     }
 }
 
