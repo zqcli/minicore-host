@@ -93,14 +93,35 @@ impl AgentOwner {
             in_reply_to: m.and_then(|i| i.in_reply_to.clone()),
             ..self.diagnostic_context()
         };
-        let mode = self.lock_state().info.mode.session_mode(opts.mode).ok();
-        let mut span = Some(ctx.span());
-        let accept =
-            || self.accept_session_creation(op, opts, msg, origin, fork, ctx.clone(), &mut span);
-        let accepted = match caller {
-            Some(c) => self.access.accept_business(c, accept),
-            None => accept(),
+        let (mode, source) = {
+            let state = self.lock_state();
+            (
+                state.info.mode.session_mode(opts.mode).ok(),
+                state.info.config.source.clone(),
+            )
         };
+        let mut span = Some(ctx.span());
+        let accepted = (|| {
+            if fork.is_none() && source.is_external() {
+                self.resources_owned()?.ensure_driver(&source)?;
+            }
+            let accept = || {
+                self.accept_session_creation(
+                    op,
+                    opts,
+                    msg,
+                    origin,
+                    fork,
+                    &source,
+                    ctx.clone(),
+                    &mut span,
+                )
+            };
+            match caller {
+                Some(c) => self.access.accept_business(c, accept),
+                None => accept(),
+            }
+        })();
         if let Err(f) = &accepted {
             self.session_creation_record(ctx, mode, "admission", Some(f))
                 .emit();
@@ -121,6 +142,7 @@ impl AgentOwner {
         msg: Option<MessageInput>,
         origin: CreationOrigin,
         fork: Option<SessionForkSeed>,
+        source: &AgentSource,
         ctx: Context,
         span: &mut Option<tracing::Span>,
     ) -> Result<oneshot::Receiver<SessionCreateReceipt>, Fault> {
@@ -166,6 +188,12 @@ impl AgentOwner {
             .session_mode(opts.mode)
             .map_err(|e| err(FaultKind::AgentConfigInvalid, e.to_string()))?;
         let ov = opts.overrides.unwrap_or_default();
+        if fork.is_none() && source != &s.info.config.source {
+            return Err(err(
+                FaultKind::AgentConfigConflict,
+                "Agent source changed during Session creation",
+            ));
+        }
         let (config, prompt_inheritance) = match &fork {
             Some(f) => (f.config.clone(), f.prompt_inheritance),
             None => (
@@ -298,22 +326,27 @@ impl AgentOwner {
                 .ensure_execution_owned()
                 .map_err(|f| ("resources", f))?;
         }
-        let (res, cfg) = (
-            self.resources_owned().map_err(|f| ("resources", f))?,
-            prep.config.clone(),
-        );
-        tokio::task::spawn_blocking(move || res.validate(&cfg))
-            .await
-            .map_err(|_| {
-                (
-                    "resources",
-                    err(
-                        FaultKind::AgentInternalUnexpected,
-                        "Session validation panicked",
-                    ),
-                )
-            })?
-            .map_err(|f| ("resources", f))?;
+        let res = self.resources_owned().map_err(|f| ("resources", f))?;
+        let is_fork = prep.fork.is_some();
+        prep.config = tokio::task::spawn_blocking(move || {
+            if is_fork {
+                res.validate(&prep.config)?;
+                Ok(prep.config)
+            } else {
+                res.prepare_session_config(prep.config)
+            }
+        })
+        .await
+        .map_err(|_| {
+            (
+                "resources",
+                err(
+                    FaultKind::AgentInternalUnexpected,
+                    "Session validation panicked",
+                ),
+            )
+        })?
+        .map_err(|f| ("resources", f))?;
         if !prep.cfg_creation {
             self.access
                 .ensure_execution_owned()

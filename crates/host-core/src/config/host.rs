@@ -296,7 +296,7 @@ impl HostConfig {
                     .to_owned();
                 ProviderDescription {
                     name: name.clone(),
-                    api: provider.api,
+                    api: provider.api.clone(),
                     stream: provider.stream,
                     request_timeout_ms: provider.request_timeout_ms,
                     default_network,
@@ -381,7 +381,7 @@ impl HostConfig {
     pub fn resolve_fallback_model(&self) -> Option<&ModelSettings> {
         let is_native_compatible = |entry: &&ModelSettings| {
             self.provider_for(entry)
-                .is_none_or(|provider| provider.api.compatible_with_source(AgentSource::Native))
+                .is_none_or(|provider| provider.api.compatible_with_source(&AgentSource::Native))
         };
         if let Some(target) = &self.default_model
             && let Some(found) = self

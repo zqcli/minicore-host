@@ -3,6 +3,9 @@
 
 mod compaction;
 mod control;
+mod driver;
+pub use driver::AgyDriver;
+pub(crate) use driver::builtins;
 mod mcp;
 mod permissions;
 mod profile;
@@ -15,8 +18,8 @@ mod usage;
 
 pub use mcp::{McpServer, McpTenantHandle};
 pub use profile::{
-    AgyLaunchSpec, MINICORE_BRIDGE_AGENT, expand_tilde, resolve_agy_launch,
-    sync_minicore_bridge_plugin,
+    AgyConfig, AgyLaunchSpec, BuiltinToolsPolicy, MINICORE_BRIDGE_AGENT, expand_tilde,
+    resolve_agy_launch, sync_minicore_bridge_plugin,
 };
 pub use quota::AgyQuotaReader;
 pub use runner::{AgyExternalAgentConfig, AgyExternalAgentRunner};

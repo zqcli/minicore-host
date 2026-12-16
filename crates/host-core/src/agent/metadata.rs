@@ -392,7 +392,7 @@ impl AgentOwner {
         caller: &CallerContext,
         expected: ConfigRevision,
         patch: &AgentConfigPatch,
-    ) -> Result<(AgentInfo, AgentConfig, SessionConfig), Fault> {
+    ) -> Result<(AgentInfo, AgentConfig), Fault> {
         let orig = self.info(caller)?;
         if orig.config_revision != expected {
             return Err(err(
@@ -404,9 +404,7 @@ impl AgentOwner {
             .config
             .apply_patch(patch)
             .map_err(|e| err(FaultKind::AgentConfigInvalid, e.to_string()))?;
-        let cand = SessionConfig::from_agent(&cfg, &SessionOverrides::default())
-            .map_err(|e| err(FaultKind::AgentConfigInvalid, e.to_string()))?;
-        Ok((orig, cfg, cand))
+        Ok((orig, cfg))
     }
     pub(crate) async fn update_control(
         self: &Arc<Self>,
@@ -417,7 +415,7 @@ impl AgentOwner {
             .validate()
             .map_err(|e| err(FaultKind::AgentConfigInvalid, e.to_string()))?;
         let expected = req.expected_config_revision;
-        let (orig, cfg, cand) = self.patch_cfg(caller, expected, &req.changes.config)?;
+        let (orig, cand) = self.patch_cfg(caller, expected, &req.changes.config)?;
         let name = req.changes.name.unwrap_or(orig.name);
         if name.trim().is_empty() || name.contains('\0') {
             return Err(err(
@@ -432,7 +430,8 @@ impl AgentOwner {
                 "missing Tokio runtime",
             )
         })?;
-        rt.spawn_blocking(move || res.validate(&cand))
+        let cfg = rt
+            .spawn_blocking(move || res.prepare_agent_config(cand))
             .await
             .map_err(|_| {
                 err(
@@ -548,9 +547,10 @@ impl AgentOwner {
                 "persistent requires async",
             ));
         }
-        let (orig, cfg, cand) = self.patch_cfg(caller, expected, patch)?;
-        self.resources_owned()?
-            .validate(&cand)
+        let (orig, cand) = self.patch_cfg(caller, expected, patch)?;
+        let cfg = self
+            .resources_owned()?
+            .prepare_agent_config(cand)
             .inspect_err(|f| self.metadata_refusal_record(None, f).emit())?;
         let next = self.stage_cfg(caller, expected, orig.name, cfg, &orig.default_session_id)?;
         let mut s = self.lock_state();

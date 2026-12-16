@@ -95,6 +95,7 @@ impl AgentOwner {
         });
         crate::diagnostics::emit(diagnostics);
         let (child, first, receipt) = accepted?;
+        child.close_external_session_owned();
         child.handoff_delegation_owned();
         if !first {
             return Ok(receipt);

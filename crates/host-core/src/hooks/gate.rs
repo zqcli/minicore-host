@@ -102,7 +102,7 @@ impl TurnHooks {
                 session_id: self.source.session.session_id.clone(),
                 turn_id: self.source.turn.turn_id.clone(),
                 tool_call_id: call.tool_call_id.clone(),
-                source: self.agent_source,
+                source: self.agent_source.clone(),
                 workspace: self.workspace.clone(),
                 tool_name: call.tool_name.as_str().into(),
                 arguments: call.arguments.clone(),

@@ -260,6 +260,26 @@ impl ConfigurationOwner {
     }
 }
 impl ResourceResolver for ConfigurationOwner {
+    fn ensure_driver(&self, source: &AgentSource) -> Result<(), Fault> {
+        Self::resources(&self.snapshot())?.ensure_driver(source)
+    }
+    fn prepare_agent_config(&self, config: AgentConfig) -> Result<AgentConfig, Fault> {
+        Self::resources(&self.snapshot())?.prepare_agent_config(config)
+    }
+    fn prepare_session_config(&self, config: SessionConfig) -> Result<SessionConfig, Fault> {
+        Self::resources(&self.snapshot())?.prepare_session_config(config)
+    }
+    fn classify_config_change(
+        &self,
+        old: &SessionConfig,
+        new: &SessionConfig,
+    ) -> crate::extensions::ExternalConfigChangeEffect {
+        Self::resources(&self.snapshot()).map_or(
+            crate::extensions::ExternalConfigChangeEffect::InvalidateRemote,
+            |resources| resources.classify_config_change(old, new),
+        )
+    }
+
     fn compact_external_session(
         self: Arc<Self>,
         request: crate::ExternalAgentCompactionRequest,
@@ -349,7 +369,7 @@ impl ResourceResolver for ConfigurationOwner {
     fn query_quota<'a>(
         &'a self,
         request: crate::UsageQuotaRequest,
-        targets: Vec<crate::QuotaAgentTarget>,
+        targets: Vec<crate::DriverQuotaTarget>,
     ) -> crate::QuotaQueryFuture<'a> {
         let snapshot = self.snapshot();
         Box::pin(async move {
@@ -357,13 +377,11 @@ impl ResourceResolver for ConfigurationOwner {
             resources.query_quota(request, targets).await
         })
     }
-    fn shutdown(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
-        let resources = Self::resources(&self.snapshot()).ok();
-        Box::pin(async move {
-            if let Some(resources) = resources {
-                resources.shutdown().await;
-            }
-        })
+    fn shutdown(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Fault>> + Send + '_>> {
+        let resources = Self::resources(&self.snapshot());
+        Box::pin(async move { resources?.shutdown().await })
     }
 }
 pub(crate) fn invalid(message: impl Into<String>) -> Fault {

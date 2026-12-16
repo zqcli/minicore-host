@@ -1,3 +1,5 @@
+mod ordered_json;
+pub use ordered_json::OrderedJsonObject;
 mod external_agent;
 mod patch;
 
@@ -350,9 +352,6 @@ impl AgentConfig {
                 "external agent configuration is only allowed for non-native agent sources",
             ));
         }
-        if let Some(external_agent) = &self.external_agent {
-            external_agent.validate()?;
-        }
         self.role.validate()?;
         self.session_defaults.validate()
     }
@@ -387,9 +386,6 @@ impl SessionConfig {
             return Err(invalid(
                 "external agent configuration is only allowed for non-native session sources",
             ));
-        }
-        if let Some(external_agent) = &self.external_agent {
-            external_agent.validate()?;
         }
         self.role.validate()?;
         validate_session_fields(&self.execution, &self.tools, self.workspace.as_ref())

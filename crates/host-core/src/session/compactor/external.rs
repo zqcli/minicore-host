@@ -150,7 +150,8 @@ impl SessionController {
             });
             let candidate = context
                 .filter(|context| {
-                    state.binding_epoch == epoch
+                    matches!(outcome, CompactionOutcome::ExternalCompacted { .. })
+                        && state.binding_epoch == epoch
                         && context.model == model
                         && state.external.session.as_ref().is_some_and(|reference| {
                             reference.session_id == context.external_session_id

@@ -31,6 +31,12 @@ impl Drop for SessionUpdateGuard {
     }
 }
 
+struct PreparedUpdate {
+    config: SessionConfig,
+    title: Option<String>,
+    invalidate_remote: bool,
+}
+
 enum SessionUpdatePlan {
     Committed(
         Box<(
@@ -351,10 +357,21 @@ impl SessionController {
             .map_err(|e| err(FaultKind::SessionConfigInvalid, e.to_string()))?;
         self.ensure_executor()?;
         let resources = self.resources_owned()?;
-        let cand_cfg = config.clone();
-        self.executor()
+        let resolver = resources.clone();
+        let update = self
+            .executor()
             .expect("checked runtime")
-            .spawn_blocking(move || resources.validate(&cand_cfg))
+            .spawn_blocking(move || {
+                let config = resolver.prepare_session_config(config)?;
+                let invalidate_remote = orig.config.source != config.source
+                    || resolver.classify_config_change(&orig.config, &config)
+                        == crate::extensions::ExternalConfigChangeEffect::InvalidateRemote;
+                Ok::<_, Fault>(PreparedUpdate {
+                    config,
+                    title,
+                    invalidate_remote,
+                })
+            })
             .await
             .map_err(|_| {
                 err(
@@ -362,6 +379,7 @@ impl SessionController {
                     "configuration validation task ended unexpectedly",
                 )
             })??;
+        let invalidate_remote = update.invalidate_remote;
         let operation_id = request.operation_id.clone();
         let plan = self.access.accept_execution(caller, || {
             let mut s = self.lock();
@@ -374,8 +392,7 @@ impl SessionController {
             }
             let rev = next_cfg_rev(s.info.config_revision)?;
             if s.info.mode == StorageMode::Memory {
-                let (labels, diag) =
-                    self.commit_update_locked(&mut s, &request, config, title, rev, None);
+                let (labels, diag) = self.commit_update_locked(&mut s, &request, update, rev, None);
                 return Ok(SessionUpdatePlan::Committed(Box::new((labels, diag, rev))));
             }
             let executor = s.runner.executor.clone().expect("checked runtime");
@@ -390,7 +407,7 @@ impl SessionController {
                         if let Some(p) = prev {
                             let _ = p.await;
                         }
-                        let res = owner.commit_persistent_update(request, config, title).await;
+                        let res = owner.commit_persistent_update(request, update).await;
                         let _ = tx.send(res);
                     }
                     .with_current_subscriber(),
@@ -401,6 +418,9 @@ impl SessionController {
         })?;
         match plan {
             SessionUpdatePlan::Committed(boxed) => {
+                if invalidate_remote {
+                    resources.close_external_session(&self.id);
+                }
                 let (labels, updated_diag, rev) = *boxed;
                 updated_diag.emit();
                 self.push_usage_labels(labels);
@@ -428,10 +448,9 @@ impl SessionController {
     async fn commit_persistent_update(
         self: &Arc<Self>,
         request: SessionUpdateRequest,
-        config: SessionConfig,
-        title: Option<String>,
+        update: PreparedUpdate,
     ) -> Result<SessionUpdateReceipt, Fault> {
-        let _io = self.metadata_lock.lock().await;
+        let io = self.metadata_lock.lock().await;
         let (candidate, rev) = {
             let s = self.lock();
             Self::open(&s)?;
@@ -442,17 +461,26 @@ impl SessionController {
                 ));
             }
             let rev = next_cfg_rev(s.info.config_revision)?;
-            let mut cand = self.persistent_candidate(&s, &config, title.clone(), rev);
+            let mut cand = self.persistent_candidate(&s, &update.config, update.title.clone(), rev);
             if let Some(rec) = &mut cand {
                 rec.data.prompt_inheritance.apply(&request.changes.config);
+                if update.invalidate_remote {
+                    rec.data.external_session = None;
+                    rec.data.external_context = None;
+                }
             }
             (cand, rev)
         };
         self.save_record(candidate.clone()).await?;
+        let invalidate_remote = update.invalidate_remote;
         let (labels, updated_diag) = {
             let mut s = self.lock();
-            self.commit_update_locked(&mut s, &request, config, title, rev, candidate)
+            self.commit_update_locked(&mut s, &request, update, rev, candidate)
         };
+        drop(io);
+        if invalidate_remote {
+            self.close_external_session_owned();
+        }
         updated_diag.emit();
         self.push_usage_labels(labels);
         self.wake();
@@ -472,16 +500,23 @@ impl SessionController {
         &self,
         s: &mut SessionState,
         request: &SessionUpdateRequest,
-        config: SessionConfig,
-        title: Option<String>,
+        update: PreparedUpdate,
         rev: ConfigRevision,
         candidate: Option<SessionRecord>,
     ) -> (Option<crate::usage::SessionUsageLabels>, Record) {
         s.compactor
             .prompt_inheritance
             .apply(&request.changes.config);
+        let PreparedUpdate {
+            config,
+            title,
+            invalidate_remote,
+        } = update;
         let title_changed = s.info.title != title;
-        if binding_changed(&s.info.config, &config) {
+        if invalidate_remote {
+            s.external.session = None;
+        }
+        if invalidate_remote || s.info.config.model != config.model {
             s.binding_epoch += 1;
             s.external.context = None;
         }
@@ -525,7 +560,7 @@ impl SessionController {
     ) -> Option<SessionRecord> {
         (state.info.mode == StorageMode::Persistent).then(|| {
             let mut rec = self.record(state);
-            if binding_changed(&state.info.config, config) {
+            if state.info.config.model != config.model {
                 rec.data.external_context = None;
             }
             rec.data.effective_config = config.clone();
@@ -534,10 +569,6 @@ impl SessionController {
             rec
         })
     }
-}
-
-fn binding_changed(current: &SessionConfig, next: &SessionConfig) -> bool {
-    current.model != next.model || current.external_agent != next.external_agent
 }
 
 fn next_cfg_rev(rev: u64) -> Result<u64, Fault> {

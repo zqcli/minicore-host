@@ -35,6 +35,7 @@ pub(in crate::session) struct ExternalAgentState {
 }
 
 pub(in crate::session) struct ActiveTurn {
+    pub(in crate::session) binding_epoch: u64,
     pub(in crate::session) started_at: Instant,
     pub(in crate::session) _activation: crate::turn_binding::ActivationLease,
     pub(in crate::session) tool_cleanup: tool_cleanup::ToolCleanupWork,
@@ -335,6 +336,7 @@ impl SessionController {
                 let start_history = s.transcript.runtime_items.len();
                 let (activation, cleanup) = binding.activate();
                 s.runner.active = Some(ActiveTurn {
+                    binding_epoch: s.binding_epoch,
                     started_at: Instant::now(),
                     _activation: activation,
                     tool_cleanup: tool_cleanup::ToolCleanupWork::new(cleanup),

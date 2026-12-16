@@ -2,6 +2,7 @@
 //! integration tests backed by a scripted mock `agy` executable (no network or
 //! real Antigravity CLI required).
 
+use minicore_host_core::acp::{AgyConfig, BuiltinToolsPolicy};
 use minicore_host_core::runtime_resources::{HostCredentials, HostResourceBuilder};
 use minicore_host_core::*;
 use minicore_host_protocol::*;
@@ -676,7 +677,7 @@ fn agy_host_config(workspace: &Path) -> HostConfig {
         providers: BTreeMap::from([(
             "agy".into(),
             ProviderSettings {
-                api: ProviderApi::Agy,
+                api: ProviderApi::External("agy".parse().unwrap()),
                 baseurl: String::new(),
                 api_key_env: String::new(),
                 request_timeout_ms: Some(30_000),
@@ -724,6 +725,13 @@ fn agy_host_config(workspace: &Path) -> HostConfig {
     }
 }
 
+fn set_env(config: &mut AgentConfig, key: &str, value: impl Into<String>) {
+    let mut options: AgyConfig =
+        serde_json::from_value(serde_json::to_value(&config.external_agent).unwrap()).unwrap();
+    options.env.insert(key.to_owned(), value.into());
+    config.external_agent = Some(Box::new(options.canonical().unwrap()));
+}
+
 fn agy_agent_config(
     workspace: &Path,
     mock_bin: &Path,
@@ -734,15 +742,19 @@ fn agy_agent_config(
     let mut env = BTreeMap::new();
     env.insert("MOCK_AGY_LOG".into(), log_path.display().to_string());
     AgentConfig {
-        source: AgentSource::Agy,
-        external_agent: Some(Box::new(ExternalAgentConfig {
-            command: Some(mock_bin.display().to_string()),
-            profile_dir: Some(profile_dir.display().to_string()),
-            include_default_customizations: false,
-            builtin_tools: BuiltinToolsPolicy::Deny,
-            env,
-            ..ExternalAgentConfig::default()
-        })),
+        source: AgentSource::External("agy".parse().unwrap()),
+        external_agent: Some(Box::new(
+            AgyConfig {
+                command: Some(mock_bin.display().to_string()),
+                profile_dir: Some(profile_dir.display().to_string()),
+                include_default_customizations: false,
+                builtin_tools: BuiltinToolsPolicy::Deny,
+                env,
+                ..AgyConfig::default()
+            }
+            .canonical()
+            .unwrap(),
+        )),
         role: Role {
             name: "agy-role".into(),
             instructions: "ROLE_ONLY_POLICY".into(),
@@ -1481,7 +1493,7 @@ async fn live_standard_agy_gemini_4_hydrogen_e2e() {
         providers: BTreeMap::from([(
             "agy".into(),
             ProviderSettings {
-                api: ProviderApi::Agy,
+                api: ProviderApi::External("agy".parse().unwrap()),
                 baseurl: String::new(),
                 api_key_env: String::new(),
                 request_timeout_ms: Some(120_000),
@@ -1548,7 +1560,7 @@ async fn live_standard_agy_gemini_4_hydrogen_e2e() {
             name: "companion-peer".into(),
             mode: StorageMode::Memory,
             config: AgentConfig {
-                source: AgentSource::Agy,
+                source: AgentSource::External("agy".parse().unwrap()),
                 session_defaults: SessionDefaults {
                     model: "agy/gemini-4-hydrogen".parse().unwrap(),
                     ..SessionDefaults::default()
@@ -1564,13 +1576,17 @@ async fn live_standard_agy_gemini_4_hydrogen_e2e() {
 
     // Standard AGY profile (`profile_dir: None` => uses $HOME/.gemini)
     let agy_cfg = AgentConfig {
-        source: AgentSource::Agy,
-        external_agent: Some(Box::new(ExternalAgentConfig {
-            profile_dir: None,
-            include_default_customizations: false,
-            builtin_tools: BuiltinToolsPolicy::Deny,
-            ..ExternalAgentConfig::default()
-        })),
+        source: AgentSource::External("agy".parse().unwrap()),
+        external_agent: Some(Box::new(
+            AgyConfig {
+                profile_dir: None,
+                include_default_customizations: false,
+                builtin_tools: BuiltinToolsPolicy::Deny,
+                ..AgyConfig::default()
+            }
+            .canonical()
+            .unwrap(),
+        )),
         role: Role {
             name: "agy".into(),
             instructions: String::new(),

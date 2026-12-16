@@ -108,6 +108,7 @@ impl AgentOwner {
         if !accepted? {
             return Ok(false);
         }
+        child.close_external_session_owned();
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);

@@ -1,7 +1,7 @@
 //! Prepare immutable Host resource candidates outside owner locks.
 //! One builder shares the collaboration ScopeManager and weak Workspace
 //! bindings across reloads; only explicitly configured credential sources are read.
-use super::external_agent::ExternalAgents;
+use crate::extensions::ExtensionRegistry;
 use crate::runtime_resources::{
     prompt::{SessionPrefixCache, TeamTailRegistry},
     resolver::{PreparedModel, ProductionResources, reasoning},
@@ -25,10 +25,9 @@ use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 /// reloads: agent-tool delegation scopes remain owned across public Turns.
 #[derive(Clone)]
 pub struct HostResourceBuilder {
-    hooks: Arc<crate::HookRegistry>,
     scopes: Arc<ScopeManager>,
     workspaces: Arc<WorkspaceBindings>,
-    external_agents: ExternalAgents,
+    extensions: ExtensionRegistry,
     team_tails: TeamTailRegistry,
     session_prefixes: SessionPrefixCache,
 }
@@ -59,23 +58,25 @@ enum PreparedProvider {
 
 impl HostResourceBuilder {
     pub fn with_hooks(mut self, hooks: Arc<crate::HookRegistry>) -> Self {
-        self.hooks = hooks;
+        self.extensions.set_hooks(hooks);
         self
     }
     pub fn builtins() -> Result<Self, Fault> {
-        Ok(Self {
-            hooks: Arc::default(),
+        Ok(Self::new(crate::acp::builtins()?))
+    }
+    pub fn new(extensions: ExtensionRegistry) -> Self {
+        Self {
             scopes: ScopeManager::new(),
             workspaces: Arc::default(),
-            external_agents: ExternalAgents::default(),
+            extensions,
             team_tails: TeamTailRegistry::default(),
             session_prefixes: SessionPrefixCache::default(),
-        })
+        }
     }
 
     /// Gracefully closes and terminates all live ACP sessions and the shared loopback MCP server.
-    pub async fn shutdown(&self) {
-        self.external_agents.shutdown().await;
+    pub async fn shutdown(&self) -> Result<(), Fault> {
+        self.extensions.shutdown().await
     }
     /// Explicitly read only the credential environment names in this candidate.
     /// Calling this method does not apply the result to any Host.
@@ -140,18 +141,19 @@ impl HostResourceBuilder {
         let scopes = Arc::clone(&self.scopes);
         let preparer = Arc::new(self.clone());
         let workspaces = Arc::clone(&self.workspaces);
-        let external_agents = self.external_agents.clone();
+        let extensions = self.extensions.clone();
         let team_tails = self.team_tails.clone();
         let session_prefixes = self.session_prefixes.clone();
         tokio::task::spawn_blocking(move || {
             let mut selected_specs = Vec::new();
             for selection in &config.tools {
-                let spec = ProductionResources::builtin_spec(&selection.name).ok_or_else(|| {
-                    invalid(format!(
-                        "tool {} is not statically registered",
-                        selection.name
-                    ))
-                })?;
+                let spec = ProductionResources::tool_spec(&extensions, &selection.name)
+                    .ok_or_else(|| {
+                        invalid(format!(
+                            "tool {} is not statically registered",
+                            selection.name
+                        ))
+                    })?;
                 selected_specs.push(spec);
             }
             let mut networks: BTreeMap<String, Result<OutboundTransport, Fault>> = BTreeMap::new();
@@ -162,6 +164,9 @@ impl HostResourceBuilder {
             let mut prepared_providers = BTreeMap::new();
             for (name, provider) in &config.providers {
                 if let Some(source) = provider.api.required_agent_source() {
+                    extensions
+                        .require(&source)
+                        .map_err(|e| invalid(format!("provider {name}: {}", e.message())))?;
                     prepared_providers.insert(name.as_str(), PreparedProvider::External(source));
                     continue;
                 }
@@ -186,7 +191,7 @@ impl HostResourceBuilder {
                 prepared_providers.insert(
                     name.as_str(),
                     PreparedProvider::Http {
-                        api: provider.api,
+                        api: provider.api.clone(),
                         endpoint,
                         key,
                         headers,
@@ -240,7 +245,7 @@ impl HostResourceBuilder {
                 let (model, network_name) = match provider {
                     PreparedProvider::External(source) => (
                         PreparedModel::External {
-                            source: *source,
+                            source: source.clone(),
                             descriptor,
                             provider: settings.provider.clone(),
                             provider_model: settings.provider_model.clone(),
@@ -345,14 +350,14 @@ impl HostResourceBuilder {
                 enabled: config.tools.iter().map(|tool| tool.name.clone()).collect(),
                 prompts: config.prompts.clone(),
                 model_retries: config.model_retries,
-                external_agents,
+                extensions,
                 team_tails,
                 session_prefixes,
             });
             PreparedHostConfiguration::new(config, resources, selected_specs, access_key).map(
                 |candidate| {
                     candidate
-                        .with_hooks(preparer.hooks.clone())
+                        .with_hooks(preparer.extensions.hooks.clone())
                         .with_preparer(preparer)
                 },
             )

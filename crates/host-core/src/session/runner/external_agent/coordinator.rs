@@ -7,14 +7,22 @@ use minicore_host_runtime::{
 };
 use std::{
     collections::BTreeMap,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
 #[derive(Default)]
 pub(super) struct ExternalTurnCoordinator {
     calls: AtomicU64,
+    in_flight_tools: AtomicUsize,
     permissions: AtomicU64,
     history: tokio::sync::Mutex<HistoryQueue>,
+}
+
+struct InFlightTool<'a>(&'a AtomicUsize);
+impl Drop for InFlightTool<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
 }
 
 #[derive(Default)]
@@ -77,6 +85,10 @@ impl SessionExternalAgentSink {
         arguments: serde_json::Value,
         cancel: CancellationToken,
     ) -> Result<ToolResultHistory, Fault> {
+        self.coordinator
+            .in_flight_tools
+            .fetch_add(1, Ordering::AcqRel);
+        let _tool = InFlightTool(&self.coordinator.in_flight_tools);
         let invalid = || {
             err(
                 FaultKind::TurnModelRequestFailed,
@@ -92,7 +104,13 @@ impl SessionExternalAgentSink {
         let id: ToolCallId = format!("hc_{seq}").parse().expect("local execution ID");
         let call = ToolCall::new(id.clone(), name, arguments, 0).map_err(|_| invalid())?;
         let options = &self.resources.options;
-        let (loop_id, request_index, started) = {
+        let (loop_id, request_index, started) = loop {
+            tokio::select! {
+                _ = cancel.cancelled() => return Err(invalid()),
+                ready = self.session.wait_while_paused(&self.turn_id, options.deadline, &self.cancellation) => {
+                    if !ready { return Err(invalid()); }
+                }
+            }
             let mut state = self.session.lock();
             if cancel.is_cancelled()
                 || self
@@ -100,6 +118,9 @@ impl SessionExternalAgentSink {
                     .stop_turn_locked(&mut state, &self.turn_id, options.deadline)
             {
                 return Err(invalid());
+            }
+            if state.lifecycle.is_step_paused() {
+                continue;
             }
             let active = state.runner.active.as_ref().expect("owned Turn");
             let loop_id = active.loop_id;
@@ -126,11 +147,11 @@ impl SessionExternalAgentSink {
                 .tools
                 .insert(id, rec);
             self.session.publish(&mut state);
-            (
+            break (
                 loop_id,
                 u32::try_from(index).expect("Turn request index"),
                 started,
-            )
+            );
         };
         if let Some((source, loop_id, model)) = started {
             SessionController::emit_model_started(
@@ -185,7 +206,6 @@ impl SessionExternalAgentSink {
     }
 
     pub(super) async fn complete(&self) -> Result<Option<String>, Fault> {
-        self.commit(Vec::new()).await?;
         let deadline = self.resources.options.deadline;
         let interrupted = || {
             err(
@@ -201,6 +221,10 @@ impl SessionExternalAgentSink {
             {
                 return Err(interrupted());
             }
+            let queue = self.coordinator.history.lock().await;
+            if let Some(fault) = &queue.failure {
+                return Err(fault.clone());
+            }
             let mut state = self.session.lock();
             if self
                 .session
@@ -212,7 +236,9 @@ impl SessionExternalAgentSink {
                 continue;
             }
             let active = state.runner.active.as_ref().expect("owned Turn");
-            if active.pending_interaction.is_some()
+            if self.coordinator.in_flight_tools.load(Ordering::Acquire) != 0
+                || !queue.pending.is_empty()
+                || active.pending_interaction.is_some()
                 || state
                     .live_output
                     .turns
@@ -227,6 +253,7 @@ impl SessionExternalAgentSink {
                 let records = self.session.accept_bound_inputs(&mut state, batch);
                 self.session.publish(&mut state);
                 drop(state);
+                drop(queue);
                 diagnostic::emit(records);
                 return Ok(Some(text));
             }

@@ -23,11 +23,18 @@ use minicore_host_runtime::{
 use std::{collections::BTreeSet, sync::atomic::AtomicUsize, time::Duration};
 use tokio::sync::Semaphore;
 
+fn agy() -> AgentSource {
+    AgentSource::External("agy".parse().unwrap())
+}
+
 struct ScriptedModel {
     descriptor: ModelDescriptor,
     ordinary: AtomicUsize,
     utility: AtomicUsize,
     external_turns: AtomicUsize,
+    driver_missing: AtomicBool,
+    closed: AtomicUsize,
+    cancel_compaction: AtomicBool,
     compact_entered: Semaphore,
     compact_release: Semaphore,
 }
@@ -88,7 +95,7 @@ impl ExternalAgentRunner for ScriptedModel {
         Box::pin(async move {
             let sink = request.sink;
             sink.record_external_session(ExternalSessionRef {
-                external_agent: AgentSource::Agy,
+                external_agent: agy(),
                 session_id: "fixture-external-session".into(),
             })
             .await?;
@@ -120,6 +127,32 @@ impl ExternalAgentRunner for ScriptedModel {
 
 struct Resources(Arc<ScriptedModel>);
 impl ResourceResolver for Resources {
+    fn ensure_driver(&self, source: &AgentSource) -> Result<(), Fault> {
+        if source.is_native() || (*source == agy() && !self.0.driver_missing.load(Ordering::SeqCst))
+        {
+            Ok(())
+        } else {
+            Err(err(
+                FaultKind::SessionResourceMissing,
+                "missing fixture driver",
+            ))
+        }
+    }
+    fn close_external_session(&self, _: &SessionId) {
+        self.0.closed.fetch_add(1, Ordering::SeqCst);
+    }
+    fn classify_config_change(
+        &self,
+        _: &SessionConfig,
+        new: &SessionConfig,
+    ) -> crate::extensions::ExternalConfigChangeEffect {
+        use crate::extensions::ExternalConfigChangeEffect::*;
+        if new.instructions == "reset remote" {
+            InvalidateRemote
+        } else {
+            PreserveRemote
+        }
+    }
     fn validate(&self, _: &SessionConfig) -> Result<(), Fault> {
         Ok(())
     }
@@ -161,12 +194,16 @@ impl ResourceResolver for Resources {
             // This boundary double reports an already committed checkpoint,
             // including when the caller requested cancellation meanwhile.
             Ok(ExternalAgentCompactionResult {
-                outcome: CompactionOutcome::ExternalCompacted {
-                    compaction: ExternalCompaction {
-                        compaction_id: "confirmed-fixture-checkpoint".into(),
-                        summary: Some("Confirmed external summary".into()),
-                        context_tokens: None,
-                    },
+                outcome: if self.0.cancel_compaction.load(Ordering::SeqCst) {
+                    CompactionOutcome::Cancelled
+                } else {
+                    CompactionOutcome::ExternalCompacted {
+                        compaction: ExternalCompaction {
+                            compaction_id: "confirmed-fixture-checkpoint".into(),
+                            summary: Some("Confirmed external summary".into()),
+                            context_tokens: None,
+                        },
+                    }
                 },
                 context: Some(ExternalContextSnapshot {
                     model: request.config.model,
@@ -313,6 +350,9 @@ fn fixture_for(source: AgentSource) -> Fixture {
         ordinary: AtomicUsize::new(0),
         utility: AtomicUsize::new(0),
         external_turns: AtomicUsize::new(0),
+        driver_missing: AtomicBool::new(false),
+        closed: AtomicUsize::new(0),
+        cancel_compaction: AtomicBool::new(false),
         compact_entered: Semaphore::new(0),
         compact_release: Semaphore::new(0),
     });
@@ -590,7 +630,7 @@ fn compacted_native_suffix_is_not_current_occupancy_until_a_new_request() {
         HistoryItem::Summary(summary.clone()),
         reported_response(LoopId::new().unwrap(), 400),
     ];
-    let history = context_history(2, &raw, AgentSource::Native, "test/model", None);
+    let history = context_history(2, &raw, &AgentSource::Native, "test/model", None);
     let occupancy = context_occupancy(&state, None, "test/model", Some(&history));
     assert_eq!(occupancy.source, ContextOccupancySource::LastRequest);
     assert_eq!(occupancy.used_tokens, Some(400));
@@ -602,7 +642,7 @@ fn compacted_native_suffix_is_not_current_occupancy_until_a_new_request() {
     let history = context_history(
         3,
         &raw,
-        AgentSource::Native,
+        &AgentSource::Native,
         "test/model",
         Some(&projection),
     );
@@ -617,7 +657,7 @@ fn compacted_native_suffix_is_not_current_occupancy_until_a_new_request() {
     let history = context_history(
         4,
         &raw,
-        AgentSource::Native,
+        &AgentSource::Native,
         "test/model",
         Some(&projection),
     );
@@ -634,7 +674,7 @@ fn compacted_native_suffix_is_not_current_occupancy_until_a_new_request() {
 }
 
 async fn external_fixture_with_occupancy() -> Fixture {
-    let fixture = fixture_for(AgentSource::Agy);
+    let fixture = fixture_for(agy());
     for _ in 0..2 {
         send(&fixture);
         fixture.session.wait_quiescent_owned().await;
@@ -655,6 +695,196 @@ fn request_external_compaction(fixture: &Fixture) {
             },
         )
         .unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_external_compaction_cannot_restore_reported_occupancy() {
+    let fixture = external_fixture_with_occupancy().await;
+    fixture
+        .model
+        .cancel_compaction
+        .store(true, Ordering::SeqCst);
+    fixture.model.compact_release.add_permits(1);
+    request_external_compaction(&fixture);
+    fixture.session.wait_quiescent_owned().await;
+    assert!(matches!(
+        read(&fixture).await.data.compaction.unwrap().state,
+        CompactionState::Finished {
+            result: CompactionOutcome::Cancelled
+        }
+    ));
+    assert!(fixture.session.lock().external.context.is_none());
+    assert!(
+        fixture
+            .store
+            .load()
+            .unwrap()
+            .data
+            .external_context
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn missing_driver_keeps_cold_history_readable_but_rejects_execution() {
+    let fixture = external_fixture_with_occupancy().await;
+    let target = fixture.session.session_ref();
+    fixture.session.begin_host_shutdown_owned(true);
+    fixture
+        .session
+        .release_host_resources_owned()
+        .await
+        .unwrap();
+    let Fixture {
+        _directory: directory,
+        model,
+        session,
+        backend,
+        store,
+        ..
+    } = fixture;
+    drop((session, backend, store));
+    model.driver_missing.store(true, Ordering::SeqCst);
+    let host = crate::Host::open_persistent(
+        directory.path(),
+        crate::HostSettings {
+            name: "missing driver".into(),
+        },
+        Arc::new(Resources(model)),
+    )
+    .await
+    .unwrap();
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+    let session = host.session(&caller, &target).unwrap();
+    let page = session
+        .history_read(
+            &caller,
+            &HistoryReadRequest {
+                cursor: None,
+                limit: 32,
+                direction: HistoryDirection::Forward,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!page.data.items.is_empty());
+    let send = session
+        .send(
+            &caller,
+            MessageInput {
+                message_id: MessageId::new().unwrap(),
+                mode: MessageMode::FollowUp,
+                text: "reject before enqueue".into(),
+                in_reply_to: None,
+            },
+        )
+        .unwrap_err();
+    let compact = session
+        .compact(
+            &caller,
+            CompactRequest {
+                target: target.clone(),
+                operation_id: OperationId::new().unwrap(),
+            },
+        )
+        .unwrap_err();
+    let fork = host
+        .session_fork(
+            &caller,
+            &target,
+            SessionForkRequest {
+                operation_id: OperationId::new().unwrap(),
+                turn_id: None,
+                placement: SessionForkPlacement::Child,
+            },
+        )
+        .await
+        .unwrap_err();
+    let create = host
+        .create_session_async(
+            &caller,
+            SessionCreate {
+                operation_id: OperationId::new().unwrap(),
+                target: AgentRef {
+                    host_id: host.info(&caller).unwrap().host_id,
+                    agent_id: target.agent_id,
+                },
+                mode: None,
+                overrides: None,
+                initial_message: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    for fault in [send, compact, fork, create] {
+        assert_eq!(fault.kind(), Some(FaultKind::SessionResourceMissing));
+    }
+    assert!(!session.lock().inbox.has_any_input());
+}
+
+#[tokio::test]
+async fn driver_classifies_remote_binding_changes_before_durable_commit() {
+    let fixture = external_fixture_with_occupancy().await;
+    let session = &fixture.session;
+    let original = fixture.store.load().unwrap().data;
+    let epoch = session.lock().binding_epoch;
+    for (instructions, invalidate) in [("preserve remote", false), ("reset remote", true)] {
+        let revision = session.lock().info.config_revision;
+        session
+            .update_control(
+                &fixture.connection.caller(),
+                SessionUpdateRequest {
+                    operation_id: OperationId::new().unwrap(),
+                    target: session.session_ref(),
+                    expected_config_revision: revision,
+                    changes: SessionUpdateChanges {
+                        config: SessionConfigPatch {
+                            instructions: Some(instructions.into()),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let saved = fixture.store.load().unwrap().data;
+        assert_eq!(
+            saved.external_session,
+            (!invalidate).then(|| original.external_session.clone().unwrap())
+        );
+        assert_eq!(
+            saved.external_context,
+            (!invalidate).then(|| original.external_context.clone().unwrap())
+        );
+        let state = session.lock();
+        assert_eq!(state.external.session, saved.external_session);
+        assert_eq!(state.external.context, saved.external_context);
+        assert_eq!(state.binding_epoch, epoch + u64::from(invalidate));
+        assert_eq!(
+            fixture.model.closed.load(Ordering::SeqCst),
+            usize::from(invalidate)
+        );
+    }
+}
+
+#[tokio::test]
+async fn wrong_remote_source_fails_turn_before_driver_dispatch() {
+    let fixture = fixture_for(agy());
+    fixture.session.lock().external.session = Some(ExternalSessionRef {
+        external_agent: AgentSource::External("other".parse().unwrap()),
+        session_id: "wrong-source".into(),
+    });
+    send(&fixture);
+    fixture.session.wait_quiescent_owned().await;
+    let turns = fixture.session.turns(&fixture.connection.caller()).unwrap();
+    assert_eq!(turns[0].outcome, Some(TurnOutcome::Failed));
+    assert_eq!(
+        turns[0].fault.as_ref().unwrap().kind(),
+        Some(FaultKind::SessionConfigInvalid)
+    );
+    assert_eq!(fixture.model.external_turns.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -727,7 +957,7 @@ async fn external_compaction_metadata_failure_prevents_dispatch() {
 #[tokio::test]
 async fn external_compaction_preserves_facts_after_model_update_or_late_cancel() {
     for update_model in [true, false] {
-        let fixture = fixture_for(AgentSource::Agy);
+        let fixture = fixture_for(agy());
         let caller = fixture.connection.caller();
         let session = &fixture.session;
         send(&fixture);
@@ -826,9 +1056,9 @@ async fn external_compaction_preserves_facts_after_model_update_or_late_cancel()
 
 #[tokio::test]
 async fn external_session_reference_save_failure_preserves_id_for_explicit_retry() {
-    let fixture = fixture_for(AgentSource::Agy);
+    let fixture = fixture_for(agy());
     let reference = ExternalSessionRef {
-        external_agent: AgentSource::Agy,
+        external_agent: agy(),
         session_id: "created-upstream-before-first-prompt".into(),
     };
     fixture.session.lock().external.session = Some(reference.clone());
@@ -873,7 +1103,7 @@ async fn external_session_reference_save_failure_preserves_id_for_explicit_retry
 
 #[tokio::test]
 async fn external_occupancy_uses_only_reports_and_survives_reopen_until_model_change() {
-    let fixture = fixture_for(AgentSource::Agy);
+    let fixture = fixture_for(agy());
     let caller = fixture.connection.caller();
     for (index, expected) in [None, Some(278_862), None, Some(0)].into_iter().enumerate() {
         send(&fixture);
@@ -903,7 +1133,7 @@ async fn external_occupancy_uses_only_reports_and_survives_reopen_until_model_ch
                     .is_some_and(|history| history.raw_items == 2 * (index as u64 + 1))
         })
         .await;
-        assert_eq!(settled.data.source, AgentSource::Agy);
+        assert_eq!(settled.data.source, agy());
         let latest = settled.data.history.unwrap().latest_response.unwrap();
         assert_eq!(latest.prompt_tokens, Some(1_820_000));
         assert_eq!(latest.scope, UsageScope::TurnAggregate);

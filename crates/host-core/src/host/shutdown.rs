@@ -226,16 +226,17 @@ impl Host {
             .expect("Host resources mutex poisoned")
             .clone();
         if let Some(r) = resources
-            && AssertUnwindSafe(async { r.shutdown().await })
+            && let Err(fault) = AssertUnwindSafe(async { r.shutdown().await })
                 .catch_unwind()
                 .await
-                .is_err()
+                .unwrap_or_else(|_| {
+                    Err(Fault::new(
+                        FaultKind::HostInternalUnexpected,
+                        "Host resource shutdown panicked",
+                    ))
+                })
         {
-            let fault = Fault::new(
-                FaultKind::HostInternalUnexpected,
-                "Host resource shutdown panicked",
-            )
-            .ensure_diagnostic_id();
+            let fault = fault.ensure_diagnostic_id();
             self.lock_state().shutdown_fault = Some(fault.clone());
             self.shutdown_failure_record("resources", mode, op, &fault)
                 .emit();

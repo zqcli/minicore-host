@@ -1,8 +1,9 @@
 //! ACP tool-call unwrapping and `session/request_permission` handling.
 
 use super::{mcp::MINICORE_MCP_SERVER_NAME, protocol::PermissionHandler};
+use crate::acp::BuiltinToolsPolicy;
 use crate::{ApprovalRisk, ExternalAgentTurnSink};
-use minicore_host_protocol::{ApprovalMode, BuiltinToolsPolicy};
+use minicore_host_protocol::ApprovalMode;
 use serde_json::{Value, json};
 use std::{collections::HashSet, sync::Arc};
 use tokio_util::sync::CancellationToken;

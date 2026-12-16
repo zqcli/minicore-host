@@ -43,7 +43,7 @@ async fn production_compaction_resolver_normalizes_tools_and_rejects_invalid_sel
         enabled: sorted.iter().map(|name| (*name).into()).collect(),
         prompts: HostPrompts::default(),
         model_retries: 1,
-        external_agents: ExternalAgents::default(),
+        extensions: crate::acp::builtins().unwrap(),
         team_tails: TeamTailRegistry::default(),
         session_prefixes: SessionPrefixCache::default(),
     });
@@ -110,12 +110,12 @@ async fn production_compaction_resolver_normalizes_tools_and_rejects_invalid_sel
     let mut resources = Arc::into_inner(resources).unwrap();
     let model = resources.models.get_mut(&config.model).unwrap();
     *model = PreparedModel::External {
-        source: AgentSource::Agy,
+        source: AgentSource::External("agy".parse().unwrap()),
         descriptor: model.descriptor().clone(),
         provider: "agy".into(),
         provider_model: "fixture".into(),
     };
-    config.source = AgentSource::Agy;
+    config.source = AgentSource::External("agy".parse().unwrap());
     config.tools[0].name = "apply_patch".into();
     resources.validate(&config).unwrap();
 
@@ -207,7 +207,7 @@ async fn production_resolver_supports_multi_provider_concurrent_networks_and_run
         enabled: Default::default(),
         prompts: HostPrompts::default(),
         model_retries: 1,
-        external_agents: ExternalAgents::default(),
+        extensions: crate::acp::builtins().unwrap(),
         team_tails: TeamTailRegistry::default(),
         session_prefixes: SessionPrefixCache::default(),
     });

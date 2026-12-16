@@ -134,7 +134,7 @@ pub fn provider_endpoint(base: &str, api: ProviderApi) -> Option<String> {
     match api {
         ProviderApi::ChatCompletions => segments.extend(["chat", "completions"]),
         ProviderApi::Responses => segments.push("responses"),
-        ProviderApi::Agy => return None,
+        ProviderApi::External(_) => return None,
     };
     drop(segments);
     Some(url.into())
@@ -248,7 +248,7 @@ pub struct ProviderSettings {
 impl ProviderSettings {
     /// Computes the full request endpoint URL for this provider.
     pub fn endpoint(&self) -> Option<String> {
-        provider_endpoint(&self.baseurl, self.api)
+        provider_endpoint(&self.baseurl, self.api.clone())
     }
 
     pub(crate) fn validate(

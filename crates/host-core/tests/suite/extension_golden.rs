@@ -1,7 +1,10 @@
 //! Wire and storage baselines captured on 0.17.10 (6c6d867).
 use crate::support::persistent;
 use minicore_host_core::{
-    AgentInfo, Host, HostConfig, PreparedHostConfiguration,
+    AgentInfo, Host, HostConfig,
+    acp::AgyDriver,
+    extensions::ExternalAgentDriver,
+    runtime_resources::HostResourceBuilder,
     storage::{AgentConfiguration, DataRoot, HistoryEntry, configuration_fingerprint},
 };
 use minicore_host_protocol::*;
@@ -14,10 +17,17 @@ const SHUFFLED: &str = r#"{
     "args":["--verbose","--debug"], "command":"agy", "app_data_dir":"app", "profile_dir":"profile"
 }"#;
 
+fn normalized(json: &str) -> ExternalAgentConfig {
+    let raw = serde_json::from_str(json).unwrap();
+    AgyDriver::default()
+        .normalize_config(Some(&raw))
+        .unwrap()
+        .unwrap()
+}
 fn agy(options: Option<&str>) -> AgentConfig {
     AgentConfig {
-        source: AgentSource::Agy,
-        external_agent: options.map(|json| serde_json::from_str(json).unwrap()),
+        source: AgentSource::External("agy".parse().unwrap()),
+        external_agent: options.map(normalized).map(Box::new),
         ..persistent::config()
     }
 }
@@ -30,15 +40,12 @@ fn external_agent_bytes() {
         r#""include_default_customizations":true,"builtin_tools":"allow","agent":"writer"}"#,
     );
     for input in [SHUFFLED, canonical] {
-        let options: ExternalAgentConfig = serde_json::from_str(input).unwrap();
+        let options: ExternalAgentConfig = normalized(input);
         assert_eq!(serde_json::to_string(&options).unwrap(), canonical);
     }
     let explicit = r#"{"profile_dir":null,"app_data_dir":null,"command":null,"args":[],"env":{},"auth_method":null,"include_default_customizations":false,"builtin_tools":"deny","agent":null}"#;
     let defaults = ExternalAgentConfig::default();
-    assert_eq!(
-        serde_json::from_str::<ExternalAgentConfig>(explicit).unwrap(),
-        defaults
-    );
+    assert_eq!(normalized(explicit), defaults);
     assert_eq!(serde_json::to_string(&defaults).unwrap(), "{}");
     let absent = serde_json::to_value(agy(None)).unwrap();
     assert!(absent.get("external_agent").is_none());
@@ -113,13 +120,13 @@ fn external_agent_patch_semantics() {
 fn source_and_provider_wire_names() {
     for (source, wire) in [
         (AgentSource::Native, r#""native""#),
-        (AgentSource::Agy, r#""agy""#),
+        (AgentSource::External("agy".parse().unwrap()), r#""agy""#),
     ] {
         assert_eq!(serde_json::to_string(&source).unwrap(), wire);
         assert_eq!(serde_json::from_str::<AgentSource>(wire).unwrap(), source);
     }
     for (api, wire) in [
-        (ProviderApi::Agy, r#""agy""#),
+        (ProviderApi::External("agy".parse().unwrap()), r#""agy""#),
         (ProviderApi::ChatCompletions, r#""chat_completions""#),
         (ProviderApi::Responses, r#""responses""#),
     ] {
@@ -130,7 +137,7 @@ fn source_and_provider_wire_names() {
 
 async fn boot(data: &Path, config: &Path) -> AgentInfo {
     let host = Host::open_directory_configured(data, config, |cfg| async move {
-        PreparedHostConfiguration::new(cfg, persistent::resources().0, vec![], None)
+        HostResourceBuilder::builtins()?.prepare(cfg).await
     })
     .await
     .unwrap();
@@ -224,7 +231,7 @@ async fn directory_restart_preserves_file_revision_and_reads_v3_external_history
     assert_eq!(
         session.load().unwrap().data.external_session,
         Some(ExternalSessionRef {
-            external_agent: AgentSource::Agy,
+            external_agent: AgentSource::External("agy".parse().unwrap()),
             session_id: "remote-1".into()
         })
     );

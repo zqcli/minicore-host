@@ -7,53 +7,66 @@ use std::net::SocketAddr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{AgentSource, ConfigRevision, ModelRef, ReasoningPreference, WebSearchMode};
+use crate::{
+    AgentSource, ConfigRevision, ExternalAgentId, ModelRef, ReasoningPreference, WebSearchMode,
+};
 
 /// Built-in reserved outbound network name representing a direct connection
 /// using the OS system root certificate store merged with `webpki-roots`.
 pub const DIRECT_NETWORK: &str = "direct";
 
 /// Explicit provider wire protocol. Endpoint paths do not select or negotiate it.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum ProviderApi {
     ChatCompletions,
     Responses,
-    /// Local Antigravity CLI ACP external agent (`agy acp`).
-    Agy,
+    External(ExternalAgentId),
 }
-
-impl ProviderApi {
-    /// External agent `AgentSource` required by this provider protocol, or
-    /// `None` for standard native HTTP LLM APIs.
-    pub const fn required_agent_source(self) -> Option<AgentSource> {
-        match self {
-            Self::ChatCompletions | Self::Responses => None,
-            Self::Agy => Some(AgentSource::Agy),
+impl Serialize for ProviderApi {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(match self {
+            Self::ChatCompletions => "chat_completions",
+            Self::Responses => "responses",
+            Self::External(id) => id.as_str(),
+        })
+    }
+}
+impl<'de> Deserialize<'de> for ProviderApi {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match String::deserialize(d)?.as_str() {
+            "chat_completions" => Ok(Self::ChatCompletions),
+            "responses" => Ok(Self::Responses),
+            id => id
+                .parse()
+                .map(Self::External)
+                .map_err(serde::de::Error::custom),
         }
     }
-
-    /// Whether an agent with `source` may select and execute models backed by
-    /// this provider protocol.
-    pub const fn compatible_with_source(self, source: AgentSource) -> bool {
-        matches!(
-            (self.required_agent_source(), source),
-            (None, AgentSource::Native) | (Some(AgentSource::Agy), AgentSource::Agy)
-        )
+}
+impl ProviderApi {
+    pub fn required_agent_source(&self) -> Option<AgentSource> {
+        match self {
+            Self::External(id) => Some(AgentSource::External(id.clone())),
+            _ => None,
+        }
     }
-
-    /// Whether this wire protocol represents a local external agent rather than an HTTP LLM API.
-    pub const fn is_external_agent(self) -> bool {
-        self.required_agent_source().is_some()
+    pub fn compatible_with_source(&self, source: &AgentSource) -> bool {
+        match (self, source) {
+            (Self::External(id), AgentSource::External(other)) => id == other,
+            (Self::ChatCompletions | Self::Responses, AgentSource::Native) => true,
+            _ => false,
+        }
     }
-
+    pub const fn is_external_agent(&self) -> bool {
+        matches!(self, Self::External(_))
+    }
     /// Whether this wire protocol supports provider-hosted web search.
-    pub const fn supports_web_search(self) -> bool {
+    pub const fn supports_web_search(&self) -> bool {
         matches!(self, Self::Responses)
     }
 
     /// Whether this wire protocol supports selectable stream transport (`wss` / `sse`).
-    pub const fn supports_stream_transport(self) -> bool {
+    pub const fn supports_stream_transport(&self) -> bool {
         matches!(self, Self::Responses)
     }
 }

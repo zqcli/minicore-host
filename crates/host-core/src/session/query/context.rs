@@ -85,7 +85,7 @@ impl SessionController {
     }
 
     fn context_snapshot(&self, state: &SessionState) -> SessionContextSnapshot {
-        let source = state.info.config.source;
+        let source = state.info.config.source.clone();
         let active_turn = state.runner.active.as_ref().map(|a| ContextTurnBinding {
             turn_id: a.info.id.clone(),
             load_id: a.info.load_id.clone(),
@@ -103,7 +103,7 @@ impl SessionController {
             context_history(
                 state.transcript.position,
                 &state.transcript.runtime_items,
-                source,
+                &source,
                 active_model,
                 state.transcript.projection.as_ref(),
             )
@@ -189,7 +189,7 @@ fn context_occupancy(
 fn context_history(
     position: u64,
     raw: &[HistoryItem],
-    source: AgentSource,
+    source: &AgentSource,
     active_model: &str,
     projection: Option<&ProjectionAtSource>,
 ) -> ContextHistory {

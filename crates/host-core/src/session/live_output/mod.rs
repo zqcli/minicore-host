@@ -307,7 +307,7 @@ impl SessionController {
                 source: self.identity(),
                 reason,
                 mode: s.info.mode,
-                agent_source: s.info.config.source,
+                agent_source: s.info.config.source.clone(),
                 recorded_at: Timestamp::now(),
             });
         }

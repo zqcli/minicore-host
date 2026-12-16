@@ -87,7 +87,7 @@ impl HistoryItemData {
 }
 
 impl HistoryRecordData {
-    pub(in crate::session) fn from_record(record: &HistoryRecord, source: AgentSource) -> Self {
+    pub(in crate::session) fn from_record(record: &HistoryRecord, source: &AgentSource) -> Self {
         let response_index = match &record.entry {
             HistoryEntry::Runtime {
                 response_index,
@@ -116,7 +116,7 @@ impl HistoryRecordData {
 pub(super) fn route_record(
     record: &HistoryRecord,
     tree: &crate::storage::HistoryTree,
-    source: AgentSource,
+    source: &AgentSource,
 ) -> HistoryRecordData {
     let mut row = HistoryRecordData::from_record(record, source);
     row.position = tree.position(record.position as usize) as u64;
@@ -160,11 +160,11 @@ impl SessionController {
         if let Some(result) = self.retained_result_snapshot(caller, id)? {
             return Ok(result);
         }
-        let source = self.lock().info.config.source;
+        let source = self.lock().info.config.source.clone();
         let saved = saved?;
         let rows = saved
             .iter()
-            .map(|r| HistoryRecordData::from_record(r, source));
+            .map(|r| HistoryRecordData::from_record(r, &source));
         let (history, partials, terminal) = project_records(id, rows);
         let data = TurnResultData {
             info: None,

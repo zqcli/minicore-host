@@ -84,11 +84,13 @@ impl SessionController {
                 controller_revision: state.controller_revision,
             },
         };
-        drop(state);
+        Ok((receipt, handle, records))
+    }
+
+    pub(crate) fn close_external_session_owned(&self) {
         if let Ok(resolver) = self.resources_owned() {
             resolver.close_external_session(&self.id);
         }
-        Ok((receipt, handle, records))
     }
 
     pub(crate) async fn join_close_owned(&self) -> Result<(), Fault> {

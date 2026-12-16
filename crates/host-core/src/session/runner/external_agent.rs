@@ -171,7 +171,23 @@ impl ExternalAgentTurnSink for SessionExternalAgentSink {
         &'a self,
         items: Vec<HistoryItem>,
     ) -> Pin<Box<dyn Future<Output = Result<(), Fault>> + Send + 'a>> {
-        Box::pin(self.commit(items))
+        Box::pin(async move {
+            if items.iter().any(|item| match item {
+                HistoryItem::Assistant(a) => a.content.iter().any(|part| {
+                    matches!(part,
+                    minicore_host_runtime::model::AssistantPart::ToolCall(call)
+                    if call.tool_call_id().as_str().starts_with("hc_"))
+                }),
+                HistoryItem::ToolResult(r) => r.call_id.as_str().starts_with("hc_"),
+                _ => false,
+            }) {
+                return Err(err(
+                    FaultKind::TurnModelRequestFailed,
+                    "external history used a reserved Host tool ID",
+                ));
+            }
+            self.commit(items).await
+        })
     }
 
     fn request_approval<'a>(
@@ -205,6 +221,7 @@ impl ExternalAgentTurnSink for SessionExternalAgentSink {
         Box::pin(async move {
             {
                 let mut state = self.session.lock();
+                let epoch = state.binding_epoch;
                 let changed = state.external.session.as_ref() != Some(&reference);
                 let active = state
                     .runner
@@ -217,7 +234,18 @@ impl ExternalAgentTurnSink for SessionExternalAgentSink {
                             "external session has no owning Turn",
                         )
                     })?;
+                if active.binding_epoch != epoch {
+                    return Err(err(
+                        FaultKind::SessionConfigConflict,
+                        "external binding changed during Turn",
+                    ));
+                }
+                if reference.external_agent != active.info.config.source {
+                    return Err(source_mismatch());
+                }
                 if changed {
+                    // A new reference advances the epoch for its own Turn too.
+                    active.binding_epoch += 1;
                     active.info.context_used_tokens = None;
                     active.info.context_window_tokens = None;
                     state.binding_epoch += 1;
@@ -251,7 +279,9 @@ impl ExternalAgentTurnSink for SessionExternalAgentSink {
         else {
             return;
         };
-        let same_model = active.info.config.model == state.info.config.model;
+        if active.binding_epoch != state.binding_epoch {
+            return;
+        }
         let window = window_tokens
             .filter(|&w| w > 0)
             .or(active.info.context_window_tokens);
@@ -260,7 +290,7 @@ impl ExternalAgentTurnSink for SessionExternalAgentSink {
         active.info.context_used_tokens = Some(used_tokens);
         active.info.context_window_tokens = window;
         let mut snapshot_changed = false;
-        if same_model && let Some(reference) = &state.external.session {
+        if let Some(reference) = &state.external.session {
             let snap = ExternalContextSnapshot {
                 model: active.context_binding.model.model.clone(),
                 external_session_id: reference.session_id.clone(),
@@ -280,11 +310,12 @@ impl ExternalAgentTurnSink for SessionExternalAgentSink {
 
     fn report_external_compaction(&self) {
         let mut state = self.session.lock();
+        let epoch = state.binding_epoch;
         if let Some(active) = state
             .runner
             .active
             .as_mut()
-            .filter(|active| active.info.id == self.turn_id)
+            .filter(|active| active.info.id == self.turn_id && active.binding_epoch == epoch)
         {
             // Only a subsequent usage_update can describe the new checkpoint.
             active.info.context_used_tokens = None;
@@ -352,6 +383,13 @@ pub(super) fn format_external_agent_input_batch(batch: &[QueuedInput]) -> String
         .join("\n\n")
 }
 
+fn source_mismatch() -> Fault {
+    err(
+        FaultKind::SessionConfigInvalid,
+        "external session does not match the effective Agent source",
+    )
+}
+
 impl SessionController {
     pub(super) async fn run_external_agent_steps(
         self: &Arc<Self>,
@@ -362,12 +400,21 @@ impl SessionController {
         let (loop_id, cancellation, resume_session_id) = {
             let state = self.lock();
             let active = state.runner.active.as_ref().expect("owned Turn");
-            let resume_id = state
-                .external
-                .session
-                .as_ref()
-                .filter(|e| e.external_agent == active.info.config.source)
-                .map(|e| e.session_id.clone());
+            if active.binding_epoch != state.binding_epoch {
+                return (
+                    TurnOutcome::Failed,
+                    Some(err(
+                        FaultKind::SessionConfigConflict,
+                        "external binding changed before dispatch",
+                    )),
+                );
+            }
+            let resume_id = match &state.external.session {
+                Some(reference) if reference.external_agent != active.info.config.source => {
+                    return (TurnOutcome::Failed, Some(source_mismatch()));
+                }
+                reference => reference.as_ref().map(|r| r.session_id.clone()),
+            };
             (active.loop_id, active.cancellation.clone(), resume_id)
         };
         if !self
@@ -464,7 +511,7 @@ impl SessionController {
                 .active
                 .as_ref()
                 .is_some_and(|a| &a.info.id == turn_id && a.info.state == TurnState::Running)
-            && state.inbox.user.has_next_step()
+            && state.inbox.has_any_next_step()
     }
 
     fn consume_external_agent_steering(&self, turn_id: &TurnId) -> Option<String> {

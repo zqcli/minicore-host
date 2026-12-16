@@ -1,5 +1,5 @@
 //! Immutable resource contracts supplied by the application and bound by a Session.
-use crate::{PreparedTurnBinding, QuotaAgentTarget, UsageQuotaRequest, UsageQuotaResult};
+use crate::{DriverQuotaTarget, PreparedTurnBinding, UsageQuotaRequest, UsageQuotaResult};
 use minicore_host_protocol::*;
 use minicore_host_runtime::{
     ExecutionConfig, ExecutionOptions, HistoryItem, LoopId,
@@ -25,6 +25,7 @@ pub type PromptRefreshFuture<'a> =
 
 /// Manual backend utility work, without a Turn or tool execution capability.
 pub struct ExternalAgentCompactionRequest {
+    pub host_incarnation: HostIncarnation,
     pub session_id: SessionId,
     pub config: SessionConfig,
     pub external_session: ExternalSessionRef,
@@ -167,6 +168,42 @@ pub struct BoundExternalAgentResources {
 /// The application composes resources. An immutable result is bound for the
 /// whole public Turn. No default substitution.
 pub trait ResourceResolver: Send + Sync + 'static {
+    fn ensure_driver(&self, source: &AgentSource) -> Result<(), Fault> {
+        if source.is_external() {
+            return Err(Fault::new(
+                FaultKind::SessionResourceMissing,
+                format!("external agent driver {source} is not registered"),
+            ));
+        }
+        Ok(())
+    }
+    fn prepare_agent_config(&self, mut config: AgentConfig) -> Result<AgentConfig, Fault> {
+        let effective = SessionConfig::from_agent(&config, &SessionOverrides::default())
+            .map_err(|e| Fault::new(FaultKind::AgentConfigInvalid, e.to_string()))?;
+        if config.source.is_external() {
+            self.ensure_driver(&config.source)
+                .map_err(|e| Fault::new(FaultKind::AgentConfigInvalid, e.message()))?;
+        }
+        config.external_agent = self.prepare_session_config(effective)?.external_agent;
+        Ok(config)
+    }
+    fn prepare_session_config(&self, config: SessionConfig) -> Result<SessionConfig, Fault> {
+        self.ensure_driver(&config.source)?;
+        self.validate(&config)?;
+        Ok(config)
+    }
+    fn classify_config_change(
+        &self,
+        old: &SessionConfig,
+        new: &SessionConfig,
+    ) -> crate::extensions::ExternalConfigChangeEffect {
+        use crate::extensions::ExternalConfigChangeEffect::*;
+        if old.source == new.source && old.external_agent == new.external_agent {
+            PreserveRemote
+        } else {
+            InvalidateRemote
+        }
+    }
     /// Pure structural/reference validation. Do not call a model, tool, network,
     /// or filesystem here; resource preparation belongs in `resolve`.
     fn validate(&self, config: &SessionConfig) -> Result<(), Fault>;
@@ -219,7 +256,7 @@ pub trait ResourceResolver: Send + Sync + 'static {
     fn query_quota<'a>(
         &'a self,
         _request: UsageQuotaRequest,
-        _targets: Vec<QuotaAgentTarget>,
+        _targets: Vec<DriverQuotaTarget>,
     ) -> QuotaQueryFuture<'a> {
         Box::pin(async { Ok(UsageQuotaResult::default()) })
     }
@@ -264,8 +301,8 @@ pub trait ResourceResolver: Send + Sync + 'static {
     }
     /// Gracefully shuts down any subprocesses or background transport resources
     /// owned by this resolver during Host shutdown.
-    fn shutdown(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
-        Box::pin(async {})
+    fn shutdown(&self) -> Pin<Box<dyn Future<Output = Result<(), Fault>> + Send + '_>> {
+        Box::pin(async { Ok(()) })
     }
 }
 #[derive(Clone)]

@@ -1,16 +1,55 @@
+use super::{ModelRef, OrderedJsonObject};
 use crate::{ValidationError, invalid};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fmt};
+use serde_json::Value;
+use std::{fmt, str::FromStr};
 
-use super::{ModelRef, nonblank};
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(transparent)]
+pub struct ExternalAgentId(Box<str>);
+impl ExternalAgentId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+impl AsRef<str> for ExternalAgentId {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+impl fmt::Display for ExternalAgentId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+impl FromStr for ExternalAgentId {
+    type Err = ValidationError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if !(1..=64).contains(&s.len())
+            || matches!(s, "native" | "chat_completions" | "responses")
+            || !s
+                .bytes()
+                .all(|b| matches!(b,b'a'..=b'z'|b'0'..=b'9'|b'_'|b'-'))
+        {
+            return Err(invalid("invalid or reserved external agent id"));
+        }
+        Ok(Self(s.into()))
+    }
+}
+impl<'de> Deserialize<'de> for ExternalAgentId {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        String::deserialize(d)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
 
 /// Execution backend source for an Agent/Session.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub enum AgentSource {
     #[default]
     Native,
-    Agy,
+    External(ExternalAgentId),
 }
 impl AgentSource {
     /// Whether this source executes via MiniCore's native model/tool loop.
@@ -20,10 +59,10 @@ impl AgentSource {
     pub const fn is_external(&self) -> bool {
         !self.is_native()
     }
-    pub const fn as_str(&self) -> &'static str {
+    pub fn as_str(&self) -> &str {
         match self {
             Self::Native => "native",
-            Self::Agy => "agy",
+            Self::External(id) => id.as_str(),
         }
     }
 }
@@ -33,94 +72,42 @@ impl fmt::Display for AgentSource {
     }
 }
 
-/// Policy governing whether an external agent may invoke its own built-in tools.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BuiltinToolsPolicy {
-    /// Disable/block external agent built-in tools so MiniCore MCP tools are used exclusively.
-    #[default]
-    Deny,
-    /// Allow external agent built-in tools alongside MiniCore MCP tools.
-    Allow,
+impl Serialize for AgentSource {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.as_str())
+    }
 }
-impl BuiltinToolsPolicy {
-    pub const fn is_default(&self) -> bool {
-        matches!(self, Self::Deny)
+impl<'de> Deserialize<'de> for AgentSource {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match String::deserialize(d)?.as_str() {
+            "native" => Ok(Self::Native),
+            id => id
+                .parse()
+                .map(Self::External)
+                .map_err(serde::de::Error::custom),
+        }
     }
 }
 
-fn is_false(value: &bool) -> bool {
-    !*value
-}
-
-/// Configuration for a non-native external agent (e.g., `source: "agy"`).
+/// Driver-owned JSON object. Encoding preserves outer key order; equality ignores it.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct ExternalAgentConfig {
-    /// Optional isolated profile root directory (e.g., `"~/.local/share/agy-profiles/account2"`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub profile_dir: Option<String>,
-    /// Optional relative app-data directory under `--gemini-dir` (defaults to `"antigravity-cli"`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub app_data_dir: Option<String>,
-    /// Optional executable path or binary name (defaults to `"agy"`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub command: Option<String>,
-    /// Extra CLI arguments appended to the external agent launch command.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub args: Vec<String>,
-    /// Extra environment variables (supports `"$ENV_VAR"` references).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub env: BTreeMap<String, String>,
-    /// Optional ACP authentication method ID (defaults to `"oauth-personal"`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub auth_method: Option<String>,
-    /// Whether to include the external agent's default customizations (defaults to `false`).
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub include_default_customizations: bool,
-    /// Whether to deny or allow external agent built-in tools (defaults to `deny`).
-    #[serde(default, skip_serializing_if = "BuiltinToolsPolicy::is_default")]
-    pub builtin_tools: BuiltinToolsPolicy,
-    /// Optional explicit custom agent name overriding the generated minimal bridge agent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent: Option<String>,
-}
+#[serde(transparent)]
+pub struct ExternalAgentConfig(OrderedJsonObject);
 impl ExternalAgentConfig {
-    pub fn validate(&self) -> Result<(), ValidationError> {
-        if let Some(value) = &self.profile_dir {
-            nonblank(value, "external agent profile_dir")?;
-        }
-        if let Some(value) = &self.app_data_dir {
-            nonblank(value, "external agent app_data_dir")?;
-            if value.contains(['/', '\\']) || value == "." || value == ".." {
-                return Err(invalid(
-                    "external agent app_data_dir must be a single relative directory name",
-                ));
-            }
-        }
-        if let Some(value) = &self.command {
-            nonblank(value, "external agent command")?;
-        }
-        for arg in &self.args {
-            if arg.contains('\0') {
-                return Err(invalid("external agent args must not contain NUL"));
-            }
-        }
-        for (key, value) in &self.env {
-            nonblank(key, "external agent env key")?;
-            if key.contains('=') || value.contains('\0') {
-                return Err(invalid(
-                    "external agent env entry contains invalid characters",
-                ));
-            }
-        }
-        if let Some(value) = &self.auth_method {
-            nonblank(value, "external agent auth_method")?;
-        }
-        if let Some(value) = &self.agent {
-            nonblank(value, "external agent name")?;
-        }
-        Ok(())
+    pub fn is_empty(&self) -> bool {
+        self.entries().is_empty()
+    }
+    pub fn entries(&self) -> &[(String, Value)] {
+        self.0.entries()
+    }
+    pub fn as_object(&self) -> &OrderedJsonObject {
+        &self.0
+    }
+    pub fn from_entries(entries: Vec<(String, Value)>) -> Result<Self, ValidationError> {
+        OrderedJsonObject::from_entries(entries).map(Self)
+    }
+    pub fn from_json_value(value: Value) -> Result<Self, serde_json::Error> {
+        serde_json::from_value(value)
     }
 }
 

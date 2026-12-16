@@ -41,6 +41,8 @@ pub(super) type SessionSlot = Arc<AsyncMutex<Option<LiveAgySession>>>;
 pub struct AgySessionManager {
     mcp: Arc<AsyncMutex<Option<McpServer>>>,
     sessions: Arc<Mutex<HashMap<SessionId, SessionSlot>>>,
+    tracker: Arc<crate::extensions::ShutdownTracker>,
+    runtime: Arc<std::sync::OnceLock<tokio::runtime::Handle>>,
 }
 
 impl AgySessionManager {
@@ -58,55 +60,84 @@ impl AgySessionManager {
         Ok(server)
     }
 
-    pub(super) fn session_slot(&self, session_id: &SessionId) -> SessionSlot {
+    fn session_slot(&self, session_id: &SessionId) -> Result<SessionSlot, Fault> {
         let mut guard = self.sessions.lock().expect("sessions mutex poisoned");
-        Arc::clone(
+        if self.tracker.business_token().is_none() {
+            return Err(Fault::new(
+                FaultKind::HostLifecycleUnavailable,
+                "agy sessions are shutting down",
+            ));
+        }
+        self.runtime.get_or_init(tokio::runtime::Handle::current);
+        Ok(Arc::clone(
             guard
                 .entry(session_id.clone())
                 .or_insert_with(|| Arc::new(AsyncMutex::new(None))),
-        )
+        ))
     }
 
-    /// Gracefully closes and terminates any live `agy acp` process bound to `session_id`.
-    pub fn close_session(&self, session_id: &SessionId) {
-        let slot = self
+    pub(super) async fn lock_session(
+        &self,
+        id: &SessionId,
+    ) -> Result<tokio::sync::OwnedMutexGuard<Option<LiveAgySession>>, Fault> {
+        let slot = self.session_slot(id)?;
+        let guard = slot.clone().lock_owned().await;
+        // Close may have detached and drained this slot while we were queued.
+        if !self
             .sessions
             .lock()
             .expect("sessions mutex poisoned")
-            .remove(session_id);
-        let Some(slot) = slot else {
-            return;
-        };
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                let mut guard = slot.lock().await;
-                if let Some(live) = guard.take() {
+            .get(id)
+            .is_some_and(|current| Arc::ptr_eq(current, &slot))
+        {
+            return Err(Fault::new(
+                FaultKind::SessionConfigConflict,
+                "agy session closed during acquisition",
+            ));
+        }
+        Ok(guard)
+    }
+
+    // Both close and shutdown hold the sessions mutex until cleanup is tracked.
+    // After the shutdown fence no new slot can be added or detached.
+    fn schedule_close(&self, slot: SessionSlot) {
+        let task = self
+            .runtime
+            .get()
+            .expect("runtime recorded when opening slot")
+            .spawn(async move {
+                if let Some(live) = slot.lock().await.take() {
                     live.client.session_close(&live.acp_session_id).await;
                     live.client.shutdown().await;
                 }
+                Ok(())
             });
+        self.tracker
+            .register_cleanup(task)
+            .expect("cleanup registered before drain fence");
+    }
+    pub fn close_session(&self, session_id: &SessionId) {
+        let mut sessions = self.sessions.lock().expect("sessions mutex poisoned");
+        if let Some(slot) = sessions.get(session_id) {
+            self.schedule_close(Arc::clone(slot));
+            sessions.remove(session_id);
         }
     }
 
-    /// Gracefully closes and terminates all live ACP sessions and the shared loopback MCP server.
-    pub async fn shutdown_all(&self) {
-        let slots: Vec<_> = self
-            .sessions
-            .lock()
-            .expect("sessions mutex poisoned")
-            .drain()
-            .map(|(_, slot)| slot)
-            .collect();
-        for slot in slots {
-            let mut guard = slot.lock().await;
-            if let Some(live) = guard.take() {
-                live.client.session_close(&live.acp_session_id).await;
-                live.client.shutdown().await;
+    pub async fn shutdown_all(&self) -> Result<(), Fault> {
+        {
+            let mut sessions = self.sessions.lock().expect("sessions mutex poisoned");
+            self.tracker.stop_new_business();
+            for slot in sessions.values() {
+                self.schedule_close(Arc::clone(slot));
             }
+            sessions.clear();
         }
+        let result = self.tracker.cancel_and_drain().await;
         if let Some(server) = self.mcp.lock().await.take() {
             server.shutdown();
         }
+        result.map_err(|mut errors| errors.remove(0))
     }
 
     #[allow(clippy::too_many_arguments)]

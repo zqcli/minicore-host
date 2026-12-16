@@ -107,14 +107,14 @@ impl ProviderFile {
         name: &str,
         secrets: &mut InlineSecrets,
     ) -> Result<ProviderSettings, Fault> {
-        let api_key_env = resolve_provider_api_key(name, self.api, &self.api_key, secrets)?;
+        let api_key_env = resolve_provider_api_key(name, &self.api, &self.api_key, secrets)?;
         let mut headers = Vec::new();
         if let Some(decl) = &self.headers {
             append_headers(&mut headers, secrets, decl, &format!("provider {name:?}"))?;
         }
         Ok(ProviderSettings {
             baseurl: self.baseurl.clone(),
-            api: self.api,
+            api: self.api.clone(),
             api_key_env,
             stream: self.stream,
             request_timeout_ms: self.request_timeout_ms,
@@ -141,7 +141,7 @@ impl ModelFile {
 
 fn resolve_provider_api_key(
     name: &str,
-    api: ProviderApi,
+    api: &ProviderApi,
     api_key: &str,
     secrets: &mut InlineSecrets,
 ) -> Result<String, Fault> {

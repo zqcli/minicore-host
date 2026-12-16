@@ -1,7 +1,7 @@
 //! Prepared model variants and Turn prompt/external agent binding helpers for
 //! `ProductionResources`.
 
-use crate::acp::{AgyExternalAgentConfig, AgyExternalAgentRunner, resolve_agy_launch};
+use crate::extensions::ExternalDriverResolveRequest;
 use crate::runtime_resources::{
     prompt::{
         AgentPromptContext, BoundPrompt, PrefixConfigKey, build_external_agent_context,
@@ -15,34 +15,10 @@ use minicore_host_protocol::{AgentSource, Fault, SessionConfig, SessionId};
 use minicore_host_provider::{OpenAiChatModel, OpenAiResponsesModel, OutboundTransport};
 use minicore_host_runtime::{
     ExecutionOptions,
-    model::{Model, ModelCredentialSource, ModelDescriptor, ModelMessage, ModelUsageSource},
+    model::{Model, ModelDescriptor, ModelMessage},
     tools::ToolSpec,
 };
 use std::{sync::Arc, time::Duration};
-
-#[derive(Clone, Default)]
-pub(super) struct ExternalAgents {
-    agy_sessions: crate::acp::AgySessionManager,
-    agy_quota: crate::acp::AgyQuotaReader,
-}
-
-impl ExternalAgents {
-    pub(super) fn close_session(&self, session_id: &SessionId) {
-        self.agy_sessions.close_session(session_id);
-    }
-
-    pub(super) async fn shutdown(&self) {
-        self.agy_sessions.shutdown_all().await;
-    }
-
-    pub(super) fn query_quota(
-        &self,
-        request: crate::UsageQuotaRequest,
-        targets: Vec<crate::QuotaAgentTarget>,
-    ) -> crate::QuotaQueryFuture<'_> {
-        Box::pin(self.agy_quota.query(request, targets))
-    }
-}
 
 pub(super) enum PreparedModel {
     Chat(Arc<OpenAiChatModel>),
@@ -56,10 +32,10 @@ pub(super) enum PreparedModel {
 }
 
 impl PreparedModel {
-    pub(super) fn required_agent_source(&self) -> Option<AgentSource> {
+    pub(super) fn required_agent_source(&self) -> Option<&AgentSource> {
         match self {
             Self::Chat(_) | Self::Responses(_) => None,
-            Self::External { source, .. } => Some(*source),
+            Self::External { source, .. } => Some(source),
         }
     }
 
@@ -114,13 +90,15 @@ impl ProductionResources {
     ) -> Result<crate::ExternalAgentCompactionResult, Fault> {
         self.validate(&request.config)?;
         let Some(PreparedModel::External {
-            source: AgentSource::Agy,
+            source: AgentSource::External(_),
             provider,
             provider_model,
             ..
         }) = self.models.get(&request.config.model)
         else {
-            return Err(session_invalid("external compaction requires an agy model"));
+            return Err(session_invalid(
+                "external compaction requires an external model",
+            ));
         };
         let cwd = match &request.config.workspace {
             Some(selection) => self.workspaces.bind(selection).await?.root().to_path_buf(),
@@ -128,8 +106,17 @@ impl ProductionResources {
                 session_invalid(format!("failed to determine working directory: {error}"))
             })?,
         };
-        self.external_agents
-            .agy_sessions
+        let driver = self.extensions.require(&request.config.source)?;
+        if request.external_session.external_agent != request.config.source
+            || !driver.capabilities().compaction
+        {
+            return Err(session_invalid(
+                "external session does not support this compaction request",
+            ));
+        }
+        self.extensions
+            .bind_session(driver, &request.host_incarnation, &request.session_id)?;
+        driver
             .compact_session(request, cwd, provider.clone(), provider_model.clone())
             .await
     }
@@ -232,14 +219,14 @@ impl ProductionResources {
         self.validate(config)?;
         let (descriptor, provider, provider_model) = match self.models.get(&config.model) {
             Some(PreparedModel::External {
-                source: AgentSource::Agy,
+                source: AgentSource::External(_),
                 descriptor,
                 provider,
                 provider_model,
             }) => (descriptor.clone(), provider.clone(), provider_model.clone()),
             _ => {
                 return Err(session_invalid(format!(
-                    "agy agent requires a model backed by an agy provider (got {})",
+                    "external agent requires a matching external provider (got {})",
                     config.model
                 )));
             }
@@ -256,6 +243,12 @@ impl ProductionResources {
             })?,
         };
 
+        let driver = self.extensions.require(&config.source)?;
+        let key = self.extensions.bind_session(
+            driver,
+            &binding.source().host_incarnation,
+            &binding.source().session.session_id,
+        )?;
         let external_agent_session_id = binding.source().session.session_id.clone();
         let agent_context_params =
             config
@@ -368,12 +361,6 @@ impl ProductionResources {
                 built
             });
 
-        let launch = resolve_agy_launch(config.external_agent.as_deref())?;
-        let usage_source = ModelUsageSource {
-            provider,
-            credential: ModelCredentialSource::Profile(launch.profile_name),
-        };
-
         let settings = &config.execution;
         let options = ExecutionOptions {
             model_timeout: Duration::from_millis(settings.model_timeout_ms),
@@ -386,9 +373,10 @@ impl ProductionResources {
             .validate()
             .map_err(|error| session_invalid(error.to_string()))?;
 
-        let runner = AgyExternalAgentRunner::new(
-            self.external_agents.agy_sessions.clone(),
-            AgyExternalAgentConfig {
+        let runner = driver
+            .resolve_turn(ExternalDriverResolveRequest {
+                key,
+                provider,
                 descriptor,
                 provider_model,
                 reasoning: config.reasoning,
@@ -397,13 +385,12 @@ impl ProductionResources {
                 workspace_cwd,
                 system_prompt_append_builder,
                 team_snapshot_provider: external_agent_team_snapshot,
-                usage_source,
                 mcp_specs_builder,
                 model_timeout: options.model_timeout,
-            },
-        );
+            })
+            .await?;
         Ok(Some(BoundExternalAgentResources {
-            runner: Arc::new(runner),
+            runner,
             tools: Some((
                 selected,
                 Arc::new(super::approval::Policy::new(

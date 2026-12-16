@@ -19,7 +19,7 @@ where
     F: FnOnce(HostConfig) -> Fut,
     Fut: std::future::Future<Output = Result<PreparedHostConfiguration, Fault>>,
 {
-    let loaded = tokio::task::spawn_blocking(move || load_config_directory(dir))
+    let mut loaded = tokio::task::spawn_blocking(move || load_config_directory(dir))
         .await
         .map_err(|_| {
             cfg_err(
@@ -33,20 +33,16 @@ where
             "resource preparation changed directory values",
         ));
     }
-    let (res, agents) = (cand.resources.clone(), loaded.agents.clone());
-    tokio::task::spawn_blocking(move || {
-        for a in agents {
-            let s = SessionConfig::from_agent(&a.config, &SessionOverrides::default()).map_err(
-                |e| {
-                    cfg_err(
-                        FaultKind::AgentConfigInvalid,
-                        format!("Agent {}: {e}", a.key),
-                    )
-                },
-            )?;
-            res.validate(&s)?;
-        }
-        Ok(())
+    let res = cand.resources.clone();
+    loaded.agents = tokio::task::spawn_blocking(move || {
+        loaded
+            .agents
+            .into_iter()
+            .map(|mut a| {
+                a.config = res.prepare_agent_config(a.config)?;
+                Ok(a)
+            })
+            .collect::<Result<Vec<_>, Fault>>()
     })
     .await
     .map_err(|_| {

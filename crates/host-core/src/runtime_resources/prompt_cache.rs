@@ -26,7 +26,7 @@ pub(super) struct PrefixConfigKey {
 impl PrefixConfigKey {
     pub(super) fn from_config(config: &SessionConfig) -> Self {
         Self {
-            source: config.source,
+            source: config.source.clone(),
             role: config.role.clone(),
             instructions: config.instructions.clone(),
             workspace: config.workspace.clone(),

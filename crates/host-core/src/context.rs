@@ -61,7 +61,7 @@ pub enum UsageScope {
 }
 
 impl UsageScope {
-    pub(crate) fn for_source(source: AgentSource) -> Self {
+    pub(crate) fn for_source(source: &AgentSource) -> Self {
         if source.is_native() {
             Self::SingleRequest
         } else {

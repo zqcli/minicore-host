@@ -53,8 +53,9 @@ impl Fixture {
             "agy/gemini-4-hydrogen",
             &self.log,
         );
-        config.external_agent.as_mut().unwrap().env.insert(
-            "MOCK_AGY_RESUME_FAULT_FILE".into(),
+        set_env(
+            &mut config,
+            "MOCK_AGY_RESUME_FAULT_FILE",
             self.resume_fault.display().to_string(),
         );
         let created = host

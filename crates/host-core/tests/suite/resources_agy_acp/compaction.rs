@@ -17,12 +17,7 @@ async fn create(
         &fixture.log,
     );
     config.session_defaults.tools.clear();
-    config
-        .external_agent
-        .as_mut()
-        .unwrap()
-        .env
-        .insert("MOCK_AGY_COMPACT".into(), behavior.into());
+    set_env(&mut config, "MOCK_AGY_COMPACT", behavior);
     if behavior == "timeout" {
         config.session_defaults.execution.model_timeout_ms = 1_000;
     }

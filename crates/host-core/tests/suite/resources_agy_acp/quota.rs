@@ -7,23 +7,27 @@ async fn quota_cache_separates_effective_environment_and_auth_without_exposing_t
     let command = write_mock_agy(root.path());
     let log = root.path().join("quota-probes");
     let reader = AgyQuotaReader::new();
-    let target = |name: &str, fraction: &str, auth: &str| QuotaAgentTarget {
+    let target = |name: &str, fraction: &str, auth: &str| DriverQuotaTarget {
         agent_name: name.into(),
-        source: AgentSource::Agy,
-        external_agent: Some(ExternalAgentConfig {
-            command: Some(command.display().to_string()),
-            profile_dir: Some("shared profile".into()),
-            auth_method: Some(auth.into()),
-            env: BTreeMap::from([
-                ("MOCK_AGY_QUOTA_FRACTION".into(), fraction.into()),
-                ("MOCK_AGY_QUOTA_LOG".into(), log.display().to_string()),
-                (
-                    "MOCK_PRIVATE_SETTING".into(),
-                    "fixture-private-value".into(),
-                ),
-            ]),
-            ..ExternalAgentConfig::default()
-        }),
+        source: AgentSource::External("agy".parse().unwrap()),
+        external_agent: Some(
+            AgyConfig {
+                command: Some(command.display().to_string()),
+                profile_dir: Some("shared profile".into()),
+                auth_method: Some(auth.into()),
+                env: BTreeMap::from([
+                    ("MOCK_AGY_QUOTA_FRACTION".into(), fraction.into()),
+                    ("MOCK_AGY_QUOTA_LOG".into(), log.display().to_string()),
+                    (
+                        "MOCK_PRIVATE_SETTING".into(),
+                        "fixture-private-value".into(),
+                    ),
+                ]),
+                ..AgyConfig::default()
+            }
+            .canonical()
+            .unwrap(),
+        ),
     };
     let first = target("first", "0.2", "oauth-personal");
     let second = target("second", "0.8", "oauth-personal");
@@ -83,7 +87,9 @@ async fn quota_cache_separates_effective_environment_and_auth_without_exposing_t
     assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 3);
 
     let mut other = target("other", "0.2", "oauth-personal");
-    other.external_agent.as_mut().unwrap().app_data_dir = Some("other-app".into());
+    let mut options = serde_json::to_value(&other.external_agent).unwrap();
+    options["app_data_dir"] = "other-app".into();
+    other.external_agent = Some(ExternalAgentConfig::from_json_value(options).unwrap());
     let result = reader.query(query(), vec![first, other]).await.unwrap();
     assert_eq!(result.profiles.len(), 2);
     let probes = fs::read_to_string(&log).unwrap();

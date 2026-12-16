@@ -44,7 +44,7 @@ impl SessionController {
                 .iter()
                 .filter(|r| r.entry.turn_id() == Some(id))
                 .map(|r| {
-                    let mut row = HistoryRecordData::from_record(r, result.info.config.source);
+                    let mut row = HistoryRecordData::from_record(r, &result.info.config.source);
                     row.position = state.transcript.tree.position(r.position as usize) as u64;
                     row
                 });

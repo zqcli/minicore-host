@@ -384,7 +384,7 @@ pub fn load_config_directory(root: impl AsRef<Path>) -> Result<LoadedConfigurati
         })?;
         let session_defaults = file
             .session_defaults
-            .into_defaults(file.source)
+            .into_defaults(file.source.clone())
             .map_err(|error| file_error(&path, "validate Agent declaration", error))?;
         if file.source.is_external() {
             let model_entry = host
@@ -402,7 +402,7 @@ pub fn load_config_directory(root: impl AsRef<Path>) -> Result<LoadedConfigurati
                     )
                 })?;
             let provider = host.provider_for(model_entry);
-            if !provider.is_some_and(|p| p.api.compatible_with_source(file.source)) {
+            if !provider.is_some_and(|p| p.api.compatible_with_source(&file.source)) {
                 return Err(file_error(
                     &path,
                     "validate Agent configuration",

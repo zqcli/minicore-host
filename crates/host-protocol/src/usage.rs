@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{AgentId, AgentSource, ExternalAgentConfig, SessionId, SessionRef};
+use crate::{AgentId, AgentSource, SessionId, SessionRef};
 
 fn default_true() -> bool {
     true
@@ -333,15 +333,6 @@ pub struct QuotaProfileRow {
 pub struct UsageQuotaResult {
     #[serde(default)]
     pub profiles: Vec<QuotaProfileRow>,
-}
-
-/// Non-secret agent/profile target passed by Host to `ResourceResolver::query_quota`.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct QuotaAgentTarget {
-    pub agent_name: String,
-    pub source: AgentSource,
-    pub external_agent: Option<ExternalAgentConfig>,
 }
 
 /// Full structured snapshot returned by `usage.query`.

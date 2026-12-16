@@ -31,7 +31,6 @@ fn external_agent_wire_key_is_strict_across_configuration_and_resume() {
     check::<AgentConfigPatch>(patch.clone());
     patch.as_object_mut().unwrap().remove("source");
     check::<SessionConfigPatch>(patch);
-    check::<QuotaAgentTarget>(json!({"agent_name":"test", "source":"agy", "external_agent":{}}));
     check::<ExternalSessionRef>(json!({"external_agent":"agy", "session_id":"conversation"}));
 }
 
@@ -42,13 +41,13 @@ fn session_external_agent_patch_replaces_or_clears_launch_settings_only() {
     assert!(!patch.is_empty());
     assert!(SessionConfig::default().apply_patch(&patch).is_err());
     let agent = AgentConfig {
-        source: AgentSource::Agy,
+        source: AgentSource::External("agy".parse().unwrap()),
         ..Default::default()
     };
     let config = SessionConfig::from_agent(&agent, &SessionOverrides(patch)).unwrap();
     assert_eq!(
-        config.external_agent.as_ref().unwrap().command.as_deref(),
-        Some("agy")
+        serde_json::to_value(&config.external_agent).unwrap(),
+        json!({"command":"agy"})
     );
     assert_eq!(
         config.apply_patch(&SessionConfigPatch::default()).unwrap(),
@@ -57,7 +56,10 @@ fn session_external_agent_patch_replaces_or_clears_launch_settings_only() {
     let clear = serde_json::from_value(json!({"external_agent":null})).unwrap();
     let cleared = config.apply_patch(&clear).unwrap();
     assert!(cleared.external_agent.is_none());
-    assert_eq!(cleared.source, AgentSource::Agy);
+    assert_eq!(
+        cleared.source,
+        AgentSource::External("agy".parse().unwrap())
+    );
 }
 
 #[test]
@@ -498,4 +500,25 @@ fn client_errors_have_registered_codes_without_becoming_business_failures() {
     assert_eq!(error.type_name(), fault.type_name());
     assert_eq!(error.to_string(), fault.to_string());
     assert_eq!(error.rpc_code(), None);
+}
+
+#[test]
+fn external_agent_ids_are_bounded_and_disjoint_from_native_protocols() {
+    for id in [
+        "native",
+        "chat_completions",
+        "responses",
+        "",
+        "A",
+        "a.b",
+        &"x".repeat(65),
+    ] {
+        assert!(id.parse::<ExternalAgentId>().is_err());
+    }
+    for id in ["0", "a_b-c", &"x".repeat(64)] {
+        let id: ExternalAgentId = id.parse().unwrap();
+        let api = ProviderApi::External(id.clone());
+        assert!(api.compatible_with_source(&AgentSource::External(id)));
+        assert!(!api.compatible_with_source(&AgentSource::Native));
+    }
 }

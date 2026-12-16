@@ -13,6 +13,13 @@ use std::{
 pub struct OrderedJsonObject(Vec<(String, Value)>);
 
 impl OrderedJsonObject {
+    pub fn from_entries(entries: Vec<(String, Value)>) -> Result<Self, crate::ValidationError> {
+        let mut keys = BTreeSet::new();
+        if entries.iter().any(|(k, _)| !keys.insert(k)) {
+            return Err(crate::invalid("duplicate JSON field"));
+        }
+        Ok(Self(entries))
+    }
     pub fn entries(&self) -> &[(String, Value)] {
         &self.0
     }

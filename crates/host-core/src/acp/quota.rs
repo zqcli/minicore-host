@@ -2,10 +2,10 @@
 
 use crate::acp::profile::{AgyLaunchSpec, resolve_agy_launch};
 use crate::{
-    QuotaAgentTarget, QuotaBucketRow, QuotaGroupRow, QuotaProfileRow, QuotaStatus,
+    DriverQuotaTarget, QuotaBucketRow, QuotaGroupRow, QuotaProfileRow, QuotaStatus,
     UsageQuotaRequest, UsageQuotaResult,
 };
-use minicore_host_protocol::{AgentSource, Fault};
+use minicore_host_protocol::Fault;
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
@@ -64,11 +64,11 @@ impl AgyQuotaReader {
     pub async fn query(
         &self,
         request: UsageQuotaRequest,
-        targets: Vec<QuotaAgentTarget>,
+        targets: Vec<DriverQuotaTarget>,
     ) -> Result<UsageQuotaResult, Fault> {
         let mut grouped: BTreeMap<QuotaKey, Vec<String>> = BTreeMap::new();
         for target in targets {
-            if target.source != AgentSource::Agy {
+            if target.source != super::driver::source() {
                 continue;
             }
             let spec = match resolve_agy_launch(target.external_agent.as_ref()) {
@@ -126,7 +126,7 @@ async fn probe_profile(spec: &QuotaKey, agents: Vec<String>) -> QuotaProfileRow 
     let checked_at = now_rfc3339();
     if spec.auth_method == "gemini-api-key" || spec.auth_method == "agent-platform" {
         return QuotaProfileRow {
-            source: AgentSource::Agy,
+            source: super::driver::source(),
             profile: spec.profile_name.clone(),
             agents,
             status: QuotaStatus::Unavailable,
@@ -154,7 +154,7 @@ async fn probe_profile(spec: &QuotaKey, agents: Vec<String>) -> QuotaProfileRow 
         Ok(Ok(out)) => out,
         Ok(Err(err)) => {
             return QuotaProfileRow {
-                source: AgentSource::Agy,
+                source: super::driver::source(),
                 profile: spec.profile_name.clone(),
                 agents,
                 status: QuotaStatus::Error,
@@ -165,7 +165,7 @@ async fn probe_profile(spec: &QuotaKey, agents: Vec<String>) -> QuotaProfileRow 
         }
         Err(_) => {
             return QuotaProfileRow {
-                source: AgentSource::Agy,
+                source: super::driver::source(),
                 profile: spec.profile_name.clone(),
                 agents,
                 status: QuotaStatus::Error,
@@ -186,7 +186,7 @@ async fn probe_profile(spec: &QuotaKey, agents: Vec<String>) -> QuotaProfileRow 
             QuotaStatus::Error
         };
         return QuotaProfileRow {
-            source: AgentSource::Agy,
+            source: super::driver::source(),
             profile: spec.profile_name.clone(),
             agents,
             status,
@@ -205,7 +205,7 @@ async fn probe_profile(spec: &QuotaKey, agents: Vec<String>) -> QuotaProfileRow 
 
     match parse_agy_usage_json(&stdout) {
         Ok(groups) => QuotaProfileRow {
-            source: AgentSource::Agy,
+            source: super::driver::source(),
             profile: spec.profile_name.clone(),
             agents,
             status: QuotaStatus::Ok,
@@ -214,7 +214,7 @@ async fn probe_profile(spec: &QuotaKey, agents: Vec<String>) -> QuotaProfileRow 
             groups,
         },
         Err(reason) => QuotaProfileRow {
-            source: AgentSource::Agy,
+            source: super::driver::source(),
             profile: spec.profile_name.clone(),
             agents,
             status: QuotaStatus::Error,

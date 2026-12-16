@@ -44,6 +44,7 @@ impl Host {
                 self.session(&caller, &spec.parent)?,
                 self.session(&caller, &spec.child)?,
             );
+            child.ensure_input_driver()?;
             let msg = self.enrich_agent_source_with(
                 &spec.parent,
                 &spec.child,

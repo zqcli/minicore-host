@@ -30,11 +30,11 @@ impl SessionController {
                     .history_page(
                         history,
                         &state.transcript.tree,
-                        state.info.config.source,
+                        &state.info.config.source,
                         window,
                         request,
                     )
-                    .map(|p| (Some(p), state.info.config.source));
+                    .map(|p| (Some(p), state.info.config.source.clone()));
             }
             if !state.runner.preparing
                 && state.lifecycle.block_reason.is_none()
@@ -46,10 +46,10 @@ impl SessionController {
                 if page.0.data.next_cursor.is_none() {
                     state.transcript.cold_cache = None;
                 }
-                return Ok((Some(page), state.info.config.source));
+                return Ok((Some(page), state.info.config.source.clone()));
             }
             state.transcript.cold_cache = None;
-            Ok((None, state.info.config.source))
+            Ok((None, state.info.config.source.clone()))
         })?;
         if let Some(page) = retained {
             return Ok(page);
@@ -75,7 +75,7 @@ impl SessionController {
             });
         diagnostic::emit(failed);
         let mut content = cold.and_then(|rows| {
-            rows.map(|r| self.cold_history_page(&r, source, window, request))
+            rows.map(|r| self.cold_history_page(&r, &source, window, request))
                 .transpose()
         });
         loop {
@@ -88,7 +88,7 @@ impl SessionController {
                         .history_page(
                             history,
                             &state.transcript.tree,
-                            state.info.config.source,
+                            &state.info.config.source,
                             window,
                             request,
                         )
@@ -127,7 +127,7 @@ impl SessionController {
     fn cold_history_page(
         &self,
         history: &[HistoryRecord],
-        source: AgentSource,
+        source: &AgentSource,
         window: Option<HistoryWindow>,
         request: &HistoryReadRequest,
     ) -> Result<
@@ -175,7 +175,7 @@ impl SessionController {
         &self,
         history: &[HistoryRecord],
         tree: &crate::storage::HistoryTree,
-        source: AgentSource,
+        source: &AgentSource,
         window: Option<HistoryWindow>,
         request: &HistoryReadRequest,
     ) -> Result<HistoryReadPage, Fault> {
@@ -316,7 +316,7 @@ impl ColdHistoryCache {
         history: &[HistoryRecord],
         tree: &crate::storage::HistoryTree,
         page: &HistoryPageCursor,
-        source: AgentSource,
+        source: &AgentSource,
     ) -> Option<Self> {
         let backward = page.direction == HistoryDirection::Backward;
         let (edge, available) = if backward {

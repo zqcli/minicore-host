@@ -65,6 +65,10 @@ pub(crate) fn decode<T: DeserializeOwned + Serialize>(original: Value) -> Result
     // Retain the original for preservation checks without an intermediate deep
     // clone. Native owned fields still get their own decoded content.
     let decoded = T::deserialize(&original).map_err(|e| e.to_string())?;
+    checked(original, decoded)
+}
+
+pub(super) fn checked<T: Serialize>(original: Value, decoded: T) -> Result<T, String> {
     let encoded = serde_json::to_value(&decoded).map_err(|e| e.to_string())?;
     preserve(&original, &encoded)?;
     Ok(decoded)

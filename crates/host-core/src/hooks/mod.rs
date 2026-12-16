@@ -193,7 +193,7 @@ impl HookRegistry {
             Arc::new(TurnHooks {
                 registry: self.clone(),
                 source: source.clone(),
-                agent_source: config.source,
+                agent_source: config.source.clone(),
                 workspace: config.workspace.as_ref().map(|w| PathBuf::from(&w.path)),
             })
         })

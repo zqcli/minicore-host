@@ -14,8 +14,7 @@ use crate::acp::{
 use crate::{ExternalAgentRunner, ExternalAgentTurnRequest};
 use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use minicore_host_protocol::{
-    AgentSource, ApprovalMode, ExternalAgentConfig, ExternalSessionRef, Fault, FaultKind,
-    ReasoningPreference,
+    ApprovalMode, ExternalAgentConfig, ExternalSessionRef, Fault, FaultKind, ReasoningPreference,
 };
 use minicore_host_runtime::{
     model::{ModelDescriptor, ModelUsageSource, ReasoningPreference as RuntimeReasoning},
@@ -60,8 +59,7 @@ impl AgyExternalAgentRunner {
     async fn run_turn_inner(&self, mut request: ExternalAgentTurnRequest) -> Result<(), Fault> {
         let launch = prepare_agy_launch(self.config.external_agent.as_ref()).await?;
 
-        let slot = self.manager.session_slot(&request.session_id);
-        let mut live_guard = slot.lock().await;
+        let mut live_guard = self.manager.lock_session(&request.session_id).await?;
 
         let system_prompt_append = (self.config.system_prompt_append_builder)();
         let mcp_tool_specs = (self.config.mcp_specs_builder)(false);
@@ -111,7 +109,7 @@ impl AgyExternalAgentRunner {
         request
             .sink
             .record_external_session(ExternalSessionRef {
-                external_agent: AgentSource::Agy,
+                external_agent: super::driver::source(),
                 session_id: live.acp_session_id.clone(),
             })
             .await?;
@@ -348,11 +346,7 @@ fn map_reasoning(pref: ReasoningPreference) -> RuntimeReasoning {
 
 impl ExternalAgentRunner for AgyExternalAgentRunner {
     fn capabilities(&self) -> crate::ExternalAgentCapabilities {
-        crate::ExternalAgentCapabilities {
-            system_prompt_append: true,
-            compaction: true,
-            quota: true,
-        }
+        super::driver::CAPABILITIES
     }
 
     fn descriptor(&self) -> &ModelDescriptor {

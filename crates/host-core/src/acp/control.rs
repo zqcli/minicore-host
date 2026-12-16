@@ -7,8 +7,8 @@ use super::{
 };
 use crate::{ExternalAgentCompactionRequest, ExternalAgentCompactionResult};
 use minicore_host_protocol::{
-    AgentSource, CompactionContextTokens, CompactionOutcome, ExternalCompaction,
-    ExternalContextSnapshot, Fault, FaultKind,
+    CompactionContextTokens, CompactionOutcome, ExternalCompaction, ExternalContextSnapshot, Fault,
+    FaultKind,
 };
 use minicore_host_runtime::model::{ModelCredentialSource, ModelUsageSource};
 use std::{path::PathBuf, time::Duration};
@@ -21,7 +21,7 @@ impl AgySessionManager {
         provider: String,
         provider_model: String,
     ) -> Result<ExternalAgentCompactionResult, Fault> {
-        if request.external_session.external_agent != AgentSource::Agy {
+        if request.external_session.external_agent != super::driver::source() {
             return Err(Fault::new(
                 FaultKind::SessionCompactionFailed,
                 "external conversation belongs to a different backend",
@@ -29,8 +29,7 @@ impl AgySessionManager {
         }
         let launch = prepare_agy_launch(request.config.external_agent.as_deref()).await?;
         let fingerprint = build_launch_fingerprint(&launch, &cwd, "", &[]);
-        let slot = self.session_slot(&request.session_id);
-        let mut guard = slot.lock().await;
+        let mut guard = self.lock_session(&request.session_id).await?;
         if guard.as_ref().is_none_or(|live| {
             !live.client.is_alive()
                 || live.process_fingerprint != fingerprint
@@ -74,6 +73,7 @@ impl AgySessionManager {
         .await;
         let context = report
             .context
+            .filter(|_| matches!(&report.outcome, Ok(AcpCompactOutcome::Compacted { .. })))
             .map(|(used_tokens, window_tokens)| ExternalContextSnapshot {
                 model: request.config.model.clone(),
                 external_session_id: live.acp_session_id.clone(),

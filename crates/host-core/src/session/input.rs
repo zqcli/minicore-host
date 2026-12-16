@@ -164,6 +164,14 @@ impl SessionController {
     ) -> Result<MessageAccepted, Fault> {
         self.send_checked(None, message, MessageSource::User)
     }
+    pub(crate) fn ensure_input_driver(&self) -> Result<(), Fault> {
+        let source = self.lock().info.config.source.clone();
+        if source.is_external() {
+            self.resources_owned()?.ensure_driver(&source)?;
+        }
+        Ok(())
+    }
+
     fn send_checked(
         self: &Arc<Self>,
         caller: Option<&CallerContext>,
@@ -174,6 +182,7 @@ impl SessionController {
         self.access.ensure_execution_owned()?;
         let runtime = UserInput::text(&message.text)
             .map_err(|_| err(FaultKind::SessionInputInvalid, "input must not be empty"))?;
+        self.ensure_input_driver()?;
         let (receipt, record) = match caller {
             Some(c) => self
                 .access

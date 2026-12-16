@@ -97,6 +97,7 @@ impl SessionController {
         self.ensure_executor()?;
         let info = self.info(caller)?;
         let resolver = self.resources_owned()?;
+        resolver.ensure_driver(&info.config.source)?;
         let native = if info.config.source.is_native() {
             Some((
                 resolver.compaction_prompts(),
@@ -109,6 +110,17 @@ impl SessionController {
         let (receipt, record) = self.access.accept_business(caller, || {
             let mut state = self.lock();
             self.check_compact_admissible(&state, info.config_revision)?;
+            if state
+                .external
+                .session
+                .as_ref()
+                .is_some_and(|r| r.external_agent != info.config.source)
+            {
+                return Err(err(
+                    FaultKind::SessionConfigInvalid,
+                    "external session does not match the effective Agent source",
+                ));
+            }
             let op_id = request.operation_id;
             let idx = manual_compactions(&state, &op_id).count();
             if native
@@ -148,6 +160,7 @@ impl SessionController {
             let receipt = self.compact_receipt(&state, op_id, &work.activity);
             let external = state.external.session.clone().map(|external_session| {
                 crate::ExternalAgentCompactionRequest {
+                    host_incarnation: self.incarnation.clone(),
                     session_id: self.id.clone(),
                     config: info.config.clone(),
                     external_session,

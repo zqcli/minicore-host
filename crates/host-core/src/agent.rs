@@ -85,14 +85,14 @@ impl AgentOwner {
             .name
             .clone()
     }
-    pub(crate) fn quota_target_owned(&self) -> Option<crate::QuotaAgentTarget> {
+    pub(crate) fn quota_target_owned(&self) -> Option<crate::DriverQuotaTarget> {
         let state = self.state.lock().expect("Agent mutex poisoned");
         if state.info.config.source.is_native() {
             return None;
         }
-        Some(crate::QuotaAgentTarget {
+        Some(crate::DriverQuotaTarget {
             agent_name: state.info.name.clone(),
-            source: state.info.config.source,
+            source: state.info.config.source.clone(),
             external_agent: state.info.config.external_agent.as_deref().cloned(),
         })
     }

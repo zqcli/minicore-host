@@ -11,6 +11,7 @@ mod collaboration;
 pub mod compaction;
 pub mod config;
 pub mod extensions;
+pub use extensions::DriverQuotaTarget;
 pub mod hooks;
 pub use hooks::*;
 pub mod local_tools;
@@ -52,10 +53,10 @@ pub use session_tree::*;
 mod types;
 mod usage;
 pub use usage::{
-    DailyUsageRow, KeyUsageRow, ModelUsageRow, QuotaAgentTarget, QuotaBucketRow, QuotaGroupRow,
-    QuotaProfileRow, QuotaStatus, SessionUsageRow, ToolUsageRow, UsageAmount, UsageMessageTotals,
-    UsageQueryRequest, UsageQueryResult, UsageQuotaRequest, UsageQuotaResult, UsageRangeKind,
-    UsageRateTotals, UsageTokenTotals, UsageTotalCoverage,
+    DailyUsageRow, KeyUsageRow, ModelUsageRow, QuotaBucketRow, QuotaGroupRow, QuotaProfileRow,
+    QuotaStatus, SessionUsageRow, ToolUsageRow, UsageAmount, UsageMessageTotals, UsageQueryRequest,
+    UsageQueryResult, UsageQuotaRequest, UsageQuotaResult, UsageRangeKind, UsageRateTotals,
+    UsageTokenTotals, UsageTotalCoverage,
 };
 
 pub use backend::{

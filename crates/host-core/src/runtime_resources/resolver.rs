@@ -1,7 +1,7 @@
 //! Resolve one immutable Session selection into Turn or compaction resources.
 //! Turn preparation alone receives owner capabilities and executable tools;
 //! compaction receives only model resources, declarations and a frozen prompt.
-use super::external_agent::ExternalAgents;
+use crate::extensions::ExtensionRegistry;
 use crate::local_tools::{BoundLocalTools, is_local_tool_name, local_tool_spec};
 pub(super) use crate::runtime_resources::external_agent::PreparedModel;
 use crate::runtime_resources::{
@@ -13,8 +13,8 @@ use crate::tools::{AgentTool, ScopeManager, agent_tool_spec};
 use crate::workspace::Workspace;
 use crate::{
     BoundCompactionResources, BoundResources, CompactionPrompts, CompactionResourceFuture,
-    ExternalAgentResourceFuture, HostPrompts, PreparedTurnBinding, PromptRefreshFuture,
-    QuotaAgentTarget, QuotaQueryFuture, ResourceFuture, ResourceResolver, UsageQuotaRequest,
+    DriverQuotaTarget, ExternalAgentResourceFuture, HostPrompts, PreparedTurnBinding,
+    PromptRefreshFuture, QuotaQueryFuture, ResourceFuture, ResourceResolver, UsageQuotaRequest,
 };
 use minicore_host_protocol::{
     AgentSource, Fault, FaultKind, ModelRef, ReasoningPreference, SessionConfig, SessionId,
@@ -45,17 +45,18 @@ pub(crate) struct ProductionResources {
     pub(super) enabled: std::collections::BTreeSet<String>,
     pub(super) prompts: HostPrompts,
     pub(super) model_retries: u8,
-    pub(super) external_agents: ExternalAgents,
+    pub(super) extensions: ExtensionRegistry,
     pub(super) team_tails: TeamTailRegistry,
     pub(super) session_prefixes: SessionPrefixCache,
 }
 
 impl ProductionResources {
-    pub(super) fn builtin_spec(name: &str) -> Option<ToolSpec> {
+    pub(super) fn tool_spec(extensions: &ExtensionRegistry, name: &str) -> Option<ToolSpec> {
         if name == "agent" {
             Some(agent_tool_spec())
         } else {
             local_tool_spec(name)
+                .or_else(|| extensions.tools.get(name).map(|(_, spec, _)| spec.clone()))
         }
     }
 
@@ -90,6 +91,26 @@ impl ProductionResources {
                 ));
             } else if let Some(tool) = local.as_ref().and_then(|l| l.tool(&selection.name)) {
                 builder.register(tool);
+            } else if let Some((id, spec, provider)) = self.extensions.tools.get(&selection.name) {
+                let source = binding.source();
+                let tool = provider.bind(
+                    id,
+                    crate::extensions::ToolBindContext {
+                        workspace: workspace.map(|ws| ws.root().to_path_buf()),
+                        cancel: self.extensions.token(),
+                        diagnostics: minicore_host_runtime::diagnostics::Context {
+                            host_id: Some(source.host_id.clone()),
+                            host_incarnation: Some(source.host_incarnation.clone()),
+                            agent_id: Some(source.session.agent_id.clone()),
+                            session_id: Some(source.session.session_id.clone()),
+                            turn_id: Some(source.turn.turn_id.clone()),
+                            ..Default::default()
+                        },
+                    },
+                )?;
+                builder
+                    .register_arc_checked(tool, spec)
+                    .map_err(|e| session_invalid(e.to_string()))?;
             } else {
                 return Err(missing(format!(
                     "tool {} is not registered",
@@ -235,7 +256,7 @@ impl ResourceResolver for ProductionResources {
     }
 
     fn close_external_session(&self, session_id: &SessionId) {
-        self.external_agents.close_session(session_id);
+        self.extensions.close_session(session_id);
         self.session_prefixes.invalidate(session_id);
         self.team_tails.remove(session_id);
     }
@@ -272,13 +293,15 @@ impl ResourceResolver for ProductionResources {
     fn query_quota<'a>(
         &'a self,
         request: UsageQuotaRequest,
-        targets: Vec<QuotaAgentTarget>,
+        targets: Vec<DriverQuotaTarget>,
     ) -> QuotaQueryFuture<'a> {
-        self.external_agents.query_quota(request, targets)
+        self.extensions.query_quota(request, targets)
     }
 
-    fn shutdown(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
-        Box::pin(self.external_agents.shutdown())
+    fn shutdown(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Fault>> + Send + '_>> {
+        Box::pin(self.extensions.shutdown())
     }
 
     fn resolve_for_compaction(self: Arc<Self>, config: SessionConfig) -> CompactionResourceFuture {
@@ -296,7 +319,7 @@ impl ResourceResolver for ProductionResources {
                 .tools
                 .iter()
                 .map(|selection| {
-                    Self::builtin_spec(&selection.name).ok_or_else(|| {
+                    Self::tool_spec(&self.extensions, &selection.name).ok_or_else(|| {
                         missing(format!("tool {} is not registered", selection.name))
                     })
                 })
@@ -318,7 +341,45 @@ impl ResourceResolver for ProductionResources {
         })
     }
 
+    fn ensure_driver(&self, source: &AgentSource) -> Result<(), Fault> {
+        if source.is_external() {
+            self.extensions.require(source)?;
+        }
+        Ok(())
+    }
+    fn prepare_session_config(&self, mut config: SessionConfig) -> Result<SessionConfig, Fault> {
+        if config.source.is_external() {
+            let driver = self.extensions.require(&config.source)?;
+            config.external_agent = driver
+                .normalize_config(config.external_agent.as_deref())?
+                .map(Box::new);
+        }
+        self.validate(&config)?;
+        Ok(config)
+    }
+    fn classify_config_change(
+        &self,
+        old: &SessionConfig,
+        new: &SessionConfig,
+    ) -> crate::extensions::ExternalConfigChangeEffect {
+        use crate::extensions::ExternalConfigChangeEffect::*;
+        if old.source != new.source {
+            return InvalidateRemote;
+        }
+        if old.external_agent == new.external_agent {
+            return PreserveRemote;
+        }
+        self.extensions
+            .require(&old.source)
+            .map_or(InvalidateRemote, |driver| {
+                driver.classify_config_change(
+                    old.external_agent.as_deref(),
+                    new.external_agent.as_deref(),
+                )
+            })
+    }
     fn validate(&self, config: &SessionConfig) -> Result<(), Fault> {
+        self.ensure_driver(&config.source)?;
         config
             .validate()
             .map_err(|error| session_invalid(error.to_string()))?;
@@ -338,7 +399,7 @@ impl ResourceResolver for ProductionResources {
                 ))
             }
         })?;
-        match (config.source, model.required_agent_source()) {
+        match (&config.source, model.required_agent_source()) {
             (AgentSource::Native, Some(required)) => {
                 return Err(session_invalid(format!(
                     "model {} requires an agent with source {:?} and cannot be used with native agents",

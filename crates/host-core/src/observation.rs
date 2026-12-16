@@ -110,7 +110,7 @@ impl From<&AssistantHistory> for ModelResponseData {
     }
 }
 impl ModelResponseData {
-    pub(crate) fn apply_recorded_usage(&mut self, source: AgentSource) {
+    pub(crate) fn apply_recorded_usage(&mut self, source: &AgentSource) {
         self.usage_scope = UsageScope::for_source(source);
         self.prompt_tokens = usage_prompt_tokens(&self.usage);
         self.generated_tokens = usage_generated_tokens(&self.usage);

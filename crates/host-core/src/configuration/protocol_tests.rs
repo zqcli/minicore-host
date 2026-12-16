@@ -36,7 +36,9 @@ fn protocol_is_required_and_never_guessed_from_an_endpoint() {
     missing.as_object_mut().unwrap().remove("api");
     missing["baseurl"] = json!("https://example.invalid/v1/responses");
     assert!(serde_json::from_value::<ProviderSettings>(missing).is_err());
-    assert!(serde_json::from_value::<ProviderSettings>(provider_value("auto")).is_err());
+    let external: ProviderSettings = serde_json::from_value(provider_value("auto")).unwrap();
+    assert_eq!(external.api, ProviderApi::External("auto".parse().unwrap()));
+    assert!(serde_json::from_value::<ProviderSettings>(provider_value("native")).is_err());
 }
 
 #[test]

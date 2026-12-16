@@ -515,8 +515,9 @@ async fn projector_finish_seals_unsettled_observation_from_an_earlier_wave() {
 
 #[tokio::test]
 async fn permission_cancellation_wins_before_or_during_approval() {
+    use crate::acp::BuiltinToolsPolicy;
     use crate::acp::permissions::build_permission_handler;
-    use minicore_host_protocol::{ApprovalMode, BuiltinToolsPolicy};
+    use minicore_host_protocol::ApprovalMode;
     use tokio_util::sync::CancellationToken;
 
     for mode in [ApprovalMode::Auto, ApprovalMode::Ask] {
@@ -586,8 +587,9 @@ fn unwrap_eager_mcp_tool_call_strips_synthetic_tool_summary() {
 
 #[tokio::test]
 async fn only_unambiguous_registered_routes_can_bypass_builtin_deny() {
+    use crate::acp::BuiltinToolsPolicy;
     use crate::acp::permissions::build_permission_handler;
-    use minicore_host_protocol::{ApprovalMode, BuiltinToolsPolicy};
+    use minicore_host_protocol::ApprovalMode;
     for mode in [ApprovalMode::Ask, ApprovalMode::Auto] {
         let handler = build_permission_handler(
             mode,

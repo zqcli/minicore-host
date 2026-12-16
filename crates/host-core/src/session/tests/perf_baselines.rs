@@ -90,6 +90,7 @@ fn attach_active_turn(session: &Arc<SessionController>, turn_id: &TurnId) {
     )
     .unwrap();
     state.runner.active = Some(runner::ActiveTurn {
+        binding_epoch: state.binding_epoch,
         started_at: Instant::now(),
         _activation: activation,
         tool_cleanup: runner::tool_cleanup::ToolCleanupWork::new(cleanup),

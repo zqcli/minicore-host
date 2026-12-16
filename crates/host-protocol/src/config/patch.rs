@@ -11,7 +11,7 @@ impl AgentConfig {
     /// Build a complete independent candidate. A failed candidate leaves the
     /// original untouched; ownership/version/resource checks remain with owner.
     pub fn apply_patch(&self, patch: &AgentConfigPatch) -> Result<Self, ValidationError> {
-        let source = patch.source.unwrap_or(self.source);
+        let source = patch.source.clone().unwrap_or_else(|| self.source.clone());
         let external_agent = match &patch.external_agent {
             NullablePatch::Unchanged => self.external_agent.clone(),
             NullablePatch::Set(value) => Some(Box::new(value.clone())),
@@ -43,7 +43,7 @@ impl SessionConfig {
         agent.validate()?;
         let defaults = &agent.session_defaults;
         Self {
-            source: agent.source,
+            source: agent.source.clone(),
             external_agent: agent.external_agent.clone(),
             role: agent.role.clone(),
             instructions: agent.instructions.clone(),

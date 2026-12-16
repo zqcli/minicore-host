@@ -108,7 +108,7 @@ impl TurnHooks {
                 host_id: self.source.host_id.clone(),
                 agent_id: self.source.session.agent_id.clone(),
                 session_id: self.source.session.session_id.clone(),
-                source: self.agent_source,
+                source: self.agent_source.clone(),
                 workspace: self.workspace.clone(),
                 cancellation: cancellation.child_token(),
             })

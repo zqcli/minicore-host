@@ -460,8 +460,9 @@ fn read_object<T: DeserializeOwned + Serialize>(
     dir: &Directory,
     name: &str,
 ) -> Result<T, StorageError> {
-    let value = strict_json::value(&dir.read_metadata(name)?)
-        .map_err(|reason| StorageError::InvalidObject { reason })?;
+    let bytes = dir.read_metadata(name)?;
+    let value =
+        strict_json::value(&bytes).map_err(|reason| StorageError::InvalidObject { reason })?;
     let version = value
         .get("schema_version")
         .and_then(serde_json::Value::as_u64)
@@ -475,7 +476,12 @@ fn read_object<T: DeserializeOwned + Serialize>(
             position: None,
         });
     }
-    strict_json::decode(value).map_err(|reason| StorageError::InvalidObject { reason })
+    // Value maps sort keys. Decode metadata from the original bytes so opaque
+    // external-agent configurations keep their wire order across reads/saves.
+    let record = serde_json::from_slice(&bytes).map_err(|e| StorageError::InvalidObject {
+        reason: e.to_string(),
+    })?;
+    strict_json::checked(value, record).map_err(|reason| StorageError::InvalidObject { reason })
 }
 fn write_object<T: Serialize>(dir: &Directory, name: &str, record: &T) -> Result<(), StorageError> {
     let bytes = serde_json::to_vec(record).map_err(|e| StorageError::InvalidObject {

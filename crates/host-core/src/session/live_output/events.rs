@@ -23,7 +23,7 @@ impl SessionController {
             state.runner_revision,
             active.info.id.clone(),
         );
-        let cfg_source = state.info.config.source;
+        let cfg_source = &state.info.config.source;
         for native in records {
             let HistoryEntry::Runtime { item, .. } = &native.entry else {
                 continue;
@@ -66,7 +66,7 @@ impl SessionController {
         source: &TurnIdentity,
         loop_id: LoopId,
         rev: u64,
-        cfg_source: AgentSource,
+        cfg_source: &AgentSource,
         history_position: u64,
         recorded_at: Timestamp,
         result: &minicore_host_runtime::AssistantHistory,

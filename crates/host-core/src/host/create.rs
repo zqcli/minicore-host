@@ -68,12 +68,15 @@ impl Host {
                     "creation requires live Tokio runtime"
                 )
             })?;
-            let res = self.resources_owned()?;
-            let cfg = SessionConfig::from_agent(&req.config, &SessionOverrides::default())
-                .map_err(|e| ferr!(AgentConfigInvalid, e.to_string()))?;
-            rt.spawn_blocking(move || res.validate(&cfg))
-                .await
-                .map_err(|_| ferr!(HostInternalUnexpected, "validation task ended"))??;
+            let mut req = req;
+            if src.is_none() {
+                // Directory definitions were prepared before fingerprinting.
+                let res = self.resources_owned()?;
+                req.config = rt
+                    .spawn_blocking(move || res.prepare_agent_config(req.config))
+                    .await
+                    .map_err(|_| ferr!(HostInternalUnexpected, "validation task ended"))??;
+            }
             let id = AgentId::new().map_err(|e| ferr!(HostInternalUnexpected, e.to_string()))?;
             let msg_id = req.initial_message.as_ref().map(|v| v.message_id.clone());
             let steps = AgentCreateSteps {

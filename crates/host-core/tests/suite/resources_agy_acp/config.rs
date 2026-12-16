@@ -78,12 +78,7 @@ async fn agy_reasoning_requires_advertised_and_confirmed_selection() {
         config.session_defaults.tools.clear();
         config.session_defaults.reasoning = reasoning;
         if let Some(key) = env_key {
-            config
-                .external_agent
-                .as_mut()
-                .unwrap()
-                .env
-                .insert(key.into(), "1".into());
+            set_env(&mut config, key, "1");
         }
         let created = host
             .create_agent_async(
@@ -142,4 +137,20 @@ async fn agy_reasoning_requires_advertised_and_confirmed_selection() {
         },
     )
     .unwrap();
+}
+
+#[tokio::test]
+async fn provider_requires_a_registered_driver_even_without_an_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = agy_host_config(dir.path());
+    config.providers.get_mut("agy").unwrap().api =
+        ProviderApi::External("unregistered".parse().unwrap());
+    let fault = HostResourceBuilder::builtins()
+        .unwrap()
+        .prepare(config)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(fault.kind(), Some(FaultKind::HostConfigInvalid));
+    assert!(fault.message().contains("unregistered"));
 }
