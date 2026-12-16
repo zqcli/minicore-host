@@ -1,5 +1,5 @@
 > - **Purpose**: Normative backend, object-ownership, execution, and protocol specification (single source of truth for Host semantics).
-> - **Baseline**: `0.21.0` (design `v4.11.22`) · **Updated**: `2026-12-16`
+> - **Baseline**: `0.22.0` (design `v4.11.22`) · **Updated**: `2026-12-16`
 > - **Update when**: Changing any protocol schema, ownership boundary, Turn/delegation/tree rule, persistence semantics, or acceptance invariant. Keep operational config details in `docs/guide.md`.
 
 **设计基线：v4.11.22｜2026-12-03。** Host 管理自身与直属对象，其他 Host 的连接与调用归工具。对象按直接归属标识，会话内操作复用已有 Session 调用上下文；普通消息正文仅为 text。异步委派采用 DSH 模式：启动工具返回受理事实后结束，子 Session 独立执行，最终结果作为新消息通知原直接父方。主会话与委派子会话遵循统一的权威运行生命周期状态 `SessionStatus`（`idle`／`running`／`waiting_input`／`paused`／`compacting`／`blocked`／`closing`／`closed`）与正交的 `last_outcome`（`completed`／`failed`／`cancelled`）：每轮 Turn 结束后会话回到 `idle` 并保留完整上下文，随时可接受后续消息；仅显式关闭（`closed`）或内存 LRU 回收（`released`）后不可再投递。SessionController 通过可复用的 `InputLanes` 抽象分别持有独立的 User 队列（`next_step` / `next_turn`）与 Agent 队列（`agent_next_step` / `agent_next_turn`），由既有任务唯一驱动完整 Turn，并保持人工优先消费顺序；同 workspace 的内部 Runtime 提供模型调用和工具执行原语。`MessageSource::Agent` 由 Host 权威补齐 `member`、`agent_name`、`role`、`relation` 与 `message_kind`，Agent 来源的 `Input context` 额外附带 `mode` 与 `received_at`。`AgentSummary` 与 `SessionSummary` 暴露 `role`、`status`、`last_outcome` 与双通道排队计数。模型响应结束、Turn 结束和子执行结束分别表达。核心流程保留明确的状态、交接与竞争边界；辅助接口首版提供实际对接所需的基本功能。回执、事件、状态、读取、持久记录、执行交接、配置、错误与交互共用已有身份和类型定义，各自表达对应事实。
@@ -873,7 +873,7 @@ type MessageAccepted = {
 | session.compact | operation_id、agent_id、session_id 必需 | 原压缩的实际阶段、可确认结果与 controller_revision；受理不等于结束 |
 | session.compact.cancel | 本次 operation_id、target_operation_id、agent_id、session_id 必需 | cancel_claimed、目标原压缩的实际阶段、可确认结果与 controller_revision |
 
-普通 message.send 的实际接收方直接由外层 agent_id、session_id 表达，不再重复嵌套 receiver。delivery、queue、controller_revision、适用的 load_id 与 start_error 放在 result；创建附消息时复用同样的字段和含义。load_id 只是回执形成时实际存在的加载编号；start_error 只报告当时已知的绑定前启动错误，省略两者都不能推导任务已开始。
+普通 message.send 的实际接收方直接由外层 agent_id、session_id 表达，不再重复嵌套 receiver。`MessageAcceptedFacts` 在 message.send 回执中直接放在 `result`。`AgentCreateResult` 与 `SessionCreateResult` 仅在初始消息已接受时通过 `result.accepted` 返回同一结构，其他情况省略该字段。load_id 只是回执形成时实际存在的加载编号；start_error 只报告当时已知的绑定前启动错误，省略两者都不能推导任务已开始。
 
 ## 创建回执的字段约束
 
@@ -889,11 +889,11 @@ type CreateStep =
 | --- | --- |
 | 对象未发布 | 不返回该新对象的 ID；已生成但未发布的临时编号不能作为可用对象引用 |
 | 对象已发布 | 保留该对象真实 ID，后一步失败不自动回滚 |
-| 没有 initial_message | 省略 message_id、steps.message 和 delivery、queue、controller_revision、load_id、start_error 等接收字段 |
+| 没有 initial_message | 省略 message_id、steps.message 和 result.accepted |
 | 请求了初始消息，但前置创建失败 | 保留请求的 message_id，steps.message 为 not_attempted，不填 accepted 或接收队列 |
-| 消息明确未接受 | steps.message 为 failed 并附 Fault，不返回 delivery=accepted |
-| 消息已接受 | steps.message 为 succeeded；result.delivery=accepted、实际 queue、controller_revision 与外层 agent_id/session_id/message_id 必有 |
-| 已接受且回执形成时知道绑定前启动错误 | 保留上述接受事实，另附 result.start_error；不把 message 步骤改为 failed |
+| 消息明确未接受 | steps.message 为 failed 并附 Fault，省略 result.accepted |
+| 消息已接受 | steps.message 为 succeeded；result.accepted 包含 delivery=accepted、实际 queue、controller_revision，外层 agent_id/session_id/message_id 必有 |
+| 已接受且回执形成时知道绑定前启动错误 | 保留上述接受事实，另附 result.accepted.start_error；不把 message 步骤改为 failed |
 | 仍在等待或执行某一步 | 如实报告 pending／running，不写成因前置失败而跳过的 not_attempted |
 
 上表是创建回执有效组合的定义，实际类型及校验须限制这些组合；不能把示例中暂未出现的字段一律视为无条件可选。不增加笼统 success 或 completed 字段来替代创建步骤、delivery、Turn 状态或保存事实。
@@ -1116,7 +1116,7 @@ pub trait Tool: Send + Sync + 'static {
 | 现有类型 | 最小内容与用途 |
 | --- | --- |
 | ToolSpec | name、description、input_schema；提供模型可见的名称、说明与参数格式 |
-| ToolInvocation | tool_call_id、tool_name、arguments；对应本次标准工具调用 |
+| ToolInvocation | tool_call_id、tool_name、arguments；Rust 端通过 `arguments()` 借用参数或通过 `shared_arguments()` 取得共享的 `Arc<Value>`，JSON 仍为对象 |
 | ToolContext | cancellation、deadline、output_sink；承接本次调用的取消、期限与实时输出出口 |
 | ToolFuture | 返回 Result<ToolExecutionOutcome, ToolError>，沿标准工具机制完成或失败 |
 | ToolExecutionOutcome | Completed(ToolOutput) 或 Failed(ToolOutput)；审批通过同步 `ToolPolicy`（`ApprovalRisk`／`ApprovalDecision`）由 `ToolBatchHost` 交互入口裁定 |
@@ -1329,7 +1329,7 @@ agent({ action: "wait", members: ["review"], timeout_ms: 120000 })
 | --- | --- | --- |
 | host.info | Q | Host 身份、当前运行、服务状态、能力与资源、control 字段复用客户端操作权状态，以及轻量日志健康信息 |
 | host.config.get | Q | 返回脱敏、不含凭证明文的 `HostConfigDescription` 只读配置与资源视图 |
-| host.extensions | Q | 参数 `{}`；同一快照返回 `host_incarnation`、`config_revision`、`packages` 和 `external_agents`。包描述含 `id`、`kind`、`enabled`、`health`、`tools`、`hook_points`、`commands` 和可选 `external_agent`。驱动列表含 `id`、`supports_quota`、`supports_compaction`，不探测实时对端，不返回启动配置或私有设置。 |
+| host.extensions | Q | 参数 `{}`；`HostExtensionsSnapshot` 返回 `host_incarnation`、`config_revision` 和 `packages`。包描述含 `id`、`kind`、`enabled`、`health`、`tools`、`hook_points`、`commands`、`quota` 和可选 `external_agent`。布尔值 `quota` 独立标明包是否提供配额查询；`external_agent` 含 `id` 和 `supports_compaction`。不探测实时对端，不返回启动配置或私有设置。 |
 | extension.call | C | 需操作权，以 `operation_id`、`extension_id`、`command` 调用已启用命令。可提供 `args`、`action`、`cursor`、`session`、`expected_revision` 和 `expected_session_revision`。校验指定版本及命令的 `requires_session`；Session 仅提供上下文，不扩大权限。 |
 | host.reload | C | 重读启动时绑定的配置目录，等待全部应用完成并直接返回终态 `HostReloadResult`；需重启或准备失败时整次不应用；请求只含 `operation_id` 与 `expected_revision` |
 | host.shutdown | C | graceful 完成剩余工作，force 立即停止业务并完成必要保存与清理；接手后返回实际策略与退出状态，后续由 Host 持有；允许升级 force，不降级 |
@@ -1383,7 +1383,7 @@ load／unload 管驻留，resume 管允许的后续消费；关闭后的两种 m
 | 接口 | 类型 | 职责 |
 | --- | --- | --- |
 | message.send | D | 标准逐层投递 text，目标接收后返回，不等待加载或 Turn 启动；普通输入和子完成通知使用相同两队列规则，普通 ToolResult 仍沿原调用返回 |
-| input.list | Q | 分别查询 `next-step`、`next-turn`（含 user 与 agent 通道）及其队内顺序，不暗示全局 FIFO |
+| input.list | Q | 分别查询 `next-step`、`next-turn`（含 user 与 agent 通道）及其队内顺序，不暗示全局 FIFO。`QueuedInputRecord` 保留 `delegations`，为空时省略 |
 | input.remove | C | 按 MessageId 移除队列中尚未绑定的指定输入 |
 
 `input.remove` 用 `SessionRef` 与 `MessageId` 定位，按需携带 Controller 前置条件；已绑定输入不能作为排队条目撤回。消息回执不表示委派业务完成：启动事实读原 ToolResult，最终结果读实际通知消息或仍保留的子执行数据。输入被明确移除或取消清除后不自动重投；缺失不证明未执行。
@@ -1393,7 +1393,7 @@ load／unload 管驻留，resume 管允许的后续消费；关闭后的两种 m
 | 接口 | 类型 | 职责 |
 | --- | --- | --- |
 | turn.cancel | C | 取消精确指定的 Turn |
-| turn.result | Q | 读取该 Session 实际持有或已保存的 Turn 结果 |
+| turn.result | Q | `TurnResultSnapshot` 顶层包含 Session 身份、`turn_id`、字符串 `origin` 和按 `position` 严格递增的 `records`（`record` 为 `item` 或 `partial`）。`origin: "retained"` 另含 `load_id`、`info`、`config`；`origin: "saved"` 另含 `terminal`，其位置必须晚于全部记录。拒绝顶层缺失、混用或未知字段 |
 | turn.output.read | Q | 读取该 Turn 当前实际可用范围的正文投影 |
 
 `turn.cancel` 先核对指定执行，仅成功认领取消时才执行附带的队列清除；已认领正常结束或其他终态时，不得清除等待下一轮的输入。默认仅清除该认领边界之前已排队的输入，`keep_inbox=true` 明确保留；指定 Turn 已在 `cancelling`、`finalizing` 或 `finished` 时，不再执行该次取消附带的队列清除。Agent.stop 等承诺保留队列的操作复用取消入口时，须明确使用保留选项。

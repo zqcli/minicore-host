@@ -1,12 +1,29 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.21.0` · **Updated**: `2026-12-16`
+> - **Baseline**: `0.22.0` · **Updated**: `2026-12-16`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
 
 ## Unreleased
+
+## [0.22.0] - 2026-12-16
+
+### Breaking Wire / API Changes
+
+- Decode `TurnResultSnapshot` as a flat tagged union. `origin` must be the string `"retained"` or `"saved"`. Both use strictly position-ordered `records` instead of `data`/`history`/`partials`. Only retained results carry `load_id`, `info` and `config`; saved results require `terminal` after every record. Missing, mixed and unknown top-level fields are rejected.
+- `HostExtensionsSnapshot` drops the `external_agents` mirror. Read `packages[].external_agent` for driver capabilities and `packages[].quota` for independent quota support.
+- `QueuedInputRecord` preserves `delegations`. `AgentCreateResult` and `SessionCreateResult` group `delivery`, `queue`, `controller_revision`, `load_id` and `start_error` under `accepted: Option<MessageAcceptedFacts>`.
+- `ToolInvocation.arguments` is now a private `Arc<Value>`. Use `invocation.arguments()` to borrow or `invocation.shared_arguments()` to share it. The `minicore-host` SDK now re-exports `protocol`, `Host` and `HostResourceBuilder` at the crate root.
+
+### Architecture & Performance
+
+- Removed the `InboxState.messages` side table and slot synchronization. `OwnerResources` separates configuration publication from immutable resource views; `ConfigurationOwner` no longer implements `ResourceResolver`.
+- Consolidated `ExtensionRegistry` into one `packages` table and indexed `ProcessToolProvider` bindings by tool name.
+- ACP and process plugins share bounded line reads to prevent unbounded allocation on unterminated frames. ACP retains an 8 KiB stderr ring buffer.
+- Shared provider startup logic, inlined RPC correlation tables and added lazy TTL eviction for AGY quota entries.
+- Model output reads slice borrowed segments. Usage accounting computes rates in one pass and passes lightweight `UsageRecordFact` values to the ledger.
 
 ## [0.21.0] - 2026-12-16
 

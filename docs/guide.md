@@ -1,7 +1,7 @@
 # Host Configuration & Tool Approval Guide
 
 > - **Purpose**: Operator and user reference for the Host JSON configuration directory, `default_model` fallback, instruction layers, explicit reload, and built-in tool approval.
-> - **Baseline**: `0.21.0` · **Updated**: `2026-12-16`
+> - **Baseline**: `0.22.0` · **Updated**: `2026-12-16`
 > - **Update when**: Changing `host.json`/`agents/*.json`/`roles/*.json` schemas, CLI startup flags, fallback rules, or tool approval policies. Keep protocol semantics in `SPEC.md`.
 
 ## Table of Contents
@@ -13,7 +13,7 @@
 - [Antigravity ACP sessions](#antigravity-acp-sessions)
 - [Outbound network profiles & custom headers](#outbound-network-profiles--custom-headers)
 - [Agent identity & Role references](#agent-identity--role-references)
-- [Three instruction layers](#three-instruction-layers)
+- [External prompt files & prompt assembly](#external-prompt-files--prompt-assembly)
 - [Explicit reload](#explicit-reload)
 - [Persistent storage format (v3)](#persistent-storage-format-v3)
 - [Tool approval policy](#tool-approval-policy)
@@ -92,8 +92,9 @@ Append these Cargo options to `cargo build --locked -p minicore-host`:
 
 Call `host.extensions` with `{}` (Rust: `HostClient::host_extensions()`). Inspect
 `packages` for kind, enabled state, health, tools, hook points, commands and
-optional driver capabilities. Match `external_agents[].id` to the desired source
-and check `supports_quota` and `supports_compaction`. The snapshot identifies
+optional driver capabilities. Match `packages[].external_agent.id` to the desired
+source and check the driver's `supports_compaction`. Check `packages[].quota`
+independently: a package can provide quota without a driver. The snapshot identifies
 the Host incarnation and config revision; it does not probe live peers.
 
 ### Configure packages

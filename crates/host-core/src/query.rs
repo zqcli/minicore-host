@@ -80,19 +80,18 @@ impl TurnRecordData {
 /// Source-specific Turn facts. `load_id`, `info` and `config` exist only for a
 /// result still held by this process; a saved result carries the one durable
 /// terminal fact, not a reconstructed structured Fault.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "origin", rename_all = "snake_case", deny_unknown_fields)]
+/// Decode through `TurnResultSnapshot` to validate the complete wire shape.
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "origin", rename_all = "snake_case")]
 pub enum TurnResultOrigin {
     Retained {
         load_id: LoadId,
         info: Box<TurnStateData>,
         config: Box<SessionConfig>,
-        #[serde(deserialize_with = "ordered_records")]
         records: Vec<TurnRecordData>,
     },
     Saved {
         terminal: SavedTurnTerminal,
-        #[serde(deserialize_with = "ordered_records")]
         records: Vec<TurnRecordData>,
     },
 }
@@ -112,13 +111,6 @@ fn ordered_records<'de, D: serde::Deserializer<'de>>(
     Ok(records)
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Origin {
-    Retained,
-    Saved,
-}
-
 // A present branch field must decode as its concrete type, even when set to null.
 fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     d: D,
@@ -134,7 +126,7 @@ struct TurnResultWire {
     agent_id: AgentId,
     session_id: SessionId,
     turn_id: TurnId,
-    origin: Origin,
+    origin: String,
     #[serde(default, deserialize_with = "present")]
     load_id: Option<LoadId>,
     #[serde(default, deserialize_with = "present")]
@@ -163,13 +155,13 @@ impl TryFrom<TurnResultWire> for TurnResultSnapshot {
     fn try_from(wire: TurnResultWire) -> Result<Self, Self::Error> {
         let records = wire.records;
         let origin = match (
-            wire.origin,
+            wire.origin.as_str(),
             wire.load_id,
             wire.info,
             wire.config,
             wire.terminal,
         ) {
-            (Origin::Retained, Some(load_id), Some(info), Some(config), None) => {
+            ("retained", Some(load_id), Some(info), Some(config), None) => {
                 TurnResultOrigin::Retained {
                     load_id,
                     info,
@@ -177,7 +169,7 @@ impl TryFrom<TurnResultWire> for TurnResultSnapshot {
                     records,
                 }
             }
-            (Origin::Saved, None, None, None, Some(terminal)) => {
+            ("saved", None, None, None, Some(terminal)) => {
                 if records
                     .last()
                     .is_some_and(|r| r.position() >= terminal.position)

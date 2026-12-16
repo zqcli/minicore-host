@@ -1,7 +1,7 @@
 # Architecture
 
 > - **Purpose**: Workspace module overview, direct ownership hierarchy, crate layering, concurrency boundaries, and core execution invariants.
-> - **Baseline**: `0.21.0` · **Updated**: `2026-12-16`
+> - **Baseline**: `0.22.0` · **Updated**: `2026-12-16`
 > - **Update when**: Adding/splitting crates or major modules, changing lock/ownership boundaries, storage schema, or execution/compaction/usage architecture.
 
 ## Table of Contents
@@ -55,7 +55,12 @@ Host
   requests, drives internal continuation loops directly through `host-runtime`
   model/tool primitives, and serializes persistence checkpoints.
 
-`ResourceResolver::resolve_for_external_agent` binds an `ExternalAgentRunner` for non-native sources. `runtime_resources/external_agent.rs` selects the driver using the model and Session source. The `external_agent` settings configure the driver. `ExternalAgentCapabilities` describes prompt append and compaction; live ACP negotiation still determines peer support. Discovery derives `supports_quota` from the registered quota provider for that driver ID.
+`ConfigurationOwner` publishes generations. `OwnerResources` lets Agent and
+Session owners follow those publications or use a direct `ResourceResolver`.
+Each resolver represents one immutable view. For external sources it binds an
+`ExternalAgentRunner` using the model and Session source. `ExternalAgentCapabilities`
+describes prompt append and compaction; live ACP negotiation determines peer
+support. Discovery reports `quota` per package independently of `external_agent`.
 
 ## Crate layering
 
@@ -77,7 +82,8 @@ host → ext-agy → ext-acp
    Responses SSE/WSS adapters, coarse HTTP-status error classification, and shared
    `load_rustls_root_store` / `validate_proxy_url`).
 3. **Owners and extension contracts**: `host-core` has no `ext-*` dependencies.
-   `ExtensionRegistry` collects built-in and process packages before publication. Hooks
+   `ExtensionRegistry` stores built-in and process contributions in one `packages`
+   table. `ProcessToolProvider` indexes tool specs by name for binding. Hooks
    prepare prompt fragments, gate tool calls and observe lifecycle events.
    `ExternalAgentDriver` owns configuration normalization, Turn resolution,
    compaction and cleanup. `ToolProvider` declares tools and binds executors

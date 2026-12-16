@@ -96,6 +96,18 @@ fn retained_and_saved_results_keep_their_distinct_wire_shapes() {
 }
 
 #[test]
+fn origin_rejects_externally_tagged_objects() {
+    for (fixture, origin) in [
+        (saved(Vec::new()), json!({"saved": null})),
+        (retained(Vec::new()), json!({"retained": null})),
+    ] {
+        let mut value = serde_json::to_value(fixture).unwrap();
+        value["origin"] = origin;
+        assert!(serde_json::from_value::<TurnResultSnapshot>(value).is_err());
+    }
+}
+
+#[test]
 fn origin_rejects_missing_or_mixed_fields() {
     let live = serde_json::to_value(retained(Vec::new())).unwrap();
     let cold: Value = serde_json::to_value(saved(Vec::new())).unwrap();

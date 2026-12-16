@@ -1,7 +1,7 @@
 # In-process owners
 
 > - **Purpose**: Internal architecture and contracts for `minicore-host-core` (`Host -> AgentOwner -> SessionController`).
-> - **Baseline**: `0.17.10` · **Updated**: `2026-12-15`
+> - **Baseline**: `0.22.0` · **Updated**: `2026-12-16`
 > - **Update when**: Changing direct owner modules, persistence/rollback rules, team collaboration, ACP External Agent driver, or usage ledger contracts.
 
 `minicore-host-core` owns the Host -> Agent -> SessionController path. The existing Session task drives a whole Turn and calls the internal `host-runtime` model and tool primitives directly. Memory and persistent Sessions share the same queues, configuration binding and result handling. A connection grants access; it never replaces the target's direct owner.
@@ -19,6 +19,10 @@ confirmation requirements and backend compatibility limits.
 `session.rs` keeps the Controller and `SessionState` (13 focused sub-states) across `transcript/`, `runner/`, `live_output/`, `compactor/`, `query/`, `diagnostics/`, `input`, `loading`, `metadata`, `close`, `deletion`, `retirement`, `observation`, and `team_slot`. `query/` reads actual retained/saved data; `observation` owns event and subscription adaptation. `session/compactor/` prepares a request from the Session's shared history view and retains one manual/automatic commit path. Ordinary steps borrow the same history storage rather than copy a second cumulative history; only actual compaction captures an engine snapshot.
 
 `backend.rs` defines the `HistoryBackend` trait and its `JournalHistory` / `MemoryHistory` implementations (releasing in-memory loaded buffers cleanly on `session.unload` while keeping cold reads available); `resources.rs` defines the execution/compaction/External Agent resource ports. `turn_binding.rs` contains active-Turn authority, while `collaboration.rs` and `team/` implement single-track team collaboration and handoff. Public crate-root exports remain available. Agent shutdown uses the existing strategy type, with monotonic graceful-to-force progression, instead of a numeric phase convention.
+
+`InboxState` keeps delegation associations directly on queued input records.
+`OwnerResources` selects a published configuration generation or a direct
+immutable `ResourceResolver` for Agent and Session owners.
 
 Shared core test fixtures live in `session/tests/support.rs` and `tests/`.
 
@@ -193,9 +197,9 @@ routes through the original Session interaction owner and is exposed by the
 shared transport operation table.
 
 `Host::turn_result_snapshot` also reads actual saved terminal results after
-persistent reopen, without restoring old execution. Retained results include
-their original state/config/LoadId (`origin: retained`); saved-only results carry `terminal`
-and stored content, not invented execution metadata. Current active/finalizing
+persistent reopen, without restoring old execution. `TurnResultSnapshot` carries
+ordered `records` and either `origin: "retained"` with `info`, `config` and
+`load_id`, or `origin: "saved"` with `terminal` after all records. Current active/finalizing
 ownership takes precedence over disk reads (see `src/query.rs`).
 
 Host directory selection (`workspace_roots/list/mkdir`) normally needs no

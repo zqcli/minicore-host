@@ -1,13 +1,16 @@
 # MiniCore Host executable and transports
 
 > - **Purpose**: Standalone Host startup, built-ins and transport ownership.
-> - **Baseline**: `0.21.0` · **Updated**: `2026-12-16`
+> - **Baseline**: `0.22.0` · **Updated**: `2026-12-16`
 > - **Update when**: Changing the executable, built-ins or transport behavior.
 
 `minicore-host` assembles the existing Host owners, canonical persistent storage,
 production resource preparer, stdio and authenticated WSS transports. It is one
 local process, not a daemon manager. TUI embeds the same Host and shared JSON
 configuration loader; each frontend owns its own UI settings.
+
+The SDK re-exports `protocol`, `Host` and `HostResourceBuilder` from
+`minicore_host`. Use `default_host_builder()` for the CLI's resource defaults.
 
 ## Start a Host
 
@@ -318,6 +321,10 @@ never a guessed known class. Unknown methods use `-32601`, malformed requests
 methods without an adapter return `HOST_METHOD_UNAVAILABLE` (1401). Client-to-server notifications are ignored
 and never dispatch `message.send` or other business work.
 
+Within a creation receipt, `result.accepted` carries `MessageAcceptedFacts`
+only when the initial message was accepted. `message.send` returns those facts
+directly in the receipt's `result`.
+
 ## Implemented routing scope
 
 `SUPPORTED_METHODS` contains the 56 SPEC §8 resource routes:
@@ -351,7 +358,7 @@ subscription path. Lists retain basic current-owner results. `turn.result` retur
 - `saved` adds only `terminal`, whose position follows every record. After a
   persistent reopen, this result requires no load or execution restart.
 
-Unknown, missing or mixed top-level fields are rejected. `records` are strictly
+`origin` must be a string. Unknown, missing or mixed top-level fields are rejected. `records` are strictly
 ordered by `position`. Complete items use `record: "item"`; unfinished responses
 use `record: "partial"`. Public response indexes are exposed without Runtime Loop
 IDs, request indexes or provider replay payloads. Example saved result:
