@@ -108,7 +108,7 @@ impl AgySessionManager {
             .spawn(async move {
                 if let Some(live) = slot.lock().await.take() {
                     live.client.session_close(&live.acp_session_id).await;
-                    live.client.shutdown().await;
+                    live.client.shutdown().await?;
                 }
                 Ok(())
             });
@@ -134,10 +134,19 @@ impl AgySessionManager {
             sessions.clear();
         }
         let result = self.tracker.cancel_and_drain().await;
-        if let Some(server) = self.mcp.lock().await.take() {
-            server.shutdown();
+        let mut first_err = result.err().and_then(|mut errors| {
+            if errors.is_empty() {
+                None
+            } else {
+                Some(errors.remove(0))
+            }
+        });
+        if let Some(server) = self.mcp.lock().await.take()
+            && let Err(err) = server.shutdown().await
+        {
+            first_err.get_or_insert(err);
         }
-        result.map_err(|mut errors| errors.remove(0))
+        first_err.map_or(Ok(()), Err)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -161,7 +170,7 @@ impl AgySessionManager {
         {
             Ok(init) => init,
             Err(err) => {
-                client.shutdown().await;
+                let _ = client.shutdown().await;
                 return Err(err);
             }
         };
@@ -176,7 +185,7 @@ impl AgySessionManager {
         let mcp_servers = if mcp_tool_specs.is_empty() {
             Vec::new()
         } else if !init.supports_http_mcp() {
-            client.shutdown().await;
+            let _ = client.shutdown().await;
             return Err(Fault::new(
                 FaultKind::TurnModelRequestFailed,
                 "Antigravity ACP server did not advertise HTTP MCP support",
@@ -210,7 +219,7 @@ impl AgySessionManager {
                     if resumed.session_id.is_empty() {
                         resumed.session_id = resume_id.to_owned();
                     } else if resumed.session_id != resume_id {
-                        client.shutdown().await;
+                        let _ = client.shutdown().await;
                         return Err(Fault::new(
                             FaultKind::TurnModelRequestFailed,
                             "Antigravity resumed a different conversation than requested",
@@ -221,7 +230,7 @@ impl AgySessionManager {
                 Err(err) => {
                     // A saved reference owns this conversation's context. Never
                     // replace a failed resume with an unrelated empty session.
-                    client.shutdown().await;
+                    let _ = client.shutdown().await;
                     return Err(err);
                 }
             }
@@ -262,7 +271,7 @@ async fn open_new_acp_session(
     match client.session_new(params, SESSION_OPEN_TIMEOUT).await {
         Ok(opened) => Ok(opened),
         Err(err) => {
-            client.shutdown().await;
+            let _ = client.shutdown().await;
             Err(err)
         }
     }

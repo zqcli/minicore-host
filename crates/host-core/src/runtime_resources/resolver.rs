@@ -241,6 +241,20 @@ impl ProductionResources {
 }
 
 impl ResourceResolver for ProductionResources {
+    fn external_agent_capabilities(
+        &self,
+    ) -> Vec<minicore_host_protocol::ExternalAgentCapabilityDescription> {
+        self.extensions.external_agent_capabilities()
+    }
+    fn prepare_external_compaction<'a>(
+        &'a self,
+        request: &'a crate::ExternalAgentCompactionRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Fault>> + Send + 'a>> {
+        Box::pin(async move {
+            let _ = self.validate_external_agent_compaction(request).await?;
+            Ok(())
+        })
+    }
     fn compact_external_session(
         self: Arc<Self>,
         request: crate::ExternalAgentCompactionRequest,
@@ -351,7 +365,11 @@ impl ResourceResolver for ProductionResources {
         if config.source.is_external() {
             let driver = self.extensions.require(&config.source)?;
             config.external_agent = driver
-                .normalize_config(config.external_agent.as_deref())?
+                .normalize_config(config.external_agent.as_deref())
+                .map_err(|error| match error.kind() {
+                    Some(FaultKind::AgentConfigInvalid) => session_invalid(error.message()),
+                    _ => error,
+                })?
                 .map(Box::new);
         }
         self.validate(&config)?;

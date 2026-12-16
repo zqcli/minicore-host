@@ -4,16 +4,15 @@ use super::{
 };
 use crate::{
     ExternalAgentCompactionRequest, ExternalAgentCompactionResult, ExternalAgentRunner,
-    QuotaQueryFuture, UsageQuotaRequest, extensions::*,
+    extensions::*,
 };
 use futures_util::future::BoxFuture;
-use minicore_host_protocol::{AgentSource, ExternalAgentConfig, ExternalAgentId, Fault, FaultKind};
+use minicore_host_protocol::{AgentSource, ExternalAgentConfig, ExternalAgentId, Fault};
 use minicore_host_runtime::model::{ModelCredentialSource, ModelUsageSource};
 use std::{
     path::PathBuf,
     sync::{Arc, LazyLock},
 };
-use tokio_util::sync::CancellationToken;
 
 static ID: LazyLock<ExternalAgentId> =
     LazyLock::new(|| "agy".parse().expect("valid agy driver id"));
@@ -23,7 +22,6 @@ pub(super) fn source() -> AgentSource {
 pub(super) const CAPABILITIES: ExternalAgentCapabilities = ExternalAgentCapabilities {
     system_prompt_append: true,
     compaction: true,
-    quota: true,
 };
 
 #[derive(Default)]
@@ -166,20 +164,4 @@ fn account_args(config: &AgyConfig) -> Vec<&str> {
         }
     }
     account
-}
-
-impl QuotaProvider for AgyQuotaReader {
-    fn query_quota(
-        &self,
-        req: UsageQuotaRequest,
-        targets: Vec<DriverQuotaTarget>,
-        cancel: CancellationToken,
-    ) -> QuotaQueryFuture<'_> {
-        Box::pin(async move {
-            tokio::select! {
-                result=self.query(req,targets)=>result,
-                _=cancel.cancelled()=>Err(Fault::new(FaultKind::HostLifecycleUnavailable,"quota query cancelled during shutdown")),
-            }
-        })
-    }
 }

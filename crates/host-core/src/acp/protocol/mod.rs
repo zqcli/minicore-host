@@ -148,6 +148,7 @@ impl AcpClient {
             stdin: AsyncMutex::new(stdin),
             force_cancel: Default::default(),
             child: AsyncMutex::new(Some(child)),
+            io_tasks: AsyncMutex::new(Vec::new()),
             next_id: AtomicU64::new(1),
             pending: Mutex::new(HashMap::new()),
             listeners: Mutex::new(HashMap::new()),
@@ -159,7 +160,10 @@ impl AcpClient {
             auth_prompt_seen: AtomicBool::new(false),
         });
 
-        spawn_io_loops(&inner, stdout, stderr);
+        let tasks = spawn_io_loops(&inner, stdout, stderr);
+        if let Ok(mut guard) = inner.io_tasks.try_lock() {
+            *guard = tasks;
+        }
         Ok(Self { inner })
     }
 
@@ -402,9 +406,34 @@ impl AcpClient {
         transport::force_close(&self.inner);
     }
 
-    pub async fn shutdown(&self) {
+    pub async fn shutdown(&self) -> Result<(), Fault> {
         self.force_close();
-        transport::reap(&self.inner).await;
+        let mut first_err = transport::reap(&self.inner).await.err();
+        let tasks = std::mem::take(&mut *self.inner.io_tasks.lock().await);
+        for mut task in tasks {
+            match tokio::time::timeout(Duration::from_secs(3), &mut task).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    first_err.get_or_insert_with(|| {
+                        Fault::new(
+                            FaultKind::HostInternalUnexpected,
+                            format!("ACP I/O task failed during shutdown: {err}"),
+                        )
+                    });
+                }
+                Err(_) => {
+                    task.abort();
+                    let _ = task.await;
+                    first_err.get_or_insert_with(|| {
+                        Fault::new(
+                            FaultKind::HostInternalUnexpected,
+                            "timed out waiting for ACP I/O task shutdown",
+                        )
+                    });
+                }
+            }
+        }
+        first_err.map_or(Ok(()), Err)
     }
 
     pub async fn notify(&self, method: &str, params: Value) -> Result<(), Fault> {

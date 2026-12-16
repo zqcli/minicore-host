@@ -16,6 +16,10 @@ impl SessionController {
                 .await;
             return;
         };
+        if let Err(fault) = resolver.prepare_external_compaction(&request).await {
+            self.fail_compaction(binding, fault).await;
+            return;
+        }
         if let Err(fault) = self.prepare_external(binding, epoch, &request).await {
             self.fail_compaction(binding, fault).await;
             return;

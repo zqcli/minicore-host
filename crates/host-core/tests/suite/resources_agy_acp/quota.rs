@@ -2,6 +2,78 @@ use super::*;
 use minicore_host_core::acp::AgyQuotaReader;
 
 #[tokio::test]
+async fn quota_filters_before_launch_and_redacts_configuration_errors() {
+    let root = tempfile::tempdir().unwrap();
+    let log = root.path().join("probes");
+    let command = write_mock_agy(root.path());
+    let target = |profile: &str, env| DriverQuotaTarget {
+        agent_name: format!("agent-{profile}"),
+        source: AgentSource::External("agy".parse().unwrap()),
+        external_agent: Some(
+            AgyConfig {
+                command: Some(command.display().to_string()),
+                profile_dir: Some(root.path().join(profile).display().to_string()),
+                env,
+                ..Default::default()
+            }
+            .canonical()
+            .unwrap(),
+        ),
+    };
+    let valid = target(
+        "other",
+        BTreeMap::from([("MOCK_AGY_QUOTA_LOG".into(), log.display().to_string())]),
+    );
+    let broken = target(
+        "broken",
+        BTreeMap::from([
+            (
+                "PRIVATE_KEY_NAME".into(),
+                "$MINICORE_QUOTA_UNSET_TEST_913733".into(),
+            ),
+            ("PRIVATE_LITERAL".into(), "fixture-private-value".into()),
+        ]),
+    );
+    let reader = AgyQuotaReader::new();
+    let result = reader
+        .query(
+            UsageQuotaRequest {
+                force: true,
+                profile: Some("broken".into()),
+            },
+            vec![valid, broken.clone()],
+        )
+        .await
+        .unwrap();
+    assert!(!log.exists());
+    assert_eq!(result.profiles.len(), 1);
+    let row = &result.profiles[0];
+    assert_eq!(row.profile, "broken");
+    assert_eq!(row.agents, ["agent-broken"]);
+    assert_eq!(row.status, QuotaStatus::Error);
+    assert!(row.message.is_some() && row.groups.is_empty());
+    let public = serde_json::to_string(row).unwrap();
+    for private in [
+        "PRIVATE_KEY_NAME",
+        "MINICORE_QUOTA_UNSET_TEST",
+        "fixture-private-value",
+    ] {
+        assert!(!public.contains(private));
+    }
+    let result = reader
+        .query(
+            UsageQuotaRequest {
+                force: true,
+                profile: Some("other".into()),
+            },
+            vec![broken],
+        )
+        .await
+        .unwrap();
+    assert!(result.profiles.is_empty());
+}
+
+#[tokio::test]
 async fn quota_cache_separates_effective_environment_and_auth_without_exposing_them() {
     let root = tempfile::tempdir().unwrap();
     let command = write_mock_agy(root.path());

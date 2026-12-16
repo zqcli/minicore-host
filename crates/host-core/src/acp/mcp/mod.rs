@@ -24,7 +24,8 @@ use subtle::ConstantTimeEq;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
-    sync::Notify,
+    sync::{Mutex as AsyncMutex, Notify},
+    task::{JoinHandle, JoinSet},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -149,6 +150,7 @@ pub struct McpServer {
     admission_seq: Arc<AtomicU64>,
     tenants: Arc<Mutex<HashMap<String, Arc<TenantState>>>>,
     shutdown: CancellationToken,
+    accept_task: Arc<AsyncMutex<Option<JoinHandle<()>>>>,
 }
 
 fn next_seq(seq: &AtomicU64) -> Option<u64> {
@@ -184,8 +186,10 @@ impl McpServer {
         let seq = admission_seq.clone();
         let accept_tenants = Arc::clone(&tenants);
         let accept_shutdown = shutdown.clone();
-        tokio::spawn(async move {
+        let accept_task = tokio::spawn(async move {
+            let mut conns = JoinSet::new();
             loop {
+                while conns.try_join_next().is_some() {}
                 tokio::select! {
                     _ = accept_shutdown.cancelled() => break,
                     accepted = listener.accept() => {
@@ -194,7 +198,7 @@ impl McpServer {
                                 let Some(conn_seq) = next_seq(&seq) else { break };
                                 let tenants = Arc::clone(&accept_tenants);
                                 let shutdown = accept_shutdown.clone();
-                                tokio::spawn(async move {
+                                conns.spawn(async move {
                                     tokio::select! {
                                         biased;
                                         _ = shutdown.cancelled() => {},
@@ -207,6 +211,7 @@ impl McpServer {
                     }
                 }
             }
+            conns.shutdown().await;
         });
 
         Ok(Self {
@@ -214,6 +219,7 @@ impl McpServer {
             admission_seq,
             tenants,
             shutdown,
+            accept_task: Arc::new(AsyncMutex::new(Some(accept_task))),
         })
     }
 
@@ -240,8 +246,26 @@ impl McpServer {
         })
     }
 
-    pub fn shutdown(&self) {
+    pub async fn shutdown(&self) -> Result<(), Fault> {
         self.shutdown.cancel();
+        let Some(mut task) = self.accept_task.lock().await.take() else {
+            return Ok(());
+        };
+        match tokio::time::timeout(Duration::from_secs(3), &mut task).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => Err(Fault::new(
+                FaultKind::HostInternalUnexpected,
+                format!("MCP server shutdown task failed: {err}"),
+            )),
+            Err(_) => {
+                task.abort();
+                let _ = task.await;
+                Err(Fault::new(
+                    FaultKind::HostInternalUnexpected,
+                    "timed out waiting for MCP server shutdown",
+                ))
+            }
+        }
     }
 }
 

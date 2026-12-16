@@ -3,6 +3,33 @@ use crate::DIRECT_NETWORK;
 use minicore_host_protocol::{ToolBinding, WorkspaceRef};
 use minicore_host_provider::{OpenAiChatConfig, OpenAiChatModel, SecretApiKey};
 use minicore_host_runtime::model::{ModelDescriptor, ModelLimits, ModelMessage, ModelRequest};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+#[derive(Default)]
+struct SchemaOnly(AtomicUsize);
+impl crate::extensions::ToolProvider for SchemaOnly {
+    fn extension_id(&self) -> &str {
+        "fixture"
+    }
+    fn specs(&self) -> Vec<ToolSpec> {
+        vec![
+            ToolSpec::new(
+                "extension_echo".parse().unwrap(),
+                "Fixture echo",
+                serde_json::json!({"type":"object"}),
+            )
+            .unwrap(),
+        ]
+    }
+    fn bind(
+        &self,
+        _: &crate::ToolId,
+        _: crate::extensions::ToolBindContext,
+    ) -> Result<Arc<dyn minicore_host_runtime::tools::Tool>, Fault> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Err(session_invalid("compaction must not bind tools"))
+    }
+}
 
 #[tokio::test]
 async fn production_compaction_resolver_normalizes_tools_and_rejects_invalid_selections() {
@@ -26,7 +53,17 @@ async fn production_compaction_resolver_normalizes_tools_and_rejects_invalid_sel
         SecretApiKey::new("fixture-only").unwrap(),
     )
     .unwrap();
-    let sorted = ["apply_patch", "bash", "edit", "read", "write"];
+    let sorted = [
+        "apply_patch",
+        "bash",
+        "edit",
+        "extension_echo",
+        "read",
+        "write",
+    ];
+    let provider = Arc::new(SchemaOnly::default());
+    let mut extensions = crate::acp::builtins().unwrap();
+    extensions.register_tool_provider(provider.clone()).unwrap();
     let resources = Arc::new(ProductionResources {
         workspaces: Arc::default(),
         models: [(config.model.clone(), PreparedModel::Chat(Arc::new(model)))].into(),
@@ -43,15 +80,29 @@ async fn production_compaction_resolver_normalizes_tools_and_rejects_invalid_sel
         enabled: sorted.iter().map(|name| (*name).into()).collect(),
         prompts: HostPrompts::default(),
         model_retries: 1,
-        extensions: crate::acp::builtins().unwrap(),
+        extensions,
         team_tails: TeamTailRegistry::default(),
         session_prefixes: SessionPrefixCache::default(),
     });
     let mut expected = None;
     for names in [
         sorted,
-        ["read", "write", "apply_patch", "edit", "bash"],
-        ["write", "read", "edit", "bash", "apply_patch"],
+        [
+            "read",
+            "write",
+            "apply_patch",
+            "edit",
+            "bash",
+            "extension_echo",
+        ],
+        [
+            "extension_echo",
+            "write",
+            "read",
+            "edit",
+            "bash",
+            "apply_patch",
+        ],
     ] {
         config.tools = names
             .iter()
@@ -88,6 +139,7 @@ async fn production_compaction_resolver_normalizes_tools_and_rejects_invalid_sel
         )
         .unwrap();
     }
+    assert_eq!(provider.0.load(Ordering::SeqCst), 0);
     config.tools.push(config.tools[0].clone());
     let error = resources
         .clone()

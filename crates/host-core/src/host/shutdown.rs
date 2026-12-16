@@ -44,7 +44,13 @@ impl Host {
                 (s.lifecycle, s.shutdown_strategy),
                 s.shutdown_strategy.is_none(),
             );
-            if first && exec.is_none() {
+            let escalate_failed = s.lifecycle == HostLifecycle::Stopping
+                && s.shutdown_fault.is_some()
+                && s.shutdown_task.is_none()
+                && s.shutdown_strategy == Some(HostShutdownStrategy::Graceful)
+                && req.strategy == HostShutdownStrategy::Force;
+            let spawn_worker = first || escalate_failed;
+            if spawn_worker && exec.is_none() {
                 return Err(Fault::new(
                     FaultKind::HostLifecycleUnavailable,
                     "shutdown requires live Tokio runtime",
@@ -66,7 +72,7 @@ impl Host {
                 };
                 self.access.set_host_lifecycle_owned(s.lifecycle);
             }
-            if first {
+            if spawn_worker {
                 let (owner, op) = (Arc::clone(self), req.operation_id.clone());
                 s.shutdown_task = Some(
                     exec.expect("executor").spawn(
@@ -237,7 +243,11 @@ impl Host {
                 })
         {
             let fault = fault.ensure_diagnostic_id();
-            self.lock_state().shutdown_fault = Some(fault.clone());
+            {
+                let mut s = self.lock_state();
+                s.shutdown_fault = Some(fault.clone());
+                s.shutdown_task.take();
+            }
             self.shutdown_failure_record("resources", mode, op, &fault)
                 .emit();
             self.notify_process();

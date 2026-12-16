@@ -52,6 +52,7 @@ macro_rules! methods {
 methods! {
     HostInfo, "host.info", Query, Read;
     HostConfigGet, "host.config.get", Query, Read;
+    HostExtensions, "host.extensions", Query, Read;
     HostReload, "host.reload", Command, Operate;
     HostShutdown, "host.shutdown", Command, Operate;
     AgentCreate, "agent.create", CommandWithDelivery, Operate;

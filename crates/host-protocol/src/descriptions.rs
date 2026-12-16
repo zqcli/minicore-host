@@ -1,5 +1,5 @@
 //! Sanitized, secret-free Host configuration and resource description DTOs
-//! returned by `host.config.get`, `provider.list`, `model.list`, and `network.list`.
+//! returned by `host.config.get`, `host.extensions`, `provider.list`, `model.list`, and `network.list`.
 //!
 //! No raw credentials, literal header values, or `InlineSecrets` can exist here.
 
@@ -8,8 +8,26 @@ use std::net::SocketAddr;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AgentSource, ConfigRevision, ExternalAgentId, ModelRef, ReasoningPreference, WebSearchMode,
+    AgentSource, ConfigRevision, ExternalAgentId, HostIncarnation, ModelRef, ReasoningPreference,
+    WebSearchMode,
 };
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalAgentCapabilityDescription {
+    pub id: ExternalAgentId,
+    pub supports_quota: bool,
+    pub supports_compaction: bool,
+}
+
+/// External agent capabilities from one published Host configuration.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostExtensionsSnapshot {
+    pub host_incarnation: HostIncarnation,
+    pub config_revision: ConfigRevision,
+    pub external_agents: Vec<ExternalAgentCapabilityDescription>,
+}
 
 /// Built-in reserved outbound network name representing a direct connection
 /// using the OS system root certificate store merged with `webpki-roots`.

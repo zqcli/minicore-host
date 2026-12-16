@@ -157,7 +157,7 @@ async fn mcp_server_handles_auth_list_and_sse_tool_call() {
     assert!(called.contains("echo:hc_0:"));
     let recorded = sink.history.lock().unwrap().pop().unwrap();
     assert_eq!(recorded.outcome, ToolResultOutcome::Success);
-    server.shutdown();
+    server.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -208,7 +208,7 @@ async fn mcp_tool_call_appends_current_team_tail_without_polluting_native_result
         "persisted native tool result must remain unpolluted: {}",
         recorded.output.content().as_str()
     );
-    server.shutdown();
+    server.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -260,7 +260,7 @@ async fn mcp_http_disconnect_cancels_in_flight_tool_without_cancelling_turn() {
     assert!(response.contains("echo:hc_1:"));
     assert_eq!(sink.history.lock().unwrap().len(), 1);
     assert!(!turn_cancel.is_cancelled());
-    server.shutdown();
+    server.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -319,7 +319,7 @@ async fn connection_accepted_during_first_turn_cannot_enter_replacement_turn() {
         .await
         .contains("echo:hc_0:{}")
     );
-    server.shutdown();
+    server.shutdown().await.unwrap();
 }
 
 #[test]

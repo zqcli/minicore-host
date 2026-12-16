@@ -255,6 +255,7 @@ macro_rules! operations {
 operations! {
     Info, HostInfo, EmptyRequest => HostInfo, |h, c, _p| { h.info(&c) };
     GetConfig, HostConfigGet, EmptyRequest => HostConfigDescription, |h, c, _p| { h.config_get(&c) };
+    HostExtensions, HostExtensions, EmptyRequest => HostExtensionsSnapshot, |h, c, _p| { h.extensions(&c) };
     Reload, HostReload, HostReloadRequest => HostReloadResult, |h, c, p| { h.reload(&c, p).await };
     ListProviders, ProviderList, EmptyRequest => Vec<ProviderDescription>, |h, c, _p| { h.provider_list(&c) };
     ListModels, ModelList, EmptyRequest => Vec<ModelDescription>, |h, c, _p| { h.model_list(&c) };

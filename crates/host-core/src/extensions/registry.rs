@@ -3,7 +3,8 @@ use super::{
 };
 use crate::{HookRegistry, QuotaQueryFuture, ToolId, UsageQuotaRequest, UsageQuotaResult};
 use minicore_host_protocol::{
-    AgentSource, ExternalAgentId, Fault, FaultKind, HostIncarnation, SessionId,
+    AgentSource, ExternalAgentCapabilityDescription, ExternalAgentId, Fault, FaultKind,
+    HostIncarnation, SessionId,
 };
 use minicore_host_runtime::tools::ToolSpec;
 use std::{
@@ -50,18 +51,40 @@ impl ExtensionRegistry {
         self.quotas.insert(id, provider);
         Ok(())
     }
-    pub fn register_tool(
-        &mut self,
-        id: ToolId,
-        spec: ToolSpec,
-        provider: Arc<dyn ToolProvider>,
-    ) -> Result<(), Fault> {
-        if id.is_reserved() || &id.name != spec.name() || self.tools.contains_key(id.name.as_str())
-        {
-            return Err(invalid("invalid or duplicate extension tool"));
+    pub fn has_quota_provider(&self, id: &ExternalAgentId) -> bool {
+        self.quotas.contains_key(id)
+    }
+    pub(crate) fn external_agent_capabilities(&self) -> Vec<ExternalAgentCapabilityDescription> {
+        self.drivers
+            .values()
+            .map(|driver| ExternalAgentCapabilityDescription {
+                id: driver.id().clone(),
+                supports_quota: self.has_quota_provider(driver.id()),
+                supports_compaction: driver.capabilities().compaction,
+            })
+            .collect()
+    }
+    pub fn register_tool_provider(&mut self, provider: Arc<dyn ToolProvider>) -> Result<(), Fault> {
+        let extension_id = provider.extension_id();
+        if matches!(extension_id.trim(), "" | "core") {
+            return Err(invalid("invalid or reserved tool extension id"));
         }
-        self.tools
-            .insert(id.name.as_str().to_owned(), (id, spec, provider));
+        // ToolSpec already carries a validated ToolName. Publish all names atomically.
+        let mut pending = BTreeMap::new();
+        for spec in provider.specs() {
+            let id = ToolId {
+                extension_id: extension_id.to_owned(),
+                name: spec.name().clone(),
+            };
+            let name = id.name.as_str();
+            if id.is_reserved() || self.tools.contains_key(name) || pending.contains_key(name) {
+                return Err(invalid(format!(
+                    "reserved or duplicate extension tool {name}"
+                )));
+            }
+            pending.insert(name.to_owned(), (id, spec, Arc::clone(&provider)));
+        }
+        self.tools.append(&mut pending);
         Ok(())
     }
     pub fn set_hooks(&mut self, hooks: Arc<HookRegistry>) {
@@ -126,22 +149,23 @@ impl ExtensionRegistry {
         targets: Vec<DriverQuotaTarget>,
     ) -> QuotaQueryFuture<'_> {
         Box::pin(async move {
-            let mut grouped = BTreeMap::<_, Vec<_>>::new();
+            let mut grouped = BTreeMap::new();
             for target in targets {
-                if let AgentSource::External(id) = &target.source {
-                    grouped.entry(id.clone()).or_default().push(target);
+                if let AgentSource::External(id) = &target.source
+                    && let Some((key, provider)) = self.quotas.get_key_value(id)
+                {
+                    let (_, batch) = grouped.entry(key).or_insert_with(|| (provider, Vec::new()));
+                    batch.push(target);
                 }
             }
             let mut result = UsageQuotaResult::default();
-            for (id, targets) in grouped {
-                if let Some(provider) = self.quotas.get(&id) {
-                    result.profiles.extend(
-                        provider
-                            .query_quota(req.clone(), targets, self.token())
-                            .await?
-                            .profiles,
-                    );
-                }
+            for (provider, targets) in grouped.into_values() {
+                result.profiles.extend(
+                    provider
+                        .query_quota(req.clone(), targets, self.token())
+                        .await?
+                        .profiles,
+                );
             }
             Ok(result)
         })
@@ -163,4 +187,63 @@ impl ExtensionRegistry {
 }
 fn invalid(message: impl Into<String>) -> Fault {
     Fault::new(FaultKind::HostConfigInvalid, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Probe(AgentSource, AtomicUsize);
+    impl QuotaProvider for Probe {
+        fn query_quota(
+            &self,
+            req: UsageQuotaRequest,
+            targets: Vec<DriverQuotaTarget>,
+            _: CancellationToken,
+        ) -> QuotaQueryFuture<'_> {
+            assert!(req.force);
+            assert_eq!(req.profile.as_deref(), Some("selected"));
+            assert_eq!(targets.len(), 1);
+            assert_eq!(targets[0].source, self.0);
+            self.1.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(UsageQuotaResult::default()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn routes_only_matching_quota_targets_with_the_full_request() {
+        let mut registry = ExtensionRegistry::default();
+        let mut probes = Vec::new();
+        let target = |source| DriverQuotaTarget {
+            agent_name: "fixture".into(),
+            source,
+            external_agent: None,
+        };
+        let mut targets = vec![
+            target(AgentSource::Native),
+            target(AgentSource::External("other".parse().unwrap())),
+        ];
+        for name in ["one", "two"] {
+            let id: ExternalAgentId = name.parse().unwrap();
+            let source = AgentSource::External(id.clone());
+            let probe = Arc::new(Probe(source.clone(), AtomicUsize::default()));
+            registry.register_quota(id, probe.clone()).unwrap();
+            probes.push(probe);
+            targets.push(target(source));
+        }
+        registry
+            .query_quota(
+                UsageQuotaRequest {
+                    force: true,
+                    profile: Some("selected".into()),
+                },
+                targets,
+            )
+            .await
+            .unwrap();
+        for probe in probes {
+            assert_eq!(probe.1.load(Ordering::SeqCst), 1);
+        }
+    }
 }

@@ -78,7 +78,7 @@ impl AgyExternalAgentRunner {
         if needs_spawn {
             if let Some(old) = live_guard.take() {
                 old.client.session_close(&old.acp_session_id).await;
-                old.client.shutdown().await;
+                let _ = old.client.shutdown().await;
             }
             let opened = self
                 .manager
@@ -237,7 +237,7 @@ impl AgyExternalAgentRunner {
                 .finish(None, request.cancellation.is_cancelled())
                 .await;
             if let Some(old) = live_guard.take() {
-                old.client.shutdown().await;
+                let _ = old.client.shutdown().await;
             }
             flush?;
         }

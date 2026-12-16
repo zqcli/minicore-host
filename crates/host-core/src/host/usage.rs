@@ -303,14 +303,13 @@ impl Host {
         caller: &CallerContext,
         req: UsageQuotaRequest,
     ) -> Result<UsageQuotaResult, Fault> {
-        let targets: Vec<_> = self.access.read(caller, || {
-            Ok(self
-                .lock_state()
-                .agents
-                .values()
-                .filter_map(|a| a.quota_target_owned())
-                .collect())
+        let agents: Vec<_> = self.access.read(caller, || {
+            Ok(self.lock_state().agents.values().cloned().collect())
         })?;
+        let targets: Vec<_> = agents
+            .into_iter()
+            .filter_map(|a| a.quota_target_owned())
+            .collect();
         if targets.is_empty() {
             return Ok(UsageQuotaResult::default());
         }

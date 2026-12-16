@@ -327,26 +327,18 @@ impl AgentOwner {
                 .map_err(|f| ("resources", f))?;
         }
         let res = self.resources_owned().map_err(|f| ("resources", f))?;
-        let is_fork = prep.fork.is_some();
-        prep.config = tokio::task::spawn_blocking(move || {
-            if is_fork {
-                res.validate(&prep.config)?;
-                Ok(prep.config)
-            } else {
-                res.prepare_session_config(prep.config)
-            }
-        })
-        .await
-        .map_err(|_| {
-            (
-                "resources",
-                err(
-                    FaultKind::AgentInternalUnexpected,
-                    "Session validation panicked",
-                ),
-            )
-        })?
-        .map_err(|f| ("resources", f))?;
+        prep.config = tokio::task::spawn_blocking(move || res.prepare_session_config(prep.config))
+            .await
+            .map_err(|_| {
+                (
+                    "resources",
+                    err(
+                        FaultKind::AgentInternalUnexpected,
+                        "Session validation panicked",
+                    ),
+                )
+            })?
+            .map_err(|f| ("resources", f))?;
         if !prep.cfg_creation {
             self.access
                 .ensure_execution_owned()

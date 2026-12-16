@@ -57,6 +57,18 @@ enum PreparedProvider {
 }
 
 impl HostResourceBuilder {
+    pub fn with_extension(
+        mut self,
+        package: impl crate::extensions::ExtensionPackage,
+    ) -> Result<Self, Fault> {
+        package.register(&mut self.extensions)?;
+        Ok(self)
+    }
+    /// Replace the complete registry, including built-in drivers and hooks.
+    pub fn with_extensions(mut self, extensions: ExtensionRegistry) -> Self {
+        self.extensions = extensions;
+        self
+    }
     pub fn with_hooks(mut self, hooks: Arc<crate::HookRegistry>) -> Self {
         self.extensions.set_hooks(hooks);
         self

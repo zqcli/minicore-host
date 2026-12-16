@@ -30,6 +30,11 @@ impl HostClient {
     pub async fn config(&self, options: CallOptions) -> Result<HostConfigDescription, CallError> {
         self.call(GetConfig(EmptyRequest {}), options).await
     }
+    /// Read external agent capabilities for the current configuration revision.
+    pub async fn host_extensions(&self) -> Result<HostExtensionsSnapshot, CallError> {
+        self.call(HostExtensions(EmptyRequest {}), CallOptions::default())
+            .await
+    }
     /// Reread the startup-bound directory at the Host configuration owner and
     /// await its terminal reload result.
     pub async fn reload(

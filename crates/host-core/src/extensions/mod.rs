@@ -11,7 +11,10 @@ pub use shutdown_tracker::ShutdownTracker;
 
 use crate::{QuotaQueryFuture, ToolId, UsageQuotaRequest};
 use minicore_host_protocol::{AgentSource, ExternalAgentConfig, Fault, HostIncarnation, SessionId};
-use minicore_host_runtime::{diagnostics::Context, tools::Tool};
+use minicore_host_runtime::{
+    diagnostics::Context,
+    tools::{Tool, ToolSpec},
+};
 use std::{path::PathBuf, sync::Arc};
 use tokio_util::sync::CancellationToken;
 
@@ -52,5 +55,8 @@ pub struct ToolBindContext {
 }
 
 pub trait ToolProvider: Send + Sync + 'static {
+    fn extension_id(&self) -> &str;
+    /// Static declarations; registration never creates an executor.
+    fn specs(&self) -> Vec<ToolSpec>;
     fn bind(&self, id: &ToolId, ctx: ToolBindContext) -> Result<Arc<dyn Tool>, Fault>;
 }

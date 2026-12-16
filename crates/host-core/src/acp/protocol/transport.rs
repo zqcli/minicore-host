@@ -38,6 +38,7 @@ pub(super) struct ClientInner {
     pub(super) force_cancel: CancellationToken,
     pub(super) stdin: AsyncMutex<ChildStdin>,
     pub(super) child: AsyncMutex<Option<Child>>,
+    pub(super) io_tasks: AsyncMutex<Vec<tokio::task::JoinHandle<()>>>,
     pub(super) next_id: AtomicU64,
     pub(super) pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value, RpcErrorPayload>>>>,
     pub(super) listeners: Mutex<HashMap<String, SessionListener>>,
@@ -57,22 +58,24 @@ pub(super) fn spawn_io_loops(
     inner: &Arc<ClientInner>,
     stdout: ChildStdout,
     stderr: Option<ChildStderr>,
-) {
+) -> Vec<tokio::task::JoinHandle<()>> {
+    let mut tasks = Vec::with_capacity(2);
     if let Some(stderr) = stderr {
         let err_inner = Arc::clone(inner);
-        tokio::spawn(async move {
+        tasks.push(tokio::spawn(async move {
             stderr_loop(err_inner, stderr).await;
-        });
+        }));
     }
 
     let read_inner = Arc::clone(inner);
-    tokio::spawn(async move {
+    tasks.push(tokio::spawn(async move {
         tokio::select! {
             _ = read_inner.force_cancel.cancelled() => {},
             _ = stdout_loop(read_inner.clone(), stdout) => {},
         }
-        reap(&read_inner).await;
-    });
+        let _ = reap(&read_inner).await;
+    }));
+    tasks
 }
 
 async fn stderr_loop(inner: Arc<ClientInner>, stderr: ChildStderr) {
@@ -150,20 +153,45 @@ pub(super) fn force_close(inner: &ClientInner) {
     fail_all_pending(inner, -32001, "ACP transport closed");
 }
 
-pub(super) async fn reap(inner: &ClientInner) {
+pub(super) async fn reap(inner: &ClientInner) -> Result<(), Fault> {
     let mut child = inner.child.lock().await;
     let Some(process) = child.as_mut() else {
-        return;
+        return Ok(());
     };
+    if let Ok(Some(_)) = process.try_wait() {
+        child.take();
+        return Ok(());
+    }
     if let Err(err) = process.start_kill() {
-        tracing::error!(%err,"failed to kill ACP process");
+        if let Ok(Some(_)) = process.try_wait() {
+            child.take();
+            return Ok(());
+        }
+        tracing::error!(%err, "failed to kill ACP process");
+        return Err(Fault::new(
+            FaultKind::HostInternalUnexpected,
+            format!("failed to kill ACP process: {err}"),
+        ));
     }
     match tokio::time::timeout(Duration::from_secs(3), process.wait()).await {
         Ok(Ok(_)) => {
             child.take();
+            Ok(())
         }
-        Ok(Err(err)) => tracing::error!(%err,"failed to reap ACP process"),
-        Err(_) => tracing::error!("timed out reaping ACP process"),
+        Ok(Err(err)) => {
+            tracing::error!(%err, "failed to reap ACP process");
+            Err(Fault::new(
+                FaultKind::HostInternalUnexpected,
+                format!("failed to reap ACP process: {err}"),
+            ))
+        }
+        Err(_) => {
+            tracing::error!("timed out reaping ACP process");
+            Err(Fault::new(
+                FaultKind::HostInternalUnexpected,
+                "timed out reaping ACP process",
+            ))
+        }
     }
 }
 

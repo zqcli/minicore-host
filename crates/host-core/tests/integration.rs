@@ -25,6 +25,8 @@ mod discovery;
 mod entity_retirement;
 #[path = "suite/extension_golden.rs"]
 mod extension_golden;
+#[path = "suite/extension_tools.rs"]
+mod extension_tools;
 #[path = "suite/history_continuation.rs"]
 mod history_continuation;
 #[path = "suite/host_shutdown.rs"]

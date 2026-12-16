@@ -137,7 +137,6 @@ pub struct ExternalAgentTurnRequest {
 pub struct ExternalAgentCapabilities {
     pub system_prompt_append: bool,
     pub compaction: bool,
-    pub quota: bool,
 }
 
 /// Turn execution contract implemented by external agent integrations.
@@ -168,6 +167,9 @@ pub struct BoundExternalAgentResources {
 /// The application composes resources. An immutable result is bound for the
 /// whole public Turn. No default substitution.
 pub trait ResourceResolver: Send + Sync + 'static {
+    fn external_agent_capabilities(&self) -> Vec<ExternalAgentCapabilityDescription> {
+        Vec::new()
+    }
     fn ensure_driver(&self, source: &AgentSource) -> Result<(), Fault> {
         if source.is_external() {
             return Err(Fault::new(
@@ -224,6 +226,14 @@ pub trait ResourceResolver: Send + Sync + 'static {
         _binding: PreparedTurnBinding,
     ) -> ExternalAgentResourceFuture<'a> {
         Box::pin(async { Ok(None) })
+    }
+    /// Compacts an existing external conversation using its original backend.
+    fn prepare_external_compaction<'a>(
+        &'a self,
+        request: &'a ExternalAgentCompactionRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<(), Fault>> + Send + 'a>> {
+        let result = self.validate(&request.config);
+        Box::pin(async move { result })
     }
     /// Compacts an existing external conversation using its original backend.
     fn compact_external_session(

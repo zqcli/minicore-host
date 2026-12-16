@@ -256,6 +256,65 @@ pub fn resolve_agy_launch_with_home(
     external_agent: Option<&ExternalAgentConfig>,
     user_home: &Path,
 ) -> Result<AgyLaunchSpec, Fault> {
+    launch_for_profile(
+        AgyProfile::resolve(external_agent, user_home)?,
+        external_agent,
+    )
+}
+
+/// Resolve only the public profile identity before quota filtering. Environment
+/// expansion and filesystem inspection belong to the selected launch only.
+pub(super) struct AgyProfile {
+    pub name: String,
+    root: Option<PathBuf>,
+    gemini_dir: PathBuf,
+}
+
+impl AgyProfile {
+    pub(super) fn resolve(
+        external_agent: Option<&ExternalAgentConfig>,
+        user_home: &Path,
+    ) -> Result<Self, Fault> {
+        let raw = external_agent
+            .and_then(|cfg| cfg.entries().iter().find(|(key, _)| key == "profile_dir"))
+            .and_then(|(_, value)| value.as_str());
+        let Some(raw) = raw else {
+            return Ok(Self {
+                name: "default".into(),
+                root: None,
+                gemini_dir: user_home.join(".gemini"),
+            });
+        };
+        // ACP runs in the session workspace; quota probes run in the Host directory.
+        let root = std::path::absolute(expand_tilde(raw, user_home)).map_err(|e| {
+            Fault::new(
+                FaultKind::SessionResourceMissing,
+                format!("cannot resolve AGY profile directory: {e}"),
+            )
+        })?;
+        let name = root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("custom")
+            .to_owned();
+        Ok(Self {
+            name,
+            gemini_dir: root.join("gemini"),
+            root: Some(root),
+        })
+    }
+}
+
+pub(super) fn launch_for_profile(
+    profile: AgyProfile,
+    external_agent: Option<&ExternalAgentConfig>,
+) -> Result<AgyLaunchSpec, Fault> {
+    let AgyProfile {
+        name: profile_name,
+        root,
+        gemini_dir,
+    } = profile;
     let cfg = external_agent
         .map(AgyConfig::decode)
         .transpose()?
@@ -277,22 +336,7 @@ pub fn resolve_agy_launch_with_home(
     let mut env = clean_base_env();
     env.insert("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "true".into());
 
-    let (profile_name, gemini_dir) = if let Some(raw_profile) = &cfg.profile_dir {
-        // ACP runs in the session workspace; quota probes run in the Host directory.
-        let profile_root =
-            std::path::absolute(expand_tilde(raw_profile, user_home)).map_err(|e| {
-                Fault::new(
-                    FaultKind::SessionResourceMissing,
-                    format!("cannot resolve AGY profile directory: {e}"),
-                )
-            })?;
-        let name = profile_root
-            .file_name()
-            .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("custom")
-            .to_owned();
-        let gemini_dir = profile_root.join("gemini");
+    if let Some(profile_root) = root {
         let home_dir = profile_root.join("home");
         let tmp_dir = profile_root.join("tmp");
         if home_dir.is_dir() {
@@ -308,10 +352,7 @@ pub fn resolve_agy_launch_with_home(
         // Prevent macOS/OS keyring collision across multiple isolated AGY profiles.
         env.entry("SSH_CONNECTION".into())
             .or_insert_with(|| "127.0.0.1 0 127.0.0.1 0".into());
-        (name, gemini_dir)
-    } else {
-        ("default".to_owned(), user_home.join(".gemini"))
-    };
+    }
 
     // Apply explicit user-configured external agent env overrides (`"$ENV_VAR"` expanded safely).
     for (key, raw_val) in &cfg.env {

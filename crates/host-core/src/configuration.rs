@@ -231,7 +231,9 @@ impl ConfigurationOwner {
             .expect("Host configuration mutex poisoned");
         (state.saving, state.save_fault.clone())
     }
-    fn resources(snapshot: &PublishedConfiguration) -> Result<Arc<dyn ResourceResolver>, Fault> {
+    pub(crate) fn resources(
+        snapshot: &PublishedConfiguration,
+    ) -> Result<Arc<dyn ResourceResolver>, Fault> {
         snapshot.resources.clone().ok_or_else(|| {
             Fault::new(
                 FaultKind::HostLifecycleUnavailable,
@@ -260,6 +262,14 @@ impl ConfigurationOwner {
     }
 }
 impl ResourceResolver for ConfigurationOwner {
+    fn external_agent_capabilities(&self) -> Vec<ExternalAgentCapabilityDescription> {
+        self.snapshot()
+            .resources
+            .as_ref()
+            .map_or_else(Vec::new, |resources| {
+                resources.external_agent_capabilities()
+            })
+    }
     fn ensure_driver(&self, source: &AgentSource) -> Result<(), Fault> {
         Self::resources(&self.snapshot())?.ensure_driver(source)
     }

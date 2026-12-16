@@ -120,7 +120,9 @@ impl ExternalAgentRunner for ScriptedModel {
                 _ => unreachable!("unexpected fixture Turn"),
             }
             sink.commit_history_items(vec![reported_response(request.loop_id, 1_820_000)])
-                .await
+                .await?;
+            let _ = sink.try_complete_turn().await?;
+            Ok(())
         })
     }
 }

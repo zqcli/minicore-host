@@ -37,7 +37,7 @@ impl AgySessionManager {
         }) {
             if let Some(old) = guard.take() {
                 old.client.session_close(&old.acp_session_id).await;
-                old.client.shutdown().await;
+                let _ = old.client.shutdown().await;
             }
             // Resume the original conversation without replacing its bound prompt.
             // Utility work never binds executable Host tools. A later Turn restores
@@ -107,7 +107,7 @@ impl AgySessionManager {
             Err(fault) => {
                 // A failed/timed-out request must not leak work into the next Turn.
                 if let Some(old) = guard.take() {
-                    old.client.shutdown().await;
+                    let _ = old.client.shutdown().await;
                 }
                 CompactionOutcome::Failed { fault }
             }

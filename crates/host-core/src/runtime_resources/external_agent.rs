@@ -84,10 +84,10 @@ impl PreparedModel {
 }
 
 impl ProductionResources {
-    pub(super) async fn prepare_external_agent_compaction(
+    pub(super) async fn validate_external_agent_compaction(
         &self,
-        request: crate::ExternalAgentCompactionRequest,
-    ) -> Result<crate::ExternalAgentCompactionResult, Fault> {
+        request: &crate::ExternalAgentCompactionRequest,
+    ) -> Result<(std::path::PathBuf, String, String), Fault> {
         self.validate(&request.config)?;
         let Some(PreparedModel::External {
             source: AgentSource::External(_),
@@ -114,10 +114,20 @@ impl ProductionResources {
                 "external session does not support this compaction request",
             ));
         }
+        Ok((cwd, provider.clone(), provider_model.clone()))
+    }
+
+    pub(super) async fn prepare_external_agent_compaction(
+        &self,
+        request: crate::ExternalAgentCompactionRequest,
+    ) -> Result<crate::ExternalAgentCompactionResult, Fault> {
+        let (cwd, provider, provider_model) =
+            self.validate_external_agent_compaction(&request).await?;
+        let driver = self.extensions.require(&request.config.source)?;
         self.extensions
             .bind_session(driver, &request.host_incarnation, &request.session_id)?;
         driver
-            .compact_session(request, cwd, provider.clone(), provider_model.clone())
+            .compact_session(request, cwd, provider, provider_model)
             .await
     }
 

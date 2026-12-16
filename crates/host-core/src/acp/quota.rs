@@ -1,11 +1,12 @@
 //! On-demand account quota reader for Antigravity profiles (`agy usage --json`).
 
-use crate::acp::profile::{AgyLaunchSpec, resolve_agy_launch};
+use crate::acp::profile::{AgyLaunchSpec, AgyProfile, launch_for_profile, resolve_user_home};
 use crate::{
     DriverQuotaTarget, QuotaBucketRow, QuotaGroupRow, QuotaProfileRow, QuotaStatus,
     UsageQuotaRequest, UsageQuotaResult,
 };
-use minicore_host_protocol::Fault;
+use crate::{QuotaQueryFuture, extensions::QuotaProvider};
+use minicore_host_protocol::{Fault, FaultKind};
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
@@ -14,6 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
 
 const QUOTA_TTL: Duration = Duration::from_secs(60);
 const QUOTA_TIMEOUT: Duration = Duration::from_secs(30);
@@ -56,6 +58,24 @@ pub struct AgyQuotaReader {
     cache: Arc<Mutex<BTreeMap<QuotaKey, CachedQuota>>>,
 }
 
+impl QuotaProvider for AgyQuotaReader {
+    fn query_quota(
+        &self,
+        req: UsageQuotaRequest,
+        targets: Vec<DriverQuotaTarget>,
+        cancel: CancellationToken,
+    ) -> QuotaQueryFuture<'_> {
+        Box::pin(async move {
+            // Dropping the losing query also drops its kill_on_drop probe.
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(Fault::new(FaultKind::HostLifecycleUnavailable, "quota query cancelled during shutdown")),
+                result = self.query(req, targets) => result,
+            }
+        })
+    }
+}
+
 impl AgyQuotaReader {
     pub fn new() -> Self {
         Self::default()
@@ -67,26 +87,38 @@ impl AgyQuotaReader {
         targets: Vec<DriverQuotaTarget>,
     ) -> Result<UsageQuotaResult, Fault> {
         let mut grouped: BTreeMap<QuotaKey, Vec<String>> = BTreeMap::new();
+        let mut profiles = Vec::new();
         for target in targets {
             if target.source != super::driver::source() {
                 continue;
             }
-            let spec = match resolve_agy_launch(target.external_agent.as_ref()) {
-                Ok(spec) => spec,
-                Err(_) => continue,
-            };
+            let raw = target.external_agent.as_ref();
+            let profile = resolve_user_home().and_then(|home| AgyProfile::resolve(raw, &home));
+            let name = profile.as_ref().map_or("unknown", |p| p.name.as_str());
             if let Some(filter) = &request.profile
-                && filter != &spec.profile_name
+                && filter != name
             {
                 continue;
             }
+            let name = name.to_owned();
+            let Ok(spec) = profile.and_then(|p| launch_for_profile(p, raw)) else {
+                profiles.push(QuotaProfileRow {
+                    source: target.source,
+                    profile: name,
+                    agents: vec![target.agent_name],
+                    status: QuotaStatus::Error,
+                    checked_at: Some(now_rfc3339()),
+                    message: Some("cannot resolve agy quota launch configuration".into()),
+                    groups: Vec::new(),
+                });
+                continue;
+            };
             grouped
                 .entry(QuotaKey::from_launch(spec))
                 .or_default()
                 .push(target.agent_name);
         }
 
-        let mut profiles = Vec::with_capacity(grouped.len());
         for (cache_key, mut agents) in grouped {
             agents.sort();
             agents.dedup();
@@ -152,14 +184,14 @@ async fn probe_profile(spec: &QuotaKey, agents: Vec<String>) -> QuotaProfileRow 
 
     let output = match tokio::time::timeout(QUOTA_TIMEOUT, cmd.output()).await {
         Ok(Ok(out)) => out,
-        Ok(Err(err)) => {
+        Ok(Err(_)) => {
             return QuotaProfileRow {
                 source: super::driver::source(),
                 profile: spec.profile_name.clone(),
                 agents,
                 status: QuotaStatus::Error,
                 checked_at: Some(checked_at),
-                message: Some(format!("failed to invoke `{}` usage: {err}", spec.command)),
+                message: Some("failed to invoke agy usage".into()),
                 groups: Vec::new(),
             };
         }
@@ -178,7 +210,7 @@ async fn probe_profile(spec: &QuotaKey, agents: Vec<String>) -> QuotaProfileRow 
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    if !output.status.success() && stdout.trim().is_empty() {
+    if !output.status.success() {
         let lower = stderr.to_ascii_lowercase();
         let status = if lower.contains("sign in") || lower.contains("authentication") {
             QuotaStatus::Unavailable
@@ -191,14 +223,7 @@ async fn probe_profile(spec: &QuotaKey, agents: Vec<String>) -> QuotaProfileRow 
             agents,
             status,
             checked_at: Some(checked_at),
-            message: Some(
-                stderr
-                    .trim()
-                    .lines()
-                    .last()
-                    .unwrap_or("agy usage returned non-zero status")
-                    .to_owned(),
-            ),
+            message: Some("agy usage returned non-zero status".into()),
             groups: Vec::new(),
         };
     }
@@ -264,7 +289,7 @@ struct AgyUsageBucket {
 pub fn parse_agy_usage_json(raw: &str) -> Result<Vec<QuotaGroupRow>, String> {
     let trimmed = raw.trim();
     let envelope: AgyUsageEnvelope =
-        serde_json::from_str(trimmed).map_err(|err| format!("invalid agy usage JSON: {err}"))?;
+        serde_json::from_str(trimmed).map_err(|_| "invalid agy usage JSON".to_owned())?;
     let groups = envelope
         .command
         .and_then(|c| c.data)

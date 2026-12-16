@@ -488,7 +488,13 @@ impl SessionController {
         let stopped = self.turn_stopped(turn_id, resources.options.deadline);
         match run_result {
             Ok(()) if stopped => (TurnOutcome::Cancelled, None),
-            Ok(()) => (TurnOutcome::Completed, None),
+            Ok(()) => (
+                TurnOutcome::Failed,
+                Some(Fault::new(
+                    FaultKind::TurnModelUpstreamUnclassified,
+                    "external agent runner exited without completing the turn through the coordinator",
+                )),
+            ),
             Err(_) if stopped => (TurnOutcome::Cancelled, None),
             Err(fault) => (TurnOutcome::Failed, Some(fault)),
         }

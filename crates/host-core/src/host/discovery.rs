@@ -5,6 +5,17 @@ use crate::{
 };
 
 impl Host {
+    pub fn extensions(&self, caller: &CallerContext) -> Result<HostExtensionsSnapshot, Fault> {
+        let snapshot = self
+            .access
+            .read(caller, || Ok(self.configuration.snapshot()))?;
+        let resources = ConfigurationOwner::resources(&snapshot)?;
+        Ok(HostExtensionsSnapshot {
+            host_incarnation: self.incarnation.clone(),
+            config_revision: snapshot.revision,
+            external_agents: resources.external_agent_capabilities(),
+        })
+    }
     pub(crate) fn agent_summary(
         &self,
         c: &CallerContext,

@@ -99,7 +99,7 @@ async fn dispatcher_preserves_response_errors_permissions_and_buffered_updates()
     assert_eq!(client.inner.pending.lock().unwrap().len(), 1);
     drop(pending);
     assert!(client.inner.pending.lock().unwrap().is_empty());
-    client.shutdown().await;
+    client.shutdown().await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]
@@ -157,7 +157,7 @@ async fn command_catalog_wait_handles_notifications_timeout_cancellation_and_clo
     let closed = client.wait_for_command("closed", "compact", timeout);
     tokio::pin!(closed);
     assert!(futures_util::poll!(&mut closed).is_pending());
-    client.shutdown().await;
+    let _ = client.shutdown().await;
     assert!(closed.await.unwrap_err().message().contains("closed"));
 }
 
@@ -179,6 +179,6 @@ async fn force_close_interrupts_a_blocked_writer_and_reaps_without_stdin() {
     assert!(request.await.is_err());
     assert!(!client.is_alive());
     assert!(client.inner.pending.lock().unwrap().is_empty());
-    client.shutdown().await;
+    client.shutdown().await.unwrap();
     assert!(client.inner.child.lock().await.is_none());
 }
