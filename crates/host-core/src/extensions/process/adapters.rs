@@ -14,11 +14,15 @@ use crate::{
 use futures_util::future::BoxFuture;
 use minicore_host_protocol::{ExtensionId, ExtensionKind, Fault};
 use minicore_host_runtime::tools::{
-    Tool, ToolContext, ToolError, ToolExecutionOutcome, ToolFuture, ToolInvocation, ToolOutput,
-    ToolSpec,
+    Tool, ToolContext, ToolError, ToolExecutionOutcome, ToolFuture, ToolInvocation, ToolName,
+    ToolOutput, ToolSpec,
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
 use tokio_util::sync::CancellationToken;
 
 pub struct ProcessExtensionInstance {
@@ -75,7 +79,12 @@ impl ProcessExtensionInstance {
     pub fn tool_provider(&self) -> Arc<ProcessToolProvider> {
         Arc::new(ProcessToolProvider {
             extension: self.extension.clone(),
-            specs: self.declarations.tools.clone(),
+            specs: self
+                .declarations
+                .tools
+                .iter()
+                .map(|spec| (spec.name().clone(), spec.clone()))
+                .collect(),
             transport: self.transport.clone(),
         })
     }
@@ -259,7 +268,7 @@ impl CommandProvider for ProcessCommandProvider {
 
 pub struct ProcessToolProvider {
     extension: ExtensionId,
-    specs: Vec<ToolSpec>,
+    specs: BTreeMap<ToolName, ToolSpec>,
     transport: Arc<ProcessTransport>,
 }
 
@@ -268,13 +277,13 @@ impl ToolProvider for ProcessToolProvider {
         self.extension.as_str()
     }
     fn specs(&self) -> Vec<ToolSpec> {
-        self.specs.clone()
+        self.specs.values().cloned().collect()
     }
     fn bind(&self, id: &ToolId, ctx: ToolBindContext) -> Result<Arc<dyn Tool>, Fault> {
         let spec = self
             .specs
-            .iter()
-            .find(|s| id.extension_id == self.extension_id() && s.name() == &id.name)
+            .get(&id.name)
+            .filter(|_| id.extension_id == self.extension_id())
             .ok_or_else(|| invalid("unknown process extension tool"))?;
         let workspace = ctx
             .workspace

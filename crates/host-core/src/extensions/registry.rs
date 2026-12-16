@@ -20,23 +20,40 @@ use minicore_host_protocol::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicU64, Ordering},
     },
 };
 use tokio_util::sync::CancellationToken;
 
+#[derive(Clone)]
+struct RegisteredPackage {
+    description: ExtensionPackageDescription,
+    driver: Option<Arc<dyn ExternalAgentDriver>>,
+    quota: Option<(ExternalAgentId, Arc<dyn QuotaProvider>)>,
+    commands: BTreeMap<String, CommandBinding>,
+    hooks: HookRegistry,
+    hook_ids: ExtensionRequirements,
+    process: Option<Arc<ProcessExtensionInstance>>,
+    // The builder still owns disabled builtins. Route close/shutdown after a
+    // reload without publishing or retaining an executable driver.
+    disabled_builtin: Option<Weak<dyn ExternalAgentDriver>>,
+}
+
+impl RegisteredPackage {
+    fn lifecycle_driver(&self) -> Option<Arc<dyn ExternalAgentDriver>> {
+        self.driver
+            .clone()
+            .or_else(|| self.disabled_builtin.as_ref()?.upgrade())
+    }
+}
+
 /// Registration requires exclusive access. Published candidates share driver
 /// instances and their close routing across configuration reloads.
 #[derive(Clone, Default)]
 pub struct ExtensionRegistry {
-    drivers: BTreeMap<ExternalAgentId, Arc<dyn ExternalAgentDriver>>,
-    quotas: BTreeMap<ExternalAgentId, Arc<dyn QuotaProvider>>,
-    packages: BTreeMap<ExtensionId, ExtensionPackageDescription>,
-    commands: BTreeMap<ExtensionId, BTreeMap<String, CommandBinding>>,
-    package_hooks: BTreeMap<ExtensionId, (HookRegistry, ExtensionRequirements)>,
+    packages: BTreeMap<ExtensionId, RegisteredPackage>,
     standalone_hooks: Arc<HookRegistry>,
-    processes: BTreeMap<ExtensionId, Arc<ProcessExtensionInstance>>,
     known_tools: Arc<Mutex<BTreeMap<ExtensionId, Vec<String>>>>,
     dormant_tools: BTreeSet<String>,
     pub(crate) tools: ToolBindings,
@@ -85,20 +102,24 @@ impl ExtensionPackage for ProcessPackage<'_> {
 }
 
 impl ExtensionRegistry {
-    fn disabled(&self, id: &str) -> bool {
-        self.packages
-            .values()
-            .any(|p| !p.enabled && p.id.as_str() == id)
-    }
     pub(crate) fn dormant_source(&self, source: &AgentSource) -> bool {
-        source.is_external() && self.disabled(source.as_str())
+        source.is_external()
+            && self
+                .packages
+                .get(source.as_str())
+                .is_some_and(|p| !p.description.enabled)
     }
     pub(crate) fn dormant_tool(&self, name: &str) -> bool {
         self.dormant_tools.contains(name)
     }
     pub(crate) fn pending_processes(&self) -> Option<PendingProcesses> {
-        (!self.processes.is_empty()).then(|| PendingProcesses {
-            instances: self.processes.values().cloned().collect(),
+        let instances: Vec<_> = self
+            .packages
+            .values()
+            .filter_map(|p| p.process.clone())
+            .collect();
+        (!instances.is_empty()).then(|| PendingProcesses {
+            instances,
             known_tools: self.known_tools.clone(),
         })
     }
@@ -107,8 +128,10 @@ impl ExtensionRegistry {
     // and cancellation shared, but publish only active execution contributions.
     pub(crate) fn candidate(&self, config: &crate::HostConfig) -> Result<Self, Fault> {
         let mut next = self.clone();
+        let mut rebuild_hooks = false;
         for (id, decl) in &config.extensions {
-            if self.packages.contains_key(id) != (decl.kind == ExtensionKind::Builtin) {
+            let builtin = self.packages.get(id);
+            if builtin.is_some() != (decl.kind == ExtensionKind::Builtin) {
                 return Err(invalid(format!(
                     "unknown builtin or conflicting process extension {id}"
                 )));
@@ -119,44 +142,52 @@ impl ExtensionRegistry {
                 }
                 continue;
             }
-            if let Some(package) = self.packages.get(id) {
-                for name in &package.tools {
+            if let Some(package) = builtin {
+                rebuild_hooks |= !package.hooks.is_empty();
+                for name in &package.description.tools {
                     next.tools.remove(name);
                     next.dormant_tools.insert(name.clone());
                 }
-                next.quotas.retain(|key, _| key.as_str() != id.as_str());
-                next.package_hooks.remove(id);
-                next.commands.remove(id);
             } else if let Some(names) = self.known_tools.lock().unwrap().get(id) {
                 next.dormant_tools.extend(names.iter().cloned());
             }
             next.packages.insert(
                 id.clone(),
-                ExtensionPackageDescription {
-                    id: id.clone(),
-                    kind: decl.kind,
-                    enabled: false,
-                    health: ExtensionHealthState::Disabled,
-                    tools: vec![],
-                    hook_points: vec![],
-                    commands: vec![],
-                    quota: false,
-                    external_agent: None,
+                RegisteredPackage {
+                    description: ExtensionPackageDescription {
+                        id: id.clone(),
+                        kind: decl.kind,
+                        enabled: false,
+                        health: ExtensionHealthState::Disabled,
+                        tools: vec![],
+                        hook_points: vec![],
+                        commands: vec![],
+                        quota: false,
+                        external_agent: None,
+                    },
+                    driver: None,
+                    quota: None,
+                    commands: BTreeMap::new(),
+                    hooks: HookRegistry::default(),
+                    hook_ids: ExtensionRequirements::default(),
+                    process: None,
+                    disabled_builtin: builtin.and_then(|p| p.driver.as_ref()).map(Arc::downgrade),
                 },
             );
         }
-        if next.package_hooks.len() != self.package_hooks.len() {
+        if rebuild_hooks {
             next.hooks = self.standalone_hooks.clone();
-            for (hooks, _) in next.package_hooks.values() {
-                Arc::make_mut(&mut next.hooks).merge_from(hooks)?;
+            for package in next.packages.values().filter(|p| !p.hooks.is_empty()) {
+                Arc::make_mut(&mut next.hooks).merge_from(&package.hooks)?;
             }
         }
         Ok(next)
     }
 
     fn authorize(&self, id: &ExtensionId, decl: &ExtensionDeclaration) -> Result<(), Fault> {
-        let pkg = &self.packages[id];
-        let (_, hooks) = &self.package_hooks[id];
+        let package = &self.packages[id];
+        let pkg = &package.description;
+        let hooks = &package.hook_ids;
         let g = &decl.grants;
         let r = &decl.required;
         if !g.commands && !pkg.commands.is_empty() {
@@ -165,7 +196,7 @@ impl ExtensionRegistry {
             )));
         }
         for name in &r.commands {
-            if self.command(id, name).is_none() {
+            if !package.commands.contains_key(name) {
                 return Err(invalid(format!(
                     "extension {id} missing required command {name}"
                 )));
@@ -202,13 +233,8 @@ impl ExtensionRegistry {
             }
         }
         for (name, granted, required, actual) in [
-            ("driver", g.driver, r.driver, pkg.external_agent.is_some()),
-            (
-                "quota",
-                g.quota,
-                r.quota,
-                self.quotas.keys().any(|key| key.as_str() == id.as_str()),
-            ),
+            ("driver", g.driver, r.driver, package.driver.is_some()),
+            ("quota", g.quota, r.quota, package.quota.is_some()),
         ] {
             if actual && !granted || required && !actual {
                 return Err(invalid(format!(
@@ -247,9 +273,14 @@ impl ExtensionRegistry {
                 )
                 .await?,
             );
-            self.processes.insert(id.clone(), process.clone());
-            self.register_package(&ProcessPackage(&process))?;
-            self.packages.get_mut(id).unwrap().kind = ExtensionKind::Process;
+            if let Err(error) = self.register_package(&ProcessPackage(&process)) {
+                // Unregistered instances are not covered by PendingProcesses::abort.
+                process.shutdown().await?;
+                return Err(error);
+            }
+            let package = self.packages.get_mut(id).expect("registered process");
+            package.description.kind = ExtensionKind::Process;
+            package.process = Some(process);
             self.authorize(id, decl)?;
         }
         self.dormant_tools
@@ -296,17 +327,20 @@ impl ExtensionRegistry {
         if !pending.hooks.is_empty() {
             Arc::make_mut(&mut self.hooks).merge_from(&pending.hooks)?;
         }
-        if let Some((key, driver)) = pending.driver {
-            self.drivers.insert(key, driver);
-        }
-        if let Some((key, quota)) = pending.quota {
-            self.quotas.insert(key, quota);
-        }
         self.tools.extend(pending.tools);
-        self.commands.insert(id.clone(), pending.commands);
-        self.package_hooks
-            .insert(id.clone(), (pending.hooks, pending.hook_ids));
-        self.packages.insert(id, description);
+        self.packages.insert(
+            id,
+            RegisteredPackage {
+                description,
+                driver: pending.driver.map(|(_, driver)| driver),
+                quota: pending.quota,
+                commands: pending.commands,
+                hooks: pending.hooks,
+                hook_ids: pending.hook_ids,
+                process: None,
+                disabled_builtin: None,
+            },
+        );
         Ok(())
     }
     pub fn merge_hooks(&mut self, mut hooks: Arc<HookRegistry>) -> Result<(), Fault> {
@@ -320,34 +354,34 @@ impl ExtensionRegistry {
     pub fn package_descriptions(&self) -> Vec<ExtensionPackageDescription> {
         self.packages
             .values()
-            .cloned()
-            .map(|mut package| {
-                if let Some(process) = self.processes.get(&package.id) {
-                    package.health = process.health().state;
+            .map(|package| {
+                let mut description = package.description.clone();
+                if let Some(process) = &package.process {
+                    description.health = process.health().state;
                 }
-                package
+                description
             })
             .collect()
     }
     pub(crate) fn command(&self, id: &ExtensionId, name: &str) -> Option<&CommandBinding> {
-        self.commands.get(id)?.get(name)
+        self.packages.get(id)?.commands.get(name)
     }
     pub fn has_quota_provider(&self, id: &ExternalAgentId) -> bool {
-        self.quotas.contains_key(id)
+        self.packages
+            .get(id.as_str())
+            .is_some_and(|p| p.quota.is_some())
     }
     pub fn driver(&self, id: &ExternalAgentId) -> Option<&dyn ExternalAgentDriver> {
-        if self.disabled(id.as_str()) {
-            return None;
-        }
-        self.drivers.get(id).map(Arc::as_ref)
+        self.packages.get(id.as_str())?.driver.as_deref()
     }
     pub(crate) fn require(&self, source: &AgentSource) -> Result<&dyn ExternalAgentDriver, Fault> {
         if let AgentSource::External(id) = source
-            && let Some(driver) = self.driver(id)
+            && let Some(package) = self.packages.get(id.as_str())
+            && let Some(driver) = package.driver.as_deref()
         {
-            if self.processes.iter().any(|(key, process)| {
-                key.as_str() == id.as_str() && process.health().state != ExtensionHealthState::Ready
-            }) {
+            if let Some(process) = &package.process
+                && process.health().state != ExtensionHealthState::Ready
+            {
                 return Err(Fault::new(
                     FaultKind::SessionResourceMissing,
                     format!("external agent process {id} is unavailable"),
@@ -391,7 +425,8 @@ impl ExtensionRegistry {
             .expect("external session registry poisoned")
             .remove(id);
         if let Some(key) = key
-            && let Some(driver) = self.drivers.get(&key.driver_id)
+            && let Some(package) = self.packages.get(key.driver_id.as_str())
+            && let Some(driver) = package.lifecycle_driver()
         {
             driver.close_session(&key);
         }
@@ -408,7 +443,8 @@ impl ExtensionRegistry {
             let mut grouped = BTreeMap::new();
             for target in targets {
                 if let AgentSource::External(id) = &target.source
-                    && let Some((key, provider)) = self.quotas.get_key_value(id)
+                    && let Some(package) = self.packages.get(id.as_str())
+                    && let Some((key, provider)) = &package.quota
                 {
                     let (_, batch) = grouped.entry(key).or_insert_with(|| (provider, Vec::new()));
                     batch.push(target);
@@ -448,7 +484,11 @@ impl ExtensionRegistry {
     pub(crate) async fn shutdown(&self) -> Result<(), Fault> {
         self.cancel.cancel();
         let mut result = Ok(());
-        for driver in self.drivers.values() {
+        for driver in self
+            .packages
+            .values()
+            .filter_map(RegisteredPackage::lifecycle_driver)
+        {
             result = result.and(driver.shutdown().await);
         }
         if result.is_ok() {
@@ -505,7 +545,9 @@ mod tests {
         let mut targets = vec![];
         for (name, reply) in [("first", first), ("second", second)] {
             let id: ExternalAgentId = name.parse().unwrap();
-            registry.quotas.insert(id.clone(), Arc::new(reply));
+            registry
+                .register_package(&QuotaPackage(id.clone(), Arc::new(reply)))
+                .unwrap();
             targets.push(DriverQuotaTarget {
                 agent_name: "fixture".into(),
                 source: AgentSource::External(id),
@@ -583,12 +625,13 @@ mod tests {
         }
     }
 
-    impl ExtensionPackage for Arc<Probe> {
+    struct QuotaPackage(ExternalAgentId, Arc<dyn QuotaProvider>);
+    impl ExtensionPackage for QuotaPackage {
         fn id(&self) -> ExtensionId {
             self.0.as_str().parse().unwrap()
         }
         fn register(&self, registrar: &mut PackageRegistrar) -> Result<(), Fault> {
-            registrar.register_quota(self.0.as_str().parse().unwrap(), self.clone())
+            registrar.register_quota(self.0.clone(), self.1.clone())
         }
     }
 
@@ -607,9 +650,11 @@ mod tests {
         ];
         for name in ["one", "two"] {
             let id: ExternalAgentId = name.parse().unwrap();
-            let source = AgentSource::External(id);
+            let source = AgentSource::External(id.clone());
             let probe = Arc::new(Probe(source.clone(), AtomicUsize::default()));
-            registry.register_package(&probe).unwrap();
+            registry
+                .register_package(&QuotaPackage(id, probe.clone()))
+                .unwrap();
             probes.push(probe);
             targets.push(target(source));
         }

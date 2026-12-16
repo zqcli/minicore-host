@@ -32,7 +32,9 @@ init = read()
 assert init['method'] == 'ext.initialize' and init['params']['ext_protocol_version'] == 1
 assert 'HOME' not in os.environ and os.environ['FIXTURE_PUBLIC'] == 'ok'
 name = mode if mode in ['bash','bad.name'] else 'echo_test'
-reply(init, ext_protocol_version=1, tools=[dict(name=name,description='echo',input_schema={})],
+tools = [dict(name=name,description='echo',input_schema={})]
+if mode == 'duplicate': tools *= 2
+reply(init, ext_protocol_version=1, tools=tools,
       hooks=[dict(hook_id='policy',point='toolcall.before'),dict(hook_id='prefix',point='prompt.before')])
 while True:
     req = read()
@@ -312,8 +314,8 @@ async fn excludes_inherited_names_and_rejects_reinjection() {
 }
 
 #[tokio::test]
-async fn rejects_reserved_and_invalid_tools_at_startup() {
-    for mode in ["bash", "bad.name"] {
+async fn rejects_reserved_invalid_and_duplicate_tools_at_startup() {
+    for mode in ["bash", "bad.name", "duplicate"] {
         assert!(launch(config(mode)).await.is_err());
     }
 }

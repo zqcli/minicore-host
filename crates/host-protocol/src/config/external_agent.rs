@@ -58,6 +58,11 @@ impl AsRef<str> for ExtensionId {
         self.as_str()
     }
 }
+impl std::borrow::Borrow<str> for ExtensionId {
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
 impl fmt::Display for ExtensionId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
