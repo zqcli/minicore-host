@@ -1,12 +1,11 @@
 //! Exact waiting points and user approval answers owned by this Session.
 use super::*;
-use crate::{ActivityEvent, InteractionResolution, InteractionResolvedData};
+use crate::{ActivityEvent, InteractionResolution};
 
 pub(in crate::session) struct PendingAnswer {
     request: minicore_host_runtime::interaction::PendingInteraction,
     reply: tokio::sync::oneshot::Sender<minicore_host_runtime::interaction::InteractionAnswer>,
     pub(in crate::session) data: crate::PendingInteractionData,
-    started_at: Instant,
 }
 
 pub(in crate::session) struct SessionToolHost {
@@ -15,6 +14,53 @@ pub(in crate::session) struct SessionToolHost {
 }
 
 impl minicore_host_runtime::tools::ToolBatchHost for SessionToolHost {
+    fn interaction_queue(&self) -> Option<Arc<tokio::sync::Mutex<()>>> {
+        self.session
+            .lock()
+            .runner
+            .active
+            .as_ref()
+            .filter(|a| a.info.id == self.turn_id)
+            .map(|a| a._activation.approvals.clone())
+    }
+
+    fn tool_gate<'a>(
+        &'a self,
+        call: &'a minicore_host_runtime::tools::ToolInvocation,
+        cancel: &'a tokio_util::sync::CancellationToken,
+    ) -> Option<minicore_host_runtime::tools::ToolGateFuture<'a>> {
+        use crate::ToolcallGateDecision::*;
+        use minicore_host_runtime::tools::{ApprovalRequest, ToolDecision};
+        if self.session.access.hooks.is_empty() {
+            return None;
+        }
+        let state = self.session.lock();
+        let Some(active) = state
+            .runner
+            .active
+            .as_ref()
+            .filter(|a| a.info.id == self.turn_id)
+        else {
+            return Some(Box::pin(async {
+                Err(minicore_host_runtime::tools::ToolPolicyError::Cancelled)
+            }));
+        };
+        let hooks = active
+            ._activation
+            .hooks
+            .as_ref()
+            .filter(|h| h.has_gates())?
+            .clone();
+        Some(Box::pin(async move {
+            match hooks.gate(call, cancel).await {
+                Allow => Ok(ToolDecision::Allow),
+                Deny { reason } => ToolDecision::deny(reason),
+                RequireApproval { prompt, risk } => {
+                    ToolDecision::require_approval(ApprovalRequest::new(prompt, risk)?)
+                }
+            }
+        }))
+    }
     fn observe(&self, event: minicore_host_runtime::tools::ToolBatchEvent) {
         self.session.observe_tool_event(&self.turn_id, event);
     }
@@ -40,13 +86,14 @@ impl minicore_host_runtime::tools::ToolBatchHost for SessionToolHost {
             })
             .ok_or(ToolBatchStop::Cancelled)?;
         let source = self.session.turn_identity(&active.info);
+        // Queued callers already own the Turn's permit. Never overwrite a
+        // waiting point registered by a direct, synchronous caller.
         if active.pending_interaction.is_some() {
-            return Err(ToolBatchStop::Internal(
-                minicore_host_runtime::error::DiagnosticSummary::new(
-                    Text::new("Turn already has a pending interaction"),
+            return Err(ToolBatchStop::Interaction(
+                minicore_host_runtime::error::DiagnosticSummary::static_text(
+                    "Turn approval slot already occupied",
                     false,
-                )
-                .expect("static"),
+                ),
             ));
         }
         let rec = state
@@ -55,7 +102,7 @@ impl minicore_host_runtime::tools::ToolBatchHost for SessionToolHost {
             .entry(self.turn_id.clone())
             .or_default()
             .interaction(&pending);
-        let (data, started_at) = (rec.data.clone(), rec.started_at);
+        let data = rec.data.clone();
         let tool_source = ToolCallIdentity {
             turn: source,
             tool_call_id: data.tool_call_id.clone(),
@@ -66,7 +113,6 @@ impl minicore_host_runtime::tools::ToolBatchHost for SessionToolHost {
             request: pending,
             reply,
             data: data.clone(),
-            started_at,
         });
         active.info.phase = Some(TurnPhase::WaitingForInput);
         self.session.pub_act(ActivityEvent::InteractionRequested {
@@ -93,14 +139,42 @@ impl minicore_host_runtime::tools::ToolBatchHost for SessionToolHost {
         if active
             .pending_interaction
             .as_ref()
-            .is_some_and(|p| p.request.interaction_id == id)
+            .is_none_or(|p| p.request.interaction_id != id)
         {
-            active.pending_interaction = None;
+            return;
         }
+        active.pending_interaction = None;
         if active.info.state == TurnState::Running {
             active.info.phase = Some(TurnPhase::Tools);
         }
+        let cancelled = active
+            .info
+            .config
+            .source
+            .is_external()
+            .then(|| self.session.turn_identity(&active.info));
+        let record = cancelled.and_then(|turn| {
+            let rec = state
+                .live_output
+                .turns
+                .get_mut(&self.turn_id)?
+                .interactions
+                .get_mut(&id)?;
+            (!rec.resolved).then(|| {
+                self.session.resolve_interaction_locked(
+                    turn,
+                    rec,
+                    InteractionResolution::Cancelled,
+                    None,
+                    None,
+                )
+            })
+        });
         self.session.publish(&mut state);
+        drop(state);
+        if let Some(record) = record {
+            record.emit();
+        }
     }
 }
 
@@ -145,42 +219,23 @@ impl SessionController {
                     "answer does not match the original pending request",
                 )
             })?;
-            let pending = state
-                .runner
-                .active
-                .as_mut()
-                .expect("checked Turn")
-                .pending_interaction
-                .take()
-                .expect("checked slot");
-            let dur = u64::try_from(pending.started_at.elapsed().as_millis()).ok();
+            let active = state.runner.active.as_mut().expect("checked Turn");
+            let pending = active.pending_interaction.take().expect("checked slot");
             pending.reply.send(answer).map_err(|_| not_pending())?;
+            active.info.phase = Some(TurnPhase::Tools);
             let rec = state
                 .live_output
                 .turns
                 .get_mut(&turn_id)
                 .and_then(|o| o.interactions.get_mut(&pending.request.interaction_id))
                 .expect("display record");
-            rec.resolved = true;
-            let tool_source = ToolCallIdentity {
-                turn: source.clone(),
-                tool_call_id: rec.data.tool_call_id.clone(),
-            };
-            let resolved_record = diagnostics::interaction_resolved(
-                &tool_source,
-                &rec.data,
+            let resolved_record = self.resolve_interaction_locked(
+                source.clone(),
+                rec,
                 InteractionResolution::Answered,
                 Some(decision),
-                dur,
                 Some(&request.operation_id),
             );
-            self.pub_act(ActivityEvent::InteractionResolved {
-                source: tool_source,
-                interaction_id: request.interaction_id.clone(),
-                data: InteractionResolvedData {
-                    resolution: InteractionResolution::Answered,
-                },
-            });
             let receipt = InteractionAnswerReceipt {
                 host_id: source.session.host_id,
                 host_incarnation: source.session.host_incarnation,

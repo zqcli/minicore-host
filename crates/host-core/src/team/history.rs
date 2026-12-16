@@ -17,18 +17,15 @@ pub(crate) fn send_children(
     let children = scopes.active_direct_children(caller)?;
     let (mut deliveries, mut ok_cnt, mut err_cnt, mut first_err) =
         (Vec::with_capacity(children.len()), 0usize, 0usize, None);
-    for (member, child) in children {
+    for spec in children {
+        let (member, child) = (&spec.member, &spec.child);
         let input = MessageInput {
             message_id: MessageId::new().map_err(id_fault)?,
             mode: req.mode,
             text: req.text.clone(),
             in_reply_to: None,
         };
-        let target = MessageTarget::Session {
-            agent_id: child.agent_id.clone(),
-            session_id: child.session_id.clone(),
-        };
-        match cap.send(SendMessage::new(input, target)) {
+        match cap.send_delegated_reply(&spec, input) {
             Ok(acc) => {
                 ok_cnt += 1;
                 deliveries.push(json!({

@@ -205,6 +205,9 @@ impl SessionController {
         self.access.observation.publish(ObservationEvent::State(ev));
     }
     pub(in crate::session) fn pub_act(&self, ev: ActivityEvent) {
+        if let Some(dispatcher) = self.access.observers.upgrade() {
+            dispatcher.activity(&ev);
+        }
         self.access
             .observation
             .publish(ObservationEvent::Activity(ev));
@@ -288,9 +291,26 @@ impl SessionController {
             });
         }
     }
+    pub(crate) fn publish_created(&self, reason: crate::SessionCreateReason) {
+        self.publish_initial_state(Some(reason));
+    }
     pub(crate) fn publish_initial(&self) {
+        self.publish_initial_state(None);
+    }
+    fn publish_initial_state(&self, creation: Option<crate::SessionCreateReason>) {
         let mut s = self.lock();
         s.live_output.published = true;
+        if let Some(reason) = creation
+            && let Some(dispatcher) = self.access.observers.upgrade()
+        {
+            dispatcher.publish(crate::ObserveEvent::SessionCreated {
+                source: self.identity(),
+                reason,
+                mode: s.info.mode,
+                agent_source: s.info.config.source,
+                recorded_at: Timestamp::now(),
+            });
+        }
         self.publish(&mut s);
     }
     pub(in crate::session) fn observe_message(

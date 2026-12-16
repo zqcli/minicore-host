@@ -25,6 +25,7 @@ use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 /// reloads: agent-tool delegation scopes remain owned across public Turns.
 #[derive(Clone)]
 pub struct HostResourceBuilder {
+    hooks: Arc<crate::HookRegistry>,
     scopes: Arc<ScopeManager>,
     workspaces: Arc<WorkspaceBindings>,
     external_agents: ExternalAgents,
@@ -57,8 +58,13 @@ enum PreparedProvider {
 }
 
 impl HostResourceBuilder {
+    pub fn with_hooks(mut self, hooks: Arc<crate::HookRegistry>) -> Self {
+        self.hooks = hooks;
+        self
+    }
     pub fn builtins() -> Result<Self, Fault> {
         Ok(Self {
+            hooks: Arc::default(),
             scopes: ScopeManager::new(),
             workspaces: Arc::default(),
             external_agents: ExternalAgents::default(),
@@ -343,8 +349,13 @@ impl HostResourceBuilder {
                 team_tails,
                 session_prefixes,
             });
-            PreparedHostConfiguration::new(config, resources, selected_specs, access_key)
-                .map(|candidate| candidate.with_preparer(preparer))
+            PreparedHostConfiguration::new(config, resources, selected_specs, access_key).map(
+                |candidate| {
+                    candidate
+                        .with_hooks(preparer.hooks.clone())
+                        .with_preparer(preparer)
+                },
+            )
         })
         .await
         .map_err(|_| invalid("resource preparation worker did not finish"))?

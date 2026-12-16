@@ -440,6 +440,28 @@ impl SessionController {
         diagnostic::emit(rec);
     }
 
+    pub(in crate::session) fn resolve_interaction_locked(
+        &self,
+        turn: TurnIdentity,
+        rec: &mut InteractionRecord,
+        resolution: InteractionResolution,
+        decision: Option<&'static str>,
+        operation: Option<&OperationId>,
+    ) -> Record {
+        rec.resolved = true;
+        let source = tool_id(turn, rec.data.tool_call_id.clone());
+        let duration = u64::try_from(rec.started_at.elapsed().as_millis()).ok();
+        let record = diagnostics::interaction_resolved(
+            &source, &rec.data, resolution, decision, duration, operation,
+        );
+        self.pub_act(ActivityEvent::InteractionResolved {
+            source,
+            interaction_id: rec.data.interaction_id.clone(),
+            data: InteractionResolvedData { resolution },
+        });
+        record
+    }
+
     pub(in crate::session) fn observe_finished(
         &self,
         state: &mut SessionState,
@@ -454,23 +476,23 @@ impl SessionController {
             }
             Some(TurnOutcome::Cancelled) => Some(InteractionResolution::Cancelled),
             Some(TurnOutcome::Failed) => Some(InteractionResolution::Failed),
+            // A peer can finish a Turn before a cancelled MCP request drops its approval guard.
+            Some(TurnOutcome::Completed) if info.config.source.is_external() => {
+                Some(InteractionResolution::Cancelled)
+            }
             _ => None,
         };
         if let Some(res) = res
             && let Some(out) = state.live_output.turns.get_mut(&info.id)
         {
             for r in out.interactions.values_mut().filter(|r| !r.resolved) {
-                r.resolved = true;
-                let src = tool_id(self.turn_identity(info), r.data.tool_call_id.clone());
-                let dur = u64::try_from(r.started_at.elapsed().as_millis()).ok();
-                records.push(diagnostics::interaction_resolved(
-                    &src, &r.data, res, None, dur, None,
+                records.push(self.resolve_interaction_locked(
+                    self.turn_identity(info),
+                    r,
+                    res,
+                    None,
+                    None,
                 ));
-                self.pub_act(ActivityEvent::InteractionResolved {
-                    source: src,
-                    interaction_id: r.data.interaction_id.clone(),
-                    data: InteractionResolvedData { resolution: res },
-                });
             }
         }
         let source = self.turn_identity(info);

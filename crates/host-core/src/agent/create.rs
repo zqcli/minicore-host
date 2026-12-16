@@ -326,6 +326,11 @@ impl AgentOwner {
             }
         }
         let mode = prep.mode;
+        let reason = if prep.fork.is_some() {
+            crate::SessionCreateReason::Forked
+        } else {
+            crate::SessionCreateReason::Created
+        };
         let save_phase = if mode == StorageMode::Persistent {
             "session_metadata_save"
         } else {
@@ -386,7 +391,7 @@ impl AgentOwner {
             None,
         )
         .emit();
-        session.publish_initial();
+        session.publish_created(reason);
         if let Some(m) = msg {
             let delivered = session.send_owned(m);
             let mut s = self.lock_state();

@@ -2,13 +2,14 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use futures_util::FutureExt;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use super::{
     ApprovalDecision, ApprovalRequest, BoundToolOutputSink, EnabledTool, ToolContext, ToolDecision,
     ToolError, ToolExecutionOutcome, ToolInvocation, ToolName, ToolOutput, ToolOutputEmitter,
-    ToolPolicy, ToolPolicyError, ToolPolicyRequest, ToolResultOutcome, ToolSpec,
+    ToolPolicy, ToolPolicyError, ToolPolicyRequest, ToolResultOutcome, ToolSet, ToolSpec,
 };
 use crate::error::DiagnosticSummary;
 use crate::execution::ExecutionConfig;
@@ -58,7 +59,22 @@ pub enum ToolBatchEvent {
     },
 }
 
+pub type ToolGateFuture<'a> =
+    std::pin::Pin<Box<dyn Future<Output = Result<ToolDecision, ToolPolicyError>> + Send + 'a>>;
+
 pub trait ToolBatchHost: Send + Sync + 'static {
+    /// Optional asynchronous restriction after synchronous policy validation.
+    fn tool_gate<'a>(
+        &'a self,
+        _call: &'a ToolInvocation,
+        _cancel: &'a CancellationToken,
+    ) -> Option<ToolGateFuture<'a>> {
+        None
+    }
+    /// Shared by all calls that compete for the same owner waiting point.
+    fn interaction_queue(&self) -> Option<Arc<tokio::sync::Mutex<()>>> {
+        None
+    }
     fn observe(&self, event: ToolBatchEvent);
     /// Registers the exact waiting point before returning, with the owner validating and accepting its answer once.
     fn request_interaction(
@@ -70,19 +86,14 @@ pub trait ToolBatchHost: Send + Sync + 'static {
     fn finish_interaction(&self, interaction_id: InteractionId);
 }
 
-struct Batch {
-    context: ToolBatchContext,
-    host: Arc<dyn ToolBatchHost>,
+struct Batch<'a> {
+    context: &'a ToolBatchContext,
+    host: &'a dyn ToolBatchHost,
 }
-impl Batch {
+impl Batch<'_> {
     fn observe(&self, event: ToolBatchEvent) {
         let _ = catch_unwind(AssertUnwindSafe(|| self.host.observe(event)));
     }
-}
-
-enum ToolStep {
-    Result(ToolResultHistory),
-    End(ToolBatchStop),
 }
 
 /// Executes only calls from a complete response validated against this same frozen snapshot.
@@ -92,90 +103,104 @@ pub async fn run_tool_batch(
     context: ToolBatchContext,
     host: Arc<dyn ToolBatchHost>,
 ) -> ToolBatchReport {
-    let ctx = Batch { context, host };
     let mut results = Vec::with_capacity(calls.len());
     for (index, call) in calls.iter().enumerate() {
-        let step = if ctx.context.cancellation.is_cancelled() {
-            ToolStep::End(ToolBatchStop::Cancelled)
-        } else if ctx
-            .context
-            .deadline
-            .is_some_and(|deadline| tokio::time::Instant::now() >= deadline.into())
-        {
-            ToolStep::End(ToolBatchStop::Deadline)
-        } else {
-            let enabled = snapshot
-                .tools()
-                .entry(call.name())
-                .expect("model assembly accepts only this request's frozen tools");
-            ctx.observe(ToolBatchEvent::Started {
-                call_id: call.tool_call_id().clone(),
-                tool_name: call.name().clone(),
-            });
-            run_tool_call(
-                &ctx,
-                ctx.context.request_index,
-                call,
-                enabled,
-                snapshot.policy().cloned(),
-            )
-            .await
-        };
-        match step {
-            ToolStep::Result(result) => {
-                ctx.observe(ToolBatchEvent::Finished {
-                    call_id: call.tool_call_id().clone(),
-                    outcome: result.outcome,
-                    output_bytes: result.output.content().byte_len(),
-                });
-                results.push(result);
-            }
-            ToolStep::End(stop) => {
-                let (outcome, reason) = match &stop {
-                    ToolBatchStop::Cancelled | ToolBatchStop::Deadline => {
-                        (ToolResultOutcome::Cancelled, "tool batch interrupted")
-                    }
-                    ToolBatchStop::Policy(diagnostic)
-                    | ToolBatchStop::Interaction(diagnostic)
-                    | ToolBatchStop::Internal(diagnostic) => {
-                        (ToolResultOutcome::Failed, diagnostic.message().as_str())
-                    }
-                };
-                let result = terminal_tool_result(
-                    ctx.context.loop_id,
-                    ctx.context.request_index,
+        let report = run_tool_call(
+            snapshot.tools(),
+            snapshot.policy().map(Arc::as_ref),
+            call,
+            &context,
+            host.as_ref(),
+        )
+        .await;
+        results.push(report.result);
+        if report.stop.is_some() {
+            results.extend(calls[index + 1..].iter().map(|call| {
+                terminal_tool_result(
+                    context.loop_id,
+                    context.request_index,
                     call.tool_call_id(),
                     call.name(),
-                    outcome,
-                    reason,
-                );
-                ctx.observe(ToolBatchEvent::Finished {
-                    call_id: call.tool_call_id().clone(),
-                    outcome,
-                    output_bytes: result.output.content().byte_len(),
-                });
-                results.push(result);
-                results.extend(calls[index + 1..].iter().map(|call| {
-                    terminal_tool_result(
-                        ctx.context.loop_id,
-                        ctx.context.request_index,
-                        call.tool_call_id(),
-                        call.name(),
-                        ToolResultOutcome::Cancelled,
-                        "tool batch interrupted",
-                    )
-                }));
-                return ToolBatchReport {
-                    results,
-                    stop: Some(stop),
-                };
-            }
+                    ToolResultOutcome::Cancelled,
+                    "tool batch interrupted",
+                )
+            }));
+            return ToolBatchReport {
+                results,
+                stop: report.stop,
+            };
         }
     }
     ToolBatchReport {
         results,
         stop: None,
     }
+}
+
+#[derive(Debug)]
+pub struct ToolCallReport {
+    pub result: ToolResultHistory,
+    pub stop: Option<ToolBatchStop>,
+}
+
+/// Execute a single validated call against its frozen tools and policy. Emits
+/// the same start/finish events as the batch driver. A stop is terminal.
+pub async fn run_tool_call(
+    tools: &ToolSet,
+    policy: Option<&dyn ToolPolicy>,
+    call: &ToolCall,
+    context: &ToolBatchContext,
+    host: &dyn ToolBatchHost,
+) -> ToolCallReport {
+    let ctx = Batch { context, host };
+    let step = if context.cancellation.is_cancelled() {
+        Err(ToolBatchStop::Cancelled)
+    } else if context
+        .deadline
+        .is_some_and(|deadline| tokio::time::Instant::now() >= deadline.into())
+    {
+        Err(ToolBatchStop::Deadline)
+    } else if let Some(enabled) = tools.entry(call.name()) {
+        ctx.observe(ToolBatchEvent::Started {
+            call_id: call.tool_call_id().clone(),
+            tool_name: call.name().clone(),
+        });
+        execute(&ctx, call, enabled, policy).await
+    } else {
+        Err(policy_failure("tool is not enabled for this request"))
+    };
+    let (result, stop) = match step {
+        Ok(result) => (result, None),
+        Err(stop) => {
+            let (outcome, reason) = match &stop {
+                ToolBatchStop::Cancelled | ToolBatchStop::Deadline => {
+                    (ToolResultOutcome::Cancelled, "tool batch interrupted")
+                }
+                ToolBatchStop::Policy(diagnostic)
+                | ToolBatchStop::Interaction(diagnostic)
+                | ToolBatchStop::Internal(diagnostic) => {
+                    (ToolResultOutcome::Failed, diagnostic.message().as_str())
+                }
+            };
+            (
+                terminal_tool_result(
+                    context.loop_id,
+                    context.request_index,
+                    call.tool_call_id(),
+                    call.name(),
+                    outcome,
+                    reason,
+                ),
+                Some(stop),
+            )
+        }
+    };
+    ctx.observe(ToolBatchEvent::Finished {
+        call_id: call.tool_call_id().clone(),
+        outcome: result.outcome,
+        output_bytes: result.output.content().byte_len(),
+    });
+    ToolCallReport { result, stop }
 }
 
 fn internal_failure(message: impl AsRef<str>) -> ToolBatchStop {
@@ -201,28 +226,23 @@ fn interaction_failure() -> ToolBatchStop {
 /// tool port itself. Ordinary tool failures become `Failed` results so the
 /// model can continue. Cancellation, deadlines and internal execution or
 /// policy faults stop the batch without executing its remaining calls.
-async fn run_tool_call(
-    ctx: &Batch,
-    request_index: u32,
+async fn execute(
+    ctx: &Batch<'_>,
     call: &ToolCall,
     enabled: &EnabledTool,
-    policy: Option<Arc<dyn ToolPolicy>>,
-) -> ToolStep {
+    policy: Option<&dyn ToolPolicy>,
+) -> Result<ToolResultHistory, ToolBatchStop> {
+    let request_index = ctx.context.request_index;
     let invocation = ToolInvocation {
         tool_call_id: call.tool_call_id().clone(),
         tool_name: call.name().clone(),
         arguments: call.arguments().clone(),
     };
 
-    let decision = match decide_policy(
-        policy,
-        &invocation,
-        &enabled.spec,
-        &ctx.context.cancellation,
-    ) {
-        PolicyStep::Allow => None,
-        PolicyStep::InvalidInvocation(reason) => {
-            return ToolStep::Result(output_result(
+    let decision = match decide_policy(ctx, policy, &invocation, &enabled.spec).await? {
+        ToolDecision::Allow => None,
+        ToolDecision::InvalidInvocation { reason } => {
+            return Ok(output_result(
                 ctx.context.loop_id,
                 request_index,
                 call,
@@ -231,41 +251,23 @@ async fn run_tool_call(
                     .expect("validated invocation reason has valid text"),
             ));
         }
-        PolicyStep::Denied(reason) => {
-            return ToolStep::Result(denied_result(
+        ToolDecision::Deny { reason } => {
+            return Ok(denied_result(
                 ctx.context.loop_id,
                 request_index,
                 call,
-                reason,
+                Some(reason),
             ));
         }
-        PolicyStep::RequireApproval(request) => Some(request),
-        PolicyStep::End(stop) => return ToolStep::End(stop),
+        ToolDecision::RequireApproval { request } => Some(request),
     };
 
     if let Some(request) = decision {
-        let interaction_id = match InteractionId::new() {
-            Ok(id) => id,
-            Err(_) => return ToolStep::End(internal_failure("tool execution failed internally")),
-        };
-        let (reply, receiver) = oneshot::channel();
-        let answer = match wait_interaction(
-            ctx,
-            call,
-            interaction_id,
-            InteractionKind::Approval(request),
-            reply,
-            receiver,
-        )
-        .await
-        {
-            Ok(answer) => answer,
-            Err(path) => return ToolStep::End(path),
-        };
+        let answer = wait_interaction(ctx, call, InteractionKind::Approval(request)).await?;
         match answer {
             InteractionAnswer::Approval(ApprovalDecision::AllowOnce) => {}
             InteractionAnswer::Approval(ApprovalDecision::Deny) => {
-                return ToolStep::Result(denied_result(
+                return Ok(denied_result(
                     ctx.context.loop_id,
                     request_index,
                     call,
@@ -283,21 +285,21 @@ async fn run_tool_call(
     )
     .await
     {
-        ToolPort::Completed(output) => ToolStep::Result(output_result(
+        ToolPort::Completed(output) => Ok(output_result(
             ctx.context.loop_id,
             request_index,
             call,
             ToolResultOutcome::Success,
             output,
         )),
-        ToolPort::FailedWithOutput(output) => ToolStep::Result(output_result(
+        ToolPort::FailedWithOutput(output) => Ok(output_result(
             ctx.context.loop_id,
             request_index,
             call,
             ToolResultOutcome::Failed,
             output,
         )),
-        ToolPort::Failed(reason) => ToolStep::Result(terminal_tool_result(
+        ToolPort::Failed(reason) => Ok(terminal_tool_result(
             ctx.context.loop_id,
             request_index,
             call.tool_call_id(),
@@ -305,49 +307,70 @@ async fn run_tool_call(
             ToolResultOutcome::Failed,
             &reason,
         )),
-        ToolPort::End(path) => ToolStep::End(path),
+        ToolPort::End(path) => Err(path),
     }
 }
 
-enum PolicyStep {
-    Allow,
-    InvalidInvocation(Text),
-    Denied(Option<Text>),
-    RequireApproval(ApprovalRequest),
-    End(ToolBatchStop),
-}
-
-fn decide_policy(
-    policy: Option<Arc<dyn ToolPolicy>>,
+async fn decide_policy(
+    ctx: &Batch<'_>,
+    policy: Option<&dyn ToolPolicy>,
     invocation: &ToolInvocation,
     spec: &ToolSpec,
-    cancellation: &CancellationToken,
-) -> PolicyStep {
+) -> Result<ToolDecision, ToolBatchStop> {
+    use ToolDecision::*;
+    let cancellation = &ctx.context.cancellation;
     if cancellation.is_cancelled() {
-        return PolicyStep::End(ToolBatchStop::Cancelled);
+        return Err(ToolBatchStop::Cancelled);
     }
-    let Some(policy) = policy else {
-        // An absent policy permits direct execution under the bound tool capability.
-        return PolicyStep::Allow;
-    };
-    let request = ToolPolicyRequest { invocation, spec };
-    match catch_unwind(AssertUnwindSafe(|| policy.decide(request))) {
-        Ok(Ok(decision)) => {
-            if let Err(error) = decision.validate() {
-                return PolicyStep::End(policy_failure(error.to_string()));
-            }
-            match decision {
-                ToolDecision::Allow => PolicyStep::Allow,
-                ToolDecision::InvalidInvocation { reason } => PolicyStep::InvalidInvocation(reason),
-                ToolDecision::Deny { reason } => PolicyStep::Denied(Some(reason)),
-                ToolDecision::RequireApproval { request } => PolicyStep::RequireApproval(request),
-            }
+    let evaluate = async {
+        let policy_error = |error: ToolPolicyError| match error {
+            ToolPolicyError::Cancelled => ToolBatchStop::Cancelled,
+            error => policy_failure(error.to_string()),
+        };
+        let base = match policy {
+            Some(policy) => policy
+                .decide(ToolPolicyRequest { invocation, spec })
+                .map_err(policy_error)?,
+            None => Allow,
+        };
+        base.validate().map_err(policy_error)?;
+        if matches!(base, Deny { .. } | InvalidInvocation { .. }) {
+            return Ok(base);
         }
-        Ok(Err(ToolPolicyError::Cancelled)) => PolicyStep::End(ToolBatchStop::Cancelled),
-        // Fail closed without misrepresenting an unavailable policy as a refusal.
-        Ok(Err(error)) => PolicyStep::End(policy_failure(error.to_string())),
-        Err(_) => PolicyStep::End(policy_failure("tool policy evaluation panicked")),
-    }
+        let Some(gate) = ctx.host.tool_gate(invocation, cancellation) else {
+            return Ok(base);
+        };
+        let restriction = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return Err(ToolBatchStop::Cancelled),
+            _ = ctx.deadline() => return Err(ToolBatchStop::Deadline),
+            result = gate => result.map_err(policy_error)?,
+        };
+        restriction.validate().map_err(policy_error)?;
+        Ok(match (base, restriction) {
+            (base, Allow) => base,
+            (RequireApproval { request: a }, RequireApproval { request: b }) => {
+                let risk = if matches!(a.risk, super::ApprovalRisk::High)
+                    || matches!(b.risk, super::ApprovalRisk::Low)
+                {
+                    a.risk
+                } else {
+                    b.risk
+                };
+                RequireApproval {
+                    request: ApprovalRequest {
+                        prompt: Text::new(format!("{}\n{}", a.prompt.as_str(), b.prompt.as_str())),
+                        risk,
+                    },
+                }
+            }
+            (_, other) => other,
+        })
+    };
+    AssertUnwindSafe(evaluate)
+        .catch_unwind()
+        .await
+        .unwrap_or_else(|_| Err(policy_failure("tool policy evaluation panicked")))
 }
 
 enum ToolPort {
@@ -359,7 +382,7 @@ enum ToolPort {
 }
 
 async fn run_tool_port(
-    ctx: &Batch,
+    ctx: &Batch<'_>,
     invocation: ToolInvocation,
     implementation: Arc<dyn crate::tools::Tool>,
     turn_deadline: Option<Instant>,
@@ -415,14 +438,50 @@ async fn run_tool_port(
     }
 }
 
+impl Batch<'_> {
+    async fn deadline(&self) {
+        match self.context.deadline {
+            Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+            None => std::future::pending().await,
+        }
+    }
+}
+
+struct InteractionGuard<'a> {
+    host: &'a dyn ToolBatchHost,
+    id: Option<InteractionId>,
+}
+impl InteractionGuard<'_> {
+    fn finish(&mut self) -> Result<(), ToolBatchStop> {
+        if let Some(id) = self.id.take() {
+            catch_unwind(AssertUnwindSafe(|| self.host.finish_interaction(id)))
+                .map_err(|_| interaction_failure())?;
+        }
+        Ok(())
+    }
+}
+impl Drop for InteractionGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.finish();
+    }
+}
+
 async fn wait_interaction(
-    ctx: &Batch,
+    ctx: &Batch<'_>,
     call: &ToolCall,
-    interaction_id: InteractionId,
     kind: InteractionKind,
-    reply: oneshot::Sender<InteractionAnswer>,
-    mut receiver: oneshot::Receiver<InteractionAnswer>,
 ) -> Result<InteractionAnswer, ToolBatchStop> {
+    let queue = catch_unwind(AssertUnwindSafe(|| ctx.host.interaction_queue()))
+        .map_err(|_| interaction_failure())?;
+    let _permit = tokio::select! {
+        biased;
+        _ = ctx.context.cancellation.cancelled() => return Err(ToolBatchStop::Cancelled),
+        _ = ctx.deadline() => return Err(ToolBatchStop::Deadline),
+        permit = async { match queue { Some(q) => Some(q.lock_owned().await), None => None } } => permit,
+    };
+    let interaction_id =
+        InteractionId::new().map_err(|_| internal_failure("tool execution failed internally"))?;
+    let (reply, mut receiver) = oneshot::channel();
     let pending = PendingInteraction {
         interaction_id: interaction_id.clone(),
         tool_call_id: call.tool_call_id().clone(),
@@ -433,22 +492,17 @@ async fn wait_interaction(
         ctx.host.request_interaction(pending, reply)
     }))
     .map_err(|_| interaction_failure())??;
-    let timeout = async {
-        match ctx.context.deadline {
-            Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
-            None => std::future::pending().await,
-        }
+    let mut guard = InteractionGuard {
+        host: ctx.host,
+        id: Some(interaction_id),
     };
     let result = tokio::select! {
         biased;
         _ = ctx.context.cancellation.cancelled() => Err(ToolBatchStop::Cancelled),
-        _ = timeout => Err(ToolBatchStop::Deadline),
+        _ = ctx.deadline() => Err(ToolBatchStop::Deadline),
         answer = &mut receiver => answer.map_err(|_| interaction_failure()),
     };
-    catch_unwind(AssertUnwindSafe(|| {
-        ctx.host.finish_interaction(interaction_id)
-    }))
-    .map_err(|_| interaction_failure())?;
+    guard.finish()?;
     result
 }
 

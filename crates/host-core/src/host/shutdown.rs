@@ -214,6 +214,10 @@ impl Host {
         }
         self.remove_retired_agents_owned();
         self.finish_usage_on_shutdown().await;
+        self.observers
+            .lock()
+            .expect("observers mutex poisoned")
+            .take();
         let resources = self
             .resources
             .lock()

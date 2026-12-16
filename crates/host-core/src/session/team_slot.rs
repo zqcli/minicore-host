@@ -38,6 +38,16 @@ pub(in crate::session) struct TeamSlot {
 }
 
 impl TeamSlot {
+    fn ensure_active_delegation(&self, spec: &ChildDelegationSpec) -> Result<(), Fault> {
+        if self.active_child.as_ref().map(|hook| &hook.spec) != Some(spec) {
+            return Err(err(
+                FaultKind::SessionOwnershipMismatch,
+                "delegation is no longer active",
+            ));
+        }
+        Ok(())
+    }
+
     pub(in crate::session) fn seal_root(&mut self) {
         if self.is_root_scope {
             self.root_sealed = true;
@@ -225,6 +235,38 @@ impl SessionController {
         let accepted = self.enqueue_input_locked(&mut s, entry);
         let labels = Self::labels_from_state(&s, None);
         drop(s);
+        self.push_usage_labels(labels);
+        Ok(accepted)
+    }
+
+    pub(crate) fn ensure_active_delegation_local(
+        &self,
+        spec: &ChildDelegationSpec,
+    ) -> Result<(), Fault> {
+        self.lock().team.ensure_active_delegation(spec)
+    }
+
+    pub(crate) fn accept_delegated_reply_local(
+        self: &Arc<Self>,
+        spec: &ChildDelegationSpec,
+        to_child: bool,
+        source: MessageSource,
+        input: MessageInput,
+    ) -> Result<(MessageAccepted, Record), Fault> {
+        self.ensure_executor()?;
+        let runtime = UserInput::text(&input.text)
+            .map_err(|_| err(FaultKind::SessionInputInvalid, "input must not be empty"))?;
+        let mut state = self.lock();
+        if to_child {
+            // Registry entries may be provisional or already settling. Check the
+            // committed slot under the same lock as the actual inbox mutation.
+            state.team.ensure_active_delegation(spec)?;
+        } else if spec.parent != spec.root && state.team.active_child.is_none() {
+            self.access.ensure_business_owned()?;
+        }
+        let accepted = self.accept_message_locked(&mut state, input, runtime, source)?;
+        let labels = Self::labels_from_state(&state, None);
+        drop(state);
         self.push_usage_labels(labels);
         Ok(accepted)
     }

@@ -13,6 +13,7 @@ use std::collections::BTreeSet;
 use tokio_util::sync::CancellationToken;
 
 struct NativeStepCtx<'a> {
+    fragments: crate::hooks::PromptFragments,
     turn_id: &'a TurnId,
     loop_id: LoopId,
     execution: &'a mut ExecutionConfig,
@@ -106,7 +107,21 @@ impl SessionController {
             let a = s.runner.active.as_ref().expect("owned Turn");
             (a.loop_id, a.cancellation.clone())
         };
+        let mut fragments = crate::hooks::PromptFragments::default();
+        let prepared = fragments.refresh(&binding, &cancellation).await;
+        if binding
+            .hooks
+            .as_ref()
+            .is_some_and(|hooks| hooks.has_prompts())
+            && self.turn_stopped(turn_id, options.deadline)
+        {
+            return (TurnOutcome::Cancelled, None);
+        }
+        if let Err(fault) = prepared {
+            return (TurnOutcome::Failed, Some(fault));
+        }
         let mut ctx = NativeStepCtx {
+            fragments,
             turn_id,
             loop_id,
             execution: &mut execution,
@@ -240,6 +255,7 @@ impl SessionController {
                     ctx.turn_id,
                     req_idx,
                     ctx.execution,
+                    &mut ctx.fragments,
                     ctx.binding,
                     ctx.compaction_prompts,
                     ctx.cancellation,

@@ -306,6 +306,7 @@ impl SessionController {
         turn_id: &TurnId,
         request_index: u32,
         execution: &mut ExecutionConfig,
+        fragments: &mut crate::hooks::PromptFragments,
         turn_binding: &crate::PreparedTurnBinding,
         compaction_prompts: &engine::CompactionPrompts,
         cancellation: &CancellationToken,
@@ -316,6 +317,7 @@ impl SessionController {
             turn_id,
             request_index,
             execution,
+            fragments,
             turn_binding,
             compaction_prompts,
             cancellation,
@@ -334,6 +336,7 @@ impl SessionController {
         turn_id: &TurnId,
         request_index: u32,
         execution: &mut ExecutionConfig,
+        fragments: &mut crate::hooks::PromptFragments,
         turn_binding: &crate::PreparedTurnBinding,
         compaction_prompts: &engine::CompactionPrompts,
         cancellation: &CancellationToken,
@@ -355,7 +358,7 @@ impl SessionController {
                 active.info.config.execution.compaction.clone(),
             )
         };
-        let prompt = history
+        let mut prompt = history
             .run_prompt(
                 execution.prompt(),
                 loop_id,
@@ -368,6 +371,7 @@ impl SessionController {
             )
             .await
             .map_err(|e| prompt_fault(e.to_string()))?;
+        fragments.append(&mut prompt, history.view().len());
         let history_indices = prompt.history_indices;
         let request = execution
             .request(prompt.messages)
@@ -431,7 +435,8 @@ impl SessionController {
         {
             *execution = execution.clone().with_prompt(refreshed);
         }
-        let prompt = history
+        fragments.refresh(turn_binding, cancellation).await?;
+        let mut prompt = history
             .run_prompt(
                 execution.prompt(),
                 loop_id,
@@ -444,6 +449,7 @@ impl SessionController {
             )
             .await
             .map_err(|e| prompt_fault(e.to_string()))?;
+        fragments.append(&mut prompt, history.view().len());
         execution
             .request(prompt.messages)
             .map_err(|e| prompt_fault(e.to_string()))

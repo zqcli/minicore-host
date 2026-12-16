@@ -45,6 +45,7 @@ pub type HostConfigurationFuture<'a> = std::pin::Pin<
 /// responsible for resolving every configured model and tool before returning.
 /// This object cannot be decoded from business JSON or expose private handles.
 pub struct PreparedHostConfiguration {
+    pub(crate) hooks: Arc<crate::HookRegistry>,
     pub(crate) config: HostConfig,
     pub(crate) resources: Arc<dyn ResourceResolver>,
     pub(crate) tools: Vec<ToolSpec>,
@@ -85,6 +86,7 @@ impl PreparedHostConfiguration {
             ));
         }
         Ok(Self {
+            hooks: Arc::default(),
             directories: Arc::new(
                 crate::workspace::WorkspaceDirectories::prepare(&config.workspace_roots)
                     .map_err(|error| invalid(format!("workspace roots: {error}")))?,
@@ -95,6 +97,11 @@ impl PreparedHostConfiguration {
             access_key,
             preparer: None,
         })
+    }
+    /// Bind in-process hooks for this Host's lifetime, across configuration reloads.
+    pub fn with_hooks(mut self, hooks: Arc<crate::HookRegistry>) -> Self {
+        self.hooks = hooks;
+        self
     }
     /// Bind the application assembler at Host initialization. Reload candidates
     /// cannot replace the assembler or the deployment's static tool registry.

@@ -240,6 +240,122 @@ async fn retained_peer_send_keeps_the_exact_session_and_sender_without_new_deleg
 }
 
 #[tokio::test]
+async fn draining_fences_new_work_but_delivers_active_replies_and_handoff() {
+    let mut f = Fixture::new();
+    let caller = f.connection.caller();
+    let root = f.agent().await;
+    f.send(&root, "coordinate");
+    f.next(&root).await.tool(
+        "create-live",
+        json!({"action":"create","member":"live","text":"review"}),
+    );
+    let (root_call, live_call) = f.delegated_calls(&root).await;
+    let live = live_call.source.session.clone();
+    root_call.tool(
+        "create-peer",
+        json!({"action":"create","member":"peer","text":"check"}),
+    );
+    let (root_call, peer_call) = f.delegated_calls(&root).await;
+    let peer_task = root_call.last_tool_result()["message_id"].clone();
+    assert!(peer_task.is_string());
+    root_call.complete("waiting");
+    f.finished(&root_call.source).await;
+    peer_call.complete("checked");
+    let notified = f.next(&root).await;
+    f.host
+        .shutdown(
+            &caller,
+            HostShutdownRequest {
+                operation_id: OperationId::new().unwrap(),
+                strategy: HostShutdownStrategy::Graceful,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        f.host.info(&caller).unwrap().lifecycle,
+        HostLifecycle::Draining
+    );
+
+    notified.tool(
+        "new",
+        json!({"action":"create","member":"extra","text":"more work"}),
+    );
+    let rejected = f.next(&root).await;
+    assert_eq!(
+        rejected.last_tool_result()["error"]["code"],
+        FaultKind::HostLifecycleUnavailable.code()
+    );
+    rejected.tool(
+        "continue",
+        json!({"action":"send","target":"peer","text":"restart","in_reply_to":peer_task}),
+    );
+    let rejected = f.next(&root).await;
+    assert_eq!(
+        rejected.last_tool_result()["error"]["code"],
+        FaultKind::HostLifecycleUnavailable.code()
+    );
+    rejected.tool(
+        "broadcast",
+        json!({"action":"send","target":"children","text":"finish review"}),
+    );
+    let broadcast = f.next(&root).await;
+    assert_eq!(broadcast.last_tool_result()["delivered_count"], 1);
+    assert_eq!(
+        broadcast.last_tool_result()["deliveries"][0]["member"],
+        "live"
+    );
+    broadcast.complete("waiting for live");
+    f.finished(&broadcast.source).await;
+
+    let mut live_call = live_call;
+    for (id, reply) in [
+        ("forged", json!(MessageId::new().unwrap())),
+        ("settled", peer_task),
+    ] {
+        live_call.tool(
+            id,
+            json!({"action":"send","target":"peer","text":"wake up","in_reply_to":reply}),
+        );
+        live_call = f.next(&live).await;
+        assert_eq!(
+            live_call.last_tool_result()["error"]["code"],
+            FaultKind::HostLifecycleUnavailable.code()
+        );
+    }
+    live_call.tool(
+        "progress",
+        json!({"action":"send","target":"parent","text":"review in progress"}),
+    );
+    let (live_call, parent) = f.delegated_calls(&live).await;
+    assert_eq!(
+        live_call.last_tool_result()["result"]["delivery"],
+        "accepted"
+    );
+    assert_eq!(parent.source.session, root);
+    assert!(
+        parent
+            .request
+            .messages()
+            .iter()
+            .any(|m| matches!(m, ModelMessage::User(text) if text.contains("review in progress")))
+    );
+    parent.complete("progress noted");
+    f.finished(&parent.source).await;
+    live_call.complete("final review delivered");
+    let handoff = f.next(&root).await;
+    assert!(
+        handoff.request.messages().iter().any(
+            |m| matches!(m, ModelMessage::User(text) if text.contains("final review delivered"))
+        )
+    );
+    handoff.complete("all reviews complete");
+    crate::support::retirement::until(|| {
+        (f.host.info(&caller).unwrap().lifecycle == HostLifecycle::Stopped).then_some(())
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn rejected_continuation_can_be_retried_and_closed_while_paused() {
     let mut f = Fixture::new();
     let caller = f.connection.caller();

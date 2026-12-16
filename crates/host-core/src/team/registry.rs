@@ -128,6 +128,7 @@ pub(crate) enum MemberInspectTarget {
 
 pub(crate) enum ResolvedSendTarget {
     Message(SessionRef),
+    DelegatedReply(Box<ChildDelegationSpec>),
     ContinueMember {
         target: SessionRef,
         member: String,

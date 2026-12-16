@@ -1,9 +1,9 @@
-use crate::TurnCapability;
 use crate::team::{
     action::{SendTarget, invalid},
     projection::{agent_lookup, name_map, project_entry},
     registry::{MemberEntry, MemberInspectTarget, ResolvedSendTarget, TeamManager, TeamScope},
 };
+use crate::{TurnCapability, collaboration::ChildDelegationSpec};
 use minicore_host_protocol::*;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -22,8 +22,8 @@ impl TeamManager {
     ) -> Result<ResolvedSendTarget, Fault> {
         match target {
             SendTarget::Parent => self
-                .resolve_parent_session(caller)
-                .map(ResolvedSendTarget::Message),
+                .parent_delegation(caller)
+                .map(ResolvedSendTarget::DelegatedReply),
             SendTarget::Member(member) => {
                 let reg = self.registry();
                 let sc = reg.caller_scope(caller).ok_or_else(|| {
@@ -35,6 +35,15 @@ impl TeamManager {
                     .ok_or_else(|| unknown_member_fault(&known_names(&entries)))?;
                 if entry.session == *caller {
                     return Err(invalid("cannot send a message to yourself"));
+                }
+                if let Some(spec) = entry.active_spec.as_ref().filter(|s| s.parent == *caller) {
+                    return Ok(ResolvedSendTarget::DelegatedReply(Box::new(spec.clone())));
+                }
+                if let Some(spec) = entries.get(caller).and_then(|e| e.active_spec.as_ref())
+                    && spec.parent == entry.session
+                    && entry.is_active()
+                {
+                    return Ok(ResolvedSendTarget::DelegatedReply(Box::new(spec.clone())));
                 }
                 if entry.is_active() {
                     return Ok(ResolvedSendTarget::Message(entry.session.clone()));
@@ -74,7 +83,7 @@ impl TeamManager {
     pub(crate) fn active_direct_children(
         &self,
         caller: &SessionRef,
-    ) -> Result<Vec<(String, SessionRef)>, Fault> {
+    ) -> Result<Vec<ChildDelegationSpec>, Fault> {
         let sc = self
             .registry()
             .caller_scope(caller)
@@ -84,30 +93,29 @@ impl TeamManager {
         let mut out: Vec<_> = entries
             .values()
             .filter_map(|e| {
-                (e.is_active() && e.parent == *caller).then_some((
-                    e.started_at_ms,
-                    e.member.clone(),
-                    e.session.clone(),
-                ))
+                let spec = e.active_spec.as_ref()?;
+                (spec.parent == *caller).then_some((e.started_at_ms, spec))
             })
             .collect();
         if out.is_empty() {
             return Err(invalid("caller has no active direct children to send to"));
         }
-        out.sort_by(|l, r| {
-            (l.0, &l.1, l.2.session_id.as_str()).cmp(&(r.0, &r.1, r.2.session_id.as_str()))
-        });
-        Ok(out.into_iter().map(|(_, m, s)| (m, s)).collect())
+        out.sort_by_key(|(time, spec)| (*time, &spec.member, spec.child.session_id.as_str()));
+        Ok(out.into_iter().map(|(_, spec)| spec.clone()).collect())
     }
 
     pub(crate) fn resolve_parent_session(&self, caller: &SessionRef) -> Result<SessionRef, Fault> {
+        Ok(self.parent_delegation(caller)?.parent)
+    }
+
+    fn parent_delegation(&self, caller: &SessionRef) -> Result<Box<ChildDelegationSpec>, Fault> {
         let sc = self.registry().member_scope(caller).ok_or_else(|| {
             invalid("target \"parent\" is only valid inside a delegated child session")
         })?;
         sc.entries()
             .get(caller)
-            .filter(|e| e.is_active())
-            .map(|e| e.parent.clone())
+            .and_then(|e| e.active_spec.clone())
+            .map(Box::new)
             .ok_or_else(|| {
                 Fault::new(
                     FaultKind::SessionOwnershipMismatch,

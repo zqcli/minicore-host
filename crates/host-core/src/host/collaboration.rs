@@ -61,11 +61,11 @@ impl Host {
                 outcome: None,
                 terminal_turn_id: None,
             };
-            if parent.is_paused_for_delegation() {
-                child.set_parent_paused(true);
-            }
-            let (accepted, record) = self.access.accept_execution(&caller, || {
+            let (accepted, record) = self.access.accept_business(&caller, || {
                 root.ensure_root_scope_open_local()?;
+                if parent.is_paused_for_delegation() {
+                    child.set_parent_paused(true);
+                }
                 child.dispatch_delegated_local(&spec, msg, input, on_settled)
             })?;
             parent.record_delegation_owned(&spec.origin, &assoc);
@@ -93,6 +93,41 @@ impl Host {
             .emit();
         }
         result
+    }
+
+    pub(crate) fn send_delegated_reply_owned(
+        &self,
+        capability: &TurnCapability,
+        spec: &ChildDelegationSpec,
+        input: MessageInput,
+    ) -> Result<MessageAccepted, Fault> {
+        let src = capability.source();
+        if src.host_id != spec.host_id
+            || src.host_incarnation != spec.host_incarnation
+            || (src.session != spec.parent && src.session != spec.child)
+        {
+            return Err(err(
+                FaultKind::SessionOwnershipMismatch,
+                "reply does not match bound source",
+            ));
+        }
+        let caller = capability.caller()?;
+        let to_child = src.session == spec.parent;
+        let target = if to_child { &spec.child } else { &spec.parent };
+        let recipient = self.session(&caller, target)?;
+        let sender_child = (!to_child)
+            .then(|| self.session(&caller, &spec.child))
+            .transpose()?;
+        let source = self.enrich_agent_source(&src.session, target, AgentMessageKind::Message);
+        let (accepted, record) = self.access.accept_execution(&caller, || {
+            if let Some(child) = sender_child {
+                child.ensure_active_delegation_local(spec)?;
+            }
+            recipient.accept_delegated_reply_local(spec, to_child, source, input)
+        })?;
+        record.emit();
+        recipient.wake_owned();
+        Ok(accepted)
     }
 
     pub(crate) fn deliver_delegation_handoff_owned(

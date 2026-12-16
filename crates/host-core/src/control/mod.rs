@@ -62,6 +62,8 @@ impl RegistryState {
 }
 
 pub(crate) struct ConnectionRegistry {
+    pub(crate) hooks: Arc<crate::HookRegistry>,
+    pub(crate) observers: Weak<crate::hooks::ObserveDispatcher>,
     pub(crate) observation: Arc<crate::observation::ObservationHub>,
     host_id: HostId,
     incarnation: HostIncarnation,
@@ -85,9 +87,20 @@ impl ConnectionRegistry {
             )
         })
     }
+    #[cfg(test)]
     pub(crate) fn new(host_id: HostId, incarnation: HostIncarnation) -> Arc<Self> {
+        Self::with_hooks(host_id, incarnation, Arc::default(), None)
+    }
+    pub(crate) fn with_hooks(
+        host_id: HostId,
+        incarnation: HostIncarnation,
+        hooks: Arc<crate::HookRegistry>,
+        dispatcher: Option<&Arc<crate::hooks::ObserveDispatcher>>,
+    ) -> Arc<Self> {
         let (network_status, _) = tokio::sync::watch::channel(NetworkStatus::default());
         Arc::new(Self {
+            hooks,
+            observers: dispatcher.map(Arc::downgrade).unwrap_or_default(),
             observation: crate::observation::ObservationHub::new(
                 host_id.clone(),
                 incarnation.clone(),

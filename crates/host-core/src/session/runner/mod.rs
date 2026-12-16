@@ -298,7 +298,8 @@ impl SessionController {
                     turn_id: turn_id.clone(),
                 },
             };
-            let binding = crate::PreparedTurnBinding::new(&self, source, &self.access);
+            let mut binding = crate::PreparedTurnBinding::new(&self, source, &self.access);
+            binding.hooks = self.access.hooks.bind(binding.source(), &prep.0);
             let resources = match AssertUnwindSafe(self.prepare_resources(&prep.0, binding.clone()))
                 .catch_unwind()
                 .await

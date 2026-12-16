@@ -31,6 +31,8 @@ mod history_continuation;
 mod host_shutdown;
 #[path = "suite/http_host.rs"]
 mod http_host;
+#[path = "suite/lifecycle_hooks.rs"]
+mod lifecycle_hooks;
 #[path = "suite/local_tools_file_permissions.rs"]
 mod local_tools_file_permissions;
 #[path = "suite/local_tools_files.rs"]

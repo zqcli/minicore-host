@@ -156,6 +156,9 @@ impl AgentTool {
             in_reply_to: req.in_reply_to,
         };
         let acc = match resolved {
+            ResolvedSendTarget::DelegatedReply(spec) => {
+                self.capability.send_delegated_reply(&spec, input)?
+            }
             ResolvedSendTarget::Message(t) => {
                 self.scopes.touch_retained(&t);
                 let target = MessageTarget::Session {

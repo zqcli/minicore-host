@@ -97,16 +97,6 @@ impl TranscriptState {
         Ok(())
     }
 
-    pub(in crate::session) fn push_runtime_item(
-        &mut self,
-        item: HistoryItem,
-        record: HistoryRecord,
-    ) -> Result<(), Fault> {
-        self.push_record(record)?;
-        Arc::make_mut(&mut self.runtime_items).push(item);
-        Ok(())
-    }
-
     pub(in crate::session) fn push_input(
         &mut self,
         user: minicore_host_runtime::UserHistory,

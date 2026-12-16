@@ -27,6 +27,7 @@ pub struct TurnSource {
 /// Candidate binding supplied to the resource assembler before Session claims input.
 #[derive(Clone)]
 pub struct PreparedTurnBinding {
+    pub(crate) hooks: Option<Arc<crate::hooks::TurnHooks>>,
     capability: TurnCapability,
     cleanup: Arc<Mutex<Option<ToolCleanupHandles>>>,
     delegated: bool,
@@ -45,6 +46,7 @@ impl PreparedTurnBinding {
             active: AtomicBool::new(false),
         });
         Self {
+            hooks: None,
             cleanup: Arc::new(Mutex::new(Some(Vec::new()))),
             delegated: owner.is_delegated_owned(),
             capability: TurnCapability {
@@ -99,21 +101,29 @@ impl PreparedTurnBinding {
             .active
             .store(true, Ordering::SeqCst);
         (
-            ActivationLease(Arc::clone(&self.capability.authority)),
+            ActivationLease {
+                authority: Arc::clone(&self.capability.authority),
+                hooks: self.hooks.clone(),
+                approvals: Arc::default(),
+            },
             cleanup,
         )
     }
 }
 
-pub(crate) struct ActivationLease(Arc<TurnAuthority>);
+pub(crate) struct ActivationLease {
+    authority: Arc<TurnAuthority>,
+    pub(crate) hooks: Option<Arc<crate::hooks::TurnHooks>>,
+    pub(crate) approvals: Arc<tokio::sync::Mutex<()>>,
+}
 impl ActivationLease {
     pub(crate) fn expire(&self) {
-        self.0.active.store(false, Ordering::SeqCst);
+        self.authority.active.store(false, Ordering::SeqCst);
     }
 }
 impl Drop for ActivationLease {
     fn drop(&mut self) {
-        self.0.active.store(false, Ordering::SeqCst);
+        self.expire();
     }
 }
 
@@ -280,6 +290,13 @@ impl TurnCapability {
     ) -> Result<MessageAccepted, Fault> {
         self.host()?
             .dispatch_delegated_child_owned(self, spec, input, on_settled)
+    }
+    pub(crate) fn send_delegated_reply(
+        &self,
+        spec: &ChildDelegationSpec,
+        input: MessageInput,
+    ) -> Result<MessageAccepted, Fault> {
+        self.host()?.send_delegated_reply_owned(self, spec, input)
     }
     pub async fn create_session_for_delegation(
         &self,
