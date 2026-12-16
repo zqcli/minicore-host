@@ -51,9 +51,23 @@ pub struct TurnTerminalData {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "record", rename_all = "snake_case")]
 pub enum TurnRecordData {
-    Item(TurnHistoryItemData),
+    Item(#[serde(deserialize_with = "complete_item")] TurnHistoryItemData),
     Partial(TurnPartialData),
 }
+
+fn complete_item<'de, D: serde::Deserializer<'de>>(d: D) -> Result<TurnHistoryItemData, D::Error> {
+    let item = TurnHistoryItemData::deserialize(d)?;
+    if matches!(
+        item.item,
+        HistoryItemData::Partial { .. } | HistoryItemData::TurnFinished { .. }
+    ) {
+        return Err(serde::de::Error::custom(
+            "Turn record item cannot contain a partial or terminal",
+        ));
+    }
+    Ok(item)
+}
+
 impl TurnRecordData {
     pub fn position(&self) -> u64 {
         match self {
@@ -67,7 +81,7 @@ impl TurnRecordData {
 /// result still held by this process; a saved result carries the one durable
 /// terminal fact, not a reconstructed structured Fault.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "origin", rename_all = "snake_case")]
+#[serde(tag = "origin", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TurnResultOrigin {
     Retained {
         load_id: LoadId,
@@ -98,7 +112,43 @@ fn ordered_records<'de, D: serde::Deserializer<'de>>(
     Ok(records)
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Origin {
+    Retained,
+    Saved,
+}
+
+// A present branch field must decode as its concrete type, even when set to null.
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TurnResultWire {
+    host_id: HostId,
+    host_incarnation: HostIncarnation,
+    agent_id: AgentId,
+    session_id: SessionId,
+    turn_id: TurnId,
+    origin: Origin,
+    #[serde(default, deserialize_with = "present")]
+    load_id: Option<LoadId>,
+    #[serde(default, deserialize_with = "present")]
+    info: Option<Box<TurnStateData>>,
+    #[serde(default, deserialize_with = "present")]
+    config: Option<Box<SessionConfig>>,
+    #[serde(default, deserialize_with = "present")]
+    terminal: Option<SavedTurnTerminal>,
+    #[serde(deserialize_with = "ordered_records")]
+    records: Vec<TurnRecordData>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(try_from = "TurnResultWire")]
 pub struct TurnResultSnapshot {
     #[serde(flatten)]
     pub session: SessionIdentity,
@@ -106,6 +156,51 @@ pub struct TurnResultSnapshot {
     #[serde(flatten)]
     pub origin: TurnResultOrigin,
 }
+
+impl TryFrom<TurnResultWire> for TurnResultSnapshot {
+    type Error = &'static str;
+
+    fn try_from(wire: TurnResultWire) -> Result<Self, Self::Error> {
+        let records = wire.records;
+        let origin = match (
+            wire.origin,
+            wire.load_id,
+            wire.info,
+            wire.config,
+            wire.terminal,
+        ) {
+            (Origin::Retained, Some(load_id), Some(info), Some(config), None) => {
+                TurnResultOrigin::Retained {
+                    load_id,
+                    info,
+                    config,
+                    records,
+                }
+            }
+            (Origin::Saved, None, None, None, Some(terminal)) => {
+                if records
+                    .last()
+                    .is_some_and(|r| r.position() >= terminal.position)
+                {
+                    return Err("Saved Turn terminal must follow all records");
+                }
+                TurnResultOrigin::Saved { terminal, records }
+            }
+            _ => return Err("Missing or mixed fields for Turn result origin"),
+        };
+        Ok(Self {
+            session: SessionIdentity {
+                host_id: wire.host_id,
+                host_incarnation: wire.host_incarnation,
+                agent_id: wire.agent_id,
+                session_id: wire.session_id,
+            },
+            turn_id: wire.turn_id,
+            origin,
+        })
+    }
+}
+
 impl TurnResultSnapshot {
     /// Events identify a retained Turn with its LoadId; saved results have none.
     pub fn identity(&self) -> TurnIdentity {

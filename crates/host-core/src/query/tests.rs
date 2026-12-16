@@ -103,6 +103,16 @@ fn origin_rejects_missing_or_mixed_fields() {
         let mut value = live.clone();
         value.as_object_mut().unwrap().remove(key);
         assert!(serde_json::from_value::<TurnResultSnapshot>(value).is_err());
+        for extra in [live[key].clone(), Value::Null] {
+            let mut value = cold.clone();
+            value[key] = extra;
+            assert!(serde_json::from_value::<TurnResultSnapshot>(value).is_err());
+        }
+    }
+    for extra in [cold["terminal"].clone(), Value::Null] {
+        let mut value = live.clone();
+        value["terminal"] = extra;
+        assert!(serde_json::from_value::<TurnResultSnapshot>(value).is_err());
     }
     let mut value = cold.clone();
     value.as_object_mut().unwrap().remove("terminal");
@@ -110,6 +120,62 @@ fn origin_rejects_missing_or_mixed_fields() {
     let mut value = cold;
     value["origin"] = json!("retained");
     assert!(serde_json::from_value::<TurnResultSnapshot>(value).is_err());
+}
+
+#[test]
+fn results_reject_unknown_top_level_fields() {
+    for fixture in [retained(Vec::new()), saved(Vec::new())] {
+        let mut value = serde_json::to_value(fixture).unwrap();
+        value["unexpected"] = json!(true);
+        assert!(serde_json::from_value::<TurnResultSnapshot>(value).is_err());
+    }
+}
+
+#[test]
+fn saved_terminal_must_follow_the_last_record() {
+    for position in [4, 3] {
+        let mut value = serde_json::to_value(saved(vec![user(1), user(4)])).unwrap();
+        value["terminal"]["position"] = json!(position);
+        assert!(serde_json::from_value::<TurnResultSnapshot>(value).is_err());
+    }
+}
+
+#[test]
+fn items_cannot_wrap_partials_or_terminals() {
+    let partial = ModelPartialData {
+        content: Vec::new(),
+        incomplete_tool_calls: Vec::new(),
+        usage: None,
+    };
+    let record = TurnRecordData::Partial(TurnPartialData {
+        position: 1,
+        recorded_at: Timestamp::now(),
+        response_index: 0,
+        partial: partial.clone(),
+    });
+    for fixture in [retained(vec![record.clone()]), saved(vec![record])] {
+        let value = serde_json::to_value(fixture).unwrap();
+        let read: TurnResultSnapshot = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(read.partials().len(), 1);
+        for item in [
+            HistoryItemData::Partial {
+                partial: partial.clone(),
+            },
+            HistoryItemData::TurnFinished {
+                terminal: terminal().terminal,
+            },
+        ] {
+            let mut invalid = value.clone();
+            invalid["records"][0] = json!(TurnRecordData::Item(TurnHistoryItemData {
+                delegations: Vec::new(),
+                position: 1,
+                recorded_at: Timestamp::now(),
+                response_index: Some(0),
+                item,
+            }));
+            assert!(serde_json::from_value::<TurnResultSnapshot>(invalid).is_err());
+        }
+    }
 }
 
 #[test]

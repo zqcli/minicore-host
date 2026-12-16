@@ -1,7 +1,7 @@
 # MiniCore Host executable and transports
 
 > - **Purpose**: Standalone Host startup, built-ins and transport ownership.
-> - **Baseline**: `0.17.6` · **Updated**: `2026-12-14`
+> - **Baseline**: `0.21.0` · **Updated**: `2026-12-16`
 > - **Update when**: Changing the executable, built-ins or transport behavior.
 
 `minicore-host` assembles the existing Host owners, canonical persistent storage,
@@ -344,18 +344,29 @@ and never dispatch `message.send` or other business work.
 The list describes actual routing, not complete product acceptance. Ordinary
 operations share `src/operations.rs`; `events.subscribe` uses the real client/RPC
 subscription path. Lists retain basic current-owner results. `turn.result` returns
-actual Host/incarnation/target identity and a `data` envelope. Results project
-position-ordered `records` (complete native items and unfinished partials), exposing actual public
-response indexes but no Runtime Loop IDs, request indexes or provider replay
-payloads. These snapshots read the existing direct owner and do not extend
-memory retention.
+`host_id`, `host_incarnation`, `agent_id`, `session_id`, `turn_id`, `origin` and
+`records` at the top level alongside the fields required by `origin`:
 
-After persistent reopen, `turn.result` can project saved terminal
-content without loading or restarting execution. Results are discriminated by
-`origin`: `retained` carries `load_id`, `info` and `config`; `saved` carries the
-single durable `terminal` and no LoadId. `records` are strictly ordered by
-`position`. Invalid mixed/missing branches are rejected, not filled with
-invented configuration or counters.
+- `retained` adds `load_id`, `info` and `config` without extending retention.
+- `saved` adds only `terminal`, whose position follows every record. After a
+  persistent reopen, this result requires no load or execution restart.
+
+Unknown, missing or mixed top-level fields are rejected. `records` are strictly
+ordered by `position`. Complete items use `record: "item"`; unfinished responses
+use `record: "partial"`. Public response indexes are exposed without Runtime Loop
+IDs, request indexes or provider replay payloads. Example saved result:
+
+```json
+{
+  "host_id": "00000000000000000001", "host_incarnation": "00000000000000000002",
+  "agent_id": "00000000000000000003", "session_id": "00000000000000000004",
+  "turn_id": "00000000000000000005", "origin": "saved", "records": [],
+  "terminal": {
+    "position": 0, "recorded_at": "2026-12-16T00:00:00Z", "finished_at": "2026-12-16T00:00:00Z",
+    "requests": 0, "tool_rounds": 0, "model_attempts": [], "outcome": "cancelled", "reason": null
+  }
+}
+```
 
 `session.history.read` takes `{ target, request: { cursor, limit } }` and returns
 `SessionHistorySnapshot`; it reads real retained/cold persistent history without
