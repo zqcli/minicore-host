@@ -8,7 +8,8 @@ use super::{
     process::{EXT_PROTOCOL_VERSION, InitializeParams, ProcessExtensionInstance},
 };
 use crate::{
-    HookRegistry, QuotaQueryFuture, UsageQuotaRequest, UsageQuotaResult,
+    HookRegistry, QuotaProfileRow, QuotaQueryFuture, QuotaStatus, UsageQuotaRequest,
+    UsageQuotaResult,
     config::{ExtensionDeclaration, ExtensionRequirements},
 };
 use minicore_host_protocol::{
@@ -78,10 +79,6 @@ impl ExtensionPackage for ProcessPackage<'_> {
         self.0.extension_id().clone()
     }
     fn register(&self, registrar: &mut PackageRegistrar) -> Result<(), Fault> {
-        let declarations = self.0.declarations();
-        if declarations.supports_quota {
-            return Err(invalid("unsupported process extension contribution"));
-        }
         // ProcessExtensionInstance also enforces the initialization payload grant.
         self.0.register_with(registrar, true)
     }
@@ -423,13 +420,29 @@ impl ExtensionRegistry {
                 }
             }
             let mut result = UsageQuotaResult::default();
-            for (provider, targets) in grouped.into_values() {
-                result.profiles.extend(
-                    provider
-                        .query_quota(req.clone(), targets, self.token())
-                        .await?
-                        .profiles,
-                );
+            for (id, (provider, targets)) in grouped {
+                let source = AgentSource::External(id.clone());
+                match provider
+                    .query_quota(req.clone(), targets, self.token())
+                    .await
+                {
+                    Ok(batch) if batch.profiles.iter().all(|row| row.source == source) => {
+                        result.profiles.extend(batch.profiles);
+                    }
+                    // Reject the entire untrusted batch; never echo plugin faults or private config.
+                    _ => result.profiles.push(QuotaProfileRow {
+                        profile: req
+                            .profile
+                            .clone()
+                            .unwrap_or_else(|| source.as_str().to_owned()),
+                        source,
+                        agents: vec![],
+                        status: QuotaStatus::Error,
+                        checked_at: None,
+                        message: Some("Quota provider query failed".into()),
+                        groups: vec![],
+                    }),
+                }
             }
             Ok(result)
         })
@@ -456,6 +469,107 @@ impl ExtensionRegistry {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Reply(Option<Vec<QuotaProfileRow>>);
+    impl QuotaProvider for Reply {
+        fn query_quota(
+            &self,
+            _: UsageQuotaRequest,
+            _: Vec<DriverQuotaTarget>,
+            _: CancellationToken,
+        ) -> QuotaQueryFuture<'_> {
+            Box::pin(async move {
+                self.0
+                    .clone()
+                    .map(|profiles| UsageQuotaResult { profiles })
+                    .ok_or_else(|| {
+                        Fault::new(FaultKind::HostLifecycleUnavailable, "private detail")
+                    })
+            })
+        }
+    }
+
+    fn row(source: &str) -> QuotaProfileRow {
+        QuotaProfileRow {
+            source: AgentSource::External(source.parse().unwrap()),
+            profile: "selected".into(),
+            agents: vec!["fixture".into()],
+            status: QuotaStatus::Ok,
+            checked_at: None,
+            message: None,
+            groups: vec![],
+        }
+    }
+
+    async fn query_pair(
+        first: Reply,
+        second: Reply,
+        profile: Option<String>,
+    ) -> Vec<QuotaProfileRow> {
+        let mut registry = ExtensionRegistry::default();
+        let mut targets = vec![];
+        for (name, reply) in [("first", first), ("second", second)] {
+            let id: ExternalAgentId = name.parse().unwrap();
+            registry.quotas.insert(id.clone(), Arc::new(reply));
+            targets.push(DriverQuotaTarget {
+                agent_name: "fixture".into(),
+                source: AgentSource::External(id),
+                external_agent: None,
+            });
+        }
+        registry
+            .query_quota(
+                UsageQuotaRequest {
+                    force: false,
+                    profile,
+                },
+                targets,
+            )
+            .await
+            .unwrap()
+            .profiles
+    }
+
+    #[tokio::test]
+    async fn failed_provider_is_redacted_and_does_not_stop_later_probes() {
+        let rows = query_pair(
+            Reply(None),
+            Reply(Some(vec![row("second")])),
+            Some("selected".into()),
+        )
+        .await;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].source.as_str(), "first");
+        assert_eq!(rows[0].status, QuotaStatus::Error);
+        assert_eq!(rows[0].profile, "selected");
+        assert!(!format!("{rows:?}").contains("private detail"));
+        assert_eq!(rows[1], row("second"));
+    }
+
+    #[tokio::test]
+    async fn forged_source_invalidates_only_the_offending_batch() {
+        let rows = query_pair(
+            Reply(Some(vec![row("first")])),
+            Reply(Some(vec![row("second"), row("first")])),
+            None,
+        )
+        .await;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], row("first"));
+        assert_eq!(rows[1].source.as_str(), "second");
+        assert_eq!(rows[1].profile, "second");
+        assert_eq!(rows[1].status, QuotaStatus::Error);
+    }
+
+    #[tokio::test]
+    async fn all_failed_probes_keep_each_source() {
+        let rows = query_pair(Reply(None), Reply(None), None).await;
+        assert_eq!(
+            rows.iter().map(|r| r.source.as_str()).collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+        assert!(rows.iter().all(|r| r.status == QuotaStatus::Error));
+    }
 
     struct Probe(AgentSource, AtomicUsize);
     impl QuotaProvider for Probe {

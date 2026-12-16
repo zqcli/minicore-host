@@ -1035,12 +1035,22 @@ for line in sys.stdin:
         result = dict(ext_protocol_version=1)
         if plugin == 'mock':
             result.update(supports_driver=True,system_prompt_append=True)
+            if mode == 'quota':
+                assert 'quota' in p['grants']
+                result['supports_quota'] = True
         elif plugin == 'echo':
             result['tools'] = [dict(name='extension_echo',description='echo',input_schema={'type':'object'})]
         elif plugin == 'policy':
             result['hooks'] = [dict(hook_id='check',point='toolcall.before',priority=10)]
         elif plugin == 'panel':
             result['commands'] = [dict(name='show',description='Show list',requires_session=False)]
+    elif method == 'quota.query':
+        assert plugin == 'mock' and p['request'] == dict(force=True,profile='account')
+        target, = p['targets']
+        assert target['source'] == plugin
+        bucket = dict(id='daily',name='Daily',remaining_pct=73.5)
+        result = dict(profiles=[dict(source=plugin,profile='account',agents=[target['agent_name']],
+            status='ok',groups=[dict(name='Shared',buckets=[bucket])])])
     elif method == 'tools.call':
         assert plugin == 'echo' and 'callback_token' not in p and p['call_id'].startswith('hc_')
         assert not p['arguments']['block']
@@ -1115,6 +1125,41 @@ async fn assert_driver_completed(
         "Turn {count}: {:?}",
         turn.fault
     );
+}
+
+#[tokio::test]
+async fn process_quota_is_discovered_and_queried_for_configured_agents() {
+    let mut dir = driver_directory("quota");
+    dir.file["extensions"]["mock"]["grants"]["quota"] = json!(true);
+    dir.file["extensions"]["mock"]["required"]["quota"] = json!(true);
+    let host = dir.open(&HostResourceBuilder::builtins().unwrap()).await;
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+    let discovery = host.extensions(&caller).unwrap();
+    assert!(
+        discovery
+            .external_agents
+            .iter()
+            .any(|d| d.id.as_str() == "mock" && d.supports_quota)
+    );
+    let result = host
+        .usage_quota(
+            &caller,
+            UsageQuotaRequest {
+                force: true,
+                profile: Some("account".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.profiles.len(), 1);
+    let row = &result.profiles[0];
+    assert_eq!(row.source.as_str(), "mock");
+    assert_eq!(row.profile, "account");
+    assert_eq!(row.agents, ["Test"]);
+    assert_eq!(row.status, QuotaStatus::Ok);
+    assert_eq!(row.groups[0].buckets[0].remaining_pct, 73.5);
+    stop_fixture(&host, &caller).await;
 }
 
 #[tokio::test]

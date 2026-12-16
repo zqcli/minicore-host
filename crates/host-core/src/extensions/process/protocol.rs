@@ -1,4 +1,7 @@
-use minicore_host_protocol::{ApprovalRisk, ExtensionCommandDescription};
+use minicore_host_protocol::{
+    AgentSource, ApprovalRisk, ExtensionCommandDescription, ExternalAgentConfig, QuotaProfileRow,
+    UsageQuotaRequest,
+};
 use minicore_host_runtime::tools::ToolSpec;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, value::RawValue};
@@ -36,6 +39,26 @@ pub struct InitializeResult {
 // Deserialization uses the runtime's checked ToolName, description and schema.
 pub type ProcessToolDecl = ToolSpec;
 pub type ProcessCommandDecl = ExtensionCommandDescription;
+
+/// `quota.query` receives only the configured agents belonging to this extension.
+#[derive(Serialize, Deserialize)]
+pub struct QuotaQueryParams {
+    pub request: UsageQuotaRequest,
+    pub targets: Vec<QuotaQueryTarget>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct QuotaQueryTarget {
+    pub agent_name: String,
+    pub source: AgentSource,
+    pub external_agent: Option<ExternalAgentConfig>,
+}
+
+/// Missing profiles must not be decoded as a successful empty probe.
+#[derive(Serialize, Deserialize)]
+pub struct QuotaQueryResult {
+    pub profiles: Vec<QuotaProfileRow>,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProcessHookDecl {

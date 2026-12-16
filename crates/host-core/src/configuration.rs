@@ -261,6 +261,12 @@ impl ConfigurationOwner {
         })?;
         Ok((state.snapshot.clone(), generation.acquire()?))
     }
+    pub(crate) fn leased_resources(
+        &self,
+    ) -> Result<(Arc<dyn ResourceResolver>, GenerationLease), Fault> {
+        let (snapshot, lease) = self.acquire_generation()?;
+        Ok((Self::resources(&snapshot)?, lease))
+    }
     pub(crate) fn snapshot(&self) -> Arc<PublishedConfiguration> {
         Arc::clone(
             &self
@@ -477,9 +483,9 @@ impl ResourceResolver for ConfigurationOwner {
         request: crate::UsageQuotaRequest,
         targets: Vec<crate::DriverQuotaTarget>,
     ) -> crate::QuotaQueryFuture<'a> {
-        let snapshot = self.snapshot();
+        let acquired = self.leased_resources();
         Box::pin(async move {
-            let resources = Self::resources(&snapshot)?;
+            let (resources, _lease) = acquired?;
             resources.query_quota(request, targets).await
         })
     }

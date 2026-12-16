@@ -3,9 +3,11 @@ use super::{
     transport::{Failure, ProcessLaunchConfig, ProcessTransport, fault},
 };
 use crate::{
+    DriverQuotaTarget, QuotaQueryFuture, UsageQuotaRequest, UsageQuotaResult,
     extensions::{
         CommandContext, CommandOutput, CommandProvider, ExtensionHealth, ExtensionInstance,
-        ExtensionInstanceId, PackageRegistrar, ToolBindContext, ToolProvider, invalid,
+        ExtensionInstanceId, PackageRegistrar, QuotaProvider, ToolBindContext, ToolProvider,
+        invalid,
     },
     hooks::*,
 };
@@ -90,6 +92,14 @@ impl ProcessExtensionInstance {
                 &self.declarations,
             )?))?;
         }
+        if self.declarations.supports_quota {
+            let id = self
+                .extension
+                .as_str()
+                .parse()
+                .map_err(|_| invalid("invalid process quota ID"))?;
+            registrar.register_quota(id, Arc::new(ProcessQuotaProvider(self.transport.clone())))?;
+        }
         if !self.declarations.tools.is_empty() {
             registrar.register_tool_provider(self.tool_provider())?;
         }
@@ -125,6 +135,39 @@ impl ProcessExtensionInstance {
             decl: decl.clone(),
             transport: self.transport.clone(),
         }
+    }
+}
+
+struct ProcessQuotaProvider(Arc<ProcessTransport>);
+
+impl QuotaProvider for ProcessQuotaProvider {
+    fn query_quota(
+        &self,
+        request: UsageQuotaRequest,
+        targets: Vec<DriverQuotaTarget>,
+        cancel: CancellationToken,
+    ) -> QuotaQueryFuture<'_> {
+        Box::pin(async move {
+            let params = QuotaQueryParams {
+                request,
+                targets: targets
+                    .into_iter()
+                    .map(|target| QuotaQueryTarget {
+                        agent_name: target.agent_name,
+                        source: target.source,
+                        external_agent: target.external_agent,
+                    })
+                    .collect(),
+            };
+            let reply: QuotaQueryResult = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(fault("extension quota query cancelled")),
+                result = self.0.request("quota.query", &params, None, self.0.call_timeout) => result.map_err(fault)?,
+            };
+            Ok(UsageQuotaResult {
+                profiles: reply.profiles,
+            })
+        })
     }
 }
 

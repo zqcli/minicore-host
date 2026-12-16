@@ -16,9 +16,16 @@ impl SessionController {
                 .await;
             return;
         };
-        let resolver = match resolver.snapshot_resolver() {
-            Ok(Some(snapshot)) => snapshot,
-            Ok(None) => resolver,
+        let acquired = match self.access.configuration.upgrade() {
+            Some(owner) => owner
+                .leased_resources()
+                .map(|(resources, lease)| (resources, Some(lease))),
+            None => resolver
+                .snapshot_resolver()
+                .map(|snapshot| (snapshot.unwrap_or(resolver), None)),
+        };
+        let (resolver, _lease) = match acquired {
+            Ok(pair) => pair,
             Err(fault) => {
                 self.fail_compaction(binding, fault).await;
                 return;
