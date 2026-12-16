@@ -1,6 +1,7 @@
 //! In-process extension contracts. A tool binding conveys no team authority.
 mod driver;
 mod package;
+pub mod process;
 mod registry;
 mod supervisor;
 pub use driver::*;
