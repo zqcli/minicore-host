@@ -409,7 +409,7 @@ impl HostResourceBuilder {
             });
             let candidate =
                 PreparedHostConfiguration::new(config, resources, selected_specs, access_key)?;
-            Ok(candidate.with_hooks(hooks).with_preparer(preparer))
+            Ok(candidate.with_hooks(hooks)?.with_preparer(preparer))
         })
         .await
         .map_err(|_| invalid("resource preparation worker did not finish"))?

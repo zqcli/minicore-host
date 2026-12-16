@@ -8,6 +8,89 @@ use std::{collections::BTreeSet, sync::atomic::Ordering, time::Duration};
 #[path = "adapters/creation.rs"]
 mod creation;
 
+#[tokio::test]
+async fn extension_commands_have_direct_and_stdio_parity_without_a_session() {
+    use minicore_host_core::{extensions::*, runtime_resources::HostResourceBuilder};
+    use std::sync::Arc;
+
+    struct Demo;
+    impl ExtensionPackage for Demo {
+        fn id(&self) -> ExtensionId {
+            "demo".parse().unwrap()
+        }
+        fn register(&self, registrar: &mut PackageRegistrar) -> Result<(), Fault> {
+            registrar.register_command_provider(Arc::new(Demo))
+        }
+    }
+    impl CommandProvider for Demo {
+        fn extension_id(&self) -> &str {
+            "demo"
+        }
+        fn commands(&self) -> Vec<ExtensionCommandDescription> {
+            vec![ExtensionCommandDescription {
+                name: "details".into(),
+                description: "Details".into(),
+                requires_session: false,
+            }]
+        }
+        fn call(
+            &self,
+            ctx: CommandContext,
+        ) -> futures_util::future::BoxFuture<'_, Result<CommandOutput, Fault>> {
+            Box::pin(async move {
+                Ok(CommandOutput {
+                    data: ctx.args.unwrap(),
+                    revision_token: None,
+                    next_cursor: None,
+                    actions: vec![],
+                    raw_view: Some(json!({"kind":"detail","title":"Details","sections":[
+                        {"kind":"markdown","content":"Hello"}
+                    ]})),
+                })
+            })
+        }
+    }
+    let prepared = HostResourceBuilder::builtins()
+        .unwrap()
+        .with_extension(Demo)
+        .unwrap()
+        .prepare(HostConfig::default())
+        .await
+        .unwrap();
+    let host = Host::memory_configured(prepared).unwrap();
+    let direct = HostClient::in_process(host.clone()).unwrap();
+    let snapshot = direct.host_extensions().await.unwrap();
+    assert_eq!(snapshot.packages[0].commands, Demo.commands());
+    let request = || ExtensionCallRequest {
+        operation_id: op_id(),
+        expected_revision: Some(snapshot.config_revision),
+        expected_session_revision: None,
+        extension_id: Demo.id(),
+        command: "details".into(),
+        args: Some(json!({"greeting":"Hello"})),
+        session: None,
+        action: None,
+        cursor: None,
+    };
+    let local = direct.extension_call(request()).await.unwrap();
+    assert_eq!(local.data, json!({"greeting":"Hello"}));
+    assert!(matches!(local.view, Some(ExtensionView::Detail { .. })));
+    let observer = HostClient::in_process(host.clone()).unwrap();
+    assert!(
+        matches!(observer.extension_call(request()).await, Err(CallError::Business(f)) if f.kind()==Some(FaultKind::HostAccessReadOnly))
+    );
+    direct.close();
+    let (remote, server) = stdio(host).await;
+    assert_eq!(remote.host_extensions().await.unwrap(), snapshot);
+    let req = request();
+    let result = remote.extension_call(req.clone()).await.unwrap();
+    assert_eq!(result.operation_id, req.operation_id);
+    assert_eq!(result.data, local.data);
+    assert_eq!(result.view, local.view);
+    remote.close();
+    server.await.unwrap().unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn typed_service_runtime_and_stdio_query_parity() {
     let (host, resources) = fixture();

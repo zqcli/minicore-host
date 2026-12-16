@@ -186,9 +186,9 @@ fn close_and_stop_do_not_claim_running_or_open() {
 }
 #[test]
 fn catalog_invariants_and_method_lookup_are_strict() {
-    assert_eq!(PUBLIC_METHODS.len(), 57);
+    assert_eq!(PUBLIC_METHODS.len(), 58);
     assert_eq!(METHOD_CATALOG.len(), PUBLIC_METHODS.len());
-    assert_eq!(PUBLIC_METHODS.iter().collect::<BTreeSet<_>>().len(), 57);
+    assert_eq!(PUBLIC_METHODS.iter().collect::<BTreeSet<_>>().len(), 58);
     for (method, descriptor) in PUBLIC_METHODS.iter().zip(METHOD_CATALOG.iter()) {
         assert_eq!(descriptor.method, *method);
         assert_eq!(method.descriptor(), *descriptor);
@@ -221,6 +221,10 @@ fn catalog_access_distinguishes_observation_from_business_operations() {
     assert_eq!(extensions.method.as_str(), "host.extensions");
     assert_eq!(extensions.interaction, InteractionKind::Query);
     assert_eq!(extensions.access, AccessRequirement::Read);
+    let call = Method::ExtensionCall.descriptor();
+    assert_eq!(call.method.as_str(), "extension.call");
+    assert_eq!(call.interaction, InteractionKind::Command);
+    assert_eq!(call.access, AccessRequirement::Operate);
     assert_eq!(
         Method::EventsUnsubscribe.descriptor().access,
         AccessRequirement::OwnSubscription

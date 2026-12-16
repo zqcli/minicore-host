@@ -1,4 +1,4 @@
-use super::{ExternalAgentDriver, QuotaProvider, ToolProvider};
+use super::{CommandBinding, CommandProvider, ExternalAgentDriver, QuotaProvider, ToolProvider};
 use crate::{BeforePromptHook, BeforeToolcallHook, HookRegistry, ObserveHook, ToolId};
 use futures_util::future::BoxFuture;
 use minicore_host_protocol::{
@@ -39,6 +39,7 @@ pub(super) struct PackageContributions {
     pub driver: Option<(ExternalAgentId, Arc<dyn ExternalAgentDriver>)>,
     pub quota: Option<(ExternalAgentId, Arc<dyn QuotaProvider>)>,
     pub tools: ToolBindings,
+    pub commands: BTreeMap<String, CommandBinding>,
     pub hooks: HookRegistry,
     pub hook_ids: crate::config::ExtensionRequirements,
 }
@@ -104,6 +105,34 @@ impl PackageRegistrar {
                 return Err(invalid("duplicate quota provider"));
             }
             pending.quota = Some((id.clone(), provider));
+            Ok(())
+        })
+    }
+
+    pub fn register_command_provider(
+        &mut self,
+        provider: Arc<dyn CommandProvider>,
+    ) -> Result<(), Fault> {
+        self.stage(provider.extension_id(), |pending| {
+            for description in provider.commands() {
+                let name = &description.name;
+                if !(1..=64).contains(&name.len())
+                    || !name.as_bytes()[0].is_ascii_alphanumeric()
+                    || !name
+                        .bytes()
+                        .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+                    || pending.commands.contains_key(name)
+                {
+                    return Err(invalid("invalid or duplicate extension command name"));
+                }
+                pending.commands.insert(
+                    name.clone(),
+                    CommandBinding {
+                        description,
+                        provider: provider.clone(),
+                    },
+                );
+            }
             Ok(())
         })
     }

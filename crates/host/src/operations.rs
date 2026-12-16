@@ -88,6 +88,15 @@ correlate_default!(
     UnsubscribeRequest,
 );
 
+impl Correlate for ExtensionCallRequest {
+    fn correlate(&self) -> Correlation {
+        self.session
+            .as_ref()
+            .map(Correlation::session)
+            .unwrap_or_default()
+            .operation(&self.operation_id)
+    }
+}
 impl Correlate for HostReloadRequest {
     fn correlate(&self) -> Correlation {
         Correlation::default().operation(&self.operation_id)
@@ -256,6 +265,7 @@ operations! {
     Info, HostInfo, EmptyRequest => HostInfo, |h, c, _p| { h.info(&c) };
     GetConfig, HostConfigGet, EmptyRequest => HostConfigDescription, |h, c, _p| { h.config_get(&c) };
     HostExtensions, HostExtensions, EmptyRequest => HostExtensionsSnapshot, |h, c, _p| { h.extensions(&c) };
+    ExtensionCall, ExtensionCall, ExtensionCallRequest => ExtensionCallResult, |h, c, p| { h.extension_call(&c, p).await };
     Reload, HostReload, HostReloadRequest => HostReloadResult, |h, c, p| { h.reload(&c, p).await };
     ListProviders, ProviderList, EmptyRequest => Vec<ProviderDescription>, |h, c, _p| { h.provider_list(&c) };
     ListModels, ModelList, EmptyRequest => Vec<ModelDescription>, |h, c, _p| { h.model_list(&c) };

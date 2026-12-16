@@ -331,6 +331,13 @@ impl ResourceResolver for ProductionResources {
     fn extension_packages(&self) -> Vec<minicore_host_protocol::ExtensionPackageDescription> {
         self.extensions.package_descriptions()
     }
+    fn extension_command(
+        &self,
+        id: &minicore_host_protocol::ExtensionId,
+        name: &str,
+    ) -> Option<&crate::extensions::CommandBinding> {
+        self.extensions.command(id, name)
+    }
     fn external_agent_capabilities(
         &self,
     ) -> Vec<minicore_host_protocol::ExternalAgentCapabilityDescription> {

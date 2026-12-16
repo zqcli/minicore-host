@@ -16,6 +16,7 @@ mod deletion;
 mod diagnostics;
 mod directories;
 mod discovery;
+mod extensions_call;
 mod network;
 mod observation;
 mod persistent;

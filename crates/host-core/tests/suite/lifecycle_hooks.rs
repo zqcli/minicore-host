@@ -159,7 +159,7 @@ async fn fixture(server: &Server, hooks: Arc<HookRegistry>) -> (Arc<Host>, Conne
     let mut cfg = config(&server.endpoint);
     cfg.tools = selection(&["write"]);
     let prepared = prepare(&HostResourceBuilder::builtins().unwrap(), cfg).await;
-    let host = Host::memory_configured(prepared.with_hooks(hooks)).unwrap();
+    let host = Host::memory_configured(prepared.with_hooks(hooks).unwrap()).unwrap();
     let conn = host.connect().unwrap();
     (host, conn)
 }
@@ -405,7 +405,8 @@ async fn reload_freezes_turn_hooks_and_reports_the_deciding_generation() {
         cfg.tools = selection(&["write"]);
         let candidate = prepare(&HostResourceBuilder::builtins().unwrap(), cfg)
             .await
-            .with_hooks(Arc::new(hooks));
+            .with_hooks(Arc::new(hooks))
+            .unwrap();
         assert!(matches!(
             host.reload_configuration(&caller, 0, candidate)
                 .await

@@ -235,7 +235,11 @@ async fn four_packages_compose_and_are_discovered_in_id_order() {
     .await;
     let mut cfg = config(&server.endpoint);
     cfg.tools = selection(&[NAME]);
-    let host = Host::memory_configured(prepare(&builder, cfg).await).unwrap();
+    let prepared = prepare(&builder, cfg)
+        .await
+        .with_hooks(Arc::default())
+        .unwrap();
+    let host = Host::memory_configured(prepared).unwrap();
     let connection = host.connect().unwrap();
     let caller = connection.caller();
     let snapshot = host.extensions(&caller).unwrap();
@@ -738,6 +742,110 @@ async fn dormant_external_agent_preserves_history_and_recovers_on_reenable() {
     stop_fixture(&host, &caller).await;
 }
 
+fn command_request(extension: &str, command: &str) -> ExtensionCallRequest {
+    ExtensionCallRequest {
+        operation_id: OperationId::new().unwrap(),
+        expected_revision: None,
+        expected_session_revision: None,
+        extension_id: extension.parse().unwrap(),
+        command: command.into(),
+        args: None,
+        session: None,
+        action: None,
+        cursor: None,
+    }
+}
+
+struct StaticCommands(&'static str);
+impl CommandProvider for StaticCommands {
+    fn extension_id(&self) -> &str {
+        "demo"
+    }
+    fn commands(&self) -> Vec<ExtensionCommandDescription> {
+        vec![ExtensionCommandDescription {
+            name: self.0.into(),
+            description: "Show items".into(),
+            requires_session: false,
+        }]
+    }
+    fn call(&self, ctx: CommandContext) -> BoxFuture<'_, Result<CommandOutput, Fault>> {
+        Box::pin(async move {
+            assert!(ctx.session.is_none());
+            Ok(CommandOutput {
+                data: json!({"count":1}),
+                revision_token: None,
+                next_cursor: None,
+                actions: vec![],
+                raw_view: Some(ctx.args.unwrap_or_else(|| {
+                    json!({
+                        "kind":"list","title":"Items","items":[{"id":"a","title":"A"}]
+                    })
+                })),
+            })
+        })
+    }
+}
+
+#[test]
+fn command_registration_is_atomic_and_names_are_package_scoped() {
+    let mut registry = ExtensionRegistry::default();
+    for name in ["", "-prefix", "Upper", "dot.name", "list"] {
+        let failed = registry.register_package(&package("demo", |r| {
+            r.register_command_provider(Arc::new(StaticCommands("list")))?;
+            let _ = r.register_command_provider(Arc::new(StaticCommands(name)));
+            Ok(())
+        }));
+        assert!(failed.is_err());
+        assert!(registry.package_descriptions().is_empty());
+    }
+    assert!(
+        registry
+            .register_package(&package("other", |r| {
+                r.register_command_provider(Arc::new(StaticCommands("list")))
+            }))
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn commands_without_agents_or_models_keep_data_on_invalid_views() {
+    let builder = HostResourceBuilder::builtins()
+        .unwrap()
+        .with_extension(package("demo", |r| {
+            r.register_command_provider(Arc::new(StaticCommands("list")))
+        }))
+        .unwrap();
+    let host =
+        Host::memory_configured(builder.prepare(HostConfig::default()).await.unwrap()).unwrap();
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+    assert!(host.agent_infos(&caller).unwrap().is_empty());
+    assert!(host.model_list(&caller).unwrap().is_empty());
+    let snapshot = host.extensions(&caller).unwrap();
+    assert_eq!(snapshot.packages[0].commands[0].name, "list");
+    let mut request = command_request("demo", "list");
+    request.expected_revision = Some(snapshot.config_revision + 1);
+    let fault = host.extension_call(&caller, request).await.unwrap_err();
+    assert_eq!(fault.kind(), Some(FaultKind::HostConfigConflict));
+    let result = host
+        .extension_call(&caller, command_request("demo", "list"))
+        .await
+        .unwrap();
+    assert!(matches!(result.view, Some(ExtensionView::List { .. })));
+    assert_eq!(result.data, json!({"count":1}));
+    for invalid in [
+        json!({"kind":"unknown"}),
+        json!({"kind":"list","title":"x".repeat(131073),"items":[]}),
+    ] {
+        let mut req = command_request("demo", "list");
+        req.args = Some(invalid);
+        let result = host.extension_call(&caller, req).await.unwrap();
+        assert!(result.view.is_none() && result.view_warning.is_some());
+        assert_eq!(result.data, json!({"count":1}));
+    }
+    stop_fixture(&host, &caller).await;
+}
+
 const PROCESS_FIXTURE: &str = r#"
 import json, sys
 def log(event):
@@ -753,10 +861,17 @@ for line in sys.stdin:
     p = request['params']
     if method == 'ext.initialize':
         assert p['settings'] == {'mode':'fixture'}
-        assert set(p['grants']) == {'tools','hooks.before_toolcall','hooks.observe'}
+        assert set(p['grants']) == {'tools','hooks.before_toolcall','hooks.observe','commands'}
         result = dict(ext_protocol_version=1,
+            commands=[dict(name='show',description='Show session',requires_session=True)],
             tools=[dict(name='extension_echo',description='echo',input_schema={'type':'object'})],
             hooks=[dict(hook_id='policy',point='toolcall.before'),dict(hook_id='audit',point='toolcall.finished')])
+    elif method == 'command.call':
+        assert p['command'] == 'show' and 'cancel' not in p
+        assert p['session']['session']['agent_id'] == p['session']['agent_id']
+        result = dict(data=p['session']['session'], revision_token='v1',
+            view=dict(kind='list',title='Sessions',items=[dict(id='one',title='Current',
+                actions=[dict(id='open',label='Open',requires_revision_token=True)])]))
     elif method == 'hook.before_toolcall':
         result = dict(decision='deny', reason='blocked') if p['arguments']['block'] else dict(decision='allow')
         log(result['decision'])
@@ -798,8 +913,8 @@ async fn process_tool_gate_and_observer_follow_real_directory_reload() {
     let builder = HostResourceBuilder::builtins().unwrap();
     dir.file["extensions"] = json!({"python":{
         "kind":"process", "settings":{"mode":"fixture"},
-        "grants":{"tools":true,"hooks_before_toolcall":true,"hooks_observe":true},
-        "required":{"tools":[NAME],"hooks_before_toolcall":["policy"],"hooks_observe":["audit"]},
+        "grants":{"tools":true,"hooks_before_toolcall":true,"hooks_observe":true,"commands":true},
+        "required":{"tools":[NAME],"hooks_before_toolcall":["policy"],"hooks_observe":["audit"],"commands":["show"]},
         "process":{"command":"python3","args":["-u","-c",PROCESS_FIXTURE,log]}
     }});
     let host = dir.open(&builder).await;
@@ -809,6 +924,24 @@ async fn process_tool_gate_and_observer_follow_real_directory_reload() {
     let package = host.extensions(&caller).unwrap().packages.remove(0);
     assert_eq!(package.kind, ExtensionKind::Process);
     assert_eq!(package.tools, [NAME]);
+    assert_eq!(package.commands[0].name, "show");
+    let mut req = command_request("python", "show");
+    let error = host.extension_call(&caller, req.clone()).await.unwrap_err();
+    assert_eq!(error.kind(), Some(FaultKind::SessionResourceMissing));
+    let revision = host.session_info(&caller, &target).unwrap().config_revision;
+    req.session = Some(target.clone());
+    req.expected_session_revision = Some(revision + 1);
+    let error = host.extension_call(&caller, req.clone()).await.unwrap_err();
+    assert_eq!(error.kind(), Some(FaultKind::SessionConfigConflict));
+    req.expected_session_revision = Some(revision);
+    let result = host.extension_call(&caller, req).await.unwrap();
+    assert_eq!(result.data, json!(target));
+    assert_eq!(result.revision_token.as_deref(), Some("v1"));
+    let Some(ExtensionView::List { items, .. }) = result.view else {
+        panic!("missing list")
+    };
+    assert_eq!(items[0].actions[0].id, "open");
+    assert!(items[0].actions[0].requires_revision_token);
     send(&host, &caller, &target, "echo");
     assert_eq!(
         settled(&host, &caller, &target, 1).await[0].outcome,
@@ -846,6 +979,16 @@ async fn process_tool_gate_and_observer_follow_real_directory_reload() {
     );
     dir.file["extensions"] = json!({"python":{"kind":"process","enabled":false}});
     dir.apply(&host, &caller).await;
+    assert!(
+        host.extensions(&caller).unwrap().packages[0]
+            .commands
+            .is_empty()
+    );
+    let error = host
+        .extension_call(&caller, command_request("python", "show"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), Some(FaultKind::HostMethodUnavailable));
     assert!(
         host.tool_list_for_session(&caller, &target)
             .unwrap()

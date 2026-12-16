@@ -178,6 +178,13 @@ pub trait ResourceResolver: Send + Sync + 'static {
     fn extension_packages(&self) -> Vec<ExtensionPackageDescription> {
         Vec::new()
     }
+    fn extension_command(
+        &self,
+        _id: &ExtensionId,
+        _name: &str,
+    ) -> Option<&crate::extensions::CommandBinding> {
+        None
+    }
     fn external_agent_capabilities(&self) -> Vec<ExternalAgentCapabilityDescription> {
         Vec::new()
     }

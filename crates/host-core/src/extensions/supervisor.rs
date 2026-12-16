@@ -534,7 +534,7 @@ mod tests {
             .unwrap()
             .with_extension_instance(probe.clone(), None);
         let host = crate::Host::memory_configured(candidate).unwrap();
-        let (_, lease) = host.configuration.acquire_turn().unwrap();
+        let (_, lease) = host.configuration.acquire_generation().unwrap();
         let control = host.process_control();
         control
             .shutdown(HostShutdownRequest {

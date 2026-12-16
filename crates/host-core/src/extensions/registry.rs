@@ -1,6 +1,6 @@
 use super::{
-    DriverQuotaTarget, ExtensionPackage, ExternalAgentDriver, ExternalSessionKey, PackageRegistrar,
-    QuotaProvider,
+    CommandBinding, DriverQuotaTarget, ExtensionPackage, ExternalAgentDriver, ExternalSessionKey,
+    PackageRegistrar, QuotaProvider,
     package::{ToolBindings, invalid},
 };
 use super::{
@@ -32,6 +32,7 @@ pub struct ExtensionRegistry {
     drivers: BTreeMap<ExternalAgentId, Arc<dyn ExternalAgentDriver>>,
     quotas: BTreeMap<ExternalAgentId, Arc<dyn QuotaProvider>>,
     packages: BTreeMap<ExtensionId, ExtensionPackageDescription>,
+    commands: BTreeMap<ExtensionId, BTreeMap<String, CommandBinding>>,
     package_hooks: BTreeMap<ExtensionId, (HookRegistry, ExtensionRequirements)>,
     standalone_hooks: Arc<HookRegistry>,
     processes: BTreeMap<ExtensionId, Arc<ProcessExtensionInstance>>,
@@ -78,10 +79,7 @@ impl ExtensionPackage for ProcessPackage<'_> {
     }
     fn register(&self, registrar: &mut PackageRegistrar) -> Result<(), Fault> {
         let declarations = self.0.declarations();
-        if declarations.supports_driver
-            || declarations.supports_quota
-            || !declarations.commands.is_empty()
-        {
+        if declarations.supports_driver || declarations.supports_quota {
             return Err(invalid("unsupported process extension contribution"));
         }
         // ProcessExtensionInstance also enforces the initialization payload grant.
@@ -131,6 +129,7 @@ impl ExtensionRegistry {
                 }
                 next.quotas.retain(|key, _| key.as_str() != id.as_str());
                 next.package_hooks.remove(id);
+                next.commands.remove(id);
             } else if let Some(names) = self.known_tools.lock().unwrap().get(id) {
                 next.dormant_tools.extend(names.iter().cloned());
             }
@@ -162,6 +161,18 @@ impl ExtensionRegistry {
         let (_, hooks) = &self.package_hooks[id];
         let g = &decl.grants;
         let r = &decl.required;
+        if !g.commands && !pkg.commands.is_empty() {
+            return Err(invalid(format!(
+                "extension {id} exceeds grants for commands"
+            )));
+        }
+        for name in &r.commands {
+            if self.command(id, name).is_none() {
+                return Err(invalid(format!(
+                    "extension {id} missing required command {name}"
+                )));
+            }
+        }
         for (name, granted, required, actual) in [
             ("tools", g.tools, &r.tools, &pkg.tools),
             (
@@ -270,7 +281,11 @@ impl ExtensionRegistry {
             health: ExtensionHealthState::Ready,
             tools: pending.tools.keys().cloned().collect(),
             hook_points: pending.hooks.hook_points(),
-            commands: Vec::new(),
+            commands: pending
+                .commands
+                .values()
+                .map(|entry| entry.description.clone())
+                .collect(),
             external_agent: pending.driver.as_ref().map(|(id, driver)| {
                 ExternalAgentCapabilityDescription {
                     id: id.clone(),
@@ -290,6 +305,7 @@ impl ExtensionRegistry {
             self.quotas.insert(key, quota);
         }
         self.tools.extend(pending.tools);
+        self.commands.insert(id.clone(), pending.commands);
         self.package_hooks
             .insert(id.clone(), (pending.hooks, pending.hook_ids));
         self.packages.insert(id, description);
@@ -314,6 +330,9 @@ impl ExtensionRegistry {
                 package
             })
             .collect()
+    }
+    pub(crate) fn command(&self, id: &ExtensionId, name: &str) -> Option<&CommandBinding> {
+        self.commands.get(id)?.get(name)
     }
     pub fn has_quota_provider(&self, id: &ExternalAgentId) -> bool {
         self.quotas.contains_key(id)

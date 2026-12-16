@@ -129,10 +129,14 @@ impl PreparedHostConfiguration {
         self.instances.push((instance, settings_key));
         self
     }
-    /// Bind in-process hooks for this configuration generation.
-    pub fn with_hooks(mut self, hooks: Arc<crate::HookRegistry>) -> Self {
-        self.hooks = hooks;
-        self
+    /// Add hooks without replacing gates already registered by packages.
+    pub fn with_hooks(mut self, hooks: Arc<crate::HookRegistry>) -> Result<Self, Fault> {
+        if self.hooks.is_empty() {
+            self.hooks = hooks;
+        } else if !hooks.is_empty() {
+            Arc::make_mut(&mut self.hooks).merge_from(&hooks)?;
+        }
+        Ok(self)
     }
     /// Bind the application assembler at Host initialization. Reload candidates
     /// cannot replace the assembler or the deployment's static tool registry.
@@ -242,7 +246,7 @@ impl ConfigurationOwner {
         });
         Ok((owner, candidate.access_key))
     }
-    pub(crate) fn acquire_turn(
+    pub(crate) fn acquire_generation(
         &self,
     ) -> Result<(Arc<PublishedConfiguration>, GenerationLease), Fault> {
         let state = self

@@ -9,6 +9,7 @@
 mod collaboration;
 mod config;
 mod descriptions;
+mod extension_ui;
 mod fault;
 mod id;
 mod ownership;
@@ -17,6 +18,7 @@ pub mod usage;
 pub use collaboration::*;
 pub use config::*;
 pub use descriptions::*;
+pub use extension_ui::*;
 pub use fault::*;
 pub use id::*;
 pub use ownership::*;

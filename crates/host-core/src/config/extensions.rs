@@ -117,6 +117,7 @@ impl ExtensionGrants {
 #[serde(default, deny_unknown_fields)]
 pub struct ExtensionRequirements {
     pub tools: Vec<String>,
+    pub commands: Vec<String>,
     pub hooks_before_prompt: Vec<String>,
     pub hooks_before_toolcall: Vec<String>,
     pub hooks_observe: Vec<String>,

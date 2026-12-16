@@ -4,8 +4,8 @@ use super::{
 };
 use crate::{
     extensions::{
-        ExtensionHealth, ExtensionInstance, ExtensionInstanceId, PackageRegistrar, ToolBindContext,
-        ToolProvider, invalid,
+        CommandContext, CommandOutput, CommandProvider, ExtensionHealth, ExtensionInstance,
+        ExtensionInstanceId, PackageRegistrar, ToolBindContext, ToolProvider, invalid,
     },
     hooks::*,
 };
@@ -85,6 +85,13 @@ impl ProcessExtensionInstance {
     ) -> Result<(), Fault> {
         if !self.declarations.tools.is_empty() {
             registrar.register_tool_provider(self.tool_provider())?;
+        }
+        if !self.declarations.commands.is_empty() {
+            registrar.register_command_provider(Arc::new(ProcessCommandProvider {
+                extension: self.extension.clone(),
+                commands: self.declarations.commands.clone(),
+                transport: self.transport.clone(),
+            }))?;
         }
         for decl in &self.declarations.hooks {
             let hook = self.hook(decl);
@@ -170,6 +177,32 @@ impl ExtensionInstance for ProcessExtensionInstance {
     }
     fn shutdown(&self) -> BoxFuture<'_, Result<(), Fault>> {
         Box::pin(self.transport.shutdown())
+    }
+}
+
+pub struct ProcessCommandProvider {
+    extension: ExtensionId,
+    commands: Vec<ProcessCommandDecl>,
+    transport: Arc<ProcessTransport>,
+}
+
+impl CommandProvider for ProcessCommandProvider {
+    fn extension_id(&self) -> &str {
+        self.extension.as_str()
+    }
+    fn commands(&self) -> Vec<ProcessCommandDecl> {
+        self.commands.clone()
+    }
+    fn call(&self, ctx: CommandContext) -> BoxFuture<'_, Result<CommandOutput, Fault>> {
+        Box::pin(async move {
+            // Dropping an in-flight request signals $/cancelRequest via CancelOnDrop.
+            tokio::select! {
+                biased;
+                _ = ctx.cancel.cancelled() => Err(fault("extension command cancelled; side effects unknown")),
+                result = self.transport.request("command.call", &ctx, None, self.transport.call_timeout) =>
+                    result.map_err(|error| fault(format!("{error}; command side effects unknown"))),
+            }
+        })
     }
 }
 

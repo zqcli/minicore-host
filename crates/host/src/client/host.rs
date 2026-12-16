@@ -35,6 +35,13 @@ impl HostClient {
         self.call(HostExtensions(EmptyRequest {}), CallOptions::default())
             .await
     }
+    pub async fn extension_call(
+        &self,
+        request: ExtensionCallRequest,
+    ) -> Result<ExtensionCallResult, CallError> {
+        self.call(ExtensionCall(request), CallOptions::default())
+            .await
+    }
     /// Reread the startup-bound directory at the Host configuration owner and
     /// await its terminal reload result.
     pub async fn reload(

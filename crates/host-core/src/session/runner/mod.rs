@@ -309,7 +309,7 @@ impl SessionController {
             };
             let mut binding = crate::PreparedTurnBinding::new(&self, source, &self.access);
             if let Some(owner) = self.access.configuration.upgrade() {
-                let (snapshot, lease) = match owner.acquire_turn() {
+                let (snapshot, lease) = match owner.acquire_generation() {
                     Ok(pair) => pair,
                     Err(fault) => {
                         if self.handle_resource_refusal(prep.1, fault) {

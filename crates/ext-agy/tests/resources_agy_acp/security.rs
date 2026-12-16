@@ -38,11 +38,13 @@ async fn direct_mcp_cannot_skip_host_approval_or_hook_and_completion_respects_st
             .await
             .unwrap();
         if mode == ApprovalMode::Auto {
-            prepared = prepared.with_hooks(Arc::new(
-                HookRegistry::new()
-                    .with_before_toolcall(Arc::new(BlockPatch))
-                    .unwrap(),
-            ));
+            prepared = prepared
+                .with_hooks(Arc::new(
+                    HookRegistry::new()
+                        .with_before_toolcall(Arc::new(BlockPatch))
+                        .unwrap(),
+                ))
+                .unwrap();
         }
         let host = Host::memory_configured(prepared).unwrap();
         let conn = host.connect().unwrap();
