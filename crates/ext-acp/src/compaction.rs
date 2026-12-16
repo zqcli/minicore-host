@@ -148,6 +148,10 @@ impl CompactionReport {
                     .and_then(Value::as_str)
                     .ok_or_else(|| failed("ACP compaction update omitted its status"))?
                     .to_owned();
+                if entry.status == "completed" {
+                    // Pre-checkpoint usage_update values belong to the old context.
+                    self.context = None;
+                }
                 if let Some(summary) = update.get("summary") {
                     entry.summary = summary
                         .as_array()

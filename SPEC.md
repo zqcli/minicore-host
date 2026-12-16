@@ -1,5 +1,5 @@
 > - **Purpose**: Normative backend, object-ownership, execution, and protocol specification (single source of truth for Host semantics).
-> - **Baseline**: `0.17.10` (design `v4.11.22`) · **Updated**: `2026-12-15`
+> - **Baseline**: `0.20.0` (design `v4.11.22`) · **Updated**: `2026-12-16`
 > - **Update when**: Changing any protocol schema, ownership boundary, Turn/delegation/tree rule, persistence semantics, or acceptance invariant. Keep operational config details in `docs/guide.md`.
 
 **设计基线：v4.11.22｜2026-12-03。** Host 管理自身与直属对象，其他 Host 的连接与调用归工具。对象按直接归属标识，会话内操作复用已有 Session 调用上下文；普通消息正文仅为 text。异步委派采用 DSH 模式：启动工具返回受理事实后结束，子 Session 独立执行，最终结果作为新消息通知原直接父方。主会话与委派子会话遵循统一的权威运行生命周期状态 `SessionStatus`（`idle`／`running`／`waiting_input`／`paused`／`compacting`／`blocked`／`closing`／`closed`）与正交的 `last_outcome`（`completed`／`failed`／`cancelled`）：每轮 Turn 结束后会话回到 `idle` 并保留完整上下文，随时可接受后续消息；仅显式关闭（`closed`）或内存 LRU 回收（`released`）后不可再投递。SessionController 通过可复用的 `InputLanes` 抽象分别持有独立的 User 队列（`next_step` / `next_turn`）与 Agent 队列（`agent_next_step` / `agent_next_turn`），由既有任务唯一驱动完整 Turn，并保持人工优先消费顺序；同 workspace 的内部 Runtime 提供模型调用和工具执行原语。`MessageSource::Agent` 由 Host 权威补齐 `member`、`agent_name`、`role`、`relation` 与 `message_kind`，Agent 来源的 `Input context` 额外附带 `mode` 与 `received_at`。`AgentSummary` 与 `SessionSummary` 暴露 `role`、`status`、`last_outcome` 与双通道排队计数。模型响应结束、Turn 结束和子执行结束分别表达。核心流程保留明确的状态、交接与竞争边界；辅助接口首版提供实际对接所需的基本功能。回执、事件、状态、读取、持久记录、执行交接、配置、错误与交互共用已有身份和类型定义，各自表达对应事实。
@@ -17,7 +17,7 @@ Host 管 Agent，Agent 管自己的 Session，Agent 内部的 SessionController 
 | 范围 | 本版安排 |
 | --- | --- |
 | Host 核心 | 对象和配置管理、逐层消息接收、生命周期、存储、状态及结果读取、事件、错误、日志 |
-| 实际对接 | 完成 TUI 与 Runtime 的实际对接，包含通用工具卡片和既有标准交互；56 项已列名本地资源方法，以及客户端认证、连接初始化和操作权规则一并交付 |
+| 实际对接 | 完成 TUI 与 Runtime 的实际对接，包含通用工具卡片和既有标准交互；57 项已列名本地资源方法，以及客户端认证、连接初始化和操作权规则一并交付 |
 | 同 Host 协作 | 同 Agent 的多 Session，以及不同 Agent 之间的创建、投递、观察和控制 |
 | 客户端接入 | 同进程 API、stdio、WSS；不同设备连接同一个 Host 属于本版 |
 | 既有能力 | 保留模型、普通工具、历史、运行交互、上下文压缩、工作区、文件与差异读取等能力，调整归属与接口；工具按独立模块组织，首版随 Host 构建登记 |
@@ -151,7 +151,9 @@ Role 不承载模型、工具、工作目录、Host 地址、运行历史或权�
 
 原生普通请求选用内置 `agent` 工具时，`<session_context>` 包含 `host_id`、`agent_id`、`session_id`。顶层会话和 `allow_delegation:true` 的子会话还包含 `available_models` 与 `available_agents`（`agent` 选择器为文件声明的 `key` 或动态 Agent 的 `agent_id`）。委派会话另含 `delegation`（`self`、`parent`、`allow_delegation`），随后附加非空的 `<subagent_protocol>`。这些只读上下文不写入历史，不授予权限，摘要请求不添加。实时成员与目录通过 `agent(action:"inspect", target:"team")` 按需获取。
 
-外部 Agent（External Agent）使用非 `native` 的 `source`，当前支持 `agy`。Agent 和 Session 的可选 `external_agent` 配置仅适用于外部源；更新时可整体替换或用 `null` 清空。持久化外部会话引用使用 `{external_agent, session_id}`，其中 `external_agent` 为源标识。旧键 `harness` 不再接受。
+外部 Agent 的 `source` 与模型提供方的 `api` 必须使用相同的 `ExternalAgentId`（如 `agy`）。标识开放，匹配 `[a-z0-9_-]{1,64}`，拒绝保留名 `native`、`chat_completions`、`responses`。合法标识可独立于驱动注册解析；缺失驱动时仍可读取已保存的 Session 历史，但创建、派生 Session、消息入队和手动压缩均在受理前以 `SessionResourceMissing` 拒绝。
+
+Agent 和 Session 的可选 `external_agent` 配置仅适用于外部源；更新时可整体替换或用 `null` 清空。`OrderedJsonObject` 保留外层键的编码顺序、拒绝外层重名键，语义相等比较忽略键序。应用候选配置前由对应驱动的 `normalize_config` 纯校验并按规范顺序编码，不解析环境变量或访问文件。持久化外部会话引用使用 `{external_agent, session_id}`，其中 `external_agent` 为源标识。旧键 `harness` 不再接受。
 
 AGY 独立通过 ACP 传递工作目录；支持 `systemPrompt.append` 时追加非空的 Host、Role、Agent 指令及适用的协作上下文，不拼入原生 `<workspace_context>`。不支持时，仅通过 MCP `agent` 工具描述补充会话上下文。
 
@@ -697,7 +699,9 @@ Session 的 pending_interactions 是当前待回答请求列表，没有待回�
 
 原生普通请求和压缩共用 Runtime 模型调用原语；压缩只提交无工具的完整 ModelRequest，不创建对话 Turn，不取得工具执行权限。每次压缩模型调用初期只尝试一次，真实请求次数和用量单独记入该压缩工作，不计入普通响应序号。
 
-外部 ACP 后端的手动压缩复用同一个 SessionController 的受理、互斥、取消和保存边界，由后端自身执行压缩。Host 等待会话命令目录明确包含 `compact` 后，通过 `session/prompt` 发送裸 `/compact`，不附加正文、协作状态或可执行工具，也不创建普通 Turn。取消发给原 ACP 会话并等待其真实终结；超时或协议失败关闭该连接，禁止旧请求串入下一次执行。只有带后端 `compactionId` 的 `compaction_update(status=completed)` 确认压缩完成，普通摘要、token 降幅或 `end_turn` 不能单独作为成功证明。
+外部手动压缩复用 SessionController 的受理、互斥、取消和保存边界。受理前拒绝与当前源不符的外部会话引用；无引用时以 `unchanged` 结束。有引用时使用同一资源快照预检配置、外部模型、工作目录、外部会话来源与驱动压缩能力；预检失败保留原上下文占用。核对绑定代次、会话引用、活动操作及取消状态后，先清除旧占用（持久会话须先保存），再调用驱动。ACP 仅复用存活、启动指纹匹配且会话 ID 一致的连接，否则关闭旧连接并恢复原会话。压缩使用空提示追加及空 MCP 工具声明，不授予普通 Turn 的工具执行权。
+
+AGY 的 ACP 驱动等待会话命令目录明确包含 `compact` 后，通过 `session/prompt` 发送裸 `/compact`，不附加正文、协作状态或可执行工具，也不创建普通 Turn。取消发给原 ACP 会话并等待其真实终结；超时或协议失败关闭该连接，禁止旧请求串入下一次执行。只有带后端 `compactionId` 的 `compaction_update(status=completed)` 确认压缩完成，普通摘要、token 降幅或 `end_turn` 不能单独作为成功证明。
 
 外部成功结果为 `external_compacted`，携带后端检查点 ID、可选摘要和实际已知的压缩前后上下文计数，不伪造原生 `covered_items`。后端 ID 只是观测事实，Host 操作关联仍使用既有 `operation_id`。后端已完成、Host 正在保存观测时阶段为 `committing_external`，不再认领撤销该变化的取消。确认事实作为 `external_compaction` 记录追加到原 Host 历史，原用户、模型和工具记录保持不变；保存失败如实返回故障，不声称后端变化被撤销。后端不提供确认事件时明确报告结果未确认，不自动重发压缩。普通 Turn 内确认的自动压缩事件触发下一个 Turn 的固定前缀刷新，不能由 token 使用量的经验阈值猜测。
 
@@ -1294,7 +1298,7 @@ agent({ action: "wait", members: ["review"], timeout_ms: 120000 })
 
 ## 范围与交互标记
 
-以下 56 项本地资源方法全部属于首版，完整方法目录只在本章维护（与 `crates/host-protocol/src/catalog.rs` 及 `crates/host/src/operations.rs` 严格一致）。它们只操作当前入口对应 Host 的资源；引用中的 `host_id` 仅校验归属，不按其连接或转发其他 Host，不接收代转发地址，也不预留 Host 间管理方法。异属目标明确拒绝，不能剥离限定后改投本地对象。Host、TUI 与 Runtime 的实际对接要求见“实现路线与验收”。
+以下 57 项本地资源方法全部属于首版，完整方法目录只在本章维护（与 `crates/host-protocol/src/catalog.rs` 及 `crates/host/src/operations.rs` 严格一致）。它们只操作当前入口对应 Host 的资源；引用中的 `host_id` 仅校验归属，不按其连接或转发其他 Host，不接收代转发地址，也不预留 Host 间管理方法。异属目标明确拒绝，不能剥离限定后改投本地对象。Host、TUI 与 Runtime 的实际对接要求见“实现路线与验收”。
 
 已列名方法的数量表示首版功能范围。创建、投递、执行控制、存储、配置提交、认证／操作权及实时事件衔接按正文完整契约实现；对象列表、模型和工具列表、配置查看、工作区／差异读取与诊断摘要只需基本功能，满足当前 TUI 和工具使用即可。列表提供明确顺序、实际需要的筛选与基础分页，长内容按需分段；不为辅助接口提前开发通用查询包装、复杂统计、注册平台或额外生命周期。
 
@@ -1309,7 +1313,7 @@ agent({ action: "wait", members: ["review"], timeout_ms: 120000 })
 
 标记描述交互形式，不决定客户端操作权限。例如 `events.unsubscribe` 属于 C，但取消自己的观察不修改业务执行，不需要取得 Host 操作权；业务写入按实际效果遵守统一操作权规则。
 
-客户端认证、连接初始化、首条有效连接取得操作权及当前控制状态读取也属于首版。56 只统计下表已列名的资源方法。接入初始化沿既有认证与可信连接建立流程返回第 10 章的 `ConnectionInfo`，不新增独立连接业务方法或额外查询步骤；不再设置客户端身份登记或接管入口。
+客户端认证、连接初始化、首条有效连接取得操作权及当前控制状态读取也属于首版。57 只统计下表已列名的资源方法。接入初始化沿既有认证与可信连接建立流程返回第 10 章的 `ConnectionInfo`，不新增独立连接业务方法或额外查询步骤；不再设置客户端身份登记或接管入口。
 
 ## Host 管理 4 项
 
@@ -1317,6 +1321,7 @@ agent({ action: "wait", members: ["review"], timeout_ms: 120000 })
 | --- | --- | --- |
 | host.info | Q | Host 身份、当前运行、服务状态、能力与资源、control 字段复用客户端操作权状态，以及轻量日志健康信息 |
 | host.config.get | Q | 返回脱敏、不含凭证明文的 `HostConfigDescription` 只读配置与资源视图 |
+| host.extensions | Q | 只读，参数 `{}`；返回同一已发布快照的 `host_incarnation`、`config_revision` 及按 `id` 排序的 `external_agents`。每项含已注册驱动 `id`、同 ID 配额提供方是否已注册 `supports_quota` 和驱动声明的 `supports_compaction`，不探测实时对端。 |
 | host.reload | C | 重读启动时绑定的配置目录，等待全部应用完成并直接返回终态 `HostReloadResult`；需重启或准备失败时整次不应用；请求只含 `operation_id` 与 `expected_revision` |
 | host.shutdown | C | graceful 完成剩余工作，force 立即停止业务并完成必要保存与清理；接手后返回实际策略与退出状态，后续由 Host 持有；允许升级 force，不降级 |
 

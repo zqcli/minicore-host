@@ -1,6 +1,8 @@
 # minicore-ext-acp
 
-> **Baseline**: `0.17.10` · **Updated**: `2026-12-16`
+> - **Purpose**: Overview of the reusable ACP driver.
+> - **Baseline**: `0.20.0` · **Updated**: `2026-12-16`
+> - **Update when**: Driver responsibilities or adapter registration change.
 
 `AcpDriver` implements the [Host extension contract](../host-core/README.md)
 for stdio ACP peers. It owns session pooling, turn projection, compaction and

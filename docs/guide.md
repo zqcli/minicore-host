@@ -1,13 +1,14 @@
 # Host Configuration & Tool Approval Guide
 
 > - **Purpose**: Operator and user reference for the Host JSON configuration directory, `default_model` fallback, instruction layers, explicit reload, and built-in tool approval.
-> - **Baseline**: `0.17.10` · **Updated**: `2026-12-15`
+> - **Baseline**: `0.20.0` · **Updated**: `2026-12-16`
 > - **Update when**: Changing `host.json`/`agents/*.json`/`roles/*.json` schemas, CLI startup flags, fallback rules, or tool approval policies. Keep protocol semantics in `SPEC.md`.
 
 ## Table of Contents
 
 - [Configuration directory & owners](#configuration-directory--owners)
 - [Startup & default model fallback](#startup--default-model-fallback)
+- [Extension features](#extension-features)
 - [Providers & models](#providers--models)
 - [Antigravity ACP sessions](#antigravity-acp-sessions)
 - [Outbound network profiles & custom headers](#outbound-network-profiles--custom-headers)
@@ -78,6 +79,23 @@ editable Lead coordination, wait, and peer-reply guidance. Copy or merge it
 into the file selected by `host.json` → `prompts.subagent`, then reload.
 Existing files and the embedded fallback are not changed.
 
+## Extension features
+
+The CLI and `minicore_host::default_host_builder()` use the same build features.
+Append these Cargo options to `cargo build --locked -p minicore-host`:
+
+| Build options | Included resources |
+|---|---|
+| `--no-default-features` | Native providers, tools, team and prompts only |
+| `--no-default-features --features ext-acp` | Also builds the ACP framework; no adapter is registered automatically |
+| `--no-default-features --features ext-agy` or no options | Enables `ext-acp` and registers the AGY driver and quota reader |
+
+Call `host.extensions` with `{}` (Rust: `HostClient::host_extensions()`) to
+discover registered drivers. Match `external_agents[].id` to the desired source
+and check `supports_quota` and `supports_compaction`. The snapshot includes
+`host_incarnation` and `config_revision`; peer availability and live command
+support are checked separately.
+
 ## Providers & models
 
 **Retry configuration:** Remove `model_retry_attempts` from the execution settings
@@ -135,7 +153,7 @@ one provider while keeping unique MiniCore selection `name` aliases:
 | `max_active_team_members` | Positive cap per root delegation scope (default `12`), shared by the root and authorized Leads. Pending admissions and active members count, excluding the root; ordinary messages and settled retained Sessions do not. New admissions use the currently published value, and lower limits do not evict members or invalidate existing reservations. |
 | `default_network` | Optional Host-wide default outbound network name (`"direct"` or a key in `network`); defaults to `"direct"`. |
 | `providers.<key>.baseurl` | Upstream API root including prefixes like `/v1` (no method suffix). HTTPS, or HTTP on numeric loopback only. |
-| `providers.<key>.api` | `chat_completions`, `responses`, or `agy`. Host appends `/chat/completions` or `/responses` for HTTP LLM APIs (`agy` runs the local Antigravity ACP External Agent driver). |
+| `providers.<key>.api` | `chat_completions`, `responses`, or an external driver ID matching the Agent's `source` (e.g. `agy`). Host appends `/chat/completions` or `/responses` for HTTP LLM APIs. |
 | `providers.<key>.api_key` | Literal key or `$ENV_VAR` (preferred). `${VAR}` and shell interpolation are not supported. |
 | `providers.<key>.stream` | Optional Responses-only transport: `sse` (default) or `wss`. The configured transport is used exclusively, including on retries. |
 | `model_retries` | Host-wide ordinary model retry count after the initial attempt (0–3, defaults to 1). Compaction never retries. |

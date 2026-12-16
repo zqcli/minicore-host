@@ -329,7 +329,7 @@ async fn connection_accepted_during_first_turn_cannot_enter_replacement_turn() {
 async fn shutdown_failure_is_shared_by_all_callers() {
     let mut server = McpServer::bind().await.unwrap();
     server.shutdown().await.unwrap();
-    let task = tokio::spawn(std::future::pending::<()>());
+    let task = tokio::spawn(std::future::pending::<Result<(), Fault>>());
     task.abort();
     server.shutdown_result = join_server(task).boxed().shared();
     let first = server.shutdown().await.unwrap_err();

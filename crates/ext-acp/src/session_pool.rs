@@ -59,7 +59,13 @@ impl AcpSessionManager {
     pub(super) async fn ensure_mcp_server(&self) -> Result<McpServer, Fault> {
         let mut guard = self.mcp.lock().await;
         if let Some(server) = guard.as_ref() {
-            return Ok(server.clone());
+            if server.is_alive() {
+                return Ok(server.clone());
+            }
+            return Err(Fault::new(
+                FaultKind::HostLifecycleUnavailable,
+                "loopback MCP server is no longer running",
+            ));
         }
         let server = McpServer::bind().await?;
         *guard = Some(server.clone());

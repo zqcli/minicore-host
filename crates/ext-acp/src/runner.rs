@@ -31,13 +31,22 @@ pub struct AcpRunner {
 }
 impl AcpRunner {
     async fn run_turn_inner(&self, mut request: ExternalAgentTurnRequest) -> Result<(), Fault> {
+        if request.cancellation.is_cancelled() {
+            return Err(cancelled());
+        }
         let launch = self
             .manager
             .adapter
             .prepare_launch(self.config.external_agent.as_ref())
             .await?;
+        if request.cancellation.is_cancelled() {
+            return Err(cancelled());
+        }
 
         let mut live_guard = self.manager.lock_session(&request.session_id).await?;
+        if request.cancellation.is_cancelled() {
+            return Err(cancelled());
+        }
 
         let system_prompt_append = (self.config.system_prompt_append_builder)();
         let mcp_tool_specs = (self.config.mcp_specs_builder)(false);
@@ -58,9 +67,10 @@ impl AcpRunner {
                 old.client.session_close(&old.acp_session_id).await;
                 old.client.shutdown().await?;
             }
-            let opened = self
-                .manager
-                .open_session(
+            let opened = tokio::select! {
+                biased;
+                _ = request.cancellation.cancelled() => return Err(cancelled()),
+                res = self.manager.open_session(
                     &launch,
                     &self.config.workspace_cwd,
                     launch_fingerprint,
@@ -68,8 +78,8 @@ impl AcpRunner {
                     &system_prompt_append,
                     &mcp_tool_specs,
                     self.config.mcp_specs_builder.as_ref(),
-                )
-                .await?;
+                ) => res?,
+            };
             *live_guard = Some(opened);
         }
 
@@ -97,14 +107,24 @@ impl AcpRunner {
         live.tenant.update_specs(active_specs);
 
         // Enforce requested model and reasoning strictly (zero fallback!).
-        apply_model_and_reasoning_strict(
-            &live.client,
-            &live.acp_session_id,
-            &mut live.config_options,
-            &self.config.provider_model,
-            self.config.reasoning,
-        )
-        .await?;
+        let configured = tokio::select! {
+            biased;
+            _ = request.cancellation.cancelled() => Err(cancelled()),
+            res = apply_model_and_reasoning_strict(
+                &live.client,
+                &live.acp_session_id,
+                &mut live.config_options,
+                &self.config.provider_model,
+                self.config.reasoning,
+            ) => res,
+        };
+        if let Err(err) = configured {
+            dirty.0 = None;
+            if let Some(old) = live_guard.take() {
+                let _ = self.manager.discard(old.client).await;
+            }
+            return Err(err);
+        }
 
         let team_tail_appender: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>> =
             self.config.team_snapshot_provider.as_ref().map(|provider| {
@@ -155,6 +175,9 @@ impl AcpRunner {
         let timeout = self.config.model_timeout;
         let team = team_tail_appender.as_deref();
         let result: Result<(), Fault> = async {
+            if request.cancellation.is_cancelled() {
+                return Err(cancelled());
+            }
             prompts
                 .send(live, &request.prompt_text, team, timeout)
                 .await?;
@@ -183,6 +206,9 @@ impl AcpRunner {
                         let Some(text) = request.sink.try_complete_turn().await? else {
                             return Ok(());
                         };
+                        if request.cancellation.is_cancelled() {
+                            return Err(cancelled());
+                        }
                         projector.mark_steered();
                         prompts.send(live, &text, team, timeout).await?;
                     }
@@ -196,6 +222,9 @@ impl AcpRunner {
                         }
                         projector.flush_open_wave_for_steer().await?;
                         if let Some(text) = request.sink.claim_steering() {
+                            if request.cancellation.is_cancelled() {
+                                return Err(cancelled());
+                            }
                             projector.mark_steered();
                             prompts.send(live, &text, team, timeout).await?;
                         }

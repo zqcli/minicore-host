@@ -1,7 +1,7 @@
 # Architecture
 
 > - **Purpose**: Workspace module overview, direct ownership hierarchy, crate layering, concurrency boundaries, and core execution invariants.
-> - **Baseline**: `0.17.10` · **Updated**: `2026-12-15`
+> - **Baseline**: `0.20.0` · **Updated**: `2026-12-16`
 > - **Update when**: Adding/splitting crates or major modules, changing lock/ownership boundaries, storage schema, or execution/compaction/usage architecture.
 
 ## Table of Contents
@@ -25,7 +25,9 @@ High-level map of the workspace crates, key internal modules, and tooling script
 | [`crates/host-protocol`](../crates/host-protocol/README.md) | `id.rs`, `rpc.rs`, `ownership.rs`, `message.rs`, `descriptions.rs`, `usage.rs`, `reload.rs`, `receipt.rs`, `session_tree.rs`, `interaction.rs`, `compaction.rs`, `config.rs`, `catalog.rs`, `fault.rs` | Canonical IDs, snapshots, sanitized `HostConfigDescription` & `UsageQuery*`/`UsageQuota*` DTOs, embedded-`target` RPC request/receipt contracts, paged tree/fork, and `Fault`/`CallError` (75 registered `FaultKind` leaves; [error codes](error-codes.md)) |
 | [`crates/host-runtime`](../crates/host-runtime/README.md) | `execution.rs`, `model/`, `tools/`, `history.rs`, `prompt.rs`, `interaction.rs`, `diagnostics/` | Stateless model/tool execution primitives + structured `diagnostics` pipeline (`diagnostic_events!`, zero Host owner deps) |
 | [`crates/host-provider`](../crates/host-provider/README.md) | `request/`, `responses/`, `outbound.rs`, `sse.rs`, `stream.rs`, `config.rs`, `error.rs`, `diagnostics.rs` | OpenAI-compatible Chat Completions & Responses (SSE/WSS) adapters, coarse HTTP-status error classification, and shared rustls root-store / proxy validators |
-| [`crates/host-core`](../crates/host-core/README.md) | `host/`, `agent/`, `session/` (`transcript/`, `runner/`, `live_output/`, `compactor/`, `query/`, `diagnostics/`), `control/`, `config/`, `storage/`, `backend.rs`, `compaction/`, `workspace/`, `local_tools/`, `team/` (`tools/` facade), `acp/` (`runner`, `session_pool`, `projector`, `mcp/`, `protocol/`), `runtime_resources/`, `usage/` | Direct owners (`Host -> AgentOwner -> SessionController`), `SessionState` 13 sub-states, schema v3 atomic JSON/JSONL storage & `HistoryBackend` (`JournalHistory` with tail rollback / `MemoryHistory` with true `session.unload` RAM release), compaction, workspace/Git queries, built-in `read`/`write`/`edit`/`apply_patch`/`bash` tools, single-track `team/` `agent` delegation tool, modular ACP External Agent driver, resource assembly, and single-ledger event-push `usage/index.json` (schema v6) |
+| [`crates/host-core`](../crates/host-core/README.md) | `host/`, `agent/`, `session/` (`transcript/`, `runner/`, `live_output/`, `compactor/`, `query/`, `diagnostics/`), `control/`, `config/`, `storage/`, `backend.rs`, `compaction/`, `workspace/`, `local_tools/`, `team/` (`tools/` facade), `hooks/`, `extensions/`, `runtime_resources/`, `usage/` | Direct owners (`Host -> AgentOwner -> SessionController`), `SessionState` 13 sub-states, schema v3 atomic JSON/JSONL storage & `HistoryBackend` (`JournalHistory` with tail rollback / `MemoryHistory` with true `session.unload` RAM release), compaction, workspace/Git queries, built-in `read`/`write`/`edit`/`apply_patch`/`bash` tools, single-track `team/` `agent` delegation tool, extension contracts, resource assembly, and single-ledger event-push `usage/index.json` (schema v6) |
+| [`crates/ext-acp`](../crates/ext-acp/README.md) | `driver.rs`, `session_pool.rs`, `protocol/`, `mcp/` | Generic ACP execution, projection, compaction and MCP bridge |
+| [`crates/ext-agy`](../crates/ext-agy/README.md) | `adapter.rs`, `profile.rs`, `permissions.rs`, `quota.rs` | Antigravity package and quota reader |
 | [`crates/host`](../crates/host/README.md) | `client/`, `rpc/`, `wss.rs`, `operations.rs`, `deadline.rs`, `output.rs`, `main.rs`, `app/` | Typed in-process `HostClient`/`SessionClient`, stdio JSON-RPC, authenticated `serve_wss`/`serve_ws` (`MAX_PREAUTH_WIRE_BYTES = 64 KiB`), and standalone `minicore-host` CLI executable |
 | `scripts/` | `check.sh`, `check-whitespace.sh`, `package-release.py`, `windows-user-tests.ps1`, perf scripts | Local quality gates, release archive packaging and benchmark helpers |
 
@@ -57,7 +59,14 @@ Host
 
 ## Crate layering
 
-Dependencies flow strictly downward across the 5-crate acyclic workspace (cycles are forbidden):
+The seven crates form an acyclic graph. Key dependency paths (arrows point to dependencies):
+
+```text
+host → host-core → host-provider → host-runtime → host-protocol
+host → ext-acp → host-core
+host → ext-agy → ext-acp
+       ext-agy → host-core
+```
 
 1. **Contracts & execution primitives**: `host-protocol` (canonical wire/storage
    types, sanitized `HostConfigDescription` & `UsageQuery*`/`UsageQuota*` DTOs,
@@ -67,15 +76,16 @@ Dependencies flow strictly downward across the 5-crate acyclic workspace (cycles
 2. **Provider adapters**: `host-provider` (OpenAI-compatible Chat Completions &
    Responses SSE/WSS adapters, coarse HTTP-status error classification, and shared
    `load_rustls_root_store` / `validate_proxy_url`).
-3. **Owners, tools, transport & CLI**: `host-core` (`Host`, `AgentOwner`,
-   decomposed `SessionController` across `transcript/`, `runner/`, `live_output/`,
-   `compactor/`, `query/`, `diagnostics/`, plus `control/`, `config/`, schema v3
-   `storage/` + `HistoryBackend`, `compaction/`, `workspace/`, `local_tools/`
-   `read`/`write`/`edit`/`apply_patch`/`bash`, single-track `team/` `agent`, modular `acp/`,
-   `runtime_resources/`, and single-ledger event-push `usage/`), and `host`
-   (`HostClient`/`SessionClient`, stdio JSON-RPC, authenticated
-   `serve_wss`/`serve_ws` with `MAX_PREAUTH_WIRE_BYTES = 64 KiB`, and the
-   `minicore-host` binary).
+3. **Owners and extension contracts**: `host-core` has no `ext-*` dependencies.
+   `ExtensionRegistry` collects in-process packages before publication. Hooks
+   prepare prompt fragments, gate tool calls and observe lifecycle events.
+   `ExternalAgentDriver` owns configuration normalization, Turn resolution,
+   compaction and cleanup. `ToolProvider` declares tools and binds executors
+   without team authority; `QuotaProvider` handles on-demand queries by driver ID.
+4. **Packages and assembly**: `ext-acp` implements the driver for an `AcpAdapter`.
+   `ext-agy` supplies that adapter and a quota reader. The production assembly
+   root is `host`: the CLI and embedders share `default_host_builder()`, which
+   starts with built-ins and adds `AgyPackage` when `ext-agy` is enabled.
 
 Consult each crate's `crates/<crate>/README.md` for module-level contracts and
 [SPEC.md](../SPEC.md) for the complete normative baseline.

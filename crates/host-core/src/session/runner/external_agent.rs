@@ -200,7 +200,7 @@ impl ExternalAgentTurnSink for SessionExternalAgentSink {
         Box::pin(async move {
             let name = tool_name
                 .parse::<ToolName>()
-                .unwrap_or_else(|_| "acp_tool".parse().expect("fallback tool name"));
+                .unwrap_or_else(|_| "external_tool".parse().expect("fallback tool name"));
             self.session
                 .wait_serialized_approval(
                     &self.turn_id,

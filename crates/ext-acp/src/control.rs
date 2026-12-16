@@ -66,14 +66,20 @@ impl AcpSessionManager {
             );
         }
         let live = guard.as_mut().expect("opened external conversation");
-        apply_model_and_reasoning_strict(
+        if let Err(fault) = apply_model_and_reasoning_strict(
             &live.client,
             &live.acp_session_id,
             &mut live.config_options,
             &provider_model,
             request.config.reasoning,
         )
-        .await?;
+        .await
+        {
+            if let Some(old) = guard.take() {
+                let _ = self.discard(old.client).await;
+            }
+            return Err(fault);
+        }
         let report = compaction::compact(
             &live.client,
             &live.acp_session_id,

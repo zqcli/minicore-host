@@ -1,12 +1,18 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.17.10` · **Updated**: `2026-12-15`
+> - **Baseline**: `0.20.0` · **Updated**: `2026-12-16`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
 
 ## Unreleased
+
+## [0.20.0] - 2026-12-16
+
+- Added lifecycle Hooks and an in-process `ExtensionRegistry` for `ExternalAgentDriver`, `ToolProvider` and `QuotaProvider`. The read-only `host.extensions` RPC lists registered external drivers and their capabilities.
+- Split ACP and Antigravity into `minicore-ext-acp` and `minicore-ext-agy`. The CLI and embedders share `default_host_builder()` with both features enabled by default.
+- Strengthened ACP/MCP execution identity isolation and shutdown tracking. Native tools, team collaboration, Chat Completions, Responses and all five prompt templates remain built in with unchanged defaults.
 
 ## [0.17.10] - 2026-12-15
 

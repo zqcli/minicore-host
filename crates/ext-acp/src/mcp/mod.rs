@@ -156,6 +156,7 @@ pub struct McpServer {
     admission_seq: Arc<AtomicU64>,
     tenants: Arc<Mutex<HashMap<String, Arc<TenantState>>>>,
     shutdown: CancellationToken,
+    alive: Arc<std::sync::atomic::AtomicBool>,
     shutdown_result: Shared<BoxFuture<'static, Result<(), Fault>>>,
 }
 
@@ -192,8 +193,11 @@ impl McpServer {
         let seq = admission_seq.clone();
         let accept_tenants = Arc::clone(&tenants);
         let accept_shutdown = shutdown.clone();
+        let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let accept_alive = Arc::clone(&alive);
         let accept_task = tokio::spawn(async move {
             let mut conns = JoinSet::new();
+            let mut exit = Ok(());
             loop {
                 while conns.try_join_next().is_some() {}
                 tokio::select! {
@@ -212,12 +216,20 @@ impl McpServer {
                                     }
                                 });
                             }
-                            Err(_) => break,
+                            Err(err) => {
+                                exit = Err(Fault::new(
+                                    FaultKind::HostInternalUnexpected,
+                                    format!("MCP server accept failed: {err}"),
+                                ));
+                                break;
+                            }
                         }
                     }
                 }
             }
+            accept_alive.store(false, Ordering::SeqCst);
             conns.shutdown().await;
+            exit
         });
 
         Ok(Self {
@@ -225,8 +237,13 @@ impl McpServer {
             admission_seq,
             tenants,
             shutdown,
+            alive,
             shutdown_result: join_server(accept_task).boxed().shared(),
         })
+    }
+
+    pub fn is_alive(&self) -> bool {
+        !self.shutdown.is_cancelled() && self.alive.load(Ordering::SeqCst)
     }
 
     pub fn register_tenant(
@@ -263,9 +280,9 @@ impl McpServer {
     }
 }
 
-async fn join_server(mut task: JoinHandle<()>) -> Result<(), Fault> {
+async fn join_server(mut task: JoinHandle<Result<(), Fault>>) -> Result<(), Fault> {
     match tokio::time::timeout(Duration::from_secs(3), &mut task).await {
-        Ok(Ok(())) => Ok(()),
+        Ok(Ok(result)) => result,
         Ok(Err(err)) => Err(Fault::new(
             FaultKind::HostInternalUnexpected,
             format!("MCP server shutdown task failed: {err}"),
