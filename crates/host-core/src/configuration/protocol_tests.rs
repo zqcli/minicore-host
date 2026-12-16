@@ -60,6 +60,7 @@ fn discovery_exposes_model_capabilities_without_private_connection_configuration
         "provider_model",
         "api_key_env",
         "request_timeout_ms",
+        "stream",
         "web_search",
     ] {
         assert!(description.get(name).is_none());
@@ -118,6 +119,59 @@ fn stream_prefers_only_the_configured_responses_transport() {
     let mut invalid = provider_value("responses");
     invalid["stream"] = json!(true);
     assert!(serde_json::from_value::<ProviderSettings>(invalid).is_err());
+}
+
+#[test]
+fn model_stream_round_trips_only_explicit_overrides() {
+    let mut data = model_value();
+    data["stream"] = Value::Null;
+    let model: ModelSettings = serde_json::from_value(data.clone()).unwrap();
+    assert_eq!(model.stream, None);
+    assert_eq!(serde_json::to_value(model).unwrap(), model_value());
+
+    let config = HostConfig {
+        providers: BTreeMap::from([(
+            "fixture".into(),
+            serde_json::from_value(provider_value("responses")).unwrap(),
+        )]),
+        ..HostConfig::default()
+    };
+    for (value, expected) in [("sse", ResponsesStream::Sse), ("wss", ResponsesStream::Wss)] {
+        data["stream"] = json!(value);
+        let model: ModelSettings = serde_json::from_value(data.clone()).unwrap();
+        assert_eq!(model.stream, Some(expected));
+        assert_eq!(serde_json::to_value(&model).unwrap(), data);
+        let description = serde_json::to_value(config.model_description(&model)).unwrap();
+        assert_eq!(description["stream"], value);
+    }
+    for invalid in [json!(true), json!("ws")] {
+        data["stream"] = invalid;
+        assert!(serde_json::from_value::<ModelSettings>(data.clone()).is_err());
+    }
+}
+
+#[test]
+fn model_stream_requires_selectable_transport() {
+    for provider in [provider_value("chat_completions"), json!({"api":"agy"})] {
+        let mut config = HostConfig {
+            providers: BTreeMap::from([(
+                "fixture".into(),
+                serde_json::from_value(provider).unwrap(),
+            )]),
+            models: vec![serde_json::from_value(model_value()).unwrap()],
+            ..HostConfig::default()
+        };
+        config.validate().unwrap();
+        for stream in [ResponsesStream::Sse, ResponsesStream::Wss] {
+            config.models[0].stream = Some(stream);
+            let fault = config.validate().unwrap_err();
+            assert_eq!(fault.kind(), Some(FaultKind::HostConfigInvalid));
+            assert_eq!(
+                fault.message(),
+                "model fixture/model: stream requires a provider protocol that supports selectable stream transport"
+            );
+        }
+    }
 }
 
 #[test]

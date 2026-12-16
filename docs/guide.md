@@ -1,7 +1,7 @@
 # Host Configuration & Tool Approval Guide
 
 > - **Purpose**: Operator and user reference for the Host JSON configuration directory, `default_model` fallback, instruction layers, explicit reload, and built-in tool approval.
-> - **Baseline**: `0.22.0` · **Updated**: `2026-12-16`
+> - **Baseline**: `0.22.1` · **Updated**: `2026-12-16`
 > - **Update when**: Changing `host.json`/`agents/*.json`/`roles/*.json` schemas, CLI startup flags, fallback rules, or tool approval policies. Keep protocol semantics in `SPEC.md`.
 
 ## Table of Contents
@@ -232,12 +232,13 @@ one provider while keeping unique MiniCore selection `name` aliases:
 | `providers.<key>.baseurl` | Upstream API root including prefixes like `/v1` (no method suffix). HTTPS, or HTTP on numeric loopback only. |
 | `providers.<key>.api` | `chat_completions`, `responses`, or an external driver ID matching the Agent's `source` (e.g. `agy`). Host appends `/chat/completions` or `/responses` for HTTP LLM APIs. |
 | `providers.<key>.api_key` | Literal key or `$ENV_VAR` (preferred). `${VAR}` and shell interpolation are not supported. |
-| `providers.<key>.stream` | Optional Responses-only transport: `sse` (default) or `wss`. The configured transport is used exclusively, including on retries. |
+| `providers.<key>.stream` | Default transport for Responses models on this provider: `sse` (default) or `wss`. |
 | `model_retries` | Host-wide ordinary model retry count after the initial attempt (0–3, defaults to 1). Compaction never retries. |
 | `providers.<key>.request_timeout_ms` | Optional positive timeout in ms shared by models on this provider. |
 | `providers.<key>.network` | Optional outbound network name (`"direct"` or a key in `network`); overrides `default_network` for all models of this provider. |
 | `providers.<key>.headers` | Optional provider-level custom HTTP/WSS headers (object map or string list; supports `$ENV_VAR`). |
 | `models[].name` / `provider` / `model` | Unique MiniCore alias, provider key, and upstream model ID. |
+| `models[].stream` | Responses only: `sse` or `wss` overrides `providers.<key>.stream`. Omit or set to `null` to inherit the provider setting, then `sse` if neither is set. Retries use the same transport. Chat Completions and external drivers reject explicit values. |
 | `models[].context_window` / `reasoning` / `supports_tools` | Declared context window, supported reasoning preferences and tool capability. |
 | `models[].default_reasoning` | Optional default `ReasoningPreference` applied when selecting this model (must appear in `reasoning`). |
 | `models[].web_search` | Optional hosted search default on supporting provider protocols: `live`, `cached` or `off` (omit for off). |

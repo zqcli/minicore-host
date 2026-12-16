@@ -587,7 +587,7 @@ fn two_model_names_share_a_provider_and_secrets_do_not_serialize() {
         {"name":"primary", "provider":"proxy", "model":"remote/one",
          "context_window":128000, "reasoning":["auto","high"], "supports_tools":true,
          "web_search":"cached"},
-        {"name":"secondary", "provider":"proxy", "model":"remote/two",
+        {"name":"secondary", "provider":"proxy", "model":"remote/two", "stream":"sse",
          "context_window":64000, "reasoning":["auto"], "supports_tools":true},
         {"name":"local", "provider":"direct", "model":"remote/three",
          "context_window":16000, "reasoning":["auto"], "supports_tools":false}
@@ -601,6 +601,15 @@ fn two_model_names_share_a_provider_and_secrets_do_not_serialize() {
         Some("https://gateway.example/private/v1/responses")
     );
     assert_eq!(proxy.stream, Some(ResponsesStream::Wss));
+    assert_eq!(config.models[0].stream, None);
+    assert_eq!(
+        config.effective_model_stream(&config.models[0]),
+        Some(ResponsesStream::Wss)
+    );
+    assert_eq!(
+        config.effective_model_stream(&config.models[1]),
+        Some(ResponsesStream::Sse)
+    );
     assert_eq!(
         config.inline_secrets.provider_key("proxy"),
         Some("fixture-secret-do-not-emit")
@@ -652,6 +661,16 @@ fn two_model_names_share_a_provider_and_secrets_do_not_serialize() {
         }
     );
 
+    host["models"][2]["stream"] = json!("sse");
+    write_json(&host_path, &host);
+    let fault = load_config_directory(dir.path()).unwrap_err();
+    assert_eq!(fault.kind(), Some(FaultKind::HostConfigInvalid));
+    assert!(
+        fault
+            .message()
+            .contains("model local: stream requires a provider protocol")
+    );
+    host["models"][2]["stream"] = Value::Null;
     host["models"][0]["provider"] = json!("missing");
     write_json(&host_path, &host);
     assert!(

@@ -33,6 +33,8 @@ pub(crate) struct ModelFile {
     pub(crate) name: ModelRef,
     pub(crate) provider: String,
     pub(crate) model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) stream: Option<ResponsesStream>,
     pub(crate) context_window: u64,
     pub(crate) reasoning: Vec<ReasoningPreference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -130,6 +132,7 @@ impl ModelFile {
             model: self.name,
             provider: self.provider,
             provider_model: self.model,
+            stream: self.stream,
             context_window: self.context_window,
             supported_reasoning: self.reasoning,
             default_reasoning: self.default_reasoning,

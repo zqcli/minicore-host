@@ -2,27 +2,31 @@
 
 > - **Purpose**: Internal architecture and contracts for `minicore-host-core` (`Host -> AgentOwner -> SessionController`).
 > - **Baseline**: `0.22.0` · **Updated**: `2026-12-16`
-> - **Update when**: Changing direct owner modules, persistence/rollback rules, team collaboration, ACP External Agent driver, or usage ledger contracts.
+> - **Update when**: Changing direct owner modules, extension/hook contracts, persistence/rollback rules, team collaboration, or usage ledger contracts.
 
 `minicore-host-core` owns the Host -> Agent -> SessionController path. The existing Session task drives a whole Turn and calls the internal `host-runtime` model and tool primitives directly. Memory and persistent Sessions share the same queues, configuration binding and result handling. A connection grants access; it never replaces the target's direct owner.
 
-This crate implements the in-process business owners alongside configuration loading (`config/`), control/connection gating (`control/`), durable storage (`storage/` + `HistoryBackend` unifying `JournalHistory` with tail rollback and `MemoryHistory` with true `session.unload` RAM release), compaction (`compaction/`), workspace/Git inspection (`workspace/`), built-in local (`local_tools/`: `read`, `write`, `edit`, `apply_patch`, `bash`), single-track team collaboration (`team/` with `tools/` compatibility facade), modular ACP External Agent driver (`acp/`: `runner`, `session_pool`, `projector`, `mcp/`, `protocol/`), single-ledger event-push telemetry (`usage/` ledger at `usage/index.json`, schema v6), and production resource assembly (`runtime_resources/`). Transport servers and CLI executable assembly live in `crates/host`. Runtime (`crates/host-runtime`) is a workspace package with no separate loop lifecycle or history/input callbacks. Implemented APIs do not by themselves establish live-provider or TUI acceptance.
+This crate implements the in-process business owners alongside configuration loading (`config/`), control/connection gating (`control/`), durable storage (`storage/` + `HistoryBackend` unifying `JournalHistory` with tail rollback and `MemoryHistory` with true `session.unload` RAM release), compaction (`compaction/`), workspace/Git inspection (`workspace/`), built-in local (`local_tools/`: `read`, `write`, `edit`, `apply_patch`, `bash`), single-track team collaboration (`team/` with `tools/` compatibility facade), lifecycle hooks (`hooks/`), extension package registry, supervisor and process-plugin runtime (`extensions/`, `extensions/process/`), single-ledger event-push telemetry (`usage/` ledger at `usage/index.json`, schema v6), and production resource assembly (`runtime_resources/`). Concrete ACP and AGY extensions live in sibling crates ([`../ext-acp/`](../ext-acp/README.md) and [`../ext-agy/`](../ext-agy/README.md)); `host-core` has zero dependency on `ext-*`. Transport servers and CLI executable assembly live in `crates/host`. Runtime (`crates/host-runtime`) is a workspace package with no separate loop lifecycle or history/input callbacks. Implemented APIs do not by themselves establish live-provider or TUI acceptance.
 
-ACP `control` and `compaction` route manual utilities through the existing Session
-owner and process pool. External checkpoint observations use Host's existing
-history backend; they never replace native history coverage. See the
-[ACP session guide](../../docs/guide.md#antigravity-acp-sessions) for storage modes,
-confirmation requirements and backend compatibility limits.
+External-agent drivers (ACP in `ext-acp`, AGY in `ext-agy`, or out-of-process
+drivers via `extensions/process/`) plug into `SessionController` through the
+extension contracts in `extensions/` and `resources.rs`. External checkpoint
+observations use Host's existing history backend; they never replace native
+history coverage. See the [ACP session guide](../../docs/guide.md#antigravity-acp-sessions)
+and [Extension packages](../../docs/guide.md#extension-features) for storage
+modes, grants, and lifecycle limits.
 
 ## Source organization
 
-`session.rs` keeps the Controller and `SessionState` (13 focused sub-states) across `transcript/`, `runner/`, `live_output/`, `compactor/`, `query/`, `diagnostics/`, `input`, `loading`, `metadata`, `close`, `deletion`, `retirement`, `observation`, and `team_slot`. `query/` reads actual retained/saved data; `observation` owns event and subscription adaptation. `session/compactor/` prepares a request from the Session's shared history view and retains one manual/automatic commit path. Ordinary steps borrow the same history storage rather than copy a second cumulative history; only actual compaction captures an engine snapshot.
+`session.rs` keeps `SessionController` and `SessionState` across focused modules under `session/` (`transcript/`, `runner/`, `live_output/`, `compactor/`, `query/`, `diagnostics/`, `input`, `loading`, `metadata`, `close`, `deletion`, `retirement`, and `team_slot`), while crate-root [`observation.rs`](src/observation.rs) owns event and subscription projection. `query/` reads actual retained/saved data. `session/compactor/` prepares a request from the Session's shared history view and retains one manual/automatic commit path. Ordinary steps borrow the same history storage rather than copy a second cumulative history; only actual compaction captures an engine snapshot.
 
-`backend.rs` defines the `HistoryBackend` trait and its `JournalHistory` / `MemoryHistory` implementations (releasing in-memory loaded buffers cleanly on `session.unload` while keeping cold reads available); `resources.rs` defines the execution/compaction/External Agent resource ports. `turn_binding.rs` contains active-Turn authority, while `collaboration.rs` and `team/` implement single-track team collaboration and handoff. Public crate-root exports remain available. Agent shutdown uses the existing strategy type, with monotonic graceful-to-force progression, instead of a numeric phase convention.
+`backend.rs` defines the `HistoryBackend` trait and its `JournalHistory` / `MemoryHistory` implementations (releasing in-memory loaded buffers cleanly on `session.unload` while keeping cold reads available); `resources.rs` defines the immutable `ResourceResolver` and external-agent execution/compaction ports. `extensions/registry.rs` consolidates package descriptions, drivers, quotas, commands, hooks, and processes into one `RegisteredPackage` table, `extensions/process/adapters.rs` indexes process tools by `ToolName`, and `extensions/supervisor.rs` manages generation leases and retirement. `turn_binding.rs` contains active-Turn authority, while `collaboration.rs` and `team/` implement single-track team collaboration and handoff. Public crate-root exports remain available. Agent shutdown uses the existing strategy type, with monotonic graceful-to-force progression, instead of a numeric phase convention.
 
 `InboxState` keeps delegation associations directly on queued input records.
-`OwnerResources` selects a published configuration generation or a direct
-immutable `ResourceResolver` for Agent and Session owners.
+`OwnerResources` (`configuration.rs`) cleanly separates published
+`ConfigurationOwner` generations from direct immutable `ResourceResolver`
+instances (tests/embedders) without implementing `ResourceResolver` on
+`ConfigurationOwner`.
 
 Shared core test fixtures live in `session/tests/support.rs` and `tests/`.
 
@@ -147,9 +151,9 @@ An explicit `session_resume`
 continues only the original failed save and candidate without rerunning utility
 or tools. Force/close and resource retirement retain their real worker joins.
 
-Tasks 037/040 record owner and typed/stdio/WSS coverage; tasks 088/092 cover the
-later diagnostic and original-Fault handoff changes. No live-model or TUI
-validation is claimed.
+See [`tests/`](tests/) and [docs/development.md](../../docs/development.md) for
+the current in-process owner, extension, lifecycle hook, and storage verification
+suites. No live-model or TUI validation is claimed.
 
 ## Source-owned observation
 
@@ -160,7 +164,7 @@ Registration is connection-bound and precedes per-owner baseline collection.
 Host/Agent/Session/Turn scopes continue covering later direct descendants.
 Dropping a handle or ending its connection never cancels Session work.
 
-Agent startup cards use typed `DelegationAssociation` facts (`{ root, parent, origin, child, name, task_message_id, outcome }`), qualified by the original parent Session and ToolCall. `SessionStateData::delegation` exposes the child owner's delegation association, while `SessionStateData::owned_work` exposes the single canonical owned-work summary (`model`, `tools`, `preparing`, `compaction`, `tool_cleanup`, `scope_cleanup`, `result_handoff`). Optional `outcome` comes only from the actual result handoff when the child settles. Acceptance and handoff update the retained original ToolCall association without changing its result. Final notification messages carry the immutable settled facts, and native history rows expose the metadata actually saved with their startup result or later consumed notification. These views retain no child body, restore no execution and delay no memory reclamation.
+Agent startup cards use typed `DelegationAssociation` facts (`{ root, parent, origin, child, name, task_message_id, outcome, terminal_turn_id }`), qualified by the original parent Session and ToolCall. `SessionStateData::delegation` exposes the child owner's delegation association, while `SessionStateData::owned_work` exposes the single canonical owned-work summary (`model`, `tools`, `preparing`, `compaction`, `tool_cleanup`, `scope_cleanup`, `result_handoff`). Optional `outcome` and `terminal_turn_id` come only from the actual result handoff when the child settles. Acceptance and handoff update the retained original ToolCall association without changing its result. Final notification messages carry the immutable settled facts, and native history rows expose the metadata actually saved with their startup result or later consumed notification. These views retain no child body, restore no execution and delay no memory reclamation.
 
 `turn_output_read` and `toolcall_output_read` use explicit UTF-8 `[start, end)`
 byte ranges. `end` is fixed for one catch-up operation; `max_bytes` chooses a
@@ -169,13 +173,11 @@ Streamed text, complete Runtime history, execution completion and persistence
 confirmation remain distinct facts. The Session increments one response index
 throughout the public Turn. Tool identity includes the original Turn.
 
-Trusted resource assemblers can override `ResourceResolver::bind_tool_output`
-to wrap already-prepared tools with `ToolOutputBinding::wrap`. This is an
-infallible, non-I/O sink binding, not resource selection or business permission
-preparation. During the real call, `ToolOutputSink::current()` provides the
-bound process-output capability. Clones become inactive when that call returns
-or is cancelled, and never hold a Session alive. Final ToolResult text is not
-re-emitted as invented process output.
+Streaming tool output flows directly through `ToolBatchContext.output_emitter`
+(`session/runner/native.rs`, `session/runner/external_agent/coordinator.rs`),
+which Runtime binds into a call-scoped `BoundToolOutputSink` exposed to tools
+via `ToolContext::emit_output()` (`host-runtime/src/tools/tool.rs`). Final
+`ToolResult` text is not re-emitted as invented process output.
 
 The Session receives model-call progress directly from the shared driver.
 `TurnInfo` and `turn.state` share actual attempt counts, the original

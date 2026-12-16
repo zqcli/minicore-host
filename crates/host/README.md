@@ -1,7 +1,7 @@
 # MiniCore Host executable and transports
 
 > - **Purpose**: Standalone Host startup, built-ins and transport ownership.
-> - **Baseline**: `0.22.0` · **Updated**: `2026-12-16`
+> - **Baseline**: `0.22.1` · **Updated**: `2026-12-16`
 > - **Update when**: Changing the executable, built-ins or transport behavior.
 
 `minicore-host` assembles the existing Host owners, canonical persistent storage,
@@ -43,8 +43,9 @@ restart-required results. There is no file watcher, candidate/path RPC input or
 legacy `--config` fallback.
 
 See [providers and models](../../docs/guide.md#providers--models) for a
-complete shared-provider example and the flat-list migration. Responses defaults
-to outbound SSE; `providers.<key>.stream` opts in to WSS. That choice does not
+complete shared-provider example and the flat-list migration. For Responses,
+`models[].stream` (`sse` or `wss`) overrides `providers.<key>.stream`.
+The outbound default is SSE. Choosing WSS does not
 enable the Host's [client listener](#wss-and-client-ownership).
 
 The builtins are `read`, `write`, `edit`, `apply_patch`, `bash`, and the flat-schema five-action
@@ -268,8 +269,8 @@ not supported and receive `-32600`.
 
 Before business calls, send exactly a JSON-RPC 2.0 request named `initialize`
 with `{}` parameters and a string/integer transport ID. It returns the existing
-`ConnectionInfo` directly. This is channel setup, not a 57th resource method or a
-new client identity API. No version/capability negotiation or authentication
+`ConnectionInfo` directly. `initialize` is excluded from the resource-method
+catalog; it is channel setup, not a new client identity API. No version/capability negotiation or authentication
 claims are accepted in its parameters. A malformed or notification-only
 initialize does not register a connection. Only the first valid initialization
 on a channel calls `Host::connect`; duplicate initialization is rejected.
@@ -327,9 +328,10 @@ directly in the receipt's `result`.
 
 ## Implemented routing scope
 
-`SUPPORTED_METHODS` contains the 56 SPEC §8 resource routes:
+`SUPPORTED_METHODS` contains all 58 SPEC §8 resource routes:
 
-- Host: `host.info`, `host.config.get`, `host.reload`, `host.shutdown`.
+- Host: `host.info`, `host.config.get`, `host.reload`, `host.shutdown`, `host.extensions`.
+- Extensions: `extension.call` (operates at Host scope; requires operation right, supports optional session targeting, returns structured `data`, optional L1 `view`/`actions`, and `view_warning` on view degradation).
 - Resources & Network: `provider.list`, `model.list`, `network.list`, `network.select`, `tool.list`.
 - Usage: `usage.query`, `usage.quota`.
 - Host directory selection: `workspace.roots`, `workspace.list`, `workspace.mkdir`.

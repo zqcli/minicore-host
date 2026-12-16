@@ -99,6 +99,7 @@ async fn custom_acp_turn_on_core_only_host() {
             model: "custom/echo".parse().unwrap(),
             provider: "custom".into(),
             provider_model: "echo".into(),
+            stream: None,
             context_window: 128000,
             supported_reasoning: vec![ReasoningPreference::Auto],
             default_reasoning: None,

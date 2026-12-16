@@ -176,6 +176,7 @@ pub async fn host(http: &HttpFixture) -> Arc<Host> {
             model: "custom/provider/chat".parse().unwrap(),
             provider: "fixture".into(),
             provider_model: "loopback-fixture".into(),
+            stream: None,
             context_window: 4096,
             supported_reasoning: vec![ReasoningPreference::Auto],
             default_reasoning: None,

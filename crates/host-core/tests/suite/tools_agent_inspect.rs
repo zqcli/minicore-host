@@ -25,6 +25,7 @@ async fn inspect_team_includes_available_agents_and_available_models_and_session
         model: "openai/gpt-5".parse().unwrap(),
         provider: "openai".into(),
         provider_model: "gpt-5".into(),
+        stream: None,
         context_window: 128_000,
         supported_reasoning: vec![ReasoningPreference::Auto],
         default_reasoning: None,

@@ -17,11 +17,37 @@ fn sample_model(name: &str) -> ModelSettings {
         model: name.parse().unwrap(),
         provider: "p".into(),
         provider_model: name.into(),
+        stream: None,
         context_window: 128_000,
         supported_reasoning: vec![ReasoningPreference::Auto, ReasoningPreference::High],
         default_reasoning: None,
         supports_tools: true,
         web_search: None,
+    }
+}
+
+#[test]
+fn model_stream_overrides_provider_only_for_responses() {
+    use ResponsesStream::{Sse, Wss};
+    let mut cfg = HostConfig {
+        providers: BTreeMap::from([("p".into(), sample_provider())]),
+        ..HostConfig::default()
+    };
+    let mut model = sample_model("p/first");
+    for (provider, inherited) in [(None, Sse), (Some(Sse), Sse), (Some(Wss), Wss)] {
+        cfg.providers.get_mut("p").unwrap().stream = provider;
+        for (setting, expected) in [(None, inherited), (Some(Sse), Sse), (Some(Wss), Wss)] {
+            model.stream = setting;
+            assert_eq!(cfg.effective_model_stream(&model), Some(expected));
+            assert_eq!(cfg.model_description(&model).stream, setting);
+        }
+    }
+    for api in [
+        ProviderApi::ChatCompletions,
+        ProviderApi::External("agy".parse().unwrap()),
+    ] {
+        cfg.providers.get_mut("p").unwrap().api = api;
+        assert_eq!(cfg.effective_model_stream(&model), None);
     }
 }
 

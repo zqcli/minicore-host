@@ -697,6 +697,7 @@ fn agy_host_config(workspace: &Path) -> HostConfig {
                 model: "agy/gemini-4-hydrogen".parse().unwrap(),
                 provider: "agy".into(),
                 provider_model: "gemini-4-hydrogen".into(),
+                stream: None,
                 context_window: 1_000_000,
                 supported_reasoning: vec![
                     ReasoningPreference::Auto,
@@ -712,6 +713,7 @@ fn agy_host_config(workspace: &Path) -> HostConfig {
                 model: "agy/missing-model".parse().unwrap(),
                 provider: "agy".into(),
                 provider_model: "nonexistent-model-xyz".into(),
+                stream: None,
                 context_window: 1_000_000,
                 supported_reasoning: vec![ReasoningPreference::Auto, ReasoningPreference::Medium],
                 default_reasoning: None,
@@ -1515,6 +1517,7 @@ async fn live_standard_agy_gemini_4_hydrogen_e2e() {
                 model: "agy/gemini-4-hydrogen".parse().unwrap(),
                 provider: "agy".into(),
                 provider_model: "gemini-4-hydrogen".into(),
+                stream: None,
                 context_window: 1_000_000,
                 supported_reasoning: vec![
                     ReasoningPreference::Auto,
@@ -1530,6 +1533,7 @@ async fn live_standard_agy_gemini_4_hydrogen_e2e() {
                 model: "agy/nonexistent-live-model".parse().unwrap(),
                 provider: "agy".into(),
                 provider_model: "nonexistent-live-model-999".into(),
+                stream: None,
                 context_window: 1_000_000,
                 supported_reasoning: vec![ReasoningPreference::Auto, ReasoningPreference::Low],
                 default_reasoning: None,

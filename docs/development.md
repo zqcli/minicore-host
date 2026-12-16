@@ -1,7 +1,7 @@
 # Development, Testing & Release Guide
 
 > - **Purpose**: Operational playbook for quality gates, test environment caveats, native CI setup, and paired Host-TUI release packaging. Engineering rules live in [docs/rules.md](rules.md).
-> - **Baseline**: `0.17.0` · **Updated**: `2026-12-10`
+> - **Baseline**: `0.22.0` · **Updated**: `2026-12-16`
 > - **Update when**: Quality-gate commands, test environment caveats, CI jobs, or release/packaging steps change.
 
 ## Table of Contents
@@ -27,11 +27,19 @@ to update an existing installation, then run the full local gate:
 Individual commands (always pass `--locked`):
 
 ```sh
+./scripts/check-whitespace.sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --all-targets --locked
 cargo test --workspace --doc --locked
 RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked
+```
+
+Optional feature-matrix checks (matching `default_host_builder()` build options in [docs/guide.md](guide.md#extension-features)):
+
+```sh
+cargo check -p minicore-host --locked --no-default-features
+cargo check -p minicore-host --locked --no-default-features --features ext-acp
 ```
 
 ### Test environment notes
@@ -93,7 +101,8 @@ cargo build --package minicore-host --release --locked --target <target>
 | `windows-2025` | `x86_64-pc-windows-msvc` | `.zip` |
 
 `scripts/package-release.py` stages `bin/minicore-host`, `example-config/`,
-`crates/*/README.md`, `README.md`, `SPEC.md`, `CHANGELOG.md` and `docs/guide.md`,
+`crates/*/README.md` (all 7 workspace crates, including `ext-acp` and `ext-agy`),
+`README.md`, `SPEC.md`, `CHANGELOG.md` and `docs/guide.md`,
 runs a native `--help` smoke check (asserting empty stdout and usage on stderr),
 verifies archive contents and SHA-256 hashes, and preserves `0755` executable
 bits on Unix.
@@ -101,9 +110,11 @@ bits on Unix.
 ### Paired release with `minicore-tui`
 
 1. Bump workspace version and internal crate dependency pins in `Cargo.toml`;
-   update `Cargo.lock` and `CHANGELOG.md`.
-2. Pass full checks, commit and push `minicore-host` `dev` to `origin`.
-3. In `../minicore-tui`, pin all `minicore-host-*` dependencies in `Cargo.toml`
-   to the exact pushed `minicore-host` commit SHA (never commit local `[patch]`
-   overrides), refresh `Cargo.lock` against GitHub, pass full TUI checks and
-   push `minicore-tui`.
+   update `Cargo.lock`, `CHANGELOG.md`, and affected docs.
+2. Pass full checks, then (once authorized) commit and push `minicore-host` to `origin`.
+3. In `../minicore-tui`, pin all 5 direct `minicore-host*` dependencies in `Cargo.toml`
+   (`minicore-host`, `minicore-host-core`, `minicore-host-protocol`, `minicore-host-runtime`,
+   `minicore-host-provider`; `minicore-ext-acp` and `minicore-ext-agy` resolve transitively
+   through `minicore-host`) to the exact pushed `minicore-host` commit SHA (never commit
+   local `[patch]` overrides), refresh `Cargo.lock` against GitHub, pass full TUI checks,
+   and push `minicore-tui`.

@@ -1,4 +1,4 @@
-//! Real Host/Runtime/provider composition with explicitly scripted loopback SSE.
+//! Real Host/Runtime/provider composition with loopback SSE and WebSocket handshakes.
 //! These tests do not contact a live provider or execute a TUI.
 use crate::support::resources as support;
 
@@ -8,6 +8,8 @@ use minicore_host_protocol::*;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use support::*;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 
 fn response(id: &str, text: &str) -> String {
@@ -113,6 +115,73 @@ fn assert_responses_request(request: &Value) {
             .as_array()
             .unwrap()
             .contains(&json!("reasoning.encrypted_content"))
+    );
+}
+
+#[tokio::test]
+async fn model_sse_overrides_provider_wss_and_completes_turn() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = responses_config(&format!("http://{}/v1", listener.local_addr().unwrap()));
+    config.providers.get_mut("fixture").unwrap().stream = Some(ResponsesStream::Wss);
+    config.models[0].stream = Some(ResponsesStream::Sse);
+    let builder = HostResourceBuilder::builtins().unwrap();
+    let host = Host::memory_configured(prepare(&builder, config).await).unwrap();
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+    let target = create(&host, &caller, vec![], None).await;
+    send(&host, &caller, &target, "use SSE");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let captured = http_server::http::read_request(&mut socket).await;
+        assert!(captured.head.starts_with("POST /v1/responses "));
+        assert_responses_request(&captured.body);
+        http_server::http::write_sse(&mut socket, &response("sse", "done")).await;
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        settled(&host, &caller, &target, 1).await[0].outcome,
+        Some(TurnOutcome::Completed)
+    );
+}
+
+#[tokio::test]
+async fn model_wss_overrides_default_sse_and_requests_websocket_upgrade() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = responses_config(&format!("http://{}/v1", listener.local_addr().unwrap()));
+    config.models[0].stream = Some(ResponsesStream::Wss);
+    config.model_retries = 0;
+    let builder = HostResourceBuilder::builtins().unwrap();
+    let host = Host::memory_configured(prepare(&builder, config).await).unwrap();
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+    let target = create(&host, &caller, vec![], None).await;
+    send(&host, &caller, &target, "use WebSocket");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut lines = BufReader::new(&mut socket).lines();
+        let request = lines.next_line().await.unwrap().unwrap();
+        assert!(request.starts_with("GET /v1/responses "));
+        let mut upgrade = false;
+        loop {
+            let line = lines.next_line().await.unwrap().unwrap();
+            if line.is_empty() {
+                break;
+            }
+            upgrade |= line.eq_ignore_ascii_case("upgrade: websocket");
+        }
+        assert!(upgrade);
+        // End the probe at the handshake without implementing a WebSocket server.
+        socket
+            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        settled(&host, &caller, &target, 1).await[0].outcome,
+        Some(TurnOutcome::Failed)
     );
 }
 

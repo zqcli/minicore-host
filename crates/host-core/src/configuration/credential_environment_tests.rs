@@ -36,6 +36,7 @@ fn config(models: &[&str], network: Option<&str>) -> HostConfig {
             model: format!("custom/provider/model{index}").parse().unwrap(),
             provider: provider_name,
             provider_model: "test-model".into(),
+            stream: None,
             context_window: 1_000,
             supported_reasoning: vec![ReasoningPreference::Auto],
             default_reasoning: None,

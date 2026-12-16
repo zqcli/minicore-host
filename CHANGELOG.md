@@ -1,12 +1,17 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.22.0` · **Updated**: `2026-12-16`
+> - **Baseline**: `0.22.1` · **Updated**: `2026-12-16`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
 
 ## Unreleased
+
+## [0.22.1] - 2026-12-16
+
+- Responses models can set `models[].stream` to `sse` or `wss` independently of other models on the same provider. An omitted or `null` value inherits `providers.<key>.stream`, which defaults to `sse`. Chat Completions and external drivers reject explicit model transports with `HostConfigInvalid`.
+- `ModelSettings.stream` and `ModelDescription.stream` expose the optional model override. Both omit the field when unset. Rust struct literals that inherit the provider setting should use `stream: None`.
 
 ## [0.22.0] - 2026-12-16
 

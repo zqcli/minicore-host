@@ -1,5 +1,9 @@
 # MiniCore Host protocol foundation
 
+> - **Purpose**: Shared wire DTOs, IDs, Fault registry (`src/fault.rs`), and canonical 58-method RPC catalog (`src/catalog.rs`).
+> - **Baseline**: `0.22.1` · **Updated**: `2026-12-16`
+> - **Update when**: Public wire DTOs, ID grammars, Fault kinds, or RPC catalog entries change.
+
 Shared value contracts for the design in [SPEC.md](../../SPEC.md).
 This crate does not implement Host services, authentication, execution, storage,
 transports, or TUI integration. A method's presence in the canonical catalog is
@@ -18,12 +22,25 @@ keep their requests, facts, and receipts together:
   controls. Agent start and stop share one module.
 - [`metadata.rs`](src/metadata.rs) contains Agent/Session metadata updates and
   their shared save/commit result; [`input.rs`](src/input.rs) contains the two
-  input queues and explicit input removal.
+  input queues (`QueuedInputRecord` including optional `delegations`, omitted
+  when empty) and explicit input removal.
 - [`compaction.rs`](src/compaction.rs) contains manual compaction and cancellation
   requests alongside their progress, result, and receipt types.
 - [`descriptions.rs`](src/descriptions.rs) contains sanitized, secret-free
   `HostConfigDescription`, `ProviderDescription`, `ModelDescription`,
-  `NetworkDescription`, `LogDescription`, and `RemoteDescription` DTOs.
+  `NetworkDescription`, `LogDescription`, `RemoteDescription`, and package-level
+  extension discovery DTOs (`HostExtensionsSnapshot`, `ExtensionPackageDescription`
+  with package-level `quota: bool`, and `ExternalAgentCapabilityDescription`).
+  `ModelDescription.stream` reports the explicit Responses model override
+  (`sse` or `wss`). When omitted, the model inherits `ProviderDescription.stream`,
+  with `sse` as the Responses default.
+- [`config/external_agent.rs`](src/config/external_agent.rs) defines validated
+  `ExtensionId` and `ExternalAgentId` configuration names, `AgentSource`, and
+  `OrderedJsonObject` extension settings.
+- [`extension_ui.rs`](src/extension_ui.rs) contains `ExtensionCallRequest`,
+  `ExtensionCallResult`, L1 List/Detail view and action DTOs, and `view_warning`.
+- [`collaboration.rs`](src/collaboration.rs) contains `DelegationAssociation`
+  and team delegation metadata shared across queues, history, and observations.
 - [`usage.rs`](src/usage.rs) contains `UsageQueryRequest`/`UsageQueryResult` and
   `UsageQuotaRequest`/`UsageQuotaResult` DTOs.
 - [`reload.rs`](src/reload.rs) contains `HostReloadRequest` and terminal
@@ -36,15 +53,18 @@ keep their requests, facts, and receipts together:
 - [`catalog.rs`](src/catalog.rs) remains the sole method-name catalog. Transport
   operation definitions refer to its `Method` variants.
 
-These module boundaries do not add protocol identities or change JSON layouts,
-root exports, validation, or the direct owners of business state.
+Splitting these modules into families preserves root exports and direct business
+ownership; intentional wire changes are tracked in [CHANGELOG.md](../../CHANGELOG.md).
 
 ## Invariants
 
-- MiniCore IDs are distinct Rust newtypes, encoded as exactly 20 lowercase symbols
-  from `0123456789abcdefghjkmnpqrstvwxyz`. `new_id()` and `Type::new()` return errors
-  when the OS CSPRNG fails. There is no weak fallback, prefix, sorting meaning or
-  application deduplication service. Upstream ToolCall IDs remain unchanged.
+- Generated MiniCore object/operation IDs are distinct Rust newtypes, encoded as
+  exactly 20 lowercase symbols from `0123456789abcdefghjkmnpqrstvwxyz`.
+  `new_id()` and `Type::new()` return errors when the OS CSPRNG fails. There is
+  no weak fallback, prefix, sorting meaning or application deduplication service.
+  Configuration-named identifiers (`ExtensionId`, `ExternalAgentId`) use their
+  own validated slug grammar and reserved-name checks (`src/config/external_agent.rs`).
+  Upstream ToolCall IDs remain unchanged.
 - References carry only their immediate owner. Session mode inherits its direct
   Agent when omitted; a memory Agent cannot own a persistent Session.
 - `Revision`, `ConfigRevision` and `ControllerRevision` use unsigned `u64` integers
@@ -56,8 +76,12 @@ root exports, validation, or the direct owners of business state.
   operation rights, attachment payloads or caller waiting options. Paths are not
   read or rewritten by message contracts. Empty text is structurally a string;
   an actual Runtime input incompatibility must be reported by its real owner.
-- `MessageAccepted` describes acceptance, actual queue and already-known startup
-  facts. It never implies a bound Turn, successful execution or saved history.
+- `MessageAcceptedFacts` (`delivery`, `queue`, `controller_revision`, `load_id`,
+  `start_error`) describes acceptance, actual queue and already-known startup
+  facts. `message.send` returns it in `result`; `AgentCreateResult` and
+  `SessionCreateResult` carry it under optional `result.accepted` (rejecting
+  explicit `null`). It never implies a bound Turn, successful execution or saved
+  history.
 - Create receipt identities exactly match published objects. Earlier successful
   steps survive later failure. Message fields appear only for a requested message
   and acceptance facts only for a succeeded message step. Progress queries may
@@ -103,8 +127,9 @@ actual Host references without sending model requests, executing tools, replacin
 resources, changing process cwd or granting permissions. Production owners must
 perform this check and appropriate version/state checks before publishing values.
 
-Supported execution settings include Runtime timeouts/retry values, compaction
-and per-Turn tool approval. `execution.approval` defaults to `ask`, with `auto`
+Supported Session execution settings include Runtime timeouts, compaction,
+and per-Turn tool approval (`model_retries` is configured at Host level in
+`host.json`). `execution.approval` defaults to `ask`, with `auto`
 as the explicit alternative. No event capacity, tool-round cap, entity
 limit, input-size limit or application quota is introduced. The inherited Runtime ModelRef grammar
 (1–256 bytes) and model retry/deadline legal ranges are documented constraints of
@@ -126,7 +151,8 @@ Owners construct registered Fault leaves. Deserialization also preserves newer
 unrecognized peer leaves and opaque details; `kind()` then returns `None`.
 Registered type/code/details combinations remain strictly validated.
 
-`PUBLIC_METHODS` and `METHOD_CATALOG` are the exact 56 resource methods in SPEC §8.
+`PUBLIC_METHODS` and `METHOD_CATALOG` are the exact 58 resource methods in SPEC §8
+(including `host.extensions` and `extension.call`).
 Host state events are not a new `host.state` method. The catalog describes canonical
 names, interaction forms and access requirements; the transport router reports
 its supported methods. `events.unsubscribe` requires ownership of the observation
@@ -139,7 +165,8 @@ for a canonical method without an active handler.
 
 ## Validation and limits
 
-See `../../tasks/002-contracts/TASK.md` for commits and exact commands. Tests cover
+See [`tests/`](tests/) and [docs/development.md](../../docs/development.md) for
+verification commands. Tests cover
 ID grammar and unbiased encoding; ownership/mode/config rules; invalid request and
 receipt combinations; Fault registry and typed details; connection/control facts;
 method completeness; and local/RPC wire equivalence. These are contract tests, not
@@ -159,8 +186,12 @@ Cursors bind the actual Session, Host incarnation and requested direction.
 Core history records expose original native positions and applicable Turn/response
 identity, with UTC owner timestamps. Bound-input and completion events and saved
 Turn results use the same positions. Unbound inputs and cold saved results do not
-acquire fabricated record positions or LoadIds. Host object schema 3 and history
-schema 3 retain these facts; old envelope versions are rejected without migration.
+acquire fabricated record positions or LoadIds. `turn.result` (`TurnResultSnapshot`,
+defined in [`../host-core/src/query.rs`](../host-core/src/query.rs)) flattens
+`origin: "retained" | "saved"` alongside strictly ordered `records` (`item` /
+`partial`) and branch-specific fields (`load_id`/`info`/`config` vs `terminal`).
+Host object schema 3 and history schema 3 retain these facts; old envelope
+versions are rejected without migration.
 
 `DirectoryRoots`, `DirectoryListRequest/Result` and `DirectoryMkdirRequest/Receipt`
 are Host-level directory selection contracts. `DirectoryListRequest` can opt in

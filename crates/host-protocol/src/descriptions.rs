@@ -127,7 +127,7 @@ impl ProviderApi {
     }
 }
 
-/// Preferred connection transport for a Responses provider entry.
+/// Connection transport configured for a Responses provider or model.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResponsesStream {
@@ -208,6 +208,9 @@ pub fn resolve_default_reasoning(
 pub struct ModelDescription {
     pub model: ModelRef,
     pub provider: String,
+    /// Explicit model override, omitted when inheriting the provider transport.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<ResponsesStream>,
     pub context_window: u64,
     pub supported_reasoning: Vec<ReasoningPreference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

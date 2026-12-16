@@ -52,6 +52,7 @@ pub fn config(endpoint: Option<String>, network: bool) -> HostConfig {
             model: MODEL.parse().unwrap(),
             provider: "fixture".into(),
             provider_model: "local-http-fixture".into(),
+            stream: None,
             context_window: 128_000,
             supported_reasoning: vec![ReasoningPreference::Auto],
             default_reasoning: None,

@@ -131,6 +131,7 @@ async fn actual_host_facilities_and_query_values_do_not_retain_resources() {
             model: "configured/model".parse().unwrap(),
             provider: "configured".into(),
             provider_model: "provider-model".into(),
+            stream: None,
             context_window: 4096,
             supported_reasoning: vec![ReasoningPreference::Auto],
             default_reasoning: None,

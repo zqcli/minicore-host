@@ -240,6 +240,7 @@ pub fn configuration(endpoint: &str) -> HostConfig {
         model: MODEL.parse().unwrap(),
         provider: "fixture".into(),
         provider_model: PROVIDER_MODEL.into(),
+        stream: None,
         context_window: 128_000,
         supported_reasoning: vec![ReasoningPreference::Auto],
         default_reasoning: None,

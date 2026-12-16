@@ -3,6 +3,7 @@
 > - **Purpose**: Record the cause, implemented simplifications and retained boundaries from the audit prompted by redundant Responses replay integrity machinery.
 > - **Baseline**: `0.17.10`, audited commit [`bded8d9`](https://github.com/zqcli/minicore-host/commit/bded8d964678c4a36d9714db3109ee9d3efa0d4c) · **Updated**: `2026-12-15`
 > - **Update when**: A finding or its relevant contract changes. Keep reusable engineering rules in [rules.md](rules.md), not in this report.
+> - **Archive note (`0.22.0`)**: Historical audit snapshot from `0.17.10` (5-crate workspace). ACP and AGY modules moved into [`crates/ext-acp`](../crates/ext-acp/README.md) and [`crates/ext-agy`](../crates/ext-agy/README.md) in `0.20.0`, and further simplifications landed in `0.22.0` (see [CHANGELOG.md](../CHANGELOG.md)); broken ACP paths below are redirected to their current crate locations while preserving the original audit record.
 
 ## Scope and status
 
@@ -127,18 +128,18 @@ remain unchanged across retained and cold results.
 
 ### R08 · P2 · Move owned ACP JSON to its consumer
 
-[dispatch_frame](../crates/host-core/src/acp/protocol/transport.rs) takes owned
+[dispatch_frame](../crates/ext-acp/src/protocol/transport.rs) takes owned
 reply/update fields and moves updates to their listener or pre-attach usage
 buffer. Error precedence, permissions, command discovery and listener races stay.
-[ACP configuration handling](../crates/host-core/src/acp/protocol/mod.rs) likewise
-consumes owned options. [MCP handle_tool_call](../crates/host-core/src/acp/mcp/tools.rs)
+[ACP configuration handling](../crates/ext-acp/src/protocol/mod.rs) likewise
+consumes owned options. [MCP handle_tool_call](../crates/ext-acp/src/mcp/tools.rs)
 borrows params before cloning only fields needed by the execution task, while
 [wrap_session_context](../crates/host-core/src/runtime_resources/prompt.rs)
 consumes its locally built map. No JSON cache or transport layer was added.
 
 ### R09 · P2 · Transfer ACP staging payloads into formal history
 
-[commit_wave_assistant](../crates/host-core/src/acp/projector.rs) takes reasoning,
+[commit_wave_assistant](../crates/ext-acp/src/projector.rs) takes reasoning,
 text and tool arguments from staging. Tracked tool IDs and settlement state stay
 available for later waves, cancellation and final usage. This avoids copying
 argument trees and retaining consumed staging buffers, not every String-to-Arc
@@ -235,7 +236,7 @@ is formatted; it was not part of every model request.
 | Bridge synchronization before ACP process reuse | **Keep.** Existing synchronization also repairs externally modified plugin files before a Turn. Moving it to spawn changes that repair behavior, and there is no established contract that a live backend only reads these files at spawn. No unsupported lifecycle assumption is introduced. |
 | `CompactionCandidate.request` | **Removed.** The candidate no longer retains an unused complete request. Temporary projection still validates the candidate, drives continuation fallback and estimates NoProgress. The Host prepares the next prompt after owner commit and prefix refresh. Removing this public Rust field is an API break, not a storage/wire change. |
 
-An adjacent correctness issue in [ACP quota caching](../crates/host-core/src/acp/quota.rs)
+An adjacent correctness issue in [ACP quota caching](../crates/ext-agy/src/quota.rs)
 is fixed: the private structured key now includes auth method, explicit environment
 and the isolated usage home in addition to profile/directory/command. Configurations
 that probe different accounts/environments no longer share results. The existing

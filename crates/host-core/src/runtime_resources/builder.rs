@@ -52,7 +52,6 @@ enum PreparedProvider {
         transport: OutboundTransport,
         network_name: String,
         request_timeout: Option<Duration>,
-        use_websocket: bool,
     },
     External(AgentSource),
 }
@@ -258,9 +257,6 @@ impl HostResourceBuilder {
                         transport,
                         network_name,
                         request_timeout: provider.request_timeout_ms.map(Duration::from_millis),
-                        use_websocket: provider
-                            .stream
-                            .is_some_and(|mode| mode == crate::ResponsesStream::Wss),
                     },
                 );
             }
@@ -320,7 +316,6 @@ impl HostResourceBuilder {
                         transport,
                         network_name,
                         request_timeout,
-                        ..
                     } => {
                         let mut connection = OpenAiChatConfig::new(
                             endpoint.clone(),
@@ -347,7 +342,6 @@ impl HostResourceBuilder {
                         transport,
                         network_name,
                         request_timeout,
-                        use_websocket,
                     } => {
                         let mut connection = OpenAiResponsesConfig::new(
                             endpoint.clone(),
@@ -355,7 +349,8 @@ impl HostResourceBuilder {
                             descriptor,
                         );
                         connection.request_timeout = *request_timeout;
-                        connection.use_websocket = *use_websocket;
+                        connection.use_websocket = config.effective_model_stream(settings)
+                            == Some(crate::ResponsesStream::Wss);
                         connection.web_search = match settings.web_search {
                             Some(WebSearchMode::Live) => Some(true),
                             Some(WebSearchMode::Cached) => Some(false),

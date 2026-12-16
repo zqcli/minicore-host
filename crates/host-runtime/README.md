@@ -1,7 +1,7 @@
 # Internal Host execution
 
 > - **Purpose**: Internal model/tool execution boundaries and structured `diagnostics` pipeline (`diagnostic_events!`, zero Host owner deps).
-> - **Baseline**: `0.17.0` · **Updated**: `2026-12-11`
+> - **Baseline**: `0.22.0` · **Updated**: `2026-12-16`
 > - **Update when**: Execution outcomes, model facts, diagnostics pipeline, or owner handoff contracts change.
 
 This workspace library is derived from minicore-runtime 0.10.0 at
@@ -24,6 +24,9 @@ provider replay. Canonical parts and opaque replay remain separate; provider
 adapters still validate and project their own replay formats. The established
 serialized assistant envelope is unchanged. Runtime does not serialize replay
 again to cache an unused byte count; replay contents stay excluded from Debug.
+Hosted web search progress flows through `ModelEvent::WebSearchUpdate` /
+`ModelCallEvent::WebSearchUpdate` and settles into `AssistantPart::WebSearch`
+on both completed responses and partials.
 
 `ModelError` keeps its adapter-sanitized readable cause in `DiagnosticSummary`
 (`diagnostic.message` and `retryable`, with no redundant `DiagnosticCode` or
@@ -44,7 +47,9 @@ An absent execution deadline does not create an artificial Turn deadline.
 frozen execution snapshot. `ToolPolicy` evaluates synchronously (`ToolDecision`
 with `ApprovalRisk` / `ApprovalDecision`); the Session registers and settles
 approval interactions through
-`ToolBatchHost`. The batch returns ordered results and any stop reason; the
+`ToolBatchHost`. `ToolBatchContext.output_emitter` binds a per-call
+`BoundToolOutputSink` exposed to tools via `ToolContext::emit_output()` with no
+Host owner dependency. The batch returns ordered results and any stop reason; the
 concrete tool owners still confirm actual cleanup before the Session finishes.
 Ordinary tool failures (`ToolExecutionOutcome::Failed`) remain correctable
 results. Internal faults and broken policy/input contracts stop the batch,
@@ -55,14 +60,23 @@ The `diagnostics` module (`diagnostic_events!`, `Context`, `EventSpec`, `Guard`,
 `Health`, `LoggingStatus`) provides the shared structured JSONL diagnostic
 pipeline with zero Host owner dependencies.
 
+The `framing` module ([`src/framing.rs`](src/framing.rs)) provides cancellable,
+strictly bounded line reading (`read_bounded_line`) that preserves buffered
+bytes across cancellation and rejects oversized lines without unbounded memory
+growth; both ACP (`ext-acp`) and process extensions (`host-core`) reuse it with
+their own frame limits.
+
 `ToolSpec` shares immutable, checked declarations. A selected `ToolSet` freezes
 the exact declaration read from each implementation; checked factory binding
 compares that same value with its registration. Execution wrappers map the bound
 model or tools while retaining those declarations and the validated selection.
-Policy requests borrow read-only invocation data, and execution consumes the
-owned arguments. These internal changes preserve the serialized value formats.
+`ToolInvocation` stores validated JSON object arguments privately as `Arc<Value>`,
+constructed via `ToolInvocation::new` / `ToolInvocation::from_shared` and read
+via `arguments(&self) -> &Value` or `shared_arguments(&self) -> Arc<Value>` so
+`ToolCall -> ToolInvocation -> ToolPolicy / Tool::execute` avoids deep JSON
+clones while preserving exact wire formats and redacted `Debug`.
 
 There is no spawned loop, independent control plane, input/history callback, or
 accumulated history report. `LoopId` remains a native correlation value so existing
-history records keep their format. See [SPEC 4.11.4](../../SPEC.md) and
+history records keep their format. See [SPEC.md](../../SPEC.md) and
 [Architecture](../../docs/architecture.md).

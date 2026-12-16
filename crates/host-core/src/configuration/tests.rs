@@ -252,6 +252,7 @@ async fn prepared_reload_reports_session_save_failure_after_publication_as_parti
         model: "fixture/fallback".parse().unwrap(),
         provider: "fixture".into(),
         provider_model: "fallback".into(),
+        stream: None,
         context_window: 128_000,
         supported_reasoning: vec![ReasoningPreference::Auto],
         default_reasoning: None,

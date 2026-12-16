@@ -1,7 +1,7 @@
 # Backend Requirements & Bug Tracker
 
 > - **Purpose**: Active feature roadmap and verified backend bugs owned by `minicore-host` (keep items version-free).
-> - **Baseline**: `0.17.3` · **Updated**: `2026-12-13`
+> - **Baseline**: `0.22.1` · **Updated**: `2026-12-16`
 > - **Update when**: Adding a new Host requirement or verified bug, moving status (`[ ]` / `[-]` / `[x]`), or closing completed work.
 > - **Cross-repo**: Terminal frontend → `../minicore-tui/docs/requirements.md` · Web frontend → `../minicore-web/AGENTS.md`
 > - **Status legend**: `[ ]` Planned · `[-]` In progress · `[x]` Completed
@@ -13,37 +13,45 @@
 ### Shutdown & Lifecycle
 
 - [ ] **`H17` [P2] Secondary internal error & diagnostic cleanup (`compaction`, `prompt`, `transport`, `config`)**
-  - **Location**: `crates/host-core/src/{compaction/utility.rs,config/{host,directory}.rs,runtime_resources/{builder,approval}.rs,team/,storage/error.rs,workspace/error.rs,diagnostics.rs}`, `crates/host-runtime/src/{prompt.rs,model/error.rs,model/driver.rs,tools/batch.rs,diagnostics/}`, `crates/host/src/{wss,operations,rpc/*,app/{cli,diagnostics}}.rs`
+  - **Location**: `crates/host-core/src/{compaction/utility.rs,config/{host,directory}.rs,runtime_resources/{builder,approval}.rs,team/,storage/error.rs,workspace/error.rs,diagnostics.rs}`, `crates/host-runtime/src/{prompt.rs,model/error.rs,model/driver.rs,tools/batch.rs,diagnostics/}`, `crates/host/src/{wss.rs,operations.rs,rpc/,app/{cli,diagnostics}.rs}`
   - **Problem**: Secondary internal boundaries still collapse or mislabel errors: compaction local request-build errors return `CompactionError::InvalidResponse`; prompt preparation 30s timeouts masquerade as `PromptError::Cancelled`; `batch.rs` formats `"tool failed: tool execution failed"` stutter and `"0s"` sub-second display; `ModelError::Display` prints raw Debug fields without `diagnostic.message()`; remote WSS/TLS/PEM loader errors drop HTTP upgrade status and `io::ErrorKind`; config/resource/startup diagnostics omit offending env var/model/tool names or swallow `InitError`; and several storage/workspace/diagnostic errors expose raw Rust `{:?}` formatting or swallow worker `JoinError` panic vs cancel distinction. (`ToolError` bounded detail preservation across `local_tools` / `tools` is already completed.)
   - **Plan**: Clean up these secondary error boundaries without adding new `FaultKind` codes or leaking credentials/payloads: distinguish prompt timeouts from cancellations, map compaction request-build errors to configuration/request failure, preserve safe WSS/TLS/PEM/config identifiers, and replace remaining raw `{:?}` error strings.
 
 - [ ] **`H18` [P3] Evaluate dedicated `ContextOverflow` error code (`42xx`) for programmatic `/compact` guidance**
-  - **Location**: `crates/host-protocol/src/fault.rs`, `crates/host-core/src/session/execution.rs`, `docs/error-codes.md`
+  - **Location**: `crates/host-protocol/src/fault.rs`, `crates/host-core/src/session/runner/mod.rs`, `docs/error-codes.md`
   - **Problem**: `ModelErrorKind::ContextOverflow` currently maps to `4299 TURN_MODEL_UPSTREAM_UNCLASSIFIED`. Because clients may not parse `Fault.message` for control flow (`SPEC.md` §11), frontends cannot programmatically distinguish context-window overflow from generic upstream errors to offer a one-click `/compact` prompt.
   - **Plan**: Keep `4299` until frontends commit to a dedicated context-overflow recovery affordance; if needed, evaluate introducing a minimal registered leaf (e.g. `4207`) and updating `docs/error-codes.md` and `SPEC.md` together.
 
 - [x] **`H19` [P3] Remove redundant `host-runtime` `DiagnosticCode` / `DiagnosticCategory` and `Fault.message` metadata double-write**
-  - **Location**: `crates/host-runtime/src/error.rs`, `crates/host-provider/src/error.rs`, `crates/host-core/src/session/execution.rs`
+  - **Location**: `crates/host-runtime/src/error.rs`, `crates/host-provider/src/error.rs`, `crates/host-core/src/session/runner/mod.rs`
   - **Resolution**: Removed `DiagnosticCode` and `DiagnosticCategory` from `crates/host-runtime/src/error.rs` (leaving `DiagnosticSummary { message, retryable }`), and removed redundant embedded `provider_type` / `provider_code` / `request_id` text lines from `Fault.message` while preserving them in structured `FaultDetails::Upstream`.
 
 - [ ] **`H16` [P2] Graceful shutdown draining wake safeguard & structured blocker summary**
-  - **Location**: `crates/host-core/src/host/{shutdown,process}.rs`, `crates/host-core/src/session/retirement.rs`
+  - **Location**: `crates/host-core/src/host/{shutdown,query}.rs`, `crates/host-core/src/session/retirement.rs`
   - **Problem**: `HostProcessSnapshot` only exposes `lifecycle`, `shutdown_strategy`, and `shutdown_fault`, so during `HostLifecycle::Draining` frontends cannot display why shutdown is still waiting (active Turns, paused Sessions with queued input, pending interactions, or active saves). Additionally, if a schedulable Session ever retains queued input without an active driver when entering `draining`, `begin_host_shutdown_owned(false)` does not issue a defensive wake.
   - **Plan**: Issue a defensive `wake()` on `begin_host_shutdown_owned(false)` when a Session is still schedulable with queued input and `driver_running == false`, and expose a compact read-only draining blocker summary on `HostProcessSnapshot` (active Turns, paused Sessions with queued input, pending interactions, pending saves) while strictly preserving the `SPEC.md` contract of never auto-forcing or silently discarding queued work (coordinated with `../minicore-tui/docs/requirements.md` `T19`).
 
 ### Usage Accounting
 
+- [ ] **`H20` [P1] Remove `QuotaProvider` & `usage.quota` from Host core (move AGY quota to AGY plugin modal)**
+  - **Location**: `crates/host-protocol/src/{usage.rs,descriptions.rs,catalog.rs}`, `crates/host-core/src/{extensions/,config/extensions.rs,host/usage.rs,configuration.rs,runtime_resources/}`, `crates/host/src/{operations.rs,client/host.rs}`, `crates/ext-agy/src/quota.rs`
+  - **Decision**: Host owns only its native local ledger (`usage.query` / `usage/index.json`). Remove `QuotaProvider`, `usage.quota` RPC, `UsageQuota*`/`Quota*` DTOs, `packages[].quota`, `grants.quota`/`required.quota`, process `quota.query`, and `AgyQuotaReader` from Host. External account quota inspection (e.g. AGY) moves to a dedicated plugin modal panel (`/<ext>:ui:<panel_id>`) owned by the extension itself (coordinated with `../minicore-tui/docs/requirements.md` `T25`).
+
+- [ ] **`H21` [P1] Decouple Host from plugin UI (`extensions.json` split, remove presentation DTOs, `EXT_PROTOCOL_VERSION = 2`)**
+  - **Location**: `crates/host-protocol/src/extension_ui.rs`, `crates/host-core/src/{config/{directory,extensions,host}.rs,extensions/{command,process/},host/extensions_call.rs}`
+  - **Plan**: Split extension declarations out of `host.json` into `<config-dir>/extensions.json` (Host reads only `enabled` + `backend`, ignoring `ui` and rejecting ambiguous builtin-name entries without explicit `backend: {}`); delete all presentation DTOs (`ExtensionView`, `ExtensionListItem`, `ExtensionKeyValue`, `ExtensionTable`, `ExtensionDetailSection`, `ExtensionViewAction`, `ExtensionCallActionInput`, `view_warning`) and Host UI validation; replace `requires_session` with binary `scope: Host | Session` and bump `EXT_PROTOCOL_VERSION = 2` with version-first handshake decoding (coordinated with `../minicore-tui/docs/requirements.md` `T26`).
+
 - [x] **`H15` [P2] Isolate retained usage write failures from unrelated queries**
-  - **Location**: `crates/host-core/src/host/usage.rs`, `crates/host-core/src/usage.rs`
+  - **Location**: `crates/host-core/src/host/usage.rs`, `crates/host-core/src/usage/`
   - **Problem**: A failed write while retaining a memory Session's usage can cause every later usage query on that Host to fail, including exact queries for unaffected Sessions.
   - **Plan**: Normal retirement writes a frozen usage snapshot up to three times. A final failure logs the Host fault without blocking unrelated queries or claiming retained usage; ledger read faults still surface.
 
 ### Provider & Tool Observability
 
-- [ ] **`H12` [P2] Hosted `web_search` execution & URL citation visibility (`ModelEvent` / `AssistantPart`)**
-  - **Location**: `crates/host-runtime/src/model/`, `crates/host-provider/src/responses/`, `crates/host-core/src/session/execution.rs`, `crates/host-core/src/storage/`
-  - **Problem**: Responses API hosted `web_search_call` streaming events (`in_progress` / `searching` / `completed`, query/domains/sources) and `url_citation` output annotations are currently ignored by the provider adapter, so frontends cannot display live search progress or clickable sources/citations, nor persist search facts in session history.
-  - **Plan**: Add provider-neutral hosted search events (`ModelEvent::WebSearchUpdate` / `UrlCitation`) and `AssistantPart::WebSearch` / `AssistantPart::Citation` variants, map OpenAI Responses `response.web_search_call.*`, `output_item.done (web_search_call)`, and `output_text.annotation.added (url_citation)` into those canonical primitives, and surface them through Turn events and durable history (coordinated with `../minicore-tui/docs/requirements.md`).
+- [-] **`H12` [P2] Hosted `web_search` execution & URL citation visibility (`ModelEvent` / `AssistantPart`)**
+  - **Location**: `crates/host-runtime/src/model/`, `crates/host-provider/src/responses/`, `crates/host-core/src/session/{live_output,runner}/`, `crates/host-core/src/storage/`
+  - **Status**: `ModelEvent::WebSearchUpdate` and `AssistantPart::WebSearch` (streaming `in_progress` / `searching` / `completed`, query/domains/sources, Turn events, and durable history persistence) are implemented. Structured `UrlCitation` / `AssistantPart::Citation` display primitives remain open (provider currently preserves URL annotations on replay items only).
+  - **Plan**: Evaluate adding provider-neutral `ModelEvent::UrlCitation` / `AssistantPart::Citation` if frontends need dedicated citation display beyond replay preservation (coordinated with `../minicore-tui/docs/requirements.md`).
 
 ### Security & Transport
 
@@ -54,12 +62,12 @@
 ### Delegation & Observability
 
 - [-] **`H5` [P2] Preserve L2 descendant summaries after `memory` child release and enrich `host.log`**
-  - **Location**: `crates/host-core/src/tools/` delegation archive and structured diagnostics
+  - **Location**: `crates/host-core/src/team/` delegation archive and structured diagnostics
   - **Problem**: After `memory` L1/L2 children retire, Root archives retain only direct L1 entries (losing L2 tree visibility on reconnect), and `host.log` omits `delegation_name` and `delegated_by`.
   - **Plan**: Carry compact `descendants` metadata (`session_id`, `parent_session_id`, `name`, `outcome`, timestamps) in L1 handoffs/Root archives (remaining); `host.log` now logs `delegation_name` and `delegated_by` on delegation lifecycle and handoff events.
 
 - [ ] **`H11` [P2] Per-request message processing receipts (`first_request_index`, `responded`) & `wait(message)`**
-  - **Location**: `crates/host-core/src/types.rs`, `crates/host-core/src/session/{input,execution}.rs`, `crates/host-core/src/tools/tool.rs`
+  - **Location**: `crates/host-core/src/types.rs`, `crates/host-core/src/session/{input.rs,runner/}`, `crates/host-core/src/team/tool.rs`
   - **Problem**: `MessageBinding` currently stops at `Bound { turn_id }`, so in long multi-step Turns a caller cannot determine which `request_index` first incorporated a steered message, whether that model response has returned, or whether currently executing tools predate the message.
   - **Plan**: Track optional `first_request_index` and response completion state on `MessageRecord`, expose `request_index` on active tool snapshots, and add optional `wait` support for message incorporation/response completion without polling.
 
@@ -84,6 +92,9 @@
 
 ## Completed Milestones
 
+- [x] **Architecture & Wire Simplification (`0.22.0`)** — Flattened `TurnResultSnapshot` into tagged `TurnResultOrigin` (`retained` / `saved`) with unified ordered `records` and strict wire validation; dropped `HostExtensionsSnapshot.external_agents` in favor of package-level `quota` + `external_agent`; propagated `QueuedInputRecord.delegations` and unified `MessageAcceptedFacts`; replaced `InboxState.messages` mirror table with queue-authoritative state + `bound_ids` / `first_preview`; introduced `OwnerResources`, unified `ExtensionRegistry.packages`, shared `Arc<Value>` tool arguments, shared bounded framing (`host-runtime/src/framing.rs`), and single-pass usage rate aggregation.
+- [x] **Extension Package Architecture & Process Plugins (`0.20.0–0.21.0`)** — Extracted `crates/ext-acp` and `crates/ext-agy` out of `host-core`; added `ExtensionRegistry`, `ExtensionSupervisor` generation leases, `host.extensions` and `extension.call` RPCs (58 resource methods total), `host.json.extensions` toggle/grant/required enforcement, out-of-process stdio plugins (tools, commands, hooks, drivers, quota providers), and unified `minicore_host::default_host_builder()`.
+- [x] **Multi-file `apply_patch` tool & Responses `web_search` streaming** — Added built-in `apply_patch` (native + ACP MCP) and provider-neutral `ModelEvent::WebSearchUpdate` / `AssistantPart::WebSearch`.
 - [x] **Unified Main + Subagent Session Execution Lifecycle (`SessionStatus` + `last_outcome` & unified `team.inspect`)** — Introduced authoritative 8-state `SessionStatus` (`idle`, `running`, `waiting_input`, `paused`, `compacting`, `blocked`, `closing`, `closed`) paired with orthogonal `last_outcome: Option<TurnOutcome>` (`completed`, `failed`, `cancelled`, persisted in `SessionData` / `session.json`) on both `SessionStateData` and `SessionSummary`; unified `agent(inspect, target:{kind:"team"})` and `wait.children` onto a single `members` array (including `root` at depth 0 in `team.inspect`) with `running_count`/`idle_count`/`closed_count` and per-member `state`/`last_outcome`/`can_send`/`pending_inbox`, replacing misleading `completed`/`settled` lifecycle labels for open retained members with `idle` (`can_send: true`) while reserving `closed` and `released` as terminal states (`can_send: false`).
 - [x] **External Prompt Files & Top-Level `host.json` `prompts` Block** — Replaced `instructions`/`instructions_file` with unified `<config-dir>`-relative `prompts` (`host`, `subagent`, `compaction`, `compaction_continuation`), hot-reloaded via `/reload`.
 - [x] **Unified member status inspection & seamless post-settlement `send(member)` continuation** — `inspect(team)` and `inspect(member)` report factual `state` and `can_send` across all members; `send({ target: { kind: "member", member } })` can address retained `idle` members without discarding history. An original direct parent starts a tracked continuation with a final handoff; a teammate sends an ordinary message, not a new delegation. Completions keep monotonic `settled_seq`.
@@ -96,6 +107,6 @@
   - `send` adds `target: { kind: "parent" }` and blocks `agent_default` / cross-scope sends inside delegated scopes (`H7`).
   - `inspect` exposes compact default summaries + scope-wide `target: { kind: "team" }` (`H3`) and bounded terminal receipts (`lifecycle: "closed"`, `ephemeral_released: true`) for released `memory` children (`H2`).
   - `wait` uses minimal `(timeout_ms?, members?)` parameters and stays immediately wakeable on any `Steer` input or watched member settlement (`H10`).
-  - `scope.rs` enforces the `host.json.max_active_team_members` shared cap (default 12, `H4`) and member spawn permission (`H9`), without per-Lead quotas.
+  - `team/scope/` enforces the `host.json.max_active_team_members` shared cap (default 12, `H4`) and member spawn permission (`H9`), without per-Lead quotas.
 - [x] **`F2` [P1] Native `usage.query` aggregation engine & derived index** — Added read-only `usage.query` RPC, `HostClient::usage_query`, and single-ledger incremental `data_root/usage/index.json` (schema v6, with in-place label anonymization on deletion/retirement) with `by_model`, `by_key` (`provider · api_key_env` only, never secrets), `daily`, `hourly_tokens` and `top_sessions`.
 - [x] **Per-response telemetry** — Exposed `model` and wall-clock `timing` (`first_token_ms`, `duration_ms`) on `ModelResponseData`.

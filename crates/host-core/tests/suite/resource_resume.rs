@@ -82,6 +82,7 @@ fn config(endpoint: &str) -> HostConfig {
             model: "custom/provider/chat".parse().unwrap(),
             provider: "fixture".into(),
             provider_model: "provider-A".into(),
+            stream: None,
             context_window: 128_000,
             supported_reasoning: vec![ReasoningPreference::Auto],
             default_reasoning: None,

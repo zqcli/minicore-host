@@ -189,6 +189,12 @@ impl HostConfig {
                     model.model
                 )));
             }
+            if model.stream.is_some() && !provider.api.supports_stream_transport() {
+                return Err(invalid(format!(
+                    "model {}: stream requires a provider protocol that supports selectable stream transport",
+                    model.model
+                )));
+            }
             if model.web_search.is_some() && !provider.api.supports_web_search() {
                 return Err(invalid(format!(
                     "model {}: web_search is not supported by provider {}",
@@ -263,6 +269,17 @@ impl HostConfig {
             .unwrap_or_else(|| self.effective_default_network())
     }
 
+    /// Resolves the model override, provider setting or SSE default for selectable transports.
+    pub fn effective_model_stream(&self, model: &ModelSettings) -> Option<ResponsesStream> {
+        let provider = self.provider_for(model)?;
+        provider.api.supports_stream_transport().then_some(
+            model
+                .stream
+                .or(provider.stream)
+                .unwrap_or(ResponsesStream::Sse),
+        )
+    }
+
     /// Reports whether `model`'s provider protocol supports hosted web search.
     pub fn model_supports_web_search(&self, model: &ModelSettings) -> bool {
         self.provider_for(model)
@@ -274,6 +291,7 @@ impl HostConfig {
         ModelDescription {
             model: model.model.clone(),
             provider: model.provider.clone(),
+            stream: model.stream,
             context_window: model.context_window,
             supported_reasoning: model.supported_reasoning.clone(),
             default_reasoning: model.default_reasoning,
@@ -410,6 +428,8 @@ pub struct ModelSettings {
     pub model: ModelRef,
     pub provider: String,
     pub provider_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<ResponsesStream>,
     pub context_window: u64,
     pub supported_reasoning: Vec<ReasoningPreference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -433,6 +453,7 @@ impl fmt::Debug for ModelSettings {
         f.debug_struct("ModelSettings")
             .field("model", &self.model)
             .field("provider", &self.provider)
+            .field("stream", &self.stream)
             .field("context_window", &self.context_window)
             .field("supported_reasoning", &self.supported_reasoning)
             .field("default_reasoning", &self.default_reasoning)

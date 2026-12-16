@@ -1,7 +1,7 @@
 # Source and licensing provenance
 
 > - **Purpose**: Provider implementation sources, licensing and upstream contract references.
-> - **Baseline**: `0.17.0` · **Updated**: `2026-12-11`
+> - **Baseline**: `0.22.0` · **Updated**: `2026-12-16`
 > - **Update when**: Imported implementation sources or provider replay references change.
 
 This crate implements OpenAI-compatible Chat Completions and Responses adapters against
@@ -17,8 +17,8 @@ classification, and usage normalization were informed by these source files in
 - `src/models/openai/{request,sse,http_error,errors,terminal}.rs`
 
 The pinned upstream implements the **Responses API**, not Chat Completions.
-Chat request encoding, choice/tool delta handling, and strict finish plus DONE
-handling here are new. The CR/LF/multiline SSE framing and conservative error
+Chat request encoding, choice/tool delta handling, and `finish_reason` plus
+`[DONE]`/clean-EOF completion handling here are new. The CR/LF/multiline SSE framing and error
 classification patterns are selectively adapted, not a wholesale module copy.
 The upstream package declares `MIT OR Apache-2.0` in Cargo.toml; this crate uses
 the same dual license. That checkout has no separate LICENSE or NOTICE file.
@@ -30,7 +30,9 @@ It reuses the established request shapes, distinctions between provisional and
 completed reasoning items, native item/call identity, and disjoint usage mapping.
 The Host implementation uses its existing safe transport, framer, classifier and
 Runtime boundary. It does not import the Agent's event quotas, duplicate argument
-parsing, permissive unknown events or suffix-based completion reconciliation.
+parsing, or suffix-based completion reconciliation; unrecognized non-error
+streaming events and unknown output item types are tolerated open-world without
+marking delivery `Started`, completing a response, or authorizing tools.
 Native replay retains message, reasoning and web-search items plus tool
 identities; completed arguments remain exclusively Runtime-owned.
 
@@ -51,24 +53,28 @@ separate output item IDs and function `call_id`, the completed reasoning item as
 the replay source, and distinct completed/failed/incomplete terminal events.
 Tests use explicitly scripted loopback HTTP/SSE replies, not live service output.
 
-Runtime is pinned to the real source revision recorded in Cargo.toml. Local
-path patches used during integration are listed in the task log and are not
-substitute Runtime implementations.
+`minicore-host-runtime` is a sibling crate in this workspace, referenced by
+workspace path dependency and versioned with the workspace in `Cargo.toml`.
 
-Behavior intentionally stricter than the old Agent adapter:
+Current transport and error-handling invariants:
 
-- Unknown 429/5xx reasons are not treated as proven retryable rejections.
+- Pre-start HTTP status classification (`src/error/mod.rs`) treats `408`, `425`,
+  non-quota `429`, `500`, and `502`/`503`/`504`/`529` as retryable hints
+  (honoring `Retry-After` / `x-ratelimit-reset-*`); other unlisted `5xx`,
+  explicit quota/auth/invalid-request rejections, and already-started responses
+  do not authorize retries.
 - reqwest protocol retries and redirects are explicitly disabled.
 - HTTPS is required except literal loopback HTTP. URL credentials, query and
   fragment are rejected. API keys are accepted only through a nonserializable
   secret argument or the named environment variable.
-- Provider error free-text and reqwest error strings are not retained. Safe
-  diagnostics retain HTTP status and a structured ModelError classification.
+- Provider error messages are credential-redacted and length-bounded for
+  `DiagnosticSummary` (`src/error/extract.rs`), while structured metadata
+  (`http_status`, `provider_type`, `provider_code`, `request_id`, `retry_after`)
+  is carried separately; transport logs and `Debug` omit raw bodies and secrets.
 - Streamed text/reasoning, accumulated tool arguments and HTTP error bodies
   have no adapter byte quota. Provider deltas are forwarded without artificial
   event-size splitting. Runtime still validates ToolCallId/ToolName grammar and
   JSON parser nesting safety; malformed streams never fabricate completion.
 - HTTP error classification consumes the complete body under the original
-  cancellation/deadline. Only recognized structured error codes, status and
-  response retry headers may authorize Runtime retries; provider free-text is
-  still excluded from diagnostics.
+  cancellation/deadline. Retryability is decided from HTTP status, structured
+  error codes, delivery state, and retry headers rather than raw response prose.

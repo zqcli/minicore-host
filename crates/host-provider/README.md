@@ -1,7 +1,7 @@
 # minicore-host-provider
 
 > - **Purpose**: OpenAI-compatible provider transport, streaming and history projection contracts.
-> - **Baseline**: `0.17.0` · **Updated**: `2026-12-11`
+> - **Baseline**: `0.22.1` · **Updated**: `2026-12-16`
 > - **Update when**: Provider wire behavior, replay formats or model request boundaries change.
 
 A `minicore_host_runtime::model::Model` adapter for OpenAI-compatible
@@ -109,10 +109,13 @@ fails, the partial retains that verified call and the remaining raw arguments.
 The whole model call still fails, and none of its tools may execute. Only the
 ModelDriver result distinguishes a complete response from a partial.
 
-Runtime alone retries a model call. The adapter sends exactly one request per
-`start`; only verified connection-before-send failure or recognized pre-start
-temporary rejection has a retry hint. Role-only output already counts as
-Started. Cancellation/deadline while sending have Unknown delivery; cancellation,
+Runtime alone retries a model call. Chat Completions and Responses share a
+single attempt-startup path ([`src/startup.rs`](src/startup.rs)) that enforces
+deadline, cancellation, first-event framing/rejection, and diagnostic lifecycle.
+The adapter sends exactly one request per `start`; only verified
+connection-before-send failure or recognized pre-start temporary rejection has a
+retry hint. Role-only output already counts as Started. Cancellation/deadline
+while sending have Unknown delivery; cancellation,
 timeout or errors after provider events have Started delivery and never retry.
 Recognized pre-event SSE rejections preserve the response HTTP status and the
 same parsed `Retry-After` / `Retry-After-ms` lower bound as HTTP error responses.
@@ -126,14 +129,18 @@ Provider errors retain their original `message` text after redacting credentials
 bound to the attempt and bounding oversized bodies safely. `DiagnosticSummary`
 carries the clean HTTP status and redacted upstream message (or local fallback
 when no message is present) without duplicating structured metadata lines;
-`ModelError.upstream` carries `http_status`, `provider_type`, `provider_code`,
-`request_id`, and `retry_after` into `FaultDetails::Upstream`. HTTP status codes
-classify coarsely by caller action (`401`/`403` -> `AuthRejected`; `408` ->
-retryable `Timeout`; `429` -> permanent `QuotaExceeded` on explicit quota codes,
-otherwise retryable `RateLimited` honoring `Retry-After` / `x-ratelimit-reset-*`;
+`ModelError.upstream` records `http_status`, `provider_type`, `provider_code`,
+`request_id`, and `retry_after`: `FaultDetails::Upstream` exposes the first four
+fields, while `retry_after_ms` sits at the top level of `Fault` on applicable
+branches. HTTP status codes classify coarsely by caller action (`401`/`403` ->
+`AuthRejected`; `408` -> retryable `Timeout`; `425` -> retryable `Unavailable`;
+`429` -> permanent `QuotaExceeded` on explicit quota codes, otherwise retryable
+`RateLimited` honoring `Retry-After` / `x-ratelimit-reset-*`;
 `400`/`404`/`413`/`422` -> `ContextOverflow` on context-limit codes, otherwise
 `InvalidRequest`; `502`/`503`/`504`/`529` -> retryable `ProviderUnavailable`;
-`500` and other `5xx` -> retryable `Unavailable`). LF/TAB and Unicode are
+`500` -> retryable `Unavailable`; other unlisted `5xx` -> non-retryable
+`Unavailable`, and permanent rejections or already-started responses never
+retry). LF/TAB and Unicode are
 retained; other control characters are escaped visibly for Runtime's text
 contract. Transport logs and Debug omit message and provider text. Responses
 incomplete reasons remain visible in the failure and credential-safe partial
@@ -142,9 +149,10 @@ metadata; failed requests never authorize unfinished tools.
 ## Responses
 
 `OpenAiResponsesModel` uses HTTP SSE by default. To use Responses over
-WebSockets, set `OpenAiResponsesConfig::use_websocket` in Rust or the
-[provider's `stream`](../../docs/guide.md#providers--models) to `wss`
-in `host.json`. Plain HTTP/WS is limited to numeric loopback. This is the
+WebSockets, set `OpenAiResponsesConfig::use_websocket` in Rust. In
+[`host.json`](../../docs/guide.md#providers--models), `models[].stream`
+(`sse` or `wss`) overrides `providers.<key>.stream` for that model.
+Plain HTTP/WS is limited to numeric loopback. This is the
 outbound model stream, not the inbound Host/TUI/Web transport.
 
 The configured transport is strict. WS failures never send an SSE request;
@@ -188,10 +196,12 @@ without silently enabling strict schema conversion. Configured reasoning effort
 is forwarded; reasoning-capable descriptors also request an automatic summary.
 
 Hosted web search is off unless configured on the model or overridden for a Session. The adapter adds
-`web_search` and requests its source list from the same Responses provider
-over either transport. The provider performs the search; no local ToolCall
-is emitted. Actual search results and URL citations are retained in provider
-replay metadata, not synthesized into assistant text.
+`web_search` and requests `web_search_call.action.sources` from the same
+Responses provider over either transport. The provider performs the search; no
+local ToolCall is emitted. Search lifecycle stages, actions and source lists are
+projected to Runtime `WebSearchUpdate` events and `AssistantPart::WebSearch`,
+while raw URL annotations remain in provider replay metadata rather than being
+synthesized into assistant text.
 
 Supported output consists of assistant text/refusal messages, reasoning text and
 summary parts, function calls, and provider-managed web searches. Unknown
@@ -259,17 +269,11 @@ Its shared `ModelDriver` returns authoritative complete/partial responses and
 actual per-request retry-wait elapsed time. A complete Unknown response retains
 its original finish reason; the Session accepts that response before ending the
 Turn with the corresponding failure. Provider tests call the real driver and
-explicit tool batches, without a standalone AgentLoop lifecycle. Imported source
-and integrated validation are recorded in Task 106.
-
-Task 010's historical focused provider checkpoint passed 5 unit tests, 31 HTTP/SSE
-integration tests and 1 compiling doctest with its stated Runtime source. Its streamed
-rejection regressions first failed against Host `6d29cdc`, despite the earlier
-workspace gate passing. They exercise real loopback TCP requests and Runtime,
-including measured retry lower bounds and controlled retry-wait cancellation
-and deadlines. These focused checks are not a whole-foundation review pass or
-live external provider validation. Run checks from the workspace root; the
-obsolete isolated provider lock has been removed.
+explicit tool batches, without a standalone AgentLoop lifecycle, sharing the
+loopback fixture server in [`../../tests/support/provider.rs`](../../tests/support/provider.rs).
+Run `cargo test -p minicore-host-provider --all-targets --locked` from the
+workspace root (see [docs/development.md](../../docs/development.md) for full
+workspace verification).
 
 ## Explicit remaining scope
 
@@ -282,7 +286,6 @@ obsolete isolated provider lock has been removed.
 - Live authorized endpoint validation and unchanged TUI integration. Loopback
   fixtures validate real transport and Runtime, not live model quality/access.
 
-See `PROVENANCE.md`, `../../tasks/004-provider/TASK.md` and
-`../../tasks/010-provider-retry/TASK.md` for source, regression and test provenance.
-The Host 0.11.0 Responses work is recorded in
-`../../tasks/109-host-capabilities/responses.md`.
+See [`PROVENANCE.md`](PROVENANCE.md), [`tests/`](tests/), and
+[docs/development.md](../../docs/development.md) for source provenance and
+current verification commands.

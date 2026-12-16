@@ -1,7 +1,7 @@
 # Engineering Rules
 
 > - **Purpose**: Single authoritative source of engineering, architecture, protocol, error-handling, verification, and Git rules for `minicore-host`.
-> - **Baseline**: `0.17.3` · **Updated**: `2026-12-13`
+> - **Baseline**: `0.22.0` · **Updated**: `2026-12-16`
 > - **Update when**: Any engineering principle, protocol boundary rule, error-design rule, verification gate, or cross-repo collaboration discipline changes. Keep normative backend semantics in [SPEC.md](../SPEC.md) and build/CI/release procedures in [docs/development.md](development.md).
 
 Read this document before non-trivial implementation work. [AGENTS.md](../AGENTS.md) stays a concise navigation map with top-level red lines; this document consolidates the rules that previously lived across multiple files.
@@ -64,7 +64,7 @@ audit, including checks whose real consumers justify keeping them.
 3. **Direct ownership, lock discipline, and crate boundaries.**
    Keep direct ownership (`Host -> Agent -> SessionController`); never hold owner state locks across I/O or child calls. Accepted work must outlive a caller's wait. Keep `host-runtime` free of Host owner dependencies. Never emit fake success or perform implicit retries outside the Runtime retry boundary. Keep `.rs` modules cohesive and decomposed by responsibility (`<= 600` pure-production LOC per `.rs` file).
 4. **Zero credential leakage.**
-   Never place real credentials or secrets in source code, logs, RPC responses, diagnostics, fixtures, tests, or examples (use `"$ENV_VAR"` in examples).
+   Never place real credentials or secrets in source code, logs, RPC responses, diagnostics, fixtures, tests, or examples (use `"$ENV_VAR"` in examples). Strip known credential environment variables from child processes (built-in `bash`, process extensions, external agents) and block their reintroduction via explicit `env` overrides.
 5. **Prompt layering by purpose: static configuration prefix vs append-only runtime tail.**
    - Keep Host instructions, independently optional Role and Agent instructions, the working directory, and applicable Session identity and catalogs in the native prefix. Never auto-read root `AGENTS.md`; Agents read rules for the actual project and task. AGY passes the directory separately via ACP.
    - After an applied `host.reload` or restart, new Sessions use current prompts. Preserve bound prefixes across reload; refresh Host instructions, inherited instructions and catalogs only after successful manual or automatic compaction. Preserve explicit Session overrides for Role and `instructions` independently across restart and compaction.

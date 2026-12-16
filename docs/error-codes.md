@@ -1,7 +1,7 @@
 # Error Codes & Diagnostic Taxonomy
 
 > - **Purpose**: Authoritative registry of all MiniCore `FaultKind` error codes (`1xxx–4xxx`), `FaultDetails` schemas, client `CallError` mappings, internal-to-public error boundaries, and `diagnostic_id` log correlation.
-> - **Baseline**: `0.17.0` · **Updated**: `2026-12-10`
+> - **Baseline**: `0.22.0` · **Updated**: `2026-12-16`
 > - **Update when**: Adding or modifying any `FaultKind`, `FaultClass`, `FaultDetails` schema, `allows_retry_after_ms` flag, or `CallError` mapping in [`crates/host-protocol/src/fault.rs`](../crates/host-protocol/src/fault.rs). Keep normative error-handling semantics in [SPEC.md](../SPEC.md#11-异常与错误处理).
 
 ## Table of Contents
@@ -22,7 +22,7 @@
 
 MiniCore separates **external raw failures**, **internal execution errors**, **public protocol faults**, and **client presentation**:
 
-1. **External raw sources** (`crates/host-provider`, `crates/host-core` `local_tools`, OS/Git):
+1. **External raw sources** (`crates/host-provider`, `crates/host-core` `local_tools` & `extensions`, `crates/ext-acp`, `crates/ext-agy`, OS/Git):
    - Provider HTTP/SSE/WebSocket errors are credential-redacted and parsed to pass through actual upstream messages and structured metadata (`http_status`, `provider_type`, `provider_code`, `request_id`, `retry_after`).
    - Ordinary tool business failures (missing file, non-zero exit code, signal-killed/timed-out command, fixable arguments) return structured `ToolResultOutcome::Failed` to the model rather than failing the Turn.
 2. **Internal execution primitives** (`crates/host-runtime`):
@@ -156,8 +156,8 @@ Total registered leaves: **75**.
 | `4205` | `TURN_MODEL_RESPONSE_REJECTED` | `Upstream` | No | Model response was explicitly refused or blocked by upstream content/safety policy |
 | `4206` | `TURN_MODEL_OUTPUT_LIMIT` | `Upstream` | No | Model terminated because output reached the configured/upstream output token limit |
 | `4210` | `TURN_MODEL_STREAM_INTERRUPTED` | `Upstream` | No | Established SSE or WebSocket stream dropped or ended before a terminal completion event (`IncompleteResponse` / `StreamInterrupted`); partial output is preserved |
-| `4211` | `TURN_MODEL_REQUEST_FAILED` | `Upstream` | No | Local/transport-side model request failure without an upstream rejection: missing local credentials, local request encoding/compatibility failure (e.g. cross-protocol replay mismatch, unsupported reasoning, invalid WS URL), DNS/TCP/TLS/proxy connect failure, local `request_timeout_ms` / `model_timeout` expiry (including mid-stream after HTTP `200`/`101`), or unknown delivery outcome |
-| `4299` | `TURN_MODEL_UPSTREAM_UNCLASSIFIED` | `Upstream` | No | Confirmed upstream rejection (`http_status >= 400` or upstream `provider_type`/`provider_code`) or malformed/unexpected upstream response not matched to `4201–4206`; actual upstream message is passed through in `Fault.message` |
+| `4211` | `TURN_MODEL_REQUEST_FAILED` | `Upstream` | No | Local/transport-side model request failure or generic temporary availability failure: missing local credentials, local request encoding/compatibility failure (e.g. cross-protocol replay mismatch, unsupported reasoning, invalid WS URL), DNS/TCP/TLS/proxy connect failure, local `request_timeout_ms` / `model_timeout` expiry (including mid-stream after HTTP `200`/`101`), `Unavailable` (HTTP `425`/`500`/unlisted `5xx`), or unknown delivery outcome |
+| `4299` | `TURN_MODEL_UPSTREAM_UNCLASSIFIED` | `Upstream` | No | Confirmed upstream rejection (`http_status >= 400` or upstream `provider_type`/`provider_code`, including `InvalidRequest` and `ContextOverflow`) or malformed/unexpected upstream response not matched to `4201–4206` / `4211`; actual upstream message is passed through in `Fault.message` |
 | `4999` | `TURN_INTERNAL_UNEXPECTED` | None | No | Unexpected internal Turn failure: Runtime/provider/tool panic, tool infrastructure/cleanup failure (`ToolError::Internal`/`Panicked`), or internal invariant violation |
 
 ---

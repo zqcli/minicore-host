@@ -47,6 +47,7 @@ pub async fn candidate(http: &HttpFixture, tools: Vec<ToolBinding>) -> PreparedH
             model: "workspace/chat".parse().unwrap(),
             provider: "fixture".into(),
             provider_model: "local-fixture".into(),
+            stream: None,
             context_window: 32_000,
             supported_reasoning: vec![ReasoningPreference::Auto],
             default_reasoning: None,

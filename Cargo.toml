@@ -11,7 +11,7 @@ members = [
 resolver = "3"
 
 [workspace.package]
-version = "0.22.0"
+version = "0.22.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.90"
@@ -23,12 +23,12 @@ futures-util = "=0.3.34"
 getrandom = "=0.4.3"
 httpdate = "=1.0.3"
 ignore = "=0.4.33"
-minicore-ext-acp = { path = "crates/ext-acp", version = "0.22.0" }
-minicore-ext-agy = { path = "crates/ext-agy", version = "0.22.0" }
-minicore-host-core = { path = "crates/host-core", version = "0.22.0" }
-minicore-host-protocol = { path = "crates/host-protocol", version = "0.22.0" }
-minicore-host-provider = { path = "crates/host-provider", version = "0.22.0" }
-minicore-host-runtime = { path = "crates/host-runtime", version = "0.22.0" }
+minicore-ext-acp = { path = "crates/ext-acp", version = "0.22.1" }
+minicore-ext-agy = { path = "crates/ext-agy", version = "0.22.1" }
+minicore-host-core = { path = "crates/host-core", version = "0.22.1" }
+minicore-host-protocol = { path = "crates/host-protocol", version = "0.22.1" }
+minicore-host-provider = { path = "crates/host-provider", version = "0.22.1" }
+minicore-host-runtime = { path = "crates/host-runtime", version = "0.22.1" }
 nix = { version = "=0.30.1", default-features = false }
 percent-encoding = "=2.3.2"
 rcgen = { version = "=0.14.10", default-features = false }

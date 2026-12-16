@@ -348,6 +348,7 @@ async fn canonical_wss_rotation_keeps_an_accepted_http_turn_and_next_turn_binds_
         model: "fixture/chat".parse().unwrap(),
         provider: "fixture-0".into(),
         provider_model: "provider-A".into(),
+        stream: None,
         context_window: 64_000,
         supported_reasoning: vec![ReasoningPreference::Auto],
         default_reasoning: None,
