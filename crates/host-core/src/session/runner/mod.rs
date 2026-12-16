@@ -46,6 +46,7 @@ pub(in crate::session) struct ActiveTurn {
     pub(in crate::session) cancellation: CancellationToken,
     pub(in crate::session) bound_inputs: Vec<MessageId>,
     pub(in crate::session) start_history: usize,
+    pub(in crate::session) start_record: usize,
     pub(in crate::session) save_cursor: usize,
     pub(in crate::session) pending_partial: Option<minicore_host_runtime::model::ModelPartial>,
     pub(in crate::session) deadline_expired: bool,
@@ -90,6 +91,7 @@ impl ActiveTurn {
 
 pub(in crate::session) struct RetainedTurnResult {
     pub(in crate::session) result: TurnResult,
+    pub(in crate::session) records: std::ops::Range<usize>,
 }
 impl std::ops::Deref for RetainedTurnResult {
     type Target = TurnResult;
@@ -373,6 +375,7 @@ impl SessionController {
                     cancellation,
                     bound_inputs: batch.iter().map(|i| i.message.message_id.clone()).collect(),
                     start_history,
+                    start_record: s.transcript.position as usize,
                     save_cursor: start_history,
                     pending_partial: None,
                     deadline_expired: false,

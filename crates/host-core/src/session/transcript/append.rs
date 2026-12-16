@@ -359,7 +359,7 @@ impl SessionController {
             self.prepare_usage_records(&batch.labels, batch.inherited, &batch.records);
         let result = checked_save(async { self.backend.append(batch.records).await }).await;
         if result.is_ok() {
-            self.push_filtered_usage_records(batch.labels, &usage_records);
+            self.push_filtered_usage_records(batch.labels, usage_records);
         }
         let failed = {
             let mut state = self.lock();

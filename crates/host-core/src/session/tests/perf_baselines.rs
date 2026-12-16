@@ -14,7 +14,7 @@ use minicore_host_runtime::{
 };
 use std::time::{Duration, Instant};
 
-fn seed_session_with_messages(count: usize) -> (Fixture, MessageId) {
+fn seed_session_with_messages(count: usize) -> Fixture {
     let fixture = setup(
         Arc::new(Resources {
             model: model(vec![]),
@@ -22,43 +22,20 @@ fn seed_session_with_messages(count: usize) -> (Fixture, MessageId) {
         }),
         |inner| inner,
     );
-    let duplicate_id = MessageId::new().unwrap();
     {
         let mut state = fixture.session.state.lock().unwrap();
         state.transcript.loaded = true;
         state.transcript.records = Some(Vec::new());
-        state.inbox.messages.reserve(count + 4);
-        let now = Timestamp::now();
-        for i in 0..count {
-            let id = if i % 100 == 0 {
-                duplicate_id.clone()
-            } else {
-                MessageId::new().unwrap()
-            };
-            state.inbox.messages.push(MessageRecord {
-                delegations: Vec::new(),
-                received_at: now,
-                history_position: Some(i as u64),
-                input: MessageInput {
-                    message_id: id,
-                    mode: MessageMode::FollowUp,
-                    text: "historical input".into(),
-                    in_reply_to: None,
-                },
-                source: MessageSource::User,
-                queue: InputQueue::NextTurn,
-                order: i as u64,
-                binding: MessageBinding::Bound {
-                    turn_id: TurnId::new().unwrap(),
-                },
-            });
-        }
+        state
+            .inbox
+            .bound_ids
+            .extend((0..count).map(|_| MessageId::new().unwrap()));
         // Keep queue order monotonic past the seeded records.
         for _ in 0..count {
             let _ = state.inbox.user.alloc_order(InputQueue::NextTurn).unwrap();
         }
     }
-    (fixture, duplicate_id)
+    fixture
 }
 
 fn attach_active_turn(session: &Arc<SessionController>, turn_id: &TurnId) {
@@ -118,6 +95,7 @@ fn attach_active_turn(session: &Arc<SessionController>, turn_id: &TurnId) {
         cancellation: CancellationToken::new(),
         bound_inputs: Vec::new(),
         start_history,
+        start_record: state.transcript.position as usize,
         save_cursor: start_history,
         pending_partial: None,
         deadline_expired: false,
@@ -128,43 +106,93 @@ fn attach_active_turn(session: &Arc<SessionController>, turn_id: &TurnId) {
 }
 
 #[tokio::test]
-async fn duplicate_message_id_binding_updates_only_its_own_record_slot() {
-    let (fixture, duplicate_id) = seed_session_with_messages(8);
-    let turn_id = TurnId::new().unwrap();
-    attach_active_turn(&fixture.session, &turn_id);
-    let mut state = fixture.session.state.lock().unwrap();
-    let original_turn = match &state.inbox.messages[0].binding {
-        MessageBinding::Bound { turn_id } => turn_id.clone(),
-        other => panic!("expected seeded bound record, got {other:?}"),
+async fn duplicate_message_ids_bind_independently_and_remain_removable_while_queued() {
+    let fixture = setup(
+        Arc::new(Resources {
+            model: model(vec![final_events("a"), final_events("b")]),
+            tools: ToolSet::default(),
+        }),
+        |inner| inner,
+    );
+    let session = &fixture.session;
+    let caller = fixture.connection.caller();
+    let id = MessageId::new().unwrap();
+    let enqueue = |text: &str| {
+        session
+            .send(
+                &caller,
+                MessageInput {
+                    message_id: id.clone(),
+                    mode: MessageMode::FollowUp,
+                    text: text.into(),
+                    in_reply_to: None,
+                },
+            )
+            .unwrap()
     };
-    let message = MessageInput {
-        message_id: duplicate_id.clone(),
-        mode: MessageMode::Steer,
-        text: "duplicate id new message".into(),
-        in_reply_to: None,
+    let remove = || {
+        session.remove_control(
+            &caller,
+            InputRemoveRequest {
+                target: session.session_ref(),
+                operation_id: OperationId::new().unwrap(),
+                message_id: id.clone(),
+                expected_controller_revision: None,
+            },
+        )
     };
-    let runtime = UserInput::text(&message.text).unwrap();
-    let _ = fixture
-        .session
-        .accept_message_locked(&mut state, message, runtime, MessageSource::User)
+    session.pause(&caller).unwrap();
+    // A reopened Session must wait for the journal before choosing its preview.
+    session.lock().transcript.preview_needs_history = true;
+    enqueue(&"界".repeat(1024));
+    remove().unwrap();
+    assert_eq!(
+        remove().unwrap_err().kind(),
+        Some(FaultKind::SessionInputNotFound)
+    );
+    enqueue("first");
+    enqueue("second");
+    session.resume(&caller).unwrap();
+    until(&fixture, |s| s.runner.completed.len() == 2).await;
+    let turns = session.lock().runner.completion_order.clone();
+    assert_ne!(turns[0], turns[1]);
+    for (turn, expected, position) in [(&turns[0], "first", 0), (&turns[1], "second", 3)] {
+        let result = session
+            .retained_result_snapshot(&caller, turn)
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.data.history.len(), 2);
+        let input = &result.data.history[0];
+        assert_eq!(input.position, position);
+        assert!(
+            matches!(&input.item, HistoryItemData::User {message_id: Some(bound), text, ..} if bound == &id && text == expected)
+        );
+    }
+    session.pause(&caller).unwrap();
+    enqueue("remove despite earlier binding");
+    remove().unwrap();
+    session
+        .control(
+            &caller,
+            SessionControlRequest {
+                target: session.session_ref(),
+                operation_id: OperationId::new().unwrap(),
+            },
+            SessionControlAction::Unload,
+        )
         .unwrap();
-    let new_slot = state.inbox.messages.len() - 1;
-    let batch = take_batch(&mut state, false, &turn_id);
-    assert_eq!(batch.len(), 1);
-    let records = fixture.session.accept_bound_inputs(&mut state, batch);
-    assert_eq!(records.len(), 1);
-    // Earlier duplicate-ID record must remain untouched.
-    assert!(matches!(
-        &state.inbox.messages[0].binding,
-        MessageBinding::Bound { turn_id } if *turn_id == original_turn
-    ));
-    assert_eq!(state.inbox.messages[0].history_position, Some(0));
-    // New slot must hold the new Turn binding and history position.
-    assert!(matches!(
-        &state.inbox.messages[new_slot].binding,
-        MessageBinding::Bound { turn_id: bound } if *bound == turn_id
-    ));
-    assert_eq!(state.inbox.messages[new_slot].history_position, Some(0));
+    assert_eq!(
+        remove().unwrap_err().kind(),
+        Some(FaultKind::SessionInputAlreadyBound)
+    );
+    let state = session.lock();
+    assert!(!state.inbox.has_any_input());
+    assert!(state.transcript.records.is_none());
+    assert!(state.transcript.runtime_items.is_empty());
+    assert_eq!(
+        state.info.first_user_preview.as_deref(),
+        Some(format!("{}…", "界".repeat(159)).as_str())
+    );
 }
 
 #[tokio::test]
@@ -172,7 +200,7 @@ async fn duplicate_message_id_binding_updates_only_its_own_record_slot() {
 async fn perf_input_binding_1k_10k_50k() {
     const ITERS: usize = 200;
     for &existing in &[1_000usize, 10_000, 50_000] {
-        let (fixture, _) = seed_session_with_messages(existing);
+        let fixture = seed_session_with_messages(existing);
         let turn_id = TurnId::new().unwrap();
         attach_active_turn(&fixture.session, &turn_id);
         let mut total_bind = Duration::ZERO;

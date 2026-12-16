@@ -10,16 +10,17 @@ use std::path::Path;
 
 use minicore_host_protocol::usage::{UsageMessageTotals, UsageQueryRequest, UsageQueryResult};
 use minicore_host_protocol::{AgentId, SessionId, SessionRef, TurnOutcome};
-use minicore_host_runtime::HistoryItem;
-use minicore_host_runtime::model::{ModelCredentialSource, ModelTiming, ModelUsageSource, Usage};
+use minicore_host_runtime::model::{ModelTiming, ModelUsageSource, Usage};
 use minicore_host_runtime::tools::ToolResultOutcome;
 use serde::{Deserialize, Serialize};
 
-use crate::storage::{HistoryEntry, HistoryRecord};
+use super::{UsageEntry, UsageRecordFact};
+#[cfg(test)]
+use crate::storage::HistoryRecord;
 
 use super::bucket::{
     ModelRollupKey, ModelRollupStats, ToolRollupKey, ToolRollupStats, UsageKind,
-    has_reported_usage, is_unmetered_tool_wave, is_zero_placeholder,
+    has_reported_usage, is_zero_placeholder,
 };
 use super::calendar::bucket_hour_ms;
 use super::query;
@@ -160,76 +161,63 @@ impl SessionUsageEntry {
         entry.record(ts_ms, kind, usage, timing, single);
     }
 
+    #[cfg(test)]
     pub(crate) fn ingest(&mut self, records: &[HistoryRecord]) {
+        self.ingest_facts(records.iter().filter_map(UsageRecordFact::extract));
+    }
+
+    fn ingest_facts(&mut self, records: impl IntoIterator<Item = UsageRecordFact>) {
         for r in records {
             if r.position < self.ingested_records {
                 continue;
             }
-            self.ingested_records = self.ingested_records.max(r.position.saturating_add(1));
-            let ts = r.recorded_at.unix_milliseconds();
+            self.ingested_records = r.position.saturating_add(1);
+            let ts = r.ts;
             self.last_activity_ms = self.last_activity_ms.max(ts);
-            self.delegated_tasks += r.delegations.len() as u64;
-            let src = r.usage_source.as_ref();
-            match &r.entry {
-                HistoryEntry::Input { .. } => self.messages.user += 1,
-                HistoryEntry::Runtime {
-                    item: HistoryItem::Assistant(a),
-                    ..
-                } => {
+            self.delegated_tasks += r.delegations;
+            let src = r.source.as_ref();
+            match r.entry {
+                UsageEntry::Input => self.messages.user += 1,
+                UsageEntry::UnmeteredAssistant => self.messages.assistant += 1,
+                UsageEntry::Assistant(model, usage, timing) => {
                     self.messages.assistant += 1;
-                    if matches!(
-                        src.map(|s| &s.credential),
-                        Some(ModelCredentialSource::Profile(_))
-                    ) && is_unmetered_tool_wave(a)
-                    {
-                        continue;
-                    }
-                    let m = a.model.as_str().into();
-                    self.record_model_call(ts, m, src, UsageKind::Response, a.usage, a.timing);
+                    self.record_model_call(ts, model, src, UsageKind::Response, usage, timing);
                 }
-                HistoryEntry::Partial { partial: p, .. } => {
-                    if let Some(u) = p.usage {
-                        self.record_model_call(ts, rec_model(r), src, UsageKind::Partial, u, None);
-                    }
+                UsageEntry::Partial(model, u) => {
+                    self.record_model_call(ts, model, src, UsageKind::Partial, u, None)
                 }
-                HistoryEntry::Runtime {
-                    item: HistoryItem::ToolResult(t),
-                    ..
-                } => {
+                UsageEntry::Tool(tool_name, outcome) => {
                     let k = ToolRollupKey {
                         bucket_hour_ms: bucket_hour_ms(ts),
-                        tool_name: t.tool_name.as_str().into(),
+                        tool_name,
                     };
                     let st = self.tool_rollups.entry(k).or_default();
                     st.calls = st.calls.saturating_add(1);
-                    if t.outcome == ToolResultOutcome::Success {
+                    if outcome == ToolResultOutcome::Success {
                         st.succeeded += 1;
                     }
-                    if t.outcome == ToolResultOutcome::Failed {
+                    if outcome == ToolResultOutcome::Failed {
                         st.failed += 1;
                         self.messages.err += 1;
                     } else {
                         self.messages.tool += 1;
                     }
                 }
-                HistoryEntry::TurnFinished { outcome, .. } => {
+                UsageEntry::Finished(outcome) => {
                     self.turns_total += 1;
-                    if *outcome == TurnOutcome::Completed {
+                    if outcome == TurnOutcome::Completed {
                         self.turns_completed += 1;
-                    } else if *outcome == TurnOutcome::Failed {
+                    } else if outcome == TurnOutcome::Failed {
                         self.turns_failed += 1;
                         self.messages.err += 1;
                     }
                 }
-                HistoryEntry::Compaction { .. }
-                | HistoryEntry::ExternalCompaction { .. }
-                | HistoryEntry::UtilityUsage => {
-                    let m = rec_model(r);
-                    for u in r.utility_usage.iter().filter_map(|s| s.usage) {
+                UsageEntry::Utility(m, samples) => {
+                    for u in samples {
                         self.record_model_call(ts, m.clone(), src, UsageKind::Compaction, u, None);
                     }
                 }
-                _ => {}
+                UsageEntry::Other => {}
             }
         }
     }
@@ -262,7 +250,7 @@ pub(crate) struct UsageTracker {
     pub(crate) dirty_generation: u64,
     pub(crate) sessions: BTreeMap<String, SessionUsageEntry>,
     pending_labels: BTreeMap<String, SessionUsageLabels>,
-    pending_records: Vec<(SessionUsageLabels, Vec<HistoryRecord>)>,
+    pending_records: Vec<(SessionUsageLabels, Vec<UsageRecordFact>)>,
 }
 
 pub(crate) type UsageLedger = UsageTracker;
@@ -378,7 +366,7 @@ impl UsageTracker {
             self.sync_labels(&labels);
         }
         for (labels, records) in pending_records {
-            self.record_records(&labels, &records);
+            self.record_facts(&labels, records);
         }
     }
 
@@ -400,13 +388,12 @@ impl UsageTracker {
     pub(crate) fn record_records_live(
         &mut self,
         labels: &SessionUsageLabels,
-        records: &[HistoryRecord],
+        records: Vec<UsageRecordFact>,
     ) {
         if self.load_state == LedgerLoadState::Ready {
-            self.record_records(labels, records);
+            self.record_facts(labels, records);
         } else {
-            self.pending_records
-                .push((labels.clone(), records.to_vec()));
+            self.pending_records.push((labels.clone(), records));
         }
     }
 
@@ -434,10 +421,19 @@ impl UsageTracker {
         self.sessions.get(&key).map(|e| e.ingested_records)
     }
 
+    #[cfg(test)]
     pub(crate) fn record_records(
         &mut self,
         labels: &SessionUsageLabels,
         records: &[HistoryRecord],
+    ) {
+        self.record_facts(labels, records.iter().filter_map(UsageRecordFact::extract));
+    }
+
+    pub(crate) fn record_facts(
+        &mut self,
+        labels: &SessionUsageLabels,
+        records: impl IntoIterator<Item = UsageRecordFact>,
     ) {
         let key = Self::session_key(&labels.agent_id, &labels.session_id);
         let mut created = false;
@@ -447,7 +443,7 @@ impl UsageTracker {
         });
         let labels_changed = entry.apply_labels(labels);
         let before = entry.ingested_records;
-        entry.ingest(records);
+        entry.ingest_facts(records);
         if created || labels_changed || entry.ingested_records != before {
             self.mark_dirty();
         }
@@ -577,13 +573,6 @@ impl UsageTracker {
         let refs: Vec<&SessionUsageEntry> = self.sessions.values().chain(extra.iter()).collect();
         query::aggregate_usage(&refs, request, now_ms)
     }
-}
-
-fn rec_model(r: &HistoryRecord) -> String {
-    r.usage_model
-        .as_ref()
-        .map_or("unknown", |m| m.as_str())
-        .into()
 }
 
 fn push_rollups<K, S>(d: &mut Vec<(String, K, S)>, sk: &str, m: BTreeMap<K, S>) {

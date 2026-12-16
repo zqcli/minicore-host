@@ -23,9 +23,8 @@ impl SessionController {
                             turn_model_parts(records, turn).rev().find(|(i, _)| *i == index).map(|(_, parts)| parts)
                         }).ok_or_else(|| Fault::new(FaultKind::SessionOutputNotFound, "output source is not retained"))?;
                         let text = model_channel_parts(parts, &request.channel)
-                            .ok_or_else(|| Fault::new(FaultKind::SessionOutputNotFound, "output channel is not retained"))?
-                            .collect::<String>();
-                        return read_range(&text, request);
+                            .ok_or_else(|| Fault::new(FaultKind::SessionOutputNotFound, "output channel is not retained"))?;
+                        return read_range(text, request);
                     }
                 },
                 (None, Some(id)) => output.tools.get(id).map(|r| &r.output).or_else(|| output.finished_tool_outputs.get(id)),
@@ -35,7 +34,7 @@ impl SessionController {
             if body.non_utf8 && request.end > body.text().len() as u64 {
                 return Err(Fault::new(FaultKind::SessionOutputRangeInvalid, "tool channel contains non-UTF-8 bytes; only its observed UTF-8 prefix is text-readable"));
             }
-            read_range(body.text(), request)
+            read_range([body.text()], request)
         })
     }
 
@@ -84,7 +83,10 @@ impl SessionController {
     }
 }
 
-fn read_range(text: &str, request: &TextReadRequest) -> Result<TextRangeData, Fault> {
+fn read_range<'a>(
+    parts: impl IntoIterator<Item = &'a str>,
+    request: &TextReadRequest,
+) -> Result<TextRangeData, Fault> {
     let invalid = || {
         Fault::new(
             FaultKind::SessionOutputRangeInvalid,
@@ -93,30 +95,79 @@ fn read_range(text: &str, request: &TextReadRequest) -> Result<TextRangeData, Fa
     };
     let start = usize::try_from(request.start).map_err(|_| invalid())?;
     let requested_end = usize::try_from(request.end).map_err(|_| invalid())?;
-    if start > text.len()
-        || !text.is_char_boundary(start)
-        || (requested_end <= text.len() && !text.is_char_boundary(requested_end))
-    {
+    let budget = usize::try_from(request.max_bytes).unwrap_or(usize::MAX);
+    let mut text = String::new();
+    let mut offset = 0;
+    let mut full = false;
+    for part in parts {
+        let from = start.saturating_sub(offset);
+        let to = requested_end.saturating_sub(offset);
+        offset += part.len();
+        // Even beyond the page budget the requested end must be a valid boundary.
+        if to <= part.len() && !part.is_char_boundary(to) {
+            return Err(invalid());
+        }
+        if from < part.len() && !full {
+            let slice = part.get(from..to.min(part.len())).ok_or_else(invalid)?;
+            let mut len = slice.len().min(budget - text.len());
+            while !slice.is_char_boundary(len) {
+                len -= 1;
+            }
+            if len == 0 && text.is_empty() {
+                len = slice.chars().next().map_or(0, char::len_utf8);
+            }
+            text.push_str(&slice[..len]);
+            // Do not skip a split character and resume copying in a later part.
+            full = len < slice.len() || text.len() >= budget;
+        }
+        if offset >= requested_end {
+            break;
+        }
+    }
+    if start > offset {
         return Err(invalid());
     }
-    let fixed_end = requested_end.min(text.len());
-    let budget = usize::try_from(request.max_bytes).unwrap_or(usize::MAX);
-    let mut end = start.saturating_add(budget).min(fixed_end);
-    while end > start && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    if end == start && start < fixed_end {
-        end += text[start..fixed_end]
-            .chars()
-            .next()
-            .expect("nonempty range")
-            .len_utf8();
-    }
+    let fixed_end = requested_end.min(offset);
+    let end = start + text.len();
     Ok(TextRangeData {
         channel: request.channel.clone(),
         start: start as u64,
         end: end as u64,
-        text: text[start..end].to_owned(),
+        text,
         has_more: end < fixed_end,
     })
+}
+
+#[test]
+fn segmented_gap_preserves_utf8_boundaries_and_offsets() {
+    let read = |start, end, max_bytes| {
+        read_range(
+            ["a界", "", "🙂", "éz"],
+            &TextReadRequest {
+                channel: "text".into(),
+                start,
+                end,
+                max_bytes,
+            },
+        )
+    };
+    let page = read(1, 99, 6).unwrap();
+    assert_eq!(
+        (page.text.as_str(), page.start, page.end, page.has_more),
+        ("界", 1, 4, true)
+    );
+    let page = read(4, 11, 1).unwrap();
+    assert_eq!(
+        (page.text.as_str(), page.end, page.has_more),
+        ("🙂", 8, true)
+    );
+    let page = read(1, 10, 9).unwrap();
+    assert_eq!(
+        (page.text.as_str(), page.end, page.has_more),
+        ("界🙂é", 10, false)
+    );
+    assert!(read(2, 11, 10).is_err());
+    assert!(read(0, 9, 1).is_err());
+    assert!(read(12, 99, 10).is_err());
+    assert_eq!(read(11, 99, 10).unwrap().text, "");
 }

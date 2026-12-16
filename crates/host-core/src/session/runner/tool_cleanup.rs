@@ -204,9 +204,10 @@ impl SessionController {
         if let Some(obs) = s.live_output.turns.get_mut(turn_id) {
             obs.evict_finished();
         }
+        let records = active.start_record..s.transcript.position as usize;
         s.runner
             .completed
-            .insert(turn_id.clone(), RetainedTurnResult { result });
+            .insert(turn_id.clone(), RetainedTurnResult { result, records });
         self.checkpoint_activity_locked(&mut s);
         let prev = s.lifecycle.lifecycle;
         Self::finish_memory_close(&mut s);

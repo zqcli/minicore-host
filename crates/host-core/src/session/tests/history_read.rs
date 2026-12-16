@@ -313,7 +313,13 @@ async fn cold_usage_returns_only_missing_records_but_validates_the_entire_journa
         "600 owned usage records, 598 already ingested: {} records offered to the ledger",
         pending.len()
     );
-    assert_eq!(pending, &old_tail[598..]);
+    assert_eq!(
+        pending,
+        old_tail[598..]
+            .iter()
+            .map(|r| crate::usage::UsageRecordFact::extract(r).unwrap())
+            .collect::<Vec<_>>()
+    );
     assert!(
         fixture
             .session

@@ -21,11 +21,7 @@ pub(crate) use tracker::{
 };
 
 pub(crate) trait SessionUsageSink: Send + Sync {
-    fn record_records(
-        &self,
-        labels: &SessionUsageLabels,
-        records: &[crate::storage::HistoryRecord],
-    );
+    fn record_records(&self, labels: &SessionUsageLabels, records: Vec<UsageRecordFact>);
     fn sync_labels(&self, labels: &SessionUsageLabels);
     fn ingested_position(
         &self,
@@ -33,5 +29,86 @@ pub(crate) trait SessionUsageSink: Send + Sync {
         _session_id: &minicore_host_protocol::SessionId,
     ) -> Option<u64> {
         None
+    }
+}
+
+use crate::storage::{HistoryEntry, HistoryRecord};
+use minicore_host_protocol::TurnOutcome;
+use minicore_host_runtime::{
+    HistoryItem,
+    model::{ModelCredentialSource, ModelTiming, ModelUsageSource, Usage},
+    tools::ToolResultOutcome,
+};
+
+/// Only accounting data crosses the append/ledger boundary, even before bootstrap.
+#[derive(Debug, PartialEq)]
+pub(crate) struct UsageRecordFact {
+    position: u64,
+    ts: i64,
+    delegations: u64,
+    source: Option<ModelUsageSource>,
+    pub(crate) entry: UsageEntry,
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum UsageEntry {
+    Input,
+    Assistant(String, Usage, Option<ModelTiming>),
+    UnmeteredAssistant,
+    Partial(String, Usage),
+    Tool(String, ToolResultOutcome),
+    Finished(TurnOutcome),
+    Utility(String, Vec<Usage>),
+    Other,
+}
+
+impl UsageRecordFact {
+    pub(crate) fn extract(r: &HistoryRecord) -> Option<Self> {
+        let model = || {
+            r.usage_model
+                .as_ref()
+                .map_or("unknown", |m| m.as_str())
+                .to_owned()
+        };
+        let entry = match &r.entry {
+            HistoryEntry::TreeSelected { .. } => return None,
+            HistoryEntry::Input { .. } => UsageEntry::Input,
+            HistoryEntry::Runtime {
+                item: HistoryItem::Assistant(a),
+                ..
+            } => {
+                if matches!(
+                    r.usage_source.as_ref().map(|s| &s.credential),
+                    Some(ModelCredentialSource::Profile(_))
+                ) && is_unmetered_tool_wave(a)
+                {
+                    UsageEntry::UnmeteredAssistant
+                } else {
+                    UsageEntry::Assistant(a.model.as_str().into(), a.usage, a.timing)
+                }
+            }
+            HistoryEntry::Partial { partial, .. } => partial
+                .usage
+                .map_or(UsageEntry::Other, |u| UsageEntry::Partial(model(), u)),
+            HistoryEntry::Runtime {
+                item: HistoryItem::ToolResult(t),
+                ..
+            } => UsageEntry::Tool(t.tool_name.as_str().into(), t.outcome),
+            HistoryEntry::TurnFinished { outcome, .. } => UsageEntry::Finished(*outcome),
+            HistoryEntry::Compaction { .. }
+            | HistoryEntry::ExternalCompaction { .. }
+            | HistoryEntry::UtilityUsage => UsageEntry::Utility(
+                model(),
+                r.utility_usage.iter().filter_map(|s| s.usage).collect(),
+            ),
+            _ => UsageEntry::Other,
+        };
+        Some(Self {
+            position: r.position,
+            ts: r.recorded_at.unix_milliseconds(),
+            delegations: r.delegations.len() as u64,
+            source: r.usage_source.clone(),
+            entry,
+        })
     }
 }

@@ -84,9 +84,9 @@ pub(super) fn attach_fault_metadata(d: EventData, f: &Fault) -> EventData {
         _ => d,
     }
 }
-pub(crate) fn input(
+pub(super) fn input(
     ctx: Context,
-    r: &MessageRecord,
+    r: &QueuedInput,
     rev: u64,
     ns: usize,
     nt: usize,
@@ -108,11 +108,11 @@ pub(crate) fn input(
         MessageSource::User => (None, None),
     };
     let c = Context {
-        message_id: Some(r.input.message_id.clone()),
-        in_reply_to: r.input.in_reply_to.clone(),
+        message_id: Some(r.message.message_id.clone()),
+        in_reply_to: r.message.in_reply_to.clone(),
         ..ctx
     };
-    rec!(Level::INFO, Scope::Session, "session.controller", ev, msg, c; queue: if r.queue == InputQueue::NextStep { "next-step" } else { "next-turn" }, order: r.order, mode: if r.input.mode == MessageMode::FollowUp { "follow_up" } else { "steer" }, controller_revision: rev, next_step_len: ns as u64, next_turn_len: nt as u64; opt origin_agent_id: oa, origin_session_id: os)
+    rec!(Level::INFO, Scope::Session, "session.controller", ev, msg, c; queue: if r.queue == InputQueue::NextStep { "next-step" } else { "next-turn" }, order: r.order, mode: if r.message.mode == MessageMode::FollowUp { "follow_up" } else { "steer" }, controller_revision: rev, next_step_len: ns as u64, next_turn_len: nt as u64; opt origin_agent_id: oa, origin_session_id: os)
 }
 pub(super) fn turn_started(src: &TurnIdentity, info: &TurnInfo, rev: u64) -> Record {
     rec!(Level::INFO, Scope::Turn, "turn.owner", "turn.started", "Turn bound to its selected execution resources", turn_context(src); phase: "starting", model: info.config.model.as_str(), reasoning: reasoning_name(info.config.reasoning), tools_count: info.config.tools.len() as u64, controller_revision: rev, config_revision: info.config_revision)

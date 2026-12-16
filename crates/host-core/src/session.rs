@@ -7,7 +7,7 @@ use crate::types::*;
 use futures_util::FutureExt;
 use minicore_host_protocol::*;
 use minicore_host_runtime::{ExecutionConfig, HistoryItem, LoopId, Text, UserInput};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::sync::{
@@ -110,7 +110,8 @@ impl LifecycleState {
 pub(in crate::session) struct InboxState {
     pub(in crate::session) user: InputLanes,
     pub(in crate::session) agent: InputLanes,
-    pub(in crate::session) messages: Vec<MessageRecord>,
+    pub(in crate::session) bound_ids: HashSet<MessageId>,
+    pub(in crate::session) first_preview: Option<String>,
 }
 impl InboxState {
     pub(in crate::session) fn lanes_mut(&mut self, channel: InputChannel) -> &mut InputLanes {
@@ -164,7 +165,7 @@ impl SessionState {
         self.transcript.replace_history(
             entries,
             &mut self.info,
-            &self.inbox.messages,
+            self.inbox.first_preview.as_deref(),
             &mut self.runner.last_outcome,
         )
     }

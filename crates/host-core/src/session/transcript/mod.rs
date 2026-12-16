@@ -8,7 +8,7 @@ pub(super) mod tree;
 use super::*;
 use crate::session::compactor::ProjectionAtSource;
 use crate::storage::{CompactionProjection, HistoryTree};
-use crate::usage::{SessionUsageLabels, SessionUsageSink};
+use crate::usage::{SessionUsageLabels, SessionUsageSink, UsageRecordFact};
 
 pub(in crate::session) struct TranscriptState {
     pub(in crate::session) records: Option<Vec<HistoryRecord>>,
@@ -123,7 +123,7 @@ impl TranscriptState {
         &mut self,
         entries: Vec<HistoryRecord>,
         info: &mut SessionInfo,
-        messages: &[MessageRecord],
+        first_preview: Option<&str>,
         last_outcome: &mut Option<TurnOutcome>,
     ) -> Result<(), Fault> {
         let tree = HistoryTree::from_records(&entries)
@@ -142,13 +142,8 @@ impl TranscriptState {
                     _ => None,
                 })
                 .min_by_key(|(ts, _)| *ts)
-                .map(|(_, t)| t)
-                .or_else(|| {
-                    messages.iter().find_map(|m| {
-                        (m.source == MessageSource::User).then_some(m.input.text.as_str())
-                    })
-                });
-            info.first_user_preview = first.map(input::first_user_preview);
+                .map(|(_, t)| input::first_user_preview(t));
+            info.first_user_preview = first.or_else(|| first_preview.map(str::to_owned));
             self.preview_needs_history = false;
         }
         self.position = entries.len() as u64;
@@ -286,7 +281,7 @@ impl SessionController {
     pub(crate) async fn usage_cold_records(
         &self,
         ingested: u64,
-    ) -> Result<Option<Vec<HistoryRecord>>, Fault> {
+    ) -> Result<Option<Vec<UsageRecordFact>>, Fault> {
         let floor = {
             let state = self.lock();
             if state.lifecycle.reclaimed {
@@ -312,13 +307,7 @@ impl SessionController {
             )));
         }
         drop(state);
-        // read_cold validates the whole journal. Only its owned, uncounted tail
-        // is needed by the ledger; do not clone persisted text or tool results.
-        Ok(cold.map(|mut rows| {
-            rows.drain(..rows.partition_point(|record| record.position < floor));
-            rows.retain(is_usage_record);
-            rows
-        }))
+        Ok(cold.map(|rows| filter_usage_records(&rows, floor)))
     }
 
     pub(in crate::session) fn labels_from_state(
@@ -365,7 +354,7 @@ impl SessionController {
         labels: &Option<SessionUsageLabels>,
         inherited_len: u64,
         records: &[HistoryRecord],
-    ) -> Vec<HistoryRecord> {
+    ) -> Vec<UsageRecordFact> {
         if labels.is_none() || self.upgrade_usage_sink().is_none() {
             return Vec::new();
         }
@@ -375,7 +364,7 @@ impl SessionController {
     pub(in crate::session) fn push_filtered_usage_records(
         &self,
         labels: Option<SessionUsageLabels>,
-        filtered: &[HistoryRecord],
+        filtered: Vec<UsageRecordFact>,
     ) {
         if filtered.is_empty() {
             return;
@@ -410,7 +399,7 @@ impl SessionController {
             (labels, tail, state.transcript.usage_fault.is_some())
         };
         if !tail.is_empty() {
-            sink.record_records(&labels, &tail);
+            sink.record_records(&labels, tail);
         }
         if recovering {
             self.lock().transcript.usage_fault = None;
@@ -422,14 +411,9 @@ fn confirmed_records(records: &[HistoryRecord], flushed_position: u64) -> &[Hist
     &records[..records.partition_point(|record| record.position < flushed_position)]
 }
 
-fn is_usage_record(record: &HistoryRecord) -> bool {
-    !matches!(record.entry, HistoryEntry::TreeSelected { .. })
-}
-
-fn filter_usage_records(records: &[HistoryRecord], floor: u64) -> Vec<HistoryRecord> {
+fn filter_usage_records(records: &[HistoryRecord], floor: u64) -> Vec<UsageRecordFact> {
     records[records.partition_point(|r| r.position < floor)..]
         .iter()
-        .filter(|r| is_usage_record(r))
-        .cloned()
+        .filter_map(UsageRecordFact::extract)
         .collect()
 }

@@ -821,15 +821,15 @@ async fn failed_history_save_blocks_shutdown_release_and_close() {
 }
 
 struct RecordingUsageSink {
-    records: Mutex<Vec<HistoryRecord>>,
+    records: Mutex<Vec<crate::usage::UsageRecordFact>>,
 }
 impl crate::usage::SessionUsageSink for RecordingUsageSink {
     fn record_records(
         &self,
         _labels: &crate::usage::SessionUsageLabels,
-        records: &[HistoryRecord],
+        records: Vec<crate::usage::UsageRecordFact>,
     ) {
-        self.records.lock().unwrap().extend_from_slice(records);
+        self.records.lock().unwrap().extend(records);
     }
     fn sync_labels(&self, _labels: &crate::usage::SessionUsageLabels) {}
 }
@@ -877,10 +877,7 @@ async fn failed_history_append_does_not_push_usage_until_confirmed() {
     assert_eq!(pushed.len(), 3);
     assert!(matches!(
         &pushed[1].entry,
-        HistoryEntry::Runtime {
-            item: HistoryItem::Assistant(a),
-            ..
-        } if a.usage == usage
+        crate::usage::UsageEntry::Assistant(_, actual, _) if *actual == usage
     ));
 }
 

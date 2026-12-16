@@ -228,7 +228,7 @@ impl SessionController {
         let save_res =
             transcript::append::checked_save(async { self.backend.append(to_append).await }).await;
         if save_res.is_ok() {
-            self.push_filtered_usage_records(labels, &usage_records);
+            self.push_filtered_usage_records(labels, usage_records);
         }
         let saved_ok = save_res.is_ok();
         let diags = {

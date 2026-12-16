@@ -3,7 +3,6 @@ use super::*;
 
 #[derive(Clone)]
 pub(super) struct QueuedInput {
-    pub(super) message_index: usize,
     pub(super) received_at: Timestamp,
     pub(super) message: MessageInput,
     pub(super) source: MessageSource,
@@ -251,7 +250,6 @@ impl SessionController {
         let channel = source.channel();
         let order = state.inbox.lanes_mut(channel).alloc_order(queue)?;
         Ok(QueuedInput {
-            message_index: state.inbox.messages.len(),
             delegations,
             received_at: Timestamp::now(),
             message,
@@ -270,28 +268,24 @@ impl SessionController {
         let queue = entry.queue;
         let message_id = entry.message.message_id.clone();
         state.info.last_activity_at = state.info.last_activity_at.max(entry.received_at);
-        if !state.transcript.preview_needs_history
-            && state.info.first_user_preview.is_none()
-            && entry.source == MessageSource::User
-        {
-            state.info.first_user_preview = Some(first_user_preview(&entry.message.text));
+        if entry.source == MessageSource::User && state.inbox.first_preview.is_none() {
+            let preview = first_user_preview(&entry.message.text);
+            if !state.transcript.preview_needs_history && state.info.first_user_preview.is_none() {
+                state.info.first_user_preview = Some(preview.clone());
+            }
+            state.inbox.first_preview = Some(preview);
         }
-        state.inbox.messages.push(MessageRecord {
-            delegations: entry.delegations.clone(),
-            received_at: entry.received_at,
-            history_position: None,
-            input: entry.message.clone(),
-            source: entry.source.clone(),
-            queue,
-            order: entry.order,
-            binding: MessageBinding::Queued,
-        });
-        state.inbox.lanes_mut(entry.source.channel()).push(entry);
+        let channel = entry.source.channel();
+        state.inbox.lanes_mut(channel).push(entry);
         self.checkpoint_activity_locked(state);
         self.publish(state);
+        let lanes = match channel {
+            InputChannel::User => &state.inbox.user,
+            InputChannel::Agent => &state.inbox.agent,
+        };
         let record = self.observe_message(
             state,
-            state.inbox.messages.last().expect("accepted message"),
+            lanes.lane(queue).back().expect("accepted message"),
             None,
         );
         let mut facts = MessageAcceptedFacts::new(queue, state.controller_revision);
@@ -343,36 +337,10 @@ impl SessionController {
     }
 }
 
-fn message_slot_mut<'a>(
-    messages: &'a mut [MessageRecord],
-    input: &QueuedInput,
-) -> Option<&'a mut MessageRecord> {
-    let channel = input.source.channel();
-    messages.get_mut(input.message_index).filter(|r| {
-        r.source.channel() == channel
-            && r.input.message_id == input.message.message_id
-            && r.queue == input.queue
-            && r.order == input.order
-    })
-}
-
-pub(super) fn mark_message(state: &mut SessionState, input: &QueuedInput, binding: MessageBinding) {
-    if let Some(record) = message_slot_mut(&mut state.inbox.messages, input) {
-        record.binding = binding;
-    }
-}
-
 pub(super) fn clear_inbox(state: &mut SessionState) -> Vec<MessageId> {
     let mut entries = state.inbox.user.drain_all();
     entries.extend(state.inbox.agent.drain_all());
-    let ids = entries
-        .iter()
-        .map(|i| i.message.message_id.clone())
-        .collect();
-    for input in entries {
-        mark_message(state, &input, MessageBinding::Removed);
-    }
-    ids
+    entries.into_iter().map(|i| i.message.message_id).collect()
 }
 
 pub(super) fn take_batch(
@@ -389,15 +357,10 @@ pub(super) fn take_batch(
             batch.extend(state.inbox.agent.drain_next_turn_all());
         }
     }
-    for input in &batch {
-        mark_message(
-            state,
-            input,
-            MessageBinding::Bound {
-                turn_id: turn_id.clone(),
-            },
-        );
-    }
+    state
+        .inbox
+        .bound_ids
+        .extend(batch.iter().map(|i| i.message.message_id.clone()));
     if let Some(active) = state
         .runner
         .active
@@ -417,17 +380,11 @@ impl SessionController {
         state: &mut SessionState,
         batch: Vec<QueuedInput>,
     ) -> Vec<Record> {
-        let mut bound_slots = Vec::with_capacity(batch.len());
+        let start = state.transcript.position;
         let active = state.runner.active.as_ref().expect("owned Turn");
         let (turn_id, loop_id) = (active.info.id.clone(), active.loop_id);
         let first = state.transcript.runtime_items.len() == active.start_history;
-        for (index, input) in batch.into_iter().enumerate() {
-            let (slot_index, channel, queue, order) = (
-                input.message_index,
-                input.source.channel(),
-                input.queue,
-                input.order,
-            );
+        for (index, input) in batch.iter().enumerate() {
             let user = minicore_host_runtime::UserHistory {
                 loop_id,
                 kind: if first && index == 0 {
@@ -435,37 +392,30 @@ impl SessionController {
                 } else {
                     minicore_host_runtime::UserMessageKind::Steering
                 },
-                input: input.runtime,
+                input: input.runtime.clone(),
             };
             let entry = HistoryEntry::Input {
                 received_at: input.received_at,
                 turn_id: turn_id.clone(),
-                message_id: input.message.message_id,
-                source: input.source,
+                message_id: input.message.message_id.clone(),
+                source: input.source.clone(),
                 mode: input.message.mode,
-                in_reply_to: input.message.in_reply_to,
+                in_reply_to: input.message.in_reply_to.clone(),
                 user: user.clone(),
             };
             let position = state.transcript.position;
             let recorded_at = Timestamp::now();
             let mut record = HistoryRecord::at(self.id.clone(), position, recorded_at, entry);
-            record.delegations = input.delegations;
+            record.delegations = input.delegations.clone();
             state.info.last_activity_at = state.info.last_activity_at.max(recorded_at);
             let _ = state.transcript.push_input(user, record);
-            if let Some(msg) =
-                state.inbox.messages.get_mut(slot_index).filter(|m| {
-                    m.source.channel() == channel && m.queue == queue && m.order == order
-                })
-            {
-                msg.history_position = Some(position);
-                bound_slots.push(slot_index);
-            }
         }
-        let active = state.runner.active.as_ref().expect("owned Turn");
-        bound_slots
-            .into_iter()
-            .filter_map(|i| state.inbox.messages.get(i))
-            .map(|m| self.observe_message(state, m, Some(&active.info)))
+        batch
+            .iter()
+            .enumerate()
+            .map(|(i, input)| {
+                self.observe_message(state, input, Some((&active.info, start + i as u64)))
+            })
             .collect()
     }
 }

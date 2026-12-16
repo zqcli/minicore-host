@@ -67,7 +67,8 @@ async fn duplicate_input_positions_and_received_times_match_retained_and_cold_re
         .session
         .lock()
         .inbox
-        .messages
+        .user
+        .next_step()
         .iter()
         .map(|message| message.received_at)
         .collect();

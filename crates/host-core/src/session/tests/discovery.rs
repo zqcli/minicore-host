@@ -389,21 +389,20 @@ async fn settled_delegation_updates_outcome_and_saves_typed_notice() {
         )
         .unwrap();
     handoff_rec.emit();
-    let message = parent
-        .session
-        .state
-        .lock()
-        .unwrap()
-        .inbox
-        .messages
-        .iter()
-        .find(|message| message.input.message_id == notice_id)
-        .unwrap()
-        .clone();
-    assert_eq!(
-        message.delegations.as_slice(),
-        std::slice::from_ref(&terminal)
-    );
+    {
+        let state = parent.session.lock();
+        let message = state
+            .inbox
+            .agent
+            .next_turn()
+            .iter()
+            .find(|input| input.message.message_id == notice_id)
+            .unwrap();
+        assert_eq!(
+            message.delegations.as_slice(),
+            std::slice::from_ref(&terminal)
+        );
+    }
     parent.session.resume(&caller).unwrap();
     until(&parent, |state| state.runner.completed.len() == 2).await;
     let saved = records(&parent);

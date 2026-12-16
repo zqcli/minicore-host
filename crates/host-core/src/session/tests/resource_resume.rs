@@ -180,12 +180,8 @@ impl RecoveryFixture {
         assert!(state.lifecycle.block_reason.is_none());
         assert!(state.inbox.user.next_turn().is_empty());
         assert_eq!(state.runner.completed.len(), 1);
-        assert_eq!(state.inbox.messages.len(), 1);
-        assert_eq!(&state.inbox.messages[0].input.message_id, id);
-        assert!(matches!(
-            state.inbox.messages[0].binding,
-            MessageBinding::Bound { .. }
-        ));
+        assert_eq!(state.inbox.bound_ids.len(), 1);
+        assert!(state.inbox.bound_ids.contains(id));
         assert_eq!(
             state.runner.completed.values().next().unwrap().info.outcome,
             Some(TurnOutcome::Completed)

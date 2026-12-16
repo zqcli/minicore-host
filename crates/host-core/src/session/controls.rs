@@ -1,7 +1,6 @@
 //! Session input removal, turn/session cancellation, and pause/resume controls.
 use super::*;
 use crate::diagnostics::{self as diagnostic};
-use crate::session::input::mark_message;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CancelStatus {
@@ -43,12 +42,8 @@ impl SessionController {
                         .map(|(q, i)| (InputChannel::Agent, q, i))
                 });
             let Some((channel, queue, index)) = position else {
-                let bound = state.inbox.messages.iter().any(|input| {
-                    &input.input.message_id == message_id
-                        && matches!(input.binding, MessageBinding::Bound { .. })
-                });
                 return Err(err(
-                    if bound {
+                    if state.inbox.bound_ids.contains(message_id) {
                         FaultKind::SessionInputAlreadyBound
                     } else {
                         FaultKind::SessionInputNotFound
@@ -70,7 +65,6 @@ impl SessionController {
                 .lanes_mut(channel)
                 .remove_at(queue, index)
                 .expect("located input");
-            mark_message(&mut state, &removed, MessageBinding::Removed);
             self.publish(&mut state);
             Ok(InputRemoveReceipt {
                 host_id: self.host_id.clone(),

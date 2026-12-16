@@ -318,32 +318,32 @@ impl SessionController {
     pub(in crate::session) fn observe_message(
         &self,
         state: &SessionState,
-        record: &MessageRecord,
-        turn: Option<&TurnInfo>,
+        record: &QueuedInput,
+        bound: Option<(&TurnInfo, u64)>,
     ) -> Record {
+        let turn = bound.map(|(info, _)| info);
+        let position = bound.map(|(_, p)| p as usize);
         let data = MessageEventData {
             delegations: record.delegations.clone(),
             received_at: record.received_at,
-            history_position: record
-                .history_position
-                .map(|p| state.transcript.tree.position(p as usize) as u64),
-            recorded_at: record.history_position.and_then(|p| {
+            history_position: position.map(|p| state.transcript.tree.position(p) as u64),
+            recorded_at: position.and_then(|p| {
                 state
                     .transcript
                     .records
                     .as_ref()?
-                    .get(p as usize)
+                    .get(p)
                     .map(|r| r.recorded_at)
             }),
-            text: record.input.text.clone(),
-            mode: record.input.mode,
+            text: record.message.text.clone(),
+            mode: record.message.mode,
             source: record.source.clone(),
             queue: record.queue,
             order: record.order,
-            in_reply_to: record.input.in_reply_to.clone(),
+            in_reply_to: record.message.in_reply_to.clone(),
             controller_revision: state.controller_revision,
         };
-        let message_id = record.input.message_id.clone();
+        let message_id = record.message.message_id.clone();
         self.pub_act(match turn {
             Some(i) => ActivityEvent::MessageBound {
                 source: self.turn_identity(i),

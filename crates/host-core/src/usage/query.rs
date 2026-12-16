@@ -82,7 +82,7 @@ pub(crate) fn aggregate_usage(
     }
 
     let mut sums = [ReportedSum::default(); 6];
-    let mut matched_responses: Vec<(&ModelRollupKey, &ModelRollupStats)> = Vec::new();
+    let mut rates = RateAccumulator::default();
     let [mut overall, mut partial, mut compaction] = [UsageAmount::default(); 3];
     let mut cache_ratio = CacheReadRatio::default();
     let (mut main_sessions, mut delegated_sessions) = (0u64, 0u64);
@@ -143,7 +143,7 @@ pub(crate) fn aggregate_usage(
             sess_last_ms = sess_last_ms.max(stats.last_used_ms);
             let amount = stats.amount();
             match r_key.kind {
-                UsageKind::Response => matched_responses.push((r_key, stats)),
+                UsageKind::Response => rates.add(r_key, stats, amount),
                 UsageKind::Partial => partial.add(amount),
                 UsageKind::Compaction => compaction.add(amount),
             }
@@ -279,7 +279,7 @@ pub(crate) fn aggregate_usage(
         cache_write: sums[5].complete(),
         cache_hit_pct: cache_ratio.pct(),
     };
-    let (requests_total, rates) = compute_rates(&matched_responses);
+    let (requests_total, rates) = rates.finish();
     let active_days = daily_map.len() as u64;
     let peak_day_tokens = daily_map
         .values()
@@ -394,24 +394,31 @@ pub(crate) fn aggregate_usage(
     }
 }
 
-fn compute_rates(buckets: &[(&ModelRollupKey, &ModelRollupStats)]) -> (u64, UsageRateTotals) {
-    if buckets.is_empty() {
-        return (0, UsageRateTotals::default());
-    }
-    let (mut total_requests, mut total_tok, mut complete_tokens) = (0u64, 0u64, true);
-    let mut hour_masks: HashMap<i64, u64> = HashMap::new();
-    let mut minute_totals: HashMap<(i64, u8), (u64, u64)> = HashMap::new();
-    let (mut ttft_sum, mut ttft_n, mut speed_tok, mut speed_ms) = (0u64, 0u64, 0u64, 0u64);
+#[derive(Default)]
+struct RateAccumulator {
+    total_requests: u64,
+    total_tok: u64,
+    incomplete: bool,
+    hour_masks: HashMap<i64, u64>,
+    minute_totals: HashMap<(i64, u8), (u64, u64)>,
+    ttft_sum: u64,
+    ttft_n: u64,
+    speed_tok: u64,
+    speed_ms: u64,
+}
+impl RateAccumulator {
+    fn add(&mut self, key: &ModelRollupKey, stats: &ModelRollupStats, amount: UsageAmount) {
+        self.total_requests = self.total_requests.saturating_add(stats.requests);
+        if let Some(total) = amount.total.filter(|_| amount.total_coverage.is_none()) {
+            self.total_tok = self.total_tok.saturating_add(total);
+        } else {
+            self.incomplete = true;
+        }
 
-    for (key, stats) in buckets {
-        total_requests = total_requests.saturating_add(stats.requests);
-        let amount = stats.amount();
-        total_tok = total_tok.saturating_add(amount.total.unwrap_or(0));
-        complete_tokens &= amount.total_coverage.is_none() && amount.total.is_some();
-
-        *hour_masks.entry(key.bucket_hour_ms).or_default() |= stats.active_minutes_mask;
+        *self.hour_masks.entry(key.bucket_hour_ms).or_default() |= stats.active_minutes_mask;
         for (&minute, mb) in &stats.minute_buckets {
-            let entry = minute_totals
+            let entry = self
+                .minute_totals
                 .entry((key.bucket_hour_ms, minute))
                 .or_default();
             entry.0 = entry.0.saturating_add(mb.requests);
@@ -419,29 +426,34 @@ fn compute_rates(buckets: &[(&ModelRollupKey, &ModelRollupStats)]) -> (u64, Usag
         }
 
         if key.has_single_request_timing() {
-            ttft_sum = ttft_sum.saturating_add(stats.total_ttft_ms);
-            ttft_n = ttft_n.saturating_add(stats.ttft_samples);
-            speed_tok = speed_tok.saturating_add(stats.speed_tokens);
-            speed_ms = speed_ms.saturating_add(stats.speed_ms);
+            self.ttft_sum = self.ttft_sum.saturating_add(stats.total_ttft_ms);
+            self.ttft_n = self.ttft_n.saturating_add(stats.ttft_samples);
+            self.speed_tok = self.speed_tok.saturating_add(stats.speed_tokens);
+            self.speed_ms = self.speed_ms.saturating_add(stats.speed_ms);
         }
     }
 
-    let (peak_rpm, peak_tpm) = minute_totals
-        .values()
-        .fold((0u64, 0u64), |(pr, pt), &(r, t)| (pr.max(r), pt.max(t)));
+    fn finish(self) -> (u64, UsageRateTotals) {
+        let (peak_rpm, peak_tpm) = self
+            .minute_totals
+            .values()
+            .fold((0u64, 0u64), |(pr, pt), &(r, t)| (pr.max(r), pt.max(t)));
 
-    let mins = hour_masks
-        .values()
-        .map(|m| u64::from(m.count_ones()))
-        .sum::<u64>();
-    let mins = mins as f64;
-    let rates = UsageRateTotals {
-        active_rpm: (mins > 0.0).then(|| total_requests as f64 / mins),
-        peak_rpm: (total_requests > 0).then_some(peak_rpm),
-        active_tpm: (mins > 0.0 && complete_tokens).then(|| total_tok as f64 / mins),
-        peak_tpm: (total_requests > 0 && complete_tokens).then_some(peak_tpm),
-        avg_ttft_ms: (ttft_n > 0).then(|| ttft_sum as f64 / ttft_n as f64),
-        speed_tok_s: (speed_ms > 0).then(|| speed_tok as f64 / (speed_ms as f64 / 1_000.0)),
-    };
-    (total_requests, rates)
+        let mins = self
+            .hour_masks
+            .values()
+            .map(|m| u64::from(m.count_ones()))
+            .sum::<u64>();
+        let mins = mins as f64;
+        let rates = UsageRateTotals {
+            active_rpm: (mins > 0.0).then(|| self.total_requests as f64 / mins),
+            peak_rpm: (self.total_requests > 0).then_some(peak_rpm),
+            active_tpm: (mins > 0.0 && !self.incomplete).then(|| self.total_tok as f64 / mins),
+            peak_tpm: (self.total_requests > 0 && !self.incomplete).then_some(peak_tpm),
+            avg_ttft_ms: (self.ttft_n > 0).then(|| self.ttft_sum as f64 / self.ttft_n as f64),
+            speed_tok_s: (self.speed_ms > 0)
+                .then(|| self.speed_tok as f64 / (self.speed_ms as f64 / 1_000.0)),
+        };
+        (self.total_requests, rates)
+    }
 }

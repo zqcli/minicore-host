@@ -36,11 +36,12 @@ impl SessionController {
                 Self::available(&state)?;
                 return Ok(None);
             };
-            let rows = state
+            let records = state
                 .transcript
                 .records
                 .as_deref()
-                .expect("retained history")
+                .expect("retained history");
+            let rows = records[result.records.clone()]
                 .iter()
                 .filter(|r| r.entry.turn_id() == Some(id))
                 .map(|r| {

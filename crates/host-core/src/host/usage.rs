@@ -1,9 +1,11 @@
 //! Host-owned event-push usage ledger, coalesced async persistence, and cross-session queries.
 use super::*;
+#[cfg(test)]
 use crate::storage::HistoryRecord;
 use crate::usage::{
     SessionUsageLabels, SessionUsageSink, UsageLedger, UsageQueryRequest, UsageQueryResult,
-    UsageQuotaRequest, UsageQuotaResult, now_unix_ms, read_index_file, write_index_file,
+    UsageQuotaRequest, UsageQuotaResult, UsageRecordFact, now_unix_ms, read_index_file,
+    write_index_file,
 };
 use std::sync::atomic::Ordering;
 
@@ -11,7 +13,7 @@ use std::sync::atomic::Ordering;
 pub(super) mod tests;
 
 impl SessionUsageSink for Host {
-    fn record_records(&self, labels: &SessionUsageLabels, records: &[HistoryRecord]) {
+    fn record_records(&self, labels: &SessionUsageLabels, records: Vec<UsageRecordFact>) {
         self.ledger().record_records_live(labels, records);
         self.schedule_usage_flush();
     }
@@ -153,7 +155,7 @@ impl Host {
                 // Reconcile after the ledger's confirmed position, not the activity timestamp.
                 let ingested = self.ingested_position(&s.agent_id, &s.id).unwrap_or(0);
                 match s.usage_cold_records(ingested).await {
-                    Ok(Some(recs)) => self.ledger().record_records(&labels, &recs),
+                    Ok(Some(recs)) => self.ledger().record_facts(&labels, recs),
                     Ok(None) => {}
                     Err(fault) => s.usage_recovery_failed(fault),
                 }
@@ -241,7 +243,7 @@ impl Host {
             && let Some(labels) =
                 session.usage_retention_labels(self.agent_name_owned(&session.agent_id))
         {
-            self.ledger().record_records(&labels, &records);
+            self.ledger().record_facts(&labels, records);
         }
         let had_usage = {
             let mut ledger = self.ledger();

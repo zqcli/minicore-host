@@ -238,7 +238,7 @@ impl SessionController {
                     &mut s.live_output.edits,
                     crate::workspace::EditJournal::new(self.id.clone()),
                 ),
-                std::mem::take(&mut s.inbox.messages),
+                std::mem::take(&mut s.inbox),
                 std::mem::take(&mut s.runner.completed),
                 std::mem::take(&mut s.runner.completion_order),
             );
