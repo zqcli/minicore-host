@@ -58,6 +58,13 @@ enum PreparedProvider {
 }
 
 impl HostResourceBuilder {
+    /// Exclude embedding-owned credential names from child environments, starting
+    /// with the first process launch. Builder clones and reloads share this policy.
+    pub fn with_excluded_env_names(self, names: impl IntoIterator<Item = String>) -> Self {
+        self.environment.include(names);
+        self
+    }
+
     pub fn with_extension(
         mut self,
         package: impl crate::extensions::ExtensionPackage,

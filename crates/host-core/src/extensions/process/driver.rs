@@ -1,7 +1,7 @@
 //! A process may report facts and request Host execution, never submit history or IDs.
 use super::{
     protocol::{Callback, InitializeResult},
-    transport::{ProcessTransport, fault},
+    transport::{Failure, ProcessTransport, fault},
 };
 use crate::{
     ExternalAgentCompactionRequest, ExternalAgentCompactionResult, ExternalAgentRunner,
@@ -216,6 +216,9 @@ impl ProcessExternalAgentRunner {
             };
             let cancel = req.cancellation.child_token();
             let result = {
+                // Revoke the route before draining the single admitted callback.
+                // Never resume a pending terminal claim after the peer exits.
+                let drain = callback.method != "turn.try_complete";
                 let work = turn.accept(&callback, cancel.clone());
                 tokio::pin!(work);
                 tokio::select! {
@@ -223,14 +226,13 @@ impl ProcessExternalAgentRunner {
                     _ = req.cancellation.cancelled() => {
                         drop(route);
                         drop(start);
-                        if callback.method == "turn.execute_host_tool" { let _ = work.await; }
+                        if drain { work.await?; }
                         return Err(rejected());
                     }
                     r = &mut start => {
                         drop(route);
                         cancel.cancel();
-                        // Settle an admitted Host tool even if the peer vanished during approval.
-                        if callback.method == "turn.execute_host_tool" { let _ = work.await; }
+                        if drain { work.await?; }
                         r.map_err(fault)?;
                         return Err(rejected());
                     }
@@ -240,24 +242,30 @@ impl ProcessExternalAgentRunner {
             let result = match result {
                 Ok(value) => value,
                 Err(error) => {
-                    if let Some(id) = &callback.id {
-                        self.transport.reply(id, None).map_err(fault)?;
+                    if let Some(id) = &callback.id
+                        && let Err(reason) = self.transport.reply(id, None)
+                    {
+                        tracing::warn!(%reason, "failed to reject process driver callback");
                     }
                     return Err(error);
                 }
             };
             if turn.completed {
                 drop(route);
-                self.transport
-                    .reply(callback.id.as_ref().ok_or_else(rejected)?, Some(result))
-                    .map_err(fault)?;
                 // claim_terminal cancels the Turn token even on success. Keep the
                 // RPC alive for its terminal response, without restoring callbacks.
-                return tokio::time::timeout(self.transport.call_timeout, start)
-                    .await
-                    .map_err(|_| fault("process driver completion timed out"))?
-                    .map(|_| ())
-                    .map_err(fault);
+                let id = callback.id.as_ref().ok_or_else(rejected)?;
+                let handshake = async {
+                    self.transport.reply(id, Some(result))?;
+                    tokio::time::timeout(self.transport.call_timeout, start)
+                        .await
+                        .map_err(|_| Failure::Timeout)?
+                };
+                if let Err(reason) = handshake.await {
+                    tracing::warn!(%reason, turn_id = %req.turn_id,
+                        "driver.turn.start handshake failed after Host claimed Completed");
+                }
+                return Ok(());
             }
             if let Some(id) = &callback.id {
                 self.transport.reply(id, Some(result)).map_err(fault)?;
@@ -300,6 +308,9 @@ impl Turn<'_> {
         callback: &Callback,
         cancel: CancellationToken,
     ) -> Result<Value, Fault> {
+        if cancel.is_cancelled() {
+            return Err(rejected());
+        }
         let sink = &self.req.sink;
         let raw = callback.params.get();
         match callback.method.as_str() {
@@ -351,6 +362,12 @@ impl Turn<'_> {
                     arguments: Value,
                 }
                 let call: Execute = serde_json::from_str(raw).map_err(|_| rejected())?;
+                if self.wave.index.is_some() {
+                    self.flush(Usage::default(), None).await?;
+                    if cancel.is_cancelled() {
+                        return Err(rejected());
+                    }
+                }
                 let result = sink
                     .execute_host_tool(&call.name, call.arguments, cancel)
                     .await?;

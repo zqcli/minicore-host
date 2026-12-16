@@ -7,7 +7,9 @@
 //! `turn.observed_tool` (name, arguments, outcome, output) and `turn.wave_finish`
 //! (optional usage) may be notifications. `turn.remote_session` (remote_session_id),
 //! `turn.execute_host_tool` (name, arguments) and `turn.try_complete` require a
-//! request ID. Finish the open wave before attempting completion; on `completed:
+//! request ID. A Host tool closes any open wave first. Drivers must service
+//! concurrent tool and gate RPCs while waiting for callbacks; driver Turns have
+//! their own `max_concurrency` pool. Finish the open wave before completion; on `completed:
 //! false`, use the returned steering text to continue the same Turn.
 mod adapters;
 mod driver;

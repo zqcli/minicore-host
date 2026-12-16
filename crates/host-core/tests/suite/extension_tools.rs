@@ -1012,13 +1012,21 @@ async fn process_tool_gate_and_observer_follow_real_directory_reload() {
 
 // Each declaration starts its own interpreter. No ACP or MCP dependencies.
 const ECOSYSTEM: &str = r#"
-import json, sys
+import json, os, sys
 mode = sys.argv[1]
+if mode == 'environment':
+    assert os.environ['HOST_ENV_PROBE'] == '1' and 'EXTRA_SECRET' not in os.environ
 previous = None
 def write(**frame):
     print(json.dumps(dict(jsonrpc='2.0', **frame)))
 def callback(method, token, bad=False, **params):
     write(method='turn.'+method, id=method, params=dict(callback_token=token, **params))
+    if mode == 'nested' and method == 'execute_host_tool':
+        for expected, result in [('hook.before_toolcall', dict(decision='allow')),
+                                 ('tools.call', dict(status='completed',output='python echo'))]:
+            request = json.loads(sys.stdin.readline())
+            assert request['method'] == expected
+            write(id=request['id'], result=result)
     reply = json.loads(sys.stdin.readline())
     assert reply['id'] == method and reply['jsonrpc'] == '2.0'
     if bad:
@@ -1038,9 +1046,9 @@ for line in sys.stdin:
             if mode == 'quota':
                 assert 'quota' in p['grants']
                 result['supports_quota'] = True
-        elif plugin == 'echo':
+        if plugin == 'echo' or mode == 'nested':
             result['tools'] = [dict(name='extension_echo',description='echo',input_schema={'type':'object'})]
-        elif plugin == 'policy':
+        if plugin == 'policy' or mode == 'nested':
             result['hooks'] = [dict(hook_id='check',point='toolcall.before',priority=10)]
         elif plugin == 'panel':
             result['commands'] = [dict(name='show',description='Show list',requires_session=False)]
@@ -1075,6 +1083,8 @@ for line in sys.stdin:
             else:
                 assert p['resume_remote_session_id'] == 'remote-1'
             callback('observed_tool',token,name='observed',arguments={},outcome='success',output='peer')
+            if mode == 'nested':
+                callback('delta',token,channel='text',delta='before tool')
             tool = callback('execute_host_tool',token,name='extension_echo',arguments={'block':False})
             assert tool == dict(outcome='success',output='python echo')
             if mode == 'mixed':
@@ -1109,6 +1119,66 @@ fn driver_directory(mode: &str) -> Directory {
             "grants":{"commands":true},"required":{"commands":["show"]}});
     }
     dir
+}
+
+#[tokio::test]
+async fn first_process_launch_excludes_embedding_credentials() {
+    if std::env::var_os("HOST_ENV_PROBE").is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "extension_tools::first_process_launch_excludes_embedding_credentials",
+            ])
+            .env("HOST_ENV_PROBE", "1")
+            .env("EXTRA_SECRET", "synthetic")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    assert!(std::env::var_os("EXTRA_SECRET").is_some());
+    let builder = HostResourceBuilder::builtins()
+        .unwrap()
+        .with_excluded_env_names(["EXTRA_SECRET".into()]);
+    let dir = driver_directory("environment");
+    let host = dir.open(&builder).await;
+    let connection = host.connect().unwrap();
+    stop_fixture(&host, &connection.caller()).await;
+}
+
+#[tokio::test]
+async fn single_slot_driver_calls_own_gate_and_tool_after_committing_delta() {
+    let mut dir = driver_directory("nested");
+    dir.file["extensions"]
+        .as_object_mut()
+        .unwrap()
+        .remove("echo");
+    let mock = &mut dir.file["extensions"]["mock"];
+    mock["process"]["max_concurrency"] = json!(1);
+    mock["grants"] = json!({"driver":true,"tools":true,"hooks_before_toolcall":true});
+    mock["required"] = json!({"driver":true,"tools":[NAME],"hooks_before_toolcall":["check"]});
+    let host = dir.open(&HostResourceBuilder::builtins().unwrap()).await;
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+    let target = default_target(&host, &caller);
+    send(&host, &caller, &target, "nested");
+    assert_driver_completed(&host, &caller, &target, 1).await;
+    let history = crate::support::all_history(&host, &caller, &target)
+        .await
+        .unwrap();
+    let mut rows = history.iter();
+    assert!(rows.any(|row| {
+        let HistoryItemData::Assistant { response } = &row.item else {
+            return false;
+        };
+        matches!(response.content.as_slice(),
+            [minicore_host_runtime::model::AssistantPart::Text(text)] if text.as_ref() == "before tool")
+    }));
+    assert!(rows.any(|row| matches!(&row.item,
+        HistoryItemData::ToolResult { tool_call_id, result, .. }
+            if tool_call_id.as_str() == "hc_0" && result.output.content().as_str() == "python echo"
+    )));
+    stop_fixture(&host, &caller).await;
 }
 
 async fn assert_driver_completed(

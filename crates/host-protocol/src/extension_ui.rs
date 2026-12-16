@@ -161,11 +161,18 @@ fn optional_text(value: &Option<String>) -> Result<(), ValidationError> {
     value.as_deref().map_or(Ok(()), text)
 }
 
-// Actions are addressed by (item_id, id), so different items can share an action.
-fn validate_actions(actions: &[ExtensionViewAction]) -> Result<(), ValidationError> {
-    limit("actions", actions.len(), MAX_ACTIONS)?;
+/// Actions are addressed by (item_id, id), so different items can share an action.
+pub fn validate_actions(actions: &[ExtensionViewAction]) -> Result<(), ValidationError> {
+    validate_action_group(actions, &[])
+}
+
+fn validate_action_group(
+    actions: &[ExtensionViewAction],
+    extra: &[ExtensionViewAction],
+) -> Result<(), ValidationError> {
+    limit("actions", actions.len() + extra.len(), MAX_ACTIONS)?;
     let mut ids = HashSet::new();
-    for action in actions {
+    for action in actions.iter().chain(extra) {
         text(&action.id)?;
         if action.id.trim().is_empty() || !ids.insert(&action.id) {
             return Err(invalid("empty or duplicate action id"));
@@ -177,6 +184,15 @@ fn validate_actions(actions: &[ExtensionViewAction]) -> Result<(), ValidationErr
 }
 
 impl ExtensionView {
+    /// Command and view actions share the same item-less target.
+    pub fn validate_command_actions(
+        &self,
+        extra: &[ExtensionViewAction],
+    ) -> Result<(), ValidationError> {
+        let (Self::List { actions, .. } | Self::Detail { actions, .. }) = self;
+        validate_action_group(actions, extra)
+    }
+
     pub fn validate(&self) -> Result<(), ValidationError> {
         match self {
             Self::List {

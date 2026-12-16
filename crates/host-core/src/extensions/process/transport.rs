@@ -78,6 +78,7 @@ struct Shared {
     replies: mpsc::Sender<Vec<u8>>,
     state: Mutex<State>,
     slots: Arc<Semaphore>,
+    turn_slots: Arc<Semaphore>,
     cancellation: Notify,
     shutdown: CancellationToken,
     failed: CancellationToken,
@@ -121,6 +122,7 @@ impl Shared {
             std::mem::take(&mut state.pending)
         };
         self.slots.close();
+        self.turn_slots.close();
         let deadline = pending
             .values()
             .filter_map(|entry| entry.cancel_deadline)
@@ -301,12 +303,19 @@ impl ProcessTransport {
             replies,
             state: Mutex::default(),
             slots: Arc::new(Semaphore::new(config.max_concurrency)),
+            turn_slots: Arc::new(Semaphore::new(config.max_concurrency)),
             cancellation: Notify::new(),
             shutdown: CancellationToken::new(),
             failed: CancellationToken::new(),
         });
         let (requests, rx) = mpsc::channel(config.max_concurrency);
-        let (cancel, controls) = mpsc::channel(config.max_concurrency);
+        // Both pools can cancel all outstanding requests at once.
+        let (cancel, controls) = mpsc::channel(
+            config
+                .max_concurrency
+                .saturating_mul(2)
+                .min(Semaphore::MAX_PERMITS),
+        );
         let (finished, reaped) = watch::channel(None);
         let grace = config.shutdown_timeout;
         let owner = shared.clone();
@@ -421,9 +430,13 @@ impl ProcessTransport {
         budget: Duration,
     ) -> Result<R, Failure> {
         timeout(budget, async {
-            let permit = self
-                .shared
-                .slots
+            // A Turn can await a tool and its gate on this very connection.
+            let slots = if method == "driver.turn.start" {
+                &self.shared.turn_slots
+            } else {
+                &self.shared.slots
+            };
+            let permit = slots
                 .clone()
                 .acquire_owned()
                 .await
