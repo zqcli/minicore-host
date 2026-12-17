@@ -986,8 +986,11 @@ async fn process_tool_gate_and_observer_follow_real_directory_reload() {
         HostReloadResult::Failed { .. }
     ));
     assert_eq!(
-        std::fs::read_to_string(&rejected_log).unwrap(),
-        "shutdown\n"
+        std::fs::read_to_string(&rejected_log)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        ["shutdown"]
     );
     assert_eq!(
         host.extensions(&caller).unwrap().packages[0].health,
@@ -1146,7 +1149,13 @@ async fn processes_start_by_dependency_level_then_id() {
     }
     let host = dir.open(&HostResourceBuilder::builtins().unwrap()).await;
     let connection = host.connect().unwrap();
-    assert_eq!(std::fs::read_to_string(log).unwrap(), "mock\nzulu\necho\n");
+    assert_eq!(
+        std::fs::read_to_string(log)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        ["mock", "zulu", "echo"]
+    );
     stop_fixture(&host, &connection.caller()).await;
 }
 

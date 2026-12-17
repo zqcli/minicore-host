@@ -65,7 +65,10 @@ pub(super) fn spawn_io_loops(
     if let Some(stderr) = stderr {
         let err_inner = Arc::clone(inner);
         tasks.push(tokio::spawn(async move {
-            stderr_loop(&err_inner.stderr_tail, stderr).await;
+            tokio::select! {
+                _ = err_inner.force_cancel.cancelled() => {},
+                _ = stderr_loop(&err_inner.stderr_tail, stderr) => {},
+            }
         }));
     }
 
