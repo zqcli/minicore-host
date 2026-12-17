@@ -1,12 +1,20 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.22.1` · **Updated**: `2026-12-16`
+> - **Baseline**: `0.23.0` · **Updated**: `2026-12-17`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
 
 ## Unreleased
+
+## [0.23.0] - 2026-12-17
+
+- **Breaking — usage:** Removed `QuotaProvider`, `usage.quota` (58 → 57 resource RPCs), `UsageQuota*`/`Quota*` DTOs, `packages[].quota`, `grants.quota`/`required.quota`, process `quota.query` and `ext-agy` account probes. `usage.query` reads the local ledger. AGY quota inspection belongs to a frontend modal plugin.
+- **Breaking — configuration:** Move `host.json.extensions` to [standalone `<config-dir>/extensions.json`](docs/guide.md#configure-packages) and nest backend settings under `backend`. The old field is rejected. Host ignores `ui` and excludes it from the configuration fingerprint. Duplicate extension IDs, positional arrays in place of objects and ambiguous built-in entries without `backend` fail validation.
+- **Dependencies:** Each entry can declare `depends_on` alongside `enabled` and `backend`. Host rejects duplicate, self, missing and cyclic dependencies, and enabled entries depending on disabled ones. Processes start by topological level, then ID.
+- **Breaking — commands:** `extension_call.rs` replaces `extension_ui.rs` and its presentation DTOs (`ExtensionView*`, actions and warnings). Commands take business arguments, `revision_token` and `cursor`, and return `data` with optional `revision_token` and `next_cursor`. `ExtensionCommandDescription.requires_session` becomes `scope: "host" | "session"`. Host-scoped calls reject `session` and `expected_session_revision` and omit `session` from process requests.
+- **Breaking — process protocol:** `EXT_PROTOCOL_VERSION = 2`. Host checks `ext_protocol_version` in the `ext.initialize` response before decoding the full declaration.
 
 ## [0.22.1] - 2026-12-16
 

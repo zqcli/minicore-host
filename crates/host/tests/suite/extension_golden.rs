@@ -156,7 +156,6 @@ mod agy {
         assert_eq!(package.kind, ExtensionKind::Builtin);
         assert_eq!(package.health, ExtensionHealthState::Ready);
         assert!(package.enabled);
-        assert!(package.quota);
         assert_eq!(
             package.external_agent,
             Some(ExternalAgentCapabilityDescription {

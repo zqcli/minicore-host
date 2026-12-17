@@ -1,7 +1,7 @@
 # Host Redundancy Review
 
 > - **Purpose**: Record the cause, implemented simplifications and retained boundaries from the audit prompted by redundant Responses replay integrity machinery.
-> - **Baseline**: `0.17.10`, audited commit [`bded8d9`](https://github.com/zqcli/minicore-host/commit/bded8d964678c4a36d9714db3109ee9d3efa0d4c) · **Updated**: `2026-12-15`
+> - **Baseline**: `0.23.0`, audited commit [`bded8d9`](https://github.com/zqcli/minicore-host/commit/bded8d964678c4a36d9714db3109ee9d3efa0d4c) · **Updated**: `2026-12-17`
 > - **Update when**: A finding or its relevant contract changes. Keep reusable engineering rules in [rules.md](rules.md), not in this report.
 > - **Archive note (`0.22.0`)**: Historical audit snapshot from `0.17.10` (5-crate workspace). ACP and AGY modules moved into [`crates/ext-acp`](../crates/ext-acp/README.md) and [`crates/ext-agy`](../crates/ext-agy/README.md) in `0.20.0`, and further simplifications landed in `0.22.0` (see [CHANGELOG.md](../CHANGELOG.md)); broken ACP paths below are redirected to their current crate locations while preserving the original audit record.
 
@@ -236,12 +236,9 @@ is formatted; it was not part of every model request.
 | Bridge synchronization before ACP process reuse | **Keep.** Existing synchronization also repairs externally modified plugin files before a Turn. Moving it to spawn changes that repair behavior, and there is no established contract that a live backend only reads these files at spawn. No unsupported lifecycle assumption is introduced. |
 | `CompactionCandidate.request` | **Removed.** The candidate no longer retains an unused complete request. Temporary projection still validates the candidate, drives continuation fallback and estimates NoProgress. The Host prepares the next prompt after owner commit and prefix refresh. Removing this public Rust field is an API break, not a storage/wire change. |
 
-An adjacent correctness issue in [ACP quota caching](../crates/ext-agy/src/quota.rs)
-is fixed: the private structured key now includes auth method, explicit environment
-and the isolated usage home in addition to profile/directory/command. Configurations
-that probe different accounts/environments no longer share results. The existing
-subprocess cache remains useful. Keys are not serialized or Debug-formatted; real
-mock-AGY process tests check cache separation, reuse and public-response redaction.
+At the audited revision, the ACP quota cache key was extended to isolate auth
+methods, environments and usage homes. Host 0.23.0 removed the probe and cache
+entirely; see the [release history](../CHANGELOG.md#0230---2026-12-17).
 
 ## Mechanisms deliberately retained
 

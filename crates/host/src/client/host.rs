@@ -85,14 +85,6 @@ impl HostClient {
     ) -> Result<UsageQueryResult, CallError> {
         self.call(QueryUsage(request), options).await
     }
-    /// On-demand account quota query for configured external agent profiles.
-    pub async fn usage_quota(
-        &self,
-        request: UsageQuotaRequest,
-        options: CallOptions,
-    ) -> Result<UsageQuotaResult, CallError> {
-        self.call(QueryUsageQuota(request), options).await
-    }
     pub async fn workspace_roots(&self, options: CallOptions) -> Result<DirectoryRoots, CallError> {
         self.call(WorkspaceRoots(EmptyRequest {}), options).await
     }

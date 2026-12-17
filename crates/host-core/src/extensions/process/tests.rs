@@ -29,12 +29,16 @@ def reply(req, **result):
 def output(req, chunk='started'):
     send(method='tool.output', params=dict(invocation_id=req['id'],stream='stderr',chunk=chunk))
 init = read()
-assert init['method'] == 'ext.initialize' and init['params']['ext_protocol_version'] == 1
+assert init['method'] == 'ext.initialize' and init['params']['ext_protocol_version'] == 2
 assert 'HOME' not in os.environ and os.environ['FIXTURE_PUBLIC'] == 'ok'
 name = mode if mode in ['bash','bad.name'] else 'echo_test'
 tools = [dict(name=name,description='echo',input_schema={})]
 if mode == 'duplicate': tools *= 2
-reply(init, ext_protocol_version=1, tools=tools,
+if mode == 'legacy':
+    reply(init, ext_protocol_version=1, commands=[dict(name='show',description='legacy',requires_session=True)])
+    assert read()['method'] == 'ext.shutdown'
+    sys.exit(0)
+reply(init, ext_protocol_version=2, tools=tools,
       hooks=[dict(hook_id='policy',point='toolcall.before'),dict(hook_id='prefix',point='prompt.before')])
 while True:
     req = read()
@@ -311,6 +315,18 @@ async fn excludes_inherited_names_and_rejects_reinjection() {
     let mut cfg = config("normal");
     cfg.env.insert("HOME".into(), "fixture-value".into());
     assert!(launch(cfg).await.is_err());
+}
+
+#[tokio::test]
+async fn rejects_legacy_version_before_decoding_legacy_commands() {
+    let Err(error) = launch(config("legacy")).await else {
+        panic!("legacy version accepted")
+    };
+    assert!(
+        error
+            .message()
+            .contains("unsupported extension protocol version 1; expected 2")
+    );
 }
 
 #[tokio::test]

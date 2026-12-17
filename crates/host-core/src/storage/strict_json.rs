@@ -9,7 +9,7 @@ use std::fmt;
 // also avoids interpreting an actual object key as serde_json's private numeric
 // transport marker. Duplicate fields are rejected before any map can overwrite.
 // Raw subtrees borrow the input; only the resulting Value owns decoded content.
-struct ObjectFields<'a>(Vec<(String, &'a RawValue)>);
+pub(crate) struct ObjectFields<'a>(pub(crate) Vec<(String, &'a RawValue)>);
 impl<'de> Deserialize<'de> for ObjectFields<'de> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct FieldsVisitor;

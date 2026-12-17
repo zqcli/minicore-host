@@ -20,7 +20,7 @@ mod filesystem;
 mod journal;
 mod objects;
 mod records;
-mod strict_json;
+pub(crate) mod strict_json;
 #[doc(hidden)]
 pub mod testing;
 mod tree;

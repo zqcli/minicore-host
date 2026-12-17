@@ -3,11 +3,9 @@ use super::{
     transport::{Failure, ProcessLaunchConfig, ProcessTransport, fault},
 };
 use crate::{
-    DriverQuotaTarget, QuotaQueryFuture, UsageQuotaRequest, UsageQuotaResult,
     extensions::{
         CommandContext, CommandOutput, CommandProvider, ExtensionHealth, ExtensionInstance,
-        ExtensionInstanceId, PackageRegistrar, QuotaProvider, ToolBindContext, ToolProvider,
-        invalid,
+        ExtensionInstanceId, PackageRegistrar, ToolBindContext, ToolProvider, invalid,
     },
     hooks::*,
 };
@@ -17,7 +15,7 @@ use minicore_host_runtime::tools::{
     Tool, ToolContext, ToolError, ToolExecutionOutcome, ToolFuture, ToolInvocation, ToolName,
     ToolOutput, ToolSpec,
 };
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -49,10 +47,25 @@ impl ProcessExtensionInstance {
         }
         let transport = Arc::new(ProcessTransport::spawn(&config, excluded_env_names)?);
         let handshake = transport
-            .request::<_, InitializeResult>("ext.initialize", &params, None, config.startup_timeout)
+            .request::<_, Box<RawValue>>("ext.initialize", &params, None, config.startup_timeout)
             .await
             .map_err(fault)
-            .and_then(|result| {
+            .and_then(|raw| {
+                // Reject old versions before decoding version-specific declarations.
+                #[derive(serde::Deserialize)]
+                struct Version {
+                    ext_protocol_version: u32,
+                }
+                let version: Version = serde_json::from_str(raw.get())
+                    .map_err(|_| fault(transport.invalid_response()))?;
+                if version.ext_protocol_version != EXT_PROTOCOL_VERSION {
+                    return Err(invalid(format!(
+                        "unsupported extension protocol version {}; expected {EXT_PROTOCOL_VERSION}",
+                        version.ext_protocol_version
+                    )));
+                }
+                let result = serde_json::from_str(raw.get())
+                    .map_err(|_| fault(transport.invalid_response()))?;
                 validate(&result, &params.grants)?;
                 Ok(result)
             });
@@ -101,14 +114,6 @@ impl ProcessExtensionInstance {
                 &self.declarations,
             )?))?;
         }
-        if self.declarations.supports_quota {
-            let id = self
-                .extension
-                .as_str()
-                .parse()
-                .map_err(|_| invalid("invalid process quota ID"))?;
-            registrar.register_quota(id, Arc::new(ProcessQuotaProvider(self.transport.clone())))?;
-        }
         if !self.declarations.tools.is_empty() {
             registrar.register_tool_provider(self.tool_provider())?;
         }
@@ -147,49 +152,12 @@ impl ProcessExtensionInstance {
     }
 }
 
-struct ProcessQuotaProvider(Arc<ProcessTransport>);
-
-impl QuotaProvider for ProcessQuotaProvider {
-    fn query_quota(
-        &self,
-        request: UsageQuotaRequest,
-        targets: Vec<DriverQuotaTarget>,
-        cancel: CancellationToken,
-    ) -> QuotaQueryFuture<'_> {
-        Box::pin(async move {
-            let params = QuotaQueryParams {
-                request,
-                targets: targets
-                    .into_iter()
-                    .map(|target| QuotaQueryTarget {
-                        agent_name: target.agent_name,
-                        source: target.source,
-                        external_agent: target.external_agent,
-                    })
-                    .collect(),
-            };
-            let reply: QuotaQueryResult = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Err(fault("extension quota query cancelled")),
-                result = self.0.request("quota.query", &params, None, self.0.call_timeout) => result.map_err(fault)?,
-            };
-            Ok(UsageQuotaResult {
-                profiles: reply.profiles,
-            })
-        })
-    }
-}
-
 fn validate(result: &InitializeResult, grants: &[String]) -> Result<(), Fault> {
-    if result.ext_protocol_version != EXT_PROTOCOL_VERSION {
-        return Err(invalid("unsupported extension protocol version"));
-    }
     let granted = |key: &str| grants.iter().any(|g| g == key);
     if (!result.tools.is_empty() && !granted("tools"))
         || (!result.commands.is_empty() && !granted("commands"))
         || (result.supports_driver && !granted("driver"))
         || (!result.supports_driver && (result.system_prompt_append || result.compaction))
-        || (result.supports_quota && !granted("quota"))
     {
         return Err(invalid("ungranted extension capability"));
     }

@@ -30,7 +30,7 @@ async fn extension_commands_have_direct_and_stdio_parity_without_a_session() {
             vec![ExtensionCommandDescription {
                 name: "details".into(),
                 description: "Details".into(),
-                requires_session: false,
+                scope: ExtensionCommandScope::Host,
             }]
         }
         fn call(
@@ -40,12 +40,8 @@ async fn extension_commands_have_direct_and_stdio_parity_without_a_session() {
             Box::pin(async move {
                 Ok(CommandOutput {
                     data: ctx.args.unwrap(),
-                    revision_token: None,
-                    next_cursor: None,
-                    actions: vec![],
-                    raw_view: Some(json!({"kind":"detail","title":"Details","sections":[
-                        {"kind":"markdown","content":"Hello"}
-                    ]})),
+                    revision_token: ctx.revision_token,
+                    next_cursor: ctx.cursor,
                 })
             })
         }
@@ -69,12 +65,13 @@ async fn extension_commands_have_direct_and_stdio_parity_without_a_session() {
         command: "details".into(),
         args: Some(json!({"greeting":"Hello"})),
         session: None,
-        action: None,
-        cursor: None,
+        revision_token: Some("r1".into()),
+        cursor: Some("page2".into()),
     };
     let local = direct.extension_call(request()).await.unwrap();
     assert_eq!(local.data, json!({"greeting":"Hello"}));
-    assert!(matches!(local.view, Some(ExtensionView::Detail { .. })));
+    assert_eq!(local.revision_token.as_deref(), Some("r1"));
+    assert_eq!(local.next_cursor.as_deref(), Some("page2"));
     let observer = HostClient::in_process(host.clone()).unwrap();
     assert!(
         matches!(observer.extension_call(request()).await, Err(CallError::Business(f)) if f.kind()==Some(FaultKind::HostAccessReadOnly))
@@ -86,7 +83,8 @@ async fn extension_commands_have_direct_and_stdio_parity_without_a_session() {
     let result = remote.extension_call(req.clone()).await.unwrap();
     assert_eq!(result.operation_id, req.operation_id);
     assert_eq!(result.data, local.data);
-    assert_eq!(result.view, local.view);
+    assert_eq!(result.revision_token, local.revision_token);
+    assert_eq!(result.next_cursor, local.next_cursor);
     remote.close();
     server.await.unwrap().unwrap();
 }

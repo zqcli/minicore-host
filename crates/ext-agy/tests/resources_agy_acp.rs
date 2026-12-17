@@ -28,8 +28,6 @@ fn agy_builder() -> Result<HostResourceBuilder, Fault> {
 mod compaction;
 #[path = "resources_agy_acp/config.rs"]
 mod config;
-#[path = "resources_agy_acp/quota.rs"]
-mod quota;
 #[path = "resources_agy_acp/security.rs"]
 mod security;
 #[path = "resources_agy_acp/storage.rs"]
@@ -44,43 +42,6 @@ import time
 import urllib.error
 import urllib.request
 
-# Mode 1: global profile flags precede `usage --json`.
-if sys.argv[-2:] == ["usage", "--json"]:
-    quota_log = os.environ.get("MOCK_AGY_QUOTA_LOG")
-    if quota_log:
-        with open(quota_log, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(sys.argv[1:-2]) + "\n")
-    payload = {
-        "command": {
-            "data": {
-                "groups": [
-                    {
-                        "name": "Gemini Pro",
-                        "description": "High-capability Gemini models",
-                        "buckets": [
-                            {
-                                "id": "five_hour",
-                                "name": "5-Hour Window",
-                                "remaining_fraction": float(os.environ.get("MOCK_AGY_QUOTA_FRACTION", "0.75")),
-                                "reset_time": "2026-12-08T18:00:00Z",
-                            },
-                            {
-                                "id": "weekly",
-                                "name": "Weekly Window",
-                                "remaining_fraction": 1.0,
-                                "reset_time": "1970-01-01T00:00:00Z",
-                            },
-                        ],
-                    }
-                ]
-            }
-        }
-    }
-    sys.stdout.write(json.dumps(payload) + "\n")
-    sys.stdout.flush()
-    sys.exit(0)
-
-# Mode 2: `agy acp ...`
 log_path = os.environ.get("MOCK_AGY_LOG")
 write_lock = threading.Lock()
 log_lock = threading.Lock()
@@ -912,7 +873,7 @@ fn assistant_texts(items: &[HistoryRecordData]) -> String {
 }
 
 #[tokio::test]
-async fn agy_acp_end_to_end_streaming_mcp_tools_usage_prompt_isolation_and_quota() {
+async fn agy_acp_end_to_end_streaming_mcp_tools_usage_prompt_isolation() {
     let root = tempfile::tempdir().unwrap();
     let workspace = root.path().join("workspace");
     let profile_dir = root.path().join("agy-profile-test");
@@ -1406,31 +1367,6 @@ async fn agy_acp_end_to_end_streaming_mcp_tools_usage_prompt_isolation_and_quota
         "from AGY\n"
     );
 
-    // On-demand `usage.quota` RPC
-    let quota = host
-        .usage_quota(
-            &caller,
-            UsageQuotaRequest {
-                force: true,
-                profile: None,
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(quota.profiles.len(), 1);
-    let profile_row = &quota.profiles[0];
-    assert_eq!(profile_row.profile, "agy-profile-test");
-    assert_eq!(profile_row.status, QuotaStatus::Ok);
-    assert_eq!(profile_row.groups.len(), 1);
-    assert_eq!(profile_row.groups[0].buckets.len(), 2);
-    assert!((profile_row.groups[0].buckets[0].remaining_pct - 75.0).abs() < 0.01);
-    assert_eq!(
-        profile_row.groups[0].buckets[0].resets_at.as_deref(),
-        Some("2026-12-08T18:00:00Z")
-    );
-    // Sentinel epoch timestamp must normalize to None
-    assert_eq!(profile_row.groups[0].buckets[1].resets_at, None);
-
     // Strict model enforcement (zero fallback!): nonexistent AGY model must fail explicitly
     let bad_agent = host
         .create_agent_async(
@@ -1768,23 +1704,6 @@ async fn live_standard_agy_gemini_4_hydrogen_e2e() {
         "expected `agy · default` attribution, got {:?}",
         usage.by_key
     );
-
-    // Verify usage.quota on standard AGY profile
-    let quota = host
-        .usage_quota(
-            &caller,
-            UsageQuotaRequest {
-                force: true,
-                profile: None,
-            },
-        )
-        .await
-        .unwrap();
-    println!("[LIVE E2E] Quota: {quota:?}");
-    assert_eq!(quota.profiles.len(), 1);
-    assert_eq!(quota.profiles[0].profile, "default");
-    assert_eq!(quota.profiles[0].status, QuotaStatus::Ok);
-    assert!(!quota.profiles[0].groups.is_empty());
 
     // Turn 2: Follow-up on same ACP session (memory continuity)
     host.send(

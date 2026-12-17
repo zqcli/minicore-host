@@ -262,8 +262,6 @@ pub fn resolve_agy_launch_with_home(
     )
 }
 
-/// Resolve only the public profile identity before quota filtering. Environment
-/// expansion and filesystem inspection belong to the selected launch only.
 pub(super) struct AgyProfile {
     pub name: String,
     root: Option<PathBuf>,
@@ -275,15 +273,6 @@ impl AgyProfile {
         config
             .and_then(|cfg| cfg.entries().iter().find(|(key, _)| key == "profile_dir"))
             .and_then(|(_, value)| value.as_str())
-    }
-
-    /// A bare tilde or a relative dot needs resolution before its name is known.
-    pub(super) fn public_name(config: Option<&ExternalAgentConfig>) -> Option<&str> {
-        match Self::raw_dir(config) {
-            None => Some("default"),
-            Some(raw) if Path::new(raw) == Path::new("~") => None,
-            Some(raw) => Path::new(raw).file_name()?.to_str(),
-        }
     }
 
     pub(super) fn resolve(
@@ -298,7 +287,7 @@ impl AgyProfile {
                 gemini_dir: user_home.join(".gemini"),
             });
         };
-        // ACP runs in the session workspace; quota probes run in the Host directory.
+        // Resolve before ACP changes to the session workspace.
         let root = std::path::absolute(expand_tilde(raw, user_home)).map_err(|e| {
             Fault::new(
                 FaultKind::SessionResourceMissing,
@@ -483,24 +472,6 @@ fn write_if_changed(path: &Path, expected: &str) -> Result<(), Fault> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn quota_names_can_be_filtered_before_resolving_home() {
-        assert_eq!(AgyProfile::public_name(None), Some("default"));
-        for (dir, name) in [
-            (None, Some("default")),
-            (Some("~/profiles/one/"), Some("one")),
-            (Some("~"), None),
-        ] {
-            let raw = AgyConfig {
-                profile_dir: dir.map(str::to_owned),
-                ..Default::default()
-            }
-            .canonical()
-            .unwrap();
-            assert_eq!(AgyProfile::public_name(Some(&raw)), name);
-        }
-    }
 
     #[test]
     fn default_launch_uses_standard_profile_and_bridge_agent() {

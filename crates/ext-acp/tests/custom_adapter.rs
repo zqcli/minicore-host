@@ -118,7 +118,6 @@ async fn custom_acp_turn_on_core_only_host() {
     let snapshot = host.extensions(&caller).unwrap();
     assert_eq!(snapshot.packages.len(), 1);
     assert_eq!(snapshot.packages[0].id.as_str(), id.as_str());
-    assert!(!snapshot.packages[0].quota);
     assert_eq!(
         snapshot.packages[0].external_agent,
         Some(ExternalAgentCapabilityDescription {

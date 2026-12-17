@@ -494,6 +494,7 @@ async fn native_and_mcp_share_policy_hook_and_approval() {
 struct Directory {
     root: tempfile::TempDir,
     file: serde_json::Value,
+    extensions: serde_json::Value,
 }
 impl Directory {
     fn new(server: Option<&Server>, tools: &[&str]) -> Self {
@@ -521,9 +522,18 @@ impl Directory {
         let file = json!({"name":"Test", "logging": LogSettings::default(), "tools":selection(tools),
             "providers":{"fixture":provider},"models":[{"name":"test/model","provider":"fixture",
             "model":"fixture","context_window":128000,"reasoning":["auto"],"supports_tools":true}]});
-        Self { root, file }
+        Self {
+            root,
+            file,
+            extensions: json!({}),
+        }
     }
     fn save(&self) {
+        std::fs::write(
+            self.root.path().join("config/extensions.json"),
+            json!({"extensions": self.extensions}).to_string(),
+        )
+        .unwrap();
         std::fs::write(
             self.root.path().join("config/host.json"),
             self.file.to_string(),
@@ -622,7 +632,7 @@ async fn hot_toggle_removes_only_the_disabled_packages_tools_and_gates() {
     let target = default_target(&host, &caller);
     for (n, enabled) in [(1, true), (2, false), (3, true)] {
         if n > 1 {
-            dir.file["extensions"] = json!({"alpha":{"enabled":enabled}});
+            dir.extensions = json!({"alpha":{"enabled":enabled,"backend":{}}});
             dir.apply(&host, &caller).await;
         }
         let packages = host.extensions(&caller).unwrap().packages;
@@ -668,18 +678,25 @@ async fn invalid_grants_and_missing_required_gate_reject_the_entire_reload() {
     let caller = connection.caller();
     let initial = host.extensions(&caller).unwrap();
     for extensions in [
-        json!({"fixture":{"enabled":false,"required":{"tools":[NAME]}}}),
-        json!({"fixture":{"required":{"hooks_before_toolcall":["missing"]}}}),
-        json!({"fixture":{"grants":{}}}),
-        json!({"typo":{"enabled":false}}),
+        json!({"fixture":{"enabled":false,"backend":{"required":{"tools":[NAME]}}}}),
+        json!({"fixture":{"backend":{"required":{"hooks_before_toolcall":["missing"]}}}}),
+        json!({"fixture":{"backend":{"grants":{}}}}),
+        json!({"typo":{"enabled":false,"backend":{}}}),
+        json!({"fixture":{"ui":{}}}),
+        json!({"panel":{"depends_on":["unknown"]}}),
+        json!({"panel":{"depends_on":["fixture"]},"fixture":{"enabled":false,"backend":{}}}),
     ] {
-        dir.file["extensions"] = extensions;
+        dir.extensions = extensions;
         let HostReloadResult::Failed { error, .. } = dir.reload(&host, &caller).await else {
             panic!("invalid extension was published")
         };
         assert_eq!(error.kind(), Some(FaultKind::HostConfigInvalid));
         assert_eq!(host.extensions(&caller).unwrap(), initial);
     }
+    dir.extensions =
+        json!({"panel":{"ui":{},"depends_on":["fixture"]},"second":{"depends_on":["panel"]}});
+    dir.apply(&host, &caller).await;
+    assert_eq!(host.extensions(&caller).unwrap().packages, initial.packages);
     stop_fixture(&host, &caller).await;
 }
 
@@ -708,7 +725,7 @@ async fn dormant_external_agent_preserves_history_and_recovers_on_reenable() {
     let history = crate::support::all_history(&host, &caller, &target)
         .await
         .unwrap();
-    dir.file["extensions"] = json!({"mock":{"enabled":false}});
+    dir.extensions = json!({"mock":{"enabled":false,"backend":{}}});
     dir.apply(&host, &caller).await;
     assert!(
         host.extensions(&caller)
@@ -739,7 +756,7 @@ async fn dormant_external_agent_preserves_history_and_recovers_on_reenable() {
         serde_json::to_value(after).unwrap(),
         serde_json::to_value(history).unwrap()
     );
-    dir.file["extensions"] = json!({"mock":{"enabled":true,"required":{"driver":true}}});
+    dir.extensions = json!({"mock":{"enabled":true,"backend":{"required":{"driver":true}}}});
     dir.apply(&host, &caller).await;
     send(&host, &caller, &target, "second");
     let turns = settled(&host, &caller, &target, 2).await;
@@ -757,7 +774,7 @@ fn command_request(extension: &str, command: &str) -> ExtensionCallRequest {
         command: command.into(),
         args: None,
         session: None,
-        action: None,
+        revision_token: None,
         cursor: None,
     }
 }
@@ -771,7 +788,7 @@ impl CommandProvider for StaticCommands {
         vec![ExtensionCommandDescription {
             name: self.0.into(),
             description: "Show items".into(),
-            requires_session: false,
+            scope: ExtensionCommandScope::Host,
         }]
     }
     fn call(&self, ctx: CommandContext) -> BoxFuture<'_, Result<CommandOutput, Fault>> {
@@ -781,12 +798,6 @@ impl CommandProvider for StaticCommands {
                 data: json!({"count":1}),
                 revision_token: None,
                 next_cursor: None,
-                actions: vec![],
-                raw_view: Some(ctx.args.unwrap_or_else(|| {
-                    json!({
-                        "kind":"list","title":"Items","items":[{"id":"a","title":"A"}]
-                    })
-                })),
             })
         })
     }
@@ -814,7 +825,7 @@ fn command_registration_is_atomic_and_names_are_package_scoped() {
 }
 
 #[tokio::test]
-async fn commands_without_agents_or_models_keep_data_on_invalid_views() {
+async fn host_commands_reject_session_context_without_resolving_it() {
     let builder = HostResourceBuilder::builtins()
         .unwrap()
         .with_extension(package("demo", |r| {
@@ -837,18 +848,21 @@ async fn commands_without_agents_or_models_keep_data_on_invalid_views() {
         .extension_call(&caller, command_request("demo", "list"))
         .await
         .unwrap();
-    assert!(matches!(result.view, Some(ExtensionView::List { .. })));
     assert_eq!(result.data, json!({"count":1}));
-    for invalid in [
-        json!({"kind":"unknown"}),
-        json!({"kind":"list","title":"x".repeat(131073),"items":[]}),
-    ] {
-        let mut req = command_request("demo", "list");
-        req.args = Some(invalid);
-        let result = host.extension_call(&caller, req).await.unwrap();
-        assert!(result.view.is_none() && result.view_warning.is_some());
-        assert_eq!(result.data, json!({"count":1}));
-    }
+    let mut request = command_request("demo", "list");
+    request.session = Some(SessionRef {
+        agent_id: AgentId::new().unwrap(),
+        session_id: SessionId::new().unwrap(),
+    });
+    let error = host
+        .extension_call(&caller, request.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), Some(FaultKind::SessionInputInvalid));
+    request.session = None;
+    request.expected_session_revision = Some(1);
+    let error = host.extension_call(&caller, request).await.unwrap_err();
+    assert_eq!(error.kind(), Some(FaultKind::SessionInputInvalid));
     stop_fixture(&host, &caller).await;
 }
 
@@ -868,16 +882,15 @@ for line in sys.stdin:
     if method == 'ext.initialize':
         assert p['settings'] == {'mode':'fixture'}
         assert set(p['grants']) == {'tools','hooks.before_toolcall','hooks.observe','commands'}
-        result = dict(ext_protocol_version=1,
-            commands=[dict(name='show',description='Show session',requires_session=True)],
+        result = dict(ext_protocol_version=2,
+            commands=[dict(name='show',description='Show session',scope='session')],
             tools=[dict(name='extension_echo',description='echo',input_schema={'type':'object'})],
             hooks=[dict(hook_id='policy',point='toolcall.before'),dict(hook_id='audit',point='toolcall.finished')])
     elif method == 'command.call':
         assert p['command'] == 'show' and 'cancel' not in p
         assert p['session']['session']['agent_id'] == p['session']['agent_id']
-        result = dict(data=p['session']['session'], revision_token='v1',
-            view=dict(kind='list',title='Sessions',items=[dict(id='one',title='Current',
-                actions=[dict(id='open',label='Open',requires_revision_token=True)])]))
+        assert 'action' not in p and p['revision_token'] == 'v0'
+        result = dict(data=p['session']['session'], revision_token='v1',next_cursor='next')
     elif method == 'hook.before_toolcall':
         result = dict(decision='deny', reason='blocked') if p['arguments']['block'] else dict(decision='allow')
         log(result['decision'])
@@ -917,12 +930,12 @@ async fn process_tool_gate_and_observer_follow_real_directory_reload() {
     let mut dir = Directory::new(Some(&server), &[NAME]);
     let log = dir.root.path().join("events");
     let builder = HostResourceBuilder::builtins().unwrap();
-    dir.file["extensions"] = json!({"python":{
+    dir.extensions = json!({"python":{"backend":{
         "kind":"process", "settings":{"mode":"fixture"},
         "grants":{"tools":true,"hooks_before_toolcall":true,"hooks_observe":true,"commands":true},
         "required":{"tools":[NAME],"hooks_before_toolcall":["policy"],"hooks_observe":["audit"],"commands":["show"]},
         "process":{"command":"python3","args":["-u","-c",PROCESS_FIXTURE,log]}
-    }});
+    }}});
     let host = dir.open(&builder).await;
     let connection = host.connect().unwrap();
     let caller = connection.caller();
@@ -940,14 +953,11 @@ async fn process_tool_gate_and_observer_follow_real_directory_reload() {
     let error = host.extension_call(&caller, req.clone()).await.unwrap_err();
     assert_eq!(error.kind(), Some(FaultKind::SessionConfigConflict));
     req.expected_session_revision = Some(revision);
+    req.revision_token = Some("v0".into());
     let result = host.extension_call(&caller, req).await.unwrap();
     assert_eq!(result.data, json!(target));
     assert_eq!(result.revision_token.as_deref(), Some("v1"));
-    let Some(ExtensionView::List { items, .. }) = result.view else {
-        panic!("missing list")
-    };
-    assert_eq!(items[0].actions[0].id, "open");
-    assert!(items[0].actions[0].requires_revision_token);
+    assert_eq!(result.next_cursor.as_deref(), Some("next"));
     send(&host, &caller, &target, "echo");
     assert_eq!(
         settled(&host, &caller, &target, 1).await[0].outcome,
@@ -969,8 +979,8 @@ async fn process_tool_gate_and_observer_follow_real_directory_reload() {
     );
     wait_for_event(&log, "observe").await;
     let rejected_log = dir.root.path().join("rejected");
-    dir.file["extensions"]["python"]["process"]["args"][3] = json!(rejected_log);
-    dir.file["extensions"]["python"]["required"]["hooks_before_prompt"] = json!(["missing"]);
+    dir.extensions["python"]["backend"]["process"]["args"][3] = json!(rejected_log);
+    dir.extensions["python"]["backend"]["required"]["hooks_before_prompt"] = json!(["missing"]);
     assert!(matches!(
         dir.reload(&host, &caller).await,
         HostReloadResult::Failed { .. }
@@ -983,7 +993,7 @@ async fn process_tool_gate_and_observer_follow_real_directory_reload() {
         host.extensions(&caller).unwrap().packages[0].health,
         ExtensionHealthState::Ready
     );
-    dir.file["extensions"] = json!({"python":{"kind":"process","enabled":false}});
+    dir.extensions = json!({"python":{"backend":{"kind":"process"},"enabled":false}});
     dir.apply(&host, &caller).await;
     assert!(
         host.extensions(&caller).unwrap().packages[0]
@@ -1046,25 +1056,18 @@ for line in sys.stdin:
     if method == 'driver.session.close': continue
     if method == 'ext.initialize':
         plugin = p['extension_id']
-        result = dict(ext_protocol_version=1)
+        if mode == 'ordered':
+            with open(sys.argv[2], 'a') as log:
+                print(plugin, file=log)
+        result = dict(ext_protocol_version=2)
         if plugin == 'mock':
             result.update(supports_driver=True,system_prompt_append=True)
-            if mode == 'quota':
-                assert 'quota' in p['grants']
-                result['supports_quota'] = True
         if plugin == 'echo' or mode == 'nested':
             result['tools'] = [dict(name='extension_echo',description='echo',input_schema={'type':'object'})]
         if plugin == 'policy' or mode == 'nested':
             result['hooks'] = [dict(hook_id='check',point='toolcall.before',priority=10)]
         elif plugin == 'panel':
-            result['commands'] = [dict(name='show',description='Show list',requires_session=False)]
-    elif method == 'quota.query':
-        assert plugin == 'mock' and p['request'] == dict(force=True,profile='account')
-        target, = p['targets']
-        assert target['source'] == plugin
-        bucket = dict(id='daily',name='Daily',remaining_pct=73.5)
-        result = dict(profiles=[dict(source=plugin,profile='account',agents=[target['agent_name']],
-            status='ok',groups=[dict(name='Shared',buckets=[bucket])])])
+            result['commands'] = [dict(name='show',description='Show list',scope='host')]
     elif method == 'tools.call':
         assert plugin == 'echo' and 'callback_token' not in p and p['call_id'].startswith('hc_')
         assert not p['arguments']['block']
@@ -1074,7 +1077,9 @@ for line in sys.stdin:
         result = dict(decision='deny',reason='blocked') if p['arguments']['block'] else dict(decision='allow')
     elif method == 'command.call':
         assert plugin == 'panel' and p['command'] == 'show'
-        result = dict(data='available',view=dict(kind='list',title='Tools',items=[dict(id='echo',title='Echo')]))
+        assert 'session' not in p and 'workspace_root' not in p
+        assert 'revision_token' not in p and 'cursor' not in p
+        result = dict(data='available')
     else:
         assert method == 'driver.turn.start' and plugin == 'mock'
         token = p['callback_token']
@@ -1114,17 +1119,35 @@ for line in sys.stdin:
 fn driver_directory(mode: &str) -> Directory {
     let mut dir = Directory::new(None, &[NAME]);
     let process = json!({"command":"python3","args":["-u","-c",ECOSYSTEM,mode]});
-    dir.file["extensions"] = json!({
-        "mock":{"kind":"process","process":process,"grants":{"driver":true},"required":{"driver":true}},
-        "echo":{"kind":"process","process":process,"grants":{"tools":true},"required":{"tools":[NAME]}}
+    dir.extensions = json!({
+        "mock":{"backend":{"kind":"process","process":process,"grants":{"driver":true},"required":{"driver":true}}},
+        "echo":{"backend":{"kind":"process","process":process,"grants":{"tools":true},"required":{"tools":[NAME]}}}
     });
     if mode == "mixed" {
-        dir.file["extensions"]["policy"] = json!({"kind":"process","process":process,
-            "grants":{"hooks_before_toolcall":true},"required":{"hooks_before_toolcall":["check"]}});
-        dir.file["extensions"]["panel"] = json!({"kind":"process","process":process,
-            "grants":{"commands":true},"required":{"commands":["show"]}});
+        dir.extensions["policy"] = json!({"backend":{"kind":"process","process":process,
+            "grants":{"hooks_before_toolcall":true},"required":{"hooks_before_toolcall":["check"]}}});
+        dir.extensions["panel"] = json!({"backend":{"kind":"process","process":process,
+            "grants":{"commands":true},"required":{"commands":["show"]}}});
     }
     dir
+}
+
+#[tokio::test]
+async fn processes_start_by_dependency_level_then_id() {
+    let mut dir = driver_directory("ordered");
+    let log = dir.root.path().join("order");
+    dir.extensions["echo"]["depends_on"] = json!(["mock"]);
+    dir.extensions["zulu"] = json!({"backend":{"kind":"process","process":dir.extensions["mock"]["backend"]["process"]}});
+    for entry in dir.extensions.as_object_mut().unwrap().values_mut() {
+        entry["backend"]["process"]["args"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(log));
+    }
+    let host = dir.open(&HostResourceBuilder::builtins().unwrap()).await;
+    let connection = host.connect().unwrap();
+    assert_eq!(std::fs::read_to_string(log).unwrap(), "mock\nzulu\necho\n");
+    stop_fixture(&host, &connection.caller()).await;
 }
 
 #[tokio::test]
@@ -1155,11 +1178,8 @@ async fn first_process_launch_excludes_embedding_credentials() {
 #[tokio::test]
 async fn single_slot_driver_calls_own_gate_and_tool_after_committing_delta() {
     let mut dir = driver_directory("nested");
-    dir.file["extensions"]
-        .as_object_mut()
-        .unwrap()
-        .remove("echo");
-    let mock = &mut dir.file["extensions"]["mock"];
+    dir.extensions.as_object_mut().unwrap().remove("echo");
+    let mock = &mut dir.extensions["mock"]["backend"];
     mock["process"]["max_concurrency"] = json!(1);
     mock["grants"] = json!({"driver":true,"tools":true,"hooks_before_toolcall":true});
     mock["required"] = json!({"driver":true,"tools":[NAME],"hooks_before_toolcall":["check"]});
@@ -1201,41 +1221,6 @@ async fn assert_driver_completed(
         "Turn {count}: {:?}",
         turn.fault
     );
-}
-
-#[tokio::test]
-async fn process_quota_is_discovered_and_queried_for_configured_agents() {
-    let mut dir = driver_directory("quota");
-    dir.file["extensions"]["mock"]["grants"]["quota"] = json!(true);
-    dir.file["extensions"]["mock"]["required"]["quota"] = json!(true);
-    let host = dir.open(&HostResourceBuilder::builtins().unwrap()).await;
-    let connection = host.connect().unwrap();
-    let caller = connection.caller();
-    let discovery = host.extensions(&caller).unwrap();
-    assert!(
-        discovery
-            .packages
-            .iter()
-            .any(|p| p.id.as_str() == "mock" && p.quota)
-    );
-    let result = host
-        .usage_quota(
-            &caller,
-            UsageQuotaRequest {
-                force: true,
-                profile: Some("account".into()),
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(result.profiles.len(), 1);
-    let row = &result.profiles[0];
-    assert_eq!(row.source.as_str(), "mock");
-    assert_eq!(row.profile, "account");
-    assert_eq!(row.agents, ["Test"]);
-    assert_eq!(row.status, QuotaStatus::Ok);
-    assert_eq!(row.groups[0].buckets[0].remaining_pct, 73.5);
-    stop_fixture(&host, &caller).await;
 }
 
 #[tokio::test]
@@ -1410,7 +1395,6 @@ async fn six_packages_share_driver_gates_approval_observations_and_command() {
         .await
         .unwrap();
     assert_eq!(panel.data, json!("available"));
-    assert!(matches!(panel.view, Some(ExtensionView::List{items,..}) if items[0].id=="echo"));
     host.send(
         &caller,
         SendMessage::new(

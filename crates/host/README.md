@@ -1,7 +1,7 @@
 # MiniCore Host executable and transports
 
 > - **Purpose**: Standalone Host startup, built-ins and transport ownership.
-> - **Baseline**: `0.22.1` · **Updated**: `2026-12-16`
+> - **Baseline**: `0.23.0` · **Updated**: `2026-12-17`
 > - **Update when**: Changing the executable, built-ins or transport behavior.
 
 `minicore-host` assembles the existing Host owners, canonical persistent storage,
@@ -30,7 +30,8 @@ providers, logging and network use this startup's directory values. Unfinished
 execution and queues are not reconstructed. Another process cannot execute
 against that data root.
 
-`host.json` is required; `agents/*.json` and `roles/*.json` declare separate
+`host.json` is required. Optional `extensions.json` supplies package declarations
+and dependencies; Host ignores `ui`. Files in `agents/*.json` and `roles/*.json` declare separate
 Agents and reusable Roles. Stable Agent keys preserve identity across file
 renames, reloads and restarts. Host ignores frontend files. See the
 [configuration guide](../../docs/guide.md) for complete examples,
@@ -328,12 +329,12 @@ directly in the receipt's `result`.
 
 ## Implemented routing scope
 
-`SUPPORTED_METHODS` contains all 58 SPEC §8 resource routes:
+`SUPPORTED_METHODS` contains all 57 SPEC §8 resource routes:
 
 - Host: `host.info`, `host.config.get`, `host.reload`, `host.shutdown`, `host.extensions`.
-- Extensions: `extension.call` (operates at Host scope; requires operation right, supports optional session targeting, returns structured `data`, optional L1 `view`/`actions`, and `view_warning` on view degradation).
+- Extensions: `extension.call` requires operation right and follows the command's `host` or `session` scope. It returns business `data` and optional `revision_token` and `next_cursor`.
 - Resources & Network: `provider.list`, `model.list`, `network.list`, `network.select`, `tool.list`.
-- Usage: `usage.query`, `usage.quota`.
+- Usage: `usage.query`.
 - Host directory selection: `workspace.roots`, `workspace.list`, `workspace.mkdir`.
 - Session workspace: `workspace.files`, `workspace.status`.
 - Changes: `changes.list`, `changes.diff`.

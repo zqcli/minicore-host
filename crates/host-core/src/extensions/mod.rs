@@ -16,8 +16,8 @@ pub use crate::resources::ExternalAgentCapabilities;
 pub use minicore_host_protocol::OrderedJsonObject;
 pub use shutdown_tracker::ShutdownTracker;
 
-use crate::{QuotaQueryFuture, ToolId, UsageQuotaRequest};
-use minicore_host_protocol::{AgentSource, ExternalAgentConfig, Fault, HostIncarnation, SessionId};
+use crate::ToolId;
+use minicore_host_protocol::{Fault, HostIncarnation, SessionId};
 use minicore_host_runtime::{
     diagnostics::Context,
     tools::{Tool, ToolSpec},
@@ -36,23 +36,6 @@ pub struct ExternalSessionKey {
     pub host_incarnation: HostIncarnation,
     pub driver_id: minicore_host_protocol::ExternalAgentId,
     pub session_id: SessionId,
-}
-
-/// Driver-local configuration, never a quota response or diagnostic payload.
-#[derive(Clone)]
-pub struct DriverQuotaTarget {
-    pub agent_name: String,
-    pub source: AgentSource,
-    pub external_agent: Option<ExternalAgentConfig>,
-}
-
-pub trait QuotaProvider: Send + Sync + 'static {
-    fn query_quota(
-        &self,
-        req: UsageQuotaRequest,
-        targets: Vec<DriverQuotaTarget>,
-        cancel: CancellationToken,
-    ) -> QuotaQueryFuture<'_>;
 }
 
 pub struct ToolBindContext {

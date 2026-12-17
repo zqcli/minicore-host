@@ -1,7 +1,7 @@
 # AGENTS.md
 
 > - **Purpose**: AI agent entry point and progressive-disclosure navigation map for `minicore-host`.
-> - **Baseline**: `0.22.1` · **Updated**: `2026-12-16`
+> - **Baseline**: `0.23.0` · **Updated**: `2026-12-17`
 > - **Update when**: Workspace crate layout, quality-gate commands, doc routes, or non-negotiable rules change. Current package version lives in `Cargo.toml`.
 
 `minicore-host` is the Rust 2024 multi-agent, multi-session backend workspace
@@ -22,12 +22,12 @@ WSS/stdio transports. Current package version and Rust toolchain live in
 
 | Crate | Responsibility (see crate `README.md` for details) |
 |---|---|
-| `crates/host-protocol` | Canonical IDs, snapshots, sanitized `HostConfigDescription` & `UsageQuery*`/`UsageQuota*` DTOs, embedded-`target` RPC request/receipt contracts, and `Fault`/`CallError` (75 registered `FaultKind` leaves) |
+| `crates/host-protocol` | Canonical IDs, snapshots, sanitized `HostConfigDescription` & `UsageQuery*` and `ExtensionCall*` DTOs, 57 resource RPCs, embedded-`target` request/receipt contracts, and `Fault`/`CallError` (75 registered `FaultKind` leaves) |
 | `crates/host-runtime` | Stateless model/tool execution primitives + structured `diagnostics` pipeline (`diagnostic_events!`, no Host owner deps) |
 | `crates/host-provider` | OpenAI-compatible Chat Completions and Responses (SSE/WSS) adapters, coarse HTTP-status error classification, and shared rustls root-store / proxy validators |
 | `crates/host-core` | Direct owners (`Host` -> `AgentOwner` -> `SessionController` with decomposed `session/` sub-modules: `transcript/`, `runner/`, `live_output/`, `compactor/`, `query/`, `diagnostics/`), `control/`, `config/`, `storage/`, `compaction/`, `workspace/`, `local_tools/` (`read`, `write`, `edit`, `apply_patch`, `bash`), `team/` (single-track team collaboration & `agent` tool), `hooks/`, `extensions/`, `runtime_resources/`, and single-ledger event-push `usage/` (`usage/index.json` schema v6) |
 | `crates/ext-acp` | Reusable ACP driver, session pool, projection, compaction and MCP bridge |
-| `crates/ext-agy` | Antigravity ACP adapter, profile isolation, permissions and quota reader |
+| `crates/ext-agy` | Antigravity ACP adapter, profile isolation and permissions |
 | `crates/host` | Shared `default_host_builder()`, typed in-process `HostClient`/`SessionClient`, stdio JSON-RPC, authenticated `serve_wss`/`serve_ws` (`MAX_PREAUTH_WIRE_BYTES = 64 KiB`), and standalone `minicore-host` CLI executable |
 
 ## Documentation (Read On Demand)
@@ -41,7 +41,7 @@ WSS/stdio transports. Current package version and Rust toolchain live in
 | Error codes (`1xxx–4xxx`), `FaultDetails`, `CallError` & `diagnostic_id` | [docs/error-codes.md](docs/error-codes.md) |
 | Project module overview, ownership tree, lock boundaries & invariants | [docs/architecture.md](docs/architecture.md) ([Module overview](docs/architecture.md#module-overview)) |
 | JSON config directory, `default_model` fallback, tool approval | [docs/guide.md](docs/guide.md) |
-| Package discovery, generation leases, `extension.call` and stdio plugins | [Extension features](docs/guide.md#extension-features), [architecture](docs/architecture.md#extension-lifecycle), [SPEC.md](SPEC.md#工具包与加载范围) |
+| `extensions.json`, dependency ordering, generation leases, `extension.call` and stdio plugins | [Extension features](docs/guide.md#extension-features), [architecture](docs/architecture.md#extension-lifecycle), [SPEC.md](SPEC.md#工具包与加载范围) |
 | Quality-gate commands, CI setup, platform prerequisites & release packaging | [docs/development.md](docs/development.md) |
 | Planned features, roadmap and verified backend bugs | [docs/requirements.md](docs/requirements.md) |
 | Release history | [CHANGELOG.md](CHANGELOG.md) |

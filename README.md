@@ -1,7 +1,7 @@
 # minicore-host
 
 > - **Purpose**: Human landing page, quickstart, and top-level documentation index for `minicore-host`.
-> - **Baseline**: `0.22.1` · **Updated**: `2026-12-16`
+> - **Baseline**: `0.23.0` · **Updated**: `2026-12-17`
 > - **Update when**: Quickstart commands, core capabilities, or top-level doc links change. Keep detailed config/approval rules in `docs/guide.md`.
 
 Multi-agent, multi-session Host backend workspace for MiniCore (7 crates). The
@@ -14,10 +14,11 @@ owner-bound `agent` delegation tool.
 The CLI and embedders share `minicore_host::default_host_builder()`. It combines
 native resources with in-process extension packages registered through
 `ExtensionRegistry`. Both features are enabled by default: `ext-acp` provides
-the ACP driver framework; `ext-agy` adds the Antigravity adapter and quota
-reader. Use `host.json` to toggle packages or launch a trusted process plugin
-without rebuilding Host. Discover tools, hooks, commands, quota providers and drivers
-with `host.extensions`; invoke a package command with `extension.call`.
+the ACP driver framework; `ext-agy` adds the Antigravity adapter.
+Use [extensions.json](example-config/extensions.json) to toggle packages,
+declare `depends_on` or launch trusted protocol v2 processes without rebuilding Host.
+Discover tools, hooks, commands and drivers with `host.extensions`; invoke a
+`host` or `session` command with `extension.call`. Frontends own plugin UI.
 See [build options and plugin setup](docs/guide.md#extension-features).
 
 ## Quick start

@@ -4,7 +4,8 @@ use crate::config::{
     default_coding_role_prompt, default_compaction_continuation_prompt, default_compaction_prompt,
     default_host_prompt, default_subagent_prompt,
     directory::{
-        AgentFile, AgentSessionDefaultsFile, HostFile, HostPromptsFile, RoleFile, file_error,
+        AgentFile, AgentSessionDefaultsFile, ExtensionsFile, HostFile, HostPromptsFile, RoleFile,
+        file_error,
     },
     invalid,
     provider_file::{ModelFile, ProviderFile},
@@ -90,7 +91,6 @@ pub fn create_config_directory(
         }],
         tools: tools.clone(),
         model_retries: crate::config::host::default_model_retries(),
-        extensions: BTreeMap::new(),
         max_active_team_members: DEFAULT_MAX_ACTIVE_TEAM_MEMBERS,
         workspace_roots: vec![workspace.clone()],
         network: BTreeMap::new(),
@@ -126,6 +126,10 @@ pub fn create_config_directory(
     let mut created = Vec::new();
     for (path, text) in [
         (root.join("host.json"), json(&host)?),
+        (
+            root.join("extensions.json"),
+            json(&ExtensionsFile::default())?,
+        ),
         (
             root.join("prompts/host.md"),
             format!("{}\n", default_host_prompt()),

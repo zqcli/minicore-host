@@ -4,8 +4,7 @@ use super::*;
 use crate::storage::HistoryRecord;
 use crate::usage::{
     SessionUsageLabels, SessionUsageSink, UsageLedger, UsageQueryRequest, UsageQueryResult,
-    UsageQuotaRequest, UsageQuotaResult, UsageRecordFact, now_unix_ms, read_index_file,
-    write_index_file,
+    UsageRecordFact, now_unix_ms, read_index_file, write_index_file,
 };
 use std::sync::atomic::Ordering;
 
@@ -298,24 +297,6 @@ impl Host {
             }
         }
         Ok(self.ledger().query(&req, now_unix_ms(), &extra))
-    }
-
-    pub async fn usage_quota(
-        &self,
-        caller: &CallerContext,
-        req: UsageQuotaRequest,
-    ) -> Result<UsageQuotaResult, Fault> {
-        let agents: Vec<_> = self.access.read(caller, || {
-            Ok(self.lock_state().agents.values().cloned().collect())
-        })?;
-        let targets: Vec<_> = agents
-            .into_iter()
-            .filter_map(|a| a.quota_target_owned())
-            .collect();
-        if targets.is_empty() {
-            return Ok(UsageQuotaResult::default());
-        }
-        self.resources_owned()?.query_quota(req, targets).await
     }
 }
 

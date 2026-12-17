@@ -87,7 +87,6 @@ operations! {
     ListNetworks, NetworkList, EmptyRequest => Vec<NetworkDescription>, none, |h, c, _p| { h.network_list(&c) };
     SelectNetwork, NetworkSelect, NetworkSelectRequest => NetworkSelectResult, none, |h, c, p| { h.network_select(&c, p) };
     QueryUsage, UsageQuery, UsageQueryRequest => UsageQueryResult, none, |h, c, p| { h.usage_query(&c, p).await };
-    QueryUsageQuota, UsageQuota, UsageQuotaRequest => UsageQuotaResult, none, |h, c, p| { h.usage_quota(&c, p).await };
     WorkspaceRoots, WorkspaceRoots, EmptyRequest => DirectoryRoots, none, |h, c, _p| { h.workspace_roots(&c) };
     WorkspaceList, WorkspaceList, DirectoryListRequest => DirectoryListResult, none, |h, c, p| { h.workspace_list(&c, p).await };
     WorkspaceMkdir, WorkspaceMkdir, DirectoryMkdirRequest => DirectoryMkdirReceipt, op, |h, c, p| { h.workspace_mkdir(&c, p).await };

@@ -67,9 +67,6 @@ pub(crate) struct HostFile {
     pub(crate) models: Vec<ModelFile>,
     #[serde(default = "crate::config::host::default_model_retries")]
     pub(crate) model_retries: u8,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub(crate) extensions:
-        BTreeMap<minicore_host_protocol::ExtensionId, super::ExtensionDeclaration>,
     pub(crate) tools: Vec<ToolBinding>,
     #[serde(default = "crate::config::host::default_max_active_team_members")]
     pub(crate) max_active_team_members: NonZeroUsize,
@@ -299,8 +296,8 @@ fn resolve_host_prompts(
     })
 }
 
-/// Load Host, Agent and Role declarations. Frontend files are never read. Missing
-/// Agent/Role directories mean empty declaration sets; host.json is required.
+/// Load Host, extension, Agent and Role declarations. Missing extensions.json
+/// and Agent/Role directories mean empty declaration sets; host.json is required.
 /// This performs filesystem I/O synchronously and must run outside owner locks.
 pub fn load_config_directory(root: impl AsRef<Path>) -> Result<LoadedConfiguration, Fault> {
     let root = root.as_ref();
@@ -314,6 +311,7 @@ pub fn load_config_directory(root: impl AsRef<Path>) -> Result<LoadedConfigurati
         )));
     }
     let host_path = directory.join("host.json");
+    let extensions_path = directory.join("extensions.json");
     let mut file: HostFile = read_json(&host_path)?;
     let expanded = provider_file::expand(&file.providers, file.models, &mut file.network)
         .map_err(|error| file_error(&host_path, "validate model declarations", error))?;
@@ -326,7 +324,7 @@ pub fn load_config_directory(root: impl AsRef<Path>) -> Result<LoadedConfigurati
         models: expanded.models,
         model_retries: file.model_retries,
         inline_secrets: expanded.inline_secrets,
-        extensions: file.extensions,
+        extensions: read_json_or(&extensions_path, Some(ExtensionsFile::default()))?.extensions,
         tools: file.tools,
         max_active_team_members: file.max_active_team_members,
         workspace_roots: file.workspace_roots,
@@ -334,8 +332,10 @@ pub fn load_config_directory(root: impl AsRef<Path>) -> Result<LoadedConfigurati
         remote: file.remote,
         logging: file.logging,
     };
-    host.validate()
+    host.validate_host()
         .map_err(|error| file_error(&host_path, "validate configuration", error))?;
+    host.validate_extensions()
+        .map_err(|error| file_error(&extensions_path, "validate configuration", error))?;
 
     let mut roles = BTreeMap::new();
     for path in json_files(&directory.join("roles"))? {
@@ -509,9 +509,51 @@ fn json_files(directory: &Path) -> Result<Vec<PathBuf>, Fault> {
     Ok(paths)
 }
 
+#[derive(Default, Serialize)]
+pub(super) struct ExtensionsFile {
+    extensions: BTreeMap<minicore_host_protocol::ExtensionId, super::ExtensionDeclaration>,
+}
+
+impl<'de> Deserialize<'de> for ExtensionsFile {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use crate::storage::strict_json::ObjectFields;
+        use serde::de::Error;
+
+        let ObjectFields(fields) = ObjectFields::deserialize(d)?;
+        let [(key, raw)] = fields.as_slice() else {
+            return Err(D::Error::custom("expected only extensions"));
+        };
+        if key != "extensions" {
+            return Err(D::Error::unknown_field(key, &["extensions"]));
+        }
+        let ObjectFields(entries) = serde_json::from_str(raw.get()).map_err(D::Error::custom)?;
+        let mut extensions = BTreeMap::new();
+        for (id, entry) in entries {
+            let id = id.parse().map_err(D::Error::custom)?;
+            let mut decoder = serde_json::Deserializer::from_str(entry.get());
+            let declaration = super::extensions::object(&mut decoder).map_err(D::Error::custom)?;
+            extensions.insert(id, declaration);
+        }
+        Ok(Self { extensions })
+    }
+}
+
 fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T, Fault> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|error| file_error(path, "read configuration", error))?;
+    read_json_or(path, None)
+}
+
+fn read_json_or<T: DeserializeOwned>(path: &Path, missing: Option<T>) -> Result<T, Fault> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) => {
+            if error.kind() == std::io::ErrorKind::NotFound
+                && let Some(default) = missing
+            {
+                return Ok(default);
+            }
+            return Err(file_error(path, "read configuration", error));
+        }
+    };
     serde_json::from_str(&text).map_err(|error| {
         // Serde's Display can include the supplied scalar (including a secret
         // put in the wrong field). Keep the useful location without echoing it.

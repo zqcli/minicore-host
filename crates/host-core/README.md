@@ -1,7 +1,7 @@
 # In-process owners
 
 > - **Purpose**: Internal architecture and contracts for `minicore-host-core` (`Host -> AgentOwner -> SessionController`).
-> - **Baseline**: `0.22.0` · **Updated**: `2026-12-16`
+> - **Baseline**: `0.23.0` · **Updated**: `2026-12-17`
 > - **Update when**: Changing direct owner modules, extension/hook contracts, persistence/rollback rules, team collaboration, or usage ledger contracts.
 
 `minicore-host-core` owns the Host -> Agent -> SessionController path. The existing Session task drives a whole Turn and calls the internal `host-runtime` model and tool primitives directly. Memory and persistent Sessions share the same queues, configuration binding and result handling. A connection grants access; it never replaces the target's direct owner.
@@ -20,7 +20,9 @@ modes, grants, and lifecycle limits.
 
 `session.rs` keeps `SessionController` and `SessionState` across focused modules under `session/` (`transcript/`, `runner/`, `live_output/`, `compactor/`, `query/`, `diagnostics/`, `input`, `loading`, `metadata`, `close`, `deletion`, `retirement`, and `team_slot`), while crate-root [`observation.rs`](src/observation.rs) owns event and subscription projection. `query/` reads actual retained/saved data. `session/compactor/` prepares a request from the Session's shared history view and retains one manual/automatic commit path. Ordinary steps borrow the same history storage rather than copy a second cumulative history; only actual compaction captures an engine snapshot.
 
-`backend.rs` defines the `HistoryBackend` trait and its `JournalHistory` / `MemoryHistory` implementations (releasing in-memory loaded buffers cleanly on `session.unload` while keeping cold reads available); `resources.rs` defines the immutable `ResourceResolver` and external-agent execution/compaction ports. `extensions/registry.rs` consolidates package descriptions, drivers, quotas, commands, hooks, and processes into one `RegisteredPackage` table, `extensions/process/adapters.rs` indexes process tools by `ToolName`, and `extensions/supervisor.rs` manages generation leases and retirement. `turn_binding.rs` contains active-Turn authority, while `collaboration.rs` and `team/` implement single-track team collaboration and handoff. Public crate-root exports remain available. Agent shutdown uses the existing strategy type, with monotonic graceful-to-force progression, instead of a numeric phase convention.
+`config/extensions.rs` validates declarations from `extensions.json` and computes `depends_on` levels. `extensions/registry.rs` resolves dependencies against registered built-ins and starts processes in level and ID order. `extensions/process/adapters.rs` checks protocol v2 before decoding contributions.
+
+`backend.rs` defines the `HistoryBackend` trait and its `JournalHistory` / `MemoryHistory` implementations (releasing in-memory loaded buffers cleanly on `session.unload` while keeping cold reads available); `resources.rs` defines the immutable `ResourceResolver` and external-agent execution/compaction ports. `extensions/registry.rs` consolidates package descriptions, drivers, commands, hooks, and processes into one `RegisteredPackage` table, `extensions/process/adapters.rs` indexes process tools by `ToolName`, and `extensions/supervisor.rs` manages generation leases and retirement. `turn_binding.rs` contains active-Turn authority, while `collaboration.rs` and `team/` implement single-track team collaboration and handoff. Public crate-root exports remain available. Agent shutdown uses the existing strategy type, with monotonic graceful-to-force progression, instead of a numeric phase convention.
 
 `InboxState` keeps delegation associations directly on queued input records.
 `OwnerResources` (`configuration.rs`) cleanly separates published

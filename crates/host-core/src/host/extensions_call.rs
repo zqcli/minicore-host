@@ -1,5 +1,6 @@
 use super::*;
-use crate::extensions::{CommandContext, CommandSessionContext, finalize_command_output};
+use crate::extensions::{CommandContext, CommandSessionContext};
+use minicore_host_protocol::ExtensionCommandScope;
 
 impl Host {
     pub async fn extension_call(
@@ -31,8 +32,23 @@ impl Host {
                     "extension or command is disabled or not registered",
                 )
             })?;
-        let session = match req.session {
-            Some(session) => {
+        let session = match binding.description.scope {
+            ExtensionCommandScope::Host => {
+                if req.session.is_some() || req.expected_session_revision.is_some() {
+                    return Err(Fault::new(
+                        FaultKind::SessionInputInvalid,
+                        "Host command does not accept Session context",
+                    ));
+                }
+                None
+            }
+            ExtensionCommandScope::Session => {
+                let session = req.session.ok_or_else(|| {
+                    Fault::new(
+                        FaultKind::SessionResourceMissing,
+                        "extension call requires a Session",
+                    )
+                })?;
                 let info = self.session_info(caller, &session)?;
                 if req
                     .expected_session_revision
@@ -50,25 +66,16 @@ impl Host {
                     workspace_root: info.config.workspace.map(|workspace| workspace.path.into()),
                 })
             }
-            None if binding.description.requires_session
-                || req.expected_session_revision.is_some() =>
-            {
-                return Err(Fault::new(
-                    FaultKind::SessionResourceMissing,
-                    "extension call requires a Session",
-                ));
-            }
-            None => None,
         };
         let provider = binding.provider.clone();
         let ctx = CommandContext {
             host_id: self.id.clone(),
             host_incarnation: self.incarnation.clone(),
             config_revision: snapshot.revision,
-            operation_id: req.operation_id,
-            command: req.command,
+            operation_id: req.operation_id.clone(),
+            command: req.command.clone(),
             args: req.args,
-            action: req.action,
+            revision_token: req.revision_token,
             cursor: req.cursor,
             session,
             cancel: lease.cancellation(),
@@ -77,8 +84,19 @@ impl Host {
         // of the caller's wait deadline or connection lifetime.
         tokio::spawn(async move {
             let _lease = lease;
-            let output = provider.call(ctx.clone()).await?;
-            Ok(finalize_command_output(&ctx, req.extension_id, output))
+            let host_incarnation = ctx.host_incarnation.clone();
+            let config_revision = ctx.config_revision;
+            let output = provider.call(ctx).await?;
+            Ok(ExtensionCallResult {
+                host_incarnation,
+                config_revision,
+                operation_id: req.operation_id,
+                extension_id: req.extension_id,
+                command: req.command,
+                data: output.data,
+                revision_token: output.revision_token,
+                next_cursor: output.next_cursor,
+            })
         })
         .await
         .map_err(|_| {

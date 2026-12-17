@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Antigravity ACP adapter, profile management and quota for MiniCore"
+description = "Antigravity ACP adapter and profile management for MiniCore"
 
 [dependencies]
 minicore-ext-acp.workspace = true
@@ -14,9 +14,7 @@ minicore-host-runtime.workspace = true
 futures-util.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
-time = { workspace = true, features = ["formatting"] }
-tokio = { workspace = true, features = ["macros", "process", "rt", "time"] }
-tokio-util = { workspace = true, features = ["rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "time"] }
 tracing = { workspace = true, features = ["std"] }
 
 [dev-dependencies]

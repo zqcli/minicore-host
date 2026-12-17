@@ -13,8 +13,8 @@ use crate::tools::{AgentTool, ScopeManager, agent_tool_spec};
 use crate::workspace::Workspace;
 use crate::{
     BoundCompactionResources, BoundResources, CompactionPrompts, CompactionResourceFuture,
-    DriverQuotaTarget, ExternalAgentResourceFuture, HostPrompts, PreparedTurnBinding,
-    PromptRefreshFuture, QuotaQueryFuture, ResourceFuture, ResourceResolver, UsageQuotaRequest,
+    ExternalAgentResourceFuture, HostPrompts, PreparedTurnBinding, PromptRefreshFuture,
+    ResourceFuture, ResourceResolver,
 };
 use minicore_host_protocol::{
     AgentSource, Fault, FaultKind, ModelRef, ReasoningPreference, SessionConfig, SessionId,
@@ -394,14 +394,6 @@ impl ResourceResolver for ProductionResources {
                 Arc::new(prompt) as Arc<dyn minicore_host_runtime::prompt::PromptProvider>
             ))
         })
-    }
-
-    fn query_quota<'a>(
-        &'a self,
-        request: UsageQuotaRequest,
-        targets: Vec<DriverQuotaTarget>,
-    ) -> QuotaQueryFuture<'a> {
-        self.extensions.query_quota(request, targets)
     }
 
     fn begin_force_shutdown(&self) {

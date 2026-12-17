@@ -7,15 +7,12 @@ use minicore_ext_acp::{
     AcpAdapter, AcpLaunchSpec, AcpPeerCapabilities, AcpPermissionDecision, NormalizedToolCall,
 };
 use minicore_host_core::extensions::{ExternalAgentCapabilities, ExternalConfigChangeEffect};
-use minicore_host_protocol::{AgentSource, ExternalAgentConfig, ExternalAgentId, Fault};
+use minicore_host_protocol::{ExternalAgentConfig, ExternalAgentId, Fault};
 use serde_json::{Value, json};
 use std::{collections::HashSet, sync::LazyLock};
 
 static ID: LazyLock<ExternalAgentId> =
     LazyLock::new(|| "agy".parse().expect("valid agy driver id"));
-pub(super) fn source() -> AgentSource {
-    AgentSource::External(ID.clone())
-}
 pub(super) const CAPABILITIES: ExternalAgentCapabilities = ExternalAgentCapabilities {
     system_prompt_append: true,
     compaction: true,

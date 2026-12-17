@@ -1,8 +1,8 @@
 # Host Configuration & Tool Approval Guide
 
 > - **Purpose**: Operator and user reference for the Host JSON configuration directory, `default_model` fallback, instruction layers, explicit reload, and built-in tool approval.
-> - **Baseline**: `0.22.1` · **Updated**: `2026-12-16`
-> - **Update when**: Changing `host.json`/`agents/*.json`/`roles/*.json` schemas, CLI startup flags, fallback rules, or tool approval policies. Keep protocol semantics in `SPEC.md`.
+> - **Baseline**: `0.23.0` · **Updated**: `2026-12-17`
+> - **Update when**: Changing `host.json`/`extensions.json`/`agents/*.json`/`roles/*.json` schemas, CLI startup flags, fallback rules, or tool approval policies. Keep protocol semantics in `SPEC.md`.
 
 ## Table of Contents
 
@@ -28,7 +28,8 @@ separate data root.
 
 | Path | Meaning | Reader and owner |
 | --- | --- | --- |
-| `host.json` | Host name, shared instructions, providers, models, `default_model`, team limit, extensions, tools, workspace roots, network and logging | `host-core` `config` loader; Host applies values |
+| `host.json` | Host name, shared instructions, providers, models, `default_model`, team limit, tools, workspace roots, network and logging | `host-core` `config` loader; Host applies values |
+| `extensions.json` | Optional package declarations keyed by ID | Host reads `enabled`, `depends_on` and `backend`; frontends own `ui` |
 | `agents/*.json` | One declared Agent per file | Loader resolves references; Host and Agent owners apply values |
 | `roles/*.json` | One reusable Role per file | Loader expands the selected Role into each native Agent configuration |
 | `tui.json` | TUI editor, display and terminal preferences | TUI reads, parses and saves locally |
@@ -88,42 +89,67 @@ Append these Cargo options to `cargo build --locked -p minicore-host`:
 |---|---|
 | `--no-default-features` | Native resources and process plugin support; no bundled ACP adapter |
 | `--no-default-features --features ext-acp` | Also builds the ACP framework; no adapter is registered automatically |
-| `--no-default-features --features ext-agy` or no options | Enables `ext-acp` and registers the AGY driver and quota reader |
+| `--no-default-features --features ext-agy` or no options | Enables `ext-acp` and registers the AGY driver |
 
 Call `host.extensions` with `{}` (Rust: `HostClient::host_extensions()`). Inspect
 `packages` for kind, enabled state, health, tools, hook points, commands and
 optional driver capabilities. Match `packages[].external_agent.id` to the desired
-source and check the driver's `supports_compaction`. Check `packages[].quota`
-independently: a package can provide quota without a driver. The snapshot identifies
+source and check the driver's `supports_compaction`. The snapshot identifies
 the Host incarnation and config revision; it does not probe live peers.
 
 ### Configure packages
 
-Merge this fragment into `host.json` for a default build. Omit `agy` if it
-was not compiled in. Replace the script path with a trusted local file.
+Save this as `<config-dir>/extensions.json` for a default build. Remove the old
+`extensions` field from `host.json`; Host rejects it. Replace both example paths
+with trusted local programs. For a build without AGY, remove `agy` and the
+`depends_on` reference to it.
 
 ```json
 {
   "extensions": {
-    "agy": { "kind": "builtin", "enabled": false },
+    "agy": {
+      "backend": {},
+      "ui": { "tui": { "panels": [
+        { "id": "quota", "title": "AGY quota", "slot": "modal",
+          "command": "/opt/minicore/agy-quota" }
+      ] } }
+    },
     "panel": {
-      "kind": "process",
-      "process": { "command": "python3", "args": ["-u", "/opt/minicore/panel.py"] },
-      "settings": { "title": "Local status" },
-      "grants": { "commands": true },
-      "required": { "commands": ["show"] }
+      "depends_on": ["agy"],
+      "backend": {
+        "kind": "process",
+        "process": { "command": "python3", "args": ["-u", "/opt/minicore/panel.py"] },
+        "settings": { "title": "Local status" },
+        "grants": { "commands": true },
+        "required": { "commands": ["show"] }
+      }
     }
   }
 }
 ```
 
-Registered built-ins default to enabled. `kind` defaults to `builtin` and
-`enabled` to `true`. Omitted `grants` allows built-in contributions except
+The optional AGY modal illustrates a separate frontend plugin (`/agy:ui:quota`)
+on a compatible TUI. Supply the executable yourself or omit `ui`. Host never
+launches it or probes the account. Host ignores `ui` in its configuration
+fingerprint; `usage.query` reports only local usage.
+
+A missing file is equivalent to `{"extensions":{}}`. Registered built-ins
+default to enabled. An entry matching a built-in must specify `backend: {}`
+or another explicit built-in configuration. Other entries without `backend`
+register no Host capabilities. Use unique IDs and named objects, never positional
+arrays. `enabled` defaults to `true`; `backend.kind` defaults to `builtin`.
+
+`depends_on` lists distinct IDs of declared extensions or registered built-ins.
+Missing dependencies, self-references and cycles are invalid. An enabled entry
+cannot depend on a disabled one. Host starts enabled processes in dependency
+order, sorting each level by ID. Dependencies grant no capabilities.
+
+Under `backend`, omitted `grants` allows built-in contributions except
 observer payload access and grants nothing to processes. In an explicit object,
 only `true` grants access. Keys are `tools`, `commands`, `hooks_before_prompt`,
-`hooks_before_toolcall`, `hooks_observe`, `hooks_observe_payload`, `driver` and
-`quota`. `required` takes arrays of tool names, command names or hook IDs under
-the corresponding keys and booleans for `driver` and `quota`. Payload access
+`hooks_before_toolcall`, `hooks_observe`, `hooks_observe_payload` and `driver`.
+`required` takes arrays of tool names, command names or hook IDs under
+the corresponding keys and a boolean for `driver`. Payload access
 is a grant only. Missing requirements or excess declarations reject the entire
 candidate. Remove requirements when disabling a package.
 
@@ -152,8 +178,8 @@ for line in sys.stdin:
         continue
     if method == "ext.initialize":
         title = req["params"]["settings"]["title"]
-        result = {"ext_protocol_version": 1, "commands": [
-            {"name": "show", "description": "Show status", "requires_session": False}
+        result = {"ext_protocol_version": 2, "commands": [
+            {"name": "show", "description": "Show status", "scope": "host"}
         ]}
     elif method == "command.call" and req["params"]["command"] == "show":
         result = {"data": {"title": title}}
@@ -164,7 +190,12 @@ for line in sys.stdin:
 
 Use an operator connection to send `extension.call` with a fresh `operation_id`,
 `extension_id: "panel"`, `command: "show"` and optionally `expected_revision`
-from discovery. Read `data` even if a richer plugin returns `view_warning`.
+from discovery. A `host` command rejects `session` and `expected_session_revision`;
+Host omits the `session` key on the process call. A `session` command requires a
+`session` reference and can check `expected_session_revision`. Read business
+`data`; pass back `revision_token` and `next_cursor` as `revision_token` and
+`cursor` when the command supports them. Host checks the handshake version
+before decoding the plugin's declarations.
 Any language can implement the [stdio protocol](../SPEC.md#工具包与加载范围).
 Keep stdout exclusively for JSON-RPC. Host discards child stderr. Process
 options include `cwd`, `env`, `startup_timeout_ms` (10000), `call_timeout_ms`
@@ -259,8 +290,8 @@ Use `external_agent` for launch settings, e.g. `{"source":"agy","external_agent"
 
 For a second account, set the Agent's top-level `external_agent.profile_dir` to its
 profile root, for example `~/.local/share/agy-profiles/account2`. Relative paths
-resolve from the Host working directory, independent of the session workspace. ACP and
-`usage.quota` use its `gemini/` directory and the same `external_agent.app_data_dir`
+resolve from the Host working directory, independent of the session workspace. ACP
+uses its `gemini/` directory and `external_agent.app_data_dir`
 (default `antigravity-cli`). Existing `home/` and `tmp/` subdirectories supply
 the process home and temporary directory. Omit `profile_dir` for the default account.
 

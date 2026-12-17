@@ -1,11 +1,11 @@
-//! Canonical wire DTOs for `usage.query` and `usage.quota`.
+//! Canonical wire DTOs for `usage.query`.
 //!
 //! Security boundary: attribution identifies a model's credential source name
 //! (if known), never any credential value.
 
 use serde::{Deserialize, Serialize};
 
-use crate::{AgentId, AgentSource, SessionId, SessionRef};
+use crate::{AgentId, SessionId, SessionRef};
 
 fn default_true() -> bool {
     true
@@ -265,74 +265,6 @@ pub struct SessionUsageRow {
     pub delegation_root: Option<SessionRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub member_name: Option<String>,
-}
-
-/// Parameters for the read-only on-demand `usage.quota` Host operation.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct UsageQuotaRequest {
-    /// Bypass the short Host-side TTL cache and re-probe configured profiles.
-    #[serde(default)]
-    pub force: bool,
-    /// Optional profile name filter (e.g., `"default"`, `"account2"`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub profile: Option<String>,
-}
-
-/// Probe status for a single external agent profile.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum QuotaStatus {
-    Ok,
-    Unavailable,
-    Error,
-}
-
-/// One quota window bucket (e.g., 5-hour or weekly remaining fraction).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct QuotaBucketRow {
-    pub id: String,
-    pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub window: Option<String>,
-    /// Remaining quota percentage in `[0.0, 100.0]`.
-    pub remaining_pct: f64,
-    /// RFC3339 UTC timestamp when this quota bucket resets, if active.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resets_at: Option<String>,
-}
-
-/// Logical model group sharing a set of quota buckets.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct QuotaGroupRow {
-    pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-    #[serde(default)]
-    pub buckets: Vec<QuotaBucketRow>,
-}
-
-/// Quota snapshot for one deduplicated external agent profile.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct QuotaProfileRow {
-    pub source: AgentSource,
-    pub profile: String,
-    #[serde(default)]
-    pub agents: Vec<String>,
-    pub status: QuotaStatus,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub checked_at: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub message: Option<String>,
-    #[serde(default)]
-    pub groups: Vec<QuotaGroupRow>,
-}
-
-/// Structured snapshot returned by `usage.quota`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct UsageQuotaResult {
-    #[serde(default)]
-    pub profiles: Vec<QuotaProfileRow>,
 }
 
 /// Full structured snapshot returned by `usage.query`.

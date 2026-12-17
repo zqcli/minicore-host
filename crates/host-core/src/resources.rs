@@ -1,5 +1,5 @@
 //! Immutable resource contracts supplied by the application and bound by a Session.
-use crate::{DriverQuotaTarget, PreparedTurnBinding, UsageQuotaRequest, UsageQuotaResult};
+use crate::PreparedTurnBinding;
 use minicore_host_protocol::*;
 use minicore_host_runtime::{
     ExecutionConfig, ExecutionOptions, HistoryItem, LoopId,
@@ -16,9 +16,6 @@ pub type ResourceFuture<'a> =
 
 pub type ExternalAgentResourceFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Option<BoundExternalAgentResources>, Fault>> + Send + 'a>>;
-
-pub type QuotaQueryFuture<'a> =
-    Pin<Box<dyn Future<Output = Result<UsageQuotaResult, Fault>> + Send + 'a>>;
 
 pub type PromptRefreshFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Option<Arc<dyn PromptProvider>>, Fault>> + Send + 'a>>;
@@ -276,14 +273,6 @@ pub trait ResourceResolver: Send + Sync + 'static {
         _binding: PreparedTurnBinding,
     ) -> PromptRefreshFuture<'a> {
         Box::pin(async { Ok(None) })
-    }
-    /// On-demand account quota query for external agent profiles (`usage.quota`).
-    fn query_quota<'a>(
-        &'a self,
-        _request: UsageQuotaRequest,
-        _targets: Vec<DriverQuotaTarget>,
-    ) -> QuotaQueryFuture<'a> {
-        Box::pin(async { Ok(UsageQuotaResult::default()) })
     }
     /// Prepare model, fixed prompt and selected schemas without a Turn or tool
     /// execution authority. The returned future owns its immutable resource view.

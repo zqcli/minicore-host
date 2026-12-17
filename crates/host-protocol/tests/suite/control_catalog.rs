@@ -186,9 +186,9 @@ fn close_and_stop_do_not_claim_running_or_open() {
 }
 #[test]
 fn catalog_invariants_and_method_lookup_are_strict() {
-    assert_eq!(PUBLIC_METHODS.len(), 58);
+    assert_eq!(PUBLIC_METHODS.len(), 57);
     assert_eq!(METHOD_CATALOG.len(), PUBLIC_METHODS.len());
-    assert_eq!(PUBLIC_METHODS.iter().collect::<BTreeSet<_>>().len(), 58);
+    assert_eq!(PUBLIC_METHODS.iter().collect::<BTreeSet<_>>().len(), 57);
     for (method, descriptor) in PUBLIC_METHODS.iter().zip(METHOD_CATALOG.iter()) {
         assert_eq!(descriptor.method, *method);
         assert_eq!(method.descriptor(), *descriptor);

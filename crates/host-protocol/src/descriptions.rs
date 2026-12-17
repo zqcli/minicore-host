@@ -35,12 +35,19 @@ pub enum ExtensionHealthState {
     Stopped,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtensionCommandScope {
+    Host,
+    Session,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExtensionCommandDescription {
     pub name: String,
     pub description: String,
-    pub requires_session: bool,
+    pub scope: ExtensionCommandScope,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -53,8 +60,6 @@ pub struct ExtensionPackageDescription {
     pub tools: Vec<String>,
     pub hook_points: Vec<String>,
     pub commands: Vec<ExtensionCommandDescription>,
-    /// Package contributes a quota provider (independent of any driver).
-    pub quota: bool,
     pub external_agent: Option<ExternalAgentCapabilityDescription>,
 }
 

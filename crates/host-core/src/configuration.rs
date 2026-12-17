@@ -329,14 +329,6 @@ impl ConfigurationOwner {
         }
         Ok(())
     }
-    pub(crate) async fn query_quota(
-        &self,
-        request: crate::UsageQuotaRequest,
-        targets: Vec<crate::DriverQuotaTarget>,
-    ) -> Result<crate::UsageQuotaResult, Fault> {
-        let (resources, _lease) = self.leased_resources()?;
-        resources.query_quota(request, targets).await
-    }
     pub(crate) async fn shutdown(&self) -> Result<(), Fault> {
         let resources = self.current();
         self.supervisor.begin_graceful_shutdown();

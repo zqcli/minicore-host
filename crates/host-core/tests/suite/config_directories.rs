@@ -30,6 +30,81 @@ fn minimal(root: &Path) {
 }
 
 #[test]
+fn extension_file_is_optional_strict_and_ignores_ui_payloads() {
+    let root = tempfile::tempdir().unwrap();
+    let host = root.path().join("host.json");
+    let path = root.path().join("extensions.json");
+    let load = || load_config_directory(root.path());
+    let mut legacy = default_host_file();
+    legacy["extensions"] = json!({});
+    write_json(&host, &legacy);
+    assert!(
+        load()
+            .unwrap_err()
+            .message()
+            .contains("unknown configuration field")
+    );
+    minimal(root.path());
+    assert!(load().unwrap().host.extensions.is_empty());
+    std::fs::create_dir(&path).unwrap();
+    assert!(load().unwrap_err().message().contains("read configuration"));
+    std::fs::remove_dir(&path).unwrap();
+    for raw in [
+        r#"{"extensions":{"demo":{},"demo":{}}}"#,
+        r#"{"extensions":{"demo":{},"de\u006do":{}}}"#,
+        r#"[{}]"#,
+        r#"{"extensions":[]}"#,
+        r#"{"extensions":{"demo":[true,[],{}]}}"#,
+        r#"{"extensions":{"demo":{"backend":[]}}}"#,
+        r#"{"extensions":{"demo":{"backend":{"grants":[true]}}}}"#,
+        r#"{"extensions":{"demo":{"backend":{"required":[]}}}}"#,
+        r#"{"extensions":{"demo":{"backend":{"kind":"process","process":["cmd",[],null]}}}}"#,
+    ] {
+        std::fs::write(&path, raw).unwrap();
+        let error = load().unwrap_err();
+        assert_eq!(error.kind(), Some(FaultKind::HostConfigInvalid), "{raw}");
+        assert!(
+            error.message().contains("parse JSON configuration"),
+            "{raw}"
+        );
+    }
+    for extensions in [
+        json!({"demo":{"backend":null}}),
+        json!({"demo":{"backend":{"grants":null}}}),
+        json!({"demo":{"backend":{"grants":{"quota":true}}}}),
+        json!({"demo":{"backend":{"required":{"quota":true}}}}),
+        json!({"demo":{"depends_on":["demo"]}}),
+        json!({"demo":{"depends_on":["other","other"]}}),
+        json!({"demo":{"depends_on":["other"]},"other":{"depends_on":["demo"]}}),
+        json!({"demo":{"enabled":false,"backend":{"required":{"driver":true}}}}),
+        json!({"demo":{"backend":{"kind":"process","process":{"command":"cmd","max_concurrency":0}}}}),
+    ] {
+        write_json(&path, &json!({"extensions":extensions}));
+        let error = load().unwrap_err();
+        assert_eq!(error.kind(), Some(FaultKind::HostConfigInvalid));
+        assert!(error.message().contains("extensions.json"));
+        assert!(!error.message().contains("host.json"));
+    }
+    write_json(
+        &path,
+        &json!({"extensions":{"panel":{"ui":{"unknown":[1]}},"demo":{"backend":{}}}}),
+    );
+    let first = load().unwrap().host;
+    assert!(first.extensions["demo"].backend.is_some());
+    assert!(first.extensions["panel"].backend.is_none());
+    write_json(
+        &path,
+        &json!({"extensions":{"panel":{"ui":false},"demo":{"backend":{}}}}),
+    );
+    assert_eq!(first, load().unwrap().host);
+    assert!(
+        serde_json::to_value(first).unwrap()["extensions"]["panel"]
+            .get("ui")
+            .is_none()
+    );
+}
+
+#[test]
 fn directory_does_not_echo_malformed_environment_references() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("host.json");
@@ -409,10 +484,11 @@ fn scaffold_is_native_explicit_and_does_not_replace_existing_files() {
     let root = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
     let created = create_config_directory(root.path(), Some(workspace.path())).unwrap();
-    assert_eq!(created.len(), 8);
+    assert_eq!(created.len(), 9);
     assert!(created.iter().all(|path| path.is_absolute()));
     for rel in [
         "host.json",
+        "extensions.json",
         "prompts/host.md",
         "prompts/subagent.md",
         "prompts/compaction.md",

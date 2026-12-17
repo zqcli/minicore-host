@@ -1,7 +1,7 @@
 # Backend Requirements & Bug Tracker
 
 > - **Purpose**: Active feature roadmap and verified backend bugs owned by `minicore-host` (keep items version-free).
-> - **Baseline**: `0.22.1` · **Updated**: `2026-12-16`
+> - **Baseline**: `0.23.0` · **Updated**: `2026-12-17`
 > - **Update when**: Adding a new Host requirement or verified bug, moving status (`[ ]` / `[-]` / `[x]`), or closing completed work.
 > - **Cross-repo**: Terminal frontend → `../minicore-tui/docs/requirements.md` · Web frontend → `../minicore-web/AGENTS.md`
 > - **Status legend**: `[ ]` Planned · `[-]` In progress · `[x]` Completed
@@ -32,14 +32,6 @@
   - **Plan**: Issue a defensive `wake()` on `begin_host_shutdown_owned(false)` when a Session is still schedulable with queued input and `driver_running == false`, and expose a compact read-only draining blocker summary on `HostProcessSnapshot` (active Turns, paused Sessions with queued input, pending interactions, pending saves) while strictly preserving the `SPEC.md` contract of never auto-forcing or silently discarding queued work (coordinated with `../minicore-tui/docs/requirements.md` `T19`).
 
 ### Usage Accounting
-
-- [ ] **`H20` [P1] Remove `QuotaProvider` & `usage.quota` from Host core (move AGY quota to AGY plugin modal)**
-  - **Location**: `crates/host-protocol/src/{usage.rs,descriptions.rs,catalog.rs}`, `crates/host-core/src/{extensions/,config/extensions.rs,host/usage.rs,configuration.rs,runtime_resources/}`, `crates/host/src/{operations.rs,client/host.rs}`, `crates/ext-agy/src/quota.rs`
-  - **Decision**: Host owns only its native local ledger (`usage.query` / `usage/index.json`). Remove `QuotaProvider`, `usage.quota` RPC, `UsageQuota*`/`Quota*` DTOs, `packages[].quota`, `grants.quota`/`required.quota`, process `quota.query`, and `AgyQuotaReader` from Host. External account quota inspection (e.g. AGY) moves to a dedicated plugin modal panel (`/<ext>:ui:<panel_id>`) owned by the extension itself (coordinated with `../minicore-tui/docs/requirements.md` `T25`).
-
-- [ ] **`H21` [P1] Decouple Host from plugin UI (`extensions.json` split, remove presentation DTOs, `EXT_PROTOCOL_VERSION = 2`)**
-  - **Location**: `crates/host-protocol/src/extension_ui.rs`, `crates/host-core/src/{config/{directory,extensions,host}.rs,extensions/{command,process/},host/extensions_call.rs}`
-  - **Plan**: Split extension declarations out of `host.json` into `<config-dir>/extensions.json` (Host reads only `enabled` + `backend`, ignoring `ui` and rejecting ambiguous builtin-name entries without explicit `backend: {}`); delete all presentation DTOs (`ExtensionView`, `ExtensionListItem`, `ExtensionKeyValue`, `ExtensionTable`, `ExtensionDetailSection`, `ExtensionViewAction`, `ExtensionCallActionInput`, `view_warning`) and Host UI validation; replace `requires_session` with binary `scope: Host | Session` and bump `EXT_PROTOCOL_VERSION = 2` with version-first handshake decoding (coordinated with `../minicore-tui/docs/requirements.md` `T26`).
 
 - [x] **`H15` [P2] Isolate retained usage write failures from unrelated queries**
   - **Location**: `crates/host-core/src/host/usage.rs`, `crates/host-core/src/usage/`
@@ -91,6 +83,9 @@
 ---
 
 ## Completed Milestones
+
+- [x] **`H20` [P1] Local usage ledger only (`0.23.0`)** — Removed `QuotaProvider`, `usage.quota`, quota DTOs, discovery, grants, requirements, process queries and AGY probes. Host retains `usage.query`; AGY account inspection belongs to a frontend plugin modal (TUI `T25`).
+- [x] **`H21` [P1] Separate extension backends and UI (`0.23.0`)** — Moved declarations to `extensions.json`; Host ignores `ui` and validates `depends_on` for duplicate, self, missing, disabled and cyclic dependencies before topologically ordered process startup. Replaced presentation DTOs with business-only `extension_call.rs`, `host`/`session` command scope and version-first `EXT_PROTOCOL_VERSION = 2` negotiation (TUI `T26`).
 
 - [x] **Architecture & Wire Simplification (`0.22.0`)** — Flattened `TurnResultSnapshot` into tagged `TurnResultOrigin` (`retained` / `saved`) with unified ordered `records` and strict wire validation; dropped `HostExtensionsSnapshot.external_agents` in favor of package-level `quota` + `external_agent`; propagated `QueuedInputRecord.delegations` and unified `MessageAcceptedFacts`; replaced `InboxState.messages` mirror table with queue-authoritative state + `bound_ids` / `first_preview`; introduced `OwnerResources`, unified `ExtensionRegistry.packages`, shared `Arc<Value>` tool arguments, shared bounded framing (`host-runtime/src/framing.rs`), and single-pass usage rate aggregation.
 - [x] **Extension Package Architecture & Process Plugins (`0.20.0–0.21.0`)** — Extracted `crates/ext-acp` and `crates/ext-agy` out of `host-core`; added `ExtensionRegistry`, `ExtensionSupervisor` generation leases, `host.extensions` and `extension.call` RPCs (58 resource methods total), `host.json.extensions` toggle/grant/required enforcement, out-of-process stdio plugins (tools, commands, hooks, drivers, quota providers), and unified `minicore_host::default_host_builder()`.

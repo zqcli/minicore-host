@@ -134,6 +134,11 @@ impl InlineSecrets {
 
 impl HostConfig {
     pub fn validate(&self) -> Result<(), Fault> {
+        self.validate_host()?;
+        self.validate_extensions()
+    }
+
+    pub(super) fn validate_host(&self) -> Result<(), Fault> {
         if self.name.trim().is_empty() || self.name.contains('\0') {
             return Err(invalid("Host name is invalid"));
         }
@@ -223,7 +228,6 @@ impl HostConfig {
             }
         }
         self.remote.validate()?;
-        self.validate_extensions()?;
         if let LogOutput::File { path } = &self.logging.output
             && (!Path::new(path).is_absolute() || path.contains('\0'))
         {

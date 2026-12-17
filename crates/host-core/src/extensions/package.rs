@@ -1,4 +1,4 @@
-use super::{CommandBinding, CommandProvider, ExternalAgentDriver, QuotaProvider, ToolProvider};
+use super::{CommandBinding, CommandProvider, ExternalAgentDriver, ToolProvider};
 use crate::{BeforePromptHook, BeforeToolcallHook, HookRegistry, ObserveHook, ToolId};
 use futures_util::future::BoxFuture;
 use minicore_host_protocol::{
@@ -37,7 +37,6 @@ pub(super) type ToolBindings = BTreeMap<String, (ToolId, ToolSpec, Arc<dyn ToolP
 #[derive(Default)]
 pub(super) struct PackageContributions {
     pub driver: Option<(ExternalAgentId, Arc<dyn ExternalAgentDriver>)>,
-    pub quota: Option<(ExternalAgentId, Arc<dyn QuotaProvider>)>,
     pub tools: ToolBindings,
     pub commands: BTreeMap<String, CommandBinding>,
     pub hooks: HookRegistry,
@@ -91,20 +90,6 @@ impl PackageRegistrar {
                 return Err(invalid("duplicate external agent driver"));
             }
             pending.driver = Some((id.clone(), driver.clone()));
-            Ok(())
-        })
-    }
-
-    pub fn register_quota(
-        &mut self,
-        id: ExternalAgentId,
-        provider: Arc<dyn QuotaProvider>,
-    ) -> Result<(), Fault> {
-        self.stage(id.as_str(), |pending| {
-            if pending.quota.is_some() {
-                return Err(invalid("duplicate quota provider"));
-            }
-            pending.quota = Some((id.clone(), provider));
             Ok(())
         })
     }

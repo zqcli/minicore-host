@@ -1,7 +1,7 @@
 # MiniCore Host protocol foundation
 
-> - **Purpose**: Shared wire DTOs, IDs, Fault registry (`src/fault.rs`), and canonical 58-method RPC catalog (`src/catalog.rs`).
-> - **Baseline**: `0.22.1` · **Updated**: `2026-12-16`
+> - **Purpose**: Shared wire DTOs, IDs, Fault registry (`src/fault.rs`), and canonical 57-method RPC catalog (`src/catalog.rs`).
+> - **Baseline**: `0.23.0` · **Updated**: `2026-12-17`
 > - **Update when**: Public wire DTOs, ID grammars, Fault kinds, or RPC catalog entries change.
 
 Shared value contracts for the design in [SPEC.md](../../SPEC.md).
@@ -29,20 +29,21 @@ keep their requests, facts, and receipts together:
 - [`descriptions.rs`](src/descriptions.rs) contains sanitized, secret-free
   `HostConfigDescription`, `ProviderDescription`, `ModelDescription`,
   `NetworkDescription`, `LogDescription`, `RemoteDescription`, and package-level
-  extension discovery DTOs (`HostExtensionsSnapshot`, `ExtensionPackageDescription`
-  with package-level `quota: bool`, and `ExternalAgentCapabilityDescription`).
+  extension discovery DTOs (`HostExtensionsSnapshot`, `ExtensionPackageDescription`,
+  `ExtensionCommandScope`, and `ExternalAgentCapabilityDescription`).
   `ModelDescription.stream` reports the explicit Responses model override
   (`sse` or `wss`). When omitted, the model inherits `ProviderDescription.stream`,
   with `sse` as the Responses default.
 - [`config/external_agent.rs`](src/config/external_agent.rs) defines validated
   `ExtensionId` and `ExternalAgentId` configuration names, `AgentSource`, and
   `OrderedJsonObject` extension settings.
-- [`extension_ui.rs`](src/extension_ui.rs) contains `ExtensionCallRequest`,
-  `ExtensionCallResult`, L1 List/Detail view and action DTOs, and `view_warning`.
+- [`extension_call.rs`](src/extension_call.rs) contains `ExtensionCallRequest` and
+  `ExtensionCallResult` for command data, revision tokens and pagination.
+  Only `session` scope accepts a Session reference (required) and an optional
+  `expected_session_revision`; `host` scope rejects both.
 - [`collaboration.rs`](src/collaboration.rs) contains `DelegationAssociation`
   and team delegation metadata shared across queues, history, and observations.
-- [`usage.rs`](src/usage.rs) contains `UsageQueryRequest`/`UsageQueryResult` and
-  `UsageQuotaRequest`/`UsageQuotaResult` DTOs.
+- [`usage.rs`](src/usage.rs) contains `UsageQueryRequest`/`UsageQueryResult` DTOs.
 - [`reload.rs`](src/reload.rs) contains `HostReloadRequest` and terminal
   `HostReloadResult` (`applied`, `partially_applied`, `restart_required`,
   `failed`).
@@ -151,7 +152,7 @@ Owners construct registered Fault leaves. Deserialization also preserves newer
 unrecognized peer leaves and opaque details; `kind()` then returns `None`.
 Registered type/code/details combinations remain strictly validated.
 
-`PUBLIC_METHODS` and `METHOD_CATALOG` are the exact 58 resource methods in SPEC §8
+`PUBLIC_METHODS` and `METHOD_CATALOG` are the exact 57 resource methods in SPEC §8
 (including `host.extensions` and `extension.call`).
 Host state events are not a new `host.state` method. The catalog describes canonical
 names, interaction forms and access requirements; the transport router reports

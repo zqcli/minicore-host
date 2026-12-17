@@ -1,13 +1,49 @@
-//! Extension declarations in host.json. Only capability descriptions leave the host.
+//! Extension declarations in extensions.json. Only capability descriptions leave the host.
 use super::{HostConfig, invalid};
-use minicore_host_protocol::{ExtensionKind, Fault, OrderedJsonObject};
+use minicore_host_protocol::{ExtensionId, ExtensionKind, Fault, OrderedJsonObject};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fmt, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    time::Duration,
+};
 
-#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(from = "DeclarationFile")]
 pub struct ExtensionDeclaration {
     pub enabled: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<ExtensionId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backend: Option<ExtensionBackendDeclaration>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeclarationFile {
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default)]
+    depends_on: Vec<ExtensionId>,
+    #[serde(default, deserialize_with = "explicit")]
+    backend: Option<ExtensionBackendDeclaration>,
+    #[serde(default, rename = "ui")]
+    _ui: serde::de::IgnoredAny,
+}
+
+impl From<DeclarationFile> for ExtensionDeclaration {
+    fn from(file: DeclarationFile) -> Self {
+        Self {
+            enabled: file.enabled,
+            depends_on: file.depends_on,
+            backend: file.backend,
+        }
+    }
+}
+
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(from = "BackendFile")]
+pub struct ExtensionBackendDeclaration {
     pub kind: ExtensionKind,
     #[serde(skip_serializing_if = "empty_settings")]
     pub settings: OrderedJsonObject,
@@ -21,10 +57,9 @@ fn empty_settings(settings: &OrderedJsonObject) -> bool {
     settings.entries().is_empty()
 }
 
-impl fmt::Debug for ExtensionDeclaration {
+impl fmt::Debug for ExtensionBackendDeclaration {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ExtensionDeclaration")
-            .field("enabled", &self.enabled)
+        f.debug_struct("ExtensionBackendDeclaration")
             .field("kind", &self.kind)
             .finish_non_exhaustive()
     }
@@ -34,23 +69,43 @@ impl fmt::Debug for ExtensionDeclaration {
 // not be accepted as an implicit grant of all builtin capabilities.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct DeclarationFile {
-    #[serde(default = "default_true")]
-    enabled: bool,
+struct BackendFile {
     #[serde(default = "builtin")]
     kind: ExtensionKind,
     #[serde(default)]
     settings: OrderedJsonObject,
-    #[serde(default, deserialize_with = "explicit_grants")]
+    #[serde(default, deserialize_with = "explicit")]
     grants: Option<ExtensionGrants>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "object")]
     required: ExtensionRequirements,
+    #[serde(default, deserialize_with = "explicit")]
     process: Option<ProcessExtensionDeclaration>,
 }
-fn explicit_grants<'de, D: serde::Deserializer<'de>>(
+
+// Serde structs otherwise accept positional sequences in place of named fields.
+pub(super) fn object<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     d: D,
-) -> Result<Option<ExtensionGrants>, D::Error> {
-    ExtensionGrants::deserialize(d).map(Some)
+) -> Result<T, D::Error> {
+    use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
+    use std::marker::PhantomData;
+
+    struct Object<T>(PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Object<T> {
+        type Value = T;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a JSON object")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(MapAccessDeserializer::new(map))
+        }
+    }
+    d.deserialize_map(Object(PhantomData))
+}
+
+fn explicit<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    object(d).map(Some)
 }
 fn default_true() -> bool {
     true
@@ -59,11 +114,10 @@ fn builtin() -> ExtensionKind {
     ExtensionKind::Builtin
 }
 
-impl From<DeclarationFile> for ExtensionDeclaration {
-    fn from(file: DeclarationFile) -> Self {
+impl From<BackendFile> for ExtensionBackendDeclaration {
+    fn from(file: BackendFile) -> Self {
         let builtin = file.kind == ExtensionKind::Builtin;
         Self {
-            enabled: file.enabled,
             kind: file.kind,
             settings: file.settings,
             grants: file.grants.unwrap_or(ExtensionGrants {
@@ -74,7 +128,6 @@ impl From<DeclarationFile> for ExtensionDeclaration {
                 hooks_observe_payload: false,
                 commands: builtin,
                 driver: builtin,
-                quota: builtin,
             }),
             required: file.required,
             process: file.process,
@@ -92,7 +145,6 @@ pub struct ExtensionGrants {
     pub hooks_observe_payload: bool,
     pub commands: bool,
     pub driver: bool,
-    pub quota: bool,
 }
 impl ExtensionGrants {
     pub(crate) fn names(&self) -> Vec<String> {
@@ -104,7 +156,6 @@ impl ExtensionGrants {
             (self.hooks_observe_payload, "hooks.observe.payload"),
             (self.commands, "commands"),
             (self.driver, "driver"),
-            (self.quota, "quota"),
         ]
         .into_iter()
         .filter(|(enabled, _)| *enabled)
@@ -122,7 +173,6 @@ pub struct ExtensionRequirements {
     pub hooks_before_toolcall: Vec<String>,
     pub hooks_observe: Vec<String>,
     pub driver: bool,
-    pub quota: bool,
 }
 impl ExtensionRequirements {
     pub fn is_empty(&self) -> bool {
@@ -177,13 +227,61 @@ impl From<&ProcessExtensionDeclaration> for crate::extensions::process::ProcessL
 }
 
 impl HostConfig {
+    // Iterative postorder DFS keeps deep declarations off the call stack.
+    // Undeclared dependencies may be builtins; the registry resolves those.
+    pub(crate) fn extension_levels(&self) -> Result<BTreeMap<&ExtensionId, usize>, Fault> {
+        let mut levels = BTreeMap::new();
+        let mut visiting = BTreeSet::new();
+        let mut stack = Vec::new();
+        for root in self.extensions.keys() {
+            stack.push((root, false));
+            while let Some((id, finish)) = stack.pop() {
+                if levels.contains_key(id) {
+                    continue;
+                }
+                let deps = &self.extensions[id].depends_on;
+                if finish {
+                    visiting.remove(id);
+                    let level = deps
+                        .iter()
+                        .filter_map(|dep| levels.get(dep))
+                        .max()
+                        .map_or(0usize, |n| n + 1);
+                    levels.insert(id, level);
+                } else {
+                    if !visiting.insert(id) {
+                        return Err(invalid(format!("extension dependency cycle at {id}")));
+                    }
+                    stack.push((id, true));
+                    stack.extend(
+                        deps.iter()
+                            .filter(|dep| self.extensions.contains_key(*dep))
+                            .map(|dep| (dep, false)),
+                    );
+                }
+            }
+        }
+        Ok(levels)
+    }
+
     pub(super) fn validate_extensions(&self) -> Result<(), Fault> {
         if self.extensions.is_empty() {
             return Ok(());
         }
         let credentials = self.credential_environment_names();
-        for (id, decl) in &self.extensions {
-            if !decl.enabled && !decl.required.is_empty() {
+        for (id, entry) in &self.extensions {
+            let mut seen = BTreeSet::new();
+            for dep in &entry.depends_on {
+                if id == dep || !seen.insert(dep) {
+                    return Err(invalid(format!(
+                        "self or duplicate dependency {dep} for extension {id}"
+                    )));
+                }
+            }
+            let Some(decl) = &entry.backend else {
+                continue;
+            };
+            if !entry.enabled && !decl.required.is_empty() {
                 return Err(invalid(format!("disabled extension {id} has requirements")));
             }
             match (decl.kind, &decl.process) {
@@ -193,7 +291,9 @@ impl HostConfig {
                     )));
                 }
                 (ExtensionKind::Process, p)
-                    if decl.enabled && p.as_ref().is_none_or(|p| p.command.trim().is_empty()) =>
+                    if p.as_ref().map_or(entry.enabled, |p| {
+                        p.command.trim().is_empty() || p.command.contains('\0')
+                    }) =>
                 {
                     return Err(invalid(format!(
                         "extension {id} requires a process command"
@@ -222,6 +322,6 @@ impl HostConfig {
                 _ => {}
             }
         }
-        Ok(())
+        self.extension_levels().map(|_| ())
     }
 }

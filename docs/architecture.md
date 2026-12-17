@@ -1,7 +1,7 @@
 # Architecture
 
 > - **Purpose**: Workspace module overview, direct ownership hierarchy, crate layering, concurrency boundaries, and core execution invariants.
-> - **Baseline**: `0.22.0` · **Updated**: `2026-12-16`
+> - **Baseline**: `0.23.0` · **Updated**: `2026-12-17`
 > - **Update when**: Adding/splitting crates or major modules, changing lock/ownership boundaries, storage schema, or execution/compaction/usage architecture.
 
 ## Table of Contents
@@ -22,12 +22,12 @@ High-level map of the workspace crates, key internal modules, and tooling script
 
 | Area / Crate | Key modules & files | Role |
 |---|---|---|
-| [`crates/host-protocol`](../crates/host-protocol/README.md) | `id.rs`, `rpc.rs`, `ownership.rs`, `message.rs`, `input.rs`, `collaboration.rs`, `descriptions.rs`, `extension_ui.rs`, `usage.rs`, `reload.rs`, `receipt.rs`, `session_tree.rs`, `interaction.rs`, `compaction.rs`, `config/`, `catalog.rs`, `fault.rs` | Canonical IDs, snapshots, sanitized `HostConfigDescription`, package discovery & `ExtensionCall*` DTOs, `UsageQuery*`/`UsageQuota*` DTOs, embedded-`target` RPC request/receipt contracts, paged tree/fork, and `Fault`/`CallError` (75 registered `FaultKind` leaves; [error codes](error-codes.md)) |
+| [`crates/host-protocol`](../crates/host-protocol/README.md) | `id.rs`, `rpc.rs`, `ownership.rs`, `message.rs`, `input.rs`, `collaboration.rs`, `descriptions.rs`, `extension_call.rs`, `usage.rs`, `reload.rs`, `receipt.rs`, `session_tree.rs`, `interaction.rs`, `compaction.rs`, `config/`, `catalog.rs`, `fault.rs` | Canonical IDs, snapshots, sanitized `HostConfigDescription`, package discovery & `ExtensionCall*` DTOs, `UsageQuery*` DTOs, embedded-`target` RPC request/receipt contracts, paged tree/fork, and `Fault`/`CallError` (75 registered `FaultKind` leaves; [error codes](error-codes.md)) |
 | [`crates/host-runtime`](../crates/host-runtime/README.md) | `execution.rs`, `framing.rs`, `model/`, `tools/`, `history.rs`, `prompt.rs`, `interaction.rs`, `diagnostics/` | Stateless model/tool execution primitives, cancellable bounded line framing (`framing.rs`), and structured `diagnostics` pipeline (`diagnostic_events!`, zero Host owner deps) |
 | [`crates/host-provider`](../crates/host-provider/README.md) | `startup.rs`, `request/`, `responses/`, `outbound.rs`, `sse.rs`, `stream.rs`, `config.rs`, `error.rs`, `diagnostics.rs` | OpenAI-compatible Chat Completions & Responses (SSE/WSS) adapters, shared startup/timeout helper (`startup.rs`), coarse HTTP-status error classification, and shared rustls root-store / proxy validators |
 | [`crates/host-core`](../crates/host-core/README.md) | `host/`, `agent/`, `session/` (`transcript/`, `runner/`, `live_output/`, `compactor/`, `query/`, `diagnostics/`), `control/`, `config/`, `storage/`, `backend.rs`, `compaction/`, `workspace/`, `local_tools/`, `team/`, `hooks/`, `extensions/`, `runtime_resources/`, `usage/` | Direct owners (`Host -> AgentOwner -> SessionController`), `SessionState` 9 sub-states, schema v3 atomic JSON/JSONL storage & `HistoryBackend` (`JournalHistory` with tail rollback / `MemoryHistory` with true `session.unload` RAM release), compaction, workspace/Git queries, built-in `read`/`write`/`edit`/`apply_patch`/`bash` tools, single-track `team/` `agent` delegation tool, extension contracts, `OwnerResources` assembly, and single-ledger event-push `usage/index.json` (schema v6) |
 | [`crates/ext-acp`](../crates/ext-acp/README.md) | `driver.rs`, `session_pool.rs`, `protocol/`, `mcp/` | Generic ACP execution, projection, compaction and MCP bridge |
-| [`crates/ext-agy`](../crates/ext-agy/README.md) | `adapter.rs`, `profile.rs`, `permissions.rs`, `quota.rs` | Antigravity package and quota reader |
+| [`crates/ext-agy`](../crates/ext-agy/README.md) | `adapter.rs`, `profile.rs`, `permissions.rs` | Antigravity adapter and profile isolation |
 | [`crates/host`](../crates/host/README.md) | `client/`, `rpc/`, `wss.rs`, `operations.rs`, `deadline.rs`, `output.rs`, `main.rs`, `app/` | Typed in-process `HostClient`/`SessionClient`, stdio JSON-RPC, authenticated `serve_wss`/`serve_ws` (`MAX_PREAUTH_WIRE_BYTES = 64 KiB`), and standalone `minicore-host` CLI executable |
 | `scripts/` | `check.sh`, `check-whitespace.sh`, `package-release.py`, `windows-user-tests.ps1`, perf scripts | Local quality gates, release archive packaging and benchmark helpers |
 
@@ -60,7 +60,7 @@ Session owners follow those publications or use a direct `ResourceResolver`.
 Each resolver represents one immutable view. For external sources it binds an
 `ExternalAgentRunner` using the model and Session source. `ExternalAgentCapabilities`
 describes prompt append and compaction; live ACP negotiation determines peer
-support. Discovery reports `quota` per package independently of `external_agent`.
+support.
 
 ## Crate layering
 
@@ -74,7 +74,7 @@ host → ext-agy → ext-acp
 ```
 
 1. **Contracts & execution primitives**: `host-protocol` (canonical wire/storage
-   types, sanitized `HostConfigDescription` & `UsageQuery*`/`UsageQuota*` DTOs,
+   types, sanitized `HostConfigDescription` & `UsageQuery*` DTOs,
    `Fault`/`CallError`), `host-runtime` (stateless model/tool execution
    primitives + structured `diagnostics` pipeline with `diagnostic_events!`;
    never depends on Host owner crates).
@@ -87,30 +87,32 @@ host → ext-agy → ext-acp
    prepare prompt fragments, gate tool calls and observe lifecycle events.
    `ExternalAgentDriver` owns configuration normalization, Turn resolution,
    compaction and cleanup. `ToolProvider` declares tools and binds executors
-   without team authority; `QuotaProvider` handles on-demand queries by driver ID.
+   without team authority.
    `CommandProvider` receives scoped command context through `extension.call`.
 4. **Packages and assembly**: `ext-acp` implements the driver for an `AcpAdapter`.
-   `ext-agy` supplies that adapter and a quota reader. The production assembly
+   `ext-agy` supplies that adapter. The production assembly
    root is `host`: the CLI and embedders share `default_host_builder()`, which
    starts with built-ins and adds `AgyPackage` when `ext-agy` is enabled.
 
 ### Extension lifecycle
 
 `PackageRegistrar` collects each package in isolation. The builder derives a
-candidate from the static registry and `host.json`, starts enabled processes,
+candidate from the static registry and `extensions.json`. Host excludes `ui`
+from its configuration fingerprint. It validates `depends_on`, starts enabled
+processes by dependency level and ID, checks protocol v2 before decoding declarations,
 and checks grants, required contributions and name conflicts before publication.
 Discovery reads one configuration snapshot. Disabled packages retain an entry
 but expose no active contributions. A rejected candidate cannot replace the
 active registry.
 
 `ExtensionSupervisor` tracks generations and shared instances. A Turn pins its
-resources, gates and observers together. Commands, quota queries and external
+resources, gates and observers together. Commands and external
 compaction also hold leases. Reload closes old admission; instances retire
 after their last generation drains. Force shutdown signals cancellation before
 waiting on leases. Driver Turns have a separate concurrency pool so a callback
 can invoke a tool or gate on the same process. Host owns callback routing,
-remote Session persistence and completion. Quota aggregation checks every row's
-source and isolates errors by provider.
+remote Session persistence and completion. Commands carry business data and optional
+revision and pagination tokens. Only `session` scope passes Session context.
 
 Consult each crate's `crates/<crate>/README.md` for module-level contracts and
 [SPEC.md](../SPEC.md) for the complete normative baseline.
