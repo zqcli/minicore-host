@@ -1,12 +1,16 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.23.0` · **Updated**: `2026-12-17`
+> - **Baseline**: `0.23.2` · **Updated**: `2026-12-17`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
 
 ## Unreleased
+
+## [0.23.2] - 2026-12-17
+
+- Added a Windows-only in-process ConPTY API for local terminal clients. Native program launch binds the pseudoconsole and a private kill-on-close Job at creation. Explicit cleanup checks both the root process and the Job completion notification. No changes to Host RPCs, Session storage or the built-in Bash tool.
 
 ## [0.23.0] - 2026-12-17
 

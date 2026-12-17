@@ -1,7 +1,7 @@
 # In-process owners
 
 > - **Purpose**: Internal architecture and contracts for `minicore-host-core` (`Host -> AgentOwner -> SessionController`).
-> - **Baseline**: `0.23.0` · **Updated**: `2026-12-17`
+> - **Baseline**: `0.23.2` · **Updated**: `2026-12-17`
 > - **Update when**: Changing direct owner modules, extension/hook contracts, persistence/rollback rules, team collaboration, or usage ledger contracts.
 
 `minicore-host-core` owns the Host -> Agent -> SessionController path. The existing Session task drives a whole Turn and calls the internal `host-runtime` model and tool primitives directly. Memory and persistent Sessions share the same queues, configuration binding and result handling. A connection grants access; it never replaces the target's direct owner.
@@ -17,6 +17,13 @@ and [Extension packages](../../docs/guide.md#extension-features) for storage
 modes, grants, and lifecycle limits.
 
 ## Source organization
+
+On Windows, `windows_pty` exposes a synchronous, in-process pseudoconsole and
+process-tree owner. The caller supplies the complete child environment, runs
+input and output independently, and keeps draining output during console close.
+`try_wait` only observes the root; `terminate_and_wait` requires both the root
+wait and the private Job's `ACTIVE_PROCESS_ZERO` notification. This platform
+API has no Host owner, RPC, panel configuration or rendering responsibilities.
 
 `session.rs` keeps `SessionController` and `SessionState` across focused modules under `session/` (`transcript/`, `runner/`, `live_output/`, `compactor/`, `query/`, `diagnostics/`, `input`, `loading`, `metadata`, `close`, `deletion`, `retirement`, and `team_slot`), while crate-root [`observation.rs`](src/observation.rs) owns event and subscription projection. `query/` reads actual retained/saved data. `session/compactor/` prepares a request from the Session's shared history view and retains one manual/automatic commit path. Ordinary steps borrow the same history storage rather than copy a second cumulative history; only actual compaction captures an engine snapshot.
 

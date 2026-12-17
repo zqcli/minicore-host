@@ -18,6 +18,8 @@ pub mod storage;
 pub mod team;
 pub mod tools;
 mod turn_binding;
+#[cfg(windows)]
+pub mod windows_pty;
 pub mod workspace;
 pub use turn_binding::{PreparedTurnBinding, TurnCapability, TurnSource};
 mod configuration;
