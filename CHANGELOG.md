@@ -8,6 +8,8 @@ All notable changes to `minicore-host` are documented in this file.
 
 ## Unreleased
 
+- **Breaking: Host no longer bundles the Antigravity driver.** `minicore-ext-acp` and `minicore-ext-agy` moved to the independent `minicore-extension` repository. Remove the `ext-acp` and `ext-agy` Cargo features. Embedders using AGY must register `AgyPackage` explicitly with `default_host_builder()?.with_extension(...)`.
+
 ## [0.24.0] - 2026-12-18
 
 - **Breaking: process extensions require protocol v3.** `ext.initialize` exchanges instance, logging and Host capabilities, with independent `driver` and `model_provider` declarations. Explicitly grant `driver_approval` and `model_provider` as needed. See the [migration example](docs/guide.md#connect-a-non-rust-plugin).

@@ -4,22 +4,22 @@
 > - **Baseline**: `0.24.0` · **Updated**: `2026-12-18`
 > - **Update when**: Quickstart commands, core capabilities, or top-level doc links change. Keep detailed config/approval rules in `docs/guide.md`.
 
-Multi-agent, multi-session Host backend workspace for MiniCore (7 crates). The
+Multi-agent, multi-session Host backend workspace for MiniCore (5 crates). The
 workspace implements [SPEC.md](SPEC.md) (design v4.11.22) with strict owner
 boundaries, native durable storage, Session-owned Turn execution,
 OpenAI-compatible providers (Chat Completions and Responses SSE/WSS), scoped
 workspace/diff queries, native `usage.query` telemetry indexing, and the
 owner-bound `agent` delegation tool.
 
-The CLI and embedders share `minicore_host::default_host_builder()`. It combines
-native resources with in-process extension packages registered through
-`ExtensionRegistry`. Both features are enabled by default: `ext-acp` provides
-the ACP driver framework; `ext-agy` adds the Antigravity adapter.
+The CLI and embedders share `minicore_host::default_host_builder()`. It provides
+native resources with no pre-registered extension packages. Embedders can add
+packages with `with_extension()`. The ACP framework and Antigravity adapter
+live in the separate `minicore-extension` repository.
 Use [extensions.json](example-config/extensions.json) to toggle packages,
 declare `depends_on` or launch trusted protocol v3 processes without rebuilding Host.
 Discover tools, hooks, commands, drivers and model providers with `host.extensions`; invoke a
 `host` or `session` command with `extension.call`. Frontends own plugin UI.
-See [build options and plugin setup](docs/guide.md#extension-features).
+See [plugin setup](docs/guide.md#extension-features).
 
 ## Quick start
 

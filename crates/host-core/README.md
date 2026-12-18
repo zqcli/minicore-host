@@ -6,15 +6,15 @@
 
 `minicore-host-core` owns the Host -> Agent -> SessionController path. The existing Session task drives a whole Turn and calls the internal `host-runtime` model and tool primitives directly. Memory and persistent Sessions share the same queues, configuration binding and result handling. A connection grants access; it never replaces the target's direct owner.
 
-This crate implements the in-process business owners alongside configuration loading (`config/`), control/connection gating (`control/`), durable storage (`storage/` + `HistoryBackend` unifying `JournalHistory` with tail rollback and `MemoryHistory` with true `session.unload` RAM release), compaction (`compaction/`), workspace/Git inspection (`workspace/`), built-in local (`local_tools/`: `read`, `write`, `edit`, `apply_patch`, `bash`), single-track team collaboration (`team/` with `tools/` compatibility facade), lifecycle hooks (`hooks/`), extension package registry, supervisor and process-plugin runtime (`extensions/`, `extensions/process/`), single-ledger event-push telemetry (`usage/` ledger at `usage/index.json`, schema v6), and production resource assembly (`runtime_resources/`). Concrete ACP and AGY extensions live in sibling crates ([`../ext-acp/`](../ext-acp/README.md) and [`../ext-agy/`](../ext-agy/README.md)); `host-core` has zero dependency on `ext-*`. Transport servers and CLI executable assembly live in `crates/host`. Runtime (`crates/host-runtime`) is a workspace package with no separate loop lifecycle or history/input callbacks. Implemented APIs do not by themselves establish live-provider or TUI acceptance.
+This crate implements the in-process business owners alongside configuration loading (`config/`), control/connection gating (`control/`), durable storage (`storage/` + `HistoryBackend` unifying `JournalHistory` with tail rollback and `MemoryHistory` with true `session.unload` RAM release), compaction (`compaction/`), workspace/Git inspection (`workspace/`), built-in local (`local_tools/`: `read`, `write`, `edit`, `apply_patch`, `bash`), single-track team collaboration (`team/` with `tools/` compatibility facade), lifecycle hooks (`hooks/`), extension package registry, supervisor and process-plugin runtime (`extensions/`, `extensions/process/`), single-ledger event-push telemetry (`usage/` ledger at `usage/index.json`, schema v6), and production resource assembly (`runtime_resources/`). Concrete drivers live outside this workspace. Transport servers and CLI executable assembly live in `crates/host`. Runtime (`crates/host-runtime`) is a workspace package with no separate loop lifecycle or history/input callbacks. Implemented APIs do not by themselves establish live-provider or TUI acceptance.
 
-External-agent drivers (ACP in `ext-acp`, AGY in `ext-agy`, or out-of-process
-drivers via `extensions/process/`) plug into `SessionController` through the
-extension contracts in `extensions/` and `resources.rs`. External checkpoint
-observations use Host's existing history backend; they never replace native
-history coverage. See the [ACP session guide](../../docs/guide.md#antigravity-acp-sessions)
-and [Extension packages](../../docs/guide.md#extension-features) for storage
-modes, grants, and lifecycle limits.
+External-agent drivers supplied by embedders or process plugins plug into
+`SessionController` through the extension contracts in `extensions/` and
+`resources.rs`. External checkpoint observations use Host's existing history
+backend; they never replace native history coverage. See the [external Agent
+session guide](../../docs/guide.md#external-agent-sessions) and
+[extension packages](../../docs/guide.md#extension-features) for storage
+modes, grants and lifecycle limits.
 
 ## Source organization
 

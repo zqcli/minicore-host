@@ -10,7 +10,7 @@
 - [Startup & default model fallback](#startup--default-model-fallback)
 - [Extension features](#extension-features)
 - [Providers & models](#providers--models)
-- [Antigravity ACP sessions](#antigravity-acp-sessions)
+- [External Agent sessions](#external-agent-sessions)
 - [Outbound network profiles & custom headers](#outbound-network-profiles--custom-headers)
 - [Agent identity & Role references](#agent-identity--role-references)
 - [External prompt files & prompt assembly](#external-prompt-files--prompt-assembly)
@@ -82,14 +82,12 @@ Existing files and the embedded fallback are not changed.
 
 ## Extension features
 
-The CLI and `minicore_host::default_host_builder()` use the same build features.
-Append these Cargo options to `cargo build --locked -p minicore-host`:
-
-| Build options | Included resources |
-|---|---|
-| `--no-default-features` | Native resources and process plugin support; no bundled ACP adapter |
-| `--no-default-features --features ext-acp` | Also builds the ACP framework; no adapter is registered automatically |
-| `--no-default-features --features ext-agy` or no options | Enables `ext-acp` and registers the AGY driver |
+The CLI and `minicore_host::default_host_builder()` provide native resources
+and support protocol v3 process plugins. No in-process packages are registered
+by default. Embedders can call `with_extension()` before `prepare()` to add
+packages. The ACP framework and Antigravity adapter live in `minicore-extension`.
+To use an existing `agy` configuration, run an embedder that registers
+`AgyPackage`. An `extensions.json` entry alone cannot install a Rust package.
 
 Call `host.extensions` with `{}` (Rust: `HostClient::host_extensions()`). Inspect
 `packages` for kind, enabled state, health, tools, hook points, commands, `model_provider` and
@@ -99,23 +97,18 @@ the Host incarnation and config revision; it does not probe live peers.
 
 ### Configure packages
 
-Save this as `<config-dir>/extensions.json` for a default build. Remove the old
-`extensions` field from `host.json`; Host rejects it. Replace both example paths
-with trusted local programs. For a build without AGY, remove `agy` and the
-`depends_on` reference to it.
+Save this as `<config-dir>/extensions.json`. Remove the old `extensions` field
+from `host.json`; Host rejects it. Replace the example paths with trusted local
+programs.
 
 ```json
 {
   "extensions": {
-    "agy": {
-      "backend": {},
-      "ui": { "tui": { "panels": [
-        { "id": "quota", "title": "AGY quota", "slot": "modal",
-          "command": "/opt/minicore/agy-quota" }
-      ] } }
-    },
     "panel": {
-      "depends_on": ["agy"],
+      "ui": { "tui": { "panels": [
+        { "id": "status", "title": "Local status", "slot": "modal",
+          "command": "/opt/minicore/status" }
+      ] } },
       "backend": {
         "kind": "process",
         "process": { "command": "python3", "args": ["-u", "/opt/minicore/panel.py"] },
@@ -128,9 +121,9 @@ with trusted local programs. For a build without AGY, remove `agy` and the
 }
 ```
 
-The optional AGY modal illustrates a separate frontend plugin (`/agy:ui:quota`)
+The optional modal illustrates a separate frontend plugin (`/panel:ui:status`)
 on a compatible TUI. Supply the executable yourself or omit `ui`. Host never
-launches it or probes the account. Host ignores `ui` in its configuration
+launches it. Host ignores `ui` in its configuration
 fingerprint; `usage.query` reports only local usage.
 
 A missing file is equivalent to `{"extensions":{}}`. Registered built-ins
@@ -275,7 +268,7 @@ one provider while keeping unique MiniCore selection `name` aliases:
 | `max_active_team_members` | Positive cap per root delegation scope (default `12`), shared by the root and authorized Leads. Pending admissions and active members count, excluding the root; ordinary messages and settled retained Sessions do not. New admissions use the currently published value, and lower limits do not evict members or invalidate existing reservations. |
 | `default_network` | Optional Host-wide default outbound network name (`"direct"` or a key in `network`); defaults to `"direct"`. |
 | `providers.<key>.baseurl` | Upstream API root including prefixes like `/v1` (no method suffix). HTTPS, or HTTP on numeric loopback only. |
-| `providers.<key>.api` | `chat_completions`, `responses`, a tagged extension model object (above), or an external driver ID matching the Agent's `source` (e.g. `agy`). Host appends `/chat/completions` or `/responses` for HTTP LLM APIs. |
+| `providers.<key>.api` | `chat_completions`, `responses`, a tagged extension model object (above), or an external driver ID matching the Agent's `source`. Host appends `/chat/completions` or `/responses` for HTTP LLM APIs. |
 | `providers.<key>.api_key` | Literal key or `$ENV_VAR` (preferred). `${VAR}` and shell interpolation are not supported. |
 | `providers.<key>.stream` | Default transport for Responses models on this provider: `sse` (default) or `wss`. |
 | `model_retries` | Host-wide ordinary model retry count after the initial attempt (0–3, defaults to 1). Compaction never retries. |
@@ -294,65 +287,24 @@ invalid. Secret bytes are never returned by RPC or written to data records or
 diagnostics. See [host-provider README](../crates/host-provider/README.md#responses)
 for Responses streaming semantics.
 
-## Antigravity ACP sessions
+## External Agent sessions
 
-An External Agent with `source: "agy"` uses an `agy` provider and the installed,
-authenticated `agy acp` command. Host retains its ordinary Session owners,
-history, tools and controls; the backend owns the model conversation.
+Set the Agent's `source` and the provider's `api` to the same external driver
+ID. Use `external_agent` for driver-specific settings. Host retains Session
+ownership, history and controls; the driver manages the backend conversation.
+If the driver is missing, saved history remains readable, but new Sessions,
+message submission and manual compaction require the driver.
 
-Use `external_agent` for launch settings, e.g. `{"source":"agy","external_agent":{"command":"agy"}}` in an Agent declaration. Before upgrading, rename the old `harness` key in configuration and saved Agent/Session records, including external session references. The old key is rejected.
+In `persistent` mode Host saves metadata and observed content in `session.json`
+and `history.jsonl`, including the external conversation reference needed for
+resume. In `memory` mode Host creates no Session files. Neither mode controls
+the backend's own disk persistence.
 
-For a second account, set the Agent's top-level `external_agent.profile_dir` to its
-profile root, for example `~/.local/share/agy-profiles/account2`. Relative paths
-resolve from the Host working directory, independent of the session workspace. ACP
-uses its `gemini/` directory and `external_agent.app_data_dir`
-(default `antigravity-cli`). Existing `home/` and `tmp/` subdirectories supply
-the process home and temporary directory. Omit `profile_dir` for the default account.
-
-| Session mode | Host behavior | Antigravity behavior |
-| --- | --- | --- |
-| `persistent` | Save metadata and observed content in the existing `session.json` and `history.jsonl`; restore the saved external conversation ID on restart. | Resume that same conversation. A missing or mismatched ID fails explicitly; Host does not substitute an empty conversation. |
-| `memory` | Keep Session metadata and content in memory. No Session directory or JSONL is created. Existing anonymized usage accounting still applies. | Reuse its conversation across Turns. Its own disk persistence is not controlled by Host mode. |
-
-Host confirms the external conversation ID's metadata write before sending the
-first prompt in persistent mode. A failed write leaves the ID in memory for an
-explicit retry and does not submit the prompt. Host never copies the backend's
-private transcript database into a second storage system.
-
-Use the existing `session.compact` and `session.compact.cancel` controls after
-loading the Session. Compaction runs exclusively in that Session, without a
-new Turn or tool execution authority. Host waits for the advertised command
-catalog, then sends a bare `/compact` through ACP `session/prompt`; it adds no
-team context or follow-up text. Cancellation uses `session/cancel`, and the
-original operation retains responsibility for cleanup.
-
-The client advertises ACP v1 `session.compaction` support. Only a
-`compaction_update` with `status: "completed"` confirms success. Host reports
-`external_compacted` with the backend checkpoint ID, optional summary and
-reported context counts, and appends an `external_compaction` marker to its
-existing history. It does not invent native `covered_items` or remove ordinary
-history. Once the backend confirms compaction, late cancellation cannot undo
-it; `committing_external` means Host is recording that observed change.
-
-Some agy versions execute `/compact` without reporting the ACP compaction
-event. These return an explicit unconfirmed-result failure; neither a textual
-summary nor a successful `end_turn` proves the context changed. Failure does
-not imply rollback, and Host never retries compaction automatically. See the
-[ACP compaction contract](https://agentclientprotocol.com/protocol/v1/prompt-turn#session-compaction)
-and [upstream agy event-reporting issue](https://github.com/google-antigravity/antigravity-cli/issues/1509).
-Confirmed automatic compaction events also refresh the pinned prompt for the
-next Turn; token-count changes alone do not trigger a refresh. A confirmed
-checkpoint invalidates the old context occupancy until Antigravity reports a
-new value, without resetting cumulative token usage.
-
-Explicit model and reasoning selections must be acknowledged by the backend.
-Reasoning choices must be advertised by the Antigravity session. `auto` leaves
-the external agent setting alone; unsupported choices fail without silently selecting
-a different level.
-Changing external agent environment variables invalidates the existing process
-fingerprint and resumes the same conversation in a replacement process.
-Tool approvals select only ACP `allow_once` or `reject_once`; Host does not
-promote a one-time decision to a permanent permission.
+For drivers advertising compaction, use `session.compact` and
+`session.compact.cancel` after loading the Session. Compaction runs exclusively
+in that Session without a new Turn. A confirmed external checkpoint records an
+`external_compaction` marker without removing ordinary history or inventing
+native `covered_items`.
 
 ## Outbound network profiles & custom headers
 
@@ -522,11 +474,6 @@ Use `agent(action: "inspect", target: "team")` for live members, capacity and
 catalogs. [team/schema.rs](../crates/host-core/src/team/schema.rs) defines the
 `agent` actions and arguments.
 
-AGY passes the working directory separately through ACP. When supported,
-`systemPrompt.append` adds nonblank Host, Role and Agent instructions and
-applicable collaboration context, without native `<workspace_context>`.
-Otherwise only the MCP `agent` tool description supplies Session context.
-
 New Sessions use the latest prompts after an applied `host.reload` or restart.
 Existing Sessions keep their bound prefix across reload until successful manual
 or automatic compaction refreshes Host instructions, inherited Role and Agent
@@ -597,11 +544,10 @@ excerpts, not replacements for your other settings:
 - `host.json`: `{"tools":[{"name":"apply_patch"}]}`
 - `agents/assistant.json`: `{"session_defaults":{"tools":[{"name":"apply_patch"}]}}`
 
-Select a workspace. Both native and AGY agents can select `apply_patch`.
+Select a workspace.
 Native `ask` lists all operations and target paths for one decision. Deletion
 or a path outside the workspace raises the request to high risk. Denial writes
-nothing. AGY uses the same MCP binding as `edit`; approval depends on the
-external agent requesting ACP permission, not on the native per-call policy.
+nothing.
 
 The sole argument, `patch`, contains lines like these (not a Git diff):
 

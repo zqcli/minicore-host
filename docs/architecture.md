@@ -26,8 +26,6 @@ High-level map of the workspace crates, key internal modules, and tooling script
 | [`crates/host-runtime`](../crates/host-runtime/README.md) | `execution.rs`, `framing.rs`, `model/`, `tools/`, `history.rs`, `prompt.rs`, `interaction.rs`, `diagnostics/` | Stateless model/tool execution primitives, cancellable bounded line framing (`framing.rs`), and structured `diagnostics` pipeline (`diagnostic_events!`, zero Host owner deps) |
 | [`crates/host-provider`](../crates/host-provider/README.md) | `startup.rs`, `request/`, `responses/`, `outbound.rs`, `sse.rs`, `stream.rs`, `config.rs`, `error.rs`, `diagnostics.rs` | OpenAI-compatible Chat Completions & Responses (SSE/WSS) adapters, shared startup/timeout helper (`startup.rs`), coarse HTTP-status error classification, and shared rustls root-store / proxy validators |
 | [`crates/host-core`](../crates/host-core/README.md) | `host/`, `agent/`, `session/` (`transcript/`, `runner/`, `live_output/`, `compactor/`, `query/`, `diagnostics/`), `control/`, `config/`, `storage/`, `backend.rs`, `compaction/`, `workspace/`, `local_tools/`, `team/`, `hooks/`, `extensions/`, `runtime_resources/`, `usage/` | Direct owners (`Host -> AgentOwner -> SessionController`), `SessionState` 9 sub-states, schema v3 atomic JSON/JSONL storage & `HistoryBackend` (`JournalHistory` with tail rollback / `MemoryHistory` with true `session.unload` RAM release), compaction, workspace/Git queries, built-in `read`/`write`/`edit`/`apply_patch`/`bash` tools, single-track `team/` `agent` delegation tool, extension contracts, `OwnerResources` assembly, and single-ledger event-push `usage/index.json` (schema v6) |
-| [`crates/ext-acp`](../crates/ext-acp/README.md) | `driver.rs`, `session_pool.rs`, `protocol/`, `mcp/` | Generic ACP execution, projection, compaction and MCP bridge |
-| [`crates/ext-agy`](../crates/ext-agy/README.md) | `adapter.rs`, `profile.rs`, `permissions.rs` | Antigravity adapter and profile isolation |
 | [`crates/host`](../crates/host/README.md) | `client/`, `rpc/`, `wss.rs`, `operations.rs`, `deadline.rs`, `output.rs`, `main.rs`, `app/` | Typed in-process `HostClient`/`SessionClient`, stdio JSON-RPC, authenticated `serve_wss`/`serve_ws` (`MAX_PREAUTH_WIRE_BYTES = 64 KiB`), and standalone `minicore-host` CLI executable |
 | `scripts/` | `check.sh`, `check-whitespace.sh`, `package-release.py`, `windows-user-tests.ps1`, perf scripts | Local quality gates, release archive packaging and benchmark helpers |
 
@@ -59,18 +57,14 @@ Host
 Session owners follow those publications or use a direct `ResourceResolver`.
 Each resolver represents one immutable view. For external sources it binds an
 `ExternalAgentRunner` using the model and Session source. `ExternalAgentCapabilities`
-describes prompt append and compaction; live ACP negotiation determines peer
-support.
+describes prompt append and compaction; the driver determines peer support.
 
 ## Crate layering
 
-The seven crates form an acyclic graph. Key dependency paths (arrows point to dependencies):
+The five crates form an acyclic graph. The main dependency path is:
 
 ```text
 host → host-core → host-provider → host-runtime → host-protocol
-host → ext-acp → host-core
-host → ext-agy → ext-acp
-       ext-agy → host-core
 ```
 
 1. **Contracts & execution primitives**: `host-protocol` (canonical wire/storage
@@ -91,10 +85,10 @@ host → ext-agy → ext-acp
    `CommandProvider` receives scoped command context through `extension.call`.
    `ModelProvider` binds one Runtime `Model` per configured model in the
    candidate. Native Turns retain Host tool execution, retries and usage tracking.
-4. **Packages and assembly**: `ext-acp` implements the driver for an `AcpAdapter`.
-   `ext-agy` supplies that adapter. The production assembly
-   root is `host`: the CLI and embedders share `default_host_builder()`, which
-   starts with built-ins and adds `AgyPackage` when `ext-agy` is enabled.
+4. **Packages and assembly**: `host` exposes `default_host_builder()` for the
+   CLI and embedders. It calls `HostResourceBuilder::builtins()` with an empty
+   extension registry. Embedders can register packages from `minicore-extension`
+   or other sources with `with_extension()` before resource preparation.
 
 ### Extension lifecycle
 

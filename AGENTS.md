@@ -5,7 +5,7 @@
 > - **Update when**: Workspace crate layout, quality-gate commands, doc routes, or non-negotiable rules change. Current package version lives in `Cargo.toml`.
 
 `minicore-host` is the Rust 2024 multi-agent, multi-session backend workspace
-(7 crates). It owns execution, Agents, Sessions, providers, built-in tools,
+(5 crates). It owns execution, Agents, Sessions, providers, built-in tools,
 credentials, durable storage, compaction, workspace queries, usage indexing and
 WSS/stdio transports. Current package version and Rust toolchain live in
 `Cargo.toml` and `rust-toolchain.toml`.
@@ -26,8 +26,6 @@ WSS/stdio transports. Current package version and Rust toolchain live in
 | `crates/host-runtime` | Stateless model/tool execution primitives + structured `diagnostics` pipeline (`diagnostic_events!`, no Host owner deps) |
 | `crates/host-provider` | OpenAI-compatible Chat Completions and Responses (SSE/WSS) adapters, coarse HTTP-status error classification, and shared rustls root-store / proxy validators |
 | `crates/host-core` | Direct owners (`Host` -> `AgentOwner` -> `SessionController` with decomposed `session/` sub-modules: `transcript/`, `runner/`, `live_output/`, `compactor/`, `query/`, `diagnostics/`), `control/`, `config/`, `storage/`, `compaction/`, `workspace/`, `local_tools/` (`read`, `write`, `edit`, `apply_patch`, `bash`), `team/` (single-track team collaboration & `agent` tool), `hooks/`, `extensions/`, `runtime_resources/`, and single-ledger event-push `usage/` (`usage/index.json` schema v6) |
-| `crates/ext-acp` | Reusable ACP driver, session pool, projection, compaction and MCP bridge |
-| `crates/ext-agy` | Antigravity ACP adapter, profile isolation and permissions |
 | `crates/host` | Shared `default_host_builder()`, typed in-process `HostClient`/`SessionClient`, stdio JSON-RPC, authenticated `serve_wss`/`serve_ws` (`MAX_PREAUTH_WIRE_BYTES = 64 KiB`), and standalone `minicore-host` CLI executable |
 
 ## Documentation (Read On Demand)
@@ -48,8 +46,9 @@ WSS/stdio transports. Current package version and Rust toolchain live in
 
 ## Cross-Repo Navigation
 
-MiniCore is organized into three sibling repositories under the same parent directory:
+MiniCore is organized into four sibling repositories under the same parent directory:
 - **Backend (`../minicore-host`)**: this repository (execution, protocol, storage, tools).
+- **Extensions (`../minicore-extension`)**: ACP driver framework and Antigravity adapter. Host does not depend on these packages.
 - **Terminal Frontend (`../minicore-tui`)**: fullscreen ratatui TUI embedding Host in-process → `../minicore-tui/AGENTS.md` (requirements: `../minicore-tui/docs/requirements.md`).
 - **Web Frontend (`../minicore-web`)**: browser client connecting over WSS/WS → `../minicore-web/AGENTS.md`.
 

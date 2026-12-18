@@ -1,7 +1,7 @@
 # Error Codes & Diagnostic Taxonomy
 
 > - **Purpose**: Authoritative registry of all MiniCore `FaultKind` error codes (`1xxx–4xxx`), `FaultDetails` schemas, client `CallError` mappings, internal-to-public error boundaries, and `diagnostic_id` log correlation.
-> - **Baseline**: `0.22.0` · **Updated**: `2026-12-16`
+> - **Baseline**: `0.24.0` · **Updated**: `2026-12-18`
 > - **Update when**: Adding or modifying any `FaultKind`, `FaultClass`, `FaultDetails` schema, `allows_retry_after_ms` flag, or `CallError` mapping in [`crates/host-protocol/src/fault.rs`](../crates/host-protocol/src/fault.rs). Keep normative error-handling semantics in [SPEC.md](../SPEC.md#11-异常与错误处理).
 
 ## Table of Contents
@@ -22,7 +22,7 @@
 
 MiniCore separates **external raw failures**, **internal execution errors**, **public protocol faults**, and **client presentation**:
 
-1. **External raw sources** (`crates/host-provider`, `crates/host-core` `local_tools` & `extensions`, `crates/ext-acp`, `crates/ext-agy`, OS/Git):
+1. **External raw sources** (`crates/host-provider`, `crates/host-core` `local_tools` & `extensions`, external drivers, OS/Git):
    - Provider HTTP/SSE/WebSocket errors are credential-redacted and parsed to pass through actual upstream messages and structured metadata (`http_status`, `provider_type`, `provider_code`, `request_id`, `retry_after`).
    - Ordinary tool business failures (missing file, non-zero exit code, signal-killed/timed-out command, fixable arguments) return structured `ToolResultOutcome::Failed` to the model rather than failing the Turn.
 2. **Internal execution primitives** (`crates/host-runtime`):

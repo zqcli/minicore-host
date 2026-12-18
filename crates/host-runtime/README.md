@@ -1,7 +1,7 @@
 # Internal Host execution
 
 > - **Purpose**: Internal model/tool execution boundaries and structured `diagnostics` pipeline (`diagnostic_events!`, zero Host owner deps).
-> - **Baseline**: `0.22.0` · **Updated**: `2026-12-16`
+> - **Baseline**: `0.24.0` · **Updated**: `2026-12-18`
 > - **Update when**: Execution outcomes, model facts, diagnostics pipeline, or owner handoff contracts change.
 
 This workspace library is derived from minicore-runtime 0.10.0 at
@@ -63,8 +63,7 @@ pipeline with zero Host owner dependencies.
 The `framing` module ([`src/framing.rs`](src/framing.rs)) provides cancellable,
 strictly bounded line reading (`read_bounded_line`) that preserves buffered
 bytes across cancellation and rejects oversized lines without unbounded memory
-growth; both ACP (`ext-acp`) and process extensions (`host-core`) reuse it with
-their own frame limits.
+growth. The process extension transport in `host-core` supplies its own frame limits.
 
 `ToolSpec` shares immutable, checked declarations. A selected `ToolSet` freezes
 the exact declaration read from each implementation; checked factory binding

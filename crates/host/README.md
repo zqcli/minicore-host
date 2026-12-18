@@ -10,7 +10,9 @@ local process, not a daemon manager. TUI embeds the same Host and shared JSON
 configuration loader; each frontend owns its own UI settings.
 
 The SDK re-exports `protocol`, `Host` and `HostResourceBuilder` from
-`minicore_host`. Use `default_host_builder()` for the CLI's resource defaults.
+`minicore_host`. `default_host_builder()` supplies the CLI's native resources
+without registering any extension packages. Embedders can call `with_extension()`
+before `prepare()`. The CLI supports [process plugins](../../docs/guide.md#extension-features).
 
 ## Start a Host
 
@@ -55,7 +57,7 @@ not enable tools:
 `HostConfig.tools` selects available definitions and each Session's `tools`
 selects its bound set, both using entries such as `{"name":"read"}`. The
 template's empty list intentionally enables none. [`apply_patch`](../../docs/guide.md#multi-file-patches)
-is available to native and AGY agents. Local tools require a bound
+is available to native agents. Local tools require a bound
 workspace; they do not use the process's current directory as a fallback.
 
 `workspace_roots` explicitly enables directory selection before a Session exists.
