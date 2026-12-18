@@ -252,6 +252,7 @@ mod agy {
         assert_eq!(
             session.load().unwrap().data.external_session,
             Some(ExternalSessionRef {
+                resume_domain: None,
                 external_agent: AgentSource::External("agy".parse().unwrap()),
                 session_id: "remote-1".into()
             })

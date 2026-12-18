@@ -107,6 +107,7 @@ async fn cold_read_v3_external_history_without_driver() {
     assert_eq!(
         session.load().unwrap().data.external_session,
         Some(ExternalSessionRef {
+            resume_domain: None,
             external_agent: AgentSource::External("agy".parse().unwrap()),
             session_id: "remote-1".into()
         })

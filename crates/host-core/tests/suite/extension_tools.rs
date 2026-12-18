@@ -22,6 +22,9 @@ use std::{
 
 const NAME: &str = "extension_echo";
 
+#[path = "extension_model.rs"]
+mod extension_model;
+
 struct Package<F>(&'static str, F);
 impl<F: Fn(&mut PackageRegistrar) -> Result<(), Fault>> ExtensionPackage for Package<F> {
     fn id(&self) -> ExtensionId {
@@ -882,24 +885,30 @@ for line in sys.stdin:
     if method == 'ext.initialize':
         assert p['settings'] == {'mode':'fixture'}
         assert set(p['grants']) == {'tools','hooks.before_toolcall','hooks.observe','commands'}
-        result = dict(ext_protocol_version=2,
+        result = dict(ext_protocol_version=3,
             commands=[dict(name='show',description='Show session',scope='session')],
             tools=[dict(name='extension_echo',description='echo',input_schema={'type':'object'})],
-            hooks=[dict(hook_id='policy',point='toolcall.before'),dict(hook_id='audit',point='toolcall.finished')])
+            hooks=[dict(hook_id='policy',point='toolcall.before'),dict(hook_id='audit',point='toolcall.finished'),
+                   dict(hook_id='other',point='toolcall.before',scope={'session':sys.argv[2]}),
+                   dict(hook_id='done',point='turn.finished')])
     elif method == 'command.call':
         assert p['command'] == 'show' and 'cancel' not in p
         assert p['session']['session']['agent_id'] == p['session']['agent_id']
         assert 'action' not in p and p['revision_token'] == 'v0'
         result = dict(data=p['session']['session'], revision_token='v1',next_cursor='next')
     elif method == 'hook.before_toolcall':
+        assert p['hook_id'] == 'policy'
+        identity = {key:p[key] for key in ['host_id','agent_id','session_id','turn_id']}
+        assert all(identity.values())
         result = dict(decision='deny', reason='blocked') if p['arguments']['block'] else dict(decision='allow')
         log(result['decision'])
     elif method == 'hook.observe':
         assert 'payload' not in p
-        log('observe')
+        log(p['outcome'] if p['point']=='turn.finished' else 'observe')
         result = {}
     else:
         assert method == 'tools.call' and not p['arguments']['block']
+        assert p['context'] == identity
         log('execute')
         result = dict(status='completed',output='echo from python')
     print(json.dumps(dict(jsonrpc='2.0',id=request['id'],result=result)))
@@ -934,7 +943,7 @@ async fn process_tool_gate_and_observer_follow_real_directory_reload() {
         "kind":"process", "settings":{"mode":"fixture"},
         "grants":{"tools":true,"hooks_before_toolcall":true,"hooks_observe":true,"commands":true},
         "required":{"tools":[NAME],"hooks_before_toolcall":["policy"],"hooks_observe":["audit"],"commands":["show"]},
-        "process":{"command":"python3","args":["-u","-c",PROCESS_FIXTURE,log]}
+        "process":{"command":"python3","args":["-u","-c",PROCESS_FIXTURE,log,SessionId::new().unwrap()]}
     }}});
     let host = dir.open(&builder).await;
     let connection = host.connect().unwrap();
@@ -978,6 +987,16 @@ async fn process_tool_gate_and_observer_follow_real_directory_reload() {
         [ToolResultOutcome::Success, ToolResultOutcome::Denied]
     );
     wait_for_event(&log, "observe").await;
+    wait_for_event(&log, "completed").await;
+    let narrowed = dir.root.path().join("narrowed");
+    dir.extensions["python"]["backend"]["process"]["args"][3] = json!(narrowed);
+    dir.extensions["python"]["backend"]["required"]["hooks_before_toolcall"] = json!(["other"]);
+    assert!(matches!(
+        dir.reload(&host, &caller).await,
+        HostReloadResult::Failed { .. }
+    ));
+    assert_eq!(std::fs::read_to_string(narrowed).unwrap(), "shutdown\n");
+    dir.extensions["python"]["backend"]["required"]["hooks_before_toolcall"] = json!(["policy"]);
     let rejected_log = dir.root.path().join("rejected");
     dir.extensions["python"]["backend"]["process"]["args"][3] = json!(rejected_log);
     dir.extensions["python"]["backend"]["required"]["hooks_before_prompt"] = json!(["missing"]);
@@ -1024,7 +1043,7 @@ async fn process_tool_gate_and_observer_follow_real_directory_reload() {
             .lines()
             .filter(|line| *line != "observe")
             .collect::<Vec<_>>(),
-        ["allow", "execute", "deny", "shutdown"]
+        ["allow", "execute", "deny", "completed", "shutdown"]
     );
     stop_fixture(&host, &caller).await;
 }
@@ -1036,17 +1055,26 @@ mode = sys.argv[1]
 if mode == 'environment':
     assert os.environ['HOST_ENV_PROBE'] == '1' and 'EXTRA_SECRET' not in os.environ
 previous = None
+compactions = iter(['compacted','unchanged','failed','cancelled','invalid'])
+steer = False
 def write(**frame):
     print(json.dumps(dict(jsonrpc='2.0', **frame)))
+def read():
+    global steer
+    while True:
+        frame = json.loads(sys.stdin.readline())
+        if frame.get('method') != 'driver.turn.steer_available': return frame
+        assert frame['params'] == {'callback_token':token}
+        steer = True
 def callback(method, token, bad=False, **params):
     write(method='turn.'+method, id=method, params=dict(callback_token=token, **params))
     if mode == 'nested' and method == 'execute_host_tool':
         for expected, result in [('hook.before_toolcall', dict(decision='allow')),
                                  ('tools.call', dict(status='completed',output='python echo'))]:
-            request = json.loads(sys.stdin.readline())
+            request = read()
             assert request['method'] == expected
             write(id=request['id'], result=result)
-    reply = json.loads(sys.stdin.readline())
+    reply = read()
     assert reply['id'] == method and reply['jsonrpc'] == '2.0'
     if bad:
         assert reply['error']['code'] == -32602 and 'result' not in reply
@@ -1056,21 +1084,45 @@ for line in sys.stdin:
     frame = json.loads(line)
     method, p = frame['method'], frame['params']
     if method == 'ext.shutdown': break
-    if method == 'driver.session.close': continue
+    if mode == 'queued': assert method != 'driver.turn.steer_available'
+    if mode == 'busy' and method == '$/cancelRequest': continue
+    if method in ('driver.session.close','driver.turn.steer_available'): continue
     if method == 'ext.initialize':
         plugin = p['extension_id']
         if mode == 'ordered':
             with open(sys.argv[2], 'a') as log:
                 print(plugin, file=log)
-        result = dict(ext_protocol_version=2)
+        assert p['ext_protocol_version'] == 3
+        result = dict(ext_protocol_version=3)
         if plugin == 'mock':
-            result.update(supports_driver=True,system_prompt_append=True)
-        if plugin == 'echo' or mode == 'nested':
+            result['driver'] = dict(system_prompt_append=True,compaction=mode in ('compact','busy'),
+                approval=mode in ('approval','disconnect','steer','budget'),dynamic_prompt_fragments=mode=='prompt')
+            if mode != 'unscoped':
+                result['driver']['resume_domain'] = 'other' if mode == 'other' else 'fixture'
+            if mode in ('prompt','required'):
+                result['hooks'] = [dict(hook_id='fragment',point='prompt.before',required=True)]
+            if mode == 'disconnect':
+                result['commands'] = [dict(name='exit',description='Exit',scope='host')]
+        if plugin == 'echo' or mode in ('nested','busy'):
             result['tools'] = [dict(name='extension_echo',description='echo',input_schema={'type':'object'})]
         if plugin == 'policy' or mode == 'nested':
             result['hooks'] = [dict(hook_id='check',point='toolcall.before',priority=10)]
         elif plugin == 'panel':
             result['commands'] = [dict(name='show',description='Show list',scope='host')]
+    elif method == 'hook.before_prompt':
+        result = dict(fragment='current prompt')
+    elif method == 'driver.session.compact':
+        assert mode != 'busy'
+        assert p['remote_session_id'] == 'remote-1'
+        outcome = next(compactions)
+        if outcome == 'cancelled':
+            with open(sys.argv[2],'w') as f: print('ready',file=f)
+            cancel = read()
+            assert cancel['method'] == '$/cancelRequest' and cancel['params']['id'] == frame['id']
+        result = dict(outcome=outcome,usage=dict(input_tokens=17))
+        if outcome in ('compacted','invalid'):
+            result.update(compaction=dict(compaction_id='checkpoint'),context=dict(used_tokens=12))
+            if outcome == 'invalid': result['outcome'] = 'unchanged'
     elif method == 'tools.call':
         assert plugin == 'echo' and 'callback_token' not in p and p['call_id'].startswith('hc_')
         assert not p['arguments']['block']
@@ -1088,15 +1140,105 @@ for line in sys.stdin:
         token = p['callback_token']
         assert token != previous and p['input_messages'][0]['content'] and p['session_id'] and p['turn_id']
         assert isinstance(p['system_prompt_append'],str) and p['host_tool_specs'][0]['name'] == 'extension_echo'
+        assert p['approval_mode'] == ('ask' if mode == 'budget' else 'auto')
+        assert p['prompt_fragments'] == (['current prompt'] if mode == 'prompt' else [])
+        if mode == 'budget':
+            assert callback('request_approval',token,call_id='a',tool_name='peer',
+                prompt='Confirm',risk='medium') == {'approved':True}
+        if mode == 'deltas':
+            for step in ('first','second'):
+                callback('delta',token,channel='text',delta=step)
+                with open(sys.argv[2],'a') as f: print(step,file=f)
+                signal = json.loads(sys.stdin.readline()) if step == 'first' else read()
+                if step == 'first':
+                    assert signal['method'] == 'driver.turn.steer_available'
+                    assert callback('claim_steering',token)['steering'] == 'continue'
+                else:
+                    assert signal['method'] == '$/cancelRequest' and signal['params']['id'] == frame['id']
+                    with open(sys.argv[2],'a') as f: print('cancelled',file=f)
+            write(id=frame['id'],result={})
+            continue
+        if mode == 'queued':
+            if previous is None:
+                with open(sys.argv[2],'w') as f: print('holding',file=f)
+            signal = json.loads(sys.stdin.readline())
+            assert signal['method'] == 'driver.turn.steer_available' and signal['params'] == {'callback_token':token}
+            if previous is None:
+                callback('execute_host_tool','forged',bad=True,name='extension_echo',arguments={'block':False})
+                callback('claim_steering','forged',bad=True)
+            assert callback('claim_steering',token)['steering'] == 'continue'
+        if mode == 'busy':
+            if previous is None:
+                callback('remote_session',token,remote_session_id='remote-1')
+            else:
+                write(method='turn.execute_host_tool',id='hold',params=dict(
+                    callback_token=token,name='extension_echo',arguments={'block':False}))
+                request = read()
+                assert request['method'] == 'tools.call'
+                with open(sys.argv[2],'w') as f: print('busy',file=f)
+                assert read()['method'] == '$/cancelRequest'
+                write(id=request['id'],result=dict(status='failed',output='cancelled'))
+                write(id=frame['id'],result={})
+                continue
+        if mode == 'hang':
+            callback('observed_tool_start',token,call_id='unfinished',name='peer',arguments={})
+            with open(sys.argv[2],'w') as f: print(os.getpid(),'ready',sep='\n',file=f)
+            cancel = read()
+            assert cancel['method'] == '$/cancelRequest' and cancel['params']['id'] == frame['id']
+            with open(sys.argv[2],'a') as f: print('cancelled',file=f)
+            assert not sys.stdin.read()
+            break
+        if mode == 'next':
+            with open(sys.argv[2]) as f: pid = int(f.readline())
+            try: os.kill(pid,0)
+            except ProcessLookupError: pass
+            else: raise AssertionError('previous generation still alive')
+        if mode in ('approval','disconnect','steer'):
+            args = dict(tool_name='observed',prompt='Confirm external tool',risk='medium')
+            callback('request_approval',token,bad=True,call_id='hc_0',**args)
+            if mode == 'disconnect':
+                write(method='turn.request_approval',id='exit',params=dict(callback_token=token,call_id='a',**args))
+                assert read()['method'] == 'command.call'
+                sys.exit(0)
+            if mode == 'steer':
+                callback('observed_tool_start',token,call_id='live',name='peer',arguments={})
+            assert callback('request_approval',token,call_id='a',**args) == {'approved':True}
+            if mode == 'approval':
+                assert callback('request_approval',token,call_id='b',**args) == {'approved':False}
+            else:
+                assert callback('claim_steering',token) == {'steering':None}
+                assert not callback('try_complete',token)['completed']
+                callback('observed_tool_finish',token,call_id='live',outcome='success',output='ok')
+                callback('delta',token,channel='text',delta='before steer')
+                callback('wave_finish',token)
+                if not steer:
+                    signal = json.loads(sys.stdin.readline())
+                    assert signal['method'] == 'driver.turn.steer_available' and signal['params'] == {'callback_token':token}
+                claimed = callback('claim_steering',token)
+                assert claimed['steering'] == 'continue' and 'team_snapshot' in claimed
         if mode == 'security':
             callback('execute_host_tool',previous or 'forged',bad=True,name='extension_echo',arguments={'block':False})
-        else:
+            callback('request_approval',token,bad=True,call_id='a',tool_name='peer',prompt='prompt',risk='medium')
+        elif mode not in ('queued','busy'):
             if previous is None:
                 assert p['resume_remote_session_id'] is None
                 callback('remote_session',token,remote_session_id='remote-1')
             else:
                 assert p['resume_remote_session_id'] == 'remote-1'
-            callback('observed_tool',token,name='observed',arguments={},outcome='success',output='peer')
+            callback('observed_tool_start',token,call_id='a',name='observed',arguments={})
+            if mode == 'plain':
+                callback('context_usage',token,used_tokens=100,window_tokens=200)
+                callback('external_compaction',token)
+                callback('context_usage',token,used_tokens=7,model='forged')
+                callback('title',token,title='External title')
+                for key in ('a','hc_0',''):
+                    callback('observed_tool_start',token,bad=True,call_id=key,name='observed',arguments={})
+                callback('observed_tool_start',token,call_id='b',name='second',arguments={})
+                callback('observed_tool_output',token,call_id='b',stream='stdout',chunk='running')
+                callback('observed_tool_finish',token,call_id='b',outcome='success',output='second')
+                callback('observed_tool_finish',token,bad=True,call_id='b',outcome='success',output='again')
+                callback('observed_tool_output',token,bad=True,call_id='b',stream='stdout',chunk='late')
+            callback('observed_tool_finish',token,call_id='a',outcome='success',output='peer')
             if mode == 'nested':
                 callback('delta',token,channel='text',delta='before tool')
             tool = callback('execute_host_tool',token,name='extension_echo',arguments={'block':False})
@@ -1121,11 +1263,28 @@ for line in sys.stdin:
 
 fn driver_directory(mode: &str) -> Directory {
     let mut dir = Directory::new(None, &[NAME]);
-    let process = json!({"command":"python3","args":["-u","-c",ECOSYSTEM,mode]});
+    let process =
+        json!({"command":"python3","args":["-u","-c",ECOSYSTEM,mode],"max_concurrency":4});
     dir.extensions = json!({
         "mock":{"backend":{"kind":"process","process":process,"grants":{"driver":true},"required":{"driver":true}}},
         "echo":{"backend":{"kind":"process","process":process,"grants":{"tools":true},"required":{"tools":[NAME]}}}
     });
+    let backend = &mut dir.extensions["mock"]["backend"];
+    if matches!(mode, "approval" | "steer" | "disconnect" | "budget") {
+        backend["grants"]["driver_approval"] = json!(true);
+    }
+    if mode == "disconnect" {
+        backend["grants"]["commands"] = json!(true);
+    }
+    if matches!(mode, "prompt" | "required") {
+        backend["grants"]["hooks_before_prompt"] = json!(true);
+    }
+    if matches!(mode, "hang" | "compact" | "queued" | "busy" | "deltas") {
+        backend["process"]["args"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(dir.root.path().join("signal")));
+    }
     if mode == "mixed" {
         dir.extensions["policy"] = json!({"backend":{"kind":"process","process":process,
             "grants":{"hooks_before_toolcall":true},"required":{"hooks_before_toolcall":["check"]}}});
@@ -1261,13 +1420,22 @@ async fn process_driver_streams_commits_and_resumes_saved_remote_session() {
         .unwrap();
     send(&host, &caller, &target, "first");
     tokio::time::timeout(Duration::from_secs(10), async {
+        let mut output = false;
         loop {
-            if let ObservationNotification::Event(event) = events.recv().await.unwrap().unwrap()
-                && let ObservationEvent::Activity(ActivityEvent::ModelOutput { data, .. }) =
-                    event.event
-            {
-                assert_eq!(data.text, "streamed");
-                break;
+            if let ObservationNotification::Event(event) = events.recv().await.unwrap().unwrap() {
+                match event.event {
+                    ObservationEvent::Activity(ActivityEvent::ToolOutput { source, data }) => {
+                        assert_eq!(source.tool_call_id.as_str(), "po_1");
+                        assert_eq!(data.text, "running");
+                        output = true;
+                    }
+                    ObservationEvent::Activity(ActivityEvent::ModelOutput { data, .. }) => {
+                        assert!(output);
+                        assert_eq!(data.text, "streamed");
+                        break;
+                    }
+                    _ => {}
+                }
             }
         }
     })
@@ -1283,8 +1451,22 @@ async fn process_driver_streams_commits_and_resumes_saved_remote_session() {
     let saved: serde_json::Value =
         serde_json::from_slice(&std::fs::read(metadata).unwrap()).unwrap();
     assert_eq!(saved["data"]["external_session"]["session_id"], "remote-1");
+    assert_eq!(
+        saved["data"]["external_session"]["resume_domain"],
+        "fixture"
+    );
+    assert_eq!(
+        host.session_info(&caller, &target)
+            .unwrap()
+            .title
+            .as_deref(),
+        Some("External title")
+    );
     send(&host, &caller, &target, "second");
-    assert_driver_completed(&host, &caller, &target, 2).await;
+    let turns = settled(&host, &caller, &target, 2).await;
+    assert_eq!(turns[1].outcome, Some(TurnOutcome::Completed));
+    assert_eq!(turns[1].context_used_tokens, Some(7));
+    assert_eq!(turns[1].context_window_tokens, None);
     let history = crate::support::all_history(&host, &caller, &target)
         .await
         .unwrap();
@@ -1302,8 +1484,10 @@ async fn process_driver_streams_commits_and_resumes_saved_remote_session() {
     assert_eq!(
         results,
         [
+            ("po_1", "second"),
             ("po_0", "peer"),
             ("hc_0", "python echo"),
+            ("po_1", "second"),
             ("po_0", "peer"),
             ("hc_0", "python echo")
         ]
@@ -1313,6 +1497,18 @@ async fn process_driver_streams_commits_and_resumes_saved_remote_session() {
         .collect();
     assert_eq!(turns.len(), 2);
     for turn in turns {
+        let first_result = turn
+            .iter()
+            .position(|r| matches!(r.item, HistoryItemData::ToolResult { .. }))
+            .unwrap();
+        let HistoryItemData::Assistant { response } = &turn[first_result - 1].item else {
+            panic!("missing observed tool wave");
+        };
+        use minicore_host_runtime::model::AssistantPart::ToolCall;
+        assert!(
+            matches!(response.content.as_slice(), [ToolCall(a), ToolCall(b)]
+            if a.tool_call_id().as_str() == "po_0" && b.tool_call_id().as_str() == "po_1")
+        );
         let [.., assistant, finished] = turn else {
             panic!("missing final assistant and terminal records");
         };
@@ -1326,6 +1522,437 @@ async fn process_driver_streams_commits_and_resumes_saved_remote_session() {
         assert_eq!(response.usage.output_tokens(), Some(3));
         assert!(matches!(response.content.as_slice(),
             [minicore_host_runtime::model::AssistantPart::Text(text)] if text.as_ref() == "streamed"));
+    }
+    stop_fixture(&host, &caller).await;
+}
+
+async fn sibling(host: &Arc<Host>, caller: &CallerContext, first: &SessionRef) -> SessionRef {
+    let created = host
+        .create_session_async(
+            caller,
+            SessionCreate {
+                operation_id: OperationId::new().unwrap(),
+                target: AgentRef {
+                    host_id: host.info(caller).unwrap().host_id,
+                    agent_id: first.agent_id.clone(),
+                },
+                mode: None,
+                overrides: None,
+                initial_message: None,
+            },
+        )
+        .await
+        .unwrap();
+    SessionRef {
+        agent_id: first.agent_id.clone(),
+        session_id: created.session_id.unwrap(),
+    }
+}
+
+fn steer(host: &Host, caller: &CallerContext, target: &SessionRef) {
+    host.send(
+        caller,
+        SendMessage::new(
+            MessageInput {
+                message_id: MessageId::new().unwrap(),
+                mode: MessageMode::Steer,
+                text: "continue".into(),
+                in_reply_to: None,
+            },
+            target.clone(),
+        ),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn queued_turn_keeps_steering_private_until_start_is_written() {
+    let mut dir = driver_directory("queued");
+    dir.extensions["mock"]["backend"]["process"]["max_concurrency"] = json!(1);
+    let host = dir.open(&HostResourceBuilder::builtins().unwrap()).await;
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+    let first = default_target(&host, &caller);
+    let second = sibling(&host, &caller, &first).await;
+    send(&host, &caller, &first, "hold");
+    wait_for_event(&dir.root.path().join("signal"), "holding").await;
+    let mut states = host.session_states(&caller, &second).unwrap();
+    send(&host, &caller, &second, "queued");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let context = host.session_context(&caller, &second).await.unwrap().data;
+            if context.active_turn.is_some() && context.history.is_some_and(|h| h.raw_items > 0) {
+                break;
+            }
+            states.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    steer(&host, &caller, &second);
+    steer(&host, &caller, &first);
+    assert_driver_completed(&host, &caller, &first, 1).await;
+    assert_driver_completed(&host, &caller, &second, 1).await;
+    stop_fixture(&host, &caller).await;
+}
+
+#[tokio::test]
+async fn cancelling_compaction_queued_behind_tool_is_confirmed_unsent() {
+    let mut dir = driver_directory("busy");
+    dir.extensions.as_object_mut().unwrap().remove("echo");
+    let mock = &mut dir.extensions["mock"]["backend"];
+    mock["process"]["max_concurrency"] = json!(1);
+    mock["grants"]["tools"] = json!(true);
+    let host = dir.open(&HostResourceBuilder::builtins().unwrap()).await;
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+    let target = default_target(&host, &caller);
+    let other = sibling(&host, &caller, &target).await;
+    send(&host, &caller, &target, "bind");
+    assert_driver_completed(&host, &caller, &target, 1).await;
+    send(&host, &caller, &other, "hold tool");
+    wait_for_event(&dir.root.path().join("signal"), "busy").await;
+    let id = OperationId::new().unwrap();
+    let mut states = host.session_states(&caller, &target).unwrap();
+    host.session_compact(
+        &caller,
+        CompactRequest {
+            target: target.clone(),
+            operation_id: id.clone(),
+        },
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut cancelled = false;
+        loop {
+            let context = host.session_context(&caller, &target).await.unwrap().data;
+            if let Some(work) = context.compaction {
+                match work.state {
+                    CompactionState::Summarizing {} if !cancelled => {
+                        host.session_compact_cancel(
+                            &caller,
+                            CompactCancelRequest {
+                                target: target.clone(),
+                                target_operation_id: id.clone(),
+                                operation_id: OperationId::new().unwrap(),
+                            },
+                        )
+                        .unwrap();
+                        cancelled = true;
+                        continue;
+                    }
+                    CompactionState::Finished { result } => {
+                        assert!(cancelled);
+                        assert_eq!(result, CompactionOutcome::Cancelled);
+                        assert!(work.utility_usage.is_empty());
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            states.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    host.session_cancel(
+        &caller,
+        SessionCancelRequest {
+            target: other.clone(),
+            operation_id: OperationId::new().unwrap(),
+            keep_inbox: false,
+        },
+    )
+    .unwrap();
+    let turns = settled(&host, &caller, &other, 1).await;
+    assert_eq!(turns[0].outcome, Some(TurnOutcome::Cancelled));
+    stop_fixture(&host, &caller).await;
+}
+
+fn budget_directory(mode: &str) -> Directory {
+    let dir = driver_directory(mode);
+    let path = dir.root.path().join("config/agents/test.json");
+    let mut agent: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    agent["session_defaults"]["execution"] = json!({"model_timeout_ms":250});
+    if mode == "budget" {
+        agent["session_defaults"]["approval"] = json!("ask");
+    }
+    std::fs::write(path, agent.to_string()).unwrap();
+    dir
+}
+
+async fn advance_budget(ms: u64) {
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(ms)).await;
+    tokio::time::resume();
+}
+
+#[tokio::test]
+async fn peer_and_host_tool_approval_both_pause_the_turn_budget() {
+    let dir = budget_directory("budget");
+    let host = dir.open(&HostResourceBuilder::builtins().unwrap()).await;
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+    let target = default_target(&host, &caller);
+    let mut states = host.session_states(&caller, &target).unwrap();
+    send(&host, &caller, &target, "approve");
+    for name in ["peer", NAME] {
+        let interaction_id = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let state = states.snapshot().unwrap().data;
+                if let Some(pending) = state.pending_interactions.first() {
+                    assert_eq!(pending.name, name);
+                    break pending.interaction_id.clone();
+                }
+                states.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        tokio::task::yield_now().await;
+        advance_budget(400).await;
+        host.answer_interaction(
+            &caller,
+            InteractionAnswerRequest {
+                target: target.clone(),
+                operation_id: OperationId::new().unwrap(),
+                interaction_id,
+                decision: ApprovalDecision::AllowOnce,
+            },
+        )
+        .unwrap();
+    }
+    assert_driver_completed(&host, &caller, &target, 1).await;
+    stop_fixture(&host, &caller).await;
+}
+
+#[tokio::test]
+async fn ordinary_deltas_do_not_restart_the_turn_budget() {
+    let dir = budget_directory("deltas");
+    let signal = dir.root.path().join("signal");
+    let host = dir.open(&HostResourceBuilder::builtins().unwrap()).await;
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+    let target = default_target(&host, &caller);
+    send(&host, &caller, &target, "go");
+    wait_for_event(&signal, "first").await;
+    advance_budget(150).await;
+    steer(&host, &caller, &target);
+    wait_for_event(&signal, "second").await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(150)).await;
+    // Keep virtual time fixed below a restarted deadline until the peer
+    // acknowledges cancellation. A wall-clock watchdog only bounds failures.
+    let watchdog = std::time::Instant::now();
+    while !std::fs::read_to_string(&signal)
+        .unwrap()
+        .contains("cancelled")
+    {
+        assert!(watchdog.elapsed() < Duration::from_secs(5));
+        tokio::task::yield_now().await;
+    }
+    tokio::time::resume();
+    let turns = settled(&host, &caller, &target, 1).await;
+    assert_eq!(turns[0].outcome, Some(TurnOutcome::Failed));
+    assert_eq!(
+        turns[0].fault.as_ref().unwrap().message(),
+        "extension request timed out"
+    );
+    stop_fixture(&host, &caller).await;
+}
+
+#[tokio::test]
+async fn process_external_approval_steering_and_disconnect() {
+    for mode in ["approval", "steer", "disconnect"] {
+        let dir = driver_directory(mode);
+        let host = dir.open(&HostResourceBuilder::builtins().unwrap()).await;
+        let connection = host.connect().unwrap();
+        let caller = connection.caller();
+        let target = default_target(&host, &caller);
+        let mut states = host.session_states(&caller, &target).unwrap();
+        send(&host, &caller, &target, "go");
+        for decision in [ApprovalDecision::AllowOnce, ApprovalDecision::Deny] {
+            let interaction_id = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let state = states.snapshot().unwrap().data;
+                    if let Some(pending) = state.pending_interactions.first() {
+                        assert!(pending.tool_call_id.as_str().starts_with("permission_"));
+                        break pending.interaction_id.clone();
+                    }
+                    states.changed().await.unwrap();
+                }
+            })
+            .await
+            .unwrap();
+            if mode == "disconnect" {
+                host.extension_call(&caller, command_request("mock", "exit"))
+                    .await
+                    .unwrap_err();
+                break;
+            }
+            if mode == "steer" {
+                steer(&host, &caller, &target);
+            }
+            host.answer_interaction(
+                &caller,
+                InteractionAnswerRequest {
+                    target: target.clone(),
+                    operation_id: OperationId::new().unwrap(),
+                    interaction_id,
+                    decision,
+                },
+            )
+            .unwrap();
+            if mode == "steer" {
+                break;
+            }
+        }
+        let expected = if mode == "disconnect" {
+            TurnOutcome::Failed
+        } else {
+            TurnOutcome::Completed
+        };
+        let turns = settled(&host, &caller, &target, 1).await;
+        assert_eq!(turns[0].outcome, Some(expected), "{mode}: {turns:?}");
+        assert!(
+            states
+                .snapshot()
+                .unwrap()
+                .data
+                .pending_interactions
+                .is_empty()
+        );
+        stop_fixture(&host, &caller).await;
+    }
+}
+
+#[tokio::test]
+async fn cancelled_process_turn_blocks_next_generation_until_reaped() {
+    let mut dir = driver_directory("hang");
+    let signal = dir.root.path().join("signal");
+    let host = dir.open(&HostResourceBuilder::builtins().unwrap()).await;
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+    let target = default_target(&host, &caller);
+    send(&host, &caller, &target, "first");
+    wait_for_event(&signal, "ready").await;
+    dir.extensions["mock"]["backend"]["process"]["args"][3] = json!("next");
+    dir.apply(&host, &caller).await;
+    send(&host, &caller, &target, "next");
+    host.session_cancel(
+        &caller,
+        SessionCancelRequest {
+            target: target.clone(),
+            operation_id: OperationId::new().unwrap(),
+            keep_inbox: true,
+        },
+    )
+    .unwrap();
+    wait_for_event(&signal, "cancelled").await;
+    let turns = settled(&host, &caller, &target, 2).await;
+    assert_eq!(turns[0].outcome, Some(TurnOutcome::Cancelled));
+    assert_eq!(turns[1].outcome, Some(TurnOutcome::Completed));
+    let history = crate::support::all_history(&host, &caller, &target)
+        .await
+        .unwrap();
+    assert!(history.iter().any(|row| matches!(&row.item,
+        HistoryItemData::ToolResult { result, .. } if result.outcome == ToolResultOutcome::Cancelled
+    )));
+    stop_fixture(&host, &caller).await;
+}
+
+#[tokio::test]
+async fn process_resume_domain_and_required_prompt_are_generation_bound() {
+    let mut dir = driver_directory("prompt");
+    let host = dir.open(&HostResourceBuilder::builtins().unwrap()).await;
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+    let target = default_target(&host, &caller);
+    send(&host, &caller, &target, "first");
+    assert_driver_completed(&host, &caller, &target, 1).await;
+    for (index, mode) in ["required", "other", "unscoped"].into_iter().enumerate() {
+        dir.extensions["mock"]["backend"]["process"]["args"][3] = json!(mode);
+        dir.apply(&host, &caller).await;
+        send(&host, &caller, &target, mode);
+        let turns = settled(&host, &caller, &target, index + 2).await;
+        let turn = turns.last().unwrap();
+        assert_eq!(turn.outcome, Some(TurnOutcome::Failed));
+        let fault = turn.fault.as_ref().unwrap();
+        assert_eq!(fault.kind(), Some(FaultKind::SessionConfigInvalid));
+        let reason = if mode == "required" {
+            "prompt.before"
+        } else {
+            "resume domain"
+        };
+        assert!(fault.message().contains(reason), "{fault:?}");
+    }
+    stop_fixture(&host, &caller).await;
+}
+
+#[tokio::test]
+async fn process_compaction_validates_outcomes_and_waits_for_cancel_usage() {
+    let dir = driver_directory("compact");
+    let host = dir.open(&HostResourceBuilder::builtins().unwrap()).await;
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+    let target = default_target(&host, &caller);
+    send(&host, &caller, &target, "go");
+    assert_driver_completed(&host, &caller, &target, 1).await;
+    for case in ["compacted", "unchanged", "failed", "cancelled", "invalid"] {
+        let operation_id = OperationId::new().unwrap();
+        host.session_compact(
+            &caller,
+            CompactRequest {
+                target: target.clone(),
+                operation_id: operation_id.clone(),
+            },
+        )
+        .unwrap();
+        if case == "cancelled" {
+            wait_for_event(&dir.root.path().join("signal"), "ready").await;
+            host.session_compact_cancel(
+                &caller,
+                CompactCancelRequest {
+                    target: target.clone(),
+                    target_operation_id: operation_id.clone(),
+                    operation_id: OperationId::new().unwrap(),
+                },
+            )
+            .unwrap();
+        }
+        let (result, usage, occupancy) = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut states = host.session_states(&caller, &target).unwrap();
+            loop {
+                let context = host.session_context(&caller, &target).await.unwrap().data;
+                if let Some(work) = context.compaction
+                    && matches!(work.source, CompactionSource::Manual { operation_id: id } if id == operation_id)
+                    && let CompactionState::Finished { result } = work.state
+                {
+                    break (result, work.utility_usage, context.occupancy);
+                }
+                states.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        if case == "invalid" {
+            assert!(usage.is_empty());
+        } else {
+            assert_eq!(usage[0].usage.unwrap().input_tokens(), Some(17));
+        }
+        match (case, result) {
+            ("compacted", CompactionOutcome::ExternalCompacted { compaction }) => {
+                assert_eq!(compaction.compaction_id, "checkpoint");
+                assert_eq!(occupancy.unwrap().used_tokens, Some(12));
+            }
+            ("unchanged", CompactionOutcome::Unchanged)
+            | ("cancelled", CompactionOutcome::Cancelled) => {}
+            ("failed" | "invalid", CompactionOutcome::Failed { fault }) => {
+                assert_eq!(fault.kind(), Some(FaultKind::SessionCompactionFailed));
+            }
+            other => panic!("unexpected compaction: {other:?}"),
+        }
     }
     stop_fixture(&host, &caller).await;
 }

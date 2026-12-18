@@ -105,6 +105,53 @@ fn extension_file_is_optional_strict_and_ignores_ui_payloads() {
 }
 
 #[test]
+fn process_logging_is_an_object_and_new_grants_are_opt_in() {
+    let root = tempfile::tempdir().unwrap();
+    minimal(root.path());
+    let path = root.path().join("extensions.json");
+    let load = |process: Value| {
+        write_json(
+            &path,
+            &json!({"extensions":{
+                "embedded":{"backend":{}},
+                "explicit":{"backend":{"grants":{"driver_approval":true,"model_provider":true}}},
+                "demo":{"backend":{"kind":"process","process":process}}
+            }}),
+        );
+        load_config_directory(root.path()).map(|config| config.host)
+    };
+    let host = load(json!({"command":"cmd"})).unwrap();
+    let builtin = &host.extensions["embedded"].backend.as_ref().unwrap().grants;
+    assert!(builtin.driver && !builtin.driver_approval && !builtin.model_provider);
+    let explicit = &host.extensions["explicit"].backend.as_ref().unwrap().grants;
+    assert!(!explicit.driver && explicit.driver_approval && explicit.model_provider);
+    let demo = host.extensions["demo"].backend.as_ref().unwrap();
+    assert_eq!(demo.grants, ExtensionGrants::default());
+    assert_eq!(
+        demo.process.as_ref().unwrap().logging.kind,
+        ProcessLogMode::None
+    );
+    for mode in ["none", "own", "host"] {
+        let process = json!({"command":"cmd","logging":{"kind":mode}});
+        let host = load(process).unwrap();
+        let backend = host.extensions["demo"].backend.as_ref().unwrap();
+        assert_eq!(
+            serde_json::to_value(backend).unwrap()["process"]["logging"],
+            json!({"kind":mode})
+        );
+    }
+    for logging in [
+        json!(null),
+        json!("host"),
+        json!(["host"]),
+        json!({"kind":"file"}),
+        json!({"kind":"own","path":"x"}),
+    ] {
+        assert!(load(json!({"command":"cmd","logging":logging})).is_err());
+    }
+}
+
+#[test]
 fn directory_does_not_echo_malformed_environment_references() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("host.json");
