@@ -1,15 +1,31 @@
+use crate::config::ProcessLogMode;
 use minicore_host_protocol::{ApprovalRisk, ExtensionCommandDescription};
 use minicore_host_runtime::tools::ToolSpec;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, value::RawValue};
 
-pub const EXT_PROTOCOL_VERSION: u32 = 2;
+pub const EXT_PROTOCOL_VERSION: u32 = 3;
+pub(crate) fn host_capabilities() -> Vec<String> {
+    [
+        "driver.steering",
+        "driver.observed_tool_lifecycle",
+        "driver.approval",
+        "driver.dynamic_prompt_fragments",
+        "ext.log",
+        "model.provider",
+    ]
+    .map(String::from)
+    .into()
+}
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
 pub struct InitializeParams {
     pub ext_protocol_version: u32,
     pub extension_id: String,
+    pub instance_id: u64,
+    pub logging: ProcessLogMode,
+    pub host_capabilities: Vec<String>,
     pub settings: Value,
     pub grants: Vec<String>,
 }
@@ -24,12 +40,27 @@ pub struct InitializeResult {
     #[serde(default)]
     pub commands: Vec<ProcessCommandDecl>,
     #[serde(default)]
-    pub supports_driver: bool,
+    pub driver: Option<DriverCaps>,
+    #[serde(default)]
+    pub model_provider: Option<ModelProviderCaps>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct DriverCaps {
     #[serde(default)]
     pub system_prompt_append: bool,
     #[serde(default)]
+    pub dynamic_prompt_fragments: bool,
+    #[serde(default)]
     pub compaction: bool,
+    #[serde(default)]
+    pub approval: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_domain: Option<String>,
 }
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ModelProviderCaps {}
 
 // Deserialization uses the runtime's checked ToolName, description and schema.
 pub type ProcessToolDecl = ToolSpec;
@@ -37,6 +68,8 @@ pub type ProcessCommandDecl = ExtensionCommandDescription;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProcessHookDecl {
+    #[serde(default)]
+    pub scope: crate::HookScope,
     pub hook_id: String,
     pub point: ProcessHookPoint,
     #[serde(default)]
@@ -65,6 +98,7 @@ pub enum ProcessHookPoint {
 
 #[derive(Serialize, Deserialize)]
 pub struct ToolsCallParams<A = Value> {
+    pub context: Value,
     /// Model-provided ID, scoped to its turn. Echo the enclosing JSON-RPC
     /// request ID as `tool.output.params.invocation_id` for streaming.
     pub call_id: String,
@@ -129,7 +163,9 @@ pub(super) struct Notification<P> {
 }
 
 // Preserve explicit null results and duplicate-field errors (notably gate decisions).
-fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+pub(super) fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
     T::deserialize(d).map(Some)
 }
 
@@ -151,11 +187,10 @@ struct Envelope {
 
 // Neither peer-supplied message nor data may escape to diagnostics.
 #[derive(Deserialize)]
-struct RpcError {
-    #[serde(rename = "code")]
-    _code: i64,
-    #[serde(rename = "message")]
-    _message: String,
+pub(super) struct RpcError {
+    pub code: i64,
+    pub message: String,
+    pub data: Option<Value>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -172,10 +207,12 @@ pub(super) struct Callback {
 }
 
 pub(super) enum Incoming {
-    Callback(Callback),
+    ModelEvent(Box<RawValue>, usize),
+    Callback(Callback, usize),
+    Log(Option<Box<RawValue>>),
     Response {
         id: u64,
-        result: Option<Box<RawValue>>,
+        result: Result<Box<RawValue>, RpcError>,
     },
     Output(OutputParams),
 }
@@ -192,20 +229,30 @@ pub(super) fn decode(bytes: &[u8]) -> Option<Incoming> {
         frame.result,
         frame.error,
     ) {
-        (Some(RpcId::Number(id)), None, None, result, error)
-            if result.is_some() != error.is_some() =>
-        {
-            Some(Incoming::Response { id, result })
+        (Some(RpcId::Number(id)), None, None, Some(result), None) => Some(Incoming::Response {
+            id,
+            result: Ok(result),
+        }),
+        (Some(RpcId::Number(id)), None, None, None, Some(error)) => Some(Incoming::Response {
+            id,
+            result: Err(error),
+        }),
+        (None, Some("ext.log"), params, None, None) => Some(Incoming::Log(params)),
+        (None, Some("model.event"), Some(params), None, None) => {
+            Some(Incoming::ModelEvent(params, bytes.len()))
         }
         (None, Some("tool.output"), Some(params), None, None) => serde_json::from_str(params.get())
             .ok()
             .map(Incoming::Output),
         (id, Some(method), Some(params), None, None) if method.starts_with("turn.") => {
-            Some(Incoming::Callback(Callback {
-                id,
-                method: method.to_owned(),
-                params,
-            }))
+            Some(Incoming::Callback(
+                Callback {
+                    id,
+                    method: method.to_owned(),
+                    params,
+                },
+                bytes.len(),
+            ))
         }
         _ => None,
     }

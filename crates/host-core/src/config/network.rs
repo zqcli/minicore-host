@@ -107,7 +107,7 @@ pub(crate) fn validate_literal_header_value(value: &str) -> Result<(), Fault> {
 
 /// Computes the concrete request endpoint URL for a provider `baseurl` and `api`.
 pub fn provider_endpoint(base: &str, api: ProviderApi) -> Option<String> {
-    if api.is_external_agent() {
+    if !api.uses_http() {
         return None;
     }
     let mut url = url::Url::parse(base).ok()?;
@@ -134,7 +134,7 @@ pub fn provider_endpoint(base: &str, api: ProviderApi) -> Option<String> {
     match api {
         ProviderApi::ChatCompletions => segments.extend(["chat", "completions"]),
         ProviderApi::Responses => segments.push("responses"),
-        ProviderApi::External(_) => return None,
+        ProviderApi::External(_) | ProviderApi::Extension(_) => return None,
     };
     drop(segments);
     Some(url.into())
@@ -257,25 +257,25 @@ impl ProviderSettings {
         network_profiles: &BTreeMap<String, NetworkProfile>,
         inline_secrets: &InlineSecrets,
     ) -> Result<(), Fault> {
-        if self.api.is_external_agent() {
+        if !self.api.uses_http() {
             if !self.baseurl.trim().is_empty() {
                 return Err(invalid(format!(
-                    "provider {name}: external agent provider does not use baseurl"
+                    "provider {name}: non-HTTP provider does not use baseurl"
                 )));
             }
             if !self.api_key_env.is_empty() || inline_secrets.provider_key(name).is_some() {
                 return Err(invalid(format!(
-                    "provider {name}: external agent provider does not use api_key"
+                    "provider {name}: non-HTTP provider does not use api_key"
                 )));
             }
             if self.stream.is_some() {
                 return Err(invalid(format!(
-                    "provider {name}: external agent provider does not use stream"
+                    "provider {name}: non-HTTP provider does not use stream"
                 )));
             }
             if !self.headers.is_empty() {
                 return Err(invalid(format!(
-                    "provider {name}: external agent provider does not use headers"
+                    "provider {name}: non-HTTP provider does not use headers"
                 )));
             }
             return Ok(());

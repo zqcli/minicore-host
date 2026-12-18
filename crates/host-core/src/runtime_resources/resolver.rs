@@ -444,6 +444,20 @@ impl ResourceResolver for ProductionResources {
         })
     }
 
+    fn external_resume_domain(
+        &self,
+        source: &AgentSource,
+    ) -> crate::extensions::ExternalResumeDomain {
+        use crate::extensions::ExternalResumeDomain;
+        let AgentSource::External(id) = source else {
+            return ExternalResumeDomain::Unscoped;
+        };
+        self.extensions.driver(id).map_or(
+            ExternalResumeDomain::Required(None),
+            ExternalResumeDomain::bind,
+        )
+    }
+
     fn ensure_driver(&self, source: &AgentSource) -> Result<(), Fault> {
         if source.is_external() {
             self.extensions.require(source)?;

@@ -1,6 +1,7 @@
 use super::{
+    fault::{command_fault, hook_fault, tool_error},
     protocol::*,
-    transport::{Failure, ProcessLaunchConfig, ProcessTransport, fault},
+    transport::{ProcessLaunchConfig, ProcessTransport, SHORT_CANCEL_GRACE, fault},
 };
 use crate::{
     extensions::{
@@ -45,9 +46,22 @@ impl ProcessExtensionInstance {
         if params.ext_protocol_version != EXT_PROTOCOL_VERSION {
             return Err(invalid("unsupported extension protocol version"));
         }
-        let transport = Arc::new(ProcessTransport::spawn(&config, excluded_env_names)?);
+        if params.instance_id != id.0 {
+            return Err(invalid("mismatched process extension instance ID"));
+        }
+        let transport = Arc::new(ProcessTransport::spawn(
+            &config,
+            excluded_env_names,
+            &params,
+        )?);
         let handshake = transport
-            .request::<_, Box<RawValue>>("ext.initialize", &params, None, config.startup_timeout)
+            .request::<_, Box<RawValue>>(
+                "ext.initialize",
+                &params,
+                None,
+                Some(config.startup_timeout),
+                SHORT_CANCEL_GRACE,
+            )
             .await
             .map_err(fault)
             .and_then(|raw| {
@@ -107,12 +121,18 @@ impl ProcessExtensionInstance {
         registrar: &mut PackageRegistrar,
         allow_observe_payload: bool,
     ) -> Result<(), Fault> {
-        if self.declarations.supports_driver {
+        if let Some(driver) = &self.declarations.driver {
             registrar.register_driver(Arc::new(super::driver::ProcessExternalAgentDriver::new(
                 &self.extension,
                 self.transport.clone(),
-                &self.declarations,
+                driver,
             )?))?;
+        }
+        if self.declarations.model_provider.is_some() {
+            registrar.register_model_provider(Arc::new(super::model::ProcessModelProvider {
+                extension: self.extension.clone(),
+                transport: self.transport.clone(),
+            }))?;
         }
         if !self.declarations.tools.is_empty() {
             registrar.register_tool_provider(self.tool_provider())?;
@@ -152,14 +172,23 @@ impl ProcessExtensionInstance {
     }
 }
 
-fn validate(result: &InitializeResult, grants: &[String]) -> Result<(), Fault> {
+pub(super) fn validate(result: &InitializeResult, grants: &[String]) -> Result<(), Fault> {
     let granted = |key: &str| grants.iter().any(|g| g == key);
     if (!result.tools.is_empty() && !granted("tools"))
         || (!result.commands.is_empty() && !granted("commands"))
-        || (result.supports_driver && !granted("driver"))
-        || (!result.supports_driver && (result.system_prompt_append || result.compaction))
+        || (result.driver.is_some() && !granted("driver"))
+        || (result.driver.as_ref().is_some_and(|d| d.approval) && !granted("driver.approval"))
+        || (result.model_provider.is_some() && !granted("model.provider"))
     {
         return Err(invalid("ungranted extension capability"));
+    }
+    if let Some(domain) = result
+        .driver
+        .as_ref()
+        .and_then(|d| d.resume_domain.as_ref())
+        && (domain.trim().is_empty() || domain.len() > 128 || domain.contains(char::is_control))
+    {
+        return Err(invalid("invalid process driver resume domain"));
     }
     let mut names = BTreeSet::new();
     for tool in &result.tools {
@@ -227,8 +256,8 @@ impl CommandProvider for ProcessCommandProvider {
             tokio::select! {
                 biased;
                 _ = ctx.cancel.cancelled() => Err(fault("extension command cancelled; side effects unknown")),
-                result = self.transport.request("command.call", &ctx, None, self.transport.call_timeout) =>
-                    result.map_err(|error| fault(format!("{error}; command side effects unknown"))),
+                result = self.transport.short_request("command.call", &ctx, None) =>
+                    result.map_err(|error| command_fault(self.extension.as_str(), error)),
             }
         })
     }
@@ -262,6 +291,11 @@ impl ToolProvider for ProcessToolProvider {
             })
             .transpose()?;
         Ok(Arc::new(ProcessTool {
+            identity: json!({
+                "host_id": ctx.diagnostics.host_id, "agent_id": ctx.diagnostics.agent_id,
+                "session_id": ctx.diagnostics.session_id, "turn_id": ctx.diagnostics.turn_id,
+            }),
+            extension: self.extension.clone(),
             spec: spec.clone(),
             transport: self.transport.clone(),
             workspace,
@@ -271,6 +305,8 @@ impl ToolProvider for ProcessToolProvider {
 }
 
 struct ProcessTool {
+    identity: Value,
+    extension: ExtensionId,
     spec: ToolSpec,
     transport: Arc<ProcessTransport>,
     workspace: Option<String>,
@@ -292,6 +328,7 @@ impl Tool for ProcessTool {
                 ));
             }
             let params = ToolsCallParams {
+                context: self.identity.clone(),
                 call_id: invocation.tool_call_id.as_str().to_owned(),
                 name: invocation.tool_name.as_str().to_owned(),
                 arguments: invocation.arguments(),
@@ -303,10 +340,8 @@ impl Tool for ProcessTool {
                 _ = context.cancellation.cancelled() => return Err(ToolError::Cancelled),
                 _ = self.cancel.cancelled() => return Err(ToolError::Cancelled),
                 _ = tokio::time::sleep_until(context.deadline.into()) => return Err(ToolError::TimedOut),
-                response = self.transport.request("tools.call", &params, output, self.transport.call_timeout) => response.map_err(|e| match e {
-                    Failure::Timeout => ToolError::TimedOut,
-                    _ => ToolError::internal(e.to_string()),
-                })?,
+                response = self.transport.short_request("tools.call", &params, output) =>
+                    response.map_err(|e| tool_error(self.extension.as_str(), e))?,
             };
             let body = ToolOutput::new(result.output)
                 .map_err(|_| ToolError::internal(self.transport.invalid_response().to_string()))?;
@@ -341,13 +376,17 @@ impl Hook {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => Err("extension hook cancelled".into()),
-            result = self.transport.request(method, &params, None, self.transport.call_timeout) => result.map_err(|e| e.to_string()),
+            result = self.transport.short_request(method, &params, None) =>
+                result.map_err(|e| hook_fault(self.extension.as_str(), e)),
         }
     }
 }
 
 pub struct ProcessBeforePromptHook(Hook);
 impl BeforePromptHook for ProcessBeforePromptHook {
+    fn scope(&self) -> HookScope {
+        self.0.decl.scope.clone()
+    }
     fn meta(&self) -> HookMeta<'_> {
         self.0.meta()
     }
@@ -378,6 +417,9 @@ impl BeforePromptHook for ProcessBeforePromptHook {
 
 pub struct ProcessBeforeToolcallHook(Hook);
 impl BeforeToolcallHook for ProcessBeforeToolcallHook {
+    fn scope(&self) -> HookScope {
+        self.0.decl.scope.clone()
+    }
     fn meta(&self) -> HookMeta<'_> {
         self.0.meta()
     }
@@ -432,6 +474,9 @@ pub struct ProcessObserveHook {
     allow_payload: bool,
 }
 impl ObserveHook for ProcessObserveHook {
+    fn scope(&self) -> HookScope {
+        self.hook.decl.scope.clone()
+    }
     fn meta(&self) -> HookMeta<'_> {
         self.hook.meta()
     }
@@ -452,12 +497,7 @@ impl ObserveHook for ProcessObserveHook {
             if let Err(reason) = self
                 .hook
                 .transport
-                .request::<_, Value>(
-                    "hook.observe",
-                    &params,
-                    None,
-                    self.hook.transport.call_timeout,
-                )
+                .short_request::<_, Value>("hook.observe", &params, None)
                 .await
             {
                 tracing::warn!(%reason, "process observation failed");
@@ -471,7 +511,10 @@ fn observe_params(id: &str, ctx: &ObserveHookContext, allow_payload: bool) -> Va
     let mut params = json!({"hook_id":id,"point":ctx.point.as_str()});
     params["source"] = match ctx.event.as_ref() {
         SessionCreated { source, .. } | SessionClosed { source, .. } => json!(source),
-        TurnFinished { source, .. } => json!(source),
+        TurnFinished { source, data } => {
+            params["outcome"] = json!(data.outcome);
+            json!(source)
+        }
         ToolcallDecided {
             source,
             decision,

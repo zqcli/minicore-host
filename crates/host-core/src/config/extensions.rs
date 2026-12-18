@@ -128,6 +128,8 @@ impl From<BackendFile> for ExtensionBackendDeclaration {
                 hooks_observe_payload: false,
                 commands: builtin,
                 driver: builtin,
+                driver_approval: false,
+                model_provider: false,
             }),
             required: file.required,
             process: file.process,
@@ -145,6 +147,8 @@ pub struct ExtensionGrants {
     pub hooks_observe_payload: bool,
     pub commands: bool,
     pub driver: bool,
+    pub driver_approval: bool,
+    pub model_provider: bool,
 }
 impl ExtensionGrants {
     pub(crate) fn names(&self) -> Vec<String> {
@@ -156,6 +160,8 @@ impl ExtensionGrants {
             (self.hooks_observe_payload, "hooks.observe.payload"),
             (self.commands, "commands"),
             (self.driver, "driver"),
+            (self.driver_approval, "driver.approval"),
+            (self.model_provider, "model.provider"),
         ]
         .into_iter()
         .filter(|(enabled, _)| *enabled)
@@ -180,10 +186,27 @@ impl ExtensionRequirements {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcessLogMode {
+    #[default]
+    None,
+    Own,
+    Host,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessLogging {
+    pub kind: ProcessLogMode,
+}
+
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProcessExtensionDeclaration {
     pub command: String,
+    #[serde(default, deserialize_with = "object")]
+    pub logging: ProcessLogging,
     #[serde(default)]
     pub args: Vec<String>,
     pub cwd: Option<String>,

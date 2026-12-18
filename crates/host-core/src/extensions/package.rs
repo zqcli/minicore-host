@@ -36,6 +36,7 @@ pub(super) type ToolBindings = BTreeMap<String, (ToolId, ToolSpec, Arc<dyn ToolP
 
 #[derive(Default)]
 pub(super) struct PackageContributions {
+    pub model_provider: Option<Arc<dyn super::ModelProvider>>,
     pub driver: Option<(ExternalAgentId, Arc<dyn ExternalAgentDriver>)>,
     pub tools: ToolBindings,
     pub commands: BTreeMap<String, CommandBinding>,
@@ -90,6 +91,18 @@ impl PackageRegistrar {
                 return Err(invalid("duplicate external agent driver"));
             }
             pending.driver = Some((id.clone(), driver.clone()));
+            Ok(())
+        })
+    }
+
+    pub fn register_model_provider(
+        &mut self,
+        provider: Arc<dyn super::ModelProvider>,
+    ) -> Result<(), Fault> {
+        self.stage(provider.extension_id(), |pending| {
+            if pending.model_provider.replace(provider.clone()).is_some() {
+                return Err(invalid("duplicate model provider"));
+            }
             Ok(())
         })
     }

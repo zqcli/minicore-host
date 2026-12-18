@@ -1,18 +1,21 @@
 //! Process extensions use one supervised, non-restarting stdio connection per instance.
 //! The child runs as the host OS user; environment filtering is not a sandbox.
 //!
-//! A granted `supports_driver` peer receives `driver.turn.start` and replies only
-//! after `turn.try_complete` returns `completed: true`. Every reverse call includes
-//! the opaque `params.callback_token` from that start. `turn.delta` (channel, delta),
-//! `turn.observed_tool` (name, arguments, outcome, output) and `turn.wave_finish`
-//! (optional usage) may be notifications. `turn.remote_session` (remote_session_id),
-//! `turn.execute_host_tool` (name, arguments) and `turn.try_complete` require a
-//! request ID. A Host tool closes any open wave first. Drivers must service
-//! concurrent tool and gate RPCs while waiting for callbacks; driver Turns have
-//! their own `max_concurrency` pool. Finish the open wave before completion; on `completed:
-//! false`, use the returned steering text to continue the same Turn.
+//! Protocol v3 drivers receive `driver.turn.start`. Every reverse call includes
+//! its `params.callback_token`. `turn.delta`, `turn.wave_finish`, `turn.title`,
+//! `turn.context_usage`, `turn.external_compaction` and `turn.observed_tool_start`,
+//! `turn.observed_tool_output`, `turn.observed_tool_finish` may be notifications.
+//! `turn.remote_session`, `turn.execute_host_tool`, `turn.request_approval`,
+//! `turn.claim_steering` and `turn.try_complete` require a request ID. A steering
+//! notification (`driver.turn.steer_available`) only signals availability.
+//! Continue with any steering returned by the Host; finish the RPC on successful
+//! completion or cancellation. Service tool and gate RPCs while waiting for
+//! callbacks; driver Turns have their own `max_concurrency` pool.
 mod adapters;
 mod driver;
+mod fault;
+mod logging;
+mod model;
 mod protocol;
 mod transport;
 

@@ -148,10 +148,10 @@ fn resolve_provider_api_key(
     api_key: &str,
     secrets: &mut InlineSecrets,
 ) -> Result<String, Fault> {
-    if api.is_external_agent() {
+    if !api.uses_http() {
         if !api_key.is_empty() {
             return Err(invalid(format!(
-                "provider {name:?}: external agent provider does not accept api_key"
+                "provider {name:?}: non-HTTP provider does not accept api_key"
             )));
         }
         return Ok(String::new());

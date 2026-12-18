@@ -24,9 +24,43 @@ pub struct ExternalDriverResolveRequest {
     pub model_timeout: Duration,
 }
 
+/// Identity policy pinned to the driver generation that prepared the Turn.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum ExternalResumeDomain {
+    #[default]
+    Unscoped,
+    Required(Option<String>),
+}
+
+impl ExternalResumeDomain {
+    pub(crate) fn bind(driver: &dyn ExternalAgentDriver) -> Self {
+        if driver.requires_resume_domain() {
+            Self::Required(driver.resume_domain().map(str::to_owned))
+        } else {
+            Self::Unscoped
+        }
+    }
+
+    pub(crate) fn accepts(&self, saved: Option<&str>) -> bool {
+        match self {
+            Self::Unscoped => true,
+            Self::Required(current) => current
+                .as_deref()
+                .is_some_and(|domain| !domain.trim().is_empty() && saved == Some(domain)),
+        }
+    }
+}
+
 pub trait ExternalAgentDriver: Send + Sync + 'static {
     fn id(&self) -> &ExternalAgentId;
     fn capabilities(&self) -> ExternalAgentCapabilities;
+    /// Pure, stable identity within this driver generation.
+    fn resume_domain(&self) -> Option<&str> {
+        None
+    }
+    fn requires_resume_domain(&self) -> bool {
+        false
+    }
     /// Pure validation and canonical encoding. Never resolve environment or files here.
     fn normalize_config(
         &self,
@@ -50,4 +84,16 @@ pub trait ExternalAgentDriver: Send + Sync + 'static {
     ) -> BoxFuture<'_, Result<ExternalAgentCompactionResult, Fault>>;
     fn close_session(&self, key: &ExternalSessionKey);
     fn shutdown(&self) -> BoxFuture<'_, Result<(), Fault>>;
+}
+
+#[test]
+fn required_resume_domain_needs_a_nonblank_exact_match() {
+    use ExternalResumeDomain::{Required, Unscoped};
+    assert!(Unscoped.accepts(None));
+    assert!(!Required(None).accepts(None));
+    assert!(!Required(Some(" ".into())).accepts(Some(" ")));
+    let bound = Required(Some("current".into()));
+    assert!(!bound.accepts(None));
+    assert!(!bound.accepts(Some("previous")));
+    assert!(bound.accepts(Some("current")));
 }

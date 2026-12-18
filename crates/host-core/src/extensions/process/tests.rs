@@ -1,5 +1,5 @@
 use super::*;
-use crate::{extensions::*, hooks::*};
+use crate::{config::ProcessLogMode, extensions::*, hooks::*};
 use minicore_host_protocol::{
     AgentId, AgentSource, ExtensionHealthState, ExtensionId, Fault, HostId, SessionId, ToolCallId,
     TurnId,
@@ -7,13 +7,15 @@ use minicore_host_protocol::{
 use minicore_host_runtime::tools::{
     Tool, ToolContext, ToolError, ToolExecutionOutcome, ToolInvocation, ToolOutput,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::{sync::mpsc, time::timeout};
 use tokio_util::sync::CancellationToken;
+
+mod model_stream;
 
 const FIXTURE: &str = r#"
 import sys, json, os
@@ -29,20 +31,46 @@ def reply(req, **result):
 def output(req, chunk='started'):
     send(method='tool.output', params=dict(invocation_id=req['id'],stream='stderr',chunk=chunk))
 init = read()
-assert init['method'] == 'ext.initialize' and init['params']['ext_protocol_version'] == 2
+assert init['method'] == 'ext.initialize' and init['params']['ext_protocol_version'] == 3
+assert init['params']['instance_id'] == 42 and 'config_revision' not in init['params']
+assert 'ext.log' in init['params']['host_capabilities']
+assert init['params']['logging'] in ['none','own','host']
 assert 'HOME' not in os.environ and os.environ['FIXTURE_PUBLIC'] == 'ok'
 name = mode if mode in ['bash','bad.name'] else 'echo_test'
 tools = [dict(name=name,description='echo',input_schema={})]
 if mode == 'duplicate': tools *= 2
-if mode == 'legacy':
-    reply(init, ext_protocol_version=1, commands=[dict(name='show',description='legacy',requires_session=True)])
+if mode in ['legacy1','legacy2']:
+    reply(init, ext_protocol_version=int(mode[-1]), commands=[dict(name='show',description='legacy',requires_session=True)])
     assert read()['method'] == 'ext.shutdown'
     sys.exit(0)
-reply(init, ext_protocol_version=2, tools=tools,
+reply(init, ext_protocol_version=3, tools=tools,
       hooks=[dict(hook_id='policy',point='toolcall.before'),dict(hook_id='prefix',point='prompt.before')])
 while True:
     req = read()
+    if mode == 'raw' and 'error' in req: continue
     method = req['method']
+    if method == 'burst':
+        token = req['params']['callback_token']
+        kind = req['params']['kind']
+        for i in range({'count':65,'bytes':2,'requests':100}[kind]):
+            params = dict(callback_token=token, delta='x'*(2*1024*1024 if kind=='bytes' else 1))
+            send(method='turn.delta', params=params, **({'id':i} if kind=='requests' else {}))
+        reply(req, ok=True)
+        continue
+    if method == 'mixed':
+        output(req)
+        continue
+    if mode == 'raw' and method == '$/cancelRequest': continue
+    if method == 'logs':
+        send(method='ext.log')
+        for params in [None, ['info', 3], dict(level='info',event_code={'body':1}), dict(level='info',event_code=2**64)]:
+            send(method='ext.log', params=params)
+        for i in range(100): send(method='ext.log', params=dict(level='info', event_code=i))
+        reply(req, ok=True)
+        continue
+    if method == 'remote':
+        send(id=req['id'], error=dict(code=-32000,message='original\nmessage',data=req['params']))
+        continue
     if method == 'ext.shutdown':
         assert 'id' not in req and sys.stdin.read() == ''
         if mode == 'ignore_shutdown':
@@ -107,23 +135,45 @@ fn config(mode: &str) -> ProcessLaunchConfig {
     }
 }
 
+fn init_params() -> InitializeParams {
+    InitializeParams {
+        instance_id: 42,
+        logging: ProcessLogMode::None,
+        host_capabilities: host_capabilities(),
+        extension_id: "fixture".into(),
+        ext_protocol_version: EXT_PROTOCOL_VERSION,
+        settings: json!({}),
+        grants: vec![
+            "tools".into(),
+            "hooks.before_prompt".into(),
+            "hooks.before_toolcall".into(),
+        ],
+    }
+}
+
 async fn launch(config: ProcessLaunchConfig) -> Result<ProcessExtensionInstance, Fault> {
     ProcessExtensionInstance::launch(
         ExtensionInstanceId(42),
         config,
         &["HOME".into()],
-        InitializeParams {
-            extension_id: "fixture".into(),
-            ext_protocol_version: EXT_PROTOCOL_VERSION,
-            settings: json!({}),
-            grants: vec![
-                "tools".into(),
-                "hooks.before_prompt".into(),
-                "hooks.before_toolcall".into(),
-            ],
-        },
+        init_params(),
     )
     .await
+}
+
+async fn transport(logging: ProcessLogMode) -> ProcessTransport {
+    let mut cfg = config("raw");
+    cfg.max_concurrency = 2;
+    let params = InitializeParams {
+        logging,
+        ..init_params()
+    };
+    let transport = ProcessTransport::spawn(&cfg, &["HOME".into()], &params).unwrap();
+    transport
+        .short_request::<_, InitializeResult>("ext.initialize", &params, None)
+        .await
+        .unwrap();
+    transport
 }
 
 struct FixturePackage<'a>(&'a ProcessExtensionInstance);
@@ -319,14 +369,14 @@ async fn excludes_inherited_names_and_rejects_reinjection() {
 
 #[tokio::test]
 async fn rejects_legacy_version_before_decoding_legacy_commands() {
-    let Err(error) = launch(config("legacy")).await else {
-        panic!("legacy version accepted")
-    };
-    assert!(
-        error
-            .message()
-            .contains("unsupported extension protocol version 1; expected 2")
-    );
+    for version in [1, 2] {
+        let Err(error) = launch(config(&format!("legacy{version}"))).await else {
+            panic!("legacy version accepted")
+        };
+        assert!(error.message().contains(&format!(
+            "unsupported extension protocol version {version}; expected 3"
+        )));
+    }
 }
 
 #[tokio::test]
@@ -447,4 +497,251 @@ async fn cancellation_bypasses_the_only_business_slot() {
         ToolcallGateDecision::Allow
     );
     instance.shutdown().await.unwrap();
+}
+
+#[test]
+fn driver_approval_and_model_provider_require_independent_grants() {
+    let mut decl: InitializeResult = serde_json::from_value(json!({
+        "ext_protocol_version":3,"driver":{"approval":true},"model_provider":{}
+    }))
+    .unwrap();
+    let grants = crate::config::ExtensionGrants {
+        driver: true,
+        driver_approval: true,
+        model_provider: true,
+        ..Default::default()
+    }
+    .names();
+    assert_eq!(grants, ["driver", "driver.approval", "model.provider"]);
+    adapters::validate(&decl, &grants).unwrap();
+    for i in 0..grants.len() {
+        let mut missing = grants.clone();
+        missing.remove(i);
+        assert!(adapters::validate(&decl, &missing).is_err());
+    }
+    for domain in [" ".into(), "bad\0domain".into(), "a".repeat(129)] {
+        decl.driver.as_mut().unwrap().resume_domain = Some(domain);
+        assert!(adapters::validate(&decl, &grants).is_err());
+    }
+    decl.driver = None;
+    adapters::validate(&decl, &["model.provider".into()]).unwrap();
+}
+
+#[tokio::test]
+async fn remote_faults_are_scoped_without_failing_other_requests() {
+    use minicore_host_protocol::{FaultDetails, FaultKind};
+    let transport = transport(ProcessLogMode::None).await;
+    for name in [
+        "TURN_MODEL_UPSTREAM_RATE_LIMITED",
+        "HOST_INTERNAL_UNEXPECTED",
+        "FUTURE_KIND",
+    ] {
+        let data = json!({"fault_kind":name,"retry_after_ms":123,"delivery_state":"future",
+            "details":{"http_status":429},"unknown":true});
+        let failure = transport
+            .short_request::<_, Value>("remote", &data, None)
+            .await
+            .unwrap_err();
+        assert!(!failure.to_string().contains("original"));
+        let compaction = fault::compaction_fault("fixture", failure.clone());
+        assert_eq!(compaction.kind(), Some(FaultKind::SessionCompactionFailed));
+        assert!(compaction.details().is_some());
+        assert_eq!(compaction.retry_after_ms(), None);
+        let turn = fault::driver_turn_fault("fixture", failure);
+        assert_eq!(turn.message(), "[ext:fixture] original message");
+        assert!(
+            matches!(turn.details(), Some(FaultDetails::Upstream(d)) if d.http_status == Some(429))
+        );
+        if name == "TURN_MODEL_UPSTREAM_RATE_LIMITED" {
+            assert_eq!(turn.kind(), Some(FaultKind::TurnModelUpstreamRateLimited));
+            assert_eq!(turn.retry_after_ms(), Some(123));
+        } else {
+            assert_eq!(turn.kind(), Some(FaultKind::TurnModelRequestFailed));
+            assert_eq!(turn.retry_after_ms(), None);
+        }
+    }
+    let data = json!({"details":{"http_status":"invalid"},"retry_after_ms":-1});
+    let failure = transport
+        .short_request::<_, Value>("remote", &data, None)
+        .await
+        .unwrap_err();
+    assert!(
+        fault::driver_turn_fault("fixture", failure)
+            .details()
+            .is_none()
+    );
+    transport.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn registered_turn_rejects_callbacks_until_start() {
+    let transport = transport(ProcessLogMode::None).await;
+    let route = transport.turn_route().unwrap();
+    let params = json!({"callback_token":route.token,"kind":"requests"});
+    let _: Value = transport
+        .short_request("burst", &params, None)
+        .await
+        .unwrap();
+    assert!(route.rx.is_empty());
+    assert!(!route.overloaded.is_cancelled());
+    transport.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn overloaded_turn_does_not_block_or_kill_other_calls() {
+    let transport = transport(ProcessLogMode::None).await;
+    for (kind, admitted) in [("count", 64), ("bytes", 1), ("requests", 4)] {
+        let route = transport.turn_route().unwrap();
+        let params = json!({"callback_token":route.token,"kind":kind});
+        let (tx, written) = tokio::sync::oneshot::channel();
+        let result: Value = transport
+            .driver_request(
+                "burst",
+                &params,
+                CancellationToken::new(),
+                Some((route.token.clone(), tx)),
+            )
+            .await
+            .unwrap();
+        written.await.unwrap();
+        assert_eq!(result["ok"], true);
+        assert!(route.overloaded.is_cancelled());
+        assert!(route.rx.is_closed());
+        assert_eq!(route.rx.len(), admitted);
+        drop(route);
+        let result: Value = transport
+            .short_request("hook.before_prompt", &json!({}), None)
+            .await
+            .unwrap();
+        assert_eq!(result["fragment"], "prefix");
+    }
+    transport.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn shorter_cancellation_interrupts_an_already_armed_long_deadline() {
+    use transport::{LONG_CANCEL_GRACE, SHORT_CANCEL_GRACE};
+    let transport = transport(ProcessLogMode::None).await;
+    let (tx, mut started) = mpsc::unbounded_channel();
+    let ctx = context().with_output_sink(Arc::new(move |_, _| tx.send(()).is_ok()));
+    let params = json!({});
+    let mut long = Box::pin(transport.request::<_, Value>(
+        "mixed",
+        &params,
+        Some(ctx.clone()),
+        None,
+        LONG_CANCEL_GRACE,
+    ));
+    let mut short = Box::pin(transport.request::<_, Value>(
+        "mixed",
+        &params,
+        Some(ctx),
+        None,
+        SHORT_CANCEL_GRACE,
+    ));
+    timeout(Duration::from_secs(5), async {
+        for _ in 0..2 {
+            tokio::select! {
+                r = &mut long => panic!("unexpected response: {r:?}"),
+                r = &mut short => panic!("unexpected response: {r:?}"),
+                started = started.recv() => started.unwrap(),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::pause();
+    drop(long);
+    tokio::time::advance(Duration::from_millis(100)).await;
+    let at = tokio::time::Instant::now();
+    drop(short);
+    // Both slots stay held until the supervisor closes the semaphore.
+    let waiter = transport.short_request::<_, Value>("hook.before_prompt", &params, None);
+    assert!(
+        timeout(Duration::from_millis(750), waiter)
+            .await
+            .unwrap()
+            .is_err()
+    );
+    assert!(at.elapsed() >= SHORT_CANCEL_GRACE);
+    assert_eq!(
+        transport.health().detail.as_deref(),
+        Some("extension request did not stop after cancellation")
+    );
+    tokio::time::resume();
+    transport.wait_reaped().await.unwrap();
+}
+
+#[tokio::test]
+async fn invalid_and_excess_log_notifications_never_interrupt_rpc() {
+    for mode in [
+        ProcessLogMode::None,
+        ProcessLogMode::Own,
+        ProcessLogMode::Host,
+    ] {
+        let transport = transport(mode).await;
+        let result: Value = transport
+            .short_request("logs", &json!({}), None)
+            .await
+            .unwrap();
+        assert_eq!(result["ok"], true);
+        transport.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn host_logging_accepts_only_scalar_codes_and_limits_bursts() {
+    use logging::ProcessLogger;
+    use minicore_host_runtime::diagnostics::{Options, Output, ShutdownOutcome, prepare};
+    use serde_json::value::to_raw_value;
+    let mut params = init_params();
+    assert!(ProcessLogger::new(&params).is_none());
+    params.logging = ProcessLogMode::Own;
+    assert!(ProcessLogger::new(&params).is_none());
+    params.logging = ProcessLogMode::Host;
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let mut options = Options::new("ext-log-test");
+    options.output = Output::File(file.path().to_owned());
+    let (dispatch, guard) = prepare(options).unwrap();
+    // Keep tracing-core out of its single-dispatcher fast path so parallel unit
+    // tests without a subscriber cannot poison shared callsites with Interest::never().
+    let _multi = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let mut logger = ProcessLogger::new(&params).unwrap();
+    let valid = to_raw_value(&json!({"level":"warn","event_code":-2,"detail_code":4})).unwrap();
+    tracing::dispatcher::with_default(&dispatch, || {
+        let mut invalid = ProcessLogger::new(&params).unwrap();
+        for value in [
+            json!(["info", 1]),
+            json!({"level":{"info":null},"event_code":1}),
+            json!({"level":"info","event_code":"text"}),
+            json!({"level":"info","event_code":1,"detail_code":null}),
+            json!({"level":"info","event_code":1,"extra":"payload"}),
+        ] {
+            invalid.emit(&to_raw_value(&value).unwrap());
+        }
+        for _ in 0..64 {
+            logger.emit(&valid);
+        }
+    });
+    tokio::time::advance(Duration::from_millis(16)).await;
+    tracing::dispatcher::with_default(&dispatch, || {
+        logger.emit(&valid);
+        logger.emit(&valid);
+    });
+    assert_eq!(
+        guard.shutdown(Duration::from_secs(2)),
+        ShutdownOutcome::Flushed
+    );
+    let records = std::fs::read_to_string(file.path()).unwrap();
+    assert_eq!(records.lines().count(), 33);
+    for line in records.lines() {
+        let event: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(event["event"], "extension.log");
+        assert_eq!(event["component"], "extension.process");
+        assert_eq!(event["level"], "WARN");
+        assert_eq!(
+            event["attributes"],
+            json!({"extension_id":"fixture","instance_id":42,"event_code":-2,"detail_code":4})
+        );
+    }
 }

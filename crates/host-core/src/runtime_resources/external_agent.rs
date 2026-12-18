@@ -15,12 +15,39 @@ use minicore_host_protocol::{AgentSource, Fault, SessionConfig, SessionId};
 use minicore_host_provider::{OpenAiChatModel, OpenAiResponsesModel, OutboundTransport};
 use minicore_host_runtime::{
     ExecutionOptions,
-    model::{Model, ModelDescriptor, ModelMessage},
+    model::{
+        Model, ModelCallContext, ModelDescriptor, ModelMessage, ModelRequest, ModelStartFuture,
+        ModelUsageSource,
+    },
     tools::ToolSpec,
 };
 use std::{sync::Arc, time::Duration};
 
+struct BoundExtensionModel {
+    model: Arc<dyn Model>,
+    source: ModelUsageSource,
+}
+
+impl Model for BoundExtensionModel {
+    fn descriptor(&self) -> &ModelDescriptor {
+        self.model.descriptor()
+    }
+
+    fn usage_source(&self) -> Option<&ModelUsageSource> {
+        Some(&self.source)
+    }
+
+    fn start<'a>(
+        &'a self,
+        request: ModelRequest,
+        context: ModelCallContext,
+    ) -> ModelStartFuture<'a> {
+        self.model.start(request, context)
+    }
+}
+
 pub(super) enum PreparedModel {
+    Extension(Arc<dyn Model>),
     Chat(Arc<OpenAiChatModel>),
     Responses(Arc<OpenAiResponsesModel>),
     External {
@@ -32,9 +59,27 @@ pub(super) enum PreparedModel {
 }
 
 impl PreparedModel {
+    pub(super) fn bind_extension(
+        factory: &dyn crate::extensions::ModelProvider,
+        provider_model: &str,
+        descriptor: ModelDescriptor,
+        source: ModelUsageSource,
+    ) -> Result<Self, Fault> {
+        let model = factory.bind(provider_model, descriptor.clone(), source.clone())?;
+        if model.descriptor() != &descriptor {
+            return Err(crate::config::invalid(
+                "extension returned a mismatched model descriptor",
+            ));
+        }
+        Ok(Self::Extension(Arc::new(BoundExtensionModel {
+            model,
+            source,
+        })))
+    }
+
     pub(super) fn required_agent_source(&self) -> Option<&AgentSource> {
         match self {
-            Self::Chat(_) | Self::Responses(_) => None,
+            Self::Chat(_) | Self::Responses(_) | Self::Extension(_) => None,
             Self::External { source, .. } => Some(source),
         }
     }
@@ -42,6 +87,7 @@ impl PreparedModel {
     pub(super) fn as_model(&self) -> Result<Arc<dyn Model>, Fault> {
         match self {
             Self::Chat(model) => Ok(Arc::clone(model) as Arc<dyn Model>),
+            Self::Extension(model) => Ok(model.clone()),
             Self::Responses(model) => Ok(Arc::clone(model) as Arc<dyn Model>),
             Self::External {
                 source,
@@ -60,6 +106,7 @@ impl PreparedModel {
     pub(super) fn descriptor(&self) -> &ModelDescriptor {
         match self {
             Self::Chat(model) => model.descriptor(),
+            Self::Extension(model) => model.descriptor(),
             Self::Responses(model) => model.descriptor(),
             Self::External { descriptor, .. } => descriptor,
         }
@@ -78,7 +125,7 @@ impl PreparedModel {
                 .with_outbound(outbound)
                 .map(|client| Arc::new(client) as Arc<dyn Model>)
                 .map_err(|err| session_invalid(format!("network override failed: {err}"))),
-            Self::External { .. } => self.as_model(),
+            Self::External { .. } | Self::Extension(_) => self.as_model(),
         }
     }
 }
@@ -400,6 +447,8 @@ impl ProductionResources {
             })
             .await?;
         Ok(Some(BoundExternalAgentResources {
+            resume_domain: crate::extensions::ExternalResumeDomain::bind(driver),
+            dynamic_prompt_fragments: driver.capabilities().dynamic_prompt_fragments,
             runner,
             tools: Some((
                 selected,

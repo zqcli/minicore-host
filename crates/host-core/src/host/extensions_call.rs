@@ -8,6 +8,16 @@ impl Host {
         caller: &CallerContext,
         req: ExtensionCallRequest,
     ) -> Result<ExtensionCallResult, Fault> {
+        self.run_extension_call(caller, req)
+            .await
+            .map_err(Fault::ensure_diagnostic_id)
+    }
+
+    async fn run_extension_call(
+        &self,
+        caller: &CallerContext,
+        req: ExtensionCallRequest,
+    ) -> Result<ExtensionCallResult, Fault> {
         // Admission fences operator loss and shutdown. The snapshot and lease
         // come from one publication, even when a reload races command lookup.
         let (snapshot, lease) = self.access.accept_business(caller, || {

@@ -1,6 +1,9 @@
-//! A process may report facts and request Host execution, never submit history or IDs.
+//! A process reports facts and requests Host execution; the Host owns history and IDs.
+mod callbacks;
+
 use super::{
-    protocol::{Callback, InitializeResult},
+    fault::{compaction_fault, driver_turn_fault},
+    protocol::{DriverCaps, present},
     transport::{Failure, ProcessTransport, fault},
 };
 use crate::{
@@ -11,27 +14,27 @@ use crate::{
         ExternalDriverResolveRequest, ExternalSessionKey, invalid,
     },
 };
+use callbacks::{CallbackError, Turn};
 use futures_util::future::BoxFuture;
 use minicore_host_protocol::{
-    AgentSource, CompactionOutcome, ExtensionHealthState, ExtensionId, ExternalAgentConfig,
-    ExternalAgentId, ExternalCompaction, ExternalSessionRef, Fault, FaultKind,
+    CompactionOutcome, ExtensionHealthState, ExtensionId, ExternalAgentConfig, ExternalAgentId,
+    ExternalCompaction, ExternalContextSnapshot, Fault, FaultKind,
 };
-use minicore_host_runtime::{
-    AssistantHistory, HistoryItem, ToolResultHistory,
-    model::{
-        AssistantPart, ModelCredentialSource, ModelDescriptor, ModelFinishReason, ModelUsageSource,
-        ReasoningContent, ToolCall, Usage,
-    },
-    tools::{ToolName, ToolOutput, ToolResultOutcome},
+use minicore_host_runtime::model::{
+    ModelCredentialSource, ModelDescriptor, ModelUsageSource, Usage,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc, time::Duration};
+use tokio::{
+    sync::{oneshot, watch},
+    time::{Instant, sleep, timeout},
+};
 use tokio_util::sync::CancellationToken;
 
 pub(super) struct ProcessExternalAgentDriver {
     id: ExternalAgentId,
-    capabilities: ExternalAgentCapabilities,
+    caps: DriverCaps,
     transport: Arc<ProcessTransport>,
 }
 
@@ -39,17 +42,14 @@ impl ProcessExternalAgentDriver {
     pub(super) fn new(
         id: &ExtensionId,
         transport: Arc<ProcessTransport>,
-        decl: &InitializeResult,
+        caps: &DriverCaps,
     ) -> Result<Self, Fault> {
         Ok(Self {
             id: id
                 .as_str()
                 .parse()
                 .map_err(|_| invalid("invalid process driver ID"))?,
-            capabilities: ExternalAgentCapabilities {
-                system_prompt_append: decl.system_prompt_append,
-                compaction: decl.compaction,
-            },
+            caps: caps.clone(),
             transport,
         })
     }
@@ -62,18 +62,42 @@ fn source(provider: String) -> ModelUsageSource {
     }
 }
 
+#[derive(Deserialize)]
+struct ContextUsage {
+    used_tokens: u64,
+    window_tokens: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct CompactReply {
+    outcome: String,
+    #[serde(default, deserialize_with = "present")]
+    compaction: Option<ExternalCompaction>,
+    usage: Option<Usage>,
+    context: Option<ContextUsage>,
+}
+
 impl ExternalAgentDriver for ProcessExternalAgentDriver {
     fn id(&self) -> &ExternalAgentId {
         &self.id
     }
     fn capabilities(&self) -> ExternalAgentCapabilities {
-        self.capabilities
+        ExternalAgentCapabilities {
+            system_prompt_append: self.caps.system_prompt_append,
+            dynamic_prompt_fragments: self.caps.dynamic_prompt_fragments,
+            compaction: self.caps.compaction,
+        }
+    }
+    fn requires_resume_domain(&self) -> bool {
+        true
+    }
+    fn resume_domain(&self) -> Option<&str> {
+        self.caps.resume_domain.as_deref()
     }
     fn normalize_config(
         &self,
         raw: Option<&ExternalAgentConfig>,
     ) -> Result<Option<ExternalAgentConfig>, Fault> {
-        // ExternalAgentConfig already enforces OrderedJsonObject at construction.
         Ok(raw.cloned())
     }
     fn classify_config_change(
@@ -99,7 +123,10 @@ impl ExternalAgentDriver for ProcessExternalAgentDriver {
             }
             Ok(Arc::new(ProcessExternalAgentRunner {
                 transport: self.transport.clone(),
-                capabilities: self.capabilities,
+                capabilities: self.capabilities(),
+                // Adapters reject ungranted driver.approval before registration.
+                approval: self.caps.approval,
+                resume_domain: self.resume_domain().map(str::to_owned),
                 usage: source(req.provider.clone()),
                 ctx: req,
             }) as Arc<dyn ExternalAgentRunner>)
@@ -113,26 +140,87 @@ impl ExternalAgentDriver for ProcessExternalAgentDriver {
         provider_model: String,
     ) -> BoxFuture<'_, Result<ExternalAgentCompactionResult, Fault>> {
         Box::pin(async move {
-            if !self.capabilities.compaction {
+            let error = |failure| compaction_fault(self.id.as_str(), failure);
+            if !self.caps.compaction {
                 return Err(Fault::new(
                     FaultKind::SessionCompactionFailed,
                     "process driver does not support compaction",
                 ));
             }
-            let params = json!({"session_id":req.session_id,"remote_session_id":req.external_session.session_id,
-                "workspace":cwd.to_str().ok_or_else(rejected)?,"model":provider_model,"external_agent":req.config.external_agent});
-            let compaction: ExternalCompaction = tokio::select! {
-                biased;
-                _ = req.cancellation.cancelled() => return Err(fault("process compaction cancelled")),
-                r = self.transport.request("driver.session.compact", &params, None, self.transport.call_timeout) => r.map_err(fault)?,
+            let params = json!({
+                "session_id":req.session_id,"remote_session_id":req.external_session.session_id,
+                "workspace":cwd.to_str().ok_or_else(|| error(Failure::Protocol))?,
+                "model":provider_model,"external_agent":req.config.external_agent,
+            });
+            let cancel = req.cancellation.child_token();
+            let reap_failed = || {
+                req.record_unconfirmed_cleanup(
+                    Fault::new(
+                        FaultKind::HostLifecycleUnavailable,
+                        Failure::ReapFailed.to_string(),
+                    )
+                    .ensure_diagnostic_id(),
+                );
+                error(Failure::ReapFailed)
             };
-            compaction
-                .validate()
-                .map_err(|_| fault("invalid process compaction confirmation"))?;
+            let request = self.transport.driver_request::<_, CompactReply>(
+                "driver.session.compact",
+                &params,
+                cancel.clone(),
+                None,
+            );
+            tokio::pin!(request);
+            let reply = match timeout(self.transport.call_timeout, &mut request).await {
+                Ok(Err(Failure::CancelledBeforeSend)) => {
+                    return Ok(ExternalAgentCompactionResult {
+                        outcome: CompactionOutcome::Cancelled,
+                        context: None,
+                        usage: None,
+                        usage_source: None,
+                    });
+                }
+                Ok(Err(Failure::ReapFailed)) => return Err(reap_failed()),
+                Ok(result) => result.map_err(error)?,
+                Err(_) => {
+                    cancel.cancel();
+                    // A late confirmed checkpoint or token charge is still real.
+                    match request.await {
+                        Ok(reply) => reply,
+                        Err(Failure::ReapFailed) => return Err(reap_failed()),
+                        Err(_) => return Err(error(Failure::Timeout)),
+                    }
+                }
+            };
+            let outcome = match (reply.outcome.as_str(), reply.compaction) {
+                ("compacted", Some(compaction)) if compaction.validate().is_ok() => {
+                    CompactionOutcome::ExternalCompacted { compaction }
+                }
+                ("unchanged", None) => CompactionOutcome::Unchanged,
+                ("cancelled", None) => CompactionOutcome::Cancelled,
+                ("failed", None) => CompactionOutcome::Failed {
+                    fault: Fault::new(
+                        FaultKind::SessionCompactionFailed,
+                        format!("[ext:{}] external compaction failed", self.id),
+                    ),
+                },
+                _ => {
+                    let reason = self.transport.invalid_response();
+                    self.transport
+                        .wait_reaped()
+                        .await
+                        .map_err(|_| reap_failed())?;
+                    return Err(error(reason));
+                }
+            };
             Ok(ExternalAgentCompactionResult {
-                outcome: CompactionOutcome::ExternalCompacted { compaction },
-                context: None,
-                usage: None,
+                outcome,
+                context: reply.context.map(|context| ExternalContextSnapshot {
+                    model: req.config.model,
+                    external_session_id: req.external_session.session_id,
+                    used_tokens: context.used_tokens,
+                    window_tokens: context.window_tokens,
+                }),
+                usage: reply.usage,
                 usage_source: Some(source(provider)),
             })
         })
@@ -149,6 +237,8 @@ impl ExternalAgentDriver for ProcessExternalAgentDriver {
 struct ProcessExternalAgentRunner {
     transport: Arc<ProcessTransport>,
     capabilities: ExternalAgentCapabilities,
+    approval: bool,
+    resume_domain: Option<String>,
     ctx: ExternalDriverResolveRequest,
     usage: ModelUsageSource,
 }
@@ -178,14 +268,37 @@ fn rejected() -> Fault {
     )
 }
 
+async fn budget(mut remaining: Duration, mut approval: watch::Receiver<bool>) {
+    loop {
+        let paused = *approval.borrow_and_update();
+        let since = Instant::now();
+        tokio::select! {
+            biased;
+            _ = sleep(remaining), if !paused => return,
+            changed = approval.changed() => {
+                if !paused {
+                    remaining = remaining.saturating_sub(since.elapsed());
+                }
+                if changed.is_err() {
+                    return sleep(remaining).await;
+                }
+            }
+        }
+    }
+}
+
 impl ProcessExternalAgentRunner {
-    async fn run(&self, req: ExternalAgentTurnRequest) -> Result<(), Fault> {
+    fn team_snapshot(&self) -> Option<String> {
+        self.ctx.team_snapshot_provider.as_ref().and_then(|f| f())
+    }
+
+    async fn run(&self, mut req: ExternalAgentTurnRequest) -> Result<(), Fault> {
         if req.session_id != self.ctx.key.session_id {
             return Err(rejected());
         }
         let mut route = self.transport.turn_route()?;
         let append = self.capabilities.system_prompt_append;
-        let params = json!({
+        let mut params = json!({
             "callback_token":route.token, "session_id":req.session_id, "turn_id":req.turn_id,
             "model":self.ctx.provider_model, "reasoning":self.ctx.reasoning,
             "workspace":self.ctx.workspace_cwd.to_str().ok_or_else(rejected)?, "external_agent":self.ctx.external_agent,
@@ -193,260 +306,146 @@ impl ProcessExternalAgentRunner {
             "resume_remote_session_id":req.resume_session_id,
             "host_tool_specs":(self.ctx.mcp_specs_builder)(!append),
             "system_prompt_append":append.then(|| (self.ctx.system_prompt_append_builder)()),
+            "prompt_fragments":req.prompt_fragments, "approval_mode":self.ctx.approval,
         });
-        let mut start = Box::pin(self.transport.request::<_, Value>(
+        if let Some(snapshot) = self.team_snapshot() {
+            params["team_snapshot"] = json!(snapshot);
+        }
+        let error = |failure| driver_turn_fault(self.ctx.key.driver_id.as_str(), failure);
+        let cancel = CancellationToken::new();
+        let (started_tx, mut started_rx) = oneshot::channel();
+        let request = self.transport.driver_request::<_, Value>(
             "driver.turn.start",
             &params,
-            None,
-            self.ctx.model_timeout,
-        ));
-        let mut turn = Turn {
-            runner: self,
-            req: &req,
-            wave: Wave::default(),
-            observations: 0,
-            completed: false,
-        };
-        loop {
-            let callback = tokio::select! {
-                biased;
-                _ = req.cancellation.cancelled() => return Err(rejected()),
-                r = &mut start => { r.map_err(fault)?; return Err(rejected()); },
-                c = route.rx.recv() => c.ok_or_else(rejected)?,
-            };
-            let cancel = req.cancellation.child_token();
-            let result = {
-                // Revoke the route before draining the single admitted callback.
-                // Never resume a pending terminal claim after the peer exits.
-                let drain = callback.method != "turn.try_complete";
-                let work = turn.accept(&callback, cancel.clone());
-                tokio::pin!(work);
-                tokio::select! {
-                    biased;
-                    _ = req.cancellation.cancelled() => {
-                        drop(route);
-                        drop(start);
-                        if drain { work.await?; }
-                        return Err(rejected());
-                    }
-                    r = &mut start => {
-                        drop(route);
-                        cancel.cancel();
-                        if drain { work.await?; }
-                        r.map_err(fault)?;
-                        return Err(rejected());
-                    }
-                    result = &mut work => result,
-                }
-            };
-            let result = match result {
-                Ok(value) => value,
-                Err(error) => {
-                    if let Some(id) = &callback.id
-                        && let Err(reason) = self.transport.reply(id, None)
-                    {
-                        tracing::warn!(%reason, "failed to reject process driver callback");
-                    }
-                    return Err(error);
-                }
-            };
-            if turn.completed {
-                drop(route);
-                // claim_terminal cancels the Turn token even on success. Keep the
-                // RPC alive for its terminal response, without restoring callbacks.
-                let id = callback.id.as_ref().ok_or_else(rejected)?;
-                let handshake = async {
-                    self.transport.reply(id, Some(result))?;
-                    tokio::time::timeout(self.transport.call_timeout, start)
-                        .await
-                        .map_err(|_| Failure::Timeout)?
-                };
-                if let Err(reason) = handshake.await {
-                    tracing::warn!(%reason, turn_id = %req.turn_id,
-                        "driver.turn.start handshake failed after Host claimed Completed");
-                }
-                return Ok(());
-            }
-            if let Some(id) = &callback.id {
-                self.transport.reply(id, Some(result)).map_err(fault)?;
-            }
-        }
-    }
-}
-
-#[derive(Default)]
-struct Wave {
-    index: Option<u32>,
-    text: String,
-    reasoning: String,
-}
-struct Turn<'a> {
-    runner: &'a ProcessExternalAgentRunner,
-    req: &'a ExternalAgentTurnRequest,
-    wave: Wave,
-    observations: u64,
-    completed: bool,
-}
-
-#[derive(Deserialize)]
-struct Observation {
-    name: ToolName,
-    arguments: Value,
-    outcome: ToolResultOutcome,
-    output: String,
-}
-
-impl Turn<'_> {
-    fn index(&mut self) -> u32 {
-        *self
-            .wave
-            .index
-            .get_or_insert_with(|| self.req.sink.begin_model_step(0))
-    }
-    async fn accept(
-        &mut self,
-        callback: &Callback,
-        cancel: CancellationToken,
-    ) -> Result<Value, Fault> {
-        if cancel.is_cancelled() {
-            return Err(rejected());
-        }
-        let sink = &self.req.sink;
-        let raw = callback.params.get();
-        match callback.method.as_str() {
-            "turn.delta" => {
-                #[derive(Deserialize)]
-                struct Delta {
-                    channel: String,
-                    delta: String,
-                }
-                let Delta { channel, delta } = serde_json::from_str(raw).map_err(|_| rejected())?;
-                if delta.contains('\0') {
-                    return Err(rejected());
-                }
-                match channel.as_str() {
-                    "text" => self.wave.text.push_str(&delta),
-                    "reasoning" => self.wave.reasoning.push_str(&delta),
-                    _ => return Err(rejected()),
-                }
-                sink.emit_model_delta(self.index().into(), &channel, &delta);
-            }
-            "turn.remote_session" if callback.id.is_some() => {
-                #[derive(Deserialize)]
-                struct Remote {
-                    remote_session_id: String,
-                }
-                let remote: Remote = serde_json::from_str(raw).map_err(|_| rejected())?;
-                if remote.remote_session_id.trim().is_empty()
-                    || remote.remote_session_id.contains('\0')
-                {
-                    return Err(rejected());
-                }
-                sink.record_external_session(ExternalSessionRef {
-                    external_agent: AgentSource::External(self.runner.ctx.key.driver_id.clone()),
-                    session_id: remote.remote_session_id,
-                })
-                .await?;
-            }
-            "turn.observed_tool" => {
-                let observation = serde_json::from_str(raw).map_err(|_| rejected())?;
-                self.flush(Usage::default(), Some(observation)).await?;
-            }
-            "turn.execute_host_tool" if callback.id.is_some() => {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct Execute {
-                    #[serde(rename = "callback_token")]
-                    _token: String,
-                    name: String,
-                    arguments: Value,
-                }
-                let call: Execute = serde_json::from_str(raw).map_err(|_| rejected())?;
-                if self.wave.index.is_some() {
-                    self.flush(Usage::default(), None).await?;
-                    if cancel.is_cancelled() {
-                        return Err(rejected());
-                    }
-                }
-                let result = sink
-                    .execute_host_tool(&call.name, call.arguments, cancel)
-                    .await?;
-                return Ok(json!({"outcome":result.outcome,"output":result.output.content()}));
-            }
-            "turn.wave_finish" => {
-                #[derive(Deserialize)]
-                struct Finish {
-                    #[serde(default)]
-                    usage: Usage,
-                }
-                let finish: Finish = serde_json::from_str(raw).map_err(|_| rejected())?;
-                self.flush(finish.usage, None).await?;
-            }
-            "turn.try_complete" if callback.id.is_some() && self.wave.index.is_none() => {
-                let steering = sink.try_complete_turn().await?;
-                self.completed = steering.is_none();
-                return Ok(json!({"completed":self.completed,"steering":steering}));
-            }
-            _ => return Err(rejected()),
-        }
-        Ok(json!({}))
-    }
-
-    async fn flush(&mut self, usage: Usage, observed: Option<Observation>) -> Result<(), Fault> {
-        let request_index = self.index();
-        let wave = std::mem::take(&mut self.wave);
-        let loop_id = self.req.loop_id;
-        let mut content = Vec::new();
-        if !wave.reasoning.is_empty() {
-            let reasoning = ReasoningContent::new(Some(wave.reasoning), None, None, None)
-                .map_err(|_| rejected())?;
-            content.push(AssistantPart::Reasoning(reasoning));
-        }
-        if !wave.text.is_empty() || (content.is_empty() && observed.is_none()) {
-            content.push(AssistantPart::Text(Arc::from(wave.text)));
-        }
-        let mut history = Vec::new();
-        let mut finish_reason = ModelFinishReason::Stop;
-        if let Some(obs) = observed {
-            let id = format!("po_{}", self.observations);
-            self.observations += 1;
-            let call_id = id
-                .parse::<minicore_host_runtime::ToolCallId>()
-                .map_err(|_| rejected())?;
-            let call = ToolCall::new(call_id.clone(), obs.name.clone(), obs.arguments, 0)
-                .map_err(|_| rejected())?;
-            let output = ToolOutput::new(obs.output).map_err(|_| rejected())?;
-            self.req.sink.start_tool_call(
-                request_index.into(),
-                &id,
-                obs.name.as_str(),
-                call.arguments().clone(),
-            );
-            content.push(AssistantPart::ToolCall(call));
-            finish_reason = ModelFinishReason::ToolCalls;
-            history.push(HistoryItem::ToolResult(ToolResultHistory {
-                loop_id,
-                request_index,
-                call_id,
-                tool_name: obs.name,
-                outcome: obs.outcome,
-                output,
-            }));
-        }
-        history.insert(
-            0,
-            HistoryItem::Assistant(AssistantHistory {
-                loop_id,
-                request_index,
-                model: self.runner.ctx.descriptor.model_ref.clone(),
-                reasoning: crate::runtime_resources::reasoning(self.runner.ctx.reasoning),
-                content,
-                provider_replay: None,
-                finish_reason,
-                usage,
-                timing: None,
-            }),
+            cancel.clone(),
+            Some((route.token.clone(), started_tx)),
         );
-        self.req.sink.commit_history_items(history).await
+        let start = async {
+            let result = request.await;
+            if let Err(Failure::ReapFailed) = &result {
+                req.sink
+                    .record_unconfirmed_cleanup(fault(Failure::ReapFailed).ensure_diagnostic_id());
+            }
+            result
+        };
+        tokio::pin!(start);
+        let mut turn = Turn::new(self, req.sink.as_ref(), req.loop_id);
+        let overloaded = route.overloaded.clone();
+        let token = route.token.clone();
+        let callbacks = req.cancellation.child_token();
+        let process = async {
+            loop {
+                let callback = tokio::select! {
+                    biased;
+                    _ = callbacks.cancelled() => return Err(rejected()),
+                    next = route.rx.recv() => next.ok_or_else(rejected)?,
+                };
+                let result = {
+                    let work = turn.accept(&callback, callbacks.child_token());
+                    tokio::pin!(work);
+                    tokio::select! {
+                        biased;
+                        _ = callbacks.cancelled() => {
+                            drop(route);
+                            if let Err(CallbackError::Sink(fault)) = work.await {
+                                return Err(fault);
+                            }
+                            return Err(rejected());
+                        }
+                        result = &mut work => result,
+                    }
+                };
+                if turn.completed {
+                    drop(route);
+                    let id = callback.id.as_ref().ok_or_else(rejected)?;
+                    return self.transport.reply(id, result.ok()).map_err(error);
+                }
+                match result {
+                    Ok(value) => {
+                        if let Some(id) = &callback.id {
+                            self.transport.reply(id, Some(value)).map_err(error)?;
+                        }
+                    }
+                    Err(reason) => {
+                        if let Some(id) = &callback.id {
+                            self.transport.reply(id, None).map_err(error)?;
+                        }
+                        match reason {
+                            CallbackError::Sink(fault) => return Err(fault),
+                            CallbackError::Invalid if callback.id.is_none() => {
+                                return Err(rejected());
+                            }
+                            CallbackError::Invalid => {}
+                        }
+                    }
+                }
+            }
+        };
+        let result = {
+            tokio::pin!(process);
+            let deadline = budget(self.ctx.model_timeout, req.approval_active);
+            tokio::pin!(deadline);
+            let mut started = false;
+            let mut steer_pending = false;
+            loop {
+                let reason = tokio::select! {
+                    biased;
+                    _ = req.cancellation.cancelled() => rejected(),
+                    _ = overloaded.cancelled() => error(Failure::Protocol),
+                    _ = &mut deadline => error(Failure::Timeout),
+                    result = &mut start => {
+                        callbacks.cancel();
+                        let _ = process.await;
+                        break Err(result.err().map(error).unwrap_or_else(rejected));
+                    }
+                    result = &mut process => {
+                        if result.is_ok() {
+                            // claim_terminal also cancels the Turn token. Its successful
+                            // callback still owns the final RPC handshake.
+                            if let Ok(reply) = timeout(self.transport.call_timeout, &mut start).await {
+                                break reply.map(|_| ()).map_err(error);
+                            }
+                        }
+                        cancel.cancel();
+                        if let Err(Failure::ReapFailed) = start.await {
+                            break Err(error(Failure::ReapFailed));
+                        }
+                        break Err(result.err().unwrap_or_else(|| error(Failure::Timeout)));
+                    }
+                    written = &mut started_rx, if !started => {
+                        if written.is_err() { error(Failure::Io) } else {
+                            started = true;
+                            continue;
+                        }
+                    }
+                    () = std::future::ready(()), if started && steer_pending => {
+                        steer_pending = false;
+                        match self.transport.send_turn_notification(
+                            "driver.turn.steer_available", json!({"callback_token":token}),
+                        ) {
+                            Ok(()) => continue,
+                            Err(reason) => error(reason),
+                        }
+                    }
+                    Some(()) = req.steer_rx.recv() => {
+                        steer_pending = true;
+                        continue;
+                    }
+                };
+                // Revoke and drain the admitted callback alongside the original
+                // RPC. Neither the next Turn nor a reload may race a slow stop.
+                callbacks.cancel();
+                cancel.cancel();
+                let (_, terminal) = tokio::join!(biased; process, start);
+                if let Err(Failure::ReapFailed) = terminal {
+                    break Err(error(Failure::ReapFailed));
+                }
+                break Err(reason);
+            }
+        };
+        if result.is_err() {
+            turn.close_tools(req.cancellation.is_cancelled()).await?;
+        }
+        result
     }
 }

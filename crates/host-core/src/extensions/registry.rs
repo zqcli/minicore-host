@@ -26,6 +26,7 @@ use tokio_util::sync::CancellationToken;
 
 #[derive(Clone)]
 struct RegisteredPackage {
+    model_provider: Option<Arc<dyn super::ModelProvider>>,
     description: ExtensionPackageDescription,
     driver: Option<Arc<dyn ExternalAgentDriver>>,
     commands: BTreeMap<String, CommandBinding>,
@@ -99,6 +100,16 @@ impl ExtensionPackage for ProcessPackage<'_> {
 }
 
 impl ExtensionRegistry {
+    pub(crate) fn model_provider(
+        &self,
+        id: &ExtensionId,
+    ) -> Result<Arc<dyn super::ModelProvider>, Fault> {
+        self.packages
+            .get(id)
+            .and_then(|p| p.model_provider.clone())
+            .ok_or_else(|| invalid(format!("no enabled model provider for extension {id}")))
+    }
+
     pub(crate) fn dormant_source(&self, source: &AgentSource) -> bool {
         source.is_external()
             && self
@@ -125,6 +136,13 @@ impl ExtensionRegistry {
     // and cancellation shared, but publish only active execution contributions.
     pub(crate) fn candidate(&self, config: &crate::HostConfig) -> Result<Self, Fault> {
         let mut next = self.clone();
+        for (id, package) in &self.packages {
+            if package.model_provider.is_some() && !config.extensions.contains_key(id) {
+                return Err(invalid(format!(
+                    "extension {id} requires explicit model.provider grant"
+                )));
+            }
+        }
         let mut rebuild_hooks = false;
         for (id, entry) in &config.extensions {
             for dep in &entry.depends_on {
@@ -183,8 +201,10 @@ impl ExtensionRegistry {
                         tools: vec![],
                         hook_points: vec![],
                         commands: vec![],
+                        model_provider: false,
                         external_agent: None,
                     },
+                    model_provider: None,
                     driver: None,
                     commands: BTreeMap::new(),
                     hooks: HookRegistry::default(),
@@ -209,6 +229,16 @@ impl ExtensionRegistry {
         let hooks = &package.hook_ids;
         let g = &decl.grants;
         let r = &decl.required;
+        if package.hooks.narrows_required(r) {
+            return Err(invalid(format!(
+                "extension {id} narrowed a required hook scope"
+            )));
+        }
+        if pkg.model_provider && !g.model_provider {
+            return Err(invalid(format!(
+                "extension {id} exceeds grants for model.provider"
+            )));
+        }
         if !g.commands && !pkg.commands.is_empty() {
             return Err(invalid(format!(
                 "extension {id} exceeds grants for commands"
@@ -280,17 +310,22 @@ impl ExtensionRegistry {
         for (_, id, decl) in pending {
             let mut excluded = history.names();
             excluded.extend(config.credential_environment_names());
+            let instance = ExtensionInstanceId(NEXT.fetch_add(1, Ordering::Relaxed));
+            let process_config = decl.process.as_ref().expect("validated process");
             let params = InitializeParams {
                 ext_protocol_version: EXT_PROTOCOL_VERSION,
                 extension_id: id.to_string(),
+                instance_id: instance.0,
+                logging: process_config.logging.kind,
+                host_capabilities: super::process::host_capabilities(),
                 settings: serde_json::to_value(&decl.settings)
                     .map_err(|_| invalid("invalid extension settings"))?,
                 grants: decl.grants.names(),
             };
             let process = Arc::new(
                 ProcessExtensionInstance::launch(
-                    ExtensionInstanceId(NEXT.fetch_add(1, Ordering::Relaxed)),
-                    decl.process.as_ref().expect("validated process").into(),
+                    instance,
+                    process_config.into(),
                     &excluded,
                     params,
                 )
@@ -331,6 +366,7 @@ impl ExtensionRegistry {
             health: ExtensionHealthState::Ready,
             tools: pending.tools.keys().cloned().collect(),
             hook_points: pending.hooks.hook_points(),
+            model_provider: pending.model_provider.is_some(),
             commands: pending
                 .commands
                 .values()
@@ -352,6 +388,7 @@ impl ExtensionRegistry {
             id,
             RegisteredPackage {
                 description,
+                model_provider: pending.model_provider,
                 driver: pending.driver.map(|(_, driver)| driver),
                 commands: pending.commands,
                 hooks: pending.hooks,

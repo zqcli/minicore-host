@@ -44,6 +44,7 @@ impl std::fmt::Debug for HostCredentials {
 }
 
 enum PreparedProvider {
+    Extension(Arc<dyn crate::extensions::ModelProvider>),
     Http {
         api: ProviderApi,
         endpoint: String,
@@ -105,7 +106,7 @@ impl HostResourceBuilder {
         let mut provider_keys = BTreeMap::new();
         let mut credential_sources = BTreeMap::new();
         for (name, provider) in &config.providers {
-            if provider.api.is_external_agent() {
+            if !provider.api.uses_http() {
                 continue;
             }
             let (key, credential) = match config.inline_secrets.provider_key(name) {
@@ -220,6 +221,13 @@ impl HostResourceBuilder {
             );
             let mut prepared_providers = BTreeMap::new();
             for (name, provider) in &config.providers {
+                if let ProviderApi::Extension(id) = &provider.api {
+                    prepared_providers.insert(
+                        name.as_str(),
+                        PreparedProvider::Extension(extensions.model_provider(id)?),
+                    );
+                    continue;
+                }
                 if let Some(source) = provider.api.required_agent_source() {
                     if !extensions.dormant_source(&source) {
                         extensions
@@ -276,11 +284,7 @@ impl HostResourceBuilder {
                         ))
                     })?;
                 let descriptor = ModelDescriptor::new(
-                    settings
-                        .model
-                        .as_str()
-                        .parse()
-                        .map_err(|_| invalid("model reference is invalid"))?,
+                    settings.model.clone(),
                     settings.context_window,
                     settings
                         .supported_reasoning
@@ -299,6 +303,15 @@ impl HostResourceBuilder {
                         .unwrap_or(ModelCredentialSource::External),
                 };
                 let (model, network_name) = match provider {
+                    PreparedProvider::Extension(factory) => (
+                        PreparedModel::bind_extension(
+                            factory.as_ref(),
+                            &settings.provider_model,
+                            descriptor,
+                            usage_source,
+                        )?,
+                        DIRECT_NETWORK.to_owned(),
+                    ),
                     PreparedProvider::External(source) => (
                         PreparedModel::External {
                             source: source.clone(),

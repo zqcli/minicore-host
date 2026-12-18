@@ -1,9 +1,13 @@
-use super::protocol::*;
+mod io;
+mod model;
+mod route;
+
+use super::{fault::RemoteError, logging::ProcessLogger, protocol::*};
 use crate::extensions::ExtensionHealth;
+use io::{encode, supervise, writer};
 use minicore_host_protocol::{ExtensionHealthState, Fault, FaultKind};
-use minicore_host_runtime::framing::{LineRead, read_bounded_line};
 use minicore_host_runtime::tools::ToolContext;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{json, value::RawValue};
 use std::{
     collections::BTreeMap,
@@ -16,14 +20,14 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncWriteExt, BufReader},
-    process::{Child, ChildStdin, ChildStdout, Command},
+    process::Command,
     sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
     time::{Instant, sleep_until, timeout},
 };
 use tokio_util::sync::CancellationToken;
 
-const CANCEL_GRACE: Duration = Duration::from_millis(500);
+pub(super) const LONG_CANCEL_GRACE: Duration = Duration::from_millis(2000);
+pub(super) const SHORT_CANCEL_GRACE: Duration = Duration::from_millis(500);
 
 #[derive(Clone)]
 pub struct ProcessLaunchConfig {
@@ -37,7 +41,7 @@ pub struct ProcessLaunchConfig {
     pub shutdown_timeout: Duration,
 }
 
-#[derive(Clone, Copy, Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub(super) enum Failure {
     #[error("extension process stopped")]
     Stopped,
@@ -49,10 +53,14 @@ pub(super) enum Failure {
     Oversized,
     #[error("extension request timed out")]
     Timeout,
+    #[error("extension request cancelled before send")]
+    CancelledBeforeSend,
     #[error("extension returned an RPC error")]
-    Remote,
+    Remote(Box<RemoteError>),
     #[error("extension request did not stop after cancellation")]
     CancelTimeout,
+    #[error("extension process kill or reap failed")]
+    ReapFailed,
 }
 
 pub(super) fn fault(reason: impl ToString) -> Fault {
@@ -61,6 +69,8 @@ pub(super) fn fault(reason: impl ToString) -> Fault {
 
 type Reply = Result<Box<RawValue>, Failure>;
 struct Pending {
+    activate_route: Option<(String, oneshot::Sender<()>)>,
+    model: Option<model::Window>,
     reply: oneshot::Sender<Reply>,
     _permit: OwnedSemaphorePermit,
     output: Option<ToolContext>,
@@ -70,13 +80,14 @@ struct Pending {
 
 #[derive(Default)]
 struct State {
-    callbacks: BTreeMap<String, mpsc::Sender<Callback>>,
+    callbacks: BTreeMap<String, route::Window>,
     pending: BTreeMap<u64, Pending>,
     failure: Option<Failure>,
 }
 
 struct Shared {
     replies: mpsc::Sender<Vec<u8>>,
+    rejections: mpsc::Sender<Vec<u8>>,
     state: Mutex<State>,
     slots: Arc<Semaphore>,
     turn_slots: Arc<Semaphore>,
@@ -86,15 +97,6 @@ struct Shared {
 }
 
 impl Shared {
-    fn reject(&self, id: Option<&RpcId>) -> Result<(), Failure> {
-        if let Some(id) = id {
-            let frame = encode(&json!({"jsonrpc":"2.0","id":id,
-                "error":{"code":-32602,"message":"Turn callback rejected"}}))?;
-            self.replies.try_send(frame).map_err(|_| Failure::Io)?;
-        }
-        Ok(())
-    }
-
     // The supervisor checks deadlines independently of stdin backpressure.
     // A response removes the entry; a stale wake-up just rechecks the map.
     async fn cancellation_expired(&self) {
@@ -109,7 +111,10 @@ impl Shared {
                 .min();
             match deadline {
                 Some(at) if at <= Instant::now() => return,
-                Some(at) => sleep_until(at).await,
+                Some(at) => tokio::select! {
+                    _ = sleep_until(at) => (),
+                    _ = self.cancellation.notified() => (),
+                },
                 None => self.cancellation.notified().await,
             }
         }
@@ -118,7 +123,7 @@ impl Shared {
     fn stop(&self, reason: Failure) -> Option<Instant> {
         let pending = {
             let mut state = self.state.lock().unwrap();
-            state.failure.get_or_insert(reason);
+            state.failure.get_or_insert_with(|| reason.clone());
             state.callbacks.clear();
             std::mem::take(&mut state.pending)
         };
@@ -129,7 +134,7 @@ impl Shared {
             .filter_map(|entry| entry.cancel_deadline)
             .min();
         for entry in pending.into_values() {
-            let _ = entry.reply.send(Err(reason));
+            let _ = entry.reply.send(Err(reason.clone()));
         }
         deadline
     }
@@ -139,20 +144,17 @@ impl Shared {
         self.failed.cancel();
     }
 
-    fn dispatch(&self, incoming: Incoming) -> Result<(), Failure> {
+    fn dispatch(
+        &self,
+        incoming: Incoming,
+        logger: Option<&mut ProcessLogger>,
+    ) -> Result<(), Failure> {
         match incoming {
-            Incoming::Callback(callback) => {
-                #[derive(Deserialize)]
-                struct Route {
-                    callback_token: String,
-                }
-                let route = serde_json::from_str::<Route>(callback.params.get()).ok();
-                let state = self.state.lock().unwrap();
-                if let Some(tx) = route.and_then(|r| state.callbacks.get(&r.callback_token)) {
-                    // Never block stdout behind an approval or a nested tool RPC.
-                    tx.try_send(callback).map_err(|_| Failure::Protocol)?;
-                } else {
-                    self.reject(callback.id.as_ref())?;
+            Incoming::ModelEvent(params, size) => self.dispatch_model(&params, size),
+            Incoming::Callback(callback, size) => self.dispatch_callback(callback, size),
+            Incoming::Log(params) => {
+                if let (Some(logger), Some(raw)) = (logger, params) {
+                    logger.emit(&raw);
                 }
             }
             Incoming::Response { id, result } => {
@@ -164,7 +166,9 @@ impl Shared {
                     .remove(&id)
                     .filter(|entry| entry.started)
                     .ok_or(Failure::Protocol)?;
-                let _ = entry.reply.send(result.ok_or(Failure::Remote));
+                let _ = entry
+                    .reply
+                    .send(result.map_err(|e| Failure::Remote(Box::new(e.into()))));
             }
             Incoming::Output(output) => {
                 let ctx = {
@@ -194,55 +198,14 @@ impl Shared {
 }
 
 /// Dropping an execution future (including the outer hook deadline) cancels it too.
-struct CancelOnDrop<'a> {
-    transport: &'a ProcessTransport,
+struct CancelOnDrop<T: std::ops::Deref<Target = ProcessTransport>> {
+    transport: T,
+    grace: Duration,
     id: u64,
 }
-impl Drop for CancelOnDrop<'_> {
+impl<T: std::ops::Deref<Target = ProcessTransport>> Drop for CancelOnDrop<T> {
     fn drop(&mut self) {
-        let shared = &self.transport.shared;
-        let mut state = shared.state.lock().unwrap();
-        let Some(entry) = state.pending.get_mut(&self.id) else {
-            return;
-        };
-        if !entry.started {
-            state.pending.remove(&self.id);
-            return;
-        }
-        // A cancelled JSON-RPC request still receives a terminal response. Keep
-        // its ID reserved until then, with a hard bound on unresponsive peers.
-        let output = entry.output.take();
-        entry.cancel_deadline = Some(Instant::now() + CANCEL_GRACE);
-        drop(state);
-        if self.transport.cancel.try_send(self.id).is_err() {
-            shared.fail(Failure::Io);
-        } else {
-            shared.cancellation.notify_one();
-        }
-        drop(output);
-    }
-}
-
-pub(super) struct TurnRoute<'a> {
-    shared: &'a Shared,
-    pub token: String,
-    pub rx: mpsc::Receiver<Callback>,
-}
-
-impl Drop for TurnRoute<'_> {
-    fn drop(&mut self) {
-        self.shared
-            .state
-            .lock()
-            .unwrap()
-            .callbacks
-            .remove(&self.token);
-        while let Ok(callback) = self.rx.try_recv() {
-            if self.shared.reject(callback.id.as_ref()).is_err() {
-                self.shared.fail(Failure::Io);
-                break;
-            }
-        }
+        let _ = self.transport.begin_cancel(self.id, self.grace);
     }
 }
 
@@ -265,6 +228,7 @@ impl ProcessTransport {
     pub(super) fn spawn(
         config: &ProcessLaunchConfig,
         excluded_env_names: &[String],
+        params: &InitializeParams,
     ) -> Result<Self, Fault> {
         if !(1..=Semaphore::MAX_PERMITS).contains(&config.max_concurrency) {
             return Err(crate::extensions::invalid("invalid extension concurrency"));
@@ -300,7 +264,10 @@ impl ProcessTransport {
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
         let (replies, responses) = mpsc::channel(32);
+        let (rejections, stale) = mpsc::channel(4);
+        let logger = ProcessLogger::new(params);
         let shared = Arc::new(Shared {
+            rejections,
             replies,
             state: Mutex::default(),
             slots: Arc::new(Semaphore::new(config.max_concurrency)),
@@ -325,7 +292,8 @@ impl ProcessTransport {
                 &owner,
                 child,
                 stdout,
-                writer(&owner, stdin, rx, controls, responses),
+                writer(&owner, stdin, rx, controls, responses, stale),
+                logger,
                 grace,
             )
             .await;
@@ -341,51 +309,26 @@ impl ProcessTransport {
         })
     }
 
-    pub(super) fn turn_route(&self) -> Result<TurnRoute<'_>, Fault> {
-        use minicore_host_protocol::OperationId;
-        // Two independent OS-random 100-bit identifiers, never logged.
-        let token = format!(
-            "{}{}",
-            OperationId::new().map_err(fault)?,
-            OperationId::new().map_err(fault)?
-        );
-        let (tx, rx) = mpsc::channel(32);
-        let mut state = self.shared.state.lock().unwrap();
-        if state.failure.is_some() || state.callbacks.contains_key(&token) {
-            return Err(fault(Failure::Stopped));
-        }
-        state.callbacks.insert(token.clone(), tx);
-        Ok(TurnRoute {
-            shared: &self.shared,
-            token,
-            rx,
-        })
-    }
-
-    pub(super) fn reply(
+    pub(super) fn send_turn_notification(
         &self,
-        id: &RpcId,
-        result: Option<serde_json::Value>,
+        method: &'static str,
+        params: impl Serialize,
     ) -> Result<(), Failure> {
-        let Some(result) = result else {
-            return self.shared.reject(Some(id));
-        };
-        let frame = encode(&json!({"jsonrpc":"2.0","id":id,"result":result}))?;
+        let frame = encode(&Notification {
+            jsonrpc: "2.0",
+            method,
+            params,
+        })?;
         self.shared.replies.try_send(frame).map_err(|_| Failure::Io)
     }
 
     pub(super) fn close_session(&self, session_id: &minicore_host_protocol::SessionId) {
-        if let Ok(frame) = encode(&Notification {
-            jsonrpc: "2.0",
-            method: "driver.session.close",
-            params: json!({"session_id":session_id}),
-        }) {
-            let _ = self.shared.replies.try_send(frame);
-        }
+        let _ =
+            self.send_turn_notification("driver.session.close", json!({"session_id":session_id}));
     }
 
     pub fn health(&self) -> ExtensionHealth {
-        let failure = self.shared.state.lock().unwrap().failure;
+        let failure = self.shared.state.lock().unwrap().failure.clone();
         let (state, detail) = match self.reaped.borrow().as_ref() {
             Some(Err(_)) => (
                 ExtensionHealthState::Degraded,
@@ -410,6 +353,10 @@ impl ProcessTransport {
 
     pub async fn shutdown(&self) -> Result<(), Fault> {
         self.shared.shutdown.cancel();
+        self.wait_reaped().await
+    }
+
+    pub(super) async fn wait_reaped(&self) -> Result<(), Fault> {
         let mut rx = self.reaped.clone();
         let result = rx
             .wait_for(Option::is_some)
@@ -423,41 +370,130 @@ impl ProcessTransport {
         Failure::Protocol
     }
 
+    pub(super) async fn short_request<P: Serialize + Sync, R: DeserializeOwned>(
+        &self,
+        method: &'static str,
+        params: &P,
+        output: Option<ToolContext>,
+    ) -> Result<R, Failure> {
+        self.request(
+            method,
+            params,
+            output,
+            Some(self.call_timeout),
+            SHORT_CANCEL_GRACE,
+        )
+        .await
+    }
+
+    fn begin_cancel(&self, id: u64, grace: Duration) -> bool {
+        let mut state = self.shared.state.lock().unwrap();
+        let Some(entry) = state.pending.get_mut(&id) else {
+            // Entry was already removed by dispatch or stop; caller must still
+            // await rx to receive the terminal reply or wait for process reap.
+            return true;
+        };
+        if !entry.started {
+            state.pending.remove(&id);
+            return false;
+        }
+        if entry.cancel_deadline.is_some() {
+            return true;
+        }
+        // A cancelled JSON-RPC request still receives a terminal response. Keep
+        // its ID reserved until then, with a hard bound on unresponsive peers.
+        let output = entry.output.take();
+        entry.model.take();
+        entry.cancel_deadline = Some(Instant::now() + grace);
+        drop(state);
+        if self.cancel.try_send(id).is_err() {
+            self.shared.fail(Failure::Io);
+        } else {
+            self.shared.cancellation.notify_one();
+        }
+        drop(output);
+        true
+    }
+
+    pub(super) async fn driver_request<P: Serialize + Sync, R: DeserializeOwned>(
+        &self,
+        method: &'static str,
+        params: &P,
+        cancel: CancellationToken,
+        activate_route: Option<(String, oneshot::Sender<()>)>,
+    ) -> Result<R, Failure> {
+        self.send_call(
+            method,
+            params,
+            None,
+            LONG_CANCEL_GRACE,
+            Some(&cancel),
+            activate_route,
+        )
+        .await
+    }
+
     pub(super) async fn request<P: Serialize + Sync, R: DeserializeOwned>(
         &self,
         method: &'static str,
         params: &P,
         output: Option<ToolContext>,
-        budget: Duration,
+        budget: Option<Duration>,
+        cancel_grace: Duration,
     ) -> Result<R, Failure> {
-        timeout(budget, async {
-            // A Turn can await a tool and its gate on this very connection.
-            let slots = if method == "driver.turn.start" {
-                &self.shared.turn_slots
-            } else {
-                &self.shared.slots
-            };
-            let permit = slots
+        let call = self.send_call(method, params, output, cancel_grace, None, None);
+        match budget {
+            Some(limit) => timeout(limit, call).await.map_err(|_| Failure::Timeout)?,
+            None => call.await,
+        }
+    }
+
+    async fn send_call<P: Serialize + Sync, R: DeserializeOwned>(
+        &self,
+        method: &'static str,
+        params: &P,
+        output: Option<ToolContext>,
+        cancel_grace: Duration,
+        cancel: Option<&CancellationToken>,
+        activate_route: Option<(String, oneshot::Sender<()>)>,
+    ) -> Result<R, Failure> {
+        let reap_on_failure = cancel.is_some();
+        // A Turn can await a tool and its gate on this very connection.
+        let slots = if method == "driver.turn.start" {
+            &self.shared.turn_slots
+        } else {
+            &self.shared.slots
+        };
+        let permit = match cancel {
+            Some(token) => tokio::select! {
+                biased;
+                _ = token.cancelled() => return Err(Failure::CancelledBeforeSend),
+                permit = slots.clone().acquire_owned() => permit.map_err(|_| Failure::Stopped)?,
+            },
+            None => slots
                 .clone()
                 .acquire_owned()
                 .await
-                .map_err(|_| Failure::Stopped)?;
-            let id = self.next.fetch_add(1, Ordering::Relaxed);
-            let frame = encode(&Request {
-                jsonrpc: "2.0",
-                method,
-                id,
-                params,
-            })?;
-            let (reply, rx) = oneshot::channel();
-            {
-                let mut state = self.shared.state.lock().unwrap();
-                if let Some(reason) = state.failure {
-                    return Err(reason);
-                }
+                .map_err(|_| Failure::Stopped)?,
+        };
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let frame = encode(&Request {
+            jsonrpc: "2.0",
+            method,
+            id,
+            params,
+        })?;
+        let (reply, mut rx) = oneshot::channel();
+        let failed = {
+            let mut state = self.shared.state.lock().unwrap();
+            if let Some(reason) = state.failure.clone() {
+                Some(reason)
+            } else {
                 state.pending.insert(
                     id,
                     Pending {
+                        activate_route,
+                        model: None,
                         reply,
                         _permit: permit,
                         output,
@@ -465,127 +501,60 @@ impl ProcessTransport {
                         cancel_deadline: None,
                     },
                 );
-            }
-            let _cancel = CancelOnDrop {
-                transport: self,
-                id,
-            };
-            self.requests
-                .send((id, frame))
-                .await
-                .map_err(|_| Failure::Stopped)?;
-            let result = rx.await.map_err(|_| Failure::Stopped)??;
-            serde_json::from_str(result.get()).map_err(|_| self.invalid_response())
-        })
-        .await
-        .map_err(|_| Failure::Timeout)?
-    }
-}
-
-fn encode(value: &impl Serialize) -> Result<Vec<u8>, Failure> {
-    let mut bytes = serde_json::to_vec(value).map_err(|_| Failure::Protocol)?;
-    if bytes.len() > MAX_FRAME_BYTES {
-        return Err(Failure::Oversized);
-    }
-    bytes.push(b'\n');
-    Ok(bytes)
-}
-
-async fn writer(
-    shared: &Shared,
-    mut stdin: ChildStdin,
-    mut requests: mpsc::Receiver<(u64, Vec<u8>)>,
-    mut controls: mpsc::Receiver<u64>,
-    mut replies: mpsc::Receiver<Vec<u8>>,
-) -> Result<(), Failure> {
-    loop {
-        let bytes = tokio::select! {
-            biased;
-            _ = shared.shutdown.cancelled() => break,
-            Some(id) = controls.recv() => encode(&Notification { jsonrpc: "2.0", method: "$/cancelRequest", params: json!({"id":id}) })?,
-            Some(frame) = replies.recv() => frame,
-            Some((id, frame)) = requests.recv() => {
-                let mut state = shared.state.lock().unwrap();
-                let Some(entry) = state.pending.get_mut(&id) else { continue; };
-                entry.started = true;
-                frame
+                None
             }
         };
-        stdin.write_all(&bytes).await.map_err(|_| Failure::Io)?;
-    }
-    let bytes = encode(&Notification {
-        jsonrpc: "2.0",
-        method: "ext.shutdown",
-        params: json!({}),
-    })?;
-    stdin.write_all(&bytes).await.map_err(|_| Failure::Io)
-}
-
-async fn reader(shared: &Shared, stdout: ChildStdout) -> Result<(), Failure> {
-    let mut input = BufReader::new(stdout);
-    let mut bytes = Vec::new();
-    loop {
-        bytes.clear();
-        match read_bounded_line(&mut input, &mut bytes, MAX_FRAME_BYTES)
-            .await
-            .map_err(|_| Failure::Io)?
-        {
-            LineRead::Eof => return Err(Failure::Stopped),
-            LineRead::Oversized => return Err(Failure::Oversized),
-            LineRead::Line => {}
-        }
-        if bytes.pop() != Some(b'\n') {
-            return Err(Failure::Protocol);
-        }
-        shared.dispatch(decode(&bytes).ok_or(Failure::Protocol)?)?;
-    }
-}
-
-async fn supervise(
-    shared: &Shared,
-    mut child: Child,
-    stdout: ChildStdout,
-    write: impl Future<Output = Result<(), Failure>>,
-    grace: Duration,
-) -> Result<(), Fault> {
-    tokio::pin!(write);
-    let mut write_finished = false;
-    tokio::select! {
-        biased;
-        _ = shared.failed.cancelled() => (),
-        _ = shared.cancellation_expired() => shared.fail(Failure::CancelTimeout),
-        _ = shared.shutdown.cancelled() => (),
-        result = reader(shared, stdout) => shared.fail(result.err().unwrap_or(Failure::Stopped)),
-        result = &mut write => {
-            write_finished = true;
-            if !shared.shutdown.is_cancelled() {
-                shared.fail(result.err().unwrap_or(Failure::Io));
+        if let Some(reason) = failed {
+            if reap_on_failure && self.wait_reaped().await.is_err() {
+                return Err(Failure::ReapFailed);
             }
+            return Err(reason);
         }
-        result = child.wait() => {
-            shared.fail(Failure::Stopped);
-            if result.is_ok() { return Ok(()); }
-        }
-    }
-    if !shared.failed.is_cancelled() {
-        let grace = shared.stop(Failure::Stopped).map_or(grace, |cancel| {
-            grace.min(cancel.saturating_duration_since(Instant::now()))
-        });
-        let graceful = async {
-            if !write_finished {
-                let _ = write.await;
-            }
-            child.wait().await
+        let _cancel = CancelOnDrop {
+            transport: self,
+            grace: cancel_grace,
+            id,
         };
-        tokio::select! {
-            _ = shared.failed.cancelled() => (),
-            result = timeout(grace, graceful) => {
-                if let Ok(Ok(_)) = result { return Ok(()); }
+        let sent = match cancel {
+            Some(token) => tokio::select! {
+                biased;
+                _ = token.cancelled() => return Err(Failure::CancelledBeforeSend),
+                sent = self.requests.send((id, frame)) => sent,
+            },
+            None => self.requests.send((id, frame)).await,
+        };
+        if sent.is_err() {
+            if reap_on_failure && self.wait_reaped().await.is_err() {
+                return Err(Failure::ReapFailed);
             }
+            return Err(Failure::Stopped);
         }
+        let raw = match cancel {
+            Some(token) => tokio::select! {
+                biased;
+                res = &mut rx => res,
+                _ = token.cancelled() => {
+                    if self.begin_cancel(id, cancel_grace) {
+                        rx.await
+                    } else {
+                        return Err(Failure::CancelledBeforeSend);
+                    }
+                }
+            },
+            None => rx.await,
+        };
+        let reason = match raw {
+            Ok(Ok(raw)) => match serde_json::from_str(raw.get()) {
+                Ok(value) => return Ok(value),
+                Err(_) => self.invalid_response(),
+            },
+            Ok(Err(Failure::Remote(err))) => return Err(Failure::Remote(err)),
+            Ok(Err(reason)) => reason,
+            Err(_) => Failure::Stopped,
+        };
+        if reap_on_failure && self.wait_reaped().await.is_err() {
+            return Err(Failure::ReapFailed);
+        }
+        Err(reason)
     }
-    child
-        .kill()
-        .await
-        .map_err(|_| fault("extension process kill or reap failed"))
 }
