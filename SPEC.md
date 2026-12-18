@@ -1,5 +1,5 @@
 > - **Purpose**: Normative backend, object-ownership, execution, and protocol specification (single source of truth for Host semantics).
-> - **Baseline**: `0.23.0` (design `v4.11.22`) · **Updated**: `2026-12-17`
+> - **Baseline**: `0.24.0` (design `v4.11.22`) · **Updated**: `2026-12-18`
 > - **Update when**: Changing any protocol schema, ownership boundary, Turn/delegation/tree rule, persistence semantics, or acceptance invariant. Keep operational config details in `docs/guide.md`.
 
 **设计基线：v4.11.22｜2026-12-03。** Host 管理自身与直属对象，其他 Host 的连接与调用归工具。对象按直接归属标识，会话内操作复用已有 Session 调用上下文；普通消息正文仅为 text。异步委派采用 DSH 模式：启动工具返回受理事实后结束，子 Session 独立执行，最终结果作为新消息通知原直接父方。主会话与委派子会话遵循统一的权威运行生命周期状态 `SessionStatus`（`idle`／`running`／`waiting_input`／`paused`／`compacting`／`blocked`／`closing`／`closed`）与正交的 `last_outcome`（`completed`／`failed`／`cancelled`）：每轮 Turn 结束后会话回到 `idle` 并保留完整上下文，随时可接受后续消息；仅显式关闭（`closed`）或内存 LRU 回收（`released`）后不可再投递。SessionController 通过可复用的 `InputLanes` 抽象分别持有独立的 User 队列（`next_step` / `next_turn`）与 Agent 队列（`agent_next_step` / `agent_next_turn`），由既有任务唯一驱动完整 Turn，并保持人工优先消费顺序；同 workspace 的内部 Runtime 提供模型调用和工具执行原语。`MessageSource::Agent` 由 Host 权威补齐 `member`、`agent_name`、`role`、`relation` 与 `message_kind`，Agent 来源的 `Input context` 额外附带 `mode` 与 `received_at`。`AgentSummary` 与 `SessionSummary` 暴露 `role`、`status`、`last_outcome` 与双通道排队计数。模型响应结束、Turn 结束和子执行结束分别表达。核心流程保留明确的状态、交接与竞争边界；辅助接口首版提供实际对接所需的基本功能。回执、事件、状态、读取、持久记录、执行交接、配置、错误与交互共用已有身份和类型定义，各自表达对应事实。
@@ -598,7 +598,7 @@ Provider 在协议结束条件成立后，先交出实际结束原因和用量�
 
 ### Responses 提供方
 
-Responses 适配使用显式完整输入、`store=false` 与必要的原生推理重放数据，不依赖 `previous_response_id` 或提供方持有的隐式会话。普通 Turn 通过 `ModelCallContext.session_id` 传递所属 Session ID（截断至 64 字符，一次性摘要压缩省略），在 Responses（SSE 与 WSS）请求体发送 `prompt_cache_key`，并在 SSE 请求与 WSS 握手附带 `session-id` 和 `x-client-request-id` 请求头（`openrouter.ai` 使用 `x-session-id`；用户自定义请求头优先级更高；Chat Completions SSE 同步附带会话亲和请求头，且仅在 `api.openai.com` 发送 `prompt_cache_key`）。Responses 的传输选择依次取 `models[].stream`、`providers.<key>.stream`、默认 `sse`。模型省略该字段或设为 `null` 时继承渠道配置；显式指定 `sse` 或 `wss` 时覆盖渠道配置。Chat Completions 和外部驱动拒绝显式的模型传输配置。生效值为 `sse` 时直接使用 HTTP/SSE（`stream=true`）；`"stream":"wss"` 在同 Session 内复用长连接 WebSocket 池（5 分钟空闲过期、45 分钟最大连接寿命、并发占用时退化为临时连接、发送前非阻塞探活、出错/取消/中断即驱逐关闭，无 `session_id` 时使用临时连接）并发送 `response.create`。失败不切换传输；如果普通模型请求符合重试条件，在同一配置的传输上重试。明文只允许字面回环地址。两种传输共享 Responses 解码、终态和错误规则，不影响 Host 接入层的 JSON-RPC WSS。
+Responses 适配使用显式完整输入、`store=false` 与必要的原生推理重放数据，不依赖 `previous_response_id` 或提供方持有的隐式会话。普通 Turn 通过 `ModelCallContext.session_id` 传递所属 Session ID（截断至 64 字符，一次性摘要压缩省略），在 Responses（SSE 与 WSS）请求体发送 `prompt_cache_key`，并在 SSE 请求与 WSS 握手附带 `session-id` 和 `x-client-request-id` 请求头（`openrouter.ai` 使用 `x-session-id`；用户自定义请求头优先级更高；Chat Completions SSE 同步附带会话亲和请求头，且仅在 `api.openai.com` 发送 `prompt_cache_key`）。Responses 的传输选择依次取 `models[].stream`、`providers.<key>.stream`、默认 `sse`。模型省略该字段或设为 `null` 时继承渠道配置；显式指定 `sse` 或 `wss` 时覆盖渠道配置。Chat Completions、扩展模型提供商和外部驱动拒绝显式的模型传输配置。生效值为 `sse` 时直接使用 HTTP/SSE（`stream=true`）；`"stream":"wss"` 在同 Session 内复用长连接 WebSocket 池（5 分钟空闲过期、45 分钟最大连接寿命、并发占用时退化为临时连接、发送前非阻塞探活、出错/取消/中断即驱逐关闭，无 `session_id` 时使用临时连接）并发送 `response.create`。失败不切换传输；如果普通模型请求符合重试条件，在同一配置的传输上重试。明文只允许字面回环地址。两种传输共享 Responses 解码、终态和错误规则，不影响 Host 接入层的 JSON-RPC WSS。
 
 `web_search` 是 Responses 模型的可选设置：省略关闭，`live` 允许上游实时联网，`cached` 禁止上游外部访问。Session 配置可以用 `off`、`live` 或 `cached` 覆盖选定模型的默认值；省略时继承模型默认值，已绑定的 Turn 不受后续配置变更影响。内部摘要压缩不启用搜索。上游在原模型请求内执行搜索，Provider 保留其返回的搜索项、来源及 URL 引用，并通过 `model.web_search` 活动事件实时上报搜索阶段与动作变化、在 `AssistantPart::WebSearch` 中持久留存最终记录，不生成本地 ToolCall 或增加 `tool_rounds`。
 
@@ -1135,7 +1135,7 @@ Host 运行环境的装配代码登记可用工具模块，复用同一声明供
 
 ## 工具包与加载范围
 
-扩展包以 `ExtensionId` 唯一标识。内置包随 Host 构建，修改其代码须重新构建并重启；外置包由 Host 启动本机进程，无需重编译 Host。两者复用同一登记、声明、执行及观察契约。每包独立收集工具、Hook、命令、外部 Agent 驱动，校验后整体登记。驱动 ID 与包 ID 一致；包 ID 或全局工具名冲突、占用保留工具名均拒绝登记。命令按包寻址。
+扩展包以 `ExtensionId` 唯一标识。内置包随 Host 构建，修改其代码须重新构建并重启；外置包由 Host 启动本机进程，无需重编译 Host。两者复用同一登记、声明、执行及观察契约。每包独立收集工具、Hook、命令、外部 Agent 驱动和模型提供商，校验后整体登记。驱动 ID 与包 ID 一致；包 ID 或全局工具名冲突、占用保留工具名均拒绝登记。命令按包寻址。
 
 | 包信息 | 职责 |
 | --- | --- |
@@ -1152,19 +1152,37 @@ Host 运行环境的装配代码登记可用工具模块，复用同一声明供
 
 `depends_on` 为依赖包 ID 数组，可引用已声明项或未列出的已登记内置包。拒绝重复依赖、自依赖、缺失依赖和环；启用项不得依赖禁用项。进程按拓扑层级启动，同层按 ID 排序。
 
-`enabled` 默认 true，未列出的已登记内置包仍启用。`backend` 下的 `kind` 默认 `builtin`，只能引用已登记包；`process` 不得与内置包同名。启用进程包必须配置 `backend.process.command`，可指定 `args`、`cwd`、`env`、启动／调用／退出超时和并发上限；`backend.settings` 为交给插件的对象。内置包不接受 `process`。配置示例见[接入指南](docs/guide.md#configure-packages)。
+`enabled` 默认 true，未列出的已登记内置包默认启用；贡献模型提供商的内置包必须显式列出，启用时须授予 `model_provider`。`backend` 下的 `kind` 默认 `builtin`，只能引用已登记包；`process` 不得与内置包同名。启用进程包必须配置 `backend.process.command`，可指定 `args`、`cwd`、`env`、启动／调用／退出超时和并发上限；`backend.settings` 为交给插件的对象。内置包不接受 `process`。配置示例见[接入指南](docs/guide.md#configure-packages)。
 
-`backend.grants` 指定能力上限：`tools`、`commands`、`hooks_before_prompt`、`hooks_before_toolcall`、`hooks_observe`、`hooks_observe_payload`、`driver`。省略整个对象时内置包默认允许除观察负载外的各项，进程包默认全拒绝；显式对象只允许值为 true 的项。`backend.required` 指定必须实际登记的工具名、命令名、各类 Hook ID 数组及驱动布尔要求，观察负载仅作授权。禁用包不得保留非空要求。超权、缺项、握手失败均使候选配置整体失败，保留原发布结果。
+`backend.grants` 指定能力上限。省略整个对象时内置包默认允许 `tools`、`commands`、`hooks_before_prompt`、`hooks_before_toolcall`、`hooks_observe`、`driver`，进程包默认全拒绝。`hooks_observe_payload`、`driver_approval`、`model_provider` 均须独立显式授权；显式对象只允许值为 true 的项。`backend.required` 指定必须实际登记的工具名、命令名、各类 Hook ID 数组及驱动布尔要求，观察负载仅作授权。禁用包不得保留非空要求。超权、缺项、握手失败均使候选配置整体失败，保留原发布结果。
 
 `host.reload` 可切换已静态登记包的启用状态、装配进程包，并将资源和 Hook 一起发布。Turn 固定使用接纳时取得的一代资源，命令与外部压缩也持有代际租约。旧代停止接纳后等待在途工作结束，共用实例在最后一代释放后退出；强制关闭先发取消再等待回收。禁用包仍可发现，贡献不再供新工作使用。目录中禁用来源的 Agent 可保留，不能启动该驱动执行。已知的停用工具可保留选择但不参与执行；进程工具名称只在本次 Host 运行中记忆，禁用后冷启动须同步清理 `tools` 引用。未知工具仍报错。包市场、安装更新与客户端代码分发不属于 Host 职责。
 
 ### 本机进程协议与权限
 
-进程用 stdin/stdout 交换逐行 JSON-RPC 2.0，单帧上限 4 MiB。Host 发送 `ext.initialize`（`ext_protocol_version: 2`、`extension_id`、`settings`、授权名称数组 `grants`，Hook 名用点分形式），Host 先解码并核对响应的 `ext_protocol_version`，版本一致后再解码完整声明，实际贡献包括 `tools`、`hooks`、`commands`、`supports_driver`；`system_prompt_append` 和 `compaction` 仅适用于驱动。请求按数字 ID 对应唯一 `result` 或 `error`。取消发 `$/cancelRequest`，正常退出通知为 `ext.shutdown`；超时、异常退出或非法帧不得伪造成功。只运行可信程序，进程继承宿主账号权限；Host 从首次启动起排除已知凭据环境变量并禁止经 `env` 重注入，不提供 OS 沙箱。子进程 stderr 不转发，对端 RPC 错误正文不进入诊断。
+进程通过 stdin/stdout 交换逐行 JSON-RPC 2.0，单帧上限 4 MiB。协议 v3（`EXT_PROTOCOL_VERSION = 3`）的 `ext.initialize` 请求包含 `ext_protocol_version`、`extension_id`、进程实例 `instance_id`、`logging` 模式、`host_capabilities`、`settings` 和授权名称数组 `grants`。Host 能力声明不授予权限；Hook 授权使用点分名称，`driver_approval` 和 `model_provider` 分别映射为 `driver.approval` 和 `model.provider`。Host 先核对回复版本，再解码 `tools`、`hooks`、`commands` 和两个独立可选对象 `driver?: DriverCaps`、`model_provider?: ModelProviderCaps`。后两者可同时声明。`driver` 下声明 `system_prompt_append`、`dynamic_prompt_fragments`、`compaction`、`approval` 和可选 `resume_domain`；`model_provider` 当前使用 `{}`。Host 发出的请求按数字 ID 对应唯一 `result` 或 `error`。取消发 `$/cancelRequest`，正常退出通知为 `ext.shutdown`。
 
-- `tools.call` 接收 `call_id`、`name`、`arguments`、`workspace`，返回 `status`（`completed` 或 `failed`）与 `output`。`tool.output` 通知以本次 RPC 请求 ID 作为 `invocation_id`，附 `stream` 和 `chunk`；跨 Turn 可重复的模型 `call_id` 不能用于路由。门控与观察分别使用 `hook.before_prompt`、`hook.before_toolcall`、`hook.observe`。观察负载须单独授权。
+仅运行可信程序：进程继承宿主账号权限，Host 排除已知凭据环境变量并禁止经 `env` 重注入，不提供 OS 沙箱。`backend.process.logging` 为对象，`kind` 取 `none`（默认关闭）、`own`（插件自管）或 `host`；三者的子进程 stderr 均接 null。仅 `host` 模式接受限速的 `ext.log` 通知，参数限标准 `level`、有符号 64 位整数 `event_code` 与可选同类型 `detail_code`。Host 补齐包和实例身份后复用标准诊断管线，非法或超额日志丢弃。
+
+扩展返回规范 JSON-RPC `error` 时，Host 直接透传业务错误 `message`，前置 `[ext:<extension_id>] ` 来源标记；插件须自行避免在正文中写入敏感信息。Host 复用标准 `FaultKind`，按调用场景正向校验类别，不允许对端任意指定 Host 错误。Driver Turn 的 `data.fault_kind` 仅允许 `FaultClass::TurnModel`，缺失或越界回落到 `TurnModelRequestFailed`；压缩固定 `SessionCompactionFailed`（`3702`）。上游详情和重试提示按叶子定义接纳。畸形结果、非法协议帧、超时或异常退出等非业务错误只使用安全静态摘要，不回显原始帧。
+
+- `tools.call` 接收 `call_id`、`name`、`arguments`、`workspace` 和只读 `context`（`host_id`、`agent_id`、`session_id`、`turn_id`），返回 `status`（`completed` 或 `failed`）与 `output`。身份投影不授予调用权。`tool.output` 通知以本次 RPC 请求 ID 作为 `invocation_id`，附 `stream` 和 `chunk`；跨 Turn 可重复的模型 `call_id` 不能用于路由。
+- `hook.before_prompt`、`hook.before_toolcall` 和 `hook.observe` 按声明的 `scope` 匹配：`"all"`（默认）、`{"agent":"..."}` 或 `{"session":"..."}`。不得以局部作用域满足 `backend.required` 中全局要求的 Hook ID。`turn.finished` 观察包含 `outcome`；观察负载另行授权。
 - `command.call` 只接收获准命令的上下文，无通用 Host 调用权限。`scope` 为 `host` 时省略 `session` 键；为 `session` 时提供会话引用、Agent ID、会话配置版本与可选工作区根目录。业务结果见第 8 章。
-- `driver.turn.start` 使用当前 Turn 专属 `callback_token`，并发额度与工具及 Hook 分开。仅接受绑定该 Turn 的 `turn.delta`、`turn.remote_session`、`turn.observed_tool`、`turn.execute_host_tool`、`turn.wave_finish`、`turn.try_complete`；伪造或过期令牌无效。观察工具不授权执行；实际 Host 工具由 Host 绑定身份并执行门控与审批。Host 负责远端 Session 绑定的持久化与恢复，`turn.try_complete` 检查待处理引导并由 Host 裁定完成。压缩与关闭分别使用 `driver.session.compact`、`driver.session.close`。
+
+#### 扩展模型提供商
+
+原生 Agent 可通过 `ProviderApi::Extension(ExtensionId)` 选择扩展模型，`providers.<key>.api` 必须使用 `{"kind":"extension","extension_id":"..."}`。除内置 HTTP API 名外，裸字符串仍仅表示 `External` 驱动 ID，两种语法互斥。`ProviderDescription` 保持不变。扩展模型不使用 Host HTTP 端点、密钥、请求头或传输选择。`ModelProvider` SPI 为候选资源中的每个配置模型绑定 Runtime `Model`，工具执行、重试与用量归属沿用原生 Turn 路径。
+
+进程 `model.request.start` 传递 `provider`、`model`、`request` 和 `stream_token`（当前连接内请求 ID 的规范十进制字符串）。按接收顺序处理 `model.event` 通知中的同令牌 `event`，支持文本、推理、工具开始／参数片段／结束及至多一次用量。终态回复封闭队列，已接纳事件先交付；成功结果严格为 `{"finish_reason":...}`。首个接纳事件即确定交付已开始，后续错误不得降级为未开始。仅首事件前明确 `delivery_state: "not_started"` 的可重试瞬时错误可进入 Runtime 重试策略；等待提示超过 30 秒则停止重试。超过 4 MiB 的请求本地拒绝，不发送；P1 进程模型不支持 opaque replay 或托管 `web_search`。
+
+#### 外部 Agent 进程驱动
+
+- `driver.turn.start` 使用当前 Turn 专属 `callback_token`，并发额度与工具及 Hook 分开；伪造或过期令牌无效。驱动声明动态片段能力后可接收 `prompt_fragments`。整个 Turn 共用一份模型超时预算，等待审批期间暂停，回调不重置预算。取消后须等终态回复或进程回收才可跨代复用该会话。
+- `turn.remote_session` 绑定由 Host 持久化。进程驱动声明的 `resume_domain` 不得为空白、含控制字符或超过 128 字节；绑定须有域，恢复和压缩须与有效来源及域匹配。关闭使用 `driver.session.close`。
+- `turn.delta` 投递增量，`turn.wave_finish` 结清本波；`turn.context_usage`、`turn.title`、`turn.external_compaction` 分别报告上下文用量、标题和外部压缩。Producer 侧单槽合并 steering 唤醒，`driver.turn.steer_available` 只提示有引导，正文由 `turn.claim_steering` 领取。`turn.try_complete` 由 Host 检查待处理引导并裁定完成；尚有活动观察工具时不得领取或完成。
+- 三段式观察取代旧一步式 `turn.observed_tool`：`turn.observed_tool_start` 登记 Turn 内唯一 `call_id`，仅活动调用可发送零到多次 `turn.observed_tool_output` 和一次 `turn.observed_tool_finish`。观察不授权执行。独立 `turn.request_approval` 要求 `driver`、`driver_approval` 授权及 `driver.approval` 声明，返回 `approved`；`turn.execute_host_tool` 仍由 Host 绑定身份并执行门控与审批。
+- `driver.session.compact` 回复的 `outcome` 四态互斥：`compacted` 必须携带有效 `compaction`，`unchanged`、`cancelled`、`failed` 不得携带压缩结果。`context` 与 `usage` 独立报告；取消期间仍保留已确认的检查点和实际用量。
 
 ### 内置本地工具边界（`read`、`write`、`edit`、`apply_patch`、`bash`）
 
@@ -1334,7 +1352,7 @@ agent({ action: "wait", members: ["review"], timeout_ms: 120000 })
 | --- | --- | --- |
 | host.info | Q | Host 身份、当前运行、服务状态、能力与资源、control 字段复用客户端操作权状态，以及轻量日志健康信息 |
 | host.config.get | Q | 返回脱敏、不含凭证明文的 `HostConfigDescription` 只读配置与资源视图 |
-| host.extensions | Q | 参数 `{}`；`HostExtensionsSnapshot` 返回 `host_incarnation`、`config_revision` 和 `packages`。包描述含 `id`、`kind`、`enabled`、`health`、`tools`、`hook_points`、`commands` 和可选 `external_agent`。命令描述含 `name`、`description` 与 `scope`；`external_agent` 含 `id` 和 `supports_compaction`。不探测实时对端，不返回启动配置或私有设置。 |
+| host.extensions | Q | 参数 `{}`；`HostExtensionsSnapshot` 返回 `host_incarnation`、`config_revision` 和 `packages`。包描述含 `id`、`kind`、`enabled`、`health`、`tools`、`hook_points`、`commands`、布尔值 `model_provider` 和可选 `external_agent`。命令描述含 `name`、`description` 与 `scope`；`external_agent` 含 `id` 和 `supports_compaction`。不探测实时对端，不返回启动配置或私有设置。 |
 | extension.call | C | 需操作权，以 `operation_id`、`extension_id`、`command` 调用已启用命令。可提供 `args`、`revision_token`、`cursor`、`expected_revision`。`scope` 为 `host` 时拒绝 `session` 和 `expected_session_revision`；为 `session` 时必须提供 `session`，可指定 `expected_session_revision`。校验指定的 Host 和 Session 配置版本；会话上下文不扩大权限。 |
 | host.reload | C | 重读启动时绑定的配置目录，等待全部应用完成并直接返回终态 `HostReloadResult`；需重启或准备失败时整次不应用；请求只含 `operation_id` 与 `expected_revision` |
 | host.shutdown | C | graceful 完成剩余工作，force 立即停止业务并完成必要保存与清理；接手后返回实际策略与退出状态，后续由 Host 持有；允许升级 force，不降级 |

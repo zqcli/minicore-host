@@ -1,7 +1,7 @@
 # AGENTS.md
 
 > - **Purpose**: AI agent entry point and progressive-disclosure navigation map for `minicore-host`.
-> - **Baseline**: `0.23.0` · **Updated**: `2026-12-17`
+> - **Baseline**: `0.24.0` · **Updated**: `2026-12-18`
 > - **Update when**: Workspace crate layout, quality-gate commands, doc routes, or non-negotiable rules change. Current package version lives in `Cargo.toml`.
 
 `minicore-host` is the Rust 2024 multi-agent, multi-session backend workspace
@@ -41,7 +41,7 @@ WSS/stdio transports. Current package version and Rust toolchain live in
 | Error codes (`1xxx–4xxx`), `FaultDetails`, `CallError` & `diagnostic_id` | [docs/error-codes.md](docs/error-codes.md) |
 | Project module overview, ownership tree, lock boundaries & invariants | [docs/architecture.md](docs/architecture.md) ([Module overview](docs/architecture.md#module-overview)) |
 | JSON config directory, `default_model` fallback, tool approval | [docs/guide.md](docs/guide.md) |
-| `extensions.json`, dependency ordering, generation leases, `extension.call` and stdio plugins | [Extension features](docs/guide.md#extension-features), [architecture](docs/architecture.md#extension-lifecycle), [SPEC.md](SPEC.md#工具包与加载范围) |
+| `extensions.json`, generation leases, `extension.call`, process protocol v3, drivers and model providers | [Extension features](docs/guide.md#extension-features), [architecture](docs/architecture.md#extension-lifecycle), [wire contract](SPEC.md#本机进程协议与权限) |
 | Quality-gate commands, CI setup, platform prerequisites & release packaging | [docs/development.md](docs/development.md) |
 | Planned features, roadmap and verified backend bugs | [docs/requirements.md](docs/requirements.md) |
 | Release history | [CHANGELOG.md](CHANGELOG.md) |

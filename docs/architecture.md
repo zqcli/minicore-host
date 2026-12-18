@@ -1,7 +1,7 @@
 # Architecture
 
 > - **Purpose**: Workspace module overview, direct ownership hierarchy, crate layering, concurrency boundaries, and core execution invariants.
-> - **Baseline**: `0.23.0` · **Updated**: `2026-12-17`
+> - **Baseline**: `0.24.0` · **Updated**: `2026-12-18`
 > - **Update when**: Adding/splitting crates or major modules, changing lock/ownership boundaries, storage schema, or execution/compaction/usage architecture.
 
 ## Table of Contents
@@ -89,6 +89,8 @@ host → ext-agy → ext-acp
    compaction and cleanup. `ToolProvider` declares tools and binds executors
    without team authority.
    `CommandProvider` receives scoped command context through `extension.call`.
+   `ModelProvider` binds one Runtime `Model` per configured model in the
+   candidate. Native Turns retain Host tool execution, retries and usage tracking.
 4. **Packages and assembly**: `ext-acp` implements the driver for an `AcpAdapter`.
    `ext-agy` supplies that adapter. The production assembly
    root is `host`: the CLI and embedders share `default_host_builder()`, which
@@ -99,7 +101,7 @@ host → ext-agy → ext-acp
 `PackageRegistrar` collects each package in isolation. The builder derives a
 candidate from the static registry and `extensions.json`. Host excludes `ui`
 from its configuration fingerprint. It validates `depends_on`, starts enabled
-processes by dependency level and ID, checks protocol v2 before decoding declarations,
+processes by dependency level and ID, checks protocol v3 before decoding declarations,
 and checks grants, required contributions and name conflicts before publication.
 Discovery reads one configuration snapshot. Disabled packages retain an entry
 but expose no active contributions. A rejected candidate cannot replace the
@@ -113,6 +115,12 @@ waiting on leases. Driver Turns have a separate concurrency pool so a callback
 can invoke a tool or gate on the same process. Host owns callback routing,
 remote Session persistence and completion. Commands carry business data and optional
 revision and pagination tokens. Only `session` scope passes Session context.
+
+The [v3 protocol](../SPEC.md#本机进程协议与权限) negotiates drivers and model
+providers independently. The single stdout reader routes callbacks by Turn
+token and model events by stream token. A terminal reply seals its model queue;
+Runtime drains admitted events before consuming the terminal result. Driver
+cancellation waits for a reply or process reaping before Session reuse.
 
 Consult each crate's `crates/<crate>/README.md` for module-level contracts and
 [SPEC.md](../SPEC.md) for the complete normative baseline.

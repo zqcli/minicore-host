@@ -1,7 +1,7 @@
 # Host Configuration & Tool Approval Guide
 
 > - **Purpose**: Operator and user reference for the Host JSON configuration directory, `default_model` fallback, instruction layers, explicit reload, and built-in tool approval.
-> - **Baseline**: `0.23.0` · **Updated**: `2026-12-17`
+> - **Baseline**: `0.24.0` · **Updated**: `2026-12-18`
 > - **Update when**: Changing `host.json`/`extensions.json`/`agents/*.json`/`roles/*.json` schemas, CLI startup flags, fallback rules, or tool approval policies. Keep protocol semantics in `SPEC.md`.
 
 ## Table of Contents
@@ -92,7 +92,7 @@ Append these Cargo options to `cargo build --locked -p minicore-host`:
 | `--no-default-features --features ext-agy` or no options | Enables `ext-acp` and registers the AGY driver |
 
 Call `host.extensions` with `{}` (Rust: `HostClient::host_extensions()`). Inspect
-`packages` for kind, enabled state, health, tools, hook points, commands and
+`packages` for kind, enabled state, health, tools, hook points, commands, `model_provider` and
 optional driver capabilities. Match `packages[].external_agent.id` to the desired
 source and check the driver's `supports_compaction`. The snapshot identifies
 the Host incarnation and config revision; it does not probe live peers.
@@ -134,7 +134,8 @@ launches it or probes the account. Host ignores `ui` in its configuration
 fingerprint; `usage.query` reports only local usage.
 
 A missing file is equivalent to `{"extensions":{}}`. Registered built-ins
-default to enabled. An entry matching a built-in must specify `backend: {}`
+default to enabled. Built-ins contributing models require an explicit entry
+and, when enabled, the `model_provider` grant. An entry matching a built-in must specify `backend: {}`
 or another explicit built-in configuration. Other entries without `backend`
 register no Host capabilities. Use unique IDs and named objects, never positional
 arrays. `enabled` defaults to `true`; `backend.kind` defaults to `builtin`.
@@ -144,10 +145,12 @@ Missing dependencies, self-references and cycles are invalid. An enabled entry
 cannot depend on a disabled one. Host starts enabled processes in dependency
 order, sorting each level by ID. Dependencies grant no capabilities.
 
-Under `backend`, omitted `grants` allows built-in contributions except
-observer payload access and grants nothing to processes. In an explicit object,
-only `true` grants access. Keys are `tools`, `commands`, `hooks_before_prompt`,
-`hooks_before_toolcall`, `hooks_observe`, `hooks_observe_payload` and `driver`.
+Under `backend`, omitted `grants` enables `tools`, `commands`, `hooks_before_prompt`,
+`hooks_before_toolcall`, `hooks_observe` and `driver` for built-ins and grants
+nothing to processes. `hooks_observe_payload`, `driver_approval` and `model_provider`
+always require explicit opt-in. In an explicit object only `true` grants access.
+To request independent approvals, a process driver needs both `driver` and
+`driver_approval` and must declare `driver.approval` in its handshake result.
 `required` takes arrays of tool names, command names or hook IDs under
 the corresponding keys and a boolean for `driver`. Payload access
 is a grant only. Missing requirements or excess declarations reject the entire
@@ -178,7 +181,7 @@ for line in sys.stdin:
         continue
     if method == "ext.initialize":
         title = req["params"]["settings"]["title"]
-        result = {"ext_protocol_version": 2, "commands": [
+        result = {"ext_protocol_version": 3, "commands": [
             {"name": "show", "description": "Show status", "scope": "host"}
         ]}
     elif method == "command.call" and req["params"]["command"] == "show":
@@ -196,7 +199,10 @@ Host omits the `session` key on the process call. A `session` command requires a
 `data`; pass back `revision_token` and `next_cursor` as `revision_token` and
 `cursor` when the command supports them. Host checks the handshake version
 before decoding the plugin's declarations.
-Any language can implement the [stdio protocol](../SPEC.md#工具包与加载范围).
+Any language can implement the [v3 stdio protocol](../SPEC.md#本机进程协议与权限).
+Set `backend.process.logging` to `{"kind":"none"}` (default), `{"kind":"own"}`
+for plugin-managed logging or `{"kind":"host"}` to send rate-limited `ext.log`
+notifications with `level`, integer `event_code` and optional integer `detail_code`.
 Keep stdout exclusively for JSON-RPC. Host discards child stderr. Process
 options include `cwd`, `env`, `startup_timeout_ms` (10000), `call_timeout_ms`
 (30000), `shutdown_timeout_ms` (5000) and `max_concurrency` (4). Host removes
@@ -205,6 +211,14 @@ known credential environment variables and blocks their reintroduction via
 launching account's OS permissions; grants do not sandbox them.
 
 ## Providers & models
+
+For a native Agent using an extension model, enable `backend.grants.model_provider`
+on the package (a process replies with `"model_provider": {}`), then set
+`providers.<key>.api` to `{"kind":"extension","extension_id":"local-models"}`
+using the actual package ID. Reference the provider key in `models[].provider`.
+Omit HTTP credentials, base URL, headers and stream overrides. Process models
+do not support hosted search or opaque provider replay. A bare driver ID
+selects an external Agent even if that package also provides models.
 
 **Retry configuration:** Remove `model_retry_attempts` from the execution settings
 in Agent files or API requests. To preserve an old limit, set top-level
@@ -261,7 +275,7 @@ one provider while keeping unique MiniCore selection `name` aliases:
 | `max_active_team_members` | Positive cap per root delegation scope (default `12`), shared by the root and authorized Leads. Pending admissions and active members count, excluding the root; ordinary messages and settled retained Sessions do not. New admissions use the currently published value, and lower limits do not evict members or invalidate existing reservations. |
 | `default_network` | Optional Host-wide default outbound network name (`"direct"` or a key in `network`); defaults to `"direct"`. |
 | `providers.<key>.baseurl` | Upstream API root including prefixes like `/v1` (no method suffix). HTTPS, or HTTP on numeric loopback only. |
-| `providers.<key>.api` | `chat_completions`, `responses`, or an external driver ID matching the Agent's `source` (e.g. `agy`). Host appends `/chat/completions` or `/responses` for HTTP LLM APIs. |
+| `providers.<key>.api` | `chat_completions`, `responses`, a tagged extension model object (above), or an external driver ID matching the Agent's `source` (e.g. `agy`). Host appends `/chat/completions` or `/responses` for HTTP LLM APIs. |
 | `providers.<key>.api_key` | Literal key or `$ENV_VAR` (preferred). `${VAR}` and shell interpolation are not supported. |
 | `providers.<key>.stream` | Default transport for Responses models on this provider: `sse` (default) or `wss`. |
 | `model_retries` | Host-wide ordinary model retry count after the initial attempt (0–3, defaults to 1). Compaction never retries. |

@@ -1,12 +1,21 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.23.2` · **Updated**: `2026-12-17`
+> - **Baseline**: `0.24.0` · **Updated**: `2026-12-18`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
 
 ## Unreleased
+
+## [0.24.0] - 2026-12-18
+
+- **Breaking: process extensions require protocol v3.** `ext.initialize` exchanges instance, logging and Host capabilities, with independent `driver` and `model_provider` declarations. Explicitly grant `driver_approval` and `model_provider` as needed. See the [migration example](docs/guide.md#connect-a-non-rust-plugin).
+- Native Agents can use the `ModelProvider` SPI or ordered process model streams through a tagged extension API. `host.extensions` reports model support separately from drivers. Runtime retains delivery-aware retries; oversized requests fail locally. Process models exclude hosted search and opaque replay.
+- Process drivers gain checked resume domains, a pausable Turn timeout, cancellation across reloads, coalesced steering, dynamic prompt fragments, independent approval and observed tool start/output/finish callbacks. Drivers can report context usage, titles and external compaction; manual compaction has four explicit outcomes.
+- `ExternalAgentCompactionRequest` now tracks cleanup internally. External Rust callers should use `ExternalAgentCompactionRequest::new` instead of struct literals.
+- Process tools receive read-only Turn identity. Hooks can target Agents or Sessions without narrowing globally required hooks; `turn.finished` includes the outcome.
+- Process logging supports `none`, `own` and rate-limited `host` diagnostics. Valid RPC business errors carry an extension source prefix and use Host fault classifications; malformed replies retain safe summaries.
 
 ## [0.23.2] - 2026-12-17
 

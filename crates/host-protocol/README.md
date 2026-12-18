@@ -1,7 +1,7 @@
 # MiniCore Host protocol foundation
 
 > - **Purpose**: Shared wire DTOs, IDs, Fault registry (`src/fault.rs`), and canonical 57-method RPC catalog (`src/catalog.rs`).
-> - **Baseline**: `0.23.0` · **Updated**: `2026-12-17`
+> - **Baseline**: `0.24.0` · **Updated**: `2026-12-18`
 > - **Update when**: Public wire DTOs, ID grammars, Fault kinds, or RPC catalog entries change.
 
 Shared value contracts for the design in [SPEC.md](../../SPEC.md).
@@ -31,6 +31,9 @@ keep their requests, facts, and receipts together:
   `NetworkDescription`, `LogDescription`, `RemoteDescription`, and package-level
   extension discovery DTOs (`HostExtensionsSnapshot`, `ExtensionPackageDescription`,
   `ExtensionCommandScope`, and `ExternalAgentCapabilityDescription`).
+  `ExtensionPackageDescription.model_provider` reports model support independently
+  of `external_agent`. `ProviderApi::Extension` uses a tagged object; a bare
+  driver ID still selects `ProviderApi::External`.
   `ModelDescription.stream` reports the explicit Responses model override
   (`sse` or `wss`). When omitted, the model inherits `ProviderDescription.stream`,
   with `sse` as the Responses default.

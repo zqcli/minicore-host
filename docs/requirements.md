@@ -1,7 +1,7 @@
 # Backend Requirements & Bug Tracker
 
 > - **Purpose**: Active feature roadmap and verified backend bugs owned by `minicore-host` (keep items version-free).
-> - **Baseline**: `0.23.0` · **Updated**: `2026-12-17`
+> - **Baseline**: `0.24.0` · **Updated**: `2026-12-18`
 > - **Update when**: Adding a new Host requirement or verified bug, moving status (`[ ]` / `[-]` / `[x]`), or closing completed work.
 > - **Cross-repo**: Terminal frontend → `../minicore-tui/docs/requirements.md` · Web frontend → `../minicore-web/AGENTS.md`
 > - **Status legend**: `[ ]` Planned · `[-]` In progress · `[x]` Completed
@@ -39,6 +39,8 @@
   - **Plan**: Normal retirement writes a frozen usage snapshot up to three times. A final failure logs the Host fault without blocking unrelated queries or claiming retained usage; ledger read faults still surface.
 
 ### Provider & Tool Observability
+
+- [ ] **`H23` TODO: Extension Model Provider Network Switching** — Deferred by decision. Keep `ProviderDescription` and the `/network` interaction unchanged. Revisit network selection for extension-backed models when a concrete provider requires it.
 
 - [-] **`H12` [P2] Hosted `web_search` execution & URL citation visibility (`ModelEvent` / `AssistantPart`)**
   - **Location**: `crates/host-runtime/src/model/`, `crates/host-provider/src/responses/`, `crates/host-core/src/session/{live_output,runner}/`, `crates/host-core/src/storage/`
@@ -83,6 +85,8 @@
 ---
 
 ## Completed Milestones
+
+- [x] **`H22` [P1] Extension capability parity (`0.24.0`)** — Delivered [process protocol v3](../SPEC.md#本机进程协议与权限), independent driver approval and model grants, native and process model providers, scoped hooks, tool identity, structured logging and source-marked faults. Drivers now support domain-checked resume, steering, observed tool lifecycles, approval, dynamic prompts, context and title updates, and explicit compaction outcomes.
 
 - [x] **`H20` [P1] Local usage ledger only (`0.23.0`)** — Removed `QuotaProvider`, `usage.quota`, quota DTOs, discovery, grants, requirements, process queries and AGY probes. Host retains `usage.query`; AGY account inspection belongs to a frontend plugin modal (TUI `T25`).
 - [x] **`H21` [P1] Separate extension backends and UI (`0.23.0`)** — Moved declarations to `extensions.json`; Host ignores `ui` and validates `depends_on` for duplicate, self, missing, disabled and cyclic dependencies before topologically ordered process startup. Replaced presentation DTOs with business-only `extension_call.rs`, `host`/`session` command scope and version-first `EXT_PROTOCOL_VERSION = 2` negotiation (TUI `T26`).
