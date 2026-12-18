@@ -383,7 +383,7 @@ impl SessionController {
                     None
                 }
                 Err(fault) => {
-                    state.lifecycle.block_reason = Some(fault.clone());
+                    state.lifecycle.set_block_reason(fault.clone());
                     self.publish(&mut state);
                     Some(
                         diagnostics::history_failed(

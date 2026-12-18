@@ -108,8 +108,10 @@ impl HookPoint {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum HookScope {
+    #[default]
     All,
     Agent(AgentId),
     Session(SessionId),
@@ -204,6 +206,23 @@ impl HookRegistry {
         *self = merged;
         Ok(())
     }
+    pub(crate) fn narrows_required(&self, r: &crate::config::ExtensionRequirements) -> bool {
+        let scoped = |ids: &[String], meta: HookMeta<'_>, scope: HookScope| {
+            scope != HookScope::All && ids.iter().any(|id| id == meta.hook_id)
+        };
+        self.prompts
+            .iter()
+            .any(|h| scoped(&r.hooks_before_prompt, h.meta(), h.scope()))
+            || self
+                .gates
+                .iter()
+                .any(|h| scoped(&r.hooks_before_toolcall, h.meta(), h.scope()))
+            || self
+                .observers
+                .iter()
+                .any(|h| scoped(&r.hooks_observe, h.meta(), h.scope()))
+    }
+
     pub(crate) fn hook_points(&self) -> Vec<String> {
         let mut points = std::collections::BTreeSet::new();
         if !self.prompts.is_empty() {

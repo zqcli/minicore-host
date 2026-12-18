@@ -48,6 +48,8 @@ pub(in crate::session) struct CompactionWork {
     pub(in crate::session) activity: CompactionActivity,
     pub(super) source: HistorySnapshot,
     pub(super) previous_coverage: u64,
+    external_dispatched: bool,
+    pub(super) unconfirmed_cleanup: Option<Arc<std::sync::Mutex<Option<Fault>>>>,
     pub(super) cancellation: CancellationToken,
     pub(super) completion: watch::Sender<Option<Result<(), Fault>>>,
     pub(super) started: Instant,
@@ -70,6 +72,8 @@ impl CompactionWork {
             binding,
             source,
             previous_coverage,
+            external_dispatched: false,
+            unconfirmed_cleanup: None,
             cancellation,
             completion: watch::channel(None).0,
             started: Instant::now(),
@@ -96,18 +100,17 @@ impl SessionController {
     ) -> Result<CompactReceipt, Fault> {
         self.ensure_executor()?;
         let info = self.info(caller)?;
-        let resolver = self.resources_owned()?;
+        let (resources, lease) = self.resources_owned()?.acquire_leased()?;
+        resources.ensure_driver(&info.config.source)?;
         let native = if info.config.source.is_native() {
-            let (resources, lease) = resolver.acquire_leased()?;
-            resources.ensure_driver(&info.config.source)?;
             Some((
                 resources.compaction_prompts(),
-                resources.resolve_for_compaction(info.config.clone()),
+                resources
+                    .clone()
+                    .resolve_for_compaction(info.config.clone()),
                 RequestHistory::new(&self.lock())?,
-                lease,
             ))
         } else {
-            resolver.current()?.ensure_driver(&info.config.source)?;
             None
         };
         let (receipt, record) = self.access.accept_business(caller, || {
@@ -128,7 +131,7 @@ impl SessionController {
             let idx = manual_compactions(&state, &op_id).count();
             if native
                 .as_ref()
-                .is_some_and(|(_, _, snapshot, _)| !snapshot.matches(&state))
+                .is_some_and(|(_, _, snapshot)| !snapshot.matches(&state))
             {
                 return Err(stale());
             }
@@ -147,7 +150,7 @@ impl SessionController {
                         0,
                     )
                 },
-                |(_, _, snapshot, _)| (snapshot.snapshot(), snapshot.previous_coverage),
+                |(_, _, snapshot)| (snapshot.snapshot(), snapshot.previous_coverage),
             );
             let rec = self.admit_compaction_locked(
                 &mut state,
@@ -157,31 +160,39 @@ impl SessionController {
                 },
                 source,
                 previous_coverage,
-                CancellationToken::new(),
+                lease
+                    .as_ref()
+                    .map(|lease| lease.cancellation())
+                    .unwrap_or_default(),
             );
             let work = state.compactor.active.as_ref().expect("accepted");
             let receipt = self.compact_receipt(&state, op_id, &work.activity);
             let external = state.external.session.clone().map(|external_session| {
-                crate::ExternalAgentCompactionRequest {
-                    host_incarnation: self.incarnation.clone(),
-                    session_id: self.id.clone(),
-                    config: info.config.clone(),
+                crate::ExternalAgentCompactionRequest::new(
+                    self.incarnation.clone(),
+                    self.id.clone(),
+                    info.config.clone(),
                     external_session,
-                    context: state.external.context.clone(),
-                    cancellation: work.cancellation.clone(),
-                }
+                    state.external.context.clone(),
+                    work.cancellation.clone(),
+                )
             });
+            if let Some(request) = &external {
+                let work = state.compactor.active.as_mut().expect("accepted");
+                work.unconfirmed_cleanup = Some(Arc::clone(&request.unconfirmed_cleanup));
+            }
             let epoch = state.binding_epoch;
             self.spawn_compaction_task(&mut state, binding.clone(), true, async move |owner| {
+                let _lease = lease;
                 match native {
-                    Some((prompts, preparation, snapshot, _lease)) => {
+                    Some((prompts, preparation, snapshot)) => {
                         owner
                             .run_manual(&binding, &info.config, snapshot, preparation, prompts)
                             .await
                     }
                     None => {
                         owner
-                            .run_external(&binding, external, epoch, resolver)
+                            .run_external(&binding, external, epoch, resources)
                             .await
                     }
                 }

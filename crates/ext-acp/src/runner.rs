@@ -89,6 +89,7 @@ impl AcpRunner {
         request
             .sink
             .record_external_session(ExternalSessionRef {
+                resume_domain: None,
                 external_agent: AgentSource::External(self.manager.adapter.id().clone()),
                 session_id: live.acp_session_id.clone(),
             })

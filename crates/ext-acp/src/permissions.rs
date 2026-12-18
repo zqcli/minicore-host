@@ -79,7 +79,13 @@ pub(super) fn build_permission_handler(
                 .unwrap_or(tool_name);
             let prompt = format!("Allow ACP action `{tool_name}`: {title}?");
             let approved = sink
-                .request_approval(&call_id, tool_name, prompt, ApprovalRisk::Medium)
+                .request_approval(
+                    &call_id,
+                    tool_name,
+                    prompt,
+                    ApprovalRisk::Medium,
+                    cancellation.clone(),
+                )
                 .await
                 .unwrap_or(false);
             if cancellation.is_cancelled() {

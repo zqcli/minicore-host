@@ -102,6 +102,7 @@ fn attach_active_turn(session: &Arc<SessionController>, turn_id: &TurnId) {
         partial_accepted: false,
         terminal_accepted: false,
         pending_interaction: None,
+        approval_active: None,
     });
 }
 

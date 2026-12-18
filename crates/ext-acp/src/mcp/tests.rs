@@ -37,6 +37,7 @@ impl ExternalAgentTurnSink for Echo {
         _: &'a str,
         _: String,
         _: minicore_host_core::ApprovalRisk,
+        _: tokio_util::sync::CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<bool, Fault>> + Send + 'a>> {
         unreachable!()
     }

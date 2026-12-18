@@ -6,6 +6,13 @@ pub trait TurnToolCleanup: Send + Sync + 'static {
     fn finish(&self) -> crate::OwnerFuture<'_, Vec<Fault>>;
 }
 
+struct UnconfirmedCleanup(Fault);
+impl TurnToolCleanup for UnconfirmedCleanup {
+    fn finish(&self) -> crate::OwnerFuture<'_, Vec<Fault>> {
+        Box::pin(async { Err(self.0.clone()) })
+    }
+}
+
 pub(in crate::session) struct ToolCleanupWork {
     handles: Vec<Arc<dyn TurnToolCleanup>>,
     output_leases: Vec<Arc<AtomicBool>>,
@@ -24,7 +31,16 @@ impl ToolCleanupWork {
         }
     }
     pub(in crate::session) fn pending(&self) -> bool {
-        !self.complete && !self.handles.is_empty()
+        !self.complete && (!self.handles.is_empty() || self.fault.is_some())
+    }
+    pub(in crate::session) fn record_unconfirmed(&mut self, fault: Fault) {
+        let fault = crate::resources::normalize_unconfirmed_cleanup_fault(fault);
+        if self.started {
+            self.complete = false;
+            self.fault.get_or_insert(fault);
+        } else {
+            self.handles.push(Arc::new(UnconfirmedCleanup(fault)));
+        }
     }
     pub(in crate::session) fn retain_output(&mut self, live: Arc<AtomicBool>) -> bool {
         if self.started || self.handles.is_empty() {
@@ -84,6 +100,10 @@ impl SessionController {
         else {
             return false;
         };
+        if let Some(fault) = active.tool_cleanup.fault.take() {
+            unconfirmed.get_or_insert_with(|| fault.clone());
+            issues.push(fault);
+        }
         let complete = unconfirmed.is_none();
         let source = self.turn_identity(&active.info);
         let records: Vec<_> = issues
@@ -101,21 +121,14 @@ impl SessionController {
         } else {
             Vec::new()
         };
+        if let Some(fault) = active.tool_cleanup.fault.clone() {
+            state.lifecycle.set_lifecycle_block(fault);
+        }
         let diags = if complete {
             self.publish_cleaned_tool_results(&mut state, turn_id)
         } else {
             Vec::new()
         };
-        if !complete && state.lifecycle.block_reason.is_none() {
-            state.lifecycle.block_reason = state
-                .runner
-                .active
-                .as_ref()
-                .unwrap()
-                .tool_cleanup
-                .fault
-                .clone();
-        }
         self.publish(&mut state);
         let records: Vec<_> = records
             .into_iter()

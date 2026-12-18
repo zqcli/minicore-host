@@ -94,6 +94,7 @@ impl ExternalAgentTurnSink for RecordingSink {
         _tool_name: &'a str,
         _prompt: String,
         _risk: minicore_host_core::ApprovalRisk,
+        _: tokio_util::sync::CancellationToken,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, Fault>> + Send + 'a>> {
         if let Some(cancellation) = &self.cancel_on_approval {
             cancellation.cancel();

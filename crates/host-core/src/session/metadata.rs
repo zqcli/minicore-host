@@ -1,5 +1,6 @@
 //! Direct atomic Session metadata saves and coalesced activity checkpoints.
 use super::*;
+use crate::configuration::ConfigurationOwner;
 use crate::persistence::disk;
 use crate::storage::{SessionClosure, SessionData};
 use tracing::instrument::WithSubscriber;
@@ -32,9 +33,24 @@ impl Drop for SessionUpdateGuard {
 }
 
 struct PreparedUpdate {
+    host: Option<(Arc<ConfigurationOwner>, ConfigRevision)>,
     config: SessionConfig,
     title: Option<String>,
     invalidate_remote: bool,
+}
+
+impl PreparedUpdate {
+    fn check_host(&self) -> Result<(), Fault> {
+        if let Some((owner, revision)) = &self.host
+            && owner.snapshot().revision != *revision
+        {
+            return Err(err(
+                FaultKind::SessionConfigConflict,
+                "Host configuration changed",
+            ));
+        }
+        Ok(())
+    }
 }
 
 enum SessionUpdatePlan {
@@ -328,12 +344,7 @@ impl SessionController {
             .validate()
             .map_err(|e| err(FaultKind::SessionConfigInvalid, e.to_string()))?;
         let orig = self.info(caller)?;
-        if orig.config_revision != request.expected_config_revision {
-            return Err(err(
-                FaultKind::SessionConfigConflict,
-                "Session configuration revision changed",
-            ));
-        }
+        check_revision(orig.config_revision, &request)?;
         let config = orig
             .config
             .apply_patch(&request.changes.config)
@@ -357,17 +368,26 @@ impl SessionController {
             .map_err(|e| err(FaultKind::SessionConfigInvalid, e.to_string()))?;
         self.ensure_executor()?;
         let resources = self.resources_owned()?;
-        let resolver = resources.clone();
+        let (resolver, host) = match &resources {
+            OwnerResources::Direct(r) => (Arc::clone(r), None),
+            OwnerResources::Published(owner) => {
+                let snapshot = owner.snapshot();
+                (
+                    ConfigurationOwner::resources(&snapshot)?,
+                    Some((owner.clone(), snapshot.revision)),
+                )
+            }
+        };
         let update = self
             .executor()
             .expect("checked runtime")
             .spawn_blocking(move || {
-                let resolver = resolver.current()?;
                 let config = resolver.prepare_session_config(config)?;
                 let invalidate_remote = orig.config.source != config.source
                     || resolver.classify_config_change(&orig.config, &config)
                         == crate::extensions::ExternalConfigChangeEffect::InvalidateRemote;
                 Ok::<_, Fault>(PreparedUpdate {
+                    host,
                     config,
                     title,
                     invalidate_remote,
@@ -383,14 +403,10 @@ impl SessionController {
         let invalidate_remote = update.invalidate_remote;
         let operation_id = request.operation_id.clone();
         let plan = self.access.accept_execution(caller, || {
+            update.check_host()?;
             let mut s = self.lock();
             Self::open(&s)?;
-            if s.info.config_revision != request.expected_config_revision {
-                return Err(err(
-                    FaultKind::SessionConfigConflict,
-                    "Session configuration revision changed",
-                ));
-            }
+            check_revision(s.info.config_revision, &request)?;
             let rev = next_cfg_rev(s.info.config_revision)?;
             if s.info.mode == StorageMode::Memory {
                 let (labels, diag) = self.commit_update_locked(&mut s, &request, update, rev, None);
@@ -452,15 +468,11 @@ impl SessionController {
         update: PreparedUpdate,
     ) -> Result<SessionUpdateReceipt, Fault> {
         let io = self.metadata_lock.lock().await;
+        update.check_host()?;
         let (candidate, rev) = {
             let s = self.lock();
             Self::open(&s)?;
-            if s.info.config_revision != request.expected_config_revision {
-                return Err(err(
-                    FaultKind::SessionConfigConflict,
-                    "Session configuration revision changed",
-                ));
-            }
+            check_revision(s.info.config_revision, &request)?;
             let rev = next_cfg_rev(s.info.config_revision)?;
             let mut cand = self.persistent_candidate(&s, &update.config, update.title.clone(), rev);
             if let Some(rec) = &mut cand {
@@ -512,6 +524,7 @@ impl SessionController {
             config,
             title,
             invalidate_remote,
+            ..
         } = update;
         let title_changed = s.info.title != title;
         if invalidate_remote {
@@ -570,6 +583,16 @@ impl SessionController {
             rec
         })
     }
+}
+
+fn check_revision(rev: ConfigRevision, request: &SessionUpdateRequest) -> Result<(), Fault> {
+    if rev != request.expected_config_revision {
+        return Err(err(
+            FaultKind::SessionConfigConflict,
+            "Session configuration revision changed",
+        ));
+    }
+    Ok(())
 }
 
 fn next_cfg_rev(rev: u64) -> Result<u64, Fault> {

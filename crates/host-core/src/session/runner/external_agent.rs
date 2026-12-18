@@ -6,12 +6,11 @@ use crate::diagnostics::{self as diagnostic};
 use crate::session::live_output::ToolRecord;
 use crate::{
     ApprovalRisk, BoundExternalAgentResources, ExternalAgentTurnRequest, ExternalAgentTurnSink,
-    ToolCallState,
+    OwnerFuture, ToolCallState,
 };
 use coordinator::ExternalTurnCoordinator;
 use minicore_host_runtime::{model::ModelCallEvent, tools::ToolName};
-use std::pin::Pin;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 struct SessionExternalAgentSink {
@@ -20,9 +19,19 @@ struct SessionExternalAgentSink {
     resources: BoundExternalAgentResources,
     cancellation: CancellationToken,
     coordinator: ExternalTurnCoordinator,
+    steer_tx: mpsc::Sender<()>,
 }
 
 impl ExternalAgentTurnSink for SessionExternalAgentSink {
+    fn record_unconfirmed_cleanup(&self, fault: Fault) {
+        let mut state = self.session.lock();
+        if let Some(active) = state.runner.active.as_mut()
+            && active.info.id == self.turn_id
+        {
+            active.tool_cleanup.record_unconfirmed(fault);
+        }
+    }
+
     fn begin_model_step(&self, _: u64) -> u32 {
         let mut state = self.session.lock();
         let active = state.runner.active.as_ref().expect("owned Turn");
@@ -48,18 +57,10 @@ impl ExternalAgentTurnSink for SessionExternalAgentSink {
         name: &'a str,
         arguments: serde_json::Value,
         cancel: CancellationToken,
-    ) -> Pin<
-        Box<
-            dyn Future<Output = Result<minicore_host_runtime::ToolResultHistory, Fault>>
-                + Send
-                + 'a,
-        >,
-    > {
+    ) -> OwnerFuture<'a, minicore_host_runtime::ToolResultHistory> {
         Box::pin(self.execute(name, arguments, cancel))
     }
-    fn try_complete_turn(
-        &self,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<String>, Fault>> + Send + '_>> {
+    fn try_complete_turn(&self) -> OwnerFuture<'_, Option<String>> {
         Box::pin(self.complete())
     }
 
@@ -167,10 +168,7 @@ impl ExternalAgentTurnSink for SessionExternalAgentSink {
         );
     }
 
-    fn commit_history_items<'a>(
-        &'a self,
-        items: Vec<HistoryItem>,
-    ) -> Pin<Box<dyn Future<Output = Result<(), Fault>> + Send + 'a>> {
+    fn commit_history_items<'a>(&'a self, items: Vec<HistoryItem>) -> OwnerFuture<'a, ()> {
         Box::pin(async move {
             if items.iter().any(|item| match item {
                 HistoryItem::Assistant(a) => a.content.iter().any(|part| {
@@ -186,7 +184,11 @@ impl ExternalAgentTurnSink for SessionExternalAgentSink {
                     "external history used a reserved Host tool ID",
                 ));
             }
-            self.commit(items).await
+            self.commit(items).await?;
+            if self.has_pending_steering() {
+                let _ = self.steer_tx.try_send(());
+            }
+            Ok(())
         })
     }
 
@@ -196,28 +198,28 @@ impl ExternalAgentTurnSink for SessionExternalAgentSink {
         tool_name: &'a str,
         prompt: String,
         risk: ApprovalRisk,
-    ) -> Pin<Box<dyn Future<Output = Result<bool, Fault>> + Send + 'a>> {
+        cancel: CancellationToken,
+    ) -> OwnerFuture<'a, bool> {
         Box::pin(async move {
             let name = tool_name
                 .parse::<ToolName>()
                 .unwrap_or_else(|_| "external_tool".parse().expect("fallback tool name"));
-            self.session
-                .wait_serialized_approval(
+            tokio::select! {
+                biased;
+                _ = self.cancellation.cancelled() => Ok(false),
+                _ = cancel.cancelled() => Ok(false),
+                result = self.session.wait_serialized_approval(
                     &self.turn_id,
                     self.coordinator.permission_id(),
                     name,
                     prompt,
                     risk,
-                    &self.cancellation,
-                )
-                .await
+                ) => result,
+            }
         })
     }
 
-    fn record_external_session<'a>(
-        &'a self,
-        reference: ExternalSessionRef,
-    ) -> Pin<Box<dyn Future<Output = Result<(), Fault>> + Send + 'a>> {
+    fn record_external_session<'a>(&'a self, reference: ExternalSessionRef) -> OwnerFuture<'a, ()> {
         Box::pin(async move {
             {
                 let mut state = self.session.lock();
@@ -240,7 +242,12 @@ impl ExternalAgentTurnSink for SessionExternalAgentSink {
                         "external binding changed during Turn",
                     ));
                 }
-                if reference.external_agent != active.info.config.source {
+                if reference.external_agent != active.info.config.source
+                    || !self
+                        .resources
+                        .resume_domain
+                        .accepts(reference.resume_domain.as_deref())
+                {
                     return Err(source_mismatch());
                 }
                 if changed {
@@ -386,7 +393,7 @@ pub(super) fn format_external_agent_input_batch(batch: &[QueuedInput]) -> String
 fn source_mismatch() -> Fault {
     err(
         FaultKind::SessionConfigInvalid,
-        "external session does not match the effective Agent source",
+        "external session does not match the effective Agent source or resume domain",
     )
 }
 
@@ -397,7 +404,7 @@ impl SessionController {
         resources: BoundExternalAgentResources,
         initial_prompt: String,
     ) -> (TurnOutcome, Option<Fault>) {
-        let (loop_id, cancellation, resume_session_id) = {
+        let (loop_id, cancellation, resume_session_id, hooks) = {
             let state = self.lock();
             let active = state.runner.active.as_ref().expect("owned Turn");
             if active.binding_epoch != state.binding_epoch {
@@ -410,12 +417,22 @@ impl SessionController {
                 );
             }
             let resume_id = match &state.external.session {
-                Some(reference) if reference.external_agent != active.info.config.source => {
+                Some(reference)
+                    if reference.external_agent != active.info.config.source
+                        || !resources
+                            .resume_domain
+                            .accepts(reference.resume_domain.as_deref()) =>
+                {
                     return (TurnOutcome::Failed, Some(source_mismatch()));
                 }
                 reference => reference.as_ref().map(|r| r.session_id.clone()),
             };
-            (active.loop_id, active.cancellation.clone(), resume_id)
+            (
+                active.loop_id,
+                active.cancellation.clone(),
+                resume_id,
+                active._activation.hooks.clone(),
+            )
         };
         if !self
             .wait_while_paused(turn_id, resources.options.deadline, &cancellation)
@@ -423,7 +440,35 @@ impl SessionController {
         {
             return (TurnOutcome::Cancelled, None);
         }
-        let (steer_tx, steer_rx) = mpsc::unbounded_channel();
+        let prompt_fragments = if let Some(hooks) = hooks.filter(|hooks| hooks.has_prompts()) {
+            let fragments = hooks
+                .external_prompt(resources.dynamic_prompt_fragments, &cancellation)
+                .await;
+            if !self
+                .wait_while_paused(turn_id, resources.options.deadline, &cancellation)
+                .await
+            {
+                return (TurnOutcome::Cancelled, None);
+            }
+            match fragments {
+                Ok(fragments) => fragments,
+                Err(fault) => return (TurnOutcome::Failed, Some(fault)),
+            }
+        } else {
+            Vec::new()
+        };
+        let (approval_tx, approval_active) = watch::channel(false);
+        if let Some(active) = self
+            .lock()
+            .runner
+            .active
+            .as_mut()
+            .filter(|a| &a.info.id == turn_id)
+        {
+            active.approval_active = Some(approval_tx);
+        }
+        let (steer_tx, steer_rx) = mpsc::channel(1);
+        let wake = steer_tx.clone();
         let watcher_cancel = CancellationToken::new();
         let (ws, wt, wstop, wtc) = (
             Arc::clone(self),
@@ -436,8 +481,8 @@ impl SessionController {
                 let notified = ws.changed.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                if ws.has_pending_external_agent_steering(&wt) && steer_tx.send(()).is_err() {
-                    break;
+                if ws.has_pending_external_agent_steering(&wt) {
+                    let _ = wake.try_send(());
                 }
                 tokio::select! { _ = wstop.cancelled() => break, _ = wtc.cancelled() => break, _ = notified => {} }
             }
@@ -455,6 +500,7 @@ impl SessionController {
             cancellation: cancellation.clone(),
             resources: resources.clone(),
             coordinator: ExternalTurnCoordinator::default(),
+            steer_tx,
         });
         let run_result = resources
             .runner
@@ -463,6 +509,8 @@ impl SessionController {
                 turn_id: turn_id.clone(),
                 loop_id,
                 prompt_text: initial_prompt,
+                prompt_fragments,
+                approval_active,
                 resume_session_id,
                 cancellation: cancellation.clone(),
                 steer_rx,
@@ -471,18 +519,24 @@ impl SessionController {
             .await;
         watcher_cancel.cancel();
         let _ = (&mut steer_task.0).await;
-        if let Some(claimed) = self
-            .lock()
-            .runner
-            .active
-            .as_ref()
-            .filter(|a| &a.info.id == turn_id)
-            .and_then(|a| {
-                a.info
-                    .outcome
-                    .map(|outcome| (outcome, a.info.fault.clone()))
-            })
-        {
+        let claimed = {
+            let mut state = self.lock();
+            state
+                .runner
+                .active
+                .as_mut()
+                .filter(|a| &a.info.id == turn_id)
+                .and_then(|active| {
+                    if let Some(tx) = active.approval_active.take() {
+                        tx.send_replace(false);
+                    }
+                    active
+                        .info
+                        .outcome
+                        .map(|outcome| (outcome, active.info.fault.clone()))
+                })
+        };
+        if let Some(claimed) = claimed {
             return claimed;
         }
         let stopped = self.turn_stopped(turn_id, resources.options.deadline);

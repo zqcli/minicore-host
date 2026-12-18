@@ -2,6 +2,7 @@
 //! routing is exercised separately in tests/session_context.rs. The gated
 //! backend wraps the real journal, including its original-range reconciliation.
 use super::*;
+use crate::extensions::ExternalResumeDomain;
 use crate::storage::testing::read_history_bytes;
 use crate::storage::{AgentData, AgentRecord, DataRoot, HostRecord, SessionData};
 use crate::{
@@ -27,7 +28,13 @@ fn agy() -> AgentSource {
     AgentSource::External("agy".parse().unwrap())
 }
 
+const REAP_FAILURE: usize = 2;
+const PANIC_AFTER_REAP_FAILURE: usize = 3;
+const REAP_DIAGNOSTIC: &str = "scripted-reap-failure";
+
 struct ScriptedModel {
+    resume_domain: ExternalResumeDomain,
+    fail_cleanup: bool,
     descriptor: ModelDescriptor,
     ordinary: AtomicUsize,
     utility: AtomicUsize,
@@ -35,6 +42,8 @@ struct ScriptedModel {
     driver_missing: AtomicBool,
     closed: AtomicUsize,
     cancel_compaction: AtomicBool,
+    fail_compaction: AtomicUsize,
+    cleanup_reported: Semaphore,
     compact_entered: Semaphore,
     compact_release: Semaphore,
 }
@@ -94,7 +103,29 @@ impl ExternalAgentRunner for ScriptedModel {
     ) -> Pin<Box<dyn Future<Output = Result<(), Fault>> + Send>> {
         Box::pin(async move {
             let sink = request.sink;
+            if matches!(self.resume_domain, ExternalResumeDomain::Required(_)) {
+                self.external_turns.fetch_add(1, Ordering::SeqCst);
+                sink.begin_model_step(0);
+                sink.report_context_usage(1200, Some(8000));
+                self.compact_entered.add_permits(1);
+                tokio::select! {
+                    _ = request.cancellation.cancelled() => {}
+                    permit = self.compact_release.acquire() => {
+                        permit.unwrap().forget();
+                        sink.commit_history_items(vec![reported_response(request.loop_id, 1200)])
+                            .await?;
+                        assert!(sink.try_complete_turn().await?.is_none());
+                    }
+                }
+                if self.fail_cleanup {
+                    let fault = Fault::new(FaultKind::HostLifecycleUnavailable, "unconfirmed exit");
+                    sink.record_unconfirmed_cleanup(fault.clone());
+                    return Err(fault);
+                }
+                return Ok(());
+            }
             sink.record_external_session(ExternalSessionRef {
+                resume_domain: None,
                 external_agent: agy(),
                 session_id: "fixture-external-session".into(),
             })
@@ -129,6 +160,9 @@ impl ExternalAgentRunner for ScriptedModel {
 
 struct Resources(Arc<ScriptedModel>);
 impl ResourceResolver for Resources {
+    fn external_resume_domain(&self, _: &AgentSource) -> ExternalResumeDomain {
+        self.0.resume_domain.clone()
+    }
     fn ensure_driver(&self, source: &AgentSource) -> Result<(), Fault> {
         if source.is_native() || (*source == agy() && !self.0.driver_missing.load(Ordering::SeqCst))
         {
@@ -180,6 +214,8 @@ impl ResourceResolver for Resources {
     ) -> ExternalAgentResourceFuture<'a> {
         Box::pin(async {
             Ok(Some(BoundExternalAgentResources {
+                resume_domain: self.0.resume_domain.clone(),
+                dynamic_prompt_fragments: false,
                 tools: None,
                 runner: self.0.clone(),
                 options: ExecutionOptions::default(),
@@ -193,6 +229,28 @@ impl ResourceResolver for Resources {
         Box::pin(async move {
             self.0.compact_entered.add_permits(1);
             self.0.compact_release.acquire().await.unwrap().forget();
+            let fail_mode = self.0.fail_compaction.swap(0, Ordering::SeqCst);
+            if matches!(fail_mode, REAP_FAILURE | PANIC_AFTER_REAP_FAILURE) {
+                let kind = if fail_mode == REAP_FAILURE {
+                    FaultKind::SessionConfigInvalid
+                } else {
+                    FaultKind::HostLifecycleUnavailable
+                };
+                request.record_unconfirmed_cleanup(
+                    Fault::new(kind, "extension process kill or reap failed")
+                        .with_diagnostic_id(REAP_DIAGNOSTIC),
+                );
+                self.0.cleanup_reported.add_permits(1);
+                if fail_mode == PANIC_AFTER_REAP_FAILURE {
+                    panic!("scripted panic after reporting cleanup failure");
+                }
+            }
+            if fail_mode > 0 {
+                return Err(Fault::new(
+                    FaultKind::SessionCompactionFailed,
+                    "scripted external compaction failure",
+                ));
+            }
             // This boundary double reports an already committed checkpoint,
             // including when the caller requested cancellation meanwhile.
             Ok(ExternalAgentCompactionResult {
@@ -221,6 +279,7 @@ impl ResourceResolver for Resources {
 }
 struct GatedJournal {
     inner: Arc<JournalHistory>,
+    fail_next_load: AtomicBool,
     armed: AtomicBool,
     gated_once: AtomicBool,
     entered: Semaphore,
@@ -234,6 +293,14 @@ impl HistoryBackend for GatedJournal {
     }
     fn load(&self) -> LoadFuture<'_> {
         self.loads.fetch_add(1, Ordering::SeqCst);
+        if self.fail_next_load.swap(false, Ordering::SeqCst) {
+            return Box::pin(async {
+                Err(Fault::new(
+                    FaultKind::SessionHistoryLoadFailed,
+                    "injected history load failure",
+                ))
+            });
+        }
         self.inner.load()
     }
     fn append<'a>(&'a self, entries: Vec<crate::storage::HistoryRecord>) -> SaveFuture<'a> {
@@ -273,6 +340,14 @@ fn fixture() -> Fixture {
 }
 
 fn fixture_for(source: AgentSource) -> Fixture {
+    scripted_fixture(source, ExternalResumeDomain::Unscoped, false)
+}
+
+fn scripted_fixture(
+    source: AgentSource,
+    resume_domain: ExternalResumeDomain,
+    fail_cleanup: bool,
+) -> Fixture {
     let directory = tempfile::tempdir().unwrap();
     let root = DataRoot::acquire(directory.path()).unwrap();
     let host_id = HostId::new().unwrap();
@@ -342,6 +417,8 @@ fn fixture_for(source: AgentSource) -> Fixture {
     );
     store.create(&record).unwrap();
     let model = Arc::new(ScriptedModel {
+        resume_domain,
+        fail_cleanup,
         descriptor: ModelDescriptor::new(
             "test/model".parse().unwrap(),
             4096,
@@ -355,11 +432,14 @@ fn fixture_for(source: AgentSource) -> Fixture {
         driver_missing: AtomicBool::new(false),
         closed: AtomicUsize::new(0),
         cancel_compaction: AtomicBool::new(false),
+        fail_compaction: AtomicUsize::new(0),
+        cleanup_reported: Semaphore::new(0),
         compact_entered: Semaphore::new(0),
         compact_release: Semaphore::new(0),
     });
     let backend = Arc::new(GatedJournal {
         inner: Arc::new(JournalHistory::new(store.clone())),
+        fail_next_load: AtomicBool::new(false),
         armed: AtomicBool::new(false),
         gated_once: AtomicBool::new(false),
         entered: Semaphore::new(0),
@@ -871,10 +951,288 @@ async fn driver_classifies_remote_binding_changes_before_durable_commit() {
     }
 }
 
+async fn start_unbound_turn(domain: Option<String>, fail_cleanup: bool) -> Fixture {
+    let fixture = scripted_fixture(agy(), ExternalResumeDomain::Required(domain), fail_cleanup);
+    send(&fixture);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        fixture.model.compact_entered.acquire(),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .forget();
+    fixture
+}
+
+#[tokio::test]
+async fn external_cleanup_failure_preserves_outcome_and_blocks_reloaded_driver() {
+    for outcome in [TurnOutcome::Cancelled, TurnOutcome::Completed] {
+        let fixture = start_unbound_turn(None, true).await;
+        let caller = fixture.connection.caller();
+        let id = read(&fixture).await.data.active_turn.unwrap().turn_id;
+        if outcome == TurnOutcome::Cancelled {
+            fixture
+                .session
+                .cancel(&caller, Some(&id), true, None)
+                .unwrap();
+        } else {
+            fixture.model.compact_release.add_permits(1);
+        }
+        until(&fixture, |ctx| {
+            ctx.data.block_reason.is_some() && !fixture.session.lock().runner.driver_running
+        })
+        .await;
+        send(&fixture);
+        let replacement = fixture_for(agy());
+        *fixture.session.resources.lock().unwrap() =
+            Some(replacement.session.resources_owned().unwrap());
+        send(&fixture);
+        assert_eq!(read(&fixture).await.data.queued_inputs.next_turn, 2);
+        assert!(!fixture.session.lock().runner.driver_running);
+        assert_eq!(fixture.model.external_turns.load(Ordering::SeqCst), 1);
+        assert_eq!(replacement.model.external_turns.load(Ordering::SeqCst), 0);
+        let turns = fixture.session.turns(&caller).unwrap();
+        assert_eq!(turns.len(), 1);
+        let turn = &turns[0];
+        assert_eq!(turn.id, id);
+        assert_eq!(turn.state, TurnState::Finalizing);
+        assert_eq!(turn.outcome, Some(outcome));
+        assert!(turn.fault.is_none());
+        assert_eq!(turn.cleanup_faults.len(), 1);
+        let fault = &turn.cleanup_faults[0];
+        assert_eq!(fault.kind(), Some(FaultKind::HostLifecycleUnavailable));
+        assert!(fault.diagnostic_id().is_some());
+        let busy = fixture
+            .session
+            .compact(
+                &caller,
+                CompactRequest {
+                    target: fixture.session.session_ref(),
+                    operation_id: OperationId::new().unwrap(),
+                },
+            )
+            .unwrap_err();
+        assert_eq!(busy.kind(), Some(FaultKind::SessionBusy));
+    }
+}
+
+#[tokio::test]
+async fn external_compaction_reap_failure_blocks_reloaded_turn_and_second_compaction() {
+    let fixture = fixture_for(agy());
+    let caller = fixture.connection.caller();
+    let session = &fixture.session;
+    send(&fixture);
+    session.wait_quiescent_owned().await;
+    assert_eq!(fixture.model.external_turns.load(Ordering::SeqCst), 1);
+
+    // Ordinary compaction 3702 failure does not block subsequent work.
+    fixture.model.fail_compaction.store(1, Ordering::SeqCst);
+    fixture.model.compact_release.add_permits(1);
+    session
+        .compact(
+            &caller,
+            CompactRequest {
+                target: session.session_ref(),
+                operation_id: OperationId::new().unwrap(),
+            },
+        )
+        .unwrap();
+    let ordinary = until(&fixture, |ctx| {
+        ctx.data
+            .compaction
+            .as_ref()
+            .is_some_and(|a| matches!(a.state, CompactionState::Finished { .. }))
+    })
+    .await;
+    fixture
+        .model
+        .compact_entered
+        .acquire()
+        .await
+        .unwrap()
+        .forget();
+    assert!(ordinary.data.block_reason.is_none());
+    assert!(matches!(
+        ordinary.data.compaction.unwrap().state,
+        CompactionState::Finished {
+            result: CompactionOutcome::Failed { ref fault }
+        } if fault.kind() == Some(FaultKind::SessionCompactionFailed)
+    ));
+
+    check_reap_failure(fixture, REAP_FAILURE).await;
+}
+
+#[tokio::test]
+async fn external_compaction_panic_preserves_reported_cleanup_failure() {
+    let fixture = fixture_for(agy());
+    send(&fixture);
+    fixture.session.wait_quiescent_owned().await;
+    check_reap_failure(fixture, PANIC_AFTER_REAP_FAILURE).await;
+}
+
+async fn check_reap_failure(fixture: Fixture, fail_mode: usize) {
+    let session = &fixture.session;
+    let caller = fixture.connection.caller();
+    fixture
+        .model
+        .fail_compaction
+        .store(fail_mode, Ordering::SeqCst);
+    session
+        .compact(
+            &caller,
+            CompactRequest {
+                target: session.session_ref(),
+                operation_id: OperationId::new().unwrap(),
+            },
+        )
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        fixture.model.compact_entered.acquire(),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .forget();
+    let replacement = fixture_for(agy());
+    *session.resources.lock().unwrap() = Some(replacement.session.resources_owned().unwrap());
+    let metadata = session.metadata_lock.lock().await;
+    fixture.model.compact_release.add_permits(1);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        fixture.model.cleanup_reported.acquire(),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .forget();
+    let pending = read(&fixture).await.data;
+    let snapshot = session.snapshot(&caller).unwrap().data;
+    assert_eq!(pending.controller_revision, snapshot.controller_revision);
+    assert!(pending.block_reason.is_none());
+    assert!(snapshot.block_reason.is_none());
+    assert!(matches!(
+        pending.compaction.unwrap().state,
+        CompactionState::Summarizing {}
+    ));
+    assert!(matches!(
+        snapshot.owned_work.compaction.unwrap().state,
+        CompactionState::Summarizing {}
+    ));
+    drop(metadata);
+    let blocked = until(&fixture, |ctx| {
+        ctx.data.block_reason.is_some()
+            && ctx
+                .data
+                .compaction
+                .as_ref()
+                .is_some_and(|a| matches!(a.state, CompactionState::Finished { .. }))
+    })
+    .await;
+    let snapshot = session.snapshot(&caller).unwrap().data;
+    assert!(blocked.data.controller_revision > pending.controller_revision);
+    assert_eq!(
+        blocked.data.controller_revision,
+        snapshot.controller_revision
+    );
+    assert!(snapshot.owned_work.compaction.is_none());
+    let block = blocked.data.block_reason.unwrap();
+    assert_eq!(block.kind(), Some(FaultKind::HostLifecycleUnavailable));
+    assert_eq!(block.diagnostic_id(), Some(REAP_DIAGNOSTIC));
+    assert_eq!(block.message(), "extension process kill or reap failed");
+    let published = snapshot.block_reason.unwrap().fault.unwrap();
+    assert_eq!(published.kind(), block.kind());
+    assert_eq!(published.diagnostic_id(), block.diagnostic_id());
+    assert!(matches!(
+        blocked.data.compaction.unwrap().state,
+        CompactionState::Finished {
+            result: CompactionOutcome::Failed { ref fault }
+        } if fault.kind() == Some(FaultKind::SessionCompactionFailed)
+    ));
+    send(&fixture);
+    assert_eq!(read(&fixture).await.data.queued_inputs.next_turn, 1);
+    assert!(!session.lock().runner.driver_running);
+    assert_eq!(replacement.model.external_turns.load(Ordering::SeqCst), 0);
+    let assert_blocked = |fault: &Fault| {
+        assert_eq!(fault.kind(), Some(FaultKind::HostLifecycleUnavailable));
+        assert_eq!(fault.diagnostic_id(), block.diagnostic_id());
+    };
+    fixture.backend.fail_next_load.store(true, Ordering::SeqCst);
+    for expected in [Residency::Unloaded, Residency::Loaded] {
+        assert_blocked(&session.resume(&caller).unwrap_err());
+        session
+            .control(
+                &caller,
+                SessionControlRequest {
+                    target: session.session_ref(),
+                    operation_id: OperationId::new().unwrap(),
+                },
+                SessionControlAction::Load,
+            )
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), session.wait_quiescent_owned())
+            .await
+            .unwrap();
+        let state = session.lock();
+        assert!(!state.runner.preparing);
+        assert_eq!(state.lifecycle.residency, expected);
+        assert_blocked(state.lifecycle.block_reason.as_ref().unwrap());
+        assert!(!state.runner.driver_running);
+        assert_eq!(replacement.model.external_turns.load(Ordering::SeqCst), 0);
+    }
+    assert_eq!(read(&fixture).await.data.queued_inputs.next_turn, 1);
+    let err = session
+        .compact(
+            &caller,
+            CompactRequest {
+                target: session.session_ref(),
+                operation_id: OperationId::new().unwrap(),
+            },
+        )
+        .unwrap_err();
+    assert_blocked(&err);
+}
+
+#[tokio::test]
+async fn live_external_usage_precedes_remote_binding_but_saved_usage_requires_matching_domain() {
+    for domain in [Some("domain-a".into()), None] {
+        let fixture = start_unbound_turn(domain, false).await;
+        assert!(fixture.session.lock().external.session.is_none());
+        let live = read(&fixture).await.data;
+        let turn = live.active_turn.unwrap();
+        assert_eq!(turn.context_used_tokens, Some(1200));
+        assert_eq!(turn.context_window_tokens, Some(8000));
+        let occupancy = live.occupancy.unwrap();
+        assert_eq!(occupancy.source, ContextOccupancySource::ExternalReported);
+        assert_eq!(occupancy.used_tokens, Some(1200));
+        assert_eq!(occupancy.window_tokens, Some(8000));
+        fixture.model.compact_release.add_permits(1);
+        fixture.session.wait_quiescent_owned().await;
+        let record = fixture.store.load().unwrap();
+        assert!(record.data.external_context.is_none());
+
+        let saved = external_fixture_with_occupancy().await;
+        *saved.session.resources.lock().unwrap() = Some(fixture.session.resources_owned().unwrap());
+        for domain in [None, Some("domain-b".into())] {
+            saved
+                .session
+                .lock()
+                .external
+                .session
+                .as_mut()
+                .unwrap()
+                .resume_domain = domain;
+            assert!(read(&saved).await.data.occupancy.is_none());
+        }
+    }
+}
+
 #[tokio::test]
 async fn wrong_remote_source_fails_turn_before_driver_dispatch() {
     let fixture = fixture_for(agy());
     fixture.session.lock().external.session = Some(ExternalSessionRef {
+        resume_domain: None,
         external_agent: AgentSource::External("other".parse().unwrap()),
         session_id: "wrong-source".into(),
     });
@@ -1060,6 +1418,7 @@ async fn external_compaction_preserves_facts_after_model_update_or_late_cancel()
 async fn external_session_reference_save_failure_preserves_id_for_explicit_retry() {
     let fixture = fixture_for(agy());
     let reference = ExternalSessionRef {
+        resume_domain: None,
         external_agent: agy(),
         session_id: "created-upstream-before-first-prompt".into(),
     };

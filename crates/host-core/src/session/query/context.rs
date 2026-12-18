@@ -72,7 +72,7 @@ impl SessionController {
         &self,
         caller: &CallerContext,
     ) -> Result<SessionContextSnapshot, Fault> {
-        self.access.read(caller, || {
+        let (mut snapshot, saved) = self.access.read(caller, || {
             let state = self.lock();
             if state.lifecycle.reclaimed {
                 return Err(err(
@@ -80,8 +80,31 @@ impl SessionController {
                     "memory Session has been reclaimed",
                 ));
             }
-            Ok(self.context_snapshot(&state))
-        })
+            let saved = state
+                .external
+                .session
+                .as_ref()
+                .and_then(|r| r.resume_domain.clone());
+            Ok((self.context_snapshot(&state), saved))
+        })?;
+        if snapshot.data.source.is_external()
+            && snapshot
+                .data
+                .active_turn
+                .as_ref()
+                .is_none_or(|turn| turn.context_used_tokens.is_none())
+            && !self
+                .resources_owned()
+                .and_then(|owner| owner.current())
+                .is_ok_and(|resolver| {
+                    resolver
+                        .external_resume_domain(&snapshot.data.source)
+                        .accepts(saved.as_deref())
+                })
+        {
+            snapshot.data.occupancy = None;
+        }
+        Ok(snapshot)
     }
 
     fn context_snapshot(&self, state: &SessionState) -> SessionContextSnapshot {
@@ -93,8 +116,14 @@ impl SessionController {
             model: a.context_binding.model.clone(),
             reasoning: a.context_binding.reasoning,
             compaction_settings: a.context_binding.compaction_settings.clone(),
-            context_used_tokens: a.info.context_used_tokens,
-            context_window_tokens: a.info.context_window_tokens,
+            context_used_tokens: a
+                .info
+                .context_used_tokens
+                .filter(|_| a.binding_epoch == state.binding_epoch),
+            context_window_tokens: a
+                .info
+                .context_window_tokens
+                .filter(|_| a.binding_epoch == state.binding_epoch),
         });
         let active_model = active_turn
             .as_ref()

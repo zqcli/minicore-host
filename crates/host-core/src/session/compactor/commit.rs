@@ -249,7 +249,7 @@ impl SessionController {
                     )
                 }
                 Err(err) => {
-                    state.lifecycle.block_reason = Some(err.clone());
+                    state.lifecycle.set_block_reason(err.clone());
                     let mut d = vec![
                         diagnostics::history_failed(
                             ctx,
@@ -331,11 +331,20 @@ impl SessionController {
         {
             return Vec::new();
         }
-        if !work.committing() && work.cancellation.is_cancelled() {
+        // Once dispatched, only the external backend can confirm cancellation.
+        if !work.external_dispatched && !work.committing() && work.cancellation.is_cancelled() {
             result = CompactionOutcome::Cancelled;
             completion = Err(failure("compaction cancelled"));
         }
         let mut work = state.compactor.active.take().expect("checked work");
+        // Publish cleanup and completion together, including after a worker panic.
+        if let Some(block) = work
+            .unconfirmed_cleanup
+            .as_ref()
+            .and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).take())
+        {
+            state.lifecycle.set_lifecycle_block(block);
+        }
         work.activity.cancellation_requested |=
             work.cancellation.is_cancelled() && !work.committing();
         if let CompactionOutcome::Failed { fault } = &mut result {

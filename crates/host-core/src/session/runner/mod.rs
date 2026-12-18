@@ -53,6 +53,7 @@ pub(in crate::session) struct ActiveTurn {
     pub(in crate::session) partial_accepted: bool,
     pub(in crate::session) terminal_accepted: bool,
     pub(in crate::session) pending_interaction: Option<interaction::PendingAnswer>,
+    pub(in crate::session) approval_active: Option<tokio::sync::watch::Sender<bool>>,
 }
 impl ActiveTurn {
     pub(in crate::session) fn is_cancellable(&self) -> bool {
@@ -375,6 +376,7 @@ impl SessionController {
                     partial_accepted: false,
                     terminal_accepted: false,
                     pending_interaction: None,
+                    approval_active: None,
                     info: TurnInfo {
                         id: turn_id.clone(),
                         session_id: self.id.clone(),
@@ -424,7 +426,7 @@ impl SessionController {
     ) {
         let prev = s.lifecycle.lifecycle;
         s.runner.preparing = false;
-        s.lifecycle.block_reason = Some(fault);
+        s.lifecycle.set_block_reason(fault);
         s.runner.driver_running = false;
         Self::finish_memory_close(&mut s);
         self.publish(&mut s);

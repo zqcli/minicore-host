@@ -28,6 +28,49 @@ pub struct ExternalAgentCompactionRequest {
     pub external_session: ExternalSessionRef,
     pub context: Option<ExternalContextSnapshot>,
     pub cancellation: CancellationToken,
+    pub(crate) unconfirmed_cleanup: Arc<std::sync::Mutex<Option<Fault>>>,
+}
+impl ExternalAgentCompactionRequest {
+    pub fn new(
+        host_incarnation: HostIncarnation,
+        session_id: SessionId,
+        config: SessionConfig,
+        external_session: ExternalSessionRef,
+        context: Option<ExternalContextSnapshot>,
+        cancellation: CancellationToken,
+    ) -> Self {
+        Self {
+            host_incarnation,
+            session_id,
+            config,
+            external_session,
+            context,
+            cancellation,
+            unconfirmed_cleanup: Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+
+    /// Records an unconfirmed external process cleanup failure independently of
+    /// the compaction business outcome so Session keeps its barrier closed.
+    pub fn record_unconfirmed_cleanup(&self, fault: Fault) {
+        let fault = normalize_unconfirmed_cleanup_fault(fault);
+        self.unconfirmed_cleanup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert(fault);
+    }
+}
+
+pub(crate) fn normalize_unconfirmed_cleanup_fault(fault: Fault) -> Fault {
+    let fault = fault.ensure_diagnostic_id();
+    if fault.kind() == Some(FaultKind::HostLifecycleUnavailable) {
+        return fault;
+    }
+    let normalized = Fault::new(FaultKind::HostLifecycleUnavailable, fault.message());
+    match fault.diagnostic_id() {
+        Some(id) => normalized.with_diagnostic_id(id),
+        None => normalized,
+    }
 }
 
 pub struct ExternalAgentCompactionResult {
@@ -87,6 +130,7 @@ pub trait ExternalAgentTurnSink: Send + Sync + 'static {
         tool_name: &'a str,
         prompt: String,
         risk: ApprovalRisk,
+        cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<bool, Fault>> + Send + 'a>>;
     /// Records the external conversation ID and confirms its Host metadata save
     /// before submitting a prompt. Memory Sessions only retain the ID in RAM.
@@ -113,6 +157,9 @@ pub trait ExternalAgentTurnSink: Send + Sync + 'static {
     fn report_external_title(&self, _title: String) {}
     /// A confirmed backend compaction boundary; occupancy changes alone are not proof.
     fn report_external_compaction(&self) {}
+    /// Records an unconfirmed external process cleanup failure so the Session
+    /// keeps its cross-generation barrier closed while preserving the Turn outcome.
+    fn record_unconfirmed_cleanup(&self, _fault: Fault) {}
 }
 
 /// Inputs bound to one public Turn executed by an external agent.
@@ -121,17 +168,21 @@ pub struct ExternalAgentTurnRequest {
     pub turn_id: TurnId,
     pub loop_id: LoopId,
     pub prompt_text: String,
+    pub prompt_fragments: Vec<String>,
     pub resume_session_id: Option<String>,
     pub cancellation: CancellationToken,
     /// Wakeup signal emitted when mid-Turn steering inputs become available to
     /// claim via [`ExternalAgentTurnSink::claim_steering`].
-    pub steer_rx: mpsc::UnboundedReceiver<()>,
+    pub steer_rx: mpsc::Receiver<()>,
+    /// True only while a peer approval interaction is registered.
+    pub approval_active: tokio::sync::watch::Receiver<bool>,
     pub sink: Arc<dyn ExternalAgentTurnSink>,
 }
 
 /// Features implemented by the driver. A live peer may negotiate fewer features.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ExternalAgentCapabilities {
+    pub dynamic_prompt_fragments: bool,
     pub system_prompt_append: bool,
     pub compaction: bool,
 }
@@ -151,6 +202,8 @@ pub trait ExternalAgentRunner: Send + Sync + 'static {
 
 #[derive(Clone)]
 pub struct BoundExternalAgentResources {
+    pub resume_domain: crate::extensions::ExternalResumeDomain,
+    pub dynamic_prompt_fragments: bool,
     pub runner: Arc<dyn ExternalAgentRunner>,
     /// Executable bindings stay on the Session side of the driver boundary.
     pub tools: Option<(
@@ -181,6 +234,13 @@ pub trait ResourceResolver: Send + Sync + 'static {
         _name: &str,
     ) -> Option<&crate::extensions::CommandBinding> {
         None
+    }
+    /// Pure identity lookup for saved external references, independent of peer health.
+    fn external_resume_domain(
+        &self,
+        _source: &AgentSource,
+    ) -> crate::extensions::ExternalResumeDomain {
+        crate::extensions::ExternalResumeDomain::Unscoped
     }
     fn ensure_driver(&self, source: &AgentSource) -> Result<(), Fault> {
         if source.is_external() {

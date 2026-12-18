@@ -157,6 +157,9 @@ impl minicore_host_runtime::tools::ToolBatchHost for SessionToolHost {
             reply,
             data: data.clone(),
         });
+        if let Some(tx) = &active.approval_active {
+            tx.send_replace(true);
+        }
         active.info.phase = Some(TurnPhase::WaitingForInput);
         self.session.pub_act(ActivityEvent::InteractionRequested {
             source: tool_source,
@@ -187,6 +190,9 @@ impl minicore_host_runtime::tools::ToolBatchHost for SessionToolHost {
             return;
         }
         active.pending_interaction = None;
+        if let Some(tx) = &active.approval_active {
+            tx.send_replace(false);
+        }
         if active.info.state == TurnState::Running {
             active.info.phase = Some(TurnPhase::Tools);
         }
@@ -230,7 +236,6 @@ impl SessionController {
         tool_name: minicore_host_runtime::tools::ToolName,
         prompt: String,
         risk: minicore_host_runtime::tools::ApprovalRisk,
-        cancellation: &tokio_util::sync::CancellationToken,
     ) -> Result<bool, Fault> {
         use minicore_host_runtime::interaction::{
             InteractionAnswer, InteractionKind, PendingInteraction,
@@ -246,14 +251,7 @@ impl SessionController {
                 .map(|a| a._activation.approvals.clone())
         }
         .ok_or_else(|| err(FaultKind::SessionTurnNotFound, "Turn is no longer active"))?;
-        let _permit = tokio::select! {
-            biased;
-            _ = cancellation.cancelled() => return Ok(false),
-            permit = queue.lock_owned() => permit,
-        };
-        if cancellation.is_cancelled() {
-            return Ok(false);
-        }
+        let _permit = queue.lock_owned().await;
         let request = ApprovalRequest::new(prompt, risk)
             .map_err(|e| err(FaultKind::SessionInternalUnexpected, e.to_string()))?;
         let interaction_id = InteractionId::new()
@@ -275,18 +273,14 @@ impl SessionController {
                 self.0.finish_interaction(self.1.clone());
             }
         }
-        let _guard = FinishGuard(host, interaction_id);
-        if _guard.0.request_interaction(pending, tx).is_err() {
+        if host.request_interaction(pending, tx).is_err() {
             return Ok(false);
         }
-        tokio::select! {
-            biased;
-            _ = cancellation.cancelled() => Ok(false),
-            answer = rx => Ok(matches!(
-                answer,
-                Ok(InteractionAnswer::Approval(ApprovalDecision::AllowOnce))
-            )),
-        }
+        let _guard = FinishGuard(host, interaction_id);
+        Ok(matches!(
+            rx.await,
+            Ok(InteractionAnswer::Approval(ApprovalDecision::AllowOnce))
+        ))
     }
     pub(crate) fn answer_interaction(
         &self,
@@ -330,6 +324,9 @@ impl SessionController {
             })?;
             let active = state.runner.active.as_mut().expect("checked Turn");
             let pending = active.pending_interaction.take().expect("checked slot");
+            if let Some(tx) = &active.approval_active {
+                tx.send_replace(false);
+            }
             pending.reply.send(answer).map_err(|_| not_pending())?;
             active.info.phase = Some(TurnPhase::Tools);
             let rec = state

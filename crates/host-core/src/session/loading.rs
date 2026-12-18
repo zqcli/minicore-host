@@ -96,7 +96,7 @@ impl SessionController {
                             state.lifecycle.residency = Residency::Unloaded;
                             state.lifecycle.load_id = None;
                             state.transcript.loaded = false;
-                            state.lifecycle.block_reason = Some(fault);
+                            state.lifecycle.set_block_reason(fault);
                         }
                     }
                     owner.publish(&mut state);
@@ -297,6 +297,9 @@ impl SessionController {
                         )
                     }) {
                         state.lifecycle.block_reason = None;
+                    }
+                    if let Some(f) = state.lifecycle.lifecycle_block() {
+                        return Err(f.clone());
                     }
                     if state.lifecycle.residency == Residency::Loading {
                         state.lifecycle.resume_after_load = Some(state.lifecycle.pause_generation);

@@ -101,6 +101,23 @@ impl Default for LifecycleState {
     }
 }
 impl LifecycleState {
+    fn lifecycle_block(&self) -> Option<&Fault> {
+        self.block_reason
+            .as_ref()
+            .filter(|f| f.kind() == Some(FaultKind::HostLifecycleUnavailable))
+    }
+
+    fn set_block_reason(&mut self, fault: Fault) {
+        // Unconfirmed cleanup outranks recoverable faults and retains its first diagnostic.
+        if self.lifecycle_block().is_none() {
+            self.block_reason = Some(fault);
+        }
+    }
+
+    fn set_lifecycle_block(&mut self, fault: Fault) {
+        self.set_block_reason(crate::resources::normalize_unconfirmed_cleanup_fault(fault));
+    }
+
     pub(in crate::session) fn is_step_paused(&self) -> bool {
         self.paused || self.parent_paused
     }

@@ -28,6 +28,12 @@ pub trait BeforePromptHook: Send + Sync + 'static {
 }
 
 impl HookRegistry {
+    fn has_matching_required_prompt(&self, agent_id: &AgentId, session_id: &SessionId) -> bool {
+        self.prompts
+            .iter()
+            .any(|hook| hook.scope().matches(agent_id, session_id) && hook.required())
+    }
+
     pub async fn run_before_prompt(&self, ctx: &PromptHookContext) -> Result<Vec<String>, Fault> {
         let mut fragments = Vec::new();
         let mut failure = None;
@@ -96,6 +102,27 @@ fn prompt_error(id: &str, reason: &str) -> Fault {
 }
 
 impl TurnHooks {
+    pub(crate) async fn external_prompt(
+        &self,
+        supported: bool,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<String>, Fault> {
+        if supported {
+            return self.prompt(cancellation).await;
+        }
+        let session = &self.source.session;
+        if self
+            .registry
+            .has_matching_required_prompt(&session.agent_id, &session.session_id)
+        {
+            return Err(Fault::new(
+                FaultKind::SessionConfigInvalid,
+                "external driver does not support required prompt.before hooks",
+            ));
+        }
+        Ok(Vec::new())
+    }
+
     pub(crate) fn has_prompts(&self) -> bool {
         !self.registry.prompts.is_empty()
     }

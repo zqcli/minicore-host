@@ -9,20 +9,27 @@ impl SessionController {
         binding: &CompactionBinding,
         request: Option<ExternalAgentCompactionRequest>,
         epoch: u64,
-        resolver: OwnerResources,
+        resolver: Arc<dyn crate::ResourceResolver>,
     ) {
         let Some(request) = request else {
             self.complete_compaction(binding, CompactionOutcome::Unchanged, Ok(()))
                 .await;
             return;
         };
-        let (resolver, _lease) = match resolver.acquire_leased() {
-            Ok(pair) => pair,
-            Err(fault) => {
-                self.fail_compaction(binding, fault).await;
-                return;
-            }
-        };
+        if !resolver
+            .external_resume_domain(&request.config.source)
+            .accepts(request.external_session.resume_domain.as_deref())
+        {
+            self.fail_compaction(
+                binding,
+                err(
+                    FaultKind::SessionConfigInvalid,
+                    "external session resume domain changed",
+                ),
+            )
+            .await;
+            return;
+        }
         if let Err(fault) = resolver.prepare_external_compaction(&request).await {
             self.fail_compaction(binding, fault).await;
             return;
@@ -89,6 +96,7 @@ impl SessionController {
         if work.cancellation.is_cancelled() {
             return Err(failure("compaction cancelled during backend preparation"));
         }
+        work.external_dispatched = true;
         work.activity.state = CompactionState::Summarizing {};
         self.publish(&mut state);
         Ok(())

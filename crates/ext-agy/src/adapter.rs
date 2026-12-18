@@ -14,6 +14,7 @@ use std::{collections::HashSet, sync::LazyLock};
 static ID: LazyLock<ExternalAgentId> =
     LazyLock::new(|| "agy".parse().expect("valid agy driver id"));
 pub(super) const CAPABILITIES: ExternalAgentCapabilities = ExternalAgentCapabilities {
+    dynamic_prompt_fragments: false,
     system_prompt_append: true,
     compaction: true,
 };
