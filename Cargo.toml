@@ -4,8 +4,6 @@ members = [
     "crates/host-runtime",
     "crates/host-provider",
     "crates/host-core",
-    "crates/ext-acp",
-    "crates/ext-agy",
     "crates/host",
 ]
 resolver = "3"
@@ -23,8 +21,6 @@ futures-util = "=0.3.34"
 getrandom = "=0.4.3"
 httpdate = "=1.0.3"
 ignore = "=0.4.33"
-minicore-ext-acp = { path = "crates/ext-acp", version = "0.24.0" }
-minicore-ext-agy = { path = "crates/ext-agy", version = "0.24.0" }
 minicore-host-core = { path = "crates/host-core", version = "0.24.0" }
 minicore-host-protocol = { path = "crates/host-protocol", version = "0.24.0" }
 minicore-host-provider = { path = "crates/host-provider", version = "0.24.0" }

@@ -39,12 +39,7 @@ pub use wss::{
     MAX_PREAUTH_WIRE_BYTES, load_tls_client_config, load_tls_server_config, serve_ws, serve_wss,
 };
 
-/// Assemble the same built-in resources and feature-selected extensions as the CLI.
-pub fn default_host_builder()
--> Result<minicore_host_core::runtime_resources::HostResourceBuilder, minicore_host_protocol::Fault>
-{
-    let builder = minicore_host_core::runtime_resources::HostResourceBuilder::builtins()?;
-    #[cfg(feature = "ext-agy")]
-    let builder = builder.with_extension(minicore_ext_agy::AgyPackage)?;
-    Ok(builder)
+/// Assemble the CLI's built-in resources without registering extension packages.
+pub fn default_host_builder() -> Result<HostResourceBuilder, protocol::Fault> {
+    HostResourceBuilder::builtins()
 }

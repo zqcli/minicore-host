@@ -13,14 +13,7 @@ path = "src/lib.rs"
 name = "minicore-host"
 path = "src/main.rs"
 
-[features]
-default = ["ext-acp", "ext-agy"]
-ext-acp = ["dep:minicore-ext-acp"]
-ext-agy = ["dep:minicore-ext-agy", "ext-acp"]
-
 [dependencies]
-minicore-ext-acp = { workspace = true, optional = true }
-minicore-ext-agy = { workspace = true, optional = true }
 futures-util = { workspace = true, features = ["sink"] }
 minicore-host-core.workspace = true
 minicore-host-protocol.workspace = true
