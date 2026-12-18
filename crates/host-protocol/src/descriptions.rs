@@ -60,6 +60,8 @@ pub struct ExtensionPackageDescription {
     pub tools: Vec<String>,
     pub hook_points: Vec<String>,
     pub commands: Vec<ExtensionCommandDescription>,
+    #[serde(default)]
+    pub model_provider: bool,
     pub external_agent: Option<ExternalAgentCapabilityDescription>,
 }
 
@@ -81,20 +83,41 @@ pub const DIRECT_NETWORK: &str = "direct";
 pub enum ProviderApi {
     ChatCompletions,
     Responses,
+    Extension(ExtensionId),
     External(ExternalAgentId),
 }
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum TaggedApi<T> {
+    Extension { extension_id: T },
+}
+
 impl Serialize for ProviderApi {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(match self {
-            Self::ChatCompletions => "chat_completions",
-            Self::Responses => "responses",
-            Self::External(id) => id.as_str(),
-        })
+        match self {
+            Self::ChatCompletions => s.serialize_str("chat_completions"),
+            Self::Responses => s.serialize_str("responses"),
+            Self::External(id) => s.serialize_str(id.as_str()),
+            Self::Extension(extension_id) => TaggedApi::Extension { extension_id }.serialize(s),
+        }
     }
 }
 impl<'de> Deserialize<'de> for ProviderApi {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        match String::deserialize(d)?.as_str() {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Name(String),
+            Tagged(TaggedApi<ExtensionId>),
+        }
+        let name = match Wire::deserialize(d)? {
+            Wire::Name(name) => name,
+            Wire::Tagged(TaggedApi::Extension { extension_id }) => {
+                return Ok(Self::Extension(extension_id));
+            }
+        };
+        match name.as_str() {
             "chat_completions" => Ok(Self::ChatCompletions),
             "responses" => Ok(Self::Responses),
             id => id
@@ -114,12 +137,17 @@ impl ProviderApi {
     pub fn compatible_with_source(&self, source: &AgentSource) -> bool {
         match (self, source) {
             (Self::External(id), AgentSource::External(other)) => id == other,
-            (Self::ChatCompletions | Self::Responses, AgentSource::Native) => true,
+            (Self::ChatCompletions | Self::Responses | Self::Extension(_), AgentSource::Native) => {
+                true
+            }
             _ => false,
         }
     }
     pub const fn is_external_agent(&self) -> bool {
         matches!(self, Self::External(_))
+    }
+    pub const fn uses_http(&self) -> bool {
+        matches!(self, Self::ChatCompletions | Self::Responses)
     }
     /// Whether this wire protocol supports provider-hosted web search.
     pub const fn supports_web_search(&self) -> bool {

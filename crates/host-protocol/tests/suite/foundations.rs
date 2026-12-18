@@ -5,6 +5,30 @@ use std::collections::BTreeSet;
 const ID: &str = "9k3m7x2p5v8c4r6t0w1z";
 
 #[test]
+fn extension_model_api_is_disjoint_from_external_agent_names() {
+    let api = ProviderApi::Extension("fixture".parse().unwrap());
+    let wire = json!({"kind":"extension","extension_id":"fixture"});
+    assert_eq!(json!(api), wire);
+    assert_eq!(serde_json::from_value::<ProviderApi>(wire).unwrap(), api);
+    assert!(api.compatible_with_source(&AgentSource::Native));
+    assert!(!api.compatible_with_source(&AgentSource::External("fixture".parse().unwrap())));
+    for name in ["chat_completions", "responses", "fixture", "extension"] {
+        let legacy = serde_json::from_value::<ProviderApi>(json!(name)).unwrap();
+        assert_eq!(json!(legacy), name);
+        assert_ne!(legacy, api);
+    }
+    for wire in [
+        json!({"kind":"extension","extension_id":"host"}),
+        json!({"kind":"extension","extension_id":"-bad"}),
+        json!({"kind":"extension","extension_id":"fixture","extra":true}),
+        json!({"kind":"external","extension_id":"fixture"}),
+        json!("extension:fixture"),
+    ] {
+        assert!(serde_json::from_value::<ProviderApi>(wire).is_err());
+    }
+}
+
+#[test]
 fn external_agent_wire_key_is_strict_across_configuration_and_resume() {
     fn check<T: serde::de::DeserializeOwned + serde::Serialize>(mut wire: Value) {
         let parsed: T = serde_json::from_value(wire.clone()).unwrap();

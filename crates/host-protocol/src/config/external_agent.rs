@@ -162,6 +162,8 @@ impl ExternalAgentConfig {
 pub struct ExternalSessionRef {
     pub external_agent: AgentSource,
     pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_domain: Option<String>,
 }
 
 /// Latest context occupancy reported for an external conversation and model.
@@ -178,6 +180,14 @@ pub struct ExternalContextSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn external_session_without_resume_domain_round_trips_unchanged() {
+        let old = serde_json::json!({"external_agent": "agy", "session_id": "remote"});
+        let saved: ExternalSessionRef = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(saved.resume_domain, None);
+        assert_eq!(serde_json::to_value(saved).unwrap(), old);
+    }
 
     #[test]
     fn package_ids_are_stricter_than_external_agent_ids() {
