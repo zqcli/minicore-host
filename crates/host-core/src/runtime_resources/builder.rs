@@ -1,34 +1,35 @@
 //! Prepare immutable Host resource candidates outside owner locks.
-//! One builder shares the collaboration ScopeManager and weak Workspace
+//! One builder shares the collaboration TeamManager and weak Workspace
 //! bindings across reloads; only explicitly configured credential sources are read.
+use crate::config::invalid;
 use crate::extensions::ExtensionRegistry;
 use crate::runtime_resources::{
+    outbound::{prepare_network, prepare_provider_headers},
     prompt::{SessionPrefixCache, TeamTailRegistry},
     resolver::{PreparedModel, ProductionResources, reasoning},
     workspaces::WorkspaceBindings,
 };
-use crate::tools::ScopeManager;
+use crate::team::TeamManager;
 use crate::{
-    DIRECT_NETWORK, DollarValue, HeaderStringSource, HeaderValueSource, HostConfig,
-    HostConfigurationFuture, HostConfigurationPreparer, PreparedHostConfiguration, ProviderApi,
-    ProviderHeaderEntry, ProviderSettings, parse_dollar_value,
+    DIRECT_NETWORK, HostConfig, HostConfigurationFuture, HostConfigurationPreparer,
+    PreparedHostConfiguration, ProviderApi, ToolEnvironmentExclusions,
 };
-use minicore_host_protocol::{AgentSource, Fault, FaultKind, WebSearchMode};
+use minicore_host_protocol::{AgentSource, Fault, WebSearchMode};
 use minicore_host_provider::{
-    CustomHeaders, DEFAULT_CONNECT_TIMEOUT, OpenAiChatConfig, OpenAiChatModel,
-    OpenAiResponsesConfig, OpenAiResponsesModel, OutboundConfig, OutboundTransport, SecretApiKey,
+    CustomHeaders, OpenAiChatConfig, OpenAiChatModel, OpenAiResponsesConfig, OpenAiResponsesModel,
+    OutboundTransport, SecretApiKey,
 };
 use minicore_host_runtime::model::{ModelCredentialSource, ModelDescriptor, ModelUsageSource};
-use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 /// The deployment's statically compiled registry. Keep one builder across
 /// reloads: agent-tool delegation scopes remain owned across public Turns.
 #[derive(Clone)]
 pub struct HostResourceBuilder {
-    scopes: Arc<ScopeManager>,
+    scopes: Arc<TeamManager>,
     workspaces: Arc<WorkspaceBindings>,
     extensions: ExtensionRegistry,
-    environment: crate::ToolEnvironmentExclusions,
+    environment: ToolEnvironmentExclusions,
     team_tails: TeamTailRegistry,
     session_prefixes: SessionPrefixCache,
 }
@@ -58,6 +59,14 @@ enum PreparedProvider {
 }
 
 impl HostResourceBuilder {
+    /// Bind a fresh builder to the target Host before preparing process extensions.
+    /// Existing explicit exclusions immediately join the shared set.
+    pub fn with_environment_exclusions(mut self, exclusions: ToolEnvironmentExclusions) -> Self {
+        exclusions.include(self.environment.names());
+        self.environment = exclusions;
+        self
+    }
+
     /// Exclude embedding-owned credential names from child environments, starting
     /// with the first process launch. Builder clones and reloads share this policy.
     pub fn with_excluded_env_names(self, names: impl IntoIterator<Item = String>) -> Self {
@@ -86,7 +95,7 @@ impl HostResourceBuilder {
     }
     pub fn new(extensions: ExtensionRegistry) -> Self {
         Self {
-            scopes: ScopeManager::new(),
+            scopes: TeamManager::new(),
             workspaces: Arc::default(),
             environment: Default::default(),
             extensions,
@@ -102,7 +111,7 @@ impl HostResourceBuilder {
     /// Explicitly read only the credential environment names in this candidate.
     /// Calling this method does not apply the result to any Host.
     pub async fn prepare(&self, config: HostConfig) -> Result<PreparedHostConfiguration, Fault> {
-        config.validate()?;
+        let plan = config.validate_candidate()?;
         let mut provider_keys = BTreeMap::new();
         let mut credential_sources = BTreeMap::new();
         for (name, provider) in &config.providers {
@@ -131,6 +140,7 @@ impl HostResourceBuilder {
             .transpose()?;
         self.prepare_with_sources(
             config,
+            plan,
             HostCredentials {
                 provider_keys,
                 remote_access_key,
@@ -148,25 +158,26 @@ impl HostResourceBuilder {
         config: HostConfig,
         credentials: HostCredentials,
     ) -> Result<PreparedHostConfiguration, Fault> {
-        config.validate()?;
-        self.prepare_with_sources(config, credentials, BTreeMap::new())
+        let plan = config.validate_candidate()?;
+        self.prepare_with_sources(config, plan, credentials, BTreeMap::new())
             .await
     }
 
     async fn prepare_with_sources(
         &self,
         config: HostConfig,
+        plan: crate::config::ExtensionPlan,
         credentials: HostCredentials,
         credential_sources: BTreeMap<String, ModelCredentialSource>,
     ) -> Result<PreparedHostConfiguration, Fault> {
         let mut extensions = self.extensions.candidate(&config)?;
         let launched = extensions
-            .launch_processes(&config, &self.environment)
+            .launch_processes(&config, &plan, &self.environment)
             .await;
         let processes = extensions.pending_processes();
         let result = match launched {
             Ok(()) => {
-                self.assemble(config, credentials, credential_sources, extensions)
+                self.assemble(config, plan, credentials, credential_sources, extensions)
                     .await
             }
             Err(error) => Err(error),
@@ -176,7 +187,7 @@ impl HostResourceBuilder {
                 candidate.environment = self.environment.clone();
                 if let Some(processes) = processes {
                     for process in &processes.instances {
-                        candidate = candidate.with_extension_instance(process.clone(), None);
+                        candidate = candidate.with_extension_instance(process.clone());
                     }
                     candidate.pending_processes = Some(processes);
                 }
@@ -194,6 +205,7 @@ impl HostResourceBuilder {
     async fn assemble(
         &self,
         config: HostConfig,
+        plan: crate::config::ExtensionPlan,
         mut credentials: HostCredentials,
         credential_sources: BTreeMap<String, ModelCredentialSource>,
         extensions: ExtensionRegistry,
@@ -244,7 +256,10 @@ impl HostResourceBuilder {
                 let endpoint = provider
                     .endpoint()
                     .ok_or_else(|| invalid(format!("provider {name} has an invalid baseurl")))?;
-                let network_name = config.effective_provider_network(provider).to_owned();
+                let network_name = config
+                    .effective_provider_network(provider)
+                    .ok_or_else(|| invalid("expected HTTP provider"))?
+                    .to_owned();
                 let transport = match networks.get(&network_name) {
                     Some(Ok(transport)) => transport.clone(),
                     Some(Err(fault)) => return Err(fault.clone()),
@@ -272,7 +287,7 @@ impl HostResourceBuilder {
                 return Err(invalid("credentials include an unconfigured provider name"));
             }
             let mut models = BTreeMap::new();
-            let mut model_providers = BTreeMap::new();
+            let mut http_model_providers = BTreeMap::new();
             let mut default_networks = BTreeMap::new();
             for settings in &config.models {
                 let provider = prepared_providers
@@ -310,7 +325,7 @@ impl HostResourceBuilder {
                             descriptor,
                             usage_source,
                         )?,
-                        DIRECT_NETWORK.to_owned(),
+                        None,
                     ),
                     PreparedProvider::External(source) => (
                         PreparedModel::External {
@@ -319,7 +334,7 @@ impl HostResourceBuilder {
                             provider: settings.provider.clone(),
                             provider_model: settings.provider_model.clone(),
                         },
-                        DIRECT_NETWORK.to_owned(),
+                        None,
                     ),
                     PreparedProvider::Http {
                         api: ProviderApi::ChatCompletions,
@@ -345,7 +360,7 @@ impl HostResourceBuilder {
                             .map_err(|error| {
                                 invalid(format!("model {}: {error}", settings.model))
                             })?;
-                        (built, network_name.clone())
+                        (built, Some(network_name.clone()))
                     }
                     PreparedProvider::Http {
                         api: ProviderApi::Responses,
@@ -380,14 +395,16 @@ impl HostResourceBuilder {
                             .map_err(|error| {
                                 invalid(format!("model {}: {error}", settings.model))
                             })?;
-                        (built, network_name.clone())
+                        (built, Some(network_name.clone()))
                     }
                     PreparedProvider::Http { .. } => {
                         unreachable!("external agents do not use HTTP providers")
                     }
                 };
-                model_providers.insert(settings.model.clone(), settings.provider.clone());
-                default_networks.insert(settings.model.clone(), network_name);
+                if let Some(network_name) = network_name {
+                    http_model_providers.insert(settings.model.clone(), settings.provider.clone());
+                    default_networks.insert(settings.model.clone(), network_name);
+                }
                 models.insert(settings.model.clone(), model);
             }
             // Prepare all declared network profiles so runtime `network.select`
@@ -406,24 +423,30 @@ impl HostResourceBuilder {
                 }
             }
             let access_key = credentials.remote_access_key;
+            let models = Arc::new(super::model::ModelCatalog::new(models));
             let resources = Arc::new(ProductionResources {
                 workspaces,
                 models,
-                model_providers,
+                http_model_providers,
                 default_networks,
                 networks,
                 network_overrides: std::sync::Mutex::new(BTreeMap::new()),
                 model_variants: std::sync::Mutex::new(BTreeMap::new()),
                 scopes,
                 enabled: config.tools.iter().map(|tool| tool.name.clone()).collect(),
-                prompts: config.prompts.clone(),
+                prompts: Arc::new(config.prompts.clone()),
                 model_retries: config.model_retries,
-                extensions,
+                extensions: Arc::new(extensions),
                 team_tails,
                 session_prefixes,
             });
-            let candidate =
-                PreparedHostConfiguration::new(config, resources, selected_specs, access_key)?;
+            let candidate = PreparedHostConfiguration::from_validated(
+                config,
+                plan,
+                resources,
+                selected_specs,
+                access_key,
+            )?;
             Ok(candidate.with_hooks(hooks)?.with_preparer(preparer))
         })
         .await
@@ -431,162 +454,10 @@ impl HostResourceBuilder {
     }
 }
 
-fn prepare_network(config: &HostConfig, name: &str) -> Result<OutboundTransport, Fault> {
-    if name == DIRECT_NETWORK {
-        return OutboundTransport::direct()
-            .map_err(|err| invalid(format!("network {DIRECT_NETWORK}: {err}")));
-    }
-    let settings = config.network.get(name).ok_or_else(|| {
-        invalid(format!(
-            "network profile {name:?} is not defined in network"
-        ))
-    })?;
-
-    let proxy = match config
-        .inline_secrets
-        .network_proxy(name)
-        .or(settings.proxy.as_deref())
-    {
-        None => None,
-        Some(raw) => {
-            let resolved = resolve_dollar_field(raw, &format!("network {name} proxy"))?;
-            let trimmed = resolved.trim();
-            if trimmed.is_empty() {
-                return Err(invalid(format!("network {name}: proxy value is empty")));
-            }
-            Some(trimmed.to_owned())
-        }
-    };
-
-    let no_proxy = match settings.no_proxy.as_deref() {
-        None => None,
-        Some(raw) => {
-            let resolved = resolve_dollar_field(raw, &format!("network {name} no_proxy"))?;
-            if resolved.chars().any(char::is_control) {
-                return Err(invalid(format!(
-                    "network {name}: no_proxy contains control characters"
-                )));
-            }
-            let trimmed = resolved.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_owned())
-        }
-    };
-
-    let ca_pem = match settings.ca_cert_file.as_deref() {
-        None => None,
-        Some(raw) => {
-            let resolved = resolve_dollar_field(raw, &format!("network {name} ca_cert_file"))?;
-            let trimmed = resolved.trim();
-            if trimmed.is_empty() || trimmed.contains('\0') || !Path::new(trimmed).is_absolute() {
-                return Err(invalid(format!(
-                    "network {name}: ca_cert_file must resolve to an absolute file path"
-                )));
-            }
-            let bytes = std::fs::read(trimmed).map_err(|err| {
-                invalid(format!(
-                    "network {name}: cannot read ca_cert_file {trimmed}: {err}"
-                ))
-            })?;
-            Some(bytes)
-        }
-    };
-
-    let connect_timeout = settings
-        .connect_timeout_ms
-        .map(Duration::from_millis)
-        .unwrap_or(DEFAULT_CONNECT_TIMEOUT);
-
-    OutboundTransport::new(OutboundConfig {
-        proxy,
-        no_proxy,
-        ca_pem,
-        connect_timeout,
-        system_certs: true,
-    })
-    .map(|transport| transport.with_name(name))
-    .map_err(|err| invalid(format!("network {name}: {err}")))
-}
-
-fn prepare_provider_headers(
-    config: &HostConfig,
-    provider_name: &str,
-    provider: &ProviderSettings,
-) -> Result<CustomHeaders, Fault> {
-    let mut headers = CustomHeaders::new();
-    for entry in &provider.headers {
-        match entry {
-            ProviderHeaderEntry::Pair { name, value } => {
-                let resolved_name = match name {
-                    HeaderStringSource::Literal(lit) => lit.clone(),
-                    HeaderStringSource::Env(env) => std::env::var(env).map_err(|_| {
-                        invalid(format!(
-                            "provider {provider_name}: header key environment variable {env} is unavailable"
-                        ))
-                    })?,
-                };
-                let (resolved_value, sensitive) = match value {
-                    HeaderValueSource::Inline(index) => {
-                        let lit = config.inline_secrets.header_literal(*index).ok_or_else(
-                            || {
-                                invalid(format!(
-                                    "provider {provider_name}: inline header value is unavailable"
-                                ))
-                            },
-                        )?;
-                        (lit.to_owned(), false)
-                    }
-                    HeaderValueSource::Env(env) => {
-                        let val = std::env::var(env).map_err(|_| {
-                            invalid(format!(
-                                "provider {provider_name}: header environment variable {env} is unavailable"
-                            ))
-                        })?;
-                        (val, true)
-                    }
-                };
-                headers
-                    .insert(&resolved_name, &resolved_value, sensitive)
-                    .map_err(|err| invalid(format!("provider {provider_name}: {err}")))?;
-            }
-            ProviderHeaderEntry::EnvLine { env } => {
-                let line = std::env::var(env).map_err(|_| {
-                    invalid(format!(
-                        "provider {provider_name}: header environment variable {env} is unavailable"
-                    ))
-                })?;
-                let (raw_name, raw_val) = line.split_once(':').ok_or_else(|| {
-                    invalid(format!(
-                        "provider {provider_name}: header environment variable {env} must use \"Name: Value\" format"
-                    ))
-                })?;
-                headers
-                    .insert(raw_name, raw_val, true)
-                    .map_err(|err| invalid(format!("provider {provider_name}: {err}")))?;
-            }
-        }
-    }
-    Ok(headers)
-}
-
-fn resolve_dollar_field(raw: &str, label: &str) -> Result<String, Fault> {
-    match parse_dollar_value(raw.trim()).map_err(|err| invalid(format!("{label}: {err}")))? {
-        DollarValue::Literal(lit) => Ok(lit.into_owned()),
-        DollarValue::Env(env) => std::env::var(env).map_err(|_| {
-            invalid(format!(
-                "{label}: environment variable {env} is unavailable"
-            ))
-        }),
-    }
-}
-
 impl HostConfigurationPreparer for HostResourceBuilder {
     fn prepare(&self, config: HostConfig) -> HostConfigurationFuture<'_> {
         Box::pin(HostResourceBuilder::prepare(self, config))
     }
-}
-
-fn invalid(message: impl Into<String>) -> Fault {
-    Fault::new(FaultKind::HostConfigInvalid, message)
 }
 
 #[cfg(test)]

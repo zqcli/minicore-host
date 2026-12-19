@@ -275,27 +275,4 @@ impl Host {
         }
         results
     }
-
-    pub(super) async fn reconcile_missing_session_models_owned(
-        self: &Arc<Self>,
-    ) -> Result<(), Fault> {
-        let host_cfg = self.configuration.snapshot().config.clone();
-        if host_cfg.models.is_empty() {
-            return Ok(());
-        }
-        let agents: Vec<_> = self.lock_state().agents.values().cloned().collect();
-        let mut first = None;
-        for agent in agents {
-            let defs = agent.configuration_info_owned().config.session_defaults;
-            for session in agent.session_handles() {
-                if let Err(f) = session
-                    .reconcile_missing_model_owned(&host_cfg, &defs)
-                    .await
-                {
-                    first.get_or_insert(f);
-                }
-            }
-        }
-        first.map_or(Ok(()), Err)
-    }
 }

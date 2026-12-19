@@ -3,13 +3,13 @@
 //! compaction receives only model resources, declarations and a frozen prompt.
 use crate::extensions::ExtensionRegistry;
 use crate::local_tools::{BoundLocalTools, is_local_tool_name, local_tool_spec};
-pub(super) use crate::runtime_resources::external_agent::PreparedModel;
+pub(super) use crate::runtime_resources::model::PreparedModel;
 use crate::runtime_resources::{
     approval,
     prompt::{BoundPrompt, SessionPrefixCache, TeamTailRegistry},
     workspaces::WorkspaceBindings,
 };
-use crate::tools::{AgentTool, ScopeManager, agent_tool_spec};
+use crate::team::{AgentTool, TeamManager, agent_tool_spec};
 use crate::workspace::Workspace;
 use crate::{
     BoundCompactionResources, BoundResources, CompactionPrompts, CompactionResourceFuture,
@@ -35,17 +35,17 @@ use std::{
 
 pub(crate) struct ProductionResources {
     pub(super) workspaces: Arc<WorkspaceBindings>,
-    pub(super) models: BTreeMap<ModelRef, PreparedModel>,
-    pub(super) model_providers: BTreeMap<ModelRef, String>,
+    pub(super) models: Arc<super::model::ModelCatalog>,
+    pub(super) http_model_providers: BTreeMap<ModelRef, String>,
     pub(super) default_networks: BTreeMap<ModelRef, String>,
     pub(super) networks: BTreeMap<String, Result<OutboundTransport, Fault>>,
     pub(super) network_overrides: Mutex<BTreeMap<String, String>>,
     pub(super) model_variants: Mutex<BTreeMap<(ModelRef, String), Arc<dyn Model>>>,
-    pub(super) scopes: Arc<ScopeManager>,
+    pub(super) scopes: Arc<TeamManager>,
     pub(super) enabled: std::collections::BTreeSet<String>,
-    pub(super) prompts: HostPrompts,
+    pub(super) prompts: Arc<HostPrompts>,
     pub(super) model_retries: u8,
-    pub(super) extensions: ExtensionRegistry,
+    pub(super) extensions: Arc<ExtensionRegistry>,
     pub(super) team_tails: TeamTailRegistry,
     pub(super) session_prefixes: SessionPrefixCache,
 }
@@ -56,11 +56,7 @@ impl ProductionResources {
             .validate()
             .map_err(|error| session_invalid(error.to_string()))?;
         let model = self.models.get(&config.model).ok_or_else(|| {
-            let available: Vec<&str> = self
-                .models
-                .keys()
-                .map(minicore_host_protocol::ModelRef::as_str)
-                .collect();
+            let available = self.models.names();
             if available.is_empty() {
                 missing(format!("model {} is not configured", config.model))
             } else {
@@ -167,6 +163,7 @@ impl ProductionResources {
                 let source = binding.source();
                 let tool = provider.bind(
                     id,
+                    spec,
                     crate::extensions::ToolBindContext {
                         workspace: workspace.map(|ws| ws.root().to_path_buf()),
                         cancel: self.extensions.token(),
@@ -196,7 +193,7 @@ impl ProductionResources {
     }
 
     fn active_override_for(&self, model: &ModelRef) -> Option<String> {
-        let provider = self.model_providers.get(model)?;
+        let provider = self.http_model_providers.get(model)?;
         self.network_overrides
             .lock()
             .expect("network overrides mutex poisoned")
@@ -338,20 +335,17 @@ impl ResourceResolver for ProductionResources {
     ) -> Option<&crate::extensions::CommandBinding> {
         self.extensions.command(id, name)
     }
-    fn prepare_external_compaction<'a>(
-        &'a self,
-        request: &'a crate::ExternalAgentCompactionRequest,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Fault>> + Send + 'a>> {
-        Box::pin(async move {
-            let _ = self.validate_external_agent_compaction(request).await?;
-            Ok(())
-        })
+    fn prepare_external_compaction(
+        &self,
+        request: crate::ExternalAgentCompactionRequest,
+    ) -> crate::ExternalCompactionPreparation<'_> {
+        Box::pin(self.prepare_external_agent_compaction(request))
     }
     fn compact_external_session(
         self: Arc<Self>,
-        request: crate::ExternalAgentCompactionRequest,
+        prepared: crate::PreparedExternalCompaction,
     ) -> crate::ExternalAgentCompactionFuture {
-        Box::pin(async move { self.prepare_external_agent_compaction(request).await })
+        Box::pin(async move { self.dispatch_external_compaction(prepared).await })
     }
     fn resolve_for_external_agent<'a>(
         &'a self,
@@ -365,6 +359,20 @@ impl ResourceResolver for ProductionResources {
         self.extensions.close_session(session_id);
         self.session_prefixes.invalidate(session_id);
         self.team_tails.remove(session_id);
+    }
+    fn builtin_drivers(&self) -> Vec<Arc<dyn crate::extensions::ExternalAgentDriver>> {
+        self.extensions.builtin_drivers()
+    }
+    fn take_external_session(
+        &self,
+        session_id: &SessionId,
+    ) -> Option<(
+        crate::extensions::ExternalSessionKey,
+        Arc<dyn crate::extensions::ExternalAgentDriver>,
+    )> {
+        self.session_prefixes.invalidate(session_id);
+        self.team_tails.remove(session_id);
+        self.extensions.take_session(session_id)
     }
 
     fn invalidate_session_prefix(&self, session_id: &SessionId) {
@@ -537,16 +545,12 @@ impl ResourceResolver for ProductionResources {
         }
     }
 
-    fn set_network_overrides(&self, providers: BTreeMap<String, String>) -> Result<(), Fault> {
-        for name in providers.values() {
-            self.check_network(name)?;
-        }
+    fn apply_network_overrides(&self, providers: BTreeMap<String, String>) {
         let mut overrides = self
             .network_overrides
             .lock()
             .expect("network overrides mutex poisoned");
         *overrides = providers;
-        Ok(())
     }
 
     fn compaction_prompts(&self) -> CompactionPrompts {

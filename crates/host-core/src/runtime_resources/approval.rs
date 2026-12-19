@@ -2,7 +2,7 @@
 //! for built-in local tools and validated five-action agent classification.
 //! There is no approval cache or second interaction owner.
 use crate::local_tools::{PatchInput, is_in_output_log_dir, parse_patch, resolve_policy_path};
-use crate::tools::AgentAction;
+use crate::team::AgentAction;
 use minicore_host_protocol::{ApprovalMode, ApprovalRisk};
 use minicore_host_runtime::tools::{
     ApprovalRequest, ToolDecision, ToolPolicy, ToolPolicyError, ToolPolicyRequest,

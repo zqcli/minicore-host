@@ -77,11 +77,15 @@ impl Host {
                 )
             })?;
             if let Some(p) = &req.provider
-                && !cur.config.providers.contains_key(p)
+                && cur
+                    .config
+                    .providers
+                    .get(p)
+                    .is_none_or(|provider| !provider.api.uses_http())
             {
                 return Err(err(
                     FaultKind::HostConfigInvalid,
-                    format!("provider {p:?} is not configured"),
+                    format!("provider {p:?} is not a configured HTTP provider"),
                 ));
             }
             if let Some(n) = &req.network {
@@ -102,18 +106,23 @@ impl Host {
                     next.remove(p);
                 }
                 (None, Some(n)) => {
-                    for p in cur.config.providers.keys() {
+                    for (p, provider) in &cur.config.providers {
+                        if !provider.api.uses_http() {
+                            continue;
+                        }
                         next.insert(p.clone(), n.clone());
                     }
                 }
                 (None, None) => next.clear(),
             }
-            res.set_network_overrides(next.clone())?;
+            res.validate_network_overrides(&next)?;
+            res.apply_network_overrides(next.clone());
             st.provider_network_overrides = next;
             let (default_network, active_network) = match &req.provider {
                 Some(p) => (
                     cur.config
                         .effective_provider_network(&cur.config.providers[p])
+                        .expect("validated HTTP provider")
                         .to_owned(),
                     st.provider_network_overrides.get(p).cloned(),
                 ),

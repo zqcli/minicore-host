@@ -90,14 +90,7 @@ impl Host {
         idx: u64,
         req: &TextReadRequest,
     ) -> Result<ModelTextSnapshot, Fault> {
-        let s = self.session(c, t)?;
-        let info = s.turn_info(c, tid)?;
-        let data = s.output_read(c, tid, Some(idx), None, req)?;
-        let turn = TurnIdentity {
-            session: self.session_identity(t),
-            turn_id: tid.clone(),
-            load_id: Some(info.load_id),
-        };
+        let (turn, data) = self.session(c, t)?.turn_output_read(c, tid, idx, req)?;
         Ok(ModelTextSnapshot {
             source: ModelOutputIdentity {
                 turn,
@@ -114,9 +107,9 @@ impl Host {
         tool: &ToolCallRef,
         req: &TextReadRequest,
     ) -> Result<ToolTextSnapshot, Fault> {
-        let s = self.session(c, t)?;
-        let (source, _) = s.tool_get(c, &tool.turn_id, &tool.tool_call_id)?;
-        let data = s.output_read(c, &tool.turn_id, None, Some(&tool.tool_call_id), req)?;
+        let (source, data) =
+            self.session(c, t)?
+                .toolcall_output_read(c, &tool.turn_id, &tool.tool_call_id, req)?;
         Ok(ToolTextSnapshot { source, data })
     }
 

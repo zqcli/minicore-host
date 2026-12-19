@@ -12,6 +12,8 @@ use crate::{BoundExternalAgentResources, BoundResources, PreparedTurnBinding, Re
 use minicore_host_protocol::*;
 pub use minicore_host_protocol::{HostReloadResult, RestartField};
 use minicore_host_runtime::tools::ToolSpec;
+mod close_routes;
+pub(crate) use close_routes::ExternalCloseRoutes;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
@@ -53,7 +55,8 @@ pub type HostConfigurationFuture<'a> = std::pin::Pin<
 pub struct PreparedHostConfiguration {
     pub(crate) pending_processes: Option<crate::extensions::PendingProcesses>,
     pub(crate) environment: ToolEnvironmentExclusions,
-    pub(crate) instances: Vec<(Arc<dyn ExtensionInstance>, Option<String>)>,
+    pub(crate) credential_names: BTreeSet<String>,
+    pub(crate) instances: Vec<Arc<dyn ExtensionInstance>>,
     pub(crate) hooks: Arc<crate::HookRegistry>,
     pub(crate) config: HostConfig,
     pub(crate) resources: Arc<dyn ResourceResolver>,
@@ -74,10 +77,20 @@ impl PreparedHostConfiguration {
     pub fn new(
         config: HostConfig,
         resources: Arc<dyn ResourceResolver>,
+        tools: Vec<ToolSpec>,
+        access_key: Option<String>,
+    ) -> Result<Self, Fault> {
+        let plan = config.validate_candidate()?;
+        Self::from_validated(config, plan, resources, tools, access_key)
+    }
+
+    pub(crate) fn from_validated(
+        config: HostConfig,
+        plan: crate::config::ExtensionPlan,
+        resources: Arc<dyn ResourceResolver>,
         mut tools: Vec<ToolSpec>,
         access_key: Option<String>,
     ) -> Result<Self, Fault> {
-        config.validate()?;
         if access_key.as_ref().is_some_and(|key| key.trim().is_empty())
             || config.remote.access_key_env.is_some() != access_key.is_some()
         {
@@ -103,6 +116,7 @@ impl PreparedHostConfiguration {
         Ok(Self {
             pending_processes: None,
             environment: ToolEnvironmentExclusions::default(),
+            credential_names: plan.credentials,
             instances: vec![],
             hooks: Arc::default(),
             directories: Arc::new(
@@ -123,12 +137,8 @@ impl PreparedHostConfiguration {
         Ok(())
     }
     /// Register a physical instance owned by this publication's supervisor.
-    pub fn with_extension_instance(
-        mut self,
-        instance: Arc<dyn ExtensionInstance>,
-        settings_key: Option<String>,
-    ) -> Self {
-        self.instances.push((instance, settings_key));
+    pub(crate) fn with_extension_instance(mut self, instance: Arc<dyn ExtensionInstance>) -> Self {
+        self.instances.push(instance);
         self
     }
     /// Add hooks without replacing gates already registered by packages.
@@ -177,11 +187,14 @@ impl ToolEnvironmentExclusions {
 }
 
 pub(crate) struct ConfigurationOwner {
+    pub(crate) close_routes: Arc<ExternalCloseRoutes>,
     pub(crate) supervisor: Arc<ExtensionRuntimeSupervisor>,
     pub(crate) tool_environment: ToolEnvironmentExclusions,
     pub(crate) state: Mutex<ConfigurationState>,
     #[cfg(test)]
     pub(crate) save_gate: Mutex<Option<Arc<tests::SaveGate>>>,
+    #[cfg(test)]
+    pub(crate) publish_gate: Mutex<Option<Arc<tests::SaveGate>>>,
 }
 pub(crate) struct ConfigurationState {
     pub(crate) preparer: Option<Arc<dyn HostConfigurationPreparer>>,
@@ -220,14 +233,18 @@ impl ConfigurationOwner {
         if let Some(processes) = candidate.pending_processes {
             processes.published();
         }
-        candidate
-            .environment
-            .include(candidate.config.credential_environment_names());
+        candidate.environment.include(candidate.credential_names);
+        let builtin_drivers = candidate.resources.builtin_drivers();
+        let close_routes = Arc::new(ExternalCloseRoutes::default());
+        close_routes.record_resolver(&candidate.resources, builtin_drivers);
         let owner = Arc::new(Self {
             supervisor,
+            close_routes,
             tool_environment: candidate.environment,
             #[cfg(test)]
             save_gate: Mutex::new(None),
+            #[cfg(test)]
+            publish_gate: Mutex::new(None),
             state: Mutex::new(ConfigurationState {
                 preparer: candidate.preparer,
                 snapshot: Arc::new(PublishedConfiguration {
@@ -332,8 +349,17 @@ impl ConfigurationOwner {
     pub(crate) async fn shutdown(&self) -> Result<(), Fault> {
         let resources = self.current();
         self.supervisor.begin_graceful_shutdown();
-        let result = resources?.shutdown().await;
-        self.supervisor.shutdown().await.and(result)
+        let current_builtins = resources
+            .as_ref()
+            .map(|r| r.builtin_drivers())
+            .unwrap_or_default();
+        let result = match resources {
+            Ok(resources) => resources.shutdown().await,
+            Err(fault) => Err(fault),
+        };
+        let result = self.supervisor.shutdown().await.and(result);
+        let extra = self.close_routes.shutdown_remaining(current_builtins).await;
+        result.and(extra)
     }
 }
 
@@ -360,6 +386,21 @@ impl<R: ResourceResolver> From<Arc<R>> for OwnerResources {
     }
 }
 impl OwnerResources {
+    pub(crate) fn close_routes(&self) -> Option<Arc<ExternalCloseRoutes>> {
+        match self {
+            Self::Published(owner) => Some(Arc::clone(&owner.close_routes)),
+            Self::Direct(_) => None,
+        }
+    }
+
+    /// Direct resolvers have no Host publication history and start with an empty set.
+    pub(crate) fn tool_environment_exclusions(&self) -> ToolEnvironmentExclusions {
+        match self {
+            Self::Published(owner) => owner.tool_environment.clone(),
+            Self::Direct(_) => ToolEnvironmentExclusions::default(),
+        }
+    }
+
     pub(crate) fn current(&self) -> Result<Arc<dyn ResourceResolver>, Fault> {
         match self {
             Self::Published(owner) => owner.current(),
@@ -405,8 +446,10 @@ impl OwnerResources {
             Self::Published(owner) => owner,
         };
         let snapshot = binding.snapshot.clone().unwrap_or_else(|| owner.snapshot());
+        let mut resolver_binding = binding.into_resolver_binding();
+        resolver_binding.close_routes = Some(Arc::clone(&owner.close_routes));
         let result = ConfigurationOwner::resources(&snapshot)?
-            .resolve_for_external_agent(config, binding.into_resolver_binding())
+            .resolve_for_external_agent(config, resolver_binding)
             .await?;
         owner.check_revision(snapshot.revision)?;
         Ok(result)
@@ -427,8 +470,9 @@ impl OwnerResources {
             .await
     }
     pub(crate) fn close_external_session(&self, session_id: &SessionId) {
-        if let Ok(resources) = self.current() {
-            resources.close_external_session(session_id);
+        match self {
+            Self::Direct(resources) => resources.close_external_session(session_id),
+            Self::Published(owner) => owner.close_routes.close_session(session_id),
         }
     }
 }

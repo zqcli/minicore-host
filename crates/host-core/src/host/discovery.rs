@@ -54,7 +54,7 @@ impl Host {
         }
         let caps = HostCapabilities {
             storage_modes,
-            configuration_reload: cfg.preparer.is_some(),
+            configuration_reload: self.can_reload_directory(&cfg),
         };
         let res = HostResourceSummary {
             config_revision: cur.revision,
@@ -78,14 +78,19 @@ impl Host {
         req: &AgentListRequest,
     ) -> Result<AgentListPage, Fault> {
         crate::discovery::validate_list_limit(req.limit)?;
+        use std::ops::Bound::{Excluded, Unbounded};
         let agents: Vec<_> = self.access.read(c, || {
-            Ok(self.lock_state().agents.values().cloned().collect())
+            let start = req.cursor.as_ref().map_or(Unbounded, Excluded);
+            Ok(self
+                .lock_state()
+                .agents
+                .range((start, Unbounded))
+                .take(req.limit.unwrap_or(usize::MAX).saturating_add(1))
+                .map(|(_, agent)| agent.clone())
+                .collect())
         })?;
         let (mut items, mut next_cursor) = (Vec::new(), None);
         for agent in agents {
-            if req.cursor.as_ref().is_some_and(|cur| &agent.id <= cur) {
-                continue;
-            }
             if req.limit == Some(items.len()) {
                 next_cursor = items.last().map(|i: &AgentSummary| i.id.clone());
                 break;

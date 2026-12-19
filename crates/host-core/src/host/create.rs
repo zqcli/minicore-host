@@ -80,9 +80,9 @@ impl Host {
             let id = AgentId::new().map_err(|e| ferr!(HostInternalUnexpected, e.to_string()))?;
             let msg_id = req.initial_message.as_ref().map(|v| v.message_id.clone());
             let steps = AgentCreateSteps {
-                agent: CreateStep::Running,
-                session: CreateStep::Pending,
-                message: msg_id.as_ref().map(|_| CreateStep::Pending),
+                agent: CreateStep::Running {},
+                session: CreateStep::Pending {},
+                message: msg_id.as_ref().map(|_| CreateStep::Pending {}),
             };
             let initial = AgentCreateReceipt {
                 host_id: self.id.clone(),
@@ -189,14 +189,15 @@ impl Host {
                 );
                 let mut s = r.result.steps.clone();
                 if !s.agent.succeeded() {
-                    (s.agent, s.session) = (CreateStep::Failed { error }, CreateStep::NotAttempted);
+                    (s.agent, s.session) =
+                        (CreateStep::Failed { error }, CreateStep::NotAttempted {});
                 } else if !s.session.succeeded() {
                     s.session = CreateStep::Failed { error };
                 } else if s.message.is_some() {
                     s.message = Some(CreateStep::Failed { error });
                 }
                 if !s.session.succeeded() && s.message.is_some() {
-                    s.message = Some(CreateStep::NotAttempted);
+                    s.message = Some(CreateStep::NotAttempted {});
                 }
                 r.result = AgentCreateResult::without_delivery(s);
                 (r, Some(d))
@@ -296,8 +297,11 @@ impl Host {
             let mut st = self.lock_state();
             st.agents.insert(id.clone(), Arc::clone(&agent));
             let r = st.creations.get_mut(&id).expect("registered creation");
-            (r.agent_id, r.result.steps.agent, r.result.steps.session) =
-                (Some(id.clone()), CreateStep::Succeeded, CreateStep::Running);
+            (r.agent_id, r.result.steps.agent, r.result.steps.session) = (
+                Some(id.clone()),
+                CreateStep::Succeeded {},
+                CreateStep::Running {},
+            );
         }
         self.agent_created_record(
             Context {
@@ -329,7 +333,7 @@ impl Host {
             .clone();
         r.session_id = s.session_id;
         let steps = AgentCreateSteps {
-            agent: CreateStep::Succeeded,
+            agent: CreateStep::Succeeded {},
             session: s.result.steps.session,
             message: s.result.steps.message,
         };

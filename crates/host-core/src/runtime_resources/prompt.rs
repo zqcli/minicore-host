@@ -1,13 +1,14 @@
 //! Frozen Host, Role, Agent, canonical Workspace, and Turn-static delegation
 //! context for model prompts. History preparation continues through core's
 //! existing provenance adapter.
+use super::resolver::ProductionResources;
 pub(super) use crate::runtime_resources::prompt_cache::{PrefixConfigKey, SessionPrefixCache};
 use crate::runtime_resources::team_tail::TeamTailAttachment;
 pub(super) use crate::runtime_resources::team_tail::TeamTailRegistry;
-use crate::tools::ScopeManager;
+use crate::team::TeamManager;
 use crate::workspace::Workspace;
-use crate::{AgentInfo, TurnCapability, TurnSource};
-use minicore_host_protocol::SessionId;
+use crate::{AgentInfo, PreparedTurnBinding, TurnCapability, TurnSource};
+use minicore_host_protocol::{SessionConfig, SessionId};
 use minicore_host_runtime::{
     model::ModelMessage,
     prompt::{PromptFuture, PromptProvider, PromptRequest},
@@ -37,9 +38,9 @@ fn wrap_session_context(payload: serde_json::Map<String, Value>) -> String {
 /// steps and reloads until compaction.
 pub(super) struct AgentPromptContext {
     pub(super) source: TurnSource,
-    pub(super) models: Vec<String>,
+    pub(super) models: Arc<[String]>,
     pub(super) capability: TurnCapability,
-    pub(super) scopes: Arc<ScopeManager>,
+    pub(super) scopes: Arc<TeamManager>,
     pub(super) subagent_protocol: Arc<str>,
     pin: Option<(SessionPrefixCache, SessionId, PrefixConfigKey)>,
     cached: OnceLock<Vec<ModelMessage>>,
@@ -48,9 +49,9 @@ pub(super) struct AgentPromptContext {
 impl AgentPromptContext {
     pub(super) fn new(
         source: TurnSource,
-        models: Vec<String>,
+        models: Arc<[String]>,
         capability: TurnCapability,
-        scopes: Arc<ScopeManager>,
+        scopes: Arc<TeamManager>,
         subagent_protocol: Arc<str>,
     ) -> Self {
         let subagent_protocol = if subagent_protocol.contains('\r') {
@@ -205,13 +206,13 @@ fn instruction_sections(role: &str, instructions: &str) -> Vec<String> {
     out
 }
 
-/// Shared `<session_context>` builder used by native prompts, external agent
-/// `systemPrompt.append`, and MCP `agent` tool fallback descriptions.
+/// Shared `<session_context>` builder used by native prompts and external agent
+/// `systemPrompt.append`.
 fn render_session_context(
     source: &TurnSource,
     models: &[String],
     capability: &TurnCapability,
-    scopes: &ScopeManager,
+    scopes: &TeamManager,
 ) -> (String, bool) {
     let infos = capability.agent_infos().unwrap_or_default();
     let self_agent = infos
@@ -229,7 +230,7 @@ fn render_session_context(
     payload.insert("agent_id".into(), json!(source.session.agent_id));
     payload.insert("session_id".into(), json!(source.session.session_id));
     if include_catalog {
-        let available = crate::tools::available_agents_from_infos(&infos, &source.session.agent_id);
+        let available = crate::team::available_agents_from_infos(&infos, &source.session.agent_id);
         payload.insert("available_models".into(), json!(models));
         payload.insert("available_agents".into(), json!(available));
     }
@@ -277,7 +278,7 @@ pub(super) fn build_external_agent_context(
     source: &TurnSource,
     models: &[String],
     capability: &TurnCapability,
-    scopes: &ScopeManager,
+    scopes: &TeamManager,
     subagent_protocol: &str,
 ) -> String {
     let (context_block, is_delegated) = render_session_context(source, models, capability, scopes);
@@ -296,18 +297,6 @@ pub(super) fn build_external_agent_context(
         }
     }
     context_block
-}
-
-/// Fallback runtime agent-directory JSON appended to the MCP `agent` tool's
-/// description ONLY when an external agent does not advertise `systemPrompt.append`.
-pub(super) fn build_mcp_agent_context_note(
-    source: &TurnSource,
-    models: &[String],
-    capability: &TurnCapability,
-    scopes: &ScopeManager,
-) -> String {
-    let (context_line, _) = render_session_context(source, models, capability, scopes);
-    format!("\n\n{context_line}")
 }
 
 impl PromptProvider for BoundPrompt {
@@ -340,6 +329,91 @@ impl PromptProvider for BoundPrompt {
                 .map(|indices| indices.into_iter().map(|i| prefix_len + i).collect());
             Ok(prompt)
         })
+    }
+}
+
+impl ProductionResources {
+    pub(super) fn build_native_prompt(
+        &self,
+        config: &SessionConfig,
+        binding: Option<&PreparedTurnBinding>,
+        workspace: Option<Arc<Workspace>>,
+        use_cache: bool,
+    ) -> (
+        BoundPrompt,
+        Option<(SessionId, PrefixConfigKey, Vec<ModelMessage>)>,
+    ) {
+        let agent_binding = binding.and_then(|binding| {
+            config
+                .tools
+                .iter()
+                .any(|tool| tool.name == "agent")
+                .then(|| {
+                    (
+                        binding.source().clone(),
+                        binding.capability(),
+                        Arc::clone(&self.scopes),
+                    )
+                })
+        });
+        let pin_target = binding.map(|b| {
+            (
+                b.source().session.session_id.clone(),
+                PrefixConfigKey::from_config(config),
+            )
+        });
+        let pinned = pin_target.as_ref().and_then(|(session_id, key)| {
+            if !use_cache {
+                self.session_prefixes.invalidate(session_id);
+                return None;
+            }
+            self.session_prefixes.get_native_prefix(session_id, key)
+        });
+        let (mut prompt, pending_pin) = if let Some(prefix) = pinned {
+            (BoundPrompt::from_prefix(prefix, workspace), None)
+        } else {
+            let built = BoundPrompt::new(
+                &self.prompts.host,
+                &config.role.instructions,
+                &config.instructions,
+                workspace,
+            );
+            let pin = pin_target
+                .as_ref()
+                .map(|(id, key)| (id.clone(), key.clone(), built.prefix().to_vec()));
+            (built, pin)
+        };
+        if let Some((source, capability, scopes)) = agent_binding {
+            let tail_session = source.session.clone();
+            let tail_scopes = Arc::clone(&scopes);
+            let tail_capability = capability.clone();
+            if let Some(context) = pin_target.as_ref().and_then(|(session_id, key)| {
+                self.session_prefixes
+                    .get_native_agent_context(session_id, key)
+            }) {
+                prompt = prompt.with_pinned_agent_context(context);
+            } else {
+                let models = self.models.names().clone();
+                let mut context = AgentPromptContext::new(
+                    source,
+                    models,
+                    capability,
+                    scopes,
+                    Arc::from(self.prompts.effective_subagent()),
+                );
+                if let Some((session_id, key)) = pin_target {
+                    context =
+                        context.with_prefix_pin(self.session_prefixes.clone(), session_id, key);
+                }
+                prompt = prompt.with_agent_context(context);
+            }
+            let session_id = tail_session.session_id.clone();
+            let snapshot: Arc<dyn Fn() -> Option<String> + Send + Sync> = Arc::new(move || {
+                tail_scopes.render_current_team_block(&tail_session, &tail_capability)
+            });
+            prompt = prompt.with_team_tail(session_id, self.team_tails.clone(), snapshot);
+        }
+        (prompt, pending_pin)
     }
 }
 

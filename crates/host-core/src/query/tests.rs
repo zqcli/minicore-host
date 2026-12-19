@@ -32,8 +32,11 @@ fn user(position: u64) -> TurnRecordData {
         position,
         recorded_at: Timestamp::now(),
         response_index: None,
-        item: HistoryItemData::Summary {
+        item: HistoryItemData::Compaction {
             text: "fixture".into(),
+            source_position: position,
+            covered_items: 1,
+            context_tokens: None,
         },
     })
 }

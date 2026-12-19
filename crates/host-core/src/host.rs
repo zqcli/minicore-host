@@ -78,6 +78,11 @@ pub(super) struct HostState {
     configuration_creation_failures: BTreeMap<String, Fault>,
 }
 impl Host {
+    /// Local SDK only: live, cumulative credential names for child-process filtering.
+    pub fn tool_environment_exclusions(&self) -> crate::ToolEnvironmentExclusions {
+        self.configuration.tool_environment.clone()
+    }
+
     pub(super) fn lock_state(&self) -> std::sync::MutexGuard<'_, HostState> {
         self.state.lock().expect("Host mutex poisoned")
     }

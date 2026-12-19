@@ -76,7 +76,7 @@ async fn published_names_are_cumulative_deduplicated_and_host_local() {
         Some("TASK066_NETWORK_A"),
     )))
     .unwrap();
-    let view = host.configuration.tool_environment.clone();
+    let view = host.tool_environment_exclusions();
     host.exclude_tool_environment_variable("TASK066_EMBEDDER");
     let original = [
         "TASK066_EMBEDDER",
@@ -86,7 +86,7 @@ async fn published_names_are_cumulative_deduplicated_and_host_local() {
     ];
     names(&view, &original);
     let other = Host::memory_configured(prepared(config(&["TASK066_OTHER"], None))).unwrap();
-    let other_view = other.configuration.tool_environment.clone();
+    let other_view = other.tool_environment_exclusions();
     let candidate = prepared(config(&["TASK066_MODEL_NEW"], None));
     names(&view, &original); // Construction alone cannot publish a candidate.
     let connection = host.connect().unwrap();
@@ -145,7 +145,7 @@ async fn preparation_failure_and_restart_candidate_do_not_publish_names() {
     let _configuration_directory = reload_tests::bind_directory(&host);
     let connection = host.connect().unwrap();
     let caller = connection.caller();
-    let view = host.configuration.tool_environment.clone();
+    let view = host.tool_environment_exclusions();
     let operation = OperationId::new().unwrap();
     reload_tests::write_candidate(
         &host,
@@ -189,7 +189,7 @@ async fn preparation_failure_and_restart_candidate_do_not_publish_names() {
         .unwrap();
     assert!(matches!(result, HostReloadResult::RestartRequired { .. }));
     names(&view, &["TASK066_OLD"]);
-    names(&other.configuration.tool_environment, &["TASK066_OLD"]);
+    names(&other.tool_environment_exclusions(), &["TASK066_OLD"]);
     assert_eq!(host.config_get(&caller).unwrap().config_revision, 0);
 }
 
@@ -205,7 +205,7 @@ async fn save_in_progress_and_conflict_leave_policy_unchanged_until_publication(
     .unwrap();
     let connection = host.connect().unwrap();
     let caller = connection.caller();
-    let view = host.configuration.tool_environment.clone();
+    let view = host.tool_environment_exclusions();
     let gate = tests::gate(&host);
     let pending = {
         let host = host.clone();
@@ -247,7 +247,7 @@ async fn actual_save_failure_keeps_candidate_names_unpublished() {
     let connection = host.connect().unwrap();
     let caller = connection.caller();
     let network = host.connect_network("synthetic-network-key").unwrap();
-    let view = host.configuration.tool_environment.clone();
+    let view = host.tool_environment_exclusions();
     let path = directory.path().join("host.json");
     std::fs::remove_file(&path).unwrap();
     std::fs::create_dir(&path).unwrap();
@@ -266,4 +266,26 @@ async fn actual_save_failure_keeps_candidate_names_unpublished() {
     names(&view, &["TASK066_OLD", "TASK066_OLD_NETWORK"]);
     assert_eq!(host.config_get(&caller).unwrap().config_revision, 0);
     assert!(host.info(&network.caller()).is_ok());
+}
+
+#[test]
+fn public_proxy_credentials_are_rejected_even_with_a_placeholder_username() {
+    for raw in [
+        "http://REDACTED@127.0.0.1:8080",
+        "http://alice:fixture@127.0.0.1:8080",
+        "http://:fixture@127.0.0.1:8080",
+    ] {
+        let mut config = HostConfig::default();
+        config.network.insert(
+            "proxy".into(),
+            NetworkProfile {
+                proxy: Some(raw.into()),
+                ..Default::default()
+            },
+        );
+        let fault = PreparedHostConfiguration::new(config, Arc::new(NoResources), vec![], None)
+            .unwrap_err();
+        assert_eq!(fault.kind(), Some(FaultKind::HostConfigInvalid));
+        assert!(!fault.message().contains("fixture"));
+    }
 }

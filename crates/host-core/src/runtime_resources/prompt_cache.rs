@@ -17,8 +17,8 @@ use std::{
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct PrefixConfigKey {
     source: AgentSource,
-    role: Role,
-    instructions: String,
+    pub(super) role: Role,
+    pub(super) instructions: String,
     workspace: Option<WorkspaceRef>,
     tools: Vec<ToolBinding>,
 }

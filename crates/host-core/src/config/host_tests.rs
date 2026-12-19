@@ -52,7 +52,7 @@ fn model_stream_overrides_provider_only_for_responses() {
 }
 
 #[test]
-fn default_model_validation_and_fallback_resolution() {
+fn default_model_validation() {
     let mut cfg = HostConfig {
         providers: BTreeMap::from([("p".into(), sample_provider())]),
         models: vec![sample_model("p/first"), sample_model("p/second")],
@@ -63,18 +63,42 @@ fn default_model_validation_and_fallback_resolution() {
 
     cfg.default_model = Some("p/second".parse().unwrap());
     assert!(cfg.validate().is_ok());
+}
 
-    assert_eq!(
-        cfg.resolve_fallback_model().unwrap().model.as_str(),
-        "p/second"
-    );
-    cfg.default_model = None;
-    assert_eq!(
-        cfg.resolve_fallback_model().unwrap().model.as_str(),
-        "p/first"
-    );
-    cfg.models.clear();
-    assert!(cfg.resolve_fallback_model().is_none());
+#[test]
+fn non_http_providers_have_no_network_or_timeout() {
+    for api in [
+        ProviderApi::External("agy".parse().unwrap()),
+        ProviderApi::Extension("demo".parse().unwrap()),
+    ] {
+        let mut cfg = HostConfig::default();
+        cfg.providers.insert(
+            "p".into(),
+            ProviderSettings {
+                api,
+                baseurl: String::new(),
+                api_key_env: String::new(),
+                ..sample_provider()
+            },
+        );
+        cfg.validate().unwrap();
+        let providers = cfg.provider_descriptions(&BTreeMap::from([("p".into(), "direct".into())]));
+        assert_eq!(providers[0].default_network, None);
+        assert_eq!(providers[0].active_network, None);
+        assert_eq!(cfg.effective_network(&sample_model("p/model")), None);
+        cfg.providers.get_mut("p").unwrap().network = Some("direct".into());
+        assert_eq!(
+            cfg.validate().unwrap_err().kind(),
+            Some(FaultKind::HostConfigInvalid)
+        );
+        let provider = cfg.providers.get_mut("p").unwrap();
+        provider.network = None;
+        provider.request_timeout_ms = Some(1000);
+        assert_eq!(
+            cfg.validate().unwrap_err().kind(),
+            Some(FaultKind::HostConfigInvalid)
+        );
+    }
 }
 
 #[test]
@@ -134,14 +158,14 @@ fn network_validation_reserves_direct_and_collects_env_names() {
         cfg.models[0].effective_default_reasoning(),
         ReasoningPreference::High
     );
-    assert_eq!(cfg.effective_network(&cfg.models[0]), "corp");
+    assert_eq!(cfg.effective_network(&cfg.models[0]), Some("corp"));
     let desc = cfg.model_description(&cfg.models[0]);
     assert!(desc.supports_web_search);
     assert_eq!(desc.provider, "p");
     let providers = cfg.provider_descriptions(&BTreeMap::new());
     assert_eq!(providers.len(), 1);
-    assert_eq!(providers[0].default_network, "corp");
-    assert_eq!(providers[0].active_network, "corp");
+    assert_eq!(providers[0].default_network.as_deref(), Some("corp"));
+    assert_eq!(providers[0].active_network, None);
     assert_eq!(providers[0].custom_header_count, 2);
     assert_eq!(providers[0].stream, Some(ResponsesStream::Wss));
     assert_eq!(

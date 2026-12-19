@@ -22,6 +22,8 @@ pub type PromptRefreshFuture<'a> =
 
 /// Manual backend utility work, without a Turn or tool execution capability.
 pub struct ExternalAgentCompactionRequest {
+    /// Read the live exclusions at child launch, including explicit env overrides.
+    pub environment_exclusions: crate::ToolEnvironmentExclusions,
     pub host_incarnation: HostIncarnation,
     pub session_id: SessionId,
     pub config: SessionConfig,
@@ -38,8 +40,10 @@ impl ExternalAgentCompactionRequest {
         external_session: ExternalSessionRef,
         context: Option<ExternalContextSnapshot>,
         cancellation: CancellationToken,
+        environment_exclusions: crate::ToolEnvironmentExclusions,
     ) -> Self {
         Self {
+            environment_exclusions,
             host_incarnation,
             session_id,
             config,
@@ -73,6 +77,31 @@ pub(crate) fn normalize_unconfirmed_cleanup_fault(fault: Fault) -> Fault {
     }
 }
 
+/// One-shot preflight result. The Session persists the dispatch boundary before
+/// passing this exact request and its immutable binding back to the resolver.
+pub struct PreparedExternalCompaction {
+    pub(crate) request: ExternalAgentCompactionRequest,
+    pub(crate) binding: Option<(std::path::PathBuf, String, String)>,
+    pub(crate) close_routes: Option<Arc<crate::configuration::ExternalCloseRoutes>>,
+}
+
+impl PreparedExternalCompaction {
+    pub fn new(request: ExternalAgentCompactionRequest) -> Self {
+        Self {
+            request,
+            binding: None,
+            close_routes: None,
+        }
+    }
+
+    pub fn into_request(self) -> ExternalAgentCompactionRequest {
+        self.request
+    }
+}
+
+pub type ExternalCompactionPreparation<'a> =
+    Pin<Box<dyn Future<Output = Result<PreparedExternalCompaction, Fault>> + Send + 'a>>;
+
 pub struct ExternalAgentCompactionResult {
     pub outcome: CompactionOutcome,
     pub context: Option<ExternalContextSnapshot>,
@@ -87,7 +116,7 @@ pub type ExternalAgentCompactionFuture =
 /// external agent Turn.
 pub trait ExternalAgentTurnSink: Send + Sync + 'static {
     /// Begin a peer wave and return its authoritative index among all Turn responses.
-    fn begin_model_step(&self, peer_index: u64) -> u32;
+    fn begin_model_step(&self) -> u32;
     /// Only this entry admits Host execution. The caller never assigns an execution ID.
     fn execute_host_tool<'a>(
         &'a self,
@@ -126,7 +155,6 @@ pub trait ExternalAgentTurnSink: Send + Sync + 'static {
     /// Requests user approval through the Session's standard interaction channel.
     fn request_approval<'a>(
         &'a self,
-        call_id: &'a str,
         tool_name: &'a str,
         prompt: String,
         risk: ApprovalRisk,
@@ -189,9 +217,6 @@ pub struct ExternalAgentCapabilities {
 
 /// Turn execution contract implemented by external agent integrations.
 pub trait ExternalAgentRunner: Send + Sync + 'static {
-    fn capabilities(&self) -> ExternalAgentCapabilities {
-        ExternalAgentCapabilities::default()
-    }
     fn descriptor(&self) -> &ModelDescriptor;
     fn usage_source(&self) -> Option<&ModelUsageSource>;
     fn run_turn(
@@ -299,18 +324,20 @@ pub trait ResourceResolver: Send + Sync + 'static {
     ) -> ExternalAgentResourceFuture<'a> {
         Box::pin(async { Ok(None) })
     }
-    /// Compacts an existing external conversation using its original backend.
-    fn prepare_external_compaction<'a>(
-        &'a self,
-        request: &'a ExternalAgentCompactionRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<(), Fault>> + Send + 'a>> {
-        let result = self.validate(&request.config);
-        Box::pin(async move { result })
+    /// Validate and bind immutable inputs without dispatching remote work.
+    fn prepare_external_compaction(
+        &self,
+        request: ExternalAgentCompactionRequest,
+    ) -> ExternalCompactionPreparation<'_> {
+        Box::pin(async move {
+            self.validate(&request.config)?;
+            Ok(PreparedExternalCompaction::new(request))
+        })
     }
     /// Compacts an existing external conversation using its original backend.
     fn compact_external_session(
         self: Arc<Self>,
-        _request: ExternalAgentCompactionRequest,
+        _prepared: PreparedExternalCompaction,
     ) -> ExternalAgentCompactionFuture {
         Box::pin(async {
             Err(Fault::new(
@@ -321,6 +348,22 @@ pub trait ResourceResolver: Send + Sync + 'static {
     }
     /// Release any live external agent session associated with `session_id`.
     fn close_external_session(&self, _session_id: &SessionId) {}
+    /// Registered builtin external agent drivers owned by this resolver.
+    fn builtin_drivers(&self) -> Vec<Arc<dyn crate::extensions::ExternalAgentDriver>> {
+        Vec::new()
+    }
+    /// Clean up Session-scoped external state and return any removed driver
+    /// binding so the Host invokes `close_session` once across generations.
+    fn take_external_session(
+        &self,
+        session_id: &SessionId,
+    ) -> Option<(
+        crate::extensions::ExternalSessionKey,
+        Arc<dyn crate::extensions::ExternalAgentDriver>,
+    )> {
+        self.close_external_session(session_id);
+        None
+    }
     /// Invalidate any cached system-prompt prefix bound to `session_id` so the
     /// next model request reassembles a fresh prefix from current configuration.
     fn invalidate_session_prefix(&self, _session_id: &SessionId) {}
@@ -364,11 +407,20 @@ pub trait ResourceResolver: Send + Sync + 'static {
     fn check_network(&self, _name: &str) -> Result<(), Fault> {
         Ok(())
     }
-    /// Updates runtime per-provider outbound network overrides.
-    /// Existing in-flight Turns keep their already-bound model transports.
-    fn set_network_overrides(&self, _providers: BTreeMap<String, String>) -> Result<(), Fault> {
+    /// Pure validation: reload candidates may share the live resolver. A validated
+    /// map must remain applicable to this resolver across the Host record save.
+    fn validate_network_overrides(
+        &self,
+        providers: &BTreeMap<String, String>,
+    ) -> Result<(), Fault> {
+        for name in providers.values() {
+            self.check_network(name)?;
+        }
         Ok(())
     }
+    /// Infallible publication of a validated map. No I/O or owner callbacks;
+    /// in-flight Turns keep their already-bound transports.
+    fn apply_network_overrides(&self, _providers: BTreeMap<String, String>) {}
     /// Resolved compaction prompts frozen on this resource publication.
     fn compaction_prompts(&self) -> crate::compaction::CompactionPrompts {
         crate::compaction::CompactionPrompts::default()

@@ -1,9 +1,8 @@
 //! Readable Host values, without owners, credentials or runtime resources.
 use minicore_host_protocol::*;
 pub use minicore_host_protocol::{
-    DIRECT_NETWORK, HeaderNameDescription, HeaderValueDescription, HostConfigDescription,
-    LogDescription, LogLevel, LogOutput, ModelDescription, NetworkDescription, ProviderApi,
-    ProviderDescription, ProviderHeaderDescription, RemoteDescription, ResponsesStream,
+    DIRECT_NETWORK, HostConfigDescription, LogDescription, LogLevel, LogOutput, ModelDescription,
+    NetworkDescription, ProviderApi, ProviderDescription, RemoteDescription, ResponsesStream,
     resolve_default_reasoning,
 };
 use serde::{Deserialize, Serialize};
@@ -95,11 +94,17 @@ impl Default for HostConfig {
     }
 }
 
+#[derive(Clone, Eq, PartialEq)]
+struct InlineProxy {
+    public_proxy: String,
+    raw_proxy: String,
+}
+
 /// Private input to resource preparation; never serialized or shown in Debug.
 #[derive(Clone, Default, Eq, PartialEq)]
 pub struct InlineSecrets {
     provider_keys: BTreeMap<String, Arc<str>>,
-    network_proxies: BTreeMap<String, Arc<str>>,
+    network_proxies: BTreeMap<String, InlineProxy>,
     header_literals: Vec<Arc<str>>,
 }
 
@@ -116,11 +121,28 @@ impl InlineSecrets {
     pub fn provider_key(&self, provider: &str) -> Option<&str> {
         self.provider_keys.get(provider).map(AsRef::as_ref)
     }
-    pub(crate) fn insert_network_proxy(&mut self, name: String, proxy: Arc<str>) {
-        self.network_proxies.insert(name, proxy);
+    pub(crate) fn insert_network_proxy(
+        &mut self,
+        name: String,
+        public_proxy: String,
+        raw_proxy: String,
+    ) {
+        self.network_proxies.insert(
+            name,
+            InlineProxy {
+                public_proxy,
+                raw_proxy,
+            },
+        );
     }
-    pub fn network_proxy(&self, name: &str) -> Option<&str> {
-        self.network_proxies.get(name).map(AsRef::as_ref)
+    /// An embedder can replace or remove the directory-loaded public value.
+    pub fn network_proxy<'a>(&'a self, name: &str, configured: Option<&'a str>) -> Option<&'a str> {
+        match self.network_proxies.get(name) {
+            Some(secret) if configured == Some(secret.public_proxy.as_str()) => {
+                Some(&secret.raw_proxy)
+            }
+            _ => configured,
+        }
     }
     pub fn push_header_literal(&mut self, value: impl Into<Arc<str>>) -> usize {
         let index = self.header_literals.len();
@@ -134,6 +156,10 @@ impl InlineSecrets {
 
 impl HostConfig {
     pub fn validate(&self) -> Result<(), Fault> {
+        self.validate_candidate().map(drop)
+    }
+
+    pub(crate) fn validate_candidate(&self) -> Result<super::ExtensionPlan, Fault> {
         self.validate_host()?;
         self.validate_extensions()
     }
@@ -254,11 +280,16 @@ impl HostConfig {
 
     /// Resolves the configured default outbound network name for `provider`:
     /// `provider.network` > `default_network` > `"direct"`.
-    pub fn effective_provider_network<'a>(&'a self, provider: &'a ProviderSettings) -> &'a str {
-        provider
-            .network
-            .as_deref()
-            .unwrap_or_else(|| self.effective_default_network())
+    pub fn effective_provider_network<'a>(
+        &'a self,
+        provider: &'a ProviderSettings,
+    ) -> Option<&'a str> {
+        provider.api.uses_http().then(|| {
+            provider
+                .network
+                .as_deref()
+                .unwrap_or_else(|| self.effective_default_network())
+        })
     }
 
     /// Returns the provider declaration referenced by `model`, if configured.
@@ -267,10 +298,8 @@ impl HostConfig {
     }
 
     /// Resolves the configured default outbound network name for `model` via its provider.
-    pub fn effective_network<'a>(&'a self, model: &'a ModelSettings) -> &'a str {
-        self.provider_for(model)
-            .map(|provider| self.effective_provider_network(provider))
-            .unwrap_or_else(|| self.effective_default_network())
+    pub fn effective_network<'a>(&'a self, model: &'a ModelSettings) -> Option<&'a str> {
+        self.effective_provider_network(self.provider_for(model)?)
     }
 
     /// Resolves the model override, provider setting or SSE default for selectable transports.
@@ -314,17 +343,16 @@ impl HostConfig {
         self.providers
             .iter()
             .map(|(name, provider)| {
-                let default_network = self.effective_provider_network(provider).to_owned();
-                let active_network = provider_overrides
-                    .get(name)
-                    .map(String::as_str)
-                    .unwrap_or(&default_network)
-                    .to_owned();
+                let http = provider.api.uses_http();
+                let default_network = self.effective_provider_network(provider).map(str::to_owned);
+                let active_network = default_network
+                    .as_ref()
+                    .and_then(|_| provider_overrides.get(name).cloned());
                 ProviderDescription {
                     name: name.clone(),
                     api: provider.api.clone(),
                     stream: provider.stream,
-                    request_timeout_ms: provider.request_timeout_ms,
+                    request_timeout_ms: provider.request_timeout_ms.filter(|_| http),
                     default_network,
                     active_network,
                     custom_header_count: provider.headers.len(),
@@ -335,6 +363,7 @@ impl HostConfig {
 
     /// Reconstructs list-form header strings for file fixture adapters.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn header_declarations(&self, provider: &ProviderSettings) -> Vec<String> {
         provider
             .headers
@@ -398,29 +427,6 @@ impl HostConfig {
             }
         }
         names
-    }
-
-    /// Resolves the fallback model for an open Session whose saved model is no
-    /// longer present in `self.models`:
-    /// 1. `self.default_model` (if configured)
-    /// 2. The first configured model in `self.models`
-    pub fn resolve_fallback_model(&self) -> Option<&ModelSettings> {
-        let is_native_compatible = |entry: &&ModelSettings| {
-            self.provider_for(entry)
-                .is_none_or(|provider| provider.api.compatible_with_source(&AgentSource::Native))
-        };
-        if let Some(target) = &self.default_model
-            && let Some(found) = self
-                .models
-                .iter()
-                .find(|m| &m.model == target && is_native_compatible(m))
-        {
-            return Some(found);
-        }
-        self.models
-            .iter()
-            .find(is_native_compatible)
-            .or_else(|| self.models.first())
     }
 }
 

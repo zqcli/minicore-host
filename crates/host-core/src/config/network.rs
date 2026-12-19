@@ -3,25 +3,9 @@
 
 use crate::config::{InlineSecrets, invalid};
 use minicore_host_protocol::{DIRECT_NETWORK, Fault, ProviderApi, ResponsesStream};
+use minicore_host_provider::{validate_http_header_name, validate_http_header_value};
 use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, collections::BTreeMap, fmt, net::SocketAddr, path::Path};
-
-const FORBIDDEN_HEADER_NAMES: &[&str] = &[
-    "accept",
-    "authorization",
-    "connection",
-    "content-length",
-    "content-type",
-    "host",
-    "proxy-authorization",
-    "sec-websocket-accept",
-    "sec-websocket-extensions",
-    "sec-websocket-key",
-    "sec-websocket-protocol",
-    "sec-websocket-version",
-    "transfer-encoding",
-    "upgrade",
-];
 
 /// Parsed `"$ENV_VAR"` or literal value (with `"$$..."` escaping a leading `$`).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -55,54 +39,6 @@ pub fn parse_dollar_value(raw: &str) -> Result<DollarValue<'_>, Fault> {
 
 pub(crate) fn validate_proxy_literal(raw: &str) -> Result<url::Url, Fault> {
     minicore_host_provider::validate_proxy_url(raw).map_err(|err| invalid(err.to_string()))
-}
-
-pub(crate) fn is_valid_http_header_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.bytes().all(|b| {
-            b.is_ascii_alphanumeric()
-                || matches!(
-                    b,
-                    b'!' | b'#'
-                        | b'$'
-                        | b'%'
-                        | b'&'
-                        | b'\''
-                        | b'*'
-                        | b'+'
-                        | b'-'
-                        | b'.'
-                        | b'^'
-                        | b'_'
-                        | b'`'
-                        | b'|'
-                        | b'~'
-                )
-        })
-}
-
-pub(crate) fn validate_literal_header_name(name: &str) -> Result<(), Fault> {
-    let trimmed = name.trim();
-    if !is_valid_http_header_name(trimmed) {
-        return Err(invalid(format!("custom header name {name:?} is invalid")));
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if FORBIDDEN_HEADER_NAMES.contains(&lower.as_str()) {
-        return Err(invalid(format!(
-            "custom header {trimmed:?} cannot override a protocol-owned header"
-        )));
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_literal_header_value(value: &str) -> Result<(), Fault> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() || !trimmed.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
-        return Err(invalid(
-            "custom header value must be nonblank visible ASCII",
-        ));
-    }
-    Ok(())
 }
 
 /// Computes the concrete request endpoint URL for a provider `baseurl` and `api`.
@@ -166,7 +102,9 @@ impl ProviderHeaderEntry {
         match self {
             Self::Pair { name, value } => {
                 match name {
-                    HeaderStringSource::Literal(lit) => validate_literal_header_name(lit)?,
+                    HeaderStringSource::Literal(lit) => {
+                        validate_http_header_name(lit).map_err(|err| invalid(err.to_string()))?
+                    }
                     HeaderStringSource::Env(env) => {
                         if !is_valid_env_identifier(env) {
                             return Err(invalid(format!(
@@ -178,7 +116,8 @@ impl ProviderHeaderEntry {
                 match value {
                     HeaderValueSource::Inline(index) => {
                         if let Some(lit) = inline.header_literal(*index) {
-                            validate_literal_header_value(lit)?;
+                            validate_http_header_value(lit)
+                                .map_err(|err| invalid(err.to_string()))?;
                         }
                     }
                     HeaderValueSource::Env(env) => {
@@ -245,6 +184,20 @@ pub struct ProviderSettings {
     pub headers: Vec<ProviderHeaderEntry>,
 }
 
+pub(crate) fn validate_provider_network(
+    api: &ProviderApi,
+    name: &str,
+    network: Option<&str>,
+    timeout: Option<u64>,
+) -> Result<(), Fault> {
+    if !api.uses_http() && (network.is_some() || timeout.is_some()) {
+        return Err(invalid(format!(
+            "provider {name}: non-HTTP provider cannot configure network or request_timeout_ms"
+        )));
+    }
+    Ok(())
+}
+
 impl ProviderSettings {
     /// Computes the full request endpoint URL for this provider.
     pub fn endpoint(&self) -> Option<String> {
@@ -257,6 +210,12 @@ impl ProviderSettings {
         network_profiles: &BTreeMap<String, NetworkProfile>,
         inline_secrets: &InlineSecrets,
     ) -> Result<(), Fault> {
+        validate_provider_network(
+            &self.api,
+            name,
+            self.network.as_deref(),
+            self.request_timeout_ms,
+        )?;
         if !self.api.uses_http() {
             if !self.baseurl.trim().is_empty() {
                 return Err(invalid(format!(
@@ -324,11 +283,13 @@ impl fmt::Debug for ProviderSettings {
 }
 
 /// Named outbound transport profile declared under top-level `network`.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkProfile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// A credential-free proxy URL or `$ENV_VAR`. Directory loading keeps inline
+    /// proxy credentials in `InlineSecrets` for private transport preparation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -337,6 +298,18 @@ pub struct NetworkProfile {
     pub ca_cert_file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connect_timeout_ms: Option<u64>,
+}
+
+impl fmt::Debug for NetworkProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NetworkProfile")
+            .field("description", &self.description)
+            .field("proxy", &self.proxy.as_ref().map(|_| "<redacted>"))
+            .field("no_proxy", &self.no_proxy)
+            .field("ca_cert_file", &self.ca_cert_file)
+            .field("connect_timeout_ms", &self.connect_timeout_ms)
+            .finish()
+    }
 }
 
 impl NetworkProfile {
@@ -359,8 +332,13 @@ impl NetworkProfile {
             {
                 DollarValue::Env(_) => {}
                 DollarValue::Literal(lit) => {
-                    validate_proxy_literal(&lit)
+                    let url = validate_proxy_literal(&lit)
                         .map_err(|err| invalid(format!("network {name}: {err}")))?;
+                    if !url.username().is_empty() || url.password().is_some() {
+                        return Err(invalid(format!(
+                            "network {name}: public proxy must not contain credentials"
+                        )));
+                    }
                 }
             }
         }

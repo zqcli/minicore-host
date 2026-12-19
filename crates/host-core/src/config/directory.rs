@@ -103,33 +103,21 @@ impl AgentExecutionFile {
         }
     }
 
-    fn into_settings(
-        self,
-        source: AgentSource,
-        flat_approval: Option<ApprovalMode>,
-    ) -> Result<ExecutionSettings, Fault> {
-        if flat_approval.is_some() && self.approval.is_some() {
-            return Err(invalid(
-                "specify either session_defaults.approval or session_defaults.execution.approval, not both",
-            ));
-        }
+    fn into_settings(self, source: AgentSource) -> ExecutionSettings {
         let defaults = ExecutionSettings::default();
-        Ok(ExecutionSettings {
-            approval: self
-                .approval
-                .or(flat_approval)
-                .unwrap_or(if source.is_native() {
-                    ApprovalMode::Ask
-                } else {
-                    ApprovalMode::Auto
-                }),
+        ExecutionSettings {
+            approval: self.approval.unwrap_or(if source.is_native() {
+                ApprovalMode::Ask
+            } else {
+                ApprovalMode::Auto
+            }),
             model_timeout_ms: self.model_timeout_ms.unwrap_or(defaults.model_timeout_ms),
             tool_timeout_ms: self.tool_timeout_ms.unwrap_or(defaults.tool_timeout_ms),
             model_retry_base_delay_ms: self
                 .model_retry_base_delay_ms
                 .unwrap_or(defaults.model_retry_base_delay_ms),
             compaction: self.compaction.unwrap_or(defaults.compaction),
-        })
+        }
     }
 }
 
@@ -145,8 +133,6 @@ pub(crate) struct AgentSessionDefaultsFile {
     pub(crate) tools: Vec<ToolBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) workspace: Option<WorkspaceRef>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) approval: Option<ApprovalMode>,
     #[serde(default)]
     pub(crate) execution: AgentExecutionFile,
 }
@@ -158,19 +144,18 @@ impl AgentSessionDefaultsFile {
             web_search: defaults.web_search,
             tools: defaults.tools,
             workspace: defaults.workspace,
-            approval: None,
             execution: AgentExecutionFile::from_settings(defaults.execution),
         }
     }
-    fn into_defaults(self, source: AgentSource) -> Result<SessionDefaults, Fault> {
-        Ok(SessionDefaults {
+    fn into_defaults(self, source: AgentSource) -> SessionDefaults {
+        SessionDefaults {
             model: self.model,
             reasoning: self.reasoning,
             web_search: self.web_search,
             tools: self.tools,
             workspace: self.workspace,
-            execution: self.execution.into_settings(source, self.approval)?,
-        })
+            execution: self.execution.into_settings(source),
+        }
     }
 }
 
@@ -386,10 +371,7 @@ pub fn load_config_directory(root: impl AsRef<Path>) -> Result<LoadedConfigurati
                     .display()
             ))
         })?;
-        let session_defaults = file
-            .session_defaults
-            .into_defaults(file.source.clone())
-            .map_err(|error| file_error(&path, "validate Agent declaration", error))?;
+        let session_defaults = file.session_defaults.into_defaults(file.source.clone());
         if file.source.is_external() {
             let model_entry = host
                 .models
@@ -516,24 +498,13 @@ pub(super) struct ExtensionsFile {
 
 impl<'de> Deserialize<'de> for ExtensionsFile {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        use crate::storage::strict_json::ObjectFields;
-        use serde::de::Error;
-
-        let ObjectFields(fields) = ObjectFields::deserialize(d)?;
-        let [(key, raw)] = fields.as_slice() else {
-            return Err(D::Error::custom("expected only extensions"));
-        };
-        if key != "extensions" {
-            return Err(D::Error::unknown_field(key, &["extensions"]));
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct File {
+            #[serde(deserialize_with = "super::extensions::declarations")]
+            extensions: BTreeMap<minicore_host_protocol::ExtensionId, super::ExtensionDeclaration>,
         }
-        let ObjectFields(entries) = serde_json::from_str(raw.get()).map_err(D::Error::custom)?;
-        let mut extensions = BTreeMap::new();
-        for (id, entry) in entries {
-            let id = id.parse().map_err(D::Error::custom)?;
-            let mut decoder = serde_json::Deserializer::from_str(entry.get());
-            let declaration = super::extensions::object(&mut decoder).map_err(D::Error::custom)?;
-            extensions.insert(id, declaration);
-        }
+        let File { extensions } = super::extensions::object(d)?;
         Ok(Self { extensions })
     }
 }
@@ -591,7 +562,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn example_config_and_flat_or_nested_approval_parse_cleanly() {
+    fn example_config_parses_and_rejects_flat_approval() {
         let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example-config");
         let loaded = load_config_directory(&example).unwrap();
         assert_eq!(loaded.agents.len(), 1);
@@ -600,17 +571,12 @@ mod tests {
             ApprovalMode::Ask
         );
 
-        let flat: AgentSessionDefaultsFile = serde_json::from_value(serde_json::json!({
-            "model": "provider/chat",
-            "approval": "auto"
-        }))
-        .unwrap();
-        assert_eq!(
-            flat.into_defaults(AgentSource::Native)
-                .unwrap()
-                .execution
-                .approval,
-            ApprovalMode::Auto
+        assert!(
+            serde_json::from_value::<AgentSessionDefaultsFile>(serde_json::json!({
+                "model": "provider/chat",
+                "approval": "auto"
+            }))
+            .is_err()
         );
 
         let nested: AgentSessionDefaultsFile = serde_json::from_value(serde_json::json!({
@@ -619,20 +585,37 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            nested
+            nested.into_defaults(AgentSource::Native).execution.approval,
+            ApprovalMode::Auto
+        );
+
+        let defaults: AgentSessionDefaultsFile = serde_json::from_value(serde_json::json!({
+            "model": "provider/chat"
+        }))
+        .unwrap();
+        assert_eq!(
+            defaults
+                .clone()
                 .into_defaults(AgentSource::Native)
-                .unwrap()
+                .execution
+                .approval,
+            ApprovalMode::Ask
+        );
+        assert_eq!(
+            defaults
+                .into_defaults(AgentSource::External("agy".parse().unwrap()))
                 .execution
                 .approval,
             ApprovalMode::Auto
         );
 
-        let conflict: AgentSessionDefaultsFile = serde_json::from_value(serde_json::json!({
-            "model": "provider/chat",
-            "approval": "ask",
-            "execution": { "approval": "auto" }
-        }))
-        .unwrap();
-        assert!(conflict.into_defaults(AgentSource::Native).is_err());
+        assert!(
+            serde_json::from_value::<AgentSessionDefaultsFile>(serde_json::json!({
+                "model": "provider/chat",
+                "approval": "ask",
+                "execution": { "approval": "auto" }
+            }))
+            .is_err()
+        );
     }
 }

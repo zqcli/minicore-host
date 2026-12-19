@@ -9,6 +9,8 @@
 mod approval;
 mod builder;
 mod external_agent;
+mod model;
+mod outbound;
 mod prompt;
 mod prompt_cache;
 mod resolver;

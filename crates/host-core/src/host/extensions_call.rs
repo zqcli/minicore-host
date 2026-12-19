@@ -1,5 +1,5 @@
 use super::*;
-use crate::extensions::{CommandContext, CommandSessionContext};
+use crate::extensions::CommandContext;
 use minicore_host_protocol::ExtensionCommandScope;
 
 impl Host {
@@ -59,22 +59,19 @@ impl Host {
                         "extension call requires a Session",
                     )
                 })?;
-                let info = self.session_info(caller, &session)?;
+                let context = self
+                    .session(caller, &session)?
+                    .command_context(caller, session)?;
                 if req
                     .expected_session_revision
-                    .is_some_and(|r| r != info.config_revision)
+                    .is_some_and(|r| r != context.session_config_revision)
                 {
                     return Err(Fault::new(
                         FaultKind::SessionConfigConflict,
                         "Session configuration changed",
                     ));
                 }
-                Some(CommandSessionContext {
-                    session,
-                    agent_id: info.agent_id,
-                    session_config_revision: info.config_revision,
-                    workspace_root: info.config.workspace.map(|workspace| workspace.path.into()),
-                })
+                Some(context)
             }
         };
         let provider = binding.provider.clone();
@@ -85,8 +82,6 @@ impl Host {
             operation_id: req.operation_id.clone(),
             command: req.command.clone(),
             args: req.args,
-            revision_token: req.revision_token,
-            cursor: req.cursor,
             session,
             cancel: lease.cancellation(),
         };
@@ -104,8 +99,6 @@ impl Host {
                 extension_id: req.extension_id,
                 command: req.command,
                 data: output.data,
-                revision_token: output.revision_token,
-                next_cursor: output.next_cursor,
             })
         })
         .await

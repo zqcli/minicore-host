@@ -73,6 +73,45 @@ fn request(
     }
 }
 
+#[tokio::test]
+async fn directory_reload_capability_matches_admission() {
+    for directory in [false, true] {
+        for has_preparer in [false, true] {
+            let mut candidate = prepared(config("old"), "old-key");
+            if has_preparer {
+                candidate = candidate.with_preparer(preparer(None));
+            }
+            let host = Host::memory_configured(candidate).unwrap();
+            let _dir = directory.then(|| bind_directory(&host));
+            let connection = host.connect().unwrap();
+            let caller = connection.caller();
+            let available = host
+                .info(&caller)
+                .unwrap()
+                .capabilities
+                .configuration_reload;
+            assert_eq!(available, directory && has_preparer);
+            let result = host
+                .reload(
+                    &caller,
+                    HostReloadRequest {
+                        operation_id: OperationId::new().unwrap(),
+                        expected_revision: 0,
+                    },
+                )
+                .await;
+            if available {
+                assert!(matches!(result.unwrap(), HostReloadResult::Applied { .. }));
+            } else {
+                assert_eq!(
+                    result.unwrap_err().kind(),
+                    Some(FaultKind::HostMethodUnavailable)
+                );
+            }
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn canonical_reload_owns_preparation_save_and_force_cleanup_after_waiter_disconnect() {
     let directory = tempfile::tempdir().unwrap();
@@ -556,4 +595,274 @@ async fn reload_candidates_cannot_replace_the_initial_application_preparer() {
     }
     assert_eq!(original.calls.load(Ordering::SeqCst), 2);
     assert_eq!(replacement.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn close_clears_dropped_independent_builder_session_table_before_reuse() {
+    use crate::extensions::{
+        ExtensionPackage, ExtensionRegistry, ExternalAgentCapabilities, ExternalAgentDriver,
+        ExternalConfigChangeEffect, ExternalDriverResolveRequest, ExternalSessionKey,
+        PackageRegistrar,
+    };
+    use crate::runtime_resources::HostResourceBuilder;
+    use crate::{
+        ExternalAgentCompactionRequest, ExternalAgentCompactionResult, ExternalAgentRunner,
+        ExternalAgentTurnRequest,
+    };
+    use futures_util::future::BoxFuture;
+    use minicore_host_runtime::model::{ModelDescriptor, ModelUsageSource};
+    use std::path::PathBuf;
+
+    struct Package(Arc<TrackingDriver>);
+    impl ExtensionPackage for Package {
+        fn id(&self) -> ExtensionId {
+            "mock".parse().unwrap()
+        }
+        fn register(&self, registrar: &mut PackageRegistrar) -> Result<(), Fault> {
+            registrar.register_driver(self.0.clone())
+        }
+    }
+    struct TrackingDriver {
+        id: ExternalAgentId,
+        closes: std::sync::Mutex<Vec<SessionId>>,
+        shutdowns: AtomicUsize,
+    }
+    struct DoneRunner(ModelDescriptor);
+    impl ExternalAgentRunner for DoneRunner {
+        fn descriptor(&self) -> &ModelDescriptor {
+            &self.0
+        }
+        fn usage_source(&self) -> Option<&ModelUsageSource> {
+            None
+        }
+        fn run_turn(
+            self: Arc<Self>,
+            req: ExternalAgentTurnRequest,
+        ) -> BoxFuture<'static, Result<(), Fault>> {
+            Box::pin(async move {
+                assert!(req.sink.try_complete_turn().await?.is_none());
+                Ok(())
+            })
+        }
+    }
+    impl ExternalAgentDriver for TrackingDriver {
+        fn id(&self) -> &ExternalAgentId {
+            &self.id
+        }
+        fn capabilities(&self) -> ExternalAgentCapabilities {
+            ExternalAgentCapabilities::default()
+        }
+        fn normalize_config(
+            &self,
+            raw: Option<&ExternalAgentConfig>,
+        ) -> Result<Option<ExternalAgentConfig>, Fault> {
+            Ok(raw.cloned())
+        }
+        fn classify_config_change(
+            &self,
+            _: Option<&ExternalAgentConfig>,
+            _: Option<&ExternalAgentConfig>,
+        ) -> ExternalConfigChangeEffect {
+            ExternalConfigChangeEffect::PreserveRemote
+        }
+        fn resolve_turn(
+            &self,
+            req: ExternalDriverResolveRequest,
+        ) -> BoxFuture<'_, Result<Arc<dyn ExternalAgentRunner>, Fault>> {
+            Box::pin(async move {
+                Ok(Arc::new(DoneRunner(req.descriptor)) as Arc<dyn ExternalAgentRunner>)
+            })
+        }
+        fn compact_session(
+            &self,
+            _: ExternalAgentCompactionRequest,
+            _: PathBuf,
+            _: String,
+            _: String,
+        ) -> BoxFuture<'_, Result<ExternalAgentCompactionResult, Fault>> {
+            Box::pin(async {
+                Ok(ExternalAgentCompactionResult {
+                    outcome: CompactionOutcome::Unchanged {},
+                    context: None,
+                    usage: None,
+                    usage_source: None,
+                })
+            })
+        }
+        fn close_session(&self, key: &ExternalSessionKey) {
+            self.closes.lock().unwrap().push(key.session_id.clone());
+        }
+        fn shutdown(&self) -> BoxFuture<'_, Result<(), Fault>> {
+            self.shutdowns.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let id: ExternalAgentId = "mock".parse().unwrap();
+    let make_driver = || {
+        Arc::new(TrackingDriver {
+            id: id.clone(),
+            closes: std::sync::Mutex::new(Vec::new()),
+            shutdowns: AtomicUsize::new(0),
+        })
+    };
+    let mut cfg = HostConfig {
+        name: "mock".into(),
+        ..Default::default()
+    };
+    cfg.providers.insert(
+        "mock".into(),
+        ProviderSettings {
+            baseurl: String::new(),
+            api: ProviderApi::External(id.clone()),
+            api_key_env: String::new(),
+            stream: None,
+            request_timeout_ms: None,
+            network: None,
+            headers: Vec::new(),
+        },
+    );
+    cfg.models.push(ModelSettings {
+        model: "mock/model".parse().unwrap(),
+        provider: "mock".into(),
+        provider_model: "model".into(),
+        stream: None,
+        context_window: 8192,
+        supported_reasoning: vec![ReasoningPreference::Auto],
+        default_reasoning: None,
+        supports_tools: false,
+        web_search: None,
+    });
+
+    let driver_a = make_driver();
+    let mut registry_a = ExtensionRegistry::default();
+    registry_a
+        .register_package(&Package(driver_a.clone()))
+        .unwrap();
+    let builder_a = HostResourceBuilder::new(registry_a.clone());
+    let host = Host::memory_configured(builder_a.prepare(cfg.clone()).await.unwrap()).unwrap();
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+
+    let mut agent_cfg = AgentConfig::default();
+    agent_cfg.source = AgentSource::External(id);
+    agent_cfg.session_defaults.model = "mock/model".parse().unwrap();
+    agent_cfg.session_defaults.execution.compaction.enabled = false;
+    let created = host
+        .create_agent_async(
+            &caller,
+            AgentCreate {
+                operation_id: OperationId::new().unwrap(),
+                name: "reuse".into(),
+                mode: StorageMode::Memory,
+                config: agent_cfg,
+                default_session: None,
+                initial_message: None,
+            },
+        )
+        .await
+        .unwrap();
+    let target = SessionRef {
+        agent_id: created.agent_id.unwrap(),
+        session_id: created.session_id.unwrap(),
+    };
+    host.send(
+        &caller,
+        SendMessage::new(
+            MessageInput {
+                message_id: MessageId::new().unwrap(),
+                mode: MessageMode::FollowUp,
+                text: "bind".into(),
+                in_reply_to: None,
+            },
+            target.clone(),
+        ),
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut states = host.session_states(&caller, &target).unwrap();
+        loop {
+            let state = host.session_state(&caller, &target).unwrap().data;
+            if state.last_outcome == Some(TurnOutcome::Completed) {
+                break;
+            }
+            states.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+
+    // A -> B (idle reload drops A's ResourceResolver while builder_a keeps registry_a.sessions).
+    let driver_b = make_driver();
+    let mut registry_b = ExtensionRegistry::default();
+    registry_b
+        .register_package(&Package(driver_b.clone()))
+        .unwrap();
+    let builder_b = HostResourceBuilder::new(registry_b)
+        .with_environment_exclusions(host.tool_environment_exclusions());
+    let next_b = builder_b.prepare(cfg.clone()).await.unwrap();
+    assert!(matches!(
+        host.reload_configuration(&caller, 0, next_b).await.unwrap(),
+        HostReloadResult::Applied { .. }
+    ));
+
+    let mut states = host.session_states(&caller, &target).unwrap();
+    host.session_close(
+        &caller,
+        SessionCloseRequest {
+            target: target.clone(),
+            operation_id: OperationId::new().unwrap(),
+        },
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match host.session_state(&caller, &target) {
+                Err(fault)
+                    if matches!(
+                        fault.kind(),
+                        Some(FaultKind::HostAgentNotFound | FaultKind::AgentSessionNotFound)
+                    ) =>
+                {
+                    break;
+                }
+                Ok(_) => {
+                    if states.changed().await.is_err() {
+                        tokio::task::yield_now().await;
+                    }
+                }
+                Err(fault) => panic!("unexpected session_state error: {fault:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        *driver_a.closes.lock().unwrap(),
+        vec![target.session_id.clone()]
+    );
+    assert!(registry_a.take_session(&target.session_id).is_none());
+
+    // Reload back to original builder_a; no stale Session entry or duplicate close remains.
+    let next_a = builder_a.prepare(cfg).await.unwrap();
+    assert!(matches!(
+        host.reload_configuration(&caller, 1, next_a).await.unwrap(),
+        HostReloadResult::Applied { .. }
+    ));
+    assert!(driver_b.closes.lock().unwrap().is_empty());
+    host.shutdown(
+        &caller,
+        HostShutdownRequest {
+            operation_id: OperationId::new().unwrap(),
+            strategy: HostShutdownStrategy::Graceful,
+        },
+    )
+    .unwrap();
+    stopped(&host, &caller).await;
+    assert_eq!(
+        *driver_a.closes.lock().unwrap(),
+        vec![target.session_id.clone()]
+    );
+    assert_eq!(driver_a.shutdowns.load(Ordering::SeqCst), 1);
+    assert_eq!(driver_b.shutdowns.load(Ordering::SeqCst), 1);
 }

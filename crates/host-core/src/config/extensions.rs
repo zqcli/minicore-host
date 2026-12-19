@@ -5,11 +5,33 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
-    time::Duration,
 };
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(from = "DeclarationFile")]
+pub(super) fn declarations<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<ExtensionId, ExtensionDeclaration>, D::Error> {
+    use serde::de::{Error, MapAccess, Visitor};
+    struct Entries;
+    impl<'de> Visitor<'de> for Entries {
+        type Value = BTreeMap<ExtensionId, ExtensionDeclaration>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("an extension declaration map")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut entries = BTreeMap::new();
+            while let Some(id) = map.next_key::<ExtensionId>()? {
+                if entries.contains_key(&id) {
+                    return Err(A::Error::custom(format!("duplicate extension {id}")));
+                }
+                entries.insert(id, map.next_value()?);
+            }
+            Ok(entries)
+        }
+    }
+    d.deserialize_map(Entries)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ExtensionDeclaration {
     pub enabled: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -31,18 +53,19 @@ struct DeclarationFile {
     _ui: serde::de::IgnoredAny,
 }
 
-impl From<DeclarationFile> for ExtensionDeclaration {
-    fn from(file: DeclarationFile) -> Self {
-        Self {
+impl<'de> Deserialize<'de> for ExtensionDeclaration {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let file: DeclarationFile = object(d)?;
+        Ok(Self {
             enabled: file.enabled,
             depends_on: file.depends_on,
             backend: file.backend,
-        }
+        })
     }
 }
 
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(from = "BackendFile")]
+#[serde(try_from = "BackendFile")]
 pub struct ExtensionBackendDeclaration {
     pub kind: ExtensionKind,
     #[serde(skip_serializing_if = "empty_settings")]
@@ -114,10 +137,22 @@ fn builtin() -> ExtensionKind {
     ExtensionKind::Builtin
 }
 
-impl From<BackendFile> for ExtensionBackendDeclaration {
-    fn from(file: BackendFile) -> Self {
+fn validate_settings(
+    kind: ExtensionKind,
+    settings: &OrderedJsonObject,
+) -> Result<(), &'static str> {
+    if kind == ExtensionKind::Builtin && !empty_settings(settings) {
+        return Err("builtin extension cannot configure settings");
+    }
+    Ok(())
+}
+
+impl TryFrom<BackendFile> for ExtensionBackendDeclaration {
+    type Error = &'static str;
+    fn try_from(file: BackendFile) -> Result<Self, Self::Error> {
+        validate_settings(file.kind, &file.settings)?;
         let builtin = file.kind == ExtensionKind::Builtin;
-        Self {
+        Ok(Self {
             kind: file.kind,
             settings: file.settings,
             grants: file.grants.unwrap_or(ExtensionGrants {
@@ -133,7 +168,7 @@ impl From<BackendFile> for ExtensionBackendDeclaration {
             }),
             required: file.required,
             process: file.process,
-        }
+        })
     }
 }
 
@@ -234,25 +269,15 @@ fn max_concurrency() -> usize {
     4
 }
 
-impl From<&ProcessExtensionDeclaration> for crate::extensions::process::ProcessLaunchConfig {
-    fn from(p: &ProcessExtensionDeclaration) -> Self {
-        Self {
-            command: p.command.clone(),
-            args: p.args.clone(),
-            cwd: p.cwd.as_ref().map(Into::into),
-            env: p.env.clone(),
-            startup_timeout: Duration::from_millis(p.startup_timeout_ms),
-            call_timeout: Duration::from_millis(p.call_timeout_ms),
-            shutdown_timeout: Duration::from_millis(p.shutdown_timeout_ms),
-            max_concurrency: p.max_concurrency,
-        }
-    }
+pub(crate) struct ExtensionPlan {
+    pub levels: BTreeMap<ExtensionId, usize>,
+    pub credentials: BTreeSet<String>,
 }
 
 impl HostConfig {
     // Iterative postorder DFS keeps deep declarations off the call stack.
     // Undeclared dependencies may be builtins; the registry resolves those.
-    pub(crate) fn extension_levels(&self) -> Result<BTreeMap<&ExtensionId, usize>, Fault> {
+    fn extension_levels(&self) -> Result<BTreeMap<ExtensionId, usize>, Fault> {
         let mut levels = BTreeMap::new();
         let mut visiting = BTreeSet::new();
         let mut stack = Vec::new();
@@ -270,7 +295,7 @@ impl HostConfig {
                         .filter_map(|dep| levels.get(dep))
                         .max()
                         .map_or(0usize, |n| n + 1);
-                    levels.insert(id, level);
+                    levels.insert(id.clone(), level);
                 } else {
                     if !visiting.insert(id) {
                         return Err(invalid(format!("extension dependency cycle at {id}")));
@@ -287,10 +312,7 @@ impl HostConfig {
         Ok(levels)
     }
 
-    pub(super) fn validate_extensions(&self) -> Result<(), Fault> {
-        if self.extensions.is_empty() {
-            return Ok(());
-        }
+    pub(super) fn validate_extensions(&self) -> Result<ExtensionPlan, Fault> {
         let credentials = self.credential_environment_names();
         for (id, entry) in &self.extensions {
             let mut seen = BTreeSet::new();
@@ -304,6 +326,7 @@ impl HostConfig {
             let Some(decl) = &entry.backend else {
                 continue;
             };
+            validate_settings(decl.kind, &decl.settings).map_err(invalid)?;
             if !entry.enabled && !decl.required.is_empty() {
                 return Err(invalid(format!("disabled extension {id} has requirements")));
             }
@@ -345,6 +368,9 @@ impl HostConfig {
                 _ => {}
             }
         }
-        self.extension_levels().map(|_| ())
+        Ok(ExtensionPlan {
+            levels: self.extension_levels()?,
+            credentials,
+        })
     }
 }

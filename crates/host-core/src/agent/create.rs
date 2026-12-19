@@ -217,8 +217,8 @@ impl AgentOwner {
             fork,
         };
         let steps = SessionCreateSteps {
-            session: CreateStep::Running,
-            message: msg.as_ref().map(|_| CreateStep::Pending),
+            session: CreateStep::Running {},
+            message: msg.as_ref().map(|_| CreateStep::Pending {}),
         };
         let initial = SessionCreateReceipt {
             host_id: self.host_id.clone(),
@@ -292,7 +292,7 @@ impl AgentOwner {
                 if !steps.session.succeeded() {
                     steps.session = CreateStep::Failed { error };
                     if steps.message.is_some() {
-                        steps.message = Some(CreateStep::NotAttempted);
+                        steps.message = Some(CreateStep::NotAttempted {});
                     }
                 } else if steps.message.is_some() {
                     steps.message = Some(CreateStep::Failed { error });
@@ -398,9 +398,9 @@ impl AgentOwner {
             }
             let r = s.creations.get_mut(work_id).expect("registered creation");
             r.session_id = Some(session.id.clone());
-            r.result.steps.session = CreateStep::Succeeded;
+            r.result.steps.session = CreateStep::Succeeded {};
             if r.result.steps.message.is_some() {
-                r.result.steps.message = Some(CreateStep::Running);
+                r.result.steps.message = Some(CreateStep::Running {});
             }
             s.host_shutdown_strategy
         };
@@ -425,14 +425,14 @@ impl AgentOwner {
             r.result = match delivered {
                 Ok(a) => SessionCreateResult::accepted(
                     SessionCreateSteps {
-                        session: CreateStep::Succeeded,
-                        message: Some(CreateStep::Succeeded),
+                        session: CreateStep::Succeeded {},
+                        message: Some(CreateStep::Succeeded {}),
                     },
                     a.result,
                 )
                 .expect("accepted creation"),
                 Err(error) => SessionCreateResult::without_delivery(SessionCreateSteps {
-                    session: CreateStep::Succeeded,
+                    session: CreateStep::Succeeded {},
                     message: Some(CreateStep::Failed { error }),
                 }),
             };

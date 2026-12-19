@@ -59,6 +59,12 @@ impl RegistryState {
             .checked_add(1)
             .expect("control revision exhausted");
     }
+    fn contains_identity(&self, identity: &Arc<ConnectionIdentity>) -> bool {
+        self.connections
+            .get(&identity.number)
+            .and_then(Weak::upgrade)
+            .is_some_and(|stored| Arc::ptr_eq(&stored, identity))
+    }
 }
 
 pub(crate) struct ConnectionRegistry {
@@ -268,12 +274,7 @@ impl ConnectionRegistry {
     }
     pub(in crate::control) fn close(&self, identity: &Arc<ConnectionIdentity>) {
         let mut state = self.state.lock().expect("connection mutex poisoned");
-        if !state
-            .connections
-            .get(&identity.number)
-            .and_then(Weak::upgrade)
-            .is_some_and(|stored| Arc::ptr_eq(&stored, identity))
-        {
+        if !state.contains_identity(identity) {
             return;
         }
         identity.validity.send_replace(false);
@@ -319,11 +320,7 @@ impl ConnectionRegistry {
                 "internal capability belongs to another Host",
             )
         })?;
-        let alive = state
-            .connections
-            .get(&identity.number)
-            .and_then(Weak::upgrade)
-            .is_some_and(|stored| Arc::ptr_eq(&stored, identity));
+        let alive = state.contains_identity(identity);
         if !same_registry || !alive {
             return Err(Fault::new(
                 FaultKind::HostAccessInvalid,

@@ -31,7 +31,7 @@ impl CallerContext {
     pub(crate) fn source(&self) -> MessageSource {
         self.internal
             .as_ref()
-            .map_or(MessageSource::User, |authority| authority.source())
+            .map_or(MessageSource::User {}, |authority| authority.source())
     }
     pub(crate) fn connection_number(&self) -> u64 {
         self.identity

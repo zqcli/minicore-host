@@ -3,9 +3,10 @@ use crate::config::{
     DollarValue, HeaderStringSource, HeaderValueSource, HeadersConfig, InlineSecrets,
     ModelSettings, NetworkProfile, ProviderApi, ProviderHeaderEntry, ProviderSettings,
     ResponsesStream, invalid, is_valid_env_identifier, parse_dollar_value,
-    validate_literal_header_name, validate_literal_header_value, validate_proxy_literal,
+    validate_provider_network, validate_proxy_literal,
 };
 use minicore_host_protocol::{Fault, ModelRef, ReasoningPreference, WebSearchMode};
+use minicore_host_provider::{validate_http_header_name, validate_http_header_value};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -89,13 +90,16 @@ fn redact_network_proxies(
             let mut url = validate_proxy_literal(&lit)
                 .map_err(|err| invalid(format!("network {name}: {err}")))?;
             if !url.username().is_empty() || url.password().is_some() {
-                secrets.insert_network_proxy(name.clone(), Arc::<str>::from(lit.as_ref()));
-                let _ = url.set_password(None);
-                let _ = url.set_username("REDACTED");
+                url.set_username("")
+                    .and_then(|()| url.set_password(None))
+                    .map_err(|()| {
+                        invalid(format!("network {name}: cannot strip proxy credentials"))
+                    })?;
                 let mut redacted = String::from(url);
                 if !lit.ends_with('/') && redacted.ends_with('/') {
                     redacted.pop();
                 }
+                secrets.insert_network_proxy(name.clone(), redacted.clone(), lit.into_owned());
                 profile.proxy = Some(redacted);
             }
         }
@@ -109,6 +113,12 @@ impl ProviderFile {
         name: &str,
         secrets: &mut InlineSecrets,
     ) -> Result<ProviderSettings, Fault> {
+        validate_provider_network(
+            &self.api,
+            name,
+            self.network.as_deref(),
+            self.request_timeout_ms,
+        )?;
         let api_key_env = resolve_provider_api_key(name, &self.api, &self.api_key, secrets)?;
         let mut headers = Vec::new();
         if let Some(decl) = &self.headers {
@@ -220,8 +230,7 @@ fn parse_header_pair(
         DollarValue::Env(env) => HeaderStringSource::Env(env.to_owned()),
         DollarValue::Literal(lit) => {
             let trimmed = lit.trim();
-            validate_literal_header_name(trimmed)
-                .map_err(|err| invalid(format!("{scope}: {err}")))?;
+            validate_http_header_name(trimmed).map_err(|err| invalid(format!("{scope}: {err}")))?;
             HeaderStringSource::Literal(trimmed.to_owned())
         }
     };
@@ -231,7 +240,7 @@ fn parse_header_pair(
         DollarValue::Env(env) => HeaderValueSource::Env(env.to_owned()),
         DollarValue::Literal(lit) => {
             let trimmed = lit.trim();
-            validate_literal_header_value(trimmed)
+            validate_http_header_value(trimmed)
                 .map_err(|err| invalid(format!("{scope}: {err}")))?;
             let index = secrets.push_header_literal(trimmed);
             HeaderValueSource::Inline(index)

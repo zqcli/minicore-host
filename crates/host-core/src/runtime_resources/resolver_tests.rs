@@ -72,10 +72,13 @@ async fn production_compaction_resolver_normalizes_tools_and_rejects_invalid_sel
     let provider = Arc::new(SchemaOnly::default());
     let mut extensions = ExtensionRegistry::default();
     extensions.register_package(&provider).unwrap();
+    let models = Arc::new(crate::runtime_resources::model::ModelCatalog::new(
+        [(config.model.clone(), PreparedModel::Chat(Arc::new(model)))].into(),
+    ));
     let resources = Arc::new(ProductionResources {
         workspaces: Arc::default(),
-        models: [(config.model.clone(), PreparedModel::Chat(Arc::new(model)))].into(),
-        model_providers: [(config.model.clone(), "p".into())].into(),
+        models,
+        http_model_providers: [(config.model.clone(), "p".into())].into(),
         default_networks: [(config.model.clone(), DIRECT_NETWORK.to_owned())].into(),
         networks: [(
             DIRECT_NETWORK.to_owned(),
@@ -84,11 +87,11 @@ async fn production_compaction_resolver_normalizes_tools_and_rejects_invalid_sel
         .into(),
         network_overrides: Mutex::new(BTreeMap::new()),
         model_variants: Mutex::new(BTreeMap::new()),
-        scopes: ScopeManager::new(),
+        scopes: TeamManager::new(),
         enabled: sorted.iter().map(|name| (*name).into()).collect(),
-        prompts: HostPrompts::default(),
+        prompts: Arc::default(),
         model_retries: 1,
-        extensions,
+        extensions: Arc::new(extensions),
         team_tails: TeamTailRegistry::default(),
         session_prefixes: SessionPrefixCache::default(),
     });
@@ -222,15 +225,18 @@ async fn production_resolver_supports_multi_provider_concurrent_networks_and_run
         system_certs: true,
     })
     .unwrap();
-    let resources = Arc::new(ProductionResources {
-        workspaces: Arc::default(),
-        models: [
+    let models = Arc::new(crate::runtime_resources::model::ModelCatalog::new(
+        [
             (model_a1.clone(), make_model(&model_a1)),
             (model_a2.clone(), make_model(&model_a2)),
             (model_b1.clone(), make_model(&model_b1)),
         ]
         .into(),
-        model_providers: [
+    ));
+    let resources = Arc::new(ProductionResources {
+        workspaces: Arc::default(),
+        models,
+        http_model_providers: [
             (model_a1.clone(), "provider_a".into()),
             (model_a2.clone(), "provider_a".into()),
             (model_b1.clone(), "provider_b".into()),
@@ -260,11 +266,11 @@ async fn production_resolver_supports_multi_provider_concurrent_networks_and_run
         .into(),
         network_overrides: Mutex::new(BTreeMap::new()),
         model_variants: Mutex::new(BTreeMap::new()),
-        scopes: ScopeManager::new(),
+        scopes: TeamManager::new(),
         enabled: Default::default(),
-        prompts: HostPrompts::default(),
+        prompts: Arc::default(),
         model_retries: 1,
-        extensions: ExtensionRegistry::default(),
+        extensions: Arc::default(),
         team_tails: TeamTailRegistry::default(),
         session_prefixes: SessionPrefixCache::default(),
     });
@@ -293,9 +299,10 @@ async fn production_resolver_supports_multi_provider_concurrent_networks_and_run
 
     // 2. Overriding provider_a to "direct" affects ALL models under provider_a (a1 & a2),
     //    while provider_b continues using its own "proxy_b" concurrently with zero variant!
-    resources
-        .set_network_overrides([("provider_a".into(), DIRECT_NETWORK.into())].into())
-        .unwrap();
+    let overrides = [("provider_a".into(), DIRECT_NETWORK.into())].into();
+    resources.validate_network_overrides(&overrides).unwrap();
+    assert!(resources.network_overrides.lock().unwrap().is_empty());
+    resources.apply_network_overrides(overrides);
     let (res_a1, res_a2, res_b1) = tokio::join!(
         resources.clone().resolve_for_compaction(session_a1.clone()),
         resources.clone().resolve_for_compaction(session_a2.clone()),
@@ -312,11 +319,11 @@ async fn production_resolver_supports_multi_provider_concurrent_networks_and_run
 
     // 3. Unknown or broken profiles are rejected immediately when selecting overrides.
     let err = resources
-        .set_network_overrides([("provider_a".into(), "does_not_exist".into())].into())
+        .validate_network_overrides(&[("provider_a".into(), "does_not_exist".into())].into())
         .unwrap_err();
     assert_eq!(err.kind(), Some(FaultKind::HostConfigInvalid));
     let err = resources
-        .set_network_overrides([("provider_a".into(), "broken_env".into())].into())
+        .validate_network_overrides(&[("provider_a".into(), "broken_env".into())].into())
         .unwrap_err();
     assert_eq!(err.kind(), Some(FaultKind::HostConfigInvalid));
 }
@@ -324,7 +331,7 @@ async fn production_resolver_supports_multi_provider_concurrent_networks_and_run
 #[test]
 fn builtin_tool_schemas_are_flat_objects() {
     let mut specs = crate::local_tools::local_tool_specs().to_vec();
-    specs.push(crate::tools::agent_tool_spec());
+    specs.push(crate::team::agent_tool_spec());
     for spec in specs {
         let schema = spec.input_schema();
         assert_eq!(

@@ -13,6 +13,23 @@ use tokio::sync::oneshot;
 fn cfg_err(kind: FaultKind, msg: impl Into<String>) -> Fault {
     Fault::new(kind, msg)
 }
+
+fn filter_candidate_overrides(
+    cand: &PreparedHostConfiguration,
+    overrides: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut next = overrides.clone();
+    next.retain(|provider, network| {
+        cand.config
+            .providers
+            .get(provider)
+            .is_some_and(|p| p.api.uses_http())
+            && (network.as_str() == DIRECT_NETWORK || cand.config.network.contains_key(network))
+            && cand.resources.check_network(network).is_ok()
+    });
+    next
+}
+
 fn describe_providers(s: &ConfigurationState) -> Vec<ProviderDescription> {
     s.snapshot
         .config
@@ -49,7 +66,6 @@ impl Host {
             Ok(HostConfigDescription {
                 config_revision: s.revision,
                 default_model: s.config.default_model.clone(),
-                compaction_model: None,
                 selected_network: s.config.effective_default_network().to_owned(),
                 providers: describe_providers(&st),
                 models: describe_models(s),
@@ -99,10 +115,9 @@ impl Host {
             .filter(|b| !resources.dormant_tool(&b.name))
             .map(|b| {
                 avail
-                    .iter()
-                    .find(|s| s.name().as_str() == b.name)
-                    .cloned()
-                    .ok_or_else(|| {
+                    .binary_search_by(|s| s.name().as_str().cmp(&b.name))
+                    .map(|index| avail[index].clone())
+                    .map_err(|_| {
                         cfg_err(
                             FaultKind::SessionResourceMissing,
                             format!("selected tool {} is not configured", b.name),
@@ -136,23 +151,28 @@ impl Host {
         })
     }
 
+    pub(super) fn can_reload_directory(&self, cfg: &ConfigurationState) -> bool {
+        self.configuration_directory.get().is_some() && cfg.preparer.is_some()
+    }
+
     pub async fn reload(
         self: &Arc<Self>,
         caller: &CallerContext,
         req: HostReloadRequest,
     ) -> Result<HostReloadResult, Fault> {
-        let dir = self.configuration_directory.get().cloned().ok_or_else(|| {
-            cfg_err(
-                FaultKind::HostMethodUnavailable,
-                "Host has no startup config directory",
+        let (dir, prep) = {
+            let cfg = self.config_state();
+            if !self.can_reload_directory(&cfg) {
+                return Err(cfg_err(
+                    FaultKind::HostMethodUnavailable,
+                    "Host reload requires a startup config directory and resource preparer",
+                ));
+            }
+            (
+                self.configuration_directory.get().expect("checked").clone(),
+                cfg.preparer.clone().expect("checked"),
             )
-        })?;
-        let prep = self.config_state().preparer.clone().ok_or_else(|| {
-            cfg_err(
-                FaultKind::HostMethodUnavailable,
-                "Host has no resource preparer",
-            )
-        })?;
+        };
         self.claim_configuration(caller, req.expected_revision, None, Some(&req.operation_id))?;
         self.reload_started_record(Some(&req.operation_id), req.expected_revision)
             .emit();
@@ -202,6 +222,9 @@ impl Host {
         .await
     }
 
+    /// Preparation can already launch process extensions. Before preparing with a
+    /// fresh builder, bind `with_environment_exclusions(self.tool_environment_exclusions())`
+    /// so those launches also filter this Host's historical credential names.
     pub async fn reload_configuration(
         self: &Arc<Self>,
         caller: &CallerContext,
@@ -264,12 +287,11 @@ impl Host {
         agents: Vec<AgentConfigurationResult>,
         op: Option<&OperationId>,
     ) -> HostReloadResult {
-        let session_error = self.reconcile_missing_session_models_owned().await.err();
-        let res = if session_error.is_some() || agents.iter().any(|a| !a.succeeded()) {
+        let res = if agents.iter().any(|a| !a.succeeded()) {
             HostReloadResult::PartiallyApplied {
                 config_revision: rev,
                 agents,
-                session_error,
+                session_error: None,
             }
         } else {
             HostReloadResult::Applied {
@@ -357,6 +379,16 @@ impl Host {
         }
     }
 
+    fn validated_overrides(
+        &self,
+        cand: &PreparedHostConfiguration,
+    ) -> Result<BTreeMap<String, String>, Fault> {
+        let overrides =
+            filter_candidate_overrides(cand, &self.config_state().provider_network_overrides);
+        cand.resources.validate_network_overrides(&overrides)?;
+        Ok(overrides)
+    }
+
     async fn publish_configuration(
         self: &Arc<Self>,
         mut cand: PreparedHostConfiguration,
@@ -367,11 +399,14 @@ impl Host {
         drop(cand.preparer.take());
         let supervisor = &self.configuration.supervisor;
         let id = crate::extensions::GenerationId(rev);
-        let prepared = cand.hooks.dispatcher().and_then(|observers| {
-            supervisor
-                .reserve(id, &cand.instances, Some(Arc::downgrade(&cand.resources)))
-                .map(|generation| (observers, generation))
-        });
+        let prepared = self
+            .validated_overrides(&cand)
+            .and_then(|_| cand.hooks.dispatcher())
+            .and_then(|observers| {
+                supervisor
+                    .reserve(id, &cand.instances, Some(Arc::downgrade(&cand.resources)))
+                    .map(|generation| (observers, generation))
+            });
         let (observers, generation) = match prepared {
             Ok(prepared) => prepared,
             Err(fault) => {
@@ -388,6 +423,18 @@ impl Host {
                 g.release.acquire().await.unwrap().forget();
             }
         }
+        // Recheck after reservation without touching a possibly shared resolver.
+        let pre_save_overrides = match self.validated_overrides(&cand) {
+            Ok(overrides) => overrides,
+            Err(fault) => {
+                supervisor.retire(id);
+                let fault = cand.abort_processes().await.err().unwrap_or(fault);
+                supervisor.wait_retired(id).await;
+                self.finish_cfg_failure(op, fault.clone(), None, false);
+                return Err(fault);
+            }
+        };
+        let persisted = store.is_some();
         if let Some(store) = store {
             let (dir, id, cfg) = (
                 self.configuration_directory.get().is_some(),
@@ -408,20 +455,39 @@ impl Host {
                 self.finish_cfg_failure(op, f.clone(), Some(cand), true);
                 return Err(f);
             }
+            #[cfg(test)]
+            {
+                let gate = self.configuration.publish_gate.lock().unwrap().clone();
+                if let Some(g) = gate {
+                    g.entered.add_permits(1);
+                    g.release.acquire().await.unwrap().forget();
+                }
+            }
         }
-        let published = self.access.publish_network(cand.access_key, || {
+        let builtin_drivers = cand.resources.builtin_drivers();
+        let published = self.access.publish_network(cand.access_key.take(), || {
             let mut st = self.config_state();
             debug_assert!(st.saving && st.snapshot.revision + 1 == rev);
-            let ok = |n: &str| {
-                (n == DIRECT_NETWORK || cand.config.network.contains_key(n))
-                    && cand.resources.check_network(n).is_ok()
+            let next_overrides = filter_candidate_overrides(&cand, &st.provider_network_overrides);
+            // A late selection can be valid for the old resolver only. The saved
+            // configuration must still publish with the last validated map.
+            let final_overrides = if next_overrides != pre_save_overrides
+                && cand
+                    .resources
+                    .validate_network_overrides(&next_overrides)
+                    .is_err()
+            {
+                pre_save_overrides
+            } else {
+                next_overrides
             };
-            st.provider_network_overrides
-                .retain(|p, n| cand.config.providers.contains_key(p) && ok(n));
-            let _ = cand
-                .resources
-                .set_network_overrides(st.provider_network_overrides.clone());
             supervisor.activate(&generation)?;
+            cand.resources
+                .apply_network_overrides(final_overrides.clone());
+            st.provider_network_overrides = final_overrides;
+            self.configuration
+                .close_routes
+                .record_resolver(&cand.resources, builtin_drivers);
             if let Some(processes) = cand.pending_processes {
                 processes.published();
             }
@@ -437,7 +503,7 @@ impl Host {
             });
             self.configuration
                 .tool_environment
-                .include(snap.config.credential_environment_names());
+                .include(cand.credential_names);
             Ok(std::mem::replace(&mut st.snapshot, snap))
         });
         match published {
@@ -449,7 +515,8 @@ impl Host {
             }
             Err(f) => {
                 supervisor.retire(id);
-                self.finish_cfg_failure(op, f.clone(), None, true);
+                supervisor.wait_retired(id).await;
+                self.finish_cfg_failure(op, f.clone(), None, persisted);
                 Err(f)
             }
         }
