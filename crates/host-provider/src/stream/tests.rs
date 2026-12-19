@@ -7,19 +7,17 @@ fn state(chunk: &'static [u8]) -> State {
             bytes::Bytes::from_static(chunk),
         )]))),
         error_context: error::ResponseContext::fixture(200),
-        pending: VecDeque::new(),
-        pending_error: None,
-        cancellation: CancellationToken::new(),
-        deadline: Instant::now() + std::time::Duration::from_secs(60),
-        timeout_scope: error::TimeoutScope::ModelDeadline,
-        done: false,
+        control: StreamControl::new(
+            CancellationToken::new(),
+            Instant::now() + std::time::Duration::from_secs(60),
+            error::TimeoutScope::ModelDeadline,
+        ),
         seen: false,
         has_output: false,
         tools: Vec::new(),
         finish: None,
         usage: None,
         raw_usage: None,
-        response_id: None,
     }
 }
 
@@ -30,9 +28,9 @@ async fn interruption_drains_parsed_frame_but_preempts_buffered_terminal_frame()
         let (event, mut state) = next(state).await.unwrap();
         assert!(matches!(event.unwrap(), ModelEvent::ReasoningDelta { .. }));
         if kind == ModelErrorKind::Cancelled {
-            state.cancellation.cancel();
+            state.control.cancellation.cancel();
         } else {
-            state.deadline = Instant::now();
+            state.control.deadline = Instant::now();
         }
         let (event, state) = next(state).await.unwrap();
         assert!(matches!(event.unwrap(), ModelEvent::TextDelta { .. }));
@@ -67,7 +65,7 @@ fn ignored_extensions_cannot_hide_invalid_utf8() {
         assert_eq!(error.kind(), ModelErrorKind::InvalidProviderResponse);
         assert_eq!(error.delivery(), DeliveryState::Unknown);
         assert_eq!(*error.retry_hint(), RetryHint::Never);
-        assert!(state.pending.is_empty());
+        assert!(state.control.pending.is_empty());
         assert!(!state.seen);
     }
 }

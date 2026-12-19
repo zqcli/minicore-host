@@ -129,7 +129,7 @@ pub(super) enum Body {
     Tool {
         call_id: ToolCallId,
         name: ToolName,
-        emitted_bytes: usize,
+        arguments_emitted: bool,
         arguments_done: bool,
     },
     WebSearch {

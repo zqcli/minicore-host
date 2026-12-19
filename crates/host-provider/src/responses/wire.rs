@@ -5,14 +5,6 @@ use minicore_host_runtime::model::Usage;
 use serde::{Deserialize, Serialize, de::IgnoredAny};
 use serde_json::Value;
 
-fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de> + Default,
-{
-    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
-}
-
 #[derive(Deserialize)]
 pub(super) struct Event {
     #[serde(rename = "type")]
@@ -46,7 +38,7 @@ pub(super) struct Response {
     pub id: String,
     #[serde(default)]
     pub status: String,
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "crate::null_as_default")]
     pub output: Vec<OutputItem>,
     pub usage: Option<ProviderUsage>,
     pub error: Option<Value>,
@@ -147,53 +139,29 @@ pub(super) enum SearchSource {
     Url { url: String },
 }
 
+/// Preserves Responses API annotation objects (e.g. `url_citation`,
+/// `file_citation`, `container_file_citation`, `file_path`, or
+/// provider-extended citations) verbatim for replay.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum UrlCitationKind {
-    UrlCitation,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub(super) struct UrlCitationAnnotation {
-    #[serde(rename = "type")]
-    pub kind: UrlCitationKind,
-    pub start_index: usize,
-    pub end_index: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-    pub url: String,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(untagged)]
-pub(super) enum Annotation {
-    UrlCitation(UrlCitationAnnotation),
-    /// Preserves other Responses API annotation variants (e.g. `file_citation`,
-    /// `container_file_citation`, `file_path`, or provider-extended citations)
-    /// verbatim for replay without aborting streaming turns.
-    Other(serde_json::Map<String, Value>),
-}
+#[serde(transparent)]
+pub(super) struct Annotation(serde_json::Map<String, Value>);
 
 impl Annotation {
     pub fn valid(&self) -> bool {
-        match self {
-            Self::UrlCitation(citation) => citation.start_index <= citation.end_index,
-            Self::Other(map) => {
-                let has_kind = map
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .is_some_and(|kind| !kind.is_empty());
-                if !has_kind {
-                    return false;
-                }
-                match (
-                    map.get("start_index").and_then(Value::as_u64),
-                    map.get("end_index").and_then(Value::as_u64),
-                ) {
-                    (Some(start), Some(end)) => start <= end,
-                    _ => true,
-                }
-            }
+        let has_kind = self
+            .0
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| !kind.is_empty());
+        if !has_kind {
+            return false;
+        }
+        match (
+            self.0.get("start_index").and_then(Value::as_u64),
+            self.0.get("end_index").and_then(Value::as_u64),
+        ) {
+            (Some(start), Some(end)) => start <= end,
+            _ => true,
         }
     }
 }

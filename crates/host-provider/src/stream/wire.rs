@@ -2,22 +2,14 @@ use minicore_host_runtime::model::Usage;
 use serde::{Deserialize, Serialize, de::IgnoredAny};
 use serde_json::Value;
 
-fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de> + Default,
-{
-    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
-}
-
 #[derive(Deserialize)]
 pub(super) struct Chunk {
     pub request_id: Option<Value>,
     #[serde(default)]
     pub error: Option<Value>,
-    #[serde(default)]
-    pub id: Option<String>,
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, rename = "id")]
+    pub _id: Option<String>,
+    #[serde(default, deserialize_with = "crate::null_as_default")]
     pub choices: Vec<Choice>,
     #[serde(default)]
     pub usage: Option<ProviderUsage>,
@@ -41,7 +33,7 @@ pub(super) struct ErrorEnvelope {
 #[derive(Deserialize)]
 pub(super) struct Choice {
     pub index: u32,
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "crate::null_as_default")]
     pub delta: Delta,
     #[serde(default)]
     pub finish_reason: Option<String>,

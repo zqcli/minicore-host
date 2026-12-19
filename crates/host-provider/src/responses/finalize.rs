@@ -36,15 +36,14 @@ impl Accumulator {
 
     pub(super) fn finish_item(
         &mut self,
-        index: Result<usize, ()>,
-        output_item: Result<OutputItem, ()>,
+        index: usize,
+        output_item: &OutputItem,
         pending: &mut VecDeque<ModelEvent>,
     ) -> Result<(), ()> {
-        let index = index?;
         if self.items.get(index).ok_or(())?.done {
             return Err(());
         }
-        match output_item? {
+        match output_item {
             OutputItem::Ignored { .. } => {
                 if !matches!(self.items[index].body, Body::Ignored) {
                     return Err(());
@@ -53,7 +52,7 @@ impl Accumulator {
                 Ok(())
             }
             OutputItem::Known(item) => {
-                let item = *item;
+                let item = item.as_ref();
                 if self.items[index].id != item.id {
                     return Err(());
                 }
@@ -90,9 +89,9 @@ impl Accumulator {
                             return Err(());
                         }
                         if is_incomplete {
-                            wire::validate_reasoning_structure(&item)?;
+                            wire::validate_reasoning_structure(item)?;
                         } else {
-                            wire::validate_reasoning(&item)?;
+                            wire::validate_reasoning(item)?;
                         }
                         self.populate_parts(
                             index,
@@ -120,7 +119,7 @@ impl Accumulator {
                         }
                     }
                     Body::WebSearch { progress, .. } => {
-                        wire::validate_web_search(&item)?;
+                        wire::validate_web_search(item)?;
                         if *progress == Some(SearchProgress::Completed)
                             && item.status.as_deref() != Some("completed")
                         {
@@ -135,14 +134,15 @@ impl Accumulator {
                 match &mut output.body {
                     Body::Tool {
                         call_id,
-                        emitted_bytes,
-                        arguments_done,
+                        arguments_emitted,
                         ..
                     } => {
-                        emit_tool_args(call_id, emitted_bytes, item.arguments.as_deref(), pending);
-                        if !is_incomplete {
-                            *arguments_done = true;
-                        }
+                        emit_tool_args(
+                            call_id,
+                            arguments_emitted,
+                            item.arguments.as_deref(),
+                            pending,
+                        );
                     }
                     Body::WebSearch {
                         emitted_phase,
@@ -160,7 +160,6 @@ impl Accumulator {
                     }
                     _ => {}
                 }
-                output.body.accept_snapshot(item);
                 output.done = true;
                 Ok(())
             }
@@ -174,9 +173,9 @@ impl Accumulator {
     ) -> Result<(), ()> {
         if self.items.is_empty() {
             // Support gateways that deliver items only in `response.completed`.
-            for (idx, item) in output.iter().cloned().enumerate() {
-                self.add_item(Ok(idx), Ok(item.clone()), pending)?;
-                self.finish_item(Ok(idx), Ok(item), pending)?;
+            for (idx, item) in output.iter().enumerate() {
+                self.add_item(idx, item, pending)?;
+                self.finish_item(idx, item, pending)?;
             }
         }
         if output.len() != self.items.len() {
@@ -223,7 +222,7 @@ impl Accumulator {
                         Body::Tool {
                             call_id,
                             name,
-                            emitted_bytes,
+                            arguments_emitted,
                             ..
                         } => {
                             if item.kind != "function_call"
@@ -235,7 +234,7 @@ impl Accumulator {
                             }
                             emit_tool_args(
                                 call_id,
-                                emitted_bytes,
+                                arguments_emitted,
                                 item.arguments.as_deref(),
                                 pending,
                             );
@@ -365,15 +364,15 @@ impl Accumulator {
 
 pub(super) fn emit_tool_args(
     call_id: &ToolCallId,
-    emitted_bytes: &mut usize,
+    arguments_emitted: &mut bool,
     args: Option<&str>,
     pending: &mut VecDeque<ModelEvent>,
 ) {
-    if *emitted_bytes == 0
+    if !*arguments_emitted
         && let Some(args) = args
         && !args.is_empty()
     {
-        *emitted_bytes = args.len();
+        *arguments_emitted = true;
         pending.push_back(ModelEvent::tool_call_arguments_delta(call_id.clone(), args));
     }
 }

@@ -12,7 +12,7 @@ use tokio_tungstenite::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    OpenAiChatModel, apply_session_headers, diagnostics,
+    OpenAiConnection, apply_session_headers, diagnostics,
     error::{self, FrameError, TimeoutScope},
     outbound::{BoxStream, WsDialError},
 };
@@ -67,7 +67,7 @@ fn is_stale_reused_send_error(error: &WsError) -> bool {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn dial(
-    connection: &OpenAiChatModel,
+    connection: &OpenAiConnection,
     endpoint: &reqwest::Url,
     session_key: Option<&str>,
     context: &ModelCallContext,

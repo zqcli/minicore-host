@@ -1,5 +1,3 @@
-use std::collections::VecDeque;
-
 use minicore_host_runtime::{
     ToolCallId,
     model::{ModelError, ModelErrorKind, ModelEvent, ModelFinishReason, ProviderReplay, Usage},
@@ -12,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     error,
     sse::{self, Frames},
+    startup::StreamControl,
 };
 
 mod wire;
@@ -26,19 +25,13 @@ const PARTIAL_REPLAY_FORMAT: &str = "minicore-host.openai-chat.partial.v1";
 pub(crate) struct State {
     frames: Frames,
     error_context: error::ResponseContext,
-    pending: VecDeque<ModelEvent>,
-    pending_error: Option<ModelError>,
-    cancellation: CancellationToken,
-    deadline: Instant,
-    timeout_scope: error::TimeoutScope,
-    done: bool,
+    control: StreamControl,
     seen: bool,
     has_output: bool,
     tools: Vec<Tool>,
     finish: Option<String>,
     usage: Option<Usage>,
     raw_usage: Option<Value>,
-    response_id: Option<String>,
 }
 
 struct Tool {
@@ -73,19 +66,13 @@ impl State {
         Self {
             frames: Frames::new(Box::pin(response.bytes_stream())),
             error_context,
-            pending: VecDeque::new(),
-            pending_error: None,
-            cancellation,
-            deadline,
-            timeout_scope,
-            done: false,
+            control: StreamControl::new(cancellation, deadline, timeout_scope),
             seen: false,
             has_output: false,
             tools: Vec::new(),
             finish: None,
             usage: None,
             raw_usage: None,
-            response_id: None,
         }
     }
 
@@ -95,10 +82,10 @@ impl State {
 
     fn fail(&mut self, error: ModelError) -> Result<ModelEvent, ModelError> {
         let error = self.error_context.attach(error);
-        self.pending.clear();
-        self.done = true;
+        self.control.pending.clear();
+        self.control.done = true;
         if let Some(usage) = self.usage.take() {
-            self.pending.push_back(ModelEvent::Usage { usage });
+            self.control.pending.push_back(ModelEvent::Usage { usage });
         }
         // Runtime's typed ToolCallStart requires a valid, complete ID/name.
         // Preserve provider fragments that cannot form one in its existing
@@ -108,10 +95,6 @@ impl State {
             .map(|(index, tool)| json!({"index":index, "id_fragment":tool.id, "name_fragment":tool.name, "arguments_fragment":tool.arguments.as_deref().unwrap_or_default()}))
             .collect();
         if headers.is_empty() && self.finish.is_none() && self.raw_usage.is_none() {
-            if let Some(event) = self.pending.pop_front() {
-                self.pending_error = Some(error);
-                return Ok(event);
-            }
             return Err(error);
         }
         let mut metadata = json!({});
@@ -121,18 +104,18 @@ impl State {
         if let Some(reason) = &self.finish {
             metadata["finish_reason"] = json!(reason);
         }
-        if let Some(usage) = &self.raw_usage {
-            metadata["usage"] = usage.clone();
+        if let Some(usage) = self.raw_usage.take() {
+            metadata["usage"] = usage;
         }
         match ProviderReplay::new(PARTIAL_REPLAY_FORMAT, metadata) {
             Ok(replay) => {
-                self.pending_error = Some(error);
+                self.control.pending_error = Some(error);
                 Ok(ModelEvent::ProviderReplay { replay })
             }
             // Keep Runtime's JSON nesting and replay-format validation.
             Err(_) => {
-                if let Some(event) = self.pending.pop_front() {
-                    self.pending_error = Some(error);
+                if let Some(event) = self.control.pending.pop_front() {
+                    self.control.pending_error = Some(error);
                     return Ok(event);
                 }
                 Err(error)
@@ -176,12 +159,6 @@ impl State {
         if let Some(value) = chunk.error {
             return Err(error::provider(&value, self.seen, &self.error_context));
         }
-        if self.response_id.is_none()
-            && let Some(id) = chunk.id
-            && !id.is_empty()
-        {
-            self.response_id = Some(id);
-        }
         if let Some(usage) = chunk.usage {
             self.raw_usage = Some(
                 serde_json::to_value(&usage)
@@ -213,45 +190,6 @@ impl State {
         {
             return Err(self.malformed("unexpected choice index or role"));
         }
-        let has_delta_output = choice
-            .delta
-            .reasoning_content
-            .as_deref()
-            .is_some_and(|text| !text.is_empty())
-            || choice
-                .delta
-                .reasoning
-                .as_deref()
-                .is_some_and(|text| !text.is_empty())
-            || choice
-                .delta
-                .content
-                .as_deref()
-                .is_some_and(|text| !text.is_empty())
-            || choice
-                .delta
-                .refusal
-                .as_deref()
-                .is_some_and(|text| !text.is_empty())
-            || choice
-                .delta
-                .tool_calls
-                .as_ref()
-                .is_some_and(|tools| !tools.is_empty());
-        if self.finish.is_some() {
-            if has_delta_output {
-                return Err(self.malformed("unexpected output after finish_reason"));
-            }
-            if let Some(finish) = choice.finish_reason {
-                if finish.is_empty() || finish.chars().any(char::is_control) {
-                    return Err(self.malformed("invalid finish_reason"));
-                }
-                if self.finish.as_deref() != Some(finish.as_str()) {
-                    return Err(self.malformed("conflicting finish_reason after finish"));
-                }
-            }
-            return Ok(());
-        }
         // Match pi: pick the first non-empty reasoning field when proxies echo
         // both `reasoning_content` and `reasoning` in the same delta.
         let reasoning = choice
@@ -266,6 +204,42 @@ impl State {
                     .as_deref()
                     .filter(|text| !text.is_empty())
             });
+        let finish = match choice.finish_reason {
+            Some(finish) => {
+                if finish.is_empty() || finish.chars().any(char::is_control) {
+                    return Err(self.malformed("invalid finish_reason"));
+                }
+                Some(finish)
+            }
+            None => None,
+        };
+        if self.finish.is_some() {
+            let has_delta_output = reasoning.is_some()
+                || choice
+                    .delta
+                    .content
+                    .as_deref()
+                    .is_some_and(|text| !text.is_empty())
+                || choice
+                    .delta
+                    .refusal
+                    .as_deref()
+                    .is_some_and(|text| !text.is_empty())
+                || choice
+                    .delta
+                    .tool_calls
+                    .as_ref()
+                    .is_some_and(|tools| !tools.is_empty());
+            if has_delta_output {
+                return Err(self.malformed("unexpected output after finish_reason"));
+            }
+            if let Some(finish) = finish
+                && self.finish.as_deref() != Some(finish.as_str())
+            {
+                return Err(self.malformed("conflicting finish_reason after finish"));
+            }
+            return Ok(());
+        }
         if let Some(reasoning) = reasoning {
             self.queue_text(reasoning, true);
         }
@@ -280,10 +254,7 @@ impl State {
                 self.tool_delta(tool)?;
             }
         }
-        if let Some(finish) = choice.finish_reason {
-            if finish.is_empty() || finish.chars().any(char::is_control) {
-                return Err(self.malformed("invalid finish_reason"));
-            }
+        if let Some(finish) = finish {
             self.finish = Some(finish);
         }
         Ok(())
@@ -292,7 +263,7 @@ impl State {
     fn queue_text(&mut self, value: &str, reasoning: bool) {
         self.has_output |= !value.is_empty();
         if !value.is_empty() {
-            self.pending.push_back(if reasoning {
+            self.control.pending.push_back(if reasoning {
                 ModelEvent::reasoning_delta(value)
             } else {
                 ModelEvent::text_delta(value)
@@ -375,7 +346,7 @@ impl State {
             tool.started_id = Some(id.clone());
             tool.id = String::new();
             self.has_output = true;
-            self.pending.push_back(ModelEvent::ToolCallStart {
+            self.control.pending.push_back(ModelEvent::ToolCallStart {
                 tool_call_id: id,
                 tool_name: name,
             });
@@ -387,7 +358,8 @@ impl State {
                 .as_ref()
                 .expect("arguments start a tool call")
                 .clone();
-            self.pending
+            self.control
+                .pending
                 .push_back(ModelEvent::tool_call_arguments_delta(id, arguments));
         }
         Ok(())
@@ -428,15 +400,16 @@ impl State {
         }
         let replay = ProviderReplay::new(REPLAY_FORMAT, metadata)
             .map_err(|_| self.malformed("invalid chat replay metadata"))?;
-        self.pending
+        self.control
+            .pending
             .push_back(ModelEvent::ProviderReplay { replay });
         if let Some(usage) = self.usage.take() {
-            self.pending.push_back(ModelEvent::Usage { usage });
+            self.control.pending.push_back(ModelEvent::Usage { usage });
         }
         // Protocol metadata is already known, even if Runtime rejects an
         // argument object at End. Only the Driver can confirm a full response.
         for tool in &self.tools {
-            self.pending.push_back(ModelEvent::ToolCallEnd {
+            self.control.pending.push_back(ModelEvent::ToolCallEnd {
                 tool_call_id: tool
                     .started_id
                     .as_ref()
@@ -444,8 +417,10 @@ impl State {
                     .clone(),
             });
         }
-        self.pending.push_back(ModelEvent::Finish { reason });
-        self.done = true;
+        self.control
+            .pending
+            .push_back(ModelEvent::Finish { reason });
+        self.control.done = true;
         Ok(())
     }
 }
@@ -454,21 +429,20 @@ pub(crate) async fn next(mut state: State) -> Option<(Result<ModelEvent, ModelEr
     loop {
         // Pending events belong to a single, already parsed frame. Return them
         // before processing another frame to preserve observed partial output.
-        if let Some(event) = state.pending.pop_front() {
-            return Some((Ok(event), state));
+        if let Some(ready) = state.control.poll_ready() {
+            return Some((ready, state));
         }
-        if let Some(error) = state.pending_error.take() {
-            return Some((Err(error), state));
-        }
-        if state.done {
+        if state.control.done {
             return None;
         }
-        let frame = tokio::select! {
-            biased;
-            _ = state.cancellation.cancelled() => Err(error::FrameError::cancelled()),
-            _ = tokio::time::sleep_until(state.deadline) => Err(error::FrameError::timeout()),
-            frame = state.frames.frame(&state.cancellation, state.deadline) => frame,
-        };
+        let frame = state
+            .control
+            .read_frame(
+                state
+                    .frames
+                    .frame(&state.control.cancellation, state.control.deadline),
+            )
+            .await;
         let result = match frame {
             Ok(Some(frame)) => state.handle(&frame),
             Ok(None) => {
@@ -486,7 +460,9 @@ pub(crate) async fn next(mut state: State) -> Option<(Result<ModelEvent, ModelEr
             }
             Err(frame_error) => {
                 let message = match (frame_error.kind, frame_error.message) {
-                    (ModelErrorKind::Timeout, None) => state.timeout_scope.describe("model stream"),
+                    (ModelErrorKind::Timeout, None) => {
+                        state.control.timeout_scope.describe("model stream")
+                    }
                     (_, Some(message)) => message,
                     (kind, None) => error::describe_kind(kind).to_owned(),
                 };

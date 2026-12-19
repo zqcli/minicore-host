@@ -34,62 +34,111 @@ impl Accumulator {
         pending: &mut VecDeque<ModelEvent>,
     ) -> Result<(), ()> {
         match event.kind.as_str() {
-            "response.output_item.added" => {
-                self.add_item(event.output_index.ok_or(()), event.item.ok_or(()), pending)
-            }
+            "response.output_item.added" => self.add_item(
+                event.output_index.ok_or(())?,
+                event.item.as_ref().ok_or(())?,
+                pending,
+            ),
             "response.output_item.done" => {
-                self.finish_item(event.output_index.ok_or(()), event.item.ok_or(()), pending)
+                let index = event.output_index.ok_or(())?;
+                let item = event.item.ok_or(())?;
+                self.finish_item(index, &item, pending)?;
+                if let OutputItem::Known(item) = item {
+                    self.items[index].body.accept_snapshot(*item);
+                }
+                Ok(())
             }
-            "response.content_part.added" => self.add_part(event, false, pending),
-            "response.reasoning_summary_part.added" => self.add_part(event, true, pending),
-            "response.content_part.done" => self.finish_part(event, false, pending),
-            "response.reasoning_summary_part.done" => self.finish_part(event, true, pending),
-            "response.output_text.annotation.added" => self.annotation_added(event),
-            "response.web_search_call.in_progress" => {
-                self.search_progress(&event, SearchProgress::InProgress, pending)
+            "response.content_part.added"
+            | "response.reasoning_summary_part.added"
+            | "response.content_part.done"
+            | "response.reasoning_summary_part.done"
+            | "response.output_text.annotation.added"
+            | "response.web_search_call.in_progress"
+            | "response.web_search_call.searching"
+            | "response.web_search_call.completed"
+            | "response.output_text.delta"
+            | "response.refusal.delta"
+            | "response.reasoning_text.delta"
+            | "response.reasoning_summary_text.delta"
+            | "response.output_text.done"
+            | "response.refusal.done"
+            | "response.reasoning_text.done"
+            | "response.reasoning_summary_text.done"
+            | "response.function_call_arguments.delta"
+            | "response.function_call_arguments.done" => {
+                if self.is_ignored_item(&event) {
+                    return Ok(());
+                }
+                let index = self.reference(&event)?;
+                match event.kind.as_str() {
+                    "response.content_part.added" => self.add_part(index, event, false, pending),
+                    "response.reasoning_summary_part.added" => {
+                        self.add_part(index, event, true, pending)
+                    }
+                    "response.content_part.done" => self.finish_part(index, event, false, pending),
+                    "response.reasoning_summary_part.done" => {
+                        self.finish_part(index, event, true, pending)
+                    }
+                    "response.output_text.annotation.added" => self.annotation_added(index, event),
+                    "response.web_search_call.in_progress" => {
+                        self.search_progress(index, SearchProgress::InProgress, pending)
+                    }
+                    "response.web_search_call.searching" => {
+                        self.search_progress(index, SearchProgress::Searching, pending)
+                    }
+                    "response.web_search_call.completed" => {
+                        self.search_progress(index, SearchProgress::Completed, pending)
+                    }
+                    "response.output_text.delta" => {
+                        self.text_delta(index, &event, false, "output_text", pending)
+                    }
+                    "response.refusal.delta" => {
+                        self.text_delta(index, &event, false, "refusal", pending)
+                    }
+                    "response.reasoning_text.delta" => {
+                        self.text_delta(index, &event, false, "reasoning_text", pending)
+                    }
+                    "response.reasoning_summary_text.delta" => {
+                        self.text_delta(index, &event, true, "summary_text", pending)
+                    }
+                    "response.output_text.done" => {
+                        self.text_done(index, &event, false, "output_text", pending)
+                    }
+                    "response.refusal.done" => {
+                        self.text_done(index, &event, false, "refusal", pending)
+                    }
+                    "response.reasoning_text.done" => {
+                        self.text_done(index, &event, false, "reasoning_text", pending)
+                    }
+                    "response.reasoning_summary_text.done" => {
+                        self.text_done(index, &event, true, "summary_text", pending)
+                    }
+                    "response.function_call_arguments.delta" => {
+                        self.arguments_event(index, &event, false, pending)
+                    }
+                    "response.function_call_arguments.done" => {
+                        self.arguments_event(index, &event, true, pending)
+                    }
+                    _ => unreachable!("matched known sub-event"),
+                }
             }
-            "response.web_search_call.searching" => {
-                self.search_progress(&event, SearchProgress::Searching, pending)
-            }
-            "response.web_search_call.completed" => {
-                self.search_progress(&event, SearchProgress::Completed, pending)
-            }
-            "response.output_text.delta" => self.text_delta(&event, false, "output_text", pending),
-            "response.refusal.delta" => self.text_delta(&event, false, "refusal", pending),
-            "response.reasoning_text.delta" => {
-                self.text_delta(&event, false, "reasoning_text", pending)
-            }
-            "response.reasoning_summary_text.delta" => {
-                self.text_delta(&event, true, "summary_text", pending)
-            }
-            "response.output_text.done" => self.text_done(&event, false, "output_text", pending),
-            "response.refusal.done" => self.text_done(&event, false, "refusal", pending),
-            "response.reasoning_text.done" => {
-                self.text_done(&event, false, "reasoning_text", pending)
-            }
-            "response.reasoning_summary_text.done" => {
-                self.text_done(&event, true, "summary_text", pending)
-            }
-            "response.function_call_arguments.delta" => self.arguments_delta(&event, pending),
-            "response.function_call_arguments.done" => self.arguments_done(&event, pending),
             _ => Ok(()),
         }
     }
 
     pub(super) fn add_item(
         &mut self,
-        index: Result<usize, ()>,
-        output_item: Result<OutputItem, ()>,
+        index: usize,
+        output_item: &OutputItem,
         pending: &mut VecDeque<ModelEvent>,
     ) -> Result<(), ()> {
-        let index = index?;
         if index != self.items.len() {
             return Err(());
         }
-        match output_item? {
+        match output_item {
             OutputItem::Ignored { id } => {
                 self.items.push(Output {
-                    id: id.unwrap_or_default(),
+                    id: id.clone().unwrap_or_default(),
                     done: false,
                     incomplete: false,
                     body: Body::Ignored,
@@ -97,97 +146,109 @@ impl Accumulator {
                 Ok(())
             }
             OutputItem::Known(item) => {
-                let item = *item;
-                if item.kind == "function_call" {
-                    self.incomplete_tool_header = Some(item.clone());
-                }
-                if !wire::valid_id(&item.id)
-                    || self
-                        .items
-                        .iter()
-                        .any(|output| !output.id.is_empty() && output.id == item.id)
+                let item = item.as_ref();
+                self.add_known(item, pending).inspect_err(|_| {
+                    if item.kind == "function_call" {
+                        self.incomplete_tool_header = Some(item.clone());
+                    }
+                })
+            }
+        }
+    }
+
+    fn add_known(&mut self, item: &Item, pending: &mut VecDeque<ModelEvent>) -> Result<(), ()> {
+        if !wire::valid_id(&item.id)
+            || self
+                .items
+                .iter()
+                .any(|output| !output.id.is_empty() && output.id == item.id)
+        {
+            return Err(());
+        }
+        let body = match item.kind.as_str() {
+            "message" => {
+                if item.role.as_deref().is_some_and(|role| role != "assistant")
+                    || !wire::valid_phase(item.phase.as_deref())
                 {
                     return Err(());
                 }
-                let body = match item.kind.as_str() {
-                    "message" => {
-                        if item.role.as_deref().is_some_and(|role| role != "assistant")
-                            || !wire::valid_phase(item.phase.as_deref())
-                        {
-                            return Err(());
-                        }
-                        Body::Message {
-                            content: Vec::new(),
-                            native: Item {
-                                role: Some("assistant".into()),
-                                content: Some(Vec::new()),
-                                ..item.clone()
-                            },
-                        }
-                    }
-                    "reasoning" => Body::Reasoning {
-                        summary: Vec::new(),
-                        content: Vec::new(),
-                        native: None,
+                Body::Message {
+                    content: Vec::new(),
+                    native: Item {
+                        role: Some("assistant".into()),
+                        content: Some(Vec::new()),
+                        kind: item.kind.clone(),
+                        id: item.id.clone(),
+                        status: item.status.clone(),
+                        phase: item.phase.clone(),
+                        summary: None,
+                        encrypted_content: None,
+                        call_id: None,
+                        name: None,
+                        arguments: None,
+                        action: None,
                     },
-                    "function_call" => {
-                        let call_id =
-                            ToolCallId::new(item.call_id.as_deref().ok_or(())?).map_err(|_| ())?;
-                        let name: ToolName =
-                            item.name.as_deref().ok_or(())?.parse().map_err(|_| ())?;
-                        if self.items.iter().any(|output| {
-                            matches!(
-                                &output.body,
-                                Body::Tool { call_id: previous, .. } if previous == &call_id
-                            )
-                        }) {
-                            return Err(());
-                        }
-                        let initial = item.arguments.as_deref().unwrap_or("");
-                        pending.push_back(ModelEvent::ToolCallStart {
-                            tool_call_id: call_id.clone(),
-                            tool_name: name.clone(),
-                        });
-                        let mut emitted_bytes = 0;
-                        emit_tool_args(&call_id, &mut emitted_bytes, Some(initial), pending);
-                        Body::Tool {
-                            call_id,
-                            name,
-                            emitted_bytes,
-                            arguments_done: false,
-                        }
-                    }
-                    "web_search_call" => {
-                        wire::validate_web_search_structure(&item)?;
-                        let initial_phase = match item.status.as_deref() {
-                            Some("searching") => WebSearchPhase::Searching,
-                            _ => WebSearchPhase::InProgress,
-                        };
-                        let initial_action = item.action.as_deref().map(convert_search_action);
-                        pending.push_back(ModelEvent::WebSearchUpdate {
-                            id: item.id.clone(),
-                            phase: initial_phase,
-                            action: initial_action.clone(),
-                        });
-                        Body::WebSearch {
-                            progress: None,
-                            emitted_phase: initial_phase,
-                            emitted_action: initial_action,
-                            native: None,
-                        }
-                    }
-                    _ => Body::Ignored,
-                };
-                self.incomplete_tool_header = None;
-                self.items.push(Output {
-                    id: item.id,
-                    done: false,
-                    incomplete: false,
-                    body,
-                });
-                Ok(())
+                }
             }
-        }
+            "reasoning" => Body::Reasoning {
+                summary: Vec::new(),
+                content: Vec::new(),
+                native: None,
+            },
+            "function_call" => {
+                let call_id =
+                    ToolCallId::new(item.call_id.as_deref().ok_or(())?).map_err(|_| ())?;
+                let name: ToolName = item.name.as_deref().ok_or(())?.parse().map_err(|_| ())?;
+                if self.items.iter().any(|output| {
+                    matches!(
+                        &output.body,
+                        Body::Tool { call_id: previous, .. } if previous == &call_id
+                    )
+                }) {
+                    return Err(());
+                }
+                let initial = item.arguments.as_deref().unwrap_or("");
+                pending.push_back(ModelEvent::ToolCallStart {
+                    tool_call_id: call_id.clone(),
+                    tool_name: name.clone(),
+                });
+                let mut arguments_emitted = false;
+                emit_tool_args(&call_id, &mut arguments_emitted, Some(initial), pending);
+                Body::Tool {
+                    call_id,
+                    name,
+                    arguments_emitted,
+                    arguments_done: false,
+                }
+            }
+            "web_search_call" => {
+                wire::validate_web_search_structure(item)?;
+                let initial_phase = match item.status.as_deref() {
+                    Some("searching") => WebSearchPhase::Searching,
+                    _ => WebSearchPhase::InProgress,
+                };
+                let initial_action = item.action.as_deref().map(convert_search_action);
+                pending.push_back(ModelEvent::WebSearchUpdate {
+                    id: item.id.clone(),
+                    phase: initial_phase,
+                    action: initial_action.clone(),
+                });
+                Body::WebSearch {
+                    progress: None,
+                    emitted_phase: initial_phase,
+                    emitted_action: initial_action,
+                    native: None,
+                }
+            }
+            _ => Body::Ignored,
+        };
+        self.items.push(Output {
+            id: item.id.clone(),
+            done: false,
+            incomplete: false,
+            body,
+        });
+        Ok(())
     }
 
     fn is_ignored_item(&self, event: &Event) -> bool {
@@ -208,14 +269,10 @@ impl Accumulator {
 
     fn search_progress(
         &mut self,
-        event: &Event,
+        index: usize,
         next: SearchProgress,
         pending: &mut VecDeque<ModelEvent>,
     ) -> Result<(), ()> {
-        if self.is_ignored_item(event) {
-            return Ok(());
-        }
-        let index = self.reference(event)?;
         let id = self.items[index].id.clone();
         let Body::WebSearch {
             progress,
@@ -270,14 +327,11 @@ impl Accumulator {
 
     fn add_part(
         &mut self,
+        index: usize,
         event: Event,
         summary: bool,
         pending: &mut VecDeque<ModelEvent>,
     ) -> Result<(), ()> {
-        if self.is_ignored_item(&event) {
-            return Ok(());
-        }
-        let index = self.reference(&event)?;
         let part_index = Self::part_index(&event, summary)?;
         let part = event.part.ok_or(())?;
         let text = part.text()?;
@@ -304,11 +358,7 @@ impl Accumulator {
         Ok(())
     }
 
-    fn annotation_added(&mut self, event: Event) -> Result<(), ()> {
-        if self.is_ignored_item(&event) {
-            return Ok(());
-        }
-        let index = self.reference(&event)?;
+    fn annotation_added(&mut self, index: usize, event: Event) -> Result<(), ()> {
         let part_index = Self::part_index(&event, false)?;
         let part = self.parts(index, false)?.get_mut(part_index).ok_or(())?;
         let annotation = event.annotation.ok_or(())?;
@@ -391,15 +441,12 @@ impl Accumulator {
 
     fn text_delta(
         &mut self,
+        index: usize,
         event: &Event,
         summary: bool,
         kind: &str,
         pending: &mut VecDeque<ModelEvent>,
     ) -> Result<(), ()> {
-        if self.is_ignored_item(event) {
-            return Ok(());
-        }
-        let index = self.reference(event)?;
         let part_index = Self::part_index(event, summary)?;
         if self.parts(index, summary)?.get(part_index).ok_or(())?.kind != kind {
             return Err(());
@@ -415,15 +462,12 @@ impl Accumulator {
 
     fn text_done(
         &mut self,
+        index: usize,
         event: &Event,
         summary: bool,
         kind: &str,
         pending: &mut VecDeque<ModelEvent>,
     ) -> Result<(), ()> {
-        if self.is_ignored_item(event) {
-            return Ok(());
-        }
-        let index = self.reference(event)?;
         let part_index = Self::part_index(event, summary)?;
         let value = if kind == "refusal" {
             event.refusal.as_deref()
@@ -447,14 +491,11 @@ impl Accumulator {
 
     fn finish_part(
         &mut self,
+        index: usize,
         event: Event,
         summary: bool,
         pending: &mut VecDeque<ModelEvent>,
     ) -> Result<(), ()> {
-        if self.is_ignored_item(&event) {
-            return Ok(());
-        }
-        let index = self.reference(&event)?;
         let part_index = Self::part_index(&event, summary)?;
         let snapshot = event.part.ok_or(())?;
         let snap_text = snapshot.text()?;
@@ -475,19 +516,16 @@ impl Accumulator {
         Ok(())
     }
 
-    fn arguments_delta(
+    fn arguments_event(
         &mut self,
+        index: usize,
         event: &Event,
+        done: bool,
         pending: &mut VecDeque<ModelEvent>,
     ) -> Result<(), ()> {
-        if self.is_ignored_item(event) {
-            return Ok(());
-        }
-        let index = self.reference(event)?;
-        let value = event.delta.as_deref().ok_or(())?;
         let Body::Tool {
             call_id,
-            emitted_bytes,
+            arguments_emitted,
             arguments_done,
             ..
         } = &mut self.items[index].body
@@ -497,40 +535,20 @@ impl Accumulator {
         if *arguments_done {
             return Err(());
         }
-        if !value.is_empty() {
-            *emitted_bytes = emitted_bytes.checked_add(value.len()).ok_or(())?;
-            pending.push_back(ModelEvent::tool_call_arguments_delta(
-                call_id.clone(),
-                value,
-            ));
+        if done {
+            let complete = event.arguments.as_deref().ok_or(())?;
+            emit_tool_args(call_id, arguments_emitted, Some(complete), pending);
+            *arguments_done = true;
+        } else {
+            let value = event.delta.as_deref().ok_or(())?;
+            if !value.is_empty() {
+                *arguments_emitted = true;
+                pending.push_back(ModelEvent::tool_call_arguments_delta(
+                    call_id.clone(),
+                    value,
+                ));
+            }
         }
-        Ok(())
-    }
-
-    fn arguments_done(
-        &mut self,
-        event: &Event,
-        pending: &mut VecDeque<ModelEvent>,
-    ) -> Result<(), ()> {
-        if self.is_ignored_item(event) {
-            return Ok(());
-        }
-        let index = self.reference(event)?;
-        let Body::Tool {
-            call_id,
-            emitted_bytes,
-            arguments_done,
-            ..
-        } = &mut self.items[index].body
-        else {
-            return Err(());
-        };
-        if *arguments_done {
-            return Err(());
-        }
-        let complete = event.arguments.as_deref().ok_or(())?;
-        emit_tool_args(call_id, emitted_bytes, Some(complete), pending);
-        *arguments_done = true;
         Ok(())
     }
 }

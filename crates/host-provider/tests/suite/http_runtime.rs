@@ -3,8 +3,8 @@ use crate::support;
 use futures_util::StreamExt;
 use minicore_host_provider::{OpenAiChatConfig, OpenAiChatModel, SecretApiKey};
 use minicore_host_runtime::{
-    DeadlineSource, ExecutionConfig, ExecutionOptions, InteractionId, LoopId, ToolResultHistory,
-    interaction::{InteractionAnswer, PendingInteraction},
+    DeadlineSource, ExecutionConfig, ExecutionOptions, InteractionId, LoopId, PendingInteraction,
+    ToolResultHistory,
     model::{
         AssistantPart, DeliveryState, Model, ModelCallContext, ModelCallEvent, ModelCallParams,
         ModelCallReport, ModelDescriptor, ModelDriver, ModelDriverConfig, ModelError,
@@ -13,9 +13,9 @@ use minicore_host_runtime::{
     },
     prompt::DefaultPromptProvider,
     tools::{
-        Tool, ToolBatchContext, ToolBatchEvent, ToolBatchHost, ToolBatchStop, ToolContext,
-        ToolExecutionOutcome, ToolFuture, ToolInvocation, ToolOutput, ToolSet, ToolSpec,
-        run_tool_batch,
+        ApprovalDecision, Tool, ToolBatchContext, ToolBatchEvent, ToolBatchHost, ToolBatchStop,
+        ToolContext, ToolExecutionOutcome, ToolFuture, ToolInvocation, ToolOutput, ToolSet,
+        ToolSpec, run_tool_batch,
     },
 };
 use serde_json::{Value, json};
@@ -247,7 +247,7 @@ impl ToolBatchHost for NoInteractionFixture {
     fn request_interaction(
         &self,
         _: PendingInteraction,
-        _: oneshot::Sender<InteractionAnswer>,
+        _: oneshot::Sender<ApprovalDecision>,
     ) -> Result<(), ToolBatchStop> {
         panic!("Echo fixture must not request interaction")
     }

@@ -1,17 +1,64 @@
 //! One transport attempt. Only Runtime may decide to retry a rejected request.
 
-use std::time::Instant;
+use std::{collections::VecDeque, time::Instant};
 
 use futures_util::{StreamExt, stream};
 use minicore_host_runtime::model::{
     ModelCallContext, ModelError, ModelErrorKind, ModelEvent, ModelStream,
 };
+use tokio::time::Instant as TokioInstant;
+use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
-use crate::{OpenAiChatModel, diagnostics, error};
+use crate::{OpenAiConnection, diagnostics, error, sse};
+
+pub(crate) struct StreamControl {
+    pub(crate) pending: VecDeque<ModelEvent>,
+    pub(crate) pending_error: Option<ModelError>,
+    pub(crate) cancellation: CancellationToken,
+    pub(crate) deadline: TokioInstant,
+    pub(crate) timeout_scope: error::TimeoutScope,
+    pub(crate) done: bool,
+}
+
+impl StreamControl {
+    pub(crate) fn new(
+        cancellation: CancellationToken,
+        deadline: TokioInstant,
+        timeout_scope: error::TimeoutScope,
+    ) -> Self {
+        Self {
+            pending: VecDeque::new(),
+            pending_error: None,
+            cancellation,
+            deadline,
+            timeout_scope,
+            done: false,
+        }
+    }
+
+    pub(crate) fn poll_ready(&mut self) -> Option<Result<ModelEvent, ModelError>> {
+        if let Some(event) = self.pending.pop_front() {
+            return Some(Ok(event));
+        }
+        self.pending_error.take().map(Err)
+    }
+
+    pub(crate) async fn read_frame(
+        &self,
+        read: impl Future<Output = Result<Option<sse::Frame>, error::FrameError>>,
+    ) -> Result<Option<sse::Frame>, error::FrameError> {
+        tokio::select! {
+            biased;
+            _ = self.cancellation.cancelled() => Err(error::FrameError::cancelled()),
+            _ = tokio::time::sleep_until(self.deadline) => Err(error::FrameError::timeout()),
+            frame = read => frame,
+        }
+    }
+}
 
 pub(super) async fn start<S, F>(
-    connection: &OpenAiChatModel,
+    connection: &OpenAiConnection,
     mut context: ModelCallContext,
     api: &'static str,
     stream_transport: &'static str,

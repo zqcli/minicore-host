@@ -26,6 +26,36 @@ const FORBIDDEN_HEADERS: &[&str] = &[
     "upgrade",
 ];
 
+/// Check a custom header without resolving or exposing any credentials.
+pub fn validate_http_header_name(name: &str) -> Result<(), ProviderConfigError> {
+    parse_header_name(name).map(drop)
+}
+
+fn parse_header_name(name: &str) -> Result<HeaderName, ProviderConfigError> {
+    let trimmed_name = name.trim();
+    if trimmed_name.is_empty() {
+        return Err(ProviderConfigError::InvalidHeader);
+    }
+    let header_name = HeaderName::from_bytes(trimmed_name.as_bytes())
+        .map_err(|_| ProviderConfigError::InvalidHeader)?;
+    if FORBIDDEN_HEADERS.contains(&header_name.as_str()) {
+        return Err(ProviderConfigError::ForbiddenHeader);
+    }
+    Ok(header_name)
+}
+
+pub fn validate_http_header_value(value: &str) -> Result<(), ProviderConfigError> {
+    let trimmed_value = value.trim();
+    if trimmed_value.is_empty()
+        || !trimmed_value
+            .bytes()
+            .all(|byte| (0x20..=0x7e).contains(&byte))
+    {
+        return Err(ProviderConfigError::InvalidHeader);
+    }
+    Ok(())
+}
+
 /// Validated, case-insensitively deduplicated custom HTTP headers for model calls.
 #[derive(Clone, Default)]
 pub struct CustomHeaders {
@@ -69,24 +99,9 @@ impl CustomHeaders {
         value: &str,
         sensitive: bool,
     ) -> Result<(), ProviderConfigError> {
-        let trimmed_name = name.trim();
-        if trimmed_name.is_empty() {
-            return Err(ProviderConfigError::InvalidHeader);
-        }
-        let header_name = HeaderName::from_bytes(trimmed_name.as_bytes())
-            .map_err(|_| ProviderConfigError::InvalidHeader)?;
-        if FORBIDDEN_HEADERS.contains(&header_name.as_str()) {
-            return Err(ProviderConfigError::ForbiddenHeader);
-        }
-
+        let header_name = parse_header_name(name)?;
+        validate_http_header_value(value)?;
         let trimmed_value = value.trim();
-        if trimmed_value.is_empty()
-            || !trimmed_value
-                .bytes()
-                .all(|byte| (0x20..=0x7e).contains(&byte))
-        {
-            return Err(ProviderConfigError::InvalidHeader);
-        }
         let mut header_value =
             HeaderValue::from_str(trimmed_value).map_err(|_| ProviderConfigError::InvalidHeader)?;
         if sensitive {
@@ -166,6 +181,28 @@ pub struct OpenAiResponsesConfig {
     pub headers: CustomHeaders,
 }
 
+/// Validated connection inputs shared by Chat Completions and Responses.
+pub(crate) struct OpenAiConnectionSettings {
+    pub endpoint: String,
+    pub provider_model: String,
+    pub descriptor: ModelDescriptor,
+    pub request_timeout: Option<Duration>,
+    pub outbound: Option<OutboundTransport>,
+    pub headers: CustomHeaders,
+}
+
+impl OpenAiConnectionSettings {
+    pub(crate) fn validate(&self, allow_websocket: bool) -> Result<Url, ProviderConfigError> {
+        validate_connection(
+            &self.descriptor,
+            &self.provider_model,
+            self.request_timeout,
+            &self.endpoint,
+            allow_websocket,
+        )
+    }
+}
+
 impl OpenAiResponsesConfig {
     pub fn new(
         endpoint: impl Into<String>,
@@ -184,8 +221,8 @@ impl OpenAiResponsesConfig {
         }
     }
 
-    pub(crate) fn into_connection(self) -> OpenAiChatConfig {
-        OpenAiChatConfig {
+    pub(crate) fn into_connection_settings(self) -> OpenAiConnectionSettings {
+        OpenAiConnectionSettings {
             endpoint: self.endpoint,
             provider_model: self.provider_model,
             descriptor: self.descriptor,
@@ -230,45 +267,70 @@ impl OpenAiChatConfig {
         }
     }
 
-    pub(crate) fn validate(&self, allow_websocket: bool) -> Result<Url, ProviderConfigError> {
-        self.descriptor
-            .validate()
-            .map_err(|_| ProviderConfigError::InvalidDescriptor)?;
-        if self.provider_model.trim().is_empty()
-            || self.provider_model.chars().any(char::is_control)
-            || self
-                .request_timeout
-                .is_some_and(|timeout| timeout.is_zero())
-        {
-            return Err(ProviderConfigError::InvalidConfiguration);
+    pub(crate) fn into_connection_settings(self) -> OpenAiConnectionSettings {
+        OpenAiConnectionSettings {
+            endpoint: self.endpoint,
+            provider_model: self.provider_model,
+            descriptor: self.descriptor,
+            request_timeout: self.request_timeout,
+            outbound: self.outbound,
+            headers: self.headers,
         }
-        let endpoint =
-            Url::parse(&self.endpoint).map_err(|_| ProviderConfigError::InvalidEndpoint)?;
-        let loopback = endpoint.host_str().is_some_and(|host| {
-            // Literal loopback addresses only: DNS cannot turn a plaintext
-            // test exception into a remote credential transmission.
-            host.trim_matches(['[', ']'])
-                .parse::<IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())
-        });
-        let scheme_allowed = match endpoint.scheme() {
-            "https" => true,
-            "http" => loopback,
-            "wss" => allow_websocket,
-            "ws" => allow_websocket && loopback,
-            _ => false,
-        };
-        if endpoint.host().is_none()
-            || !endpoint.username().is_empty()
-            || endpoint.password().is_some()
-            || endpoint.query().is_some()
-            || endpoint.fragment().is_some()
-            || !scheme_allowed
-        {
-            return Err(ProviderConfigError::InvalidEndpoint);
-        }
-        Ok(endpoint)
     }
+
+    #[cfg(test)]
+    pub(crate) fn validate(&self, allow_websocket: bool) -> Result<Url, ProviderConfigError> {
+        validate_connection(
+            &self.descriptor,
+            &self.provider_model,
+            self.request_timeout,
+            &self.endpoint,
+            allow_websocket,
+        )
+    }
+}
+
+fn validate_connection(
+    descriptor: &ModelDescriptor,
+    provider_model: &str,
+    request_timeout: Option<Duration>,
+    raw_endpoint: &str,
+    allow_websocket: bool,
+) -> Result<Url, ProviderConfigError> {
+    descriptor
+        .validate()
+        .map_err(|_| ProviderConfigError::InvalidDescriptor)?;
+    if provider_model.trim().is_empty()
+        || provider_model.chars().any(char::is_control)
+        || request_timeout.is_some_and(|timeout| timeout.is_zero())
+    {
+        return Err(ProviderConfigError::InvalidConfiguration);
+    }
+    let endpoint = Url::parse(raw_endpoint).map_err(|_| ProviderConfigError::InvalidEndpoint)?;
+    let loopback = endpoint.host_str().is_some_and(|host| {
+        // Literal loopback addresses only: DNS cannot turn a plaintext
+        // test exception into a remote credential transmission.
+        host.trim_matches(['[', ']'])
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+    });
+    let scheme_allowed = match endpoint.scheme() {
+        "https" => true,
+        "http" => loopback,
+        "wss" => allow_websocket,
+        "ws" => allow_websocket && loopback,
+        _ => false,
+    };
+    if endpoint.host().is_none()
+        || !endpoint.username().is_empty()
+        || endpoint.password().is_some()
+        || endpoint.query().is_some()
+        || endpoint.fragment().is_some()
+        || !scheme_allowed
+    {
+        return Err(ProviderConfigError::InvalidEndpoint);
+    }
+    Ok(endpoint)
 }
 
 /// A credential that cannot be serialized or exposed by Debug. It is consumed

@@ -18,6 +18,7 @@ mod stream;
 
 pub use config::{
     CustomHeaders, OpenAiChatConfig, OpenAiResponsesConfig, ProviderConfigError, SecretApiKey,
+    validate_http_header_name, validate_http_header_value,
 };
 pub use outbound::{
     DEFAULT_CONNECT_TIMEOUT, OutboundConfig, OutboundTransport, load_rustls_root_store,
@@ -51,6 +52,14 @@ pub(crate) fn clamp_prompt_cache_key(session_id: Option<&str>) -> Option<&str> {
         Some((end, _)) => Some(&key[..end]),
         None => Some(key),
     }
+}
+
+pub(crate) fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de> + Default,
+{
+    Ok(<Option<T> as serde::Deserialize<'de>>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 pub(crate) fn is_openrouter_endpoint(endpoint: &reqwest::Url) -> bool {
@@ -94,39 +103,23 @@ pub(crate) fn apply_session_headers(
     }
 }
 
-/// Immutable, shareable OpenAI-compatible Chat Completions client.
-///
-/// Construct a new instance for a changed configuration. Existing Turn bindings
-/// keep their original instance and credentials until their owners release it.
-pub struct OpenAiChatModel {
-    descriptor: ModelDescriptor,
-    usage_source: Option<ModelUsageSource>,
-    client: reqwest::Client,
-    outbound: OutboundTransport,
-    request_timeout: Option<std::time::Duration>,
-    endpoint: reqwest::Url,
-    provider_model: String,
-    authorization: HeaderValue,
-    custom_headers: CustomHeaders,
-    secrets: Arc<[String]>,
+/// Immutable transport and credential state shared by Chat Completions and Responses.
+pub(crate) struct OpenAiConnection {
+    pub(crate) descriptor: ModelDescriptor,
+    pub(crate) usage_source: Option<ModelUsageSource>,
+    pub(crate) client: reqwest::Client,
+    pub(crate) outbound: OutboundTransport,
+    pub(crate) request_timeout: Option<std::time::Duration>,
+    pub(crate) endpoint: reqwest::Url,
+    pub(crate) provider_model: String,
+    pub(crate) authorization: HeaderValue,
+    pub(crate) custom_headers: CustomHeaders,
+    pub(crate) secrets: Arc<[String]>,
 }
 
-impl fmt::Debug for OpenAiChatModel {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("OpenAiChatModel")
-            .field("descriptor", &self.descriptor)
-            .finish_non_exhaustive()
-    }
-}
-
-impl OpenAiChatModel {
-    /// Validate private Host connection settings without contacting a provider.
-    pub fn new(config: OpenAiChatConfig, key: SecretApiKey) -> Result<Self, ProviderConfigError> {
-        Self::build(config, key, false)
-    }
-
-    fn build(
-        config: OpenAiChatConfig,
+impl OpenAiConnection {
+    pub(crate) fn build(
+        config: config::OpenAiConnectionSettings,
         key: SecretApiKey,
         allow_websocket: bool,
     ) -> Result<Self, ProviderConfigError> {
@@ -153,9 +146,10 @@ impl OpenAiChatModel {
         })
     }
 
-    /// Clone this client with a different pre-validated outbound transport
-    /// without re-reading credentials.
-    pub fn with_outbound(&self, outbound: OutboundTransport) -> Result<Self, ProviderConfigError> {
+    pub(crate) fn with_outbound(
+        &self,
+        outbound: OutboundTransport,
+    ) -> Result<Self, ProviderConfigError> {
         let client = outbound.build_http_client(self.request_timeout)?;
         Ok(Self {
             descriptor: self.descriptor.clone(),
@@ -171,49 +165,14 @@ impl OpenAiChatModel {
         })
     }
 
-    /// Bind non-secret accounting provenance to this immutable client.
-    pub fn with_usage_source(mut self, source: ModelUsageSource) -> Self {
+    pub(crate) fn with_usage_source(mut self, source: ModelUsageSource) -> Self {
         self.usage_source = Some(source);
         self
     }
 
-    /// Read a key from the named environment variable, never from Session config.
-    pub fn from_env(config: OpenAiChatConfig, name: &str) -> Result<Self, ProviderConfigError> {
-        Self::new(config, SecretApiKey::from_env(name)?)
-    }
-
-    async fn start_request(
-        &self,
-        request: ModelRequest,
-        context: ModelCallContext,
-        timeout_scope: error::TimeoutScope,
-        diagnostic: &mut diagnostics::Request,
-    ) -> Result<stream::State, ModelError> {
-        let deadline = TokioInstant::from_std(context.deadline);
-        let prompt_cache_key = is_openai_endpoint(&self.endpoint)
-            .then(|| clamp_prompt_cache_key(context.session_id.as_deref()))
-            .flatten();
-        let body = request::encode(
-            &self.provider_model,
-            &self.descriptor,
-            &request,
-            prompt_cache_key,
-        )?;
-        let response = self
-            .send(body, &context, timeout_scope, diagnostic, true)
-            .await?;
-        Ok(stream::State::new(
-            response,
-            context.cancellation,
-            deadline,
-            timeout_scope,
-            &self.secrets,
-        ))
-    }
-
     // HTTP requests for both wire protocols share the same policy, credentials
     // and cancellation/deadline boundary.
-    async fn send(
+    pub(crate) async fn send(
         &self,
         body: Vec<u8>,
         context: &ModelCallContext,
@@ -289,13 +248,87 @@ impl OpenAiChatModel {
     }
 }
 
+/// Immutable, shareable OpenAI-compatible Chat Completions client.
+///
+/// Construct a new instance for a changed configuration. Existing Turn bindings
+/// keep their original instance and credentials until their owners release it.
+pub struct OpenAiChatModel {
+    connection: OpenAiConnection,
+}
+
+impl fmt::Debug for OpenAiChatModel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenAiChatModel")
+            .field("descriptor", &self.connection.descriptor)
+            .finish_non_exhaustive()
+    }
+}
+
+impl OpenAiChatModel {
+    /// Validate private Host connection settings without contacting a provider.
+    pub fn new(config: OpenAiChatConfig, key: SecretApiKey) -> Result<Self, ProviderConfigError> {
+        Ok(Self {
+            connection: OpenAiConnection::build(config.into_connection_settings(), key, false)?,
+        })
+    }
+
+    /// Clone this client with a different pre-validated outbound transport
+    /// without re-reading credentials.
+    pub fn with_outbound(&self, outbound: OutboundTransport) -> Result<Self, ProviderConfigError> {
+        Ok(Self {
+            connection: self.connection.with_outbound(outbound)?,
+        })
+    }
+
+    /// Bind non-secret accounting provenance to this immutable client.
+    pub fn with_usage_source(mut self, source: ModelUsageSource) -> Self {
+        self.connection = self.connection.with_usage_source(source);
+        self
+    }
+
+    /// Read a key from the named environment variable, never from Session config.
+    pub fn from_env(config: OpenAiChatConfig, name: &str) -> Result<Self, ProviderConfigError> {
+        Self::new(config, SecretApiKey::from_env(name)?)
+    }
+
+    async fn start_request(
+        &self,
+        request: ModelRequest,
+        context: ModelCallContext,
+        timeout_scope: error::TimeoutScope,
+        diagnostic: &mut diagnostics::Request,
+    ) -> Result<stream::State, ModelError> {
+        let deadline = TokioInstant::from_std(context.deadline);
+        let prompt_cache_key = is_openai_endpoint(&self.connection.endpoint)
+            .then(|| clamp_prompt_cache_key(context.session_id.as_deref()))
+            .flatten();
+        let body = request::encode(
+            &self.connection.provider_model,
+            &self.connection.descriptor,
+            &request,
+            prompt_cache_key,
+        )?;
+        let response = self
+            .connection
+            .send(body, &context, timeout_scope, diagnostic, true)
+            .await?;
+        Ok(stream::State::new(
+            response,
+            context.cancellation,
+            deadline,
+            timeout_scope,
+            &self.connection.secrets,
+        ))
+    }
+}
+
 impl Model for OpenAiChatModel {
     fn descriptor(&self) -> &ModelDescriptor {
-        &self.descriptor
+        &self.connection.descriptor
     }
 
     fn usage_source(&self) -> Option<&ModelUsageSource> {
-        self.usage_source.as_ref()
+        self.connection.usage_source.as_ref()
     }
 
     fn start<'a>(
@@ -304,7 +337,7 @@ impl Model for OpenAiChatModel {
         context: ModelCallContext,
     ) -> ModelStartFuture<'a> {
         Box::pin(crate::startup::start(
-            self,
+            &self.connection,
             context,
             "chat_completions",
             "sse",

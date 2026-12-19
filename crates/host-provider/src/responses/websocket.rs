@@ -17,7 +17,7 @@ use tokio::{task::AbortHandle, time::Instant};
 pub(super) use super::ws_transport::frame;
 use super::ws_transport::{self, Socket};
 use crate::{
-    OpenAiChatModel, clamp_prompt_cache_key, diagnostics,
+    OpenAiConnection, clamp_prompt_cache_key, diagnostics,
     error::{self, TimeoutScope},
 };
 
@@ -337,7 +337,7 @@ impl Drop for SocketLease {
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn start(
     pool: &Arc<SessionPool>,
-    connection: &OpenAiChatModel,
+    connection: &OpenAiConnection,
     endpoint: &reqwest::Url,
     body: Vec<u8>,
     context: &ModelCallContext,

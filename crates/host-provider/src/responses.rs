@@ -8,7 +8,7 @@ use minicore_host_runtime::model::{
 };
 
 use crate::{
-    OpenAiChatModel, OpenAiResponsesConfig, ProviderConfigError, SecretApiKey, diagnostics, error,
+    OpenAiConnection, OpenAiResponsesConfig, ProviderConfigError, SecretApiKey, diagnostics, error,
 };
 
 mod accumulator;
@@ -23,7 +23,7 @@ mod ws_transport;
 
 /// Immutable, shareable OpenAI Responses client using complete stateless input.
 pub struct OpenAiResponsesModel {
-    connection: OpenAiChatModel,
+    connection: OpenAiConnection,
     websocket_endpoint: Option<reqwest::Url>,
     websocket_pool: Arc<websocket::SessionPool>,
     web_search: Option<bool>,
@@ -44,7 +44,7 @@ impl OpenAiResponsesModel {
     ) -> Result<Self, ProviderConfigError> {
         let web_search = config.web_search;
         let use_websocket = config.use_websocket;
-        let mut connection = OpenAiChatModel::build(config.into_connection(), key, true)?;
+        let mut connection = OpenAiConnection::build(config.into_connection_settings(), key, true)?;
         let websocket_endpoint = match connection.endpoint.scheme() {
             "https" | "http" => use_websocket.then(|| {
                 let scheme = if connection.endpoint.scheme() == "https" {
@@ -174,7 +174,7 @@ impl Model for OpenAiResponsesModel {
     }
 
     fn usage_source(&self) -> Option<&ModelUsageSource> {
-        self.connection.usage_source()
+        self.connection.usage_source.as_ref()
     }
 
     fn start<'a>(
