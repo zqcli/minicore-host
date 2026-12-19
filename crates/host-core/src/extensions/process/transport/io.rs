@@ -4,7 +4,6 @@ use crate::extensions::process::{logging::ProcessLogger, protocol::*};
 use minicore_host_protocol::{Fault, JsonRpcVersion, RpcNotification, SessionId};
 use minicore_host_runtime::framing::{
     FrameReadError, FrameReader, FrameWriteError, FrameWriter, LineReader, LineWriter,
-    encode_bounded_json,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -113,15 +112,34 @@ impl ProcessTransport {
 }
 
 pub(super) fn encode(value: &impl Serialize) -> Result<Vec<u8>, Failure> {
-    encode_bounded_json(value, MAX_FRAME_BYTES).map_err(|error| match error {
-        FrameWriteError::Oversized => Failure::Oversized,
-        FrameWriteError::Io(_) => Failure::Protocol,
-    })
+    // Bound the actual envelope, including the allocated RPC ID, JSON escaping
+    // and all dynamic prompt material. Never enqueue a partially encoded frame.
+    #[derive(Default)]
+    struct Frame(Vec<u8>);
+    impl std::io::Write for Frame {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if bytes.len() > MAX_FRAME_BYTES - self.0.len() {
+                return Err(std::io::ErrorKind::FileTooLarge.into());
+            }
+            self.0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut frame = Frame::default();
+    serde_json::to_writer(&mut frame, value).map_err(|error| match error.io_error_kind() {
+        Some(std::io::ErrorKind::FileTooLarge) => Failure::Oversized,
+        _ => Failure::Protocol,
+    })?;
+    Ok(frame.0)
 }
 
 fn write_failure(error: FrameWriteError) -> Failure {
     match error {
-        FrameWriteError::Oversized => Failure::Oversized,
+        // Oversized is reserved for local encoding failures before admission.
+        FrameWriteError::Oversized => Failure::Protocol,
         FrameWriteError::Io(_) => Failure::Io,
     }
 }
@@ -132,7 +150,7 @@ async fn writer(
     mut requests: mpsc::Receiver<(u64, Vec<u8>)>,
     mut controls: mpsc::Receiver<u64>,
     mut replies: mpsc::Receiver<Vec<u8>>,
-    mut closes: mpsc::Receiver<SessionId>,
+    mut closes: mpsc::Receiver<(SessionId, u64)>,
     mut stale: mpsc::Receiver<Vec<u8>>,
 ) -> Result<(), Failure> {
     let mut deferred = None;
@@ -148,10 +166,10 @@ async fn writer(
                 params: json!({"id":id}),
             })?,
             Some(frame) = replies.recv() => frame,
-            Some(session_id) = closes.recv() => encode(&RpcNotification {
+            Some((session_id, remote_generation)) = closes.recv() => encode(&RpcNotification {
                 jsonrpc: JsonRpcVersion::V2,
                 method: "driver.session.close",
-                params: json!({"session_id":session_id}),
+                params: json!({"session_id":session_id,"remote_generation":remote_generation}),
             })?,
             Some((id, frame)) = async {
                 match deferred.take() {
@@ -205,8 +223,8 @@ async fn writer(
         };
         drop(dropped_after_lock);
         stdin.write(bytes).await.map_err(write_failure)?;
-        if let Some(tx) = started {
-            let _ = tx.send(());
+        if let Some(written) = started {
+            written();
         }
     }
     let bytes = encode(&RpcNotification {

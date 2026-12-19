@@ -469,10 +469,24 @@ impl OwnerResources {
             .refresh_turn_prompt(config, binding.into_resolver_binding())
             .await
     }
+    pub(crate) fn close_external_session_generation(
+        &self,
+        session_id: &SessionId,
+        remote_generation: u64,
+    ) {
+        match self {
+            Self::Direct(resources) => {
+                resources.close_external_session_generation(session_id, remote_generation)
+            }
+            Self::Published(owner) => owner
+                .close_routes
+                .close_session_generation(session_id, remote_generation),
+        }
+    }
     pub(crate) fn close_external_session(&self, session_id: &SessionId) {
         match self {
             Self::Direct(resources) => resources.close_external_session(session_id),
-            Self::Published(owner) => owner.close_routes.close_session(session_id),
+            Self::Published(owner) => owner.close_routes.close_all_session_generations(session_id),
         }
     }
 }

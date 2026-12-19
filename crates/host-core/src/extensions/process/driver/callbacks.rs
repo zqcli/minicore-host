@@ -1,7 +1,7 @@
 use super::super::protocol::{Callback, Stream};
 use super::{ContextUsage, ProcessExternalAgentRunner, rejected};
 use crate::ExternalAgentTurnSink;
-use minicore_host_protocol::{AgentSource, ApprovalRisk, ExternalSessionRef, Fault};
+use minicore_host_protocol::{ApprovalRisk, Fault};
 use minicore_host_runtime::{
     AssistantHistory, HistoryItem, LoopId, ToolCallId, ToolResultHistory,
     model::{AssistantPart, ModelFinishReason, ReasoningContent, ToolCall, Usage},
@@ -121,17 +121,11 @@ impl<'a> Turn<'a> {
                     remote_session_id: String,
                 }
                 let remote: Remote = decode(raw)?;
-                if remote.remote_session_id.trim().is_empty()
-                    || remote.remote_session_id.contains('\0')
-                {
-                    return Err(Invalid);
-                }
-                sink.record_external_session(ExternalSessionRef {
-                    external_agent: AgentSource::External(self.runner.ctx.key.driver_id.clone()),
-                    session_id: remote.remote_session_id,
-                    resume_domain: Some(self.runner.resume_domain.clone().ok_or(Invalid)?),
-                })
-                .await?;
+                sink.register_provisional_remote(
+                    self.runner
+                        .reference(remote.remote_session_id)
+                        .map_err(|_| Invalid)?,
+                );
             }
             "turn.observed_tool_start" => {
                 #[derive(Deserialize)]
@@ -207,7 +201,7 @@ impl<'a> Turn<'a> {
                 }
                 self.finish(&finish.call_id, finish.outcome, output).await?;
             }
-            "turn.request_approval" if request && self.runner.approval => {
+            "turn.request_approval" if request && self.runner.capabilities.approval => {
                 #[derive(Deserialize)]
                 struct Approval {
                     call_id: String,

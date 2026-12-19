@@ -2,14 +2,14 @@
 //! Turn preparation alone receives owner capabilities and executable tools;
 //! compaction receives only model resources, declarations and a frozen prompt.
 use crate::extensions::ExtensionRegistry;
-use crate::local_tools::{BoundLocalTools, is_local_tool_name, local_tool_spec};
+use crate::local_tools::{BoundLocalTools, is_local_tool_name};
 pub(super) use crate::runtime_resources::model::PreparedModel;
 use crate::runtime_resources::{
     approval,
     prompt::{BoundPrompt, SessionPrefixCache, TeamTailRegistry},
     workspaces::WorkspaceBindings,
 };
-use crate::team::{AgentTool, TeamManager, agent_tool_spec};
+use crate::team::{AgentTool, TeamManager};
 use crate::workspace::Workspace;
 use crate::{
     BoundCompactionResources, BoundResources, CompactionPrompts, CompactionResourceFuture,
@@ -24,7 +24,7 @@ use minicore_host_provider::OutboundTransport;
 use minicore_host_runtime::{
     ExecutionConfig, ExecutionOptions,
     model::{Model, ReasoningPreference as RuntimeReasoning},
-    tools::{ToolSet, ToolSpec},
+    tools::ToolSet,
 };
 use std::{
     collections::BTreeMap,
@@ -36,6 +36,7 @@ use std::{
 pub(crate) struct ProductionResources {
     pub(super) workspaces: Arc<WorkspaceBindings>,
     pub(super) models: Arc<super::model::ModelCatalog>,
+    pub(super) replay_origins: BTreeMap<ModelRef, minicore_host_protocol::ReplayOrigin>,
     pub(super) http_model_providers: BTreeMap<ModelRef, String>,
     pub(super) default_networks: BTreeMap<ModelRef, String>,
     pub(super) networks: BTreeMap<String, Result<OutboundTransport, Fault>>,
@@ -114,15 +115,6 @@ impl ProductionResources {
             return Err(session_invalid("workspace path must be absolute"));
         }
         Ok(())
-    }
-
-    pub(super) fn tool_spec(extensions: &ExtensionRegistry, name: &str) -> Option<ToolSpec> {
-        if name == "agent" {
-            Some(agent_tool_spec())
-        } else {
-            local_tool_spec(name)
-                .or_else(|| extensions.tools.get(name).map(|(_, spec, _)| spec.clone()))
-        }
     }
 
     fn requires_local(tools: &[ToolBinding]) -> bool {
@@ -305,7 +297,11 @@ impl ProductionResources {
             self.session_prefixes
                 .set_native_prefix(session_id, key, prefix);
         }
-        Ok(BoundResources { execution, options })
+        Ok(BoundResources {
+            execution,
+            options,
+            replay_origin: self.replay_origins.get(&config.model).cloned(),
+        })
     }
 }
 
@@ -354,27 +350,23 @@ impl ResourceResolver for ProductionResources {
     ) -> ExternalAgentResourceFuture<'a> {
         Box::pin(async move { self.prepare_external_agent_turn(config, binding).await })
     }
-
     fn close_external_session(&self, session_id: &SessionId) {
-        self.extensions.close_session(session_id);
-        self.session_prefixes.invalidate(session_id);
+        self.extensions.close_all_for_session(session_id);
+        self.invalidate_session_prefix(session_id);
+        self.clear_team_tail(session_id);
+    }
+    fn team_manager(&self) -> Option<Arc<TeamManager>> {
+        Some(self.scopes.clone())
+    }
+    fn clear_team_tail(&self, session_id: &SessionId) {
         self.team_tails.remove(session_id);
     }
     fn builtin_drivers(&self) -> Vec<Arc<dyn crate::extensions::ExternalAgentDriver>> {
         self.extensions.builtin_drivers()
     }
-    fn take_external_session(
-        &self,
-        session_id: &SessionId,
-    ) -> Option<(
-        crate::extensions::ExternalSessionKey,
-        Arc<dyn crate::extensions::ExternalAgentDriver>,
-    )> {
-        self.session_prefixes.invalidate(session_id);
-        self.team_tails.remove(session_id);
-        self.extensions.take_session(session_id)
+    fn close_external_session_generation(&self, session_id: &SessionId, remote_generation: u64) {
+        self.extensions.close_session(session_id, remote_generation);
     }
-
     fn invalidate_session_prefix(&self, session_id: &SessionId) {
         self.session_prefixes.invalidate(session_id);
     }
@@ -439,6 +431,7 @@ impl ResourceResolver for ProductionResources {
             tools.sort_by(|left, right| left.name().cmp(right.name()));
             let model = self.resolve_model(&config)?;
             Ok(BoundCompactionResources {
+                replay_origin: self.replay_origins.get(&config.model).cloned(),
                 model,
                 reasoning: reasoning(config.reasoning),
                 tools,
@@ -450,6 +443,13 @@ impl ResourceResolver for ProductionResources {
                 )),
             })
         })
+    }
+
+    fn external_resume_binding(
+        &self,
+        source: &AgentSource,
+    ) -> Option<(crate::ExternalAgentCapabilities, Option<u64>)> {
+        self.external_resume_binding_impl(source)
     }
 
     fn external_resume_domain(

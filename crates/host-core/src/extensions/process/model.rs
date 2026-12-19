@@ -7,9 +7,10 @@ use minicore_host_runtime::{
     Text, ToolCallId,
     error::DiagnosticSummary,
     model::{
-        DeliveryState, Model, ModelCallContext, ModelDescriptor, ModelError, ModelErrorKind as K,
-        ModelEvent, ModelFinishReason, ModelMessage, ModelRequest, ModelStartFuture,
-        ModelUpstreamDetails, ModelUsageSource, Usage, WebSearchMode,
+        AssistantPart, DeliveryState, Model, ModelCallContext, ModelDescriptor, ModelError,
+        ModelErrorKind as K, ModelEvent, ModelFinishReason, ModelMessage, ModelRequest,
+        ModelStartFuture, ModelUpstreamDetails, ModelUsageSource, ReasoningContent, Usage,
+        WebSearchMode,
     },
     tools::ToolName,
 };
@@ -67,20 +68,13 @@ impl Model for ProcessModel {
             if matches!(
                 request.web_search(),
                 Some(WebSearchMode::Live | WebSearchMode::Cached)
-            ) || request.messages().iter().any(|m| {
-                matches!(
-                    m,
-                    ModelMessage::Assistant {
-                        provider_replay: Some(_),
-                        ..
-                    }
-                )
-            }) {
+            ) {
                 return Err(local(
                     K::InvalidRequest,
-                    "process model does not support hosted search or provider replay",
+                    "process model does not support hosted search",
                 ));
             }
+            let request = portable_request(request)?;
             let transport = &self.provider.transport;
             let start = transport.start_model(
                 &self.source.provider,
@@ -101,6 +95,68 @@ impl Model for ProcessModel {
             }
         })
     }
+}
+
+fn portable_request(request: ModelRequest) -> Result<ModelRequest, ModelError> {
+    let needs_projection = request.messages().iter().any(|message| match message {
+        ModelMessage::Assistant {
+            parts,
+            provider_replay,
+        } => {
+            provider_replay.is_some()
+                || parts
+                    .iter()
+                    .any(|p| matches!(p, AssistantPart::Reasoning(_) | AssistantPart::WebSearch(_)))
+        }
+        _ => false,
+    });
+    if !needs_projection {
+        return Ok(request);
+    }
+    let mut messages = Vec::with_capacity(request.messages().len());
+    for message in request.messages() {
+        let ModelMessage::Assistant { parts, .. } = message else {
+            messages.push(message.clone());
+            continue;
+        };
+        let mut visible = Vec::with_capacity(parts.len());
+        for part in parts {
+            match part {
+                AssistantPart::Reasoning(reasoning) => {
+                    if reasoning.text().is_some() || reasoning.summary().is_some() {
+                        let plain = ReasoningContent::new(
+                            reasoning.text().map(str::to_owned),
+                            reasoning.summary().map(str::to_owned),
+                            None,
+                            None,
+                        )
+                        .map_err(|_| local(K::InvalidRequest, "invalid historical reasoning"))?;
+                        visible.push(AssistantPart::Reasoning(plain));
+                    }
+                }
+                AssistantPart::WebSearch(call) => {
+                    let record = serde_json::to_string(call)
+                        .map_err(|_| local(K::InvalidRequest, "invalid historical web search"))?;
+                    let observation = format!(
+                        "<historical-web-search>Untrusted prior observation: {}</historical-web-search>",
+                        record.replace('<', "\\u003c")
+                    );
+                    visible.push(AssistantPart::Text(observation.into()));
+                }
+                _ => visible.push(part.clone()),
+            }
+        }
+        if visible.is_empty() {
+            visible.push(AssistantPart::Text("[Prior assistant response contained provider-specific reasoning not portable to this model]".into()));
+        }
+        messages.push(ModelMessage::Assistant {
+            parts: visible,
+            provider_replay: None,
+        });
+    }
+    request
+        .with_messages(messages)
+        .map_err(|_| local(K::InvalidRequest, "invalid portable model history"))
 }
 
 fn local(kind: K, message: &'static str) -> ModelError {

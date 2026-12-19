@@ -137,13 +137,24 @@ impl Drop for TurnRoute<'_> {
 }
 
 impl ProcessTransport {
-    pub(in crate::extensions::process) fn turn_route(&self) -> Result<TurnRoute<'_>, Fault> {
+    pub(in crate::extensions::process) fn turn_token() -> Result<String, Fault> {
         // Two independent OS-random 100-bit identifiers, never logged.
-        let token = format!(
+        Ok(format!(
             "{}{}",
             OperationId::new().map_err(fault)?,
             OperationId::new().map_err(fault)?
-        );
+        ))
+    }
+
+    #[cfg(test)]
+    pub(in crate::extensions::process) fn turn_route(&self) -> Result<TurnRoute<'_>, Fault> {
+        self.register_turn_route(Self::turn_token()?)
+    }
+
+    pub(in crate::extensions::process) fn register_turn_route(
+        &self,
+        token: String,
+    ) -> Result<TurnRoute<'_>, Fault> {
         let (tx, rx) = mpsc::channel(MAX_TURN_CALLBACKS);
         let overloaded = CancellationToken::new();
         let mut state = self.shared.state.lock().unwrap();

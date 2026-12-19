@@ -5,10 +5,12 @@ use minicore_host_runtime::tools::ToolSpec;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, value::RawValue};
 
-pub const EXT_PROTOCOL_VERSION: u32 = 3;
+pub const EXT_PROTOCOL_VERSION: u32 = 4;
 pub(crate) fn host_capabilities() -> Vec<String> {
     [
         "driver.steering",
+        "driver.session.prepare",
+        "driver.history.import",
         "driver.observed_tool_lifecycle",
         "driver.approval",
         "driver.dynamic_prompt_fragments",
@@ -46,7 +48,11 @@ pub struct InitializeResult {
     pub model_provider: Option<ModelProviderCaps>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+fn no_resume() -> minicore_host_protocol::ExternalResumeCapability {
+    minicore_host_protocol::ExternalResumeCapability::None
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DriverCaps {
     #[serde(default)]
     pub system_prompt_append: bool,
@@ -56,6 +62,14 @@ pub struct DriverCaps {
     pub compaction: bool,
     #[serde(default)]
     pub approval: bool,
+    #[serde(default = "no_resume")]
+    pub resume_capability: minicore_host_protocol::ExternalResumeCapability,
+    #[serde(default)]
+    pub structured_history_replay: bool,
+    #[serde(default)]
+    pub chunked_history_import: bool,
+    #[serde(default)]
+    pub separate_session_prepare: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_domain: Option<String>,
 }

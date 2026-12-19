@@ -3,6 +3,7 @@ use super::model::PreparedModel;
 use crate::extensions::{
     ExtensionRegistry, ExternalAgentDriver, ExternalDriverResolveRequest, ExternalSessionKey,
 };
+use crate::resources::{ExternalPrepareOutcome, ExternalTurnSettlement};
 use crate::runtime_resources::{
     prompt::{PrefixConfigKey, build_external_agent_context, build_external_agent_prompt},
     resolver::{ProductionResources, session_invalid},
@@ -29,6 +30,22 @@ struct BindingExternalAgentRunner {
     inner: Arc<dyn ExternalAgentRunner>,
 }
 
+impl BindingExternalAgentRunner {
+    fn bind(&self, request: &ExternalAgentTurnRequest) -> Result<(), Fault> {
+        if request.session_id != self.key.session_id
+            || request.remote_generation != self.key.remote_generation
+        {
+            return Err(session_invalid("external session identity changed"));
+        }
+        self.registry.commit_session_binding_with(
+            &self.driver,
+            self.key.clone(),
+            self.close_routes.as_deref(),
+        )?;
+        Ok(())
+    }
+}
+
 impl ExternalAgentRunner for BindingExternalAgentRunner {
     fn descriptor(&self) -> &ModelDescriptor {
         self.inner.descriptor()
@@ -36,23 +53,85 @@ impl ExternalAgentRunner for BindingExternalAgentRunner {
     fn usage_source(&self) -> Option<&ModelUsageSource> {
         self.inner.usage_source()
     }
-    fn run_turn(
-        self: Arc<Self>,
-        request: ExternalAgentTurnRequest,
-    ) -> BoxFuture<'static, Result<(), Fault>> {
+    fn extension_instance_id(&self) -> Option<u64> {
+        self.inner.extension_instance_id()
+    }
+    fn text_bootstrap_limit_bytes(&self) -> u64 {
+        self.inner.text_bootstrap_limit_bytes()
+    }
+    fn write_text_bootstrap_frame(
+        &self,
+        turn_id: &minicore_host_protocol::TurnId,
+        packed_prompt: &str,
+        prompt_fragments: &[String],
+        writer: &mut dyn std::io::Write,
+    ) -> serde_json::Result<()> {
+        self.inner
+            .write_text_bootstrap_frame(turn_id, packed_prompt, prompt_fragments, writer)
+    }
+    fn prepare_session<'a>(
+        &'a self,
+        request: &'a ExternalAgentTurnRequest,
+    ) -> BoxFuture<'a, ExternalPrepareOutcome> {
         Box::pin(async move {
-            let replaced = self.registry.commit_session_binding_with(
-                &self.driver,
-                self.key.clone(),
-                self.close_routes.as_deref(),
-            )?;
-            drop(replaced);
-            self.inner.clone().run_turn(request).await
+            if let Err(fault) = self.bind(request) {
+                return ExternalPrepareOutcome::Failed(fault);
+            }
+            self.inner.prepare_session(request).await
+        })
+    }
+    fn run_turn(&self, request: ExternalAgentTurnRequest) -> BoxFuture<'_, ExternalTurnSettlement> {
+        Box::pin(async move {
+            if let Err(fault) = self.bind(&request) {
+                return ExternalTurnSettlement::not_dispatched(fault);
+            }
+            self.inner.run_turn(request).await
         })
     }
 }
 
 impl ProductionResources {
+    pub(super) fn external_resume_binding_impl(
+        &self,
+        source: &AgentSource,
+    ) -> Option<(crate::ExternalAgentCapabilities, Option<u64>)> {
+        let driver = self.extensions.require(source).ok()?;
+        if !matches!(source,AgentSource::External(id) if id == driver.id()) {
+            return None;
+        }
+        let instance = self
+            .extensions
+            .process_driver(source)
+            .map(|d| d.extension_instance_id());
+        Some((driver.capabilities(), instance))
+    }
+
+    fn check_external_compaction_binding(
+        &self,
+        request: &crate::ExternalAgentCompactionRequest,
+    ) -> Result<(), Fault> {
+        let source = &request.config.source;
+        let domain = self.external_resume_domain(source);
+        if !self
+            .external_resume_binding_impl(source)
+            .is_some_and(|(caps, instance)| {
+                caps.compaction
+                    && caps.accepts_checkpoint(
+                        source,
+                        &domain,
+                        instance,
+                        &request.external_session,
+                        request.expected_instance_id,
+                    )
+            })
+        {
+            return Err(session_invalid(
+                "external checkpoint does not match compaction driver",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) async fn prepare_external_agent_compaction(
         &self,
         request: crate::ExternalAgentCompactionRequest,
@@ -70,14 +149,7 @@ impl ProductionResources {
             ));
         };
         let cwd = self.compaction_cwd(&request.config).await?;
-        let driver = self.extensions.require(&request.config.source)?;
-        if request.external_session.external_agent != request.config.source
-            || !driver.capabilities().compaction
-        {
-            return Err(session_invalid(
-                "external session does not support this compaction request",
-            ));
-        }
+        self.check_external_compaction_binding(&request)?;
         Ok(crate::PreparedExternalCompaction {
             request,
             binding: Some((cwd, provider.clone(), provider_model.clone())),
@@ -111,11 +183,13 @@ impl ProductionResources {
                 "external compaction cancelled",
             ));
         }
+        self.check_external_compaction_binding(&request)?;
         let driver = self.extensions.require(&request.config.source)?;
         let key = self.extensions.prepare_session_key(
             driver,
             &request.host_incarnation,
             &request.session_id,
+            request.remote_generation,
         )?;
         if let Some(process_driver) = self.extensions.process_driver(&request.config.source) {
             let registry = self.extensions.clone();
@@ -191,6 +265,7 @@ impl ProductionResources {
             driver,
             &binding.source().host_incarnation,
             &binding.source().session.session_id,
+            binding.remote_generation,
         )?;
         let external_agent_session_id = binding.source().session.session_id.clone();
         let agent_context_params =
@@ -291,8 +366,8 @@ impl ProductionResources {
             tool_specs,
             model_timeout: options.model_timeout,
         };
-        // Process drivers defer Session close-route binding until stdin write
-        // of driver.turn.start so pre-send cancellations keep the old route.
+        // A setup RPC needs a cleanup route before admission. Combined turns
+        // defer binding until the writer commits driver.turn.start.
         let runner = if let Some(process_driver) = self.extensions.process_driver(&config.source) {
             let registry = self.extensions.clone();
             let commit_driver = driver.clone();
@@ -305,8 +380,16 @@ impl ProductionResources {
                     commit_routes.as_deref(),
                 )
             });
+            let registry = self.extensions.clone();
+            let on_abort = Box::new(move || {
+                if let Some(routes) = &close_routes {
+                    routes.close_session_generation(&key.session_id, key.remote_generation);
+                } else {
+                    registry.close_session(&key.session_id, key.remote_generation);
+                }
+            });
             process_driver
-                .resolve_turn_with_commit(resolve_req, on_dispatch)
+                .resolve_turn_with_commit(resolve_req, on_dispatch, on_abort)
                 .await?
         } else {
             let inner = driver.resolve_turn(resolve_req).await?;
@@ -320,7 +403,7 @@ impl ProductionResources {
         };
         Ok(Some(BoundExternalAgentResources {
             resume_domain: crate::extensions::ExternalResumeDomain::bind(driver.as_ref()),
-            dynamic_prompt_fragments: driver.capabilities().dynamic_prompt_fragments,
+            capabilities: driver.capabilities(),
             runner,
             tools: Some((
                 selected,

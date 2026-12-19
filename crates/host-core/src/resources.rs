@@ -1,5 +1,6 @@
 //! Immutable resource contracts supplied by the application and bound by a Session.
 use crate::PreparedTurnBinding;
+use futures_util::future::BoxFuture;
 use minicore_host_protocol::*;
 use minicore_host_runtime::{
     ExecutionConfig, ExecutionOptions, HistoryItem, LoopId,
@@ -26,16 +27,20 @@ pub struct ExternalAgentCompactionRequest {
     pub environment_exclusions: crate::ToolEnvironmentExclusions,
     pub host_incarnation: HostIncarnation,
     pub session_id: SessionId,
+    pub remote_generation: u64,
     pub config: SessionConfig,
     pub external_session: ExternalSessionRef,
+    pub(crate) expected_instance_id: Option<u64>,
     pub context: Option<ExternalContextSnapshot>,
     pub cancellation: CancellationToken,
     pub(crate) unconfirmed_cleanup: Arc<std::sync::Mutex<Option<Fault>>>,
 }
 impl ExternalAgentCompactionRequest {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         host_incarnation: HostIncarnation,
         session_id: SessionId,
+        remote_generation: u64,
         config: SessionConfig,
         external_session: ExternalSessionRef,
         context: Option<ExternalContextSnapshot>,
@@ -46,8 +51,10 @@ impl ExternalAgentCompactionRequest {
             environment_exclusions,
             host_incarnation,
             session_id,
+            remote_generation,
             config,
             external_session,
+            expected_instance_id: None,
             context,
             cancellation,
             unconfirmed_cleanup: Arc::new(std::sync::Mutex::new(None)),
@@ -160,12 +167,10 @@ pub trait ExternalAgentTurnSink: Send + Sync + 'static {
         risk: ApprovalRisk,
         cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<bool, Fault>> + Send + 'a>>;
-    /// Records the external conversation ID and confirms its Host metadata save
-    /// before submitting a prompt. Memory Sessions only retain the ID in RAM.
-    fn record_external_session<'a>(
-        &'a self,
-        reference: ExternalSessionRef,
-    ) -> Pin<Box<dyn Future<Output = Result<(), Fault>> + Send + 'a>>;
+    /// A cleanup candidate only. Never establishes durable continuity.
+    fn register_provisional_remote(&self, reference: ExternalSessionRef);
+    /// Called at business prompt dispatch, never for setup, replay or cleanup.
+    fn mark_business_input_dispatched(&self);
     /// Whether mid-Turn steering inputs are currently ready to be claimed.
     fn has_pending_steering(&self) -> bool {
         false
@@ -193,11 +198,12 @@ pub trait ExternalAgentTurnSink: Send + Sync + 'static {
 /// Inputs bound to one public Turn executed by an external agent.
 pub struct ExternalAgentTurnRequest {
     pub session_id: SessionId,
+    pub remote_generation: u64,
     pub turn_id: TurnId,
     pub loop_id: LoopId,
     pub prompt_text: String,
     pub prompt_fragments: Vec<String>,
-    pub resume_session_id: Option<String>,
+    pub history_mode: ExternalTurnHistoryMode,
     pub cancellation: CancellationToken,
     /// Wakeup signal emitted when mid-Turn steering inputs become available to
     /// claim via [`ExternalAgentTurnSink::claim_steering`].
@@ -208,27 +214,126 @@ pub struct ExternalAgentTurnRequest {
 }
 
 /// Features implemented by the driver. A live peer may negotiate fewer features.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ExternalAgentCapabilities {
     pub dynamic_prompt_fragments: bool,
     pub system_prompt_append: bool,
     pub compaction: bool,
+    pub approval: bool,
+    pub resume_capability: ExternalResumeCapability,
+    pub structured_history_replay: bool,
+    pub chunked_history_import: bool,
+    pub separate_session_prepare: bool,
+}
+impl ExternalAgentCapabilities {
+    pub(crate) fn accepts_checkpoint(
+        &self,
+        source: &AgentSource,
+        domain: &crate::extensions::ExternalResumeDomain,
+        instance: Option<u64>,
+        reference: &ExternalSessionRef,
+        expected_instance: Option<u64>,
+    ) -> bool {
+        source.is_external()
+            && &reference.external_agent == source
+            && domain.accepts(reference.resume_domain.as_deref())
+            && match self.resume_capability {
+                ExternalResumeCapability::None => false,
+                ExternalResumeCapability::Durable => expected_instance.is_none(),
+                ExternalResumeCapability::ProcessLocal => {
+                    instance.is_some() && instance == expected_instance
+                }
+            }
+    }
+}
+impl Default for ExternalAgentCapabilities {
+    fn default() -> Self {
+        Self {
+            dynamic_prompt_fragments: false,
+            system_prompt_append: false,
+            compaction: false,
+            approval: false,
+            resume_capability: ExternalResumeCapability::None,
+            structured_history_replay: false,
+            chunked_history_import: false,
+            separate_session_prepare: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ExternalTurnHistoryMode {
+    Fresh,
+    Resume { reference: ExternalSessionRef },
+    StructuredBootstrap { entries: Vec<ExternalHistoryEntry> },
+    TextBootstrap { packed_prompt: String },
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RemoteContinuityEvidence {
+    None,
+    Confirmed {
+        reference: ExternalSessionRef,
+        capability: ExternalResumeCapability,
+    },
+}
+#[derive(Clone, Debug)]
+pub struct ExternalTurnSettlement {
+    pub result: Result<(), Fault>,
+    pub delivery: RemoteDeliveryState,
+    pub continuity: RemoteContinuityEvidence,
+}
+impl ExternalTurnSettlement {
+    pub fn not_dispatched(fault: Fault) -> Self {
+        Self {
+            result: Err(fault),
+            delivery: RemoteDeliveryState::NotDispatched,
+            continuity: RemoteContinuityEvidence::None,
+        }
+    }
+}
+#[derive(Clone, Debug)]
+pub enum ExternalPrepareOutcome {
+    Ready,
+    RemoteSessionNotFound { reason: String },
+    Failed(Fault),
 }
 
 /// Turn execution contract implemented by external agent integrations.
 pub trait ExternalAgentRunner: Send + Sync + 'static {
     fn descriptor(&self) -> &ModelDescriptor;
     fn usage_source(&self) -> Option<&ModelUsageSource>;
-    fn run_turn(
-        self: Arc<Self>,
-        request: ExternalAgentTurnRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<(), Fault>> + Send>>;
+    /// Live process instance identifier for `ProcessLocal` continuity checks.
+    fn extension_instance_id(&self) -> Option<u64> {
+        None
+    }
+    /// Maximum wire payload byte budget for Host-owned text bootstrap.
+    fn text_bootstrap_limit_bytes(&self) -> u64 {
+        u64::MAX
+    }
+    /// Serialize the actual dispatch envelope for text-bootstrap byte sizing.
+    fn write_text_bootstrap_frame(
+        &self,
+        _turn_id: &TurnId,
+        packed_prompt: &str,
+        _prompt_fragments: &[String],
+        writer: &mut dyn std::io::Write,
+    ) -> serde_json::Result<()> {
+        serde_json::to_writer(writer, packed_prompt)
+    }
+    /// Called by the Session only for separate_session_prepare drivers, before run_turn.
+    fn prepare_session<'a>(
+        &'a self,
+        _request: &'a ExternalAgentTurnRequest,
+    ) -> BoxFuture<'a, ExternalPrepareOutcome> {
+        Box::pin(async { ExternalPrepareOutcome::Ready })
+    }
+    fn run_turn(&self, request: ExternalAgentTurnRequest) -> BoxFuture<'_, ExternalTurnSettlement>;
 }
 
 #[derive(Clone)]
 pub struct BoundExternalAgentResources {
     pub resume_domain: crate::extensions::ExternalResumeDomain,
-    pub dynamic_prompt_fragments: bool,
+    pub capabilities: ExternalAgentCapabilities,
     pub runner: Arc<dyn ExternalAgentRunner>,
     /// Executable bindings stay on the Session side of the driver boundary.
     pub tools: Option<(
@@ -266,6 +371,13 @@ pub trait ResourceResolver: Send + Sync + 'static {
         _source: &AgentSource,
     ) -> crate::extensions::ExternalResumeDomain {
         crate::extensions::ExternalResumeDomain::Unscoped
+    }
+    /// Facts from this resolver's leased external driver generation. No proof means no resume.
+    fn external_resume_binding(
+        &self,
+        _source: &AgentSource,
+    ) -> Option<(ExternalAgentCapabilities, Option<u64>)> {
+        None
     }
     fn ensure_driver(&self, source: &AgentSource) -> Result<(), Fault> {
         if source.is_external() {
@@ -352,18 +464,14 @@ pub trait ResourceResolver: Send + Sync + 'static {
     fn builtin_drivers(&self) -> Vec<Arc<dyn crate::extensions::ExternalAgentDriver>> {
         Vec::new()
     }
-    /// Clean up Session-scoped external state and return any removed driver
-    /// binding so the Host invokes `close_session` once across generations.
-    fn take_external_session(
-        &self,
-        session_id: &SessionId,
-    ) -> Option<(
-        crate::extensions::ExternalSessionKey,
-        Arc<dyn crate::extensions::ExternalAgentDriver>,
-    )> {
-        self.close_external_session(session_id);
+    /// Retire exactly one remote candidate without touching a newer binding.
+    fn close_external_session_generation(&self, _session_id: &SessionId, _remote_generation: u64) {}
+    /// Collaboration scopes shared by resource generations of the same builder.
+    fn team_manager(&self) -> Option<Arc<crate::team::TeamManager>> {
         None
     }
+    /// Retire the previous binding's dynamic team prompt independently of the prefix.
+    fn clear_team_tail(&self, _session_id: &SessionId) {}
     /// Invalidate any cached system-prompt prefix bound to `session_id` so the
     /// next model request reassembles a fresh prefix from current configuration.
     fn invalidate_session_prefix(&self, _session_id: &SessionId) {}
@@ -394,6 +502,7 @@ pub trait ResourceResolver: Send + Sync + 'static {
                     )
                 })?;
             Ok(BoundCompactionResources {
+                replay_origin: bound.replay_origin,
                 model: bound.execution.model().clone(),
                 reasoning: bound.execution.reasoning(),
                 tools: bound.execution.tools().specs_for(&names),
@@ -435,6 +544,7 @@ pub trait ResourceResolver: Send + Sync + 'static {
 }
 #[derive(Clone)]
 pub struct BoundResources {
+    pub replay_origin: Option<ReplayOrigin>,
     pub execution: ExecutionConfig,
     pub options: ExecutionOptions,
 }
@@ -443,6 +553,7 @@ pub type CompactionResourceFuture =
     Pin<Box<dyn Future<Output = Result<BoundCompactionResources, Fault>> + Send>>;
 #[derive(Clone)]
 pub struct BoundCompactionResources {
+    pub replay_origin: Option<ReplayOrigin>,
     pub model: Arc<dyn Model>,
     pub reasoning: ReasoningPreference,
     pub tools: Vec<ToolSpec>,

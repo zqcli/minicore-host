@@ -14,13 +14,25 @@ use crate::{
     DIRECT_NETWORK, HostConfig, HostConfigurationFuture, HostConfigurationPreparer,
     PreparedHostConfiguration, ProviderApi, ToolEnvironmentExclusions,
 };
-use minicore_host_protocol::{AgentSource, Fault, WebSearchMode};
+use minicore_host_protocol::{AgentSource, Fault, ReplayApiFamily, ReplayOrigin, WebSearchMode};
 use minicore_host_provider::{
     CustomHeaders, OpenAiChatConfig, OpenAiChatModel, OpenAiResponsesConfig, OpenAiResponsesModel,
     OutboundTransport, SecretApiKey,
 };
 use minicore_host_runtime::model::{ModelCredentialSource, ModelDescriptor, ModelUsageSource};
+use minicore_host_runtime::tools::ToolSpec;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
+
+impl ProductionResources {
+    pub(super) fn tool_spec(extensions: &ExtensionRegistry, name: &str) -> Option<ToolSpec> {
+        if name == "agent" {
+            Some(crate::team::agent_tool_spec())
+        } else {
+            crate::local_tools::local_tool_spec(name)
+                .or_else(|| extensions.tools.get(name).map(|(_, spec, _)| spec.clone()))
+        }
+    }
+}
 
 /// The deployment's statically compiled registry. Keep one builder across
 /// reloads: agent-tool delegation scopes remain owned across public Turns.
@@ -56,6 +68,36 @@ enum PreparedProvider {
         request_timeout: Option<Duration>,
     },
     External(AgentSource),
+}
+
+impl PreparedProvider {
+    fn replay_origin(&self, provider_id: &str, provider_model: &str) -> Option<ReplayOrigin> {
+        // HTTP endpoints come exclusively from config::provider_endpoint: normalized
+        // URL without userinfo, query or fragment. No headers or transport state.
+        let (api_family, compatibility_domain) = match self {
+            Self::Extension(factory) => (
+                ReplayApiFamily::ExtensionModel,
+                format!("ext:{}", factory.extension_id()),
+            ),
+            Self::Http {
+                api: ProviderApi::ChatCompletions,
+                endpoint,
+                ..
+            } => (ReplayApiFamily::ChatCompletions, endpoint.clone()),
+            Self::Http {
+                api: ProviderApi::Responses,
+                endpoint,
+                ..
+            } => (ReplayApiFamily::Responses, endpoint.clone()),
+            _ => return None,
+        };
+        Some(ReplayOrigin {
+            api_family,
+            provider_id: provider_id.to_owned(),
+            provider_model: provider_model.to_owned(),
+            compatibility_domain,
+        })
+    }
 }
 
 impl HostResourceBuilder {
@@ -287,6 +329,7 @@ impl HostResourceBuilder {
                 return Err(invalid("credentials include an unconfigured provider name"));
             }
             let mut models = BTreeMap::new();
+            let mut replay_origins = BTreeMap::new();
             let mut http_model_providers = BTreeMap::new();
             let mut default_networks = BTreeMap::new();
             for settings in &config.models {
@@ -405,6 +448,11 @@ impl HostResourceBuilder {
                     http_model_providers.insert(settings.model.clone(), settings.provider.clone());
                     default_networks.insert(settings.model.clone(), network_name);
                 }
+                if let Some(origin) =
+                    provider.replay_origin(&settings.provider, &settings.provider_model)
+                {
+                    replay_origins.insert(settings.model.clone(), origin);
+                }
                 models.insert(settings.model.clone(), model);
             }
             // Prepare all declared network profiles so runtime `network.select`
@@ -427,6 +475,7 @@ impl HostResourceBuilder {
             let resources = Arc::new(ProductionResources {
                 workspaces,
                 models,
+                replay_origins,
                 http_model_providers,
                 default_networks,
                 networks,

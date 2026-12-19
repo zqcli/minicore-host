@@ -21,6 +21,10 @@ for line in sys.stdin:
     p = req['params']
     token = p['stream_token']
     mode = p['model']
+    if mode == 'portable':
+        messages = json.dumps(p['request']['messages'])
+        assert 'opaque' not in messages and 'provider_replay' not in messages
+        assert 'not portable' in messages and '<historical-web-search>' in messages
     if mode == 'drop':
         event('text_delta',delta='ready')
         cancel = json.loads(sys.stdin.readline())
@@ -105,17 +109,41 @@ async fn barrier(provider: &ProcessModelProvider) -> u64 {
 }
 
 #[tokio::test]
+async fn foreign_replay_is_projected_before_model_dispatch() {
+    let provider = provider();
+    let replay = ProviderReplay::new("other", json!({"opaque":1})).unwrap();
+    let search = WebSearchCall::new("search_1", WebSearchPhase::Completed, None).unwrap();
+    let reasoning = ReasoningContent::new(None, None, Some("opaque".into()), None).unwrap();
+    let req = request()
+        .with_messages(vec![
+            ModelMessage::assistant_with_provider_replay(vec![], Some(replay)).unwrap(),
+            ModelMessage::assistant_with_provider_replay(
+                vec![
+                    AssistantPart::Reasoning(reasoning),
+                    AssistantPart::WebSearch(search),
+                ],
+                None,
+            )
+            .unwrap(),
+        ])
+        .unwrap();
+    let stream = bind(&provider, "portable")
+        .start(req, context())
+        .await
+        .unwrap();
+    assert!(matches!(
+        stream.collect::<Vec<_>>().await.last(),
+        Some(Ok(ModelEvent::Finish { .. }))
+    ));
+    provider.transport.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn local_rejections_do_not_write_or_stop_the_process_and_terminal_drains_last() {
     let provider = provider();
     let model = bind(&provider, "ok");
-    let replay = ProviderReplay::new("other", json!({"opaque":1})).unwrap();
     for bad in [
         request().with_web_search(Some(WebSearchMode::Live)),
-        request()
-            .with_messages(vec![
-                ModelMessage::assistant_with_provider_replay(vec![], Some(replay)).unwrap(),
-            ])
-            .unwrap(),
         request()
             .with_messages(vec![
                 ModelMessage::user("x".repeat(MAX_FRAME_BYTES)).unwrap(),

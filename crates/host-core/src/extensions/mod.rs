@@ -37,6 +37,7 @@ pub struct ExternalSessionKey {
     pub host_incarnation: HostIncarnation,
     pub driver_id: minicore_host_protocol::ExternalAgentId,
     pub session_id: SessionId,
+    pub remote_generation: u64,
 }
 
 pub struct ToolBindContext {

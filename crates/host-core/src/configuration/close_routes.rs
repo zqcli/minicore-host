@@ -4,6 +4,7 @@ use crate::extensions::{ExternalAgentDriver, ExternalSessionKey, SessionSlotHand
 use minicore_host_protocol::{Fault, FaultKind, SessionId};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, Mutex, Weak},
 };
 
@@ -21,7 +22,7 @@ struct CloseRoutesState {
     // builders preserve distinct close handles while reloads sharing one builder
     // update their slot in place. For process drivers this holds only
     // ProcessTransport (never ProcessExtensionInstance).
-    sessions: BTreeMap<SessionId, BTreeMap<u64, SessionRouteEntry>>,
+    sessions: BTreeMap<(SessionId, u64), BTreeMap<u64, SessionRouteEntry>>,
     // Independent ExtensionKind::Builtin drivers registered across published generations.
     builtins: Vec<Arc<dyn ExternalAgentDriver>>,
 }
@@ -82,7 +83,10 @@ impl ExternalCloseRoutes {
         slot: SessionSlotHandle,
     ) -> Result<Option<Arc<dyn ExternalAgentDriver>>, Fault> {
         let mut state = self.state.lock().expect("external close routes poisoned");
-        let slots = state.sessions.entry(key.session_id.clone()).or_default();
+        let slots = state
+            .sessions
+            .entry((key.session_id.clone(), key.remote_generation))
+            .or_default();
         if slots.values().any(|old| old.key != key) {
             return Err(Fault::new(
                 FaultKind::SessionConfigConflict,
@@ -102,10 +106,28 @@ impl ExternalCloseRoutes {
             .map(|old| old.driver))
     }
 
-    pub(crate) fn close_session(&self, session_id: &SessionId) {
+    pub(crate) fn close_session_generation(&self, session_id: &SessionId, remote_generation: u64) {
+        self.close(session_id, Some(remote_generation));
+    }
+    pub(crate) fn close_all_session_generations(&self, session_id: &SessionId) {
+        self.close(session_id, None);
+    }
+    fn close(&self, session_id: &SessionId, generation: Option<u64>) {
         let (tracked, live_resolvers) = {
             let mut state = self.state.lock().expect("external close routes poisoned");
-            let tracked = state.sessions.remove(session_id).unwrap_or_default();
+            let keys: Vec<_> = match generation {
+                Some(generation) => vec![(session_id.clone(), generation)],
+                None => state
+                    .sessions
+                    .range((session_id.clone(), 0)..=(session_id.clone(), u64::MAX))
+                    .map(|(key, _)| key.clone())
+                    .collect(),
+            };
+            let tracked: Vec<_> = keys
+                .into_iter()
+                .filter_map(|key| state.sessions.remove(&key))
+                .flat_map(BTreeMap::into_values)
+                .collect();
             let mut live = Vec::new();
             state.resolvers.retain(|weak| {
                 if let Some(resolver) = weak.upgrade() {
@@ -119,22 +141,23 @@ impl ExternalCloseRoutes {
         };
         let mut seen = BTreeSet::new();
         let mut to_close = Vec::new();
-        for entry in tracked.into_values() {
+        for entry in tracked {
             // Clear the originating builder's table even after its resolver dropped.
-            entry.slot.remove(session_id);
+            entry.slot.remove(session_id, entry.key.remote_generation);
             if seen.insert((driver_addr(&entry.driver), entry.key.clone())) {
                 to_close.push((entry.key, entry.driver));
             }
         }
         for resolver in live_resolvers {
-            if let Some((key, driver)) = resolver.take_external_session(session_id)
-                && seen.insert((driver_addr(&driver), key.clone()))
-            {
-                to_close.push((key, driver));
-            }
+            let _ = catch_unwind(AssertUnwindSafe(|| match generation {
+                Some(generation) => {
+                    resolver.close_external_session_generation(session_id, generation)
+                }
+                None => resolver.close_external_session(session_id),
+            }));
         }
         for (key, driver) in to_close {
-            driver.close_session(&key);
+            let _ = catch_unwind(AssertUnwindSafe(|| driver.close_session(&key)));
         }
     }
 

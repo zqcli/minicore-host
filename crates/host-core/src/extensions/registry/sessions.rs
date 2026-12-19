@@ -16,7 +16,7 @@ use std::{
 
 pub(super) struct SessionTable {
     id: u64,
-    pub(super) map: Mutex<BTreeMap<SessionId, SessionBinding>>,
+    pub(super) map: Mutex<BTreeMap<(SessionId, u64), SessionBinding>>,
 }
 
 impl Default for SessionTable {
@@ -42,7 +42,7 @@ impl SessionSlotHandle {
 
     /// Remove `session_id` from the originating `ExtensionRegistry` even if
     /// its old `ResourceResolver` wrapper was already dropped after reload.
-    pub(crate) fn remove(&self, session_id: &SessionId) {
+    pub(crate) fn remove(&self, session_id: &SessionId, remote_generation: u64) {
         let Some(table) = self.table.upgrade() else {
             return;
         };
@@ -50,7 +50,7 @@ impl SessionSlotHandle {
             .map
             .lock()
             .expect("external session registry poisoned")
-            .remove(session_id);
+            .remove(&(session_id.clone(), remote_generation));
         drop(removed);
     }
 }
@@ -91,11 +91,13 @@ impl ExtensionRegistry {
         driver: &Arc<dyn ExternalAgentDriver>,
         host: &HostIncarnation,
         session: &SessionId,
+        remote_generation: u64,
     ) -> Result<ExternalSessionKey, Fault> {
         let key = ExternalSessionKey {
             host_incarnation: host.clone(),
             driver_id: driver.id().clone(),
             session_id: session.clone(),
+            remote_generation,
         };
         let sessions = self
             .sessions
@@ -107,11 +109,11 @@ impl ExtensionRegistry {
     }
 
     fn check_owner(
-        sessions: &BTreeMap<SessionId, SessionBinding>,
+        sessions: &BTreeMap<(SessionId, u64), SessionBinding>,
         key: &ExternalSessionKey,
     ) -> Result<(), Fault> {
         if sessions
-            .get(&key.session_id)
+            .get(&(key.session_id.clone(), key.remote_generation))
             .is_some_and(|old| old.key != *key)
         {
             return Err(Fault::new(
@@ -143,7 +145,7 @@ impl ExtensionRegistry {
         };
         let prev_reg = sessions
             .insert(
-                key.session_id.clone(),
+                (key.session_id.clone(), key.remote_generation),
                 SessionBinding {
                     key,
                     driver: driver.clone(),
@@ -156,17 +158,38 @@ impl ExtensionRegistry {
     pub(crate) fn take_session(
         &self,
         id: &SessionId,
+        remote_generation: u64,
     ) -> Option<(ExternalSessionKey, Arc<dyn ExternalAgentDriver>)> {
         self.sessions
             .map
             .lock()
             .expect("external session registry poisoned")
-            .remove(id)
+            .remove(&(id.clone(), remote_generation))
             .map(|binding| (binding.key, binding.driver))
     }
 
-    pub(crate) fn close_session(&self, id: &SessionId) {
-        if let Some((key, driver)) = self.take_session(id) {
+    pub(crate) fn close_all_for_session(&self, id: &SessionId) {
+        let bindings: Vec<_> = {
+            let mut sessions = self
+                .sessions
+                .map
+                .lock()
+                .expect("external session registry poisoned");
+            let keys: Vec<_> = sessions
+                .range((id.clone(), 0)..=(id.clone(), u64::MAX))
+                .map(|(key, _)| key.clone())
+                .collect();
+            keys.into_iter()
+                .filter_map(|key| sessions.remove(&key))
+                .collect()
+        };
+        for binding in bindings {
+            binding.driver.close_session(&binding.key);
+        }
+    }
+
+    pub(crate) fn close_session(&self, id: &SessionId, remote_generation: u64) {
+        if let Some((key, driver)) = self.take_session(id, remote_generation) {
             driver.close_session(&key);
         }
     }

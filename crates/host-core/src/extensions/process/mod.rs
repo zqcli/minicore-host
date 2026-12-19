@@ -1,7 +1,7 @@
 //! Process extensions use one supervised, non-restarting stdio connection per instance.
 //! The child runs as the host OS user; environment filtering is not a sandbox.
 //!
-//! Protocol v3 drivers receive `driver.turn.start`. Every reverse call includes
+//! Protocol v4 drivers receive `driver.turn.start`. Every reverse call includes
 //! its `params.callback_token`. `turn.delta`, `turn.wave_finish`, `turn.title`,
 //! `turn.context_usage`, `turn.external_compaction` and `turn.observed_tool_start`,
 //! `turn.observed_tool_output`, `turn.observed_tool_finish` may be notifications.

@@ -607,7 +607,7 @@ async fn close_clears_dropped_independent_builder_session_table_before_reuse() {
     use crate::runtime_resources::HostResourceBuilder;
     use crate::{
         ExternalAgentCompactionRequest, ExternalAgentCompactionResult, ExternalAgentRunner,
-        ExternalAgentTurnRequest,
+        ExternalAgentTurnRequest, ExternalTurnSettlement, RemoteContinuityEvidence,
     };
     use futures_util::future::BoxFuture;
     use minicore_host_runtime::model::{ModelDescriptor, ModelUsageSource};
@@ -624,10 +624,10 @@ async fn close_clears_dropped_independent_builder_session_table_before_reuse() {
     }
     struct TrackingDriver {
         id: ExternalAgentId,
-        closes: std::sync::Mutex<Vec<SessionId>>,
+        closes: std::sync::Mutex<Vec<ExternalSessionKey>>,
         shutdowns: AtomicUsize,
     }
-    struct DoneRunner(ModelDescriptor);
+    struct DoneRunner(ModelDescriptor, ExternalSessionKey);
     impl ExternalAgentRunner for DoneRunner {
         fn descriptor(&self) -> &ModelDescriptor {
             &self.0
@@ -635,13 +635,24 @@ async fn close_clears_dropped_independent_builder_session_table_before_reuse() {
         fn usage_source(&self) -> Option<&ModelUsageSource> {
             None
         }
-        fn run_turn(
-            self: Arc<Self>,
-            req: ExternalAgentTurnRequest,
-        ) -> BoxFuture<'static, Result<(), Fault>> {
+        fn run_turn(&self, req: ExternalAgentTurnRequest) -> BoxFuture<'_, ExternalTurnSettlement> {
             Box::pin(async move {
-                assert!(req.sink.try_complete_turn().await?.is_none());
-                Ok(())
+                assert_eq!(req.session_id, self.1.session_id);
+                assert_eq!(req.remote_generation, self.1.remote_generation);
+                req.sink.mark_business_input_dispatched();
+                assert!(req.sink.try_complete_turn().await.unwrap().is_none());
+                ExternalTurnSettlement {
+                    result: Ok(()),
+                    delivery: RemoteDeliveryState::Delivered,
+                    continuity: RemoteContinuityEvidence::Confirmed {
+                        reference: ExternalSessionRef {
+                            external_agent: AgentSource::External(self.1.driver_id.clone()),
+                            session_id: "remote-reuse".into(),
+                            resume_domain: None,
+                        },
+                        capability: ExternalResumeCapability::Durable,
+                    },
+                }
             })
         }
     }
@@ -650,7 +661,10 @@ async fn close_clears_dropped_independent_builder_session_table_before_reuse() {
             &self.id
         }
         fn capabilities(&self) -> ExternalAgentCapabilities {
-            ExternalAgentCapabilities::default()
+            ExternalAgentCapabilities {
+                resume_capability: ExternalResumeCapability::Durable,
+                ..Default::default()
+            }
         }
         fn normalize_config(
             &self,
@@ -670,7 +684,7 @@ async fn close_clears_dropped_independent_builder_session_table_before_reuse() {
             req: ExternalDriverResolveRequest,
         ) -> BoxFuture<'_, Result<Arc<dyn ExternalAgentRunner>, Fault>> {
             Box::pin(async move {
-                Ok(Arc::new(DoneRunner(req.descriptor)) as Arc<dyn ExternalAgentRunner>)
+                Ok(Arc::new(DoneRunner(req.descriptor, req.key)) as Arc<dyn ExternalAgentRunner>)
             })
         }
         fn compact_session(
@@ -690,7 +704,7 @@ async fn close_clears_dropped_independent_builder_session_table_before_reuse() {
             })
         }
         fn close_session(&self, key: &ExternalSessionKey) {
-            self.closes.lock().unwrap().push(key.session_id.clone());
+            self.closes.lock().unwrap().push(key.clone());
         }
         fn shutdown(&self) -> BoxFuture<'_, Result<(), Fault>> {
             self.shutdowns.fetch_add(1, Ordering::SeqCst);
@@ -744,8 +758,10 @@ async fn close_clears_dropped_independent_builder_session_table_before_reuse() {
     let connection = host.connect().unwrap();
     let caller = connection.caller();
 
-    let mut agent_cfg = AgentConfig::default();
-    agent_cfg.source = AgentSource::External(id);
+    let mut agent_cfg = AgentConfig {
+        source: AgentSource::External(id.clone()),
+        ..AgentConfig::default()
+    };
     agent_cfg.session_defaults.model = "mock/model".parse().unwrap();
     agent_cfg.session_defaults.execution.compaction.enabled = false;
     let created = host
@@ -756,16 +772,12 @@ async fn close_clears_dropped_independent_builder_session_table_before_reuse() {
                 name: "reuse".into(),
                 mode: StorageMode::Memory,
                 config: agent_cfg,
-                default_session: None,
                 initial_message: None,
             },
         )
         .await
         .unwrap();
-    let target = SessionRef {
-        agent_id: created.agent_id.unwrap(),
-        session_id: created.session_id.unwrap(),
-    };
+    let target = SessionTarget::from(created.session_id.unwrap());
     host.send(
         &caller,
         SendMessage::new(
@@ -792,6 +804,15 @@ async fn close_clears_dropped_independent_builder_session_table_before_reuse() {
     .await
     .unwrap();
 
+    // The first Turn allocates a remote generation during preparation.
+    let key = ExternalSessionKey {
+        host_incarnation: created.host_incarnation,
+        driver_id: driver_a.id.clone(),
+        session_id: target.session_id.clone(),
+        remote_generation: host.session(&caller, &target).unwrap().remote_generation(),
+    };
+    assert_eq!(key.remote_generation, 1);
+
     // A -> B (idle reload drops A's ResourceResolver while builder_a keeps registry_a.sessions).
     let driver_b = make_driver();
     let mut registry_b = ExtensionRegistry::default();
@@ -806,11 +827,13 @@ async fn close_clears_dropped_independent_builder_session_table_before_reuse() {
         HostReloadResult::Applied { .. }
     ));
 
+    assert!(driver_a.closes.lock().unwrap().is_empty());
     let mut states = host.session_states(&caller, &target).unwrap();
     host.session_close(
         &caller,
         SessionCloseRequest {
             target: target.clone(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
         },
     )
@@ -818,12 +841,7 @@ async fn close_clears_dropped_independent_builder_session_table_before_reuse() {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             match host.session_state(&caller, &target) {
-                Err(fault)
-                    if matches!(
-                        fault.kind(),
-                        Some(FaultKind::HostAgentNotFound | FaultKind::AgentSessionNotFound)
-                    ) =>
-                {
+                Err(fault) if fault.kind() == Some(FaultKind::AgentSessionNotFound) => {
                     break;
                 }
                 Ok(_) => {
@@ -837,11 +855,12 @@ async fn close_clears_dropped_independent_builder_session_table_before_reuse() {
     })
     .await
     .unwrap();
-    assert_eq!(
-        *driver_a.closes.lock().unwrap(),
-        vec![target.session_id.clone()]
+    assert_eq!(*driver_a.closes.lock().unwrap(), vec![key.clone()]);
+    assert!(
+        registry_a
+            .take_session(&target.session_id, key.remote_generation)
+            .is_none()
     );
-    assert!(registry_a.take_session(&target.session_id).is_none());
 
     // Reload back to original builder_a; no stale Session entry or duplicate close remains.
     let next_a = builder_a.prepare(cfg).await.unwrap();
@@ -859,10 +878,7 @@ async fn close_clears_dropped_independent_builder_session_table_before_reuse() {
     )
     .unwrap();
     stopped(&host, &caller).await;
-    assert_eq!(
-        *driver_a.closes.lock().unwrap(),
-        vec![target.session_id.clone()]
-    );
+    assert_eq!(*driver_a.closes.lock().unwrap(), vec![key]);
     assert_eq!(driver_a.shutdowns.load(Ordering::SeqCst), 1);
     assert_eq!(driver_b.shutdowns.load(Ordering::SeqCst), 1);
 }

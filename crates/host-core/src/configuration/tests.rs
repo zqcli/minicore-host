@@ -225,16 +225,12 @@ async fn prepared_reload_preserves_session_model_when_removed_from_catalog() {
                 name: "reload fixture".into(),
                 mode: StorageMode::Persistent,
                 config: AgentConfig::default(),
-                default_session: None,
                 initial_message: None,
             },
         )
         .await
         .unwrap();
-    let session = SessionRef {
-        agent_id: created.agent_id.unwrap(),
-        session_id: created.session_id.unwrap(),
-    };
+    let session = SessionTarget::from(created.session_id.unwrap());
     let mut candidate = config("published");
     candidate.providers.insert(
         "fixture".into(),
@@ -322,6 +318,7 @@ impl ResourceResolver for GatedPreparationResources {
             self.gate.entered.add_permits(1);
             self.gate.release.acquire().await.unwrap().forget();
             Ok(BoundResources {
+                replay_origin: None,
                 execution: self.execution.clone(),
                 options: minicore_host_runtime::ExecutionOptions::default(),
             })
@@ -387,16 +384,12 @@ async fn turn_preparation_from_an_old_host_revision_never_consumes_the_input() {
                 name: "gate fixture".into(),
                 mode: StorageMode::Memory,
                 config: AgentConfig::default(),
-                default_session: None,
                 initial_message: None,
             },
         )
         .await
         .unwrap();
-    let target = SessionRef {
-        agent_id: created.agent_id.unwrap(),
-        session_id: created.session_id.unwrap(),
-    };
+    let target = SessionTarget::from(created.session_id.unwrap());
     let id = MessageId::new().unwrap();
     host.send(
         &caller,
@@ -800,21 +793,18 @@ async fn reused_resolver_gets_one_session_close_across_three_reloads() {
                 name: "owner".into(),
                 mode: StorageMode::Persistent,
                 config: AgentConfig::default(),
-                default_session: None,
                 initial_message: None,
             },
         )
         .await
         .unwrap();
-    let target = SessionRef {
-        agent_id: created.agent_id.unwrap(),
-        session_id: created.session_id.unwrap(),
-    };
+    let target = SessionTarget::from(created.session_id.unwrap());
     let session = host.session(&caller, &target).unwrap();
     host.session_close(
         &caller,
         SessionCloseRequest {
             target: target.clone(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
         },
     )

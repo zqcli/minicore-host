@@ -28,7 +28,10 @@ const FIXTURE: &str = r#"
 import sys, json, os
 mode = sys.argv[1]
 def read():
-    msg = json.loads(sys.stdin.readline())
+    global frame_bytes
+    raw = sys.stdin.readline()
+    frame_bytes = len(raw.encode('utf-8')) - 1
+    msg = json.loads(raw)
     assert msg['jsonrpc'] == '2.0'
     return msg
 def send(**msg):
@@ -38,7 +41,7 @@ def reply(req, **result):
 def output(req, chunk='started'):
     send(method='tool.output', params=dict(invocation_id=req['id'],stream='stderr',chunk=chunk))
 init = read()
-assert init['method'] == 'ext.initialize' and init['params']['ext_protocol_version'] == 3
+assert init['method'] == 'ext.initialize' and init['params']['ext_protocol_version'] == 4
 assert init['params']['instance_id'] == 42 and 'config_revision' not in init['params']
 assert 'ext.log' in init['params']['host_capabilities']
 assert init['params']['logging'] in ['none','own','host']
@@ -46,11 +49,11 @@ assert 'HOME' not in os.environ and os.environ['FIXTURE_PUBLIC'] == 'ok'
 name = mode if mode in ['bash','bad.name'] else 'echo_test'
 tools = [dict(name=name,description='echo',input_schema={})]
 if mode == 'duplicate': tools *= 2
-if mode in ['legacy1','legacy2']:
+if mode in ['legacy1','legacy2','legacy3']:
     reply(init, ext_protocol_version=int(mode[-1]), commands=[dict(name='show',description='legacy',requires_session=True)])
     assert read()['method'] == 'ext.shutdown'
     sys.exit(0)
-reply(init, ext_protocol_version=3, tools=tools,
+reply(init, ext_protocol_version=4, tools=tools,
       hooks=[dict(hook_id='policy',point='toolcall.before'),dict(hook_id='prefix',point='prompt.before')])
 closes = 0
 while True:
@@ -58,10 +61,13 @@ while True:
     if mode == 'raw' and 'error' in req: continue
     method = req['method']
     if method == 'driver.session.close':
-        assert 'id' not in req and req['params']['session_id']
+        assert 'id' not in req and req['params']['session_id'] and req['params']['remote_generation'] == 7
         closes += 1
         continue
     if method == 'driver.turn.start':
+        if 'input_messages' in req['params']:
+            reply(req, frame_bytes=frame_bytes, request_id=req['id'], token=req['params']['callback_token'])
+            continue
         reply(req, closes=closes)
         continue
     if method == 'boundary':
@@ -199,7 +205,7 @@ async fn launch(
     .await
 }
 
-async fn transport(logging: ProcessLogMode) -> ProcessTransport {
+pub(super) async fn transport(logging: ProcessLogMode) -> ProcessTransport {
     let mut cfg = config("raw");
     cfg.max_concurrency = 2;
     let params = InitializeParams {
@@ -389,12 +395,12 @@ async fn excludes_inherited_names_and_rejects_reinjection() {
 
 #[tokio::test]
 async fn rejects_legacy_version_before_decoding_legacy_commands() {
-    for version in [1, 2] {
+    for version in [1, 2, 3] {
         let Err(error) = launch(config(&format!("legacy{version}"))).await else {
             panic!("legacy version accepted")
         };
         assert!(error.message().contains(&format!(
-            "unsupported extension protocol version {version}; expected 3"
+            "unsupported extension protocol version {version}; expected 4"
         )));
     }
 }
@@ -416,7 +422,12 @@ async fn callback_budget_and_reply_limit_exclude_lf() {
         "boundary",
         &params,
         CancellationToken::new(),
-        Some((route.token.clone(), tx)),
+        Some((
+            route.token.clone(),
+            Box::new(move || {
+                let _ = tx.send(());
+            }),
+        )),
         None,
     );
     let respond = async {
@@ -577,9 +588,30 @@ async fn cancellation_bypasses_the_only_business_slot() {
 }
 
 #[test]
+fn invalid_history_capabilities_are_rejected_before_registration() {
+    let grants = crate::config::ExtensionGrants {
+        driver: true,
+        ..Default::default()
+    };
+    for driver in [
+        json!({"chunked_history_import":true}),
+        json!({"resume_capability":"durable"}),
+        json!({"resume_capability":"durable","resume_domain":" "}),
+    ] {
+        let result: InitializeResult =
+            serde_json::from_value(json!({"ext_protocol_version":4,"driver":driver})).unwrap();
+        assert!(adapters::validate(&result, &grants).is_err());
+    }
+    let result:InitializeResult=serde_json::from_value(json!({"ext_protocol_version":4,"driver":{
+        "resume_capability":"durable","resume_domain":"fixture","structured_history_replay":true,"chunked_history_import":true,"separate_session_prepare":true
+    }})).unwrap();
+    adapters::validate(&result, &grants).unwrap();
+}
+
+#[test]
 fn driver_approval_and_model_provider_require_independent_grants() {
     let mut decl: InitializeResult = serde_json::from_value(json!({
-        "ext_protocol_version":3,"driver":{"approval":true},"model_provider":{}
+        "ext_protocol_version":4,"driver":{"approval":true},"model_provider":{}
     }))
     .unwrap();
     let grants = crate::config::ExtensionGrants {
@@ -687,21 +719,24 @@ async fn saturated_close_queue_preserves_other_turns_and_shutdown() {
     // will be ready on its first poll.
     assert!(futures_util::poll!(&mut turn).is_pending());
     for _ in 0..64 {
-        assert_eq!(transport.close_session(&session), CloseOutcome::Enqueued);
+        assert_eq!(transport.close_session(&session, 7), CloseOutcome::Enqueued);
     }
-    assert_eq!(transport.close_session(&session), CloseOutcome::Saturated);
+    assert_eq!(
+        transport.close_session(&session, 7),
+        CloseOutcome::Saturated
+    );
     let response = timeout(Duration::from_secs(5), turn)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(response["closes"], 64);
     assert_eq!(transport.health().state, ExtensionHealthState::Ready);
-    assert_eq!(transport.close_session(&session), CloseOutcome::Enqueued);
+    assert_eq!(transport.close_session(&session, 7), CloseOutcome::Enqueued);
     timeout(Duration::from_secs(5), transport.shutdown())
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(transport.close_session(&session), CloseOutcome::Stopped);
+    assert_eq!(transport.close_session(&session, 7), CloseOutcome::Stopped);
 }
 
 #[tokio::test]
@@ -730,7 +765,12 @@ async fn overloaded_turn_does_not_block_or_kill_other_calls() {
                 "burst",
                 &params,
                 CancellationToken::new(),
-                Some((route.token.clone(), tx)),
+                Some((
+                    route.token.clone(),
+                    Box::new(move || {
+                        let _ = tx.send(());
+                    }),
+                )),
                 None,
             )
             .await
@@ -895,7 +935,7 @@ async fn on_dispatch_is_skipped_for_oversized_and_presend_cancelled_turns() {
             "driver.turn.start",
             &huge,
             CancellationToken::new(),
-            Some((route.token.clone(), tokio::sync::oneshot::channel().0)),
+            Some((route.token.clone(), Box::new(|| {}))),
             Some(Box::new(move || {
                 counter.fetch_add(1, Ordering::SeqCst);
                 Ok([None, None])
@@ -917,7 +957,7 @@ async fn on_dispatch_is_skipped_for_oversized_and_presend_cancelled_turns() {
             "driver.turn.start",
             &json!({"callback_token": route.token}),
             cancel,
-            Some((route.token.clone(), tokio::sync::oneshot::channel().0)),
+            Some((route.token.clone(), Box::new(|| {}))),
             Some(Box::new(move || {
                 counter.fetch_add(1, Ordering::SeqCst);
                 Ok([None, None])
@@ -951,7 +991,7 @@ async fn on_dispatch_runs_without_route_and_skips_saturated_slot_cancellations()
         };
         let activate = route
             .as_ref()
-            .map(|r| (r.token.clone(), tokio::sync::oneshot::channel().0));
+            .map(|r| (r.token.clone(), Box::new(|| {}) as Box<dyn FnOnce() + Send>));
         let cancel = CancellationToken::new();
         let mut call = Box::pin(transport.driver_request::<_, Value>(
             method,

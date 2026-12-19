@@ -1,5 +1,13 @@
 //! A process reports facts and requests Host execution; the Host owns history and IDs.
 mod callbacks;
+mod frame;
+mod history;
+use crate::resources::{ExternalPrepareOutcome, ExternalTurnHistoryMode, ExternalTurnSettlement};
+use history::{Phase, TurnReply};
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
 use super::transport::OnDispatch;
 use super::{
@@ -25,7 +33,7 @@ use minicore_host_runtime::model::{
     ModelCredentialSource, ModelDescriptor, ModelUsageSource, Usage,
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
     sync::{oneshot, watch},
@@ -35,13 +43,18 @@ use tokio_util::sync::CancellationToken;
 
 pub(crate) struct ProcessExternalAgentDriver {
     id: ExternalAgentId,
+    instance_id: u64,
     caps: DriverCaps,
     transport: Arc<ProcessTransport>,
 }
 
 impl ProcessExternalAgentDriver {
+    pub(crate) fn extension_instance_id(&self) -> u64 {
+        self.instance_id
+    }
     pub(super) fn new(
         id: &ExtensionId,
+        instance_id: u64,
         transport: Arc<ProcessTransport>,
         caps: &DriverCaps,
     ) -> Result<Self, Fault> {
@@ -50,6 +63,7 @@ impl ProcessExternalAgentDriver {
                 .as_str()
                 .parse()
                 .map_err(|_| invalid("invalid process driver ID"))?,
+            instance_id,
             caps: caps.clone(),
             transport,
         })
@@ -59,8 +73,9 @@ impl ProcessExternalAgentDriver {
         &self,
         req: ExternalDriverResolveRequest,
         on_dispatch: OnDispatch,
+        on_abort: Box<dyn Fn() + Send + Sync>,
     ) -> BoxFuture<'_, Result<Arc<dyn ExternalAgentRunner>, Fault>> {
-        self.resolve_turn_inner(req, Some(on_dispatch))
+        self.resolve_turn_inner(req, Some(on_dispatch), Some(on_abort))
     }
 
     pub(crate) fn compact_session_with_commit(
@@ -80,7 +95,7 @@ impl ProcessExternalAgentDriver {
                 ));
             }
             let params = json!({
-                "session_id":req.session_id,"remote_session_id":req.external_session.session_id,
+                "session_id":req.session_id,"remote_generation":req.remote_generation,"remote_session_id":req.external_session.session_id,
                 "workspace":cwd.to_str().ok_or_else(|| error(Failure::Protocol))?,
                 "model":provider_model,"external_agent":req.config.external_agent,
             });
@@ -163,6 +178,7 @@ impl ProcessExternalAgentDriver {
         &self,
         req: ExternalDriverResolveRequest,
         on_dispatch: Option<OnDispatch>,
+        on_abort: Option<Box<dyn Fn() + Send + Sync>>,
     ) -> BoxFuture<'_, Result<Arc<dyn ExternalAgentRunner>, Fault>> {
         Box::pin(async move {
             if req.key.driver_id != self.id
@@ -172,13 +188,14 @@ impl ProcessExternalAgentDriver {
             }
             Ok(Arc::new(ProcessExternalAgentRunner {
                 transport: self.transport.clone(),
+                instance_id: self.instance_id,
                 capabilities: self.capabilities(),
-                // Adapters reject ungranted driver.approval before registration.
-                approval: self.caps.approval,
                 resume_domain: self.caps.resume_domain.clone(),
                 usage: source(req.provider.clone()),
                 ctx: req,
-                on_dispatch: std::sync::Mutex::new(on_dispatch),
+                phase: Mutex::new(Phase::New(on_dispatch)),
+                bootstrap: Mutex::new(None),
+                on_abort,
             }) as Arc<dyn ExternalAgentRunner>)
         })
     }
@@ -215,10 +232,21 @@ impl ExternalAgentDriver for ProcessExternalAgentDriver {
             system_prompt_append: self.caps.system_prompt_append,
             dynamic_prompt_fragments: self.caps.dynamic_prompt_fragments,
             compaction: self.caps.compaction,
+            approval: self.caps.approval,
+            resume_capability: self.caps.resume_capability,
+            structured_history_replay: self.caps.structured_history_replay,
+            chunked_history_import: self.caps.chunked_history_import,
+            separate_session_prepare: self.caps.separate_session_prepare,
         }
     }
     fn resume_domain_policy(&self) -> ExternalResumeDomain {
-        ExternalResumeDomain::Required(self.caps.resume_domain.clone())
+        match self.caps.resume_capability {
+            minicore_host_protocol::ExternalResumeCapability::None => {
+                ExternalResumeDomain::Required(None)
+            }
+            _ if self.caps.resume_domain.is_none() => ExternalResumeDomain::Unscoped,
+            _ => ExternalResumeDomain::Required(self.caps.resume_domain.clone()),
+        }
     }
     fn normalize_config(
         &self,
@@ -241,7 +269,7 @@ impl ExternalAgentDriver for ProcessExternalAgentDriver {
         &self,
         req: ExternalDriverResolveRequest,
     ) -> BoxFuture<'_, Result<Arc<dyn ExternalAgentRunner>, Fault>> {
-        self.resolve_turn_inner(req, None)
+        self.resolve_turn_inner(req, None, None)
     }
     fn compact_session(
         &self,
@@ -253,7 +281,8 @@ impl ExternalAgentDriver for ProcessExternalAgentDriver {
         self.compact_session_with_commit(req, cwd, provider, provider_model, None)
     }
     fn close_session(&self, key: &ExternalSessionKey) {
-        self.transport.close_session(&key.session_id);
+        self.transport
+            .close_session(&key.session_id, key.remote_generation);
     }
     fn shutdown(&self) -> BoxFuture<'_, Result<(), Fault>> {
         // ProcessExtensionInstance is the sole process lifecycle owner.
@@ -263,12 +292,14 @@ impl ExternalAgentDriver for ProcessExternalAgentDriver {
 
 struct ProcessExternalAgentRunner {
     transport: Arc<ProcessTransport>,
+    instance_id: u64,
     capabilities: ExternalAgentCapabilities,
-    approval: bool,
     resume_domain: Option<String>,
     ctx: ExternalDriverResolveRequest,
     usage: ModelUsageSource,
-    on_dispatch: std::sync::Mutex<Option<OnDispatch>>,
+    phase: Mutex<Phase>,
+    bootstrap: Mutex<Option<frame::TurnFrame>>,
+    on_abort: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl ExternalAgentRunner for ProcessExternalAgentRunner {
@@ -278,11 +309,29 @@ impl ExternalAgentRunner for ProcessExternalAgentRunner {
     fn usage_source(&self) -> Option<&ModelUsageSource> {
         Some(&self.usage)
     }
-    fn run_turn(
-        self: Arc<Self>,
-        request: ExternalAgentTurnRequest,
-    ) -> BoxFuture<'static, Result<(), Fault>> {
-        Box::pin(async move { self.run(request).await })
+    fn extension_instance_id(&self) -> Option<u64> {
+        Some(self.instance_id)
+    }
+    fn text_bootstrap_limit_bytes(&self) -> u64 {
+        super::protocol::MAX_FRAME_BYTES as u64
+    }
+    fn write_text_bootstrap_frame(
+        &self,
+        turn_id: &minicore_host_protocol::TurnId,
+        packed_prompt: &str,
+        prompt_fragments: &[String],
+        writer: &mut dyn std::io::Write,
+    ) -> serde_json::Result<()> {
+        self.measure_text_bootstrap_frame(turn_id, packed_prompt, prompt_fragments, writer)
+    }
+    fn prepare_session<'a>(
+        &'a self,
+        request: &'a ExternalAgentTurnRequest,
+    ) -> BoxFuture<'a, ExternalPrepareOutcome> {
+        Box::pin(self.prepare(request))
+    }
+    fn run_turn(&self, request: ExternalAgentTurnRequest) -> BoxFuture<'_, ExternalTurnSettlement> {
+        Box::pin(self.execute(request))
     }
 }
 
@@ -317,35 +366,56 @@ impl ProcessExternalAgentRunner {
         self.ctx.team_snapshot_provider.as_ref().and_then(|f| f())
     }
 
-    async fn run(&self, mut req: ExternalAgentTurnRequest) -> Result<(), Fault> {
-        if req.session_id != self.ctx.key.session_id {
-            return Err(rejected());
-        }
-        let mut route = self.transport.turn_route()?;
-        let append = self.capabilities.system_prompt_append;
-        let mut params = json!({
-            "callback_token":route.token, "session_id":req.session_id, "turn_id":req.turn_id,
-            "model":self.ctx.provider_model, "reasoning":self.ctx.reasoning,
-            "workspace":self.ctx.workspace_cwd.to_str().ok_or_else(rejected)?, "external_agent":self.ctx.external_agent,
-            "input_messages":[{"role":"user","content":req.prompt_text}],
-            "resume_remote_session_id":req.resume_session_id,
-            "host_tool_specs":&self.ctx.tool_specs,
-            "system_prompt_append":append.then(|| (self.ctx.system_prompt_append_builder)()),
-            "prompt_fragments":req.prompt_fragments, "approval_mode":self.ctx.approval,
-        });
-        if let Some(snapshot) = self.team_snapshot() {
-            params["team_snapshot"] = json!(snapshot);
-        }
-        let error = |failure| driver_turn_fault(self.ctx.key.driver_id.as_str(), failure);
+    async fn run(
+        &self,
+        mut req: ExternalAgentTurnRequest,
+        import_id: Option<String>,
+        on_dispatch: Option<OnDispatch>,
+        attempted: Arc<AtomicBool>,
+    ) -> Result<TurnReply, Fault> {
+        let text_bootstrap = matches!(
+            req.history_mode,
+            ExternalTurnHistoryMode::TextBootstrap { .. }
+        );
+        let mut frame = self.start_frame(&req, import_id)?;
+        let prompt = match req.history_mode {
+            ExternalTurnHistoryMode::TextBootstrap { packed_prompt } => packed_prompt,
+            _ => req.prompt_text,
+        };
+        frame.set_prompt(prompt);
+        let frame::TurnFrame {
+            reserved,
+            token,
+            params,
+        } = frame;
+        let mut route = self.transport.register_turn_route(token)?;
+        let error = |failure| match failure {
+            Failure::Oversized if text_bootstrap => history::capacity(),
+            _ => driver_turn_fault(self.ctx.key.driver_id.as_str(), failure),
+        };
         let cancel = CancellationToken::new();
         let (started_tx, mut started_rx) = oneshot::channel();
-        let on_dispatch = self.on_dispatch.lock().unwrap().take();
-        let request = self.transport.driver_request::<_, Value>(
-            "driver.turn.start",
+        let sink = req.sink.clone();
+        let written = Box::new(move || {
+            sink.mark_business_input_dispatched();
+            let _ = started_tx.send(());
+        });
+        let on_dispatch: OnDispatch = Box::new(move || {
+            let replaced = match on_dispatch {
+                Some(commit) => commit()?,
+                None => [None, None],
+            };
+            // A partial write is ambiguous even if no flush acknowledgement arrives.
+            attempted.store(true, Ordering::Release);
+            Ok(replaced)
+        });
+        let request = self.transport.driver_request_with_id::<_, TurnReply>(
+            reserved,
+            frame::START,
             &params,
             cancel.clone(),
-            Some((route.token.clone(), started_tx)),
-            on_dispatch,
+            Some((route.token.clone(), written)),
+            Some(on_dispatch),
         );
         let start = async {
             let result = request.await;
@@ -430,7 +500,7 @@ impl ProcessExternalAgentRunner {
                             // claim_terminal also cancels the Turn token. Its successful
                             // callback still owns the final RPC handshake.
                             if let Ok(reply) = timeout(self.transport.call_timeout, &mut start).await {
-                                break reply.map(|_| ()).map_err(error);
+                                break reply.map_err(error);
                             }
                         }
                         cancel.cancel();

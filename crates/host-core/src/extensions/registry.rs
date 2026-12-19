@@ -7,7 +7,7 @@ use super::{ExtensionInstance, ExtensionInstanceId, process::ProcessExtensionIns
 use crate::{HookRegistry, config::ExtensionBackendDeclaration};
 use minicore_host_protocol::{
     AgentSource, ExtensionHealthState, ExtensionId, ExtensionKind, ExtensionPackageDescription,
-    ExternalAgentCapabilityDescription, ExternalAgentId, Fault, FaultKind, SessionId,
+    ExternalAgentCapabilityDescription, ExternalAgentId, Fault, FaultKind,
 };
 pub(crate) use sessions::SessionSlotHandle;
 use sessions::SessionTable;
@@ -327,9 +327,14 @@ impl ExtensionRegistry {
                 .map(|entry| entry.description.clone())
                 .collect(),
             external_agent: pending.driver.as_ref().map(|(id, driver)| {
+                let caps = driver.capabilities();
                 ExternalAgentCapabilityDescription {
                     id: id.clone(),
-                    supports_compaction: driver.capabilities().compaction,
+                    supports_compaction: caps.compaction,
+                    resume_capability: caps.resume_capability,
+                    structured_history_replay: caps.structured_history_replay,
+                    chunked_history_import: caps.chunked_history_import,
+                    separate_session_prepare: caps.separate_session_prepare,
                 }
             }),
         };

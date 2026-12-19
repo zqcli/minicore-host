@@ -68,17 +68,35 @@ pub(crate) type OnDispatch = Box<
         + Send,
 >;
 
+type Activation = (String, Box<dyn FnOnce() + Send>);
 type Reply = Result<Box<RawValue>, Failure>;
+// A reservation is single-use. Abandoning it leaves a harmless gap in the RPC sequence.
+pub(super) struct ReservedRequestId(u64);
+impl ReservedRequestId {
+    pub(super) fn request<P>(
+        &self,
+        method: &'static str,
+        params: P,
+    ) -> RpcRequest<P, u64, &'static str> {
+        RpcRequest {
+            jsonrpc: JsonRpcVersion::V2,
+            method,
+            id: self.0,
+            params,
+        }
+    }
+}
 #[derive(Default)]
 struct RequestContext {
+    reserved: Option<ReservedRequestId>,
     output: Option<ToolContext>,
-    activate_route: Option<(String, oneshot::Sender<()>)>,
+    activate_route: Option<Activation>,
     on_dispatch: Option<OnDispatch>,
     model: Option<model::Window>,
 }
 
 struct Pending {
-    activate_route: Option<(String, oneshot::Sender<()>)>,
+    activate_route: Option<Activation>,
     on_dispatch: Option<OnDispatch>,
     model: Option<model::Window>,
     reply: oneshot::Sender<Reply>,
@@ -223,7 +241,7 @@ impl<T: std::ops::Deref<Target = ProcessTransport>> Drop for CancelOnDrop<T> {
 pub struct ProcessTransport {
     shared: Arc<Shared>,
     requests: mpsc::Sender<(u64, Vec<u8>)>,
-    closes: mpsc::Sender<SessionId>,
+    closes: mpsc::Sender<(SessionId, u64)>,
     cancel: mpsc::Sender<u64>,
     next: AtomicU64,
     pub(super) call_timeout: Duration,
@@ -250,15 +268,22 @@ impl ProcessTransport {
         self.shared.replies.try_send(frame).map_err(|_| Failure::Io)
     }
 
-    pub(super) fn close_session(&self, session_id: &SessionId) -> CloseOutcome {
+    pub(super) fn close_session(
+        &self,
+        session_id: &SessionId,
+        remote_generation: u64,
+    ) -> CloseOutcome {
         if self.shared.shutdown.is_cancelled() || self.shared.failed.is_cancelled() {
             return CloseOutcome::Stopped;
         }
-        match self.closes.try_send(session_id.clone()) {
+        match self
+            .closes
+            .try_send((session_id.clone(), remote_generation))
+        {
             Ok(()) => CloseOutcome::Enqueued,
             Err(mpsc::error::TrySendError::Closed(_)) => CloseOutcome::Stopped,
             Err(mpsc::error::TrySendError::Full(_)) => {
-                tracing::warn!(%session_id, method = "driver.session.close", "extension close queue saturated");
+                tracing::warn!(%session_id, remote_generation, method = "driver.session.close", "local authority revoked; close queue saturated, remote cleanup unconfirmed");
                 CloseOutcome::Saturated
             }
         }
@@ -363,18 +388,43 @@ impl ProcessTransport {
         true
     }
 
+    pub(super) fn reserve_request_id(&self) -> ReservedRequestId {
+        ReservedRequestId(self.next.fetch_add(1, Ordering::Relaxed))
+    }
+
     pub(super) async fn driver_request<P: Serialize + Sync, R: DeserializeOwned>(
         &self,
         method: &'static str,
         params: &P,
         cancel: CancellationToken,
-        activate_route: Option<(String, oneshot::Sender<()>)>,
+        activate_route: Option<Activation>,
+        on_dispatch: Option<OnDispatch>,
+    ) -> Result<R, Failure> {
+        self.driver_request_with_id(
+            self.reserve_request_id(),
+            method,
+            params,
+            cancel,
+            activate_route,
+            on_dispatch,
+        )
+        .await
+    }
+
+    pub(super) async fn driver_request_with_id<P: Serialize + Sync, R: DeserializeOwned>(
+        &self,
+        reserved: ReservedRequestId,
+        method: &'static str,
+        params: &P,
+        cancel: CancellationToken,
+        activate_route: Option<Activation>,
         on_dispatch: Option<OnDispatch>,
     ) -> Result<R, Failure> {
         self.send_call(
             method,
             params,
             RequestContext {
+                reserved: Some(reserved),
                 output: None,
                 activate_route,
                 on_dispatch,
@@ -398,6 +448,7 @@ impl ProcessTransport {
             method,
             params,
             RequestContext {
+                reserved: None,
                 output,
                 activate_route: None,
                 on_dispatch: None,
@@ -480,13 +531,11 @@ impl ProcessTransport {
                 .await
                 .map_err(|_| Failure::Stopped)?,
         };
-        let id = transport.next.fetch_add(1, Ordering::Relaxed);
-        let frame = encode(&RpcRequest {
-            jsonrpc: JsonRpcVersion::V2,
-            method,
-            id,
-            params: params(id),
-        })?;
+        let reserved = context
+            .reserved
+            .unwrap_or_else(|| transport.reserve_request_id());
+        let id = reserved.0;
+        let frame = encode(&reserved.request(method, params(id)))?;
         let (reply, rx) = oneshot::channel();
         let failed = {
             let mut state = transport.shared.state.lock().unwrap();

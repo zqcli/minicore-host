@@ -109,6 +109,7 @@ impl ProcessExtensionInstance {
             registrar.register_process_driver(Arc::new(
                 super::driver::ProcessExternalAgentDriver::new(
                     &self.extension,
+                    self.id.0,
                     self.transport.clone(),
                     driver,
                 )?,
@@ -170,6 +171,18 @@ pub(super) fn validate(result: &InitializeResult, grants: &ExtensionGrants) -> R
         || (result.model_provider.is_some() && !grants.model_provider)
     {
         return Err(invalid("ungranted extension capability"));
+    }
+    if let Some(driver) = &result.driver {
+        if driver.chunked_history_import && !driver.structured_history_replay {
+            return Err(invalid(
+                "chunked history import requires structured history replay",
+            ));
+        }
+        if driver.resume_capability == minicore_host_protocol::ExternalResumeCapability::Durable
+            && driver.resume_domain.is_none()
+        {
+            return Err(invalid("durable resume requires a resume domain"));
+        }
     }
     if let Some(domain) = result
         .driver

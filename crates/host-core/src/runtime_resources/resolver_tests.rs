@@ -3,6 +3,7 @@ use crate::DIRECT_NETWORK;
 use minicore_host_protocol::{ToolBinding, WorkspaceRef};
 use minicore_host_provider::{OpenAiChatConfig, OpenAiChatModel, SecretApiKey};
 use minicore_host_runtime::model::{ModelDescriptor, ModelLimits, ModelMessage, ModelRequest};
+use minicore_host_runtime::tools::ToolSpec;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Default)]
@@ -76,6 +77,7 @@ async fn production_compaction_resolver_normalizes_tools_and_rejects_invalid_sel
         [(config.model.clone(), PreparedModel::Chat(Arc::new(model)))].into(),
     ));
     let resources = Arc::new(ProductionResources {
+        replay_origins: Default::default(),
         workspaces: Arc::default(),
         models,
         http_model_providers: [(config.model.clone(), "p".into())].into(),
@@ -234,6 +236,7 @@ async fn production_resolver_supports_multi_provider_concurrent_networks_and_run
         .into(),
     ));
     let resources = Arc::new(ProductionResources {
+        replay_origins: Default::default(),
         workspaces: Arc::default(),
         models,
         http_model_providers: [
