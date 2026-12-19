@@ -774,7 +774,10 @@ async fn default_session_real_file_failure_keeps_published_agent_receipt() {
         receipt.result.steps.session,
         CreateStep::Failed { .. }
     ));
-    assert_eq!(receipt.result.steps.message, Some(CreateStep::NotAttempted));
+    assert_eq!(
+        receipt.result.steps.message,
+        Some(CreateStep::NotAttempted {})
+    );
     assert!(receipt.message_id.is_some());
     assert!(receipt.result.accepted.is_none());
     assert!(

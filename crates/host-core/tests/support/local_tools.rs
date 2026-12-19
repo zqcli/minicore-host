@@ -5,16 +5,15 @@ use minicore_host_core::local_tools::*;
 use minicore_host_core::workspace::{EditOutcome, FileSnapshot, Workspace};
 use minicore_host_runtime::{
     ExecutionConfig, ExecutionOptions, InteractionId, LoopId, ToolCallId,
-    interaction::{InteractionAnswer, PendingInteraction},
     model::{
         Model, ModelCallContext, ModelDescriptor, ModelRequest, ModelStartFuture,
         ReasoningPreference, ToolCall,
     },
     prompt::DefaultPromptProvider,
     tools::{
-        ToolBatchContext, ToolBatchEvent, ToolBatchHost, ToolBatchReport, ToolBatchStop,
-        ToolContext, ToolError, ToolExecutionOutcome, ToolInvocation, ToolPolicy, ToolSet,
-        run_tool_batch,
+        ApprovalDecision, PendingInteraction, ToolBatchContext, ToolBatchEvent, ToolBatchHost,
+        ToolBatchReport, ToolBatchStop, ToolContext, ToolError, ToolExecutionOutcome,
+        ToolInvocation, ToolPolicy, ToolSet, run_tool_batch,
     },
 };
 use serde_json::{Value, json};
@@ -134,7 +133,7 @@ impl ToolBatchHost for NoInteractions {
     fn request_interaction(
         &self,
         _: PendingInteraction,
-        _: oneshot::Sender<InteractionAnswer>,
+        _: oneshot::Sender<ApprovalDecision>,
     ) -> Result<(), ToolBatchStop> {
         panic!("these selected tools do not request interaction")
     }

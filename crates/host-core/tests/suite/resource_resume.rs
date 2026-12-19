@@ -846,7 +846,7 @@ fn assert_single_input(request: &Value, id: &MessageId, original: &str) {
         context,
         input_context::Context {
             message_id: id.clone(),
-            source: MessageSource::User,
+            source: MessageSource::User {},
             in_reply_to: None,
             mode: None,
             received_at: None,

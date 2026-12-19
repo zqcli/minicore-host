@@ -1,7 +1,7 @@
 use minicore_host_core::storage::*;
 use minicore_host_protocol::{
-    AgentConfig, AgentId, HostId, MessageId, MessageMode, MessageSource, SessionConfig, SessionId,
-    StorageMode, TurnId, TurnOutcome,
+    AgentConfig, AgentId, ExternalCompaction, HostId, MessageId, MessageMode, MessageSource,
+    SessionConfig, SessionId, StorageMode, TurnId, TurnOutcome,
 };
 use minicore_host_runtime::{
     LoopId, UserInput,
@@ -130,7 +130,7 @@ fn input(turn_id: TurnId, loop_id: LoopId) -> HistoryEntry {
         received_at: minicore_host_protocol::Timestamp::now(),
         turn_id,
         message_id: MessageId::new().unwrap(),
-        source: MessageSource::User,
+        source: MessageSource::User {},
         mode: MessageMode::FollowUp,
         in_reply_to: None,
         user: UserHistory {
@@ -930,9 +930,11 @@ fn journal_write_failure_probe() {
         .unwrap();
     let mut journal = session.open_journal().unwrap();
     assert!(matches!(
-        journal.append_entries(vec![HistoryEntry::Summary {
-            summary: minicore_host_runtime::history::SummaryHistory {
-                content: minicore_host_runtime::Text::new("large append".repeat(3000)),
+        journal.append_entries(vec![HistoryEntry::ExternalCompaction {
+            compaction: ExternalCompaction {
+                compaction_id: "large-append".into(),
+                summary: Some("large append".repeat(3000)),
+                context_tokens: None,
             },
         }]),
         Err(StorageError::Io {

@@ -918,9 +918,10 @@ async fn retry_state(
 ) -> (TurnIdentity, TurnStateData) {
     loop {
         if let ObservationEvent::State(StateEvent::Turn { source, data }) = next(sub).await
-            && data.model_retry.as_ref().is_some_and(|retry| {
-                matches!(retry.phase, ModelRetryPhase::Requesting) == requesting
-            })
+            && data
+                .model_retry
+                .as_ref()
+                .is_some_and(|retry| retry.is_requesting() == requesting)
         {
             return (source, data);
         }
@@ -942,7 +943,11 @@ async fn retry_wait_cancel_clears_authoritative_state_without_starting_attempt_t
     let (source, waiting) = retry_state(&mut state, false).await;
     let retry = waiting.model_retry.unwrap();
     assert_eq!(
-        (retry.response_index, retry.attempt, retry.max_attempts),
+        (
+            retry.response_index(),
+            retry.attempt(),
+            retry.max_attempts()
+        ),
         (0, 2, 3)
     );
     assert_eq!(waiting.model_attempts, vec![1]);
@@ -1000,7 +1005,7 @@ async fn retry_requesting_and_clear_use_original_response_and_actual_attempts() 
     assert_eq!(starts.recv().await, Some(2));
     let (source, requesting) = retry_state(&mut state, true).await;
     assert_eq!(requesting.model_attempts, vec![2]);
-    assert_eq!(requesting.model_retry.as_ref().unwrap().response_index, 0);
+    assert_eq!(requesting.model_retry.as_ref().unwrap().response_index(), 0);
     model.release.add_permits(1);
     loop {
         if let ObservationEvent::State(StateEvent::Turn { data, .. }) = next(&mut state).await

@@ -142,7 +142,7 @@ async fn same_text_user_and_peer_keep_actual_source_reply_and_bytes_across_resta
     assert_input(
         &first_http["messages"][first_user_idx],
         &original,
-        MessageSource::User,
+        MessageSource::User {},
         None,
         "identical raw text",
     );
@@ -159,7 +159,7 @@ async fn same_text_user_and_peer_keep_actual_source_reply_and_bytes_across_resta
     assert_input(
         &peer_msgs[peer_orig_idx],
         &original,
-        MessageSource::User,
+        MessageSource::User {},
         None,
         "identical raw text",
     );
@@ -322,14 +322,14 @@ async fn same_text_user_and_peer_keep_actual_source_reply_and_bytes_across_resta
     assert_input(
         &restart_msgs[r_orig_idx],
         &original,
-        MessageSource::User,
+        MessageSource::User {},
         None,
         "identical raw text",
     );
     assert_input(
         restart_msgs.last().unwrap(),
         &restart_id,
-        MessageSource::User,
+        MessageSource::User {},
         None,
         "after restart",
     );
@@ -363,7 +363,7 @@ async fn same_text_user_and_peer_keep_actual_source_reply_and_bytes_across_resta
         [HistoryRecordData {
             item: HistoryItemData::User {
                 message_id: Some(mid),
-                source: Some(MessageSource::User),
+                source: Some(MessageSource::User {}),
                 mode: Some(MessageMode::FollowUp),
                 in_reply_to: None,
                 text,
@@ -431,7 +431,7 @@ async fn same_turn_requests_keep_reply_and_steer_order_without_consuming_follow_
     assert_input(
         &first_http["messages"][2],
         &base,
-        MessageSource::User,
+        MessageSource::User {},
         None,
         "base",
     );
@@ -458,7 +458,7 @@ async fn same_turn_requests_keep_reply_and_steer_order_without_consuming_follow_
     assert_input(
         second_http["messages"].as_array().unwrap().last().unwrap(),
         &steer,
-        MessageSource::User,
+        MessageSource::User {},
         Some(&base),
         "next step",
     );
@@ -487,14 +487,14 @@ async fn same_turn_requests_keep_reply_and_steer_order_without_consuming_follow_
     assert_input(
         third_http["messages"].as_array().unwrap().last().unwrap(),
         &follow,
-        MessageSource::User,
+        MessageSource::User {},
         Some(&base),
         "later turn",
     );
     assert_input(
         &third_http["messages"][4],
         &steer,
-        MessageSource::User,
+        MessageSource::User {},
         Some(&base),
         "next step",
     );
@@ -790,14 +790,14 @@ async fn stored_partial_is_not_fabricated_into_later_complete_model_context() {
     assert_input(
         &normal_http["messages"][2],
         &original,
-        MessageSource::User,
+        MessageSource::User {},
         None,
         "before partial",
     );
     assert_input(
         &normal_http["messages"][3],
         &next,
-        MessageSource::User,
+        MessageSource::User {},
         Some(&original),
         "after partial",
     );

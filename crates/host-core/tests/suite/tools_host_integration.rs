@@ -1,7 +1,7 @@
 //! Production Host owners and Runtime. Only the model is a scripted fixture.
 use crate::support::input_context;
 use futures_util::{StreamExt, stream};
-use minicore_host_core::tools::{AgentTool, ScopeManager};
+use minicore_host_core::team::{AgentTool, TeamManager};
 use minicore_host_core::{
     BoundResources, HistoryItemData, Host, PreparedTurnBinding, ResourceFuture, ResourceResolver,
 };
@@ -173,7 +173,7 @@ impl Model for FixtureModel {
 }
 struct Resources {
     model: Arc<FixtureModel>,
-    scopes: Arc<ScopeManager>,
+    scopes: Arc<TeamManager>,
 }
 impl ResourceResolver for Resources {
     fn validate(&self, config: &SessionConfig) -> Result<(), Fault> {
@@ -270,7 +270,7 @@ async fn run_host_delegation(delete_persistent: bool, delete_root: bool) {
     });
     let resources = Arc::new(Resources {
         model: Arc::clone(&model),
-        scopes: ScopeManager::new(),
+        scopes: TeamManager::new(),
     });
     let directory =
         std::env::temp_dir().join(format!("task051-delegation-{}", SessionId::new().unwrap()));
@@ -736,7 +736,7 @@ async fn all_five_actions_execute_through_real_owners_and_one_runtime_turn() {
     });
     let host = Host::memory(Arc::new(Resources {
         model: Arc::clone(&model),
-        scopes: ScopeManager::new(),
+        scopes: TeamManager::new(),
     }))
     .unwrap();
     let connection = host.connect().unwrap();
@@ -869,7 +869,7 @@ async fn actual_factory_binding_failure_keeps_input_queued_without_a_turn() {
     });
     let host = Host::memory(Arc::new(Resources {
         model,
-        scopes: ScopeManager::new(),
+        scopes: TeamManager::new(),
     }))
     .unwrap();
     let connection = host.connect().unwrap();
@@ -955,7 +955,7 @@ async fn real_close_scope_does_not_join_its_own_runtime_tool() {
     });
     let host = Host::memory(Arc::new(Resources {
         model: Arc::clone(&model),
-        scopes: ScopeManager::new(),
+        scopes: TeamManager::new(),
     }))
     .unwrap();
     let connection = host.connect().unwrap();
@@ -1176,7 +1176,7 @@ async fn immediate_followup_on_handoff_reinstalls_hook_and_auto_reports_second_r
 
     struct ChainResources {
         model: Arc<ChainModel>,
-        scopes: Arc<ScopeManager>,
+        scopes: Arc<TeamManager>,
     }
     impl ResourceResolver for ChainResources {
         fn validate(&self, config: &SessionConfig) -> Result<(), Fault> {
@@ -1227,7 +1227,7 @@ async fn immediate_followup_on_handoff_reinstalls_hook_and_auto_reports_second_r
     });
     let host = Host::memory(Arc::new(ChainResources {
         model,
-        scopes: ScopeManager::new(),
+        scopes: TeamManager::new(),
     }))
     .unwrap();
     let conn = host.connect().unwrap();
@@ -1435,7 +1435,7 @@ async fn lru_eviction_skips_retained_member_actively_running_peer_message() {
 
     struct PeerLruResources {
         model: Arc<PeerLruModel>,
-        scopes: Arc<ScopeManager>,
+        scopes: Arc<TeamManager>,
     }
     impl ResourceResolver for PeerLruResources {
         fn validate(&self, config: &SessionConfig) -> Result<(), Fault> {
@@ -1489,7 +1489,7 @@ async fn lru_eviction_skips_retained_member_actively_running_peer_message() {
     // Retain at most 1 completed temporary child: when worker-b settles while
     // worker-a is running its peer message, LRU overflows (2 > 1) and must NOT
     // cancel or evict worker-a.
-    let scopes = ScopeManager::with_retained_temporary_limit(1);
+    let scopes = TeamManager::with_retained_temporary_limit(1);
     let host = Host::memory(Arc::new(PeerLruResources { model, scopes })).unwrap();
     let conn = host.connect().unwrap();
     let caller = conn.caller();

@@ -67,6 +67,8 @@ fn plan(model: &dyn Model) -> minicore_host_core::compaction::CompactionPlan {
         model.descriptor(),
         &CompactionSettings::default(),
         request,
+        None,
+        None,
     )
     .unwrap()
     .unwrap()

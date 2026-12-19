@@ -1,6 +1,6 @@
 //! Real Host/Runtime owner fixture with an explicit gated model test double.
 use futures_util::stream;
-use minicore_host_core::tools::{AgentTool, ScopeManager};
+use minicore_host_core::team::{AgentTool, TeamManager};
 use minicore_host_core::{
     BoundResources, ConnectionHandle, Host, HostConfig, PreparedHostConfiguration,
     PreparedTurnBinding, ResourceFuture, ResourceResolver, TurnSource,
@@ -108,7 +108,7 @@ impl Model for GatedModel {
 }
 pub(crate) struct Resources {
     pub(crate) calls: mpsc::UnboundedSender<ModelCall>,
-    pub(crate) scopes: Arc<ScopeManager>,
+    pub(crate) scopes: Arc<TeamManager>,
 }
 impl ResourceResolver for Resources {
     fn validate(&self, _: &SessionConfig) -> Result<(), Fault> {
@@ -178,7 +178,7 @@ impl Fixture {
         let (calls, called) = mpsc::unbounded_channel();
         let resources = Arc::new(Resources {
             calls,
-            scopes: ScopeManager::new(),
+            scopes: TeamManager::new(),
         });
         let candidate =
             PreparedHostConfiguration::new(config, resources.clone(), Vec::new(), None).unwrap();

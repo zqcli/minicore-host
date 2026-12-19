@@ -134,7 +134,7 @@ async fn actual_creation_filesystem_failures_have_one_owner_error_and_no_unpubli
         assert!(failed_agent.agent_id.is_none());
         assert!(matches!(
             failed_agent.result.steps.session,
-            CreateStep::NotAttempted
+            CreateStep::NotAttempted {}
         ));
         std::fs::remove_file(&agents).unwrap();
         std::fs::rename(&saved, &agents).unwrap();

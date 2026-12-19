@@ -113,9 +113,9 @@ fn directory_expands_networks_providers_headers_redacts_secrets_and_collects_env
     let cfg = &loaded.host;
 
     // 1. Network resolution order: provider.network > default_network > "direct"
-    assert_eq!(cfg.effective_network(&cfg.models[0]), "hk_socks");
-    assert_eq!(cfg.effective_network(&cfg.models[1]), "direct");
-    assert_eq!(cfg.effective_network(&cfg.models[2]), "corp_http");
+    assert_eq!(cfg.effective_network(&cfg.models[0]), Some("hk_socks"));
+    assert_eq!(cfg.effective_network(&cfg.models[1]), Some("direct"));
+    assert_eq!(cfg.effective_network(&cfg.models[2]), Some("corp_http"));
     assert_eq!(cfg.models[0].provider, "openai_proxy");
     assert_eq!(
         cfg.models[0].default_reasoning,
@@ -142,11 +142,11 @@ fn directory_expands_networks_providers_headers_redacts_secrets_and_collects_env
     let providers = cfg.provider_descriptions(&BTreeMap::new());
     assert_eq!(providers.len(), 3);
     let openai_provider = providers.iter().find(|p| p.name == "openai_proxy").unwrap();
-    assert_eq!(openai_provider.default_network, "hk_socks");
-    assert_eq!(openai_provider.active_network, "hk_socks");
+    assert_eq!(openai_provider.default_network.as_deref(), Some("hk_socks"));
+    assert_eq!(openai_provider.active_network, None);
     assert_eq!(openai_provider.custom_header_count, 3);
     let local_provider = providers.iter().find(|p| p.name == "local_direct").unwrap();
-    assert_eq!(local_provider.default_network, "direct");
+    assert_eq!(local_provider.default_network.as_deref(), Some("direct"));
     assert_eq!(local_provider.custom_header_count, 2);
 
     // 3. Serialized HostConfig NEVER leaks inline proxy credentials or literal header values!
@@ -157,12 +157,32 @@ fn directory_expands_networks_providers_headers_redacts_secrets_and_collects_env
     assert!(!serialized.contains("literal-dollar"));
     assert_eq!(
         cfg.network["corp_http"].proxy.as_deref(),
-        Some("http://REDACTED@127.0.0.1:8080")
+        Some("http://127.0.0.1:8080")
     );
     assert_eq!(
-        cfg.inline_secrets.network_proxy("corp_http"),
+        cfg.network["hk_socks"].proxy.as_deref(),
+        Some("$HK_SOCKS_URL_ENV")
+    );
+    assert_eq!(
+        cfg.inline_secrets
+            .network_proxy("corp_http", cfg.network["corp_http"].proxy.as_deref()),
         Some("http://alice:top-secret-pass@127.0.0.1:8080")
     );
+    for replacement in [
+        None,
+        Some("http://127.0.0.1:8081"),
+        Some("$REPLACEMENT_PROXY"),
+    ] {
+        let mut modified = cfg.clone();
+        modified.network.get_mut("corp_http").unwrap().proxy = replacement.map(str::to_owned);
+        modified.validate().unwrap();
+        assert_eq!(
+            modified
+                .inline_secrets
+                .network_proxy("corp_http", modified.network["corp_http"].proxy.as_deref()),
+            replacement
+        );
+    }
 
     // 4. Provider headers stay exclusively on the provider (never duplicated onto models).
     let p_headers = &cfg.providers["openai_proxy"].headers;
@@ -196,6 +216,105 @@ fn directory_expands_networks_providers_headers_redacts_secrets_and_collects_env
             "OPENAI_TEST_KEY".into(),
             "RAW_CORP_HEADER_LINE".into(),
         ])
+    );
+}
+
+#[test]
+fn provider_file_rejects_network_fields_for_non_http_protocols() {
+    use minicore_host_protocol::{FaultKind, ProviderApi};
+    let dir = tempfile::tempdir().unwrap();
+    for api in [
+        ProviderApi::External("agy".parse().unwrap()),
+        ProviderApi::Extension("demo".parse().unwrap()),
+    ] {
+        for (key, value) in [
+            ("network", json!("direct")),
+            ("request_timeout_ms", json!(500)),
+        ] {
+            let mut file = serde_json::to_value(minicore_host_core::HostConfig::default()).unwrap();
+            file.as_object_mut().unwrap().remove("prompts");
+            file["providers"] = json!({"demo":{"api":api, (key):value}});
+            std::fs::write(dir.path().join("host.json"), file.to_string()).unwrap();
+            let error = load_config_directory(dir.path()).unwrap_err();
+            assert_eq!(error.kind(), Some(FaultKind::HostConfigInvalid));
+            assert!(error.message().contains("non-HTTP"), "{error}");
+        }
+    }
+}
+
+#[test]
+fn network_debug_masks_proxy_before_validation_including_malformed_input() {
+    for proxy in [
+        "http://alice:fixture@localhost:8080",
+        "alice:fixture@[",
+        "alice:fixture",
+    ] {
+        let profile = minicore_host_core::NetworkProfile {
+            proxy: Some(proxy.into()),
+            ..Default::default()
+        };
+        let debug = format!("{profile:?}");
+        assert!(!debug.contains("alice"));
+        assert!(!debug.contains("fixture"));
+    }
+}
+
+#[tokio::test]
+async fn file_proxy_auth_reaches_only_the_loopback_proxy() {
+    use crate::support::resources::{answer, create, http_server::http, send, settled};
+    use minicore_host_core::{Host, LogSettings, runtime_resources::HostResourceBuilder};
+    use minicore_host_protocol::TurnOutcome;
+    use tokio::{
+        net::TcpListener,
+        time::{Duration, timeout},
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let proxy = format!("http://user:pass@{address}");
+    let dir = tempfile::tempdir().unwrap();
+    let file = json!({
+        "name":"Proxy fixture", "default_network":"local", "tools":[], "logging":LogSettings::default(),
+        "network":{"local":{"proxy":proxy}},
+        "providers":{"fixture":{"api":"chat_completions", "api_key":"synthetic-fixture",
+            "baseurl":"http://127.0.0.1:1/v1"}},
+        "models":[{"name":"custom/provider/chat", "provider":"fixture", "model":"model",
+            "context_window":8192, "reasoning":["auto"], "supports_tools":true}]
+    });
+    std::fs::write(dir.path().join("host.json"), file.to_string()).unwrap();
+    let config = load_config_directory(dir.path()).unwrap().host;
+    let builder = HostResourceBuilder::builtins().unwrap();
+    let host = Host::memory_configured(builder.prepare(config).await.unwrap()).unwrap();
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+    let public_proxy = format!("http://{address}");
+    for profiles in [
+        host.network_list(&caller).unwrap(),
+        host.config_get(&caller).unwrap().networks,
+    ] {
+        let local = profiles.iter().find(|p| p.name == "local").unwrap();
+        assert_eq!(local.proxy.as_deref(), Some(public_proxy.as_str()));
+        assert!(local.available);
+    }
+
+    let target = create(&host, &caller, vec![], None).await;
+    send(&host, &caller, &target, "probe");
+    timeout(Duration::from_secs(10), async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let request = http::read_request(&mut socket).await;
+        assert!(request.head.lines().any(|line| {
+            line.split_once(':').is_some_and(|(key, value)| {
+                key.eq_ignore_ascii_case("proxy-authorization")
+                    && value.trim() == "Basic dXNlcjpwYXNz"
+            })
+        }));
+        http::write_sse(&mut socket, &answer("received")).await;
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        settled(&host, &caller, &target, 1).await[0].outcome,
+        Some(TurnOutcome::Completed)
     );
 }
 
@@ -317,4 +436,114 @@ fn directory_rejects_forbidden_headers_and_removed_legacy_fields() {
     )
     .unwrap();
     assert!(load_config_directory(dir.path()).is_err());
+}
+
+#[tokio::test]
+async fn inline_custom_headers_are_redacted_in_http_and_websocket_error_echoes() {
+    use crate::support::resources::{create, http_server::http, send, settled};
+    use minicore_host_core::{Host, LogSettings, runtime_resources::HostResourceBuilder};
+    use minicore_host_protocol::TurnOutcome;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+        time::{Duration, timeout},
+    };
+
+    const TOKEN: &str = "synthetic-inline-header-token-value";
+
+    for (api, stream, is_ws) in [
+        ("chat_completions", None, false),
+        ("responses", Some("wss"), true),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut provider = json!({
+            "api": api,
+            "api_key": "synthetic-fixture",
+            "baseurl": format!("http://{address}/v1"),
+            "headers": {
+                "X-Custom-Token": TOKEN
+            }
+        });
+        if let Some(stream) = stream {
+            provider["stream"] = json!(stream);
+        }
+        let file = json!({
+            "name": "Inline header redaction fixture",
+            "tools": [],
+            "logging": LogSettings::default(),
+            "providers": { "fixture": provider },
+            "models": [{
+                "name": "custom/provider/chat",
+                "provider": "fixture",
+                "model": "model",
+                "context_window": 8192,
+                "reasoning": ["auto"],
+                "supports_tools": false
+            }]
+        });
+        std::fs::write(dir.path().join("host.json"), file.to_string()).unwrap();
+        let config = load_config_directory(dir.path()).unwrap().host;
+        let builder = HostResourceBuilder::builtins().unwrap();
+        let host = Host::memory_configured(builder.prepare(config).await.unwrap()).unwrap();
+        let connection = host.connect().unwrap();
+        let caller = connection.caller();
+
+        let target = create(&host, &caller, vec![], None).await;
+        send(&host, &caller, &target, "probe");
+        timeout(Duration::from_secs(10), async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let head = if is_ws {
+                let mut bytes = Vec::new();
+                let boundary = loop {
+                    if let Some(at) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
+                        break at + 4;
+                    }
+                    let mut chunk = [0; 4096];
+                    let count = socket.read(&mut chunk).await.unwrap();
+                    assert_ne!(count, 0);
+                    bytes.extend_from_slice(&chunk[..count]);
+                };
+                String::from_utf8(bytes[..boundary].to_vec()).unwrap()
+            } else {
+                http::read_request(&mut socket).await.head
+            };
+            assert!(head.lines().any(|line| {
+                line.split_once(':').is_some_and(|(key, value)| {
+                    key.eq_ignore_ascii_case("x-custom-token") && value.trim() == TOKEN
+                })
+            }));
+            let body = if is_ws {
+                format!("rejected {TOKEN}")
+            } else {
+                json!({"error": {"message": format!("rejected {TOKEN}")}}).to_string()
+            };
+            let content_type = if is_ws {
+                "text/plain"
+            } else {
+                "application/json"
+            };
+            let response = format!(
+                "HTTP/1.1 401 Unauthorized\r\nx-request-id: req-{TOKEN}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+        })
+        .await
+        .unwrap();
+        let turns = settled(&host, &caller, &target, 1).await;
+        assert_eq!(turns[0].outcome, Some(TurnOutcome::Failed));
+        let fault = turns[0].fault.as_ref().expect("upstream rejection fault");
+        let encoded = serde_json::to_string(fault).unwrap();
+        assert!(
+            !encoded.contains(TOKEN),
+            "inline custom header leaked for {api}: {encoded}"
+        );
+        assert!(
+            encoded.contains("[REDACTED]"),
+            "expected redaction marker for {api}: {encoded}"
+        );
+    }
 }

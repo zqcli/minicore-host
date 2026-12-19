@@ -663,7 +663,7 @@ async fn real_agent_save_failure_reports_partial_host_and_sibling_commits() {
 }
 
 #[tokio::test]
-async fn reload_reports_session_model_save_failure_at_the_published_host_revision() {
+async fn reload_preserves_session_model_when_removed_from_catalog() {
     let fixture = Fixture::new();
     fixture.agent("main.json", "main", "Main", "instructions");
     let host = fixture.open().await;
@@ -690,19 +690,17 @@ async fn reload_reports_session_model_save_failure_at_the_published_host_revisio
     std::fs::rename(&record, &backup).unwrap();
     std::fs::create_dir(&record).unwrap();
 
-    let HostReloadResult::PartiallyApplied {
+    let HostReloadResult::Applied {
         config_revision,
         agents,
-        session_error: Some(error),
     } = reload(&host, &caller).await
     else {
-        panic!("expected the actual Session save fault");
+        panic!("expected reload to succeed without mutating Sessions");
     };
     assert_eq!(config_revision, 1);
     assert!(
         matches!(&agents[..], [AgentConfigurationResult::Unchanged { key, .. }] if key == "main")
     );
-    assert_eq!(error.kind(), Some(FaultKind::SessionHistoryWriteFailed));
     assert_eq!(
         host.config_get(&caller).unwrap().config_revision,
         config_revision
@@ -1032,8 +1030,7 @@ async fn constructors_reject_persisted_source_changes_without_rewriting_identity
 }
 
 #[tokio::test]
-async fn stale_session_model_falls_back_to_default_on_reopen_while_valid_and_closed_sessions_stay_intact()
- {
+async fn stale_session_model_is_preserved_on_reopen_alongside_valid_and_closed_sessions() {
     struct CatalogResources {
         configured: BTreeSet<ModelRef>,
         model: Arc<dyn Model>,
@@ -1267,12 +1264,12 @@ async fn stale_session_model_falls_back_to_default_on_reopen_while_valid_and_clo
     let conn = host.connect().unwrap();
     let caller = conn.caller();
 
-    // Stale open session automatically fell back to chat/new-default, downgraded
-    // unsupported Ultra reasoning -> Auto, and cleared web_search for ChatCompletions.
+    // Stale open session keeps its original model, reasoning, and web_search
+    // settings on reopen without implicit migration.
     let stale_info = host.session_info(&caller, &stale_open).unwrap();
-    assert_eq!(stale_info.config.model.as_str(), "chat/new-default");
-    assert_eq!(stale_info.config.reasoning, ReasoningPreference::Auto);
-    assert_eq!(stale_info.config.web_search, None);
+    assert_eq!(stale_info.config.model.as_str(), "resp/old-model");
+    assert_eq!(stale_info.config.reasoning, ReasoningPreference::Ultra);
+    assert_eq!(stale_info.config.web_search, Some(WebSearchMode::Live));
 
     // Valid open session kept its original model untouched.
     let kept_info = host.session_info(&caller, &kept_open).unwrap();

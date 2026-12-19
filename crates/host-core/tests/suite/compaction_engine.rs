@@ -187,6 +187,8 @@ async fn plan(model: &ScriptedModel) -> CompactionPlan {
         model.descriptor(),
         &CompactionSettings::default(),
         request,
+        None,
+        None,
     )
     .unwrap()
     .unwrap()
@@ -264,10 +266,28 @@ async fn trigger_target_and_model_limits_are_soft_not_history_admission_caps() {
         trigger_percent: 90,
         target_percent: 40,
     };
-    let estimate = estimate_context(model.descriptor(), &settings, &normal).unwrap();
-    let prepared = prepare_automatic(|| source, 1, model.descriptor(), &settings, normal)
-        .unwrap()
-        .unwrap();
+    let source_len = source.items.len();
+    let estimate = estimate_context(
+        model.descriptor(),
+        &settings,
+        &normal,
+        source_len,
+        None,
+        None,
+    )
+    .unwrap();
+    let prepared = prepare_automatic(
+        || source,
+        source_len,
+        1,
+        model.descriptor(),
+        &settings,
+        normal,
+        None,
+        None,
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(prepared.estimate(), estimate);
     assert_eq!(prepared.estimate().context_window, 800);
     assert_eq!(prepared.estimate().trigger_tokens, 720);
@@ -305,10 +325,13 @@ async fn manual_plan_does_not_depend_on_automatic_trigger_or_enabled_flag() {
         assert!(
             prepare_automatic(
                 || panic!("an automatic request that is not due must not take a snapshot"),
+                source.items.len(),
                 1,
                 model.descriptor(),
                 &settings,
                 normal.clone(),
+                None,
+                None,
             )
             .unwrap()
             .is_none()
@@ -319,6 +342,8 @@ async fn manual_plan_does_not_depend_on_automatic_trigger_or_enabled_flag() {
             model.descriptor(),
             &settings,
             normal.clone(),
+            None,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -368,6 +393,8 @@ async fn protected_boundary_inside_tool_exchange_rounds_back_and_keeps_pair_exac
         model.descriptor(),
         &CompactionSettings::default(),
         normal,
+        None,
+        None,
     )
     .unwrap()
     .unwrap();
@@ -445,6 +472,8 @@ async fn complete_missing_and_mixed_calls_are_full_historical_data_not_execution
         model.descriptor(),
         &CompactionSettings::default(),
         normal,
+        None,
+        None,
     )
     .unwrap()
     .unwrap();
@@ -486,7 +515,9 @@ async fn active_protected_history_and_last_exchange_are_never_selected() {
             0,
             model.descriptor(),
             &CompactionSettings::default(),
-            normal
+            normal,
+            None,
+            None,
         )
         .unwrap()
         .is_none()
@@ -499,7 +530,9 @@ async fn active_protected_history_and_last_exchange_are_never_selected() {
             2,
             model.descriptor(),
             &CompactionSettings::default(),
-            normal
+            normal,
+            None,
+            None,
         )
         .unwrap()
         .is_none()
@@ -526,6 +559,8 @@ async fn summary_update_and_chunking_cover_each_source_once_without_old_quotas()
         model.descriptor(),
         &CompactionSettings::default(),
         normal,
+        None,
+        None,
     )
     .unwrap()
     .unwrap();
@@ -857,7 +892,9 @@ async fn source_exchange_identity_is_checked_beyond_wire_call_ids() {
                 3,
                 model.descriptor(),
                 &CompactionSettings::default(),
-                normal
+                normal,
+                None,
+                None,
             )
             .unwrap_err(),
             CompactionError::InvalidHistory
@@ -870,8 +907,15 @@ async fn estimate_is_available_when_the_history_has_no_compactable_prefix() {
     let model = ScriptedModel::summary(1000);
     let source = snapshot(vec![user("single current input")]);
     let normal = request(&source.items, model.descriptor()).await;
-    let estimate =
-        estimate_context(model.descriptor(), &CompactionSettings::default(), &normal).unwrap();
+    let estimate = estimate_context(
+        model.descriptor(),
+        &CompactionSettings::default(),
+        &normal,
+        source.items.len(),
+        None,
+        None,
+    )
+    .unwrap();
     assert!(estimate.input_tokens > 0);
     assert_eq!(estimate.context_window, 1000);
     assert!(
@@ -880,7 +924,9 @@ async fn estimate_is_available_when_the_history_has_no_compactable_prefix() {
             0,
             model.descriptor(),
             &CompactionSettings::default(),
-            normal
+            normal,
+            None,
+            None,
         )
         .unwrap()
         .is_none()
@@ -942,8 +988,15 @@ async fn encrypted_reasoning_and_provider_replay_do_not_inflate_compaction_estim
         ReasoningPreference::Auto,
     )
     .unwrap();
-    let estimate =
-        estimate_context(model.descriptor(), &CompactionSettings::default(), &req).unwrap();
+    let estimate = estimate_context(
+        model.descriptor(),
+        &CompactionSettings::default(),
+        &req,
+        req.messages().len(),
+        None,
+        None,
+    )
+    .unwrap();
     // 160 KB of ciphertext + replay would previously be estimated as >40,000 tokens
     // and falsely trigger compaction on a 4,000-token window.
     assert!(
@@ -984,12 +1037,13 @@ async fn hybrid_usage_anchor_locks_known_prefix_and_estimates_only_post_anchor_d
         trigger_percent: 85,
         target_percent: 40,
     };
-    let estimate = estimate_context_with_anchor(
+    let estimate = estimate_context(
         model.descriptor(),
         &auto_settings,
         &req,
         items.len(),
         Some(anchor),
+        None,
     )
     .unwrap();
     assert!(matches!(
@@ -1002,7 +1056,7 @@ async fn hybrid_usage_anchor_locks_known_prefix_and_estimates_only_post_anchor_d
     assert!(estimate.input_tokens > 2030 && estimate.input_tokens < 2100);
     assert!(!estimate.automatic_due);
     assert!(
-        prepare_automatic_with_anchor(
+        prepare_automatic(
             || panic!("a below-trigger anchor must not request the full history snapshot"),
             items.len(),
             items.len() - 1,
@@ -1010,6 +1064,7 @@ async fn hybrid_usage_anchor_locks_known_prefix_and_estimates_only_post_anchor_d
             &auto_settings,
             req.clone(),
             Some(anchor),
+            None,
         )
         .unwrap()
         .is_none()
@@ -1022,17 +1077,18 @@ async fn hybrid_usage_anchor_locks_known_prefix_and_estimates_only_post_anchor_d
         input_tokens: 9100,
         output_tokens: Some(30),
     };
-    let high = estimate_context_with_anchor(
+    let high = estimate_context(
         model.descriptor(),
         &auto_settings,
         &req,
         items.len(),
         Some(high_anchor),
+        None,
     )
     .unwrap();
     assert!(high.automatic_due);
     let source = snapshot(items);
-    let automatic = prepare_automatic_with_anchor(
+    let automatic = prepare_automatic(
         || source.clone(),
         source.items.len(),
         source.items.len() - 1,
@@ -1040,16 +1096,18 @@ async fn hybrid_usage_anchor_locks_known_prefix_and_estimates_only_post_anchor_d
         &auto_settings,
         req.clone(),
         Some(high_anchor),
+        None,
     )
     .unwrap()
     .unwrap();
-    let manual = prepare_with_anchor(
+    let manual = prepare(
         source.clone(),
         source.items.len() - 1,
         model.descriptor(),
         &auto_settings,
         req.clone(),
         Some(high_anchor),
+        None,
     )
     .unwrap()
     .unwrap();
@@ -1065,14 +1123,23 @@ async fn hybrid_usage_anchor_locks_known_prefix_and_estimates_only_post_anchor_d
         ..anchor
     };
     assert_eq!(
-        estimate_context_with_anchor(
+        estimate_context(
             model.descriptor(),
             &auto_settings,
             &req,
             source.items.len(),
             Some(invalid_anchor),
+            None,
         )
         .unwrap(),
-        estimate_context(model.descriptor(), &auto_settings, &req).unwrap()
+        estimate_context(
+            model.descriptor(),
+            &auto_settings,
+            &req,
+            source.items.len(),
+            None,
+            None,
+        )
+        .unwrap()
     );
 }

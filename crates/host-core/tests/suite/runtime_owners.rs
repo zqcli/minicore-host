@@ -195,7 +195,7 @@ fn user_texts(request: &ModelRequest) -> Vec<String> {
         .filter_map(|message| match message {
             ModelMessage::User(text) => {
                 let (context, original) = input_context::decode(text);
-                assert_eq!(context.source, MessageSource::User);
+                assert_eq!(context.source, MessageSource::User {});
                 assert!(context.in_reply_to.is_none());
                 Some(original.to_owned())
             }

@@ -300,14 +300,14 @@ async fn manual_utility_and_uncovered_inputs_keep_provenance_and_persistent_mark
     assert_input(
         &msgs[comp_idx + 1],
         &recent,
-        MessageSource::User,
+        MessageSource::User {},
         Some(&peer_id),
         "recent task",
     );
     assert_input(
         &msgs[comp_idx + 3],
         &fresh,
-        MessageSource::User,
+        MessageSource::User {},
         Some(&recent),
         "after compaction",
     );
@@ -347,21 +347,21 @@ async fn manual_utility_and_uncovered_inputs_keep_provenance_and_persistent_mark
     assert_input(
         &msgs[comp_idx + 1],
         &recent,
-        MessageSource::User,
+        MessageSource::User {},
         Some(&peer_id),
         "recent task",
     );
     assert_input(
         &msgs[comp_idx + 3],
         &fresh,
-        MessageSource::User,
+        MessageSource::User {},
         Some(&recent),
         "after compaction",
     );
     assert_input(
         &msgs[comp_idx + 5],
         &restart,
-        MessageSource::User,
+        MessageSource::User {},
         Some(&fresh),
         "after marker reload",
     );
@@ -451,7 +451,7 @@ async fn automatic_utility_uses_peer_projection_and_protects_actual_fresh_input(
         [HistoryRecordData {
             item: HistoryItemData::User {
                 message_id: Some(mid),
-                source: Some(MessageSource::User),
+                source: Some(MessageSource::User {}),
                 mode: Some(MessageMode::FollowUp),
                 in_reply_to: Some(reply),
                 text,
@@ -485,7 +485,7 @@ async fn automatic_utility_uses_peer_projection_and_protects_actual_fresh_input(
     assert_input(
         fresh_msg,
         &fresh,
-        MessageSource::User,
+        MessageSource::User {},
         Some(&peer_id),
         "automatic fresh input",
     );
@@ -1053,7 +1053,7 @@ async fn pinned_session_prefix_survives_reload_and_refreshes_on_manual_and_autom
         if matches!(
             context.data.compaction.as_ref().map(|c| &c.state),
             Some(CompactionState::Finished {
-                result: CompactionOutcome::Unchanged
+                result: CompactionOutcome::Unchanged {}
             })
         ) {
             break;

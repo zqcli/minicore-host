@@ -1,7 +1,7 @@
 //! Independent deletion acceptance probes using real owners and gated model fixtures.
 #![allow(dead_code)]
 use futures_util::stream;
-use minicore_host_core::tools::{AgentTool, ScopeManager};
+use minicore_host_core::team::{AgentTool, TeamManager};
 use minicore_host_core::*;
 use minicore_host_protocol::*;
 use minicore_host_runtime::{
@@ -107,7 +107,7 @@ impl Model for GatedModel {
 struct Resources {
     calls: mpsc::UnboundedSender<ModelCall>,
     bindings: mpsc::UnboundedSender<PreparedTurnBinding>,
-    scopes: Arc<ScopeManager>,
+    scopes: Arc<TeamManager>,
 }
 impl ResourceResolver for Resources {
     fn validate(&self, _: &SessionConfig) -> Result<(), Fault> {
@@ -164,7 +164,7 @@ struct Fixture {
     directory: tempfile::TempDir,
     host: Arc<Host>,
     connection: ConnectionHandle,
-    scopes: Arc<ScopeManager>,
+    scopes: Arc<TeamManager>,
     bindings: mpsc::UnboundedReceiver<PreparedTurnBinding>,
     calls: mpsc::UnboundedReceiver<ModelCall>,
 }
@@ -173,7 +173,7 @@ impl Fixture {
         let directory = tempfile::tempdir().unwrap();
         let (calls, called) = mpsc::unbounded_channel();
         let (bindings, bound) = mpsc::unbounded_channel();
-        let scopes = ScopeManager::new();
+        let scopes = TeamManager::new();
         let resources = Arc::new(Resources {
             calls,
             bindings,

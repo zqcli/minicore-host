@@ -578,7 +578,7 @@ fn seed(path: &Path, pairs: usize, automatic: bool) -> (SessionRef, PathBuf) {
             received_at: minicore_host_protocol::Timestamp::now(),
             turn_id: turn_id.clone(),
             message_id: MessageId::new().unwrap(),
-            source: MessageSource::User,
+            source: MessageSource::User {},
             mode: MessageMode::FollowUp,
             in_reply_to: None,
             user: UserHistory {

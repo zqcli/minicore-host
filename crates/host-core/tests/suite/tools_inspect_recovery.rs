@@ -2,7 +2,7 @@
 //! The model stream is an explicit test fixture. No capability or owner is faked.
 use crate::support::gated_host::{Fixture, Resources};
 use crate::support::input_context;
-use minicore_host_core::tools::ScopeManager;
+use minicore_host_core::team::TeamManager;
 use minicore_host_core::{Host, TurnSource};
 use minicore_host_protocol::*;
 use minicore_host_runtime::model::ModelMessage;
@@ -20,7 +20,7 @@ impl Fixture {
             },
             Arc::new(Resources {
                 calls,
-                scopes: ScopeManager::new(),
+                scopes: TeamManager::new(),
             }),
         )
         .await

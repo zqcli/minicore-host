@@ -716,11 +716,11 @@ async fn session_creation_observer_distinguishes_forks() {
 #[tokio::test]
 async fn concurrent_calls_share_one_approval_slot_and_drop_releases_it() {
     use crate::support::local_tools as local;
-    use minicore_host_runtime::{InteractionAnswer, PendingInteraction, tools::*};
+    use minicore_host_runtime::{PendingInteraction, tools::*};
     use tokio::sync::{Mutex, oneshot};
     struct ApprovalOwner {
         queue: Arc<Mutex<()>>,
-        requested: mpsc::UnboundedSender<(PendingInteraction, oneshot::Sender<InteractionAnswer>)>,
+        requested: mpsc::UnboundedSender<(PendingInteraction, oneshot::Sender<ApprovalDecision>)>,
         finished: mpsc::UnboundedSender<InteractionId>,
     }
     impl ToolBatchHost for ApprovalOwner {
@@ -731,7 +731,7 @@ async fn concurrent_calls_share_one_approval_slot_and_drop_releases_it() {
         fn request_interaction(
             &self,
             request: PendingInteraction,
-            reply: oneshot::Sender<InteractionAnswer>,
+            reply: oneshot::Sender<ApprovalDecision>,
         ) -> Result<(), ToolBatchStop> {
             self.requested.send((request, reply)).unwrap();
             Ok(())
@@ -782,9 +782,7 @@ async fn concurrent_calls_share_one_approval_slot_and_drop_releases_it() {
     assert!(futures_util::poll!(&mut second).is_pending());
     let (pending, reply) = requests.try_recv().unwrap();
     assert_eq!(pending.tool_call_id.as_str(), "second");
-    reply
-        .send(InteractionAnswer::Approval(ApprovalDecision::AllowOnce))
-        .unwrap();
+    reply.send(ApprovalDecision::AllowOnce).unwrap();
     assert_eq!(second.await.result.outcome, ToolResultOutcome::Success);
     assert_eq!(finishes.try_recv().unwrap(), pending.interaction_id);
     tools.finish().await;

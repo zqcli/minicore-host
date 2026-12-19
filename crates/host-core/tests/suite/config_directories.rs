@@ -50,6 +50,8 @@ fn extension_file_is_optional_strict_and_ignores_ui_payloads() {
     assert!(load().unwrap_err().message().contains("read configuration"));
     std::fs::remove_dir(&path).unwrap();
     for raw in [
+        r#"{"extensions":{},"extensions":{}}"#,
+        r#"{"extensions":{"demo":{"backend":{"settings":{"unused":true}}}}}"#,
         r#"{"extensions":{"demo":{},"demo":{}}}"#,
         r#"{"extensions":{"demo":{},"de\u006do":{}}}"#,
         r#"[{}]"#,
@@ -90,6 +92,19 @@ fn extension_file_is_optional_strict_and_ignores_ui_payloads() {
         &json!({"extensions":{"panel":{"ui":{"unknown":[1]}},"demo":{"backend":{}}}}),
     );
     let first = load().unwrap().host;
+    let mut invalid = first.clone();
+    invalid
+        .extensions
+        .get_mut("demo")
+        .unwrap()
+        .backend
+        .as_mut()
+        .unwrap()
+        .settings = serde_json::from_value(json!({"unused":true})).unwrap();
+    assert_eq!(
+        invalid.validate().unwrap_err().kind(),
+        Some(FaultKind::HostConfigInvalid)
+    );
     assert!(first.extensions["demo"].backend.is_some());
     assert!(first.extensions["panel"].backend.is_none());
     write_json(

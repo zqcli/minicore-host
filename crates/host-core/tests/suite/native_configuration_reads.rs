@@ -5,9 +5,9 @@ use minicore_host_core::storage::{
     AgentData, AgentRecord, DataRoot, HistoryEntry, HostRecord, SessionData, SessionRecord,
 };
 use minicore_host_protocol::{
-    AgentConfig, AgentId, HostId, SessionConfig, SessionId, StorageMode, Timestamp,
+    AgentConfig, AgentId, ExternalCompaction, HostId, SessionConfig, SessionId, StorageMode,
+    Timestamp,
 };
-use minicore_host_runtime::{Text, history::SummaryHistory};
 use serde_json::Value;
 use std::path::Path;
 
@@ -74,9 +74,11 @@ fn explicit_empty_and_omitted_native_instructions_remain_readable() {
             },
         ))
         .unwrap();
-    let entry = HistoryEntry::Summary {
-        summary: SummaryHistory {
-            content: Text::new("saved native history"),
+    let entry = HistoryEntry::ExternalCompaction {
+        compaction: ExternalCompaction {
+            compaction_id: "saved-fixture".into(),
+            summary: Some("saved native history".into()),
+            context_tokens: None,
         },
     };
     let mut journal = session.open_journal().unwrap();

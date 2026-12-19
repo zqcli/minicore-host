@@ -139,11 +139,7 @@ fn repeated_compaction_reload_keeps_raw_bytes_and_both_markers() {
 fn current_envelopes_and_literal_summary_remain_exact_when_compaction_is_appended() {
     let f = Fixture::new();
     let mut entries = tool_exchange();
-    entries.push(HistoryEntry::Summary {
-        summary: SummaryHistory {
-            content: Text::new("literal summary, not a replacement"),
-        },
-    });
+    entries.push(response(TurnId::new().unwrap(), LoopId::new().unwrap()));
     entries.extend(partial_turn());
     entries.extend(complete_turn());
     let mut bytes = Vec::new();
