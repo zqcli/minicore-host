@@ -218,7 +218,7 @@ impl SessionController {
         SessionIdentity {
             host_id: self.host_id.clone(),
             host_incarnation: self.incarnation.clone(),
-            agent_id: self.agent_id.clone(),
+            agent_id: self.snapshots.borrow().agent_id.clone(),
             session_id: self.id.clone(),
         }
     }
@@ -228,6 +228,32 @@ impl SessionController {
             turn_id: info.id.clone(),
             load_id: Some(info.load_id.clone()),
         }
+    }
+    pub(in crate::session) fn retained_identity(
+        &self,
+        state: &SessionState,
+        info: &TurnInfo,
+    ) -> Result<TurnIdentity, Fault> {
+        let mut identity = self.turn_identity(info);
+        if let Some(result) = state.runner.completed.get(&info.id) {
+            let execution = state
+                .transcript
+                .records
+                .as_ref()
+                .and_then(|rows| rows.get(result.records.clone()))
+                .and_then(|rows| rows.iter().find(|r| r.entry.turn_id() == Some(&info.id)))
+                .and_then(|record| {
+                    transcript::resolve_record_execution(record, state.legacy_origin.as_ref())
+                })
+                .ok_or_else(|| {
+                    err(
+                        FaultKind::SessionHistoryLoadFailed,
+                        "retained Turn has no execution identity",
+                    )
+                })?;
+            identity.session.agent_id = execution.agent_id;
+        }
+        Ok(identity)
     }
     pub(in crate::session) fn turn_state(info: &TurnInfo, runner_revision: u64) -> TurnStateData {
         TurnStateData {
@@ -274,13 +300,16 @@ impl SessionController {
             return;
         }
         self.pub_state(StateEvent::Session {
-            source: self.identity(),
-            data: snapshot.data.clone(),
+            source: SessionIdentity {
+                agent_id: snapshot.agent_id.clone(),
+                ..self.identity()
+            },
+            data: Box::new(snapshot.data.clone()),
         });
         if let Some(a) = &state.runner.active {
             self.pub_state(StateEvent::Turn {
                 source: self.turn_identity(&a.info),
-                data: Self::turn_state(&a.info, state.runner_revision),
+                data: Box::new(Self::turn_state(&a.info, state.runner_revision)),
             });
         }
         if state.lifecycle.lifecycle == SessionLifecycle::Closed
@@ -289,7 +318,7 @@ impl SessionController {
             state.live_output.closed_published = true;
             self.pub_act(ActivityEvent::SessionClosed {
                 source: self.identity(),
-                data: snapshot.data.clone(),
+                data: Box::new(snapshot.data.clone()),
             });
         }
     }
@@ -348,12 +377,12 @@ impl SessionController {
             Some(i) => ActivityEvent::MessageBound {
                 source: self.turn_identity(i),
                 message_id,
-                data,
+                data: Box::new(data),
             },
             None => ActivityEvent::MessageAccepted {
                 source: self.identity(),
                 message_id,
-                data,
+                data: Box::new(data),
             },
         });
         let ctx = turn.map_or_else(

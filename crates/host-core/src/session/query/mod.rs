@@ -45,13 +45,13 @@ impl SessionController {
                 .iter()
                 .filter(|r| r.entry.turn_id() == Some(id))
                 .map(|r| {
-                    let mut row = HistoryRecordData::from_record(r, &result.info.config.source)?;
+                    let mut row = HistoryRecordData::from_record(r, state.legacy_origin.as_ref())?;
                     row.position = state.transcript.tree.position(r.position as usize) as u64;
                     Ok::<_, Fault>(row)
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             let (records, _) = transcript::saved::project_records(id, rows);
-            let identity = self.turn_identity(&result.info);
+            let identity = self.retained_identity(&state, &result.info)?;
             Ok(Some(TurnResultSnapshot {
                 session: identity.session,
                 turn_id: identity.turn_id,
@@ -68,11 +68,15 @@ impl SessionController {
     pub(crate) fn command_context(
         &self,
         caller: &CallerContext,
-        session: SessionRef,
+        binding: BindingExpectation,
     ) -> Result<crate::extensions::CommandSessionContext, Fault> {
         self.read_state(caller, |s| {
+            Self::check_binding(s, binding)?;
             Ok(crate::extensions::CommandSessionContext {
-                session,
+                session: SessionRef {
+                    session_id: self.id.clone(),
+                    agent_id: s.binding.agent_id.clone(),
+                },
                 session_config_revision: s.info.config_revision,
                 workspace_root: s
                     .info
@@ -184,7 +188,7 @@ impl SessionController {
             Ok(InputList {
                 host_id: self.host_id.clone(),
                 host_incarnation: self.incarnation.clone(),
-                agent_id: self.agent_id.clone(),
+                agent_id: s.binding.agent_id.clone(),
                 session_id: self.id.clone(),
                 controller_revision: s.controller_revision,
                 next_step: s.inbox.user.next_step_records(),

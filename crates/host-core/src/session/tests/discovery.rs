@@ -84,6 +84,7 @@ async fn task071_owned_compaction_reports_only_actual_active_operation() {
             }),
         });
         entries.push(HistoryEntry::TurnFinished {
+            remote_delivery: None,
             finished_at: minicore_host_protocol::Timestamp::now(),
             requests: 1,
             tool_rounds: 0,
@@ -104,7 +105,8 @@ async fn task071_owned_compaction_reports_only_actual_active_operation() {
         .control(
             &fixture.connection.caller(),
             SessionControlRequest {
-                target: fixture.session.session_ref(),
+                binding: BindingExpectation::Current {},
+                target: fixture.session.session_ref().into(),
                 operation_id: OperationId::new().unwrap(),
             },
             SessionControlAction::Load,
@@ -120,7 +122,8 @@ async fn task071_owned_compaction_reports_only_actual_active_operation() {
         .compact(
             &fixture.connection.caller(),
             CompactRequest {
-                target: fixture.session.session_ref(),
+                binding: BindingExpectation::Current {},
+                target: fixture.session.session_ref().into(),
                 operation_id: operation.clone(),
             },
         )
@@ -242,7 +245,7 @@ async fn settled_delegation_updates_outcome_and_saves_typed_notice() {
     until(&parent, |state| state.runner.completed.len() == 1).await;
     let caller = parent.connection.caller();
     let parent_ref = SessionRef {
-        agent_id: parent.session.agent_id.clone(),
+        agent_id: parent.session.agent_id(),
         session_id: parent.session.id.clone(),
     };
     let turn_id = parent.session.state.lock().unwrap().runner.completion_order[0].clone();
@@ -263,7 +266,7 @@ async fn settled_delegation_updates_outcome_and_saves_typed_notice() {
         .unwrap();
     let child = SessionController::new(
         SessionId::new().unwrap(),
-        parent.session.agent_id.clone(),
+        parent.session.agent_id(),
         parent.session.host_id.clone(),
         parent.session.incarnation.clone(),
         SessionConfig::default(),
@@ -274,7 +277,10 @@ async fn settled_delegation_updates_outcome_and_saves_typed_notice() {
         }),
         Arc::new(MemoryHistory::default()),
         vec![],
+        0,
         Arc::new(AtomicBool::new(true)),
+        0,
+        None,
     );
     child.publish_initial();
     let input = MessageInput {
@@ -284,7 +290,7 @@ async fn settled_delegation_updates_outcome_and_saves_typed_notice() {
         in_reply_to: None,
     };
     let child_ref = SessionRef {
-        agent_id: child.agent_id.clone(),
+        agent_id: child.agent_id(),
         session_id: child.id.clone(),
     };
     let spec = ChildDelegationSpec {
@@ -427,7 +433,7 @@ async fn task071_result_handoff_and_scope_cleanup_are_published_before_waits() {
     let root_model_entered = Arc::new(Semaphore::new(0));
     let root = SessionController::new(
         SessionId::new().unwrap(),
-        fixture.session.agent_id.clone(),
+        fixture.session.agent_id(),
         fixture.session.host_id.clone(),
         fixture.session.incarnation.clone(),
         SessionConfig::default(),
@@ -447,7 +453,10 @@ async fn task071_result_handoff_and_scope_cleanup_are_published_before_waits() {
         }),
         Arc::new(MemoryHistory::default()),
         vec![],
+        0,
         Arc::new(AtomicBool::new(true)),
+        0,
+        None,
     );
     root.publish_initial();
     let root_closed = Arc::new(Semaphore::new(0));
@@ -457,7 +466,7 @@ async fn task071_result_handoff_and_scope_cleanup_are_published_before_waits() {
     }))
     .unwrap();
     let root_ref = SessionRef {
-        agent_id: root.agent_id.clone(),
+        agent_id: root.agent_id(),
         session_id: root.id.clone(),
     };
     let message = MessageInput {
@@ -472,7 +481,7 @@ async fn task071_result_handoff_and_scope_cleanup_are_published_before_waits() {
         root: root_ref.clone(),
         parent: root_ref.clone(),
         child: SessionRef {
-            agent_id: fixture.session.agent_id.clone(),
+            agent_id: fixture.session.agent_id(),
             session_id: fixture.session.id.clone(),
         },
         member: "worker".into(),

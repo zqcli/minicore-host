@@ -76,11 +76,10 @@ impl RecoveryFixture {
                         },
                         mode,
                         config_revision: 0,
-                        default_session_id: None,
                     },
                 ))
                 .unwrap();
-            agent.session(id.clone(), mode).unwrap()
+            host.session(id.clone(), mode)
         });
         let enabled = Arc::new(AtomicBool::new(true));
         let session = if let Some(store) = &store {
@@ -104,7 +103,9 @@ impl RecoveryFixture {
                     parent: None,
                     delegation_root: None,
                     closed: None,
-                    external_session: None,
+                    external_continuity: ExternalContinuity::None {},
+                    binding_revision: 0,
+                    legacy_origin: None,
                     external_context: None,
                 },
             );
@@ -117,6 +118,7 @@ impl RecoveryFixture {
                 access,
                 resources.clone(),
                 enabled,
+                0,
                 false,
             )
         } else {
@@ -130,7 +132,10 @@ impl RecoveryFixture {
                 resources.clone(),
                 Arc::new(MemoryHistory::default()),
                 Vec::new(),
+                0,
                 enabled,
+                0,
+                None,
             )
         };
         Self {
@@ -202,7 +207,7 @@ fn memory_metadata_does_not_need_a_current_or_retained_executor() {
         ..Default::default()
     };
     let agent = crate::agent::AgentOwner::new(
-        fixture.session.agent_id.clone(),
+        fixture.session.agent_id(),
         fixture.session.host_id.clone(),
         fixture.session.incarnation.clone(),
         "synchronous metadata fixture".into(),
@@ -217,8 +222,7 @@ fn memory_metadata_does_not_need_a_current_or_retained_executor() {
     let updated = agent.update(&caller, 0, &patch).unwrap();
     assert_eq!(updated.config_revision, 1);
     assert_eq!(updated.config.role, patch.role.unwrap());
-    agent.set_default(&caller, None).unwrap();
-    assert!(agent.info(&caller).unwrap().default_session_id.is_none());
+    assert_eq!(agent.info(&caller).unwrap().config_revision, 1);
 }
 
 #[tokio::test]
@@ -226,7 +230,8 @@ async fn session_update_keeps_authority_revision_and_lifecycle_refusals() {
     let fixture = RecoveryFixture::new(StorageMode::Persistent, FaultKind::SessionResourceMissing);
     let observer = fixture.session.access.connect().unwrap();
     let request = || SessionUpdateRequest {
-        target: fixture.session.session_ref(),
+        binding: BindingExpectation::Current {},
+        target: fixture.session.session_ref().into(),
         operation_id: OperationId::new().unwrap(),
         expected_config_revision: 0,
         changes: SessionUpdateChanges {
@@ -281,7 +286,8 @@ async fn commit_control(
         .update_control(
             &caller,
             SessionUpdateRequest {
-                target: fixture.session.session_ref(),
+                binding: BindingExpectation::Current {},
+                target: fixture.session.session_ref().into(),
                 operation_id: OperationId::new().unwrap(),
                 expected_config_revision: expected,
                 changes: SessionUpdateChanges {
@@ -520,14 +526,12 @@ async fn real_host_revision_conflict_clears_after_session_update() {
                 name: "configuration race fixture".into(),
                 mode: StorageMode::Memory,
                 config: AgentConfig::default(),
-                default_session: None,
                 initial_message: None,
             },
         )
         .await
         .unwrap();
-    let target = SessionRef {
-        agent_id: created.agent_id.unwrap(),
+    let target = SessionTarget {
         session_id: created.session_id.unwrap(),
     };
     let id = MessageId::new().unwrap();
@@ -584,6 +588,7 @@ async fn real_host_revision_conflict_clears_after_session_update() {
     host.session_update(
         &caller,
         SessionUpdateRequest {
+            binding: BindingExpectation::Current {},
             target: target.clone(),
             operation_id: OperationId::new().unwrap(),
             expected_config_revision: 0,
@@ -641,10 +646,12 @@ async fn cancelled_session_update_still_commits_memory_and_disk_consistently() {
 
     let caller = fixture.connection.caller();
     let req = SessionUpdateRequest {
-        target: fixture.session.session_ref(),
+        binding: BindingExpectation::Current {},
+        target: fixture.session.session_ref().into(),
         operation_id: OperationId::new().unwrap(),
         expected_config_revision: 0,
         changes: SessionUpdateChanges {
+            reset_remote: false,
             title: NullablePatch::Set("persisted despite caller cancel".into()),
             config: SessionConfigPatch {
                 instructions: Some("updated instructions".into()),
@@ -690,47 +697,41 @@ async fn cancelled_session_update_still_commits_memory_and_disk_consistently() {
 #[tokio::test]
 async fn cancelled_agent_update_commits_without_overwriting_concurrent_stop() {
     let dir = tempfile::tempdir().unwrap();
-    let host_id = HostId::new().unwrap();
-    let incarnation = HostIncarnation::new().unwrap();
-    let agent_id = AgentId::new().unwrap();
-    let root = DataRoot::acquire(dir.path()).unwrap();
-    let host_store = root.host(host_id.clone());
-    host_store
-        .save_host(&HostRecord::new(host_id.clone(), (), 0))
-        .unwrap();
-    let agent_store = host_store.agent(agent_id.clone(), StorageMode::Persistent);
+    let host = crate::Host::open_persistent(
+        dir.path(),
+        HostSettings {
+            name: "agent save gate".into(),
+        },
+        Arc::new(Resources {
+            model: model(vec![]),
+            tools: ToolSet::default(),
+        }),
+    )
+    .await
+    .unwrap();
+    let conn = host.connect().unwrap();
+    let caller = conn.caller();
+    let host_store = host.store().unwrap();
+    let host_id = host_store.id().clone();
     let mut cfg = AgentConfig::default();
     cfg.session_defaults.model = "test/model".parse().unwrap();
-    let record = AgentRecord::new(
-        agent_id.clone(),
-        host_id.clone(),
-        AgentData {
-            configuration: crate::storage::AgentConfiguration::Inline {
+    let agent_id = host
+        .create_agent_async(
+            &caller,
+            AgentCreate {
+                operation_id: OperationId::new().unwrap(),
                 name: "original agent".into(),
-                config: cfg.clone(),
+                mode: StorageMode::Persistent,
+                config: cfg,
+                initial_message: None,
             },
-            mode: StorageMode::Persistent,
-            config_revision: 0,
-            default_session_id: None,
-        },
-    );
-    agent_store.save(&record).unwrap();
-
-    let access = ConnectionRegistry::new(host_id.clone(), incarnation.clone());
-    let conn = access.connect().unwrap();
-    let caller = conn.caller();
-    let resources = Arc::new(Resources {
-        model: model(vec![]),
-        tools: ToolSet::default(),
-    });
-    let agent = crate::agent::AgentOwner::from_record(
-        record,
-        ("original agent".into(), cfg),
-        agent_store.clone(),
-        incarnation,
-        access,
-        resources,
-    );
+        )
+        .await
+        .unwrap()
+        .agent_id
+        .unwrap();
+    let agent_store = host_store.agent(agent_id.clone(), StorageMode::Persistent);
+    let agent = host.agent_for_test(&caller, &agent_id);
     let gate = Arc::new(crate::agent::AgentMetadataSaveGate {
         entered: Semaphore::new(0),
         release: Semaphore::new(0),
@@ -756,7 +757,7 @@ async fn cancelled_agent_update_commits_without_overwriting_concurrent_stop() {
         let fut = agent.update_control(&caller, req);
         tokio::pin!(fut);
         tokio::select! {
-            _ = &mut fut => panic!("agent update must block on save gate"),
+            result = &mut fut => panic!("agent update must block on save gate: {result:?}"),
             _ = gate.entered.acquire() => {}
         }
     }

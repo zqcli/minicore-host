@@ -31,7 +31,10 @@ fn session(history: Vec<HistoryItem>) -> Arc<SessionController> {
         Arc::new(NoResources),
         Arc::new(MemoryHistory::default()),
         history,
+        0,
         Arc::new(AtomicBool::new(true)),
+        0,
+        None,
     )
 }
 fn user(text: &str) -> UserHistory {
@@ -132,6 +135,7 @@ async fn task055_validated_load_and_summary_slices_keep_native_positions_not_row
     let entries = vec![
         first,
         HistoryEntry::TurnFinished {
+            remote_delivery: None,
             finished_at: minicore_host_protocol::Timestamp::now(),
             requests: 0,
             tool_rounds: 0,
@@ -281,7 +285,7 @@ async fn task055_native_legacy_rows_are_not_assigned_adjacent_known_input_facts(
         .as_ref()
         .unwrap()
         .iter()
-        .map(|record| HistoryRecordData::from_record(record, &AgentSource::Native).unwrap())
+        .map(|record| HistoryRecordData::from_record(record, None).unwrap())
         .collect::<Vec<_>>();
     for position in [0, 2] {
         let expected = serde_json::json!({"kind":"user", "text":"same text"});
@@ -359,7 +363,7 @@ fn runtime_summary_record_returns_error_instead_of_panicking_during_projection()
     assert!(HistoryItemData::from_entry(&entry).is_err());
     let record = HistoryRecord::new(SessionId::new().unwrap(), 0, entry);
     assert_eq!(
-        HistoryRecordData::from_record(&record, &AgentSource::Native)
+        HistoryRecordData::from_record(&record, None)
             .unwrap_err()
             .kind(),
         Some(FaultKind::SessionHistoryLoadFailed)

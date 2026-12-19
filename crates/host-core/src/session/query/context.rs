@@ -30,7 +30,7 @@ impl SessionController {
     pub(in crate::session) fn refresh_prompts_after_compaction_locked(
         self: &Arc<Self>,
         state: &mut SessionState,
-    ) {
+    ) -> bool {
         if let Some(shared) = self
             .agent_prompts
             .lock()
@@ -63,9 +63,8 @@ impl SessionController {
                 self.checkpoint_activity_locked(state);
             }
         }
-        if let Ok(resolver) = self.resources_owned().and_then(|owner| owner.current()) {
-            resolver.invalidate_session_prefix(&self.id);
-        }
+        // Compaction changes the history prefix even when prompts are unchanged.
+        !state.lifecycle.released && !state.lifecycle.reclaimed
     }
 
     pub(crate) async fn context(
@@ -80,14 +79,18 @@ impl SessionController {
                     "memory Session has been reclaimed",
                 ));
             }
-            let saved = state
-                .external
-                .session
-                .as_ref()
-                .and_then(|r| r.resume_domain.clone());
+            let saved = confirmed_reference(&state).map(|reference| {
+                let instance = state
+                    .external
+                    .process_local
+                    .as_ref()
+                    .map(|p| p.extension_instance_id);
+                (reference.clone(), instance)
+            });
             Ok((self.context_snapshot(&state), saved))
         })?;
-        if snapshot.data.source.is_external()
+        let source = &snapshot.data.source;
+        if source.is_external()
             && snapshot
                 .data
                 .active_turn
@@ -97,9 +100,21 @@ impl SessionController {
                 .resources_owned()
                 .and_then(|owner| owner.current())
                 .is_ok_and(|resolver| {
+                    let domain = resolver.external_resume_domain(source);
+                    let Some((reference, expected_instance)) = saved else {
+                        return domain.accepts(None);
+                    };
                     resolver
-                        .external_resume_domain(&snapshot.data.source)
-                        .accepts(saved.as_deref())
+                        .external_resume_binding(source)
+                        .is_some_and(|(caps, instance)| {
+                            caps.accepts_checkpoint(
+                                source,
+                                &domain,
+                                instance,
+                                &reference,
+                                expected_instance,
+                            )
+                        })
                 })
         {
             snapshot.data.occupancy = None;
@@ -129,10 +144,25 @@ impl SessionController {
             .as_ref()
             .map_or(state.info.config.model.as_str(), |t| t.model.model.as_str());
         let history = state.transcript.records.as_ref().map(|_| {
-            context_history(
+            let mut origins = state
+                .transcript
+                .assistant_origins(state.legacy_origin.as_ref())
+                .peekable();
+            context_history_with_origins(
                 state.transcript.position,
                 &state.transcript.runtime_items,
-                &source,
+                |index| {
+                    origins
+                        .next_if(|(i, _)| *i == index)
+                        .and_then(|(_, origin)| origin)
+                        .map_or((UsageScope::Unknown, false), |origin| {
+                            (
+                                origin.usage_scope,
+                                origin.agent_id == state.binding.agent_id
+                                    && origin.source == source,
+                            )
+                        })
+                },
                 active_model,
                 state.transcript.projection.as_ref(),
             )
@@ -172,6 +202,24 @@ impl SessionController {
     }
 }
 
+fn confirmed_reference(state: &SessionState) -> Option<&ExternalSessionRef> {
+    match state.external.current() {
+        ExternalContinuity::Confirmed {
+            reference,
+            binding_revision,
+            route_generation,
+            ..
+        } if *binding_revision == state.binding.binding_revision
+            && reference.external_agent == state.info.config.source
+            && (!state.transcript.loaded
+                || *route_generation == state.transcript.tree.generation()) =>
+        {
+            Some(reference)
+        }
+        _ => None,
+    }
+}
+
 fn context_occupancy(
     state: &SessionState,
     active_turn: Option<&ContextTurnBinding>,
@@ -196,7 +244,7 @@ fn context_occupancy(
             .and_then(|t| Some((t.context_used_tokens?, t.context_window_tokens)))
             .or_else(|| {
                 let snap = state.external.context.as_ref()?;
-                let ref_ = state.external.session.as_ref()?;
+                let ref_ = confirmed_reference(state)?;
                 (snap.model.as_str() == active_model && snap.external_session_id == ref_.session_id)
                     .then_some((snap.used_tokens, snap.window_tokens))
             });
@@ -215,6 +263,7 @@ fn context_occupancy(
     }
 }
 
+#[cfg(test)]
 fn context_history(
     position: u64,
     raw: &[HistoryItem],
@@ -222,10 +271,26 @@ fn context_history(
     active_model: &str,
     projection: Option<&ProjectionAtSource>,
 ) -> ContextHistory {
+    context_history_with_origins(
+        position,
+        raw,
+        |_| (UsageScope::for_source(source), true),
+        active_model,
+        projection,
+    )
+}
+
+fn context_history_with_origins(
+    position: u64,
+    raw: &[HistoryItem],
+    mut origin: impl FnMut(usize) -> (UsageScope, bool),
+    active_model: &str,
+    projection: Option<&ProjectionAtSource>,
+) -> ContextHistory {
     let usage_from = projection.map_or(0, |p| p.source_items as u64);
     let projection = projection.map(|p| &p.marker);
     let covered = projection.map_or(0, |p| p.covered_items);
-    let scope = UsageScope::for_source(source);
+
     ContextHistory {
         position,
         raw_items: raw.len() as u64,
@@ -239,7 +304,9 @@ fn context_history(
             let HistoryItem::Assistant(r) = item else {
                 return None;
             };
-            if source.is_external() && (is_unmetered_tool_wave(r) || is_zero_placeholder(&r.usage))
+            let (scope, same_executor) = origin(index);
+            if scope == UsageScope::TurnAggregate
+                && (is_unmetered_tool_wave(r) || is_zero_placeholder(&r.usage))
             {
                 return None;
             }
@@ -249,7 +316,8 @@ fn context_history(
                 covered_by_compaction: (index as u64) < covered,
                 predates_compaction: (index as u64) < usage_from,
                 scope,
-                valid_for_current_context: scope == UsageScope::SingleRequest
+                valid_for_current_context: same_executor
+                    && scope == UsageScope::SingleRequest
                     && (index as u64) >= usage_from
                     && r.model.as_str() == active_model,
                 usage: r.usage.with_provider_token_parts(None, None),

@@ -21,6 +21,10 @@ pub(in crate::session) struct ToolCleanupWork {
     pub(in crate::session) fault: Option<Fault>,
 }
 impl ToolCleanupWork {
+    pub(in crate::session) fn extend(&mut self, handles: Vec<Arc<dyn TurnToolCleanup>>) {
+        assert!(!self.started, "remote rebind must precede Turn cleanup");
+        self.handles.extend(handles);
+    }
     pub(in crate::session) fn new(handles: Vec<Arc<dyn TurnToolCleanup>>) -> Self {
         Self {
             handles,
@@ -175,9 +179,11 @@ impl SessionController {
         let _ = self.save_history(turn_id, &[]).await;
         let _ = self.save_partial(turn_id).await;
         if !self.finish_tool_cleanup(turn_id).await {
+            self.settle_external_turn(turn_id).await;
             return;
         }
         let _ = self.save_terminal(turn_id).await;
+        self.settle_external_turn(turn_id).await;
         let mut s = self.lock();
         if s.runner
             .active
@@ -210,7 +216,11 @@ impl SessionController {
             if s.team.active_child.is_some() || s.team.retained_spec.is_some() {
                 s.team.record_turn_result(
                     &result,
-                    s.transcript.records.as_deref().unwrap_or_default(),
+                    s.transcript
+                        .records
+                        .as_deref()
+                        .map(Vec::as_slice)
+                        .unwrap_or_default(),
                 );
             }
         }

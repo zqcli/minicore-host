@@ -109,13 +109,19 @@ impl SessionController {
         let (done, finished) = tokio::sync::oneshot::channel();
         self.access.accept(caller, || {
             let mut state = self.lock();
-            if state.info.config.source.is_external() {
+            let revision = Self::check_binding(&state, request.binding)?;
+            tree_idle(&state)?;
+            let reset = state.info.config.source.is_external()
+                && matches!(
+                    state.external.current(),
+                    ExternalContinuity::Confirmed { .. }
+                );
+            if reset && !request.reset_remote {
                 return Err(err(
-                    FaultKind::SessionConfigInvalid,
-                    "branch selection is not supported for external agent sessions",
+                    FaultKind::SessionTreeUnsupported,
+                    "selecting another route requires resetting the confirmed remote session",
                 ));
             }
-            tree_idle(&state)?;
             state.runner.preparing = true;
             let owner = Arc::clone(self);
             let executor = state
@@ -125,7 +131,7 @@ impl SessionController {
                 .expect("checked executor")
                 .clone();
             state.runner.append_task = Some(executor.spawn(async move {
-                let result = owner.select_tree_owned(request).await;
+                let result = owner.select_tree_owned(request, revision, reset).await;
                 {
                     let mut s = owner.lock();
                     s.runner.preparing = false;
@@ -149,6 +155,8 @@ impl SessionController {
     async fn select_tree_owned(
         self: &Arc<Self>,
         request: SessionTreeSelectRequest,
+        binding_revision: BindingRevision,
+        remote_reset: bool,
     ) -> Result<SessionTreeSelectionData, Fault> {
         let needs_load = self.lock().transcript.records.is_none();
         let loaded = if needs_load {
@@ -159,6 +167,8 @@ impl SessionController {
         let _guard = self.append_lock.lock().await;
         let (record, position, result) = {
             let mut state = self.lock();
+            Self::check_binding(&state, BindingExpectation::Revision { binding_revision })?;
+            Self::open(&state)?;
             if let Some(records) = loaded {
                 state.replace_history_locked(records)?;
                 state.transcript.loaded = true;
@@ -180,30 +190,32 @@ impl SessionController {
             } else {
                 (request.turn_id, None)
             };
-            let record = HistoryRecord::new(
+            let mut record = HistoryRecord::new(
                 self.id.clone(),
                 state.transcript.position,
                 HistoryEntry::TreeSelected {
                     turn_id: selected.clone(),
                 },
             );
+            record.execution = Some(execution_origin(&state));
             let position = record.position;
             (
                 record,
                 position,
-                SessionTreeSelectionData { selected, draft },
+                SessionTreeSelectionData {
+                    selected,
+                    draft,
+                    remote_reset,
+                    route_changed: true,
+                },
             )
         };
+        if remote_reset {
+            self.reset_remote_for_tree(binding_revision).await?;
+        }
         let edit_prompt = request.edit_prompt;
-        if let Err(fault) = AssertUnwindSafe(self.backend.append(vec![record.clone()]))
-            .catch_unwind()
-            .await
-            .unwrap_or_else(|_| {
-                Err(err(
-                    FaultKind::SessionHistoryWriteFailed,
-                    "history writer panicked",
-                ))
-            })
+        if let Err(fault) =
+            append::checked_save(async { self.backend.append(vec![record.clone()]).await }).await
         {
             let failed_record = {
                 let mut state = self.lock();
@@ -220,6 +232,14 @@ impl SessionController {
                 .published(state.controller_revision, state.runner_revision)
             };
             failed_record.emit();
+            if remote_reset {
+                return Ok(SessionTreeSelectionData {
+                    selected: self.lock().transcript.tree.selected().cloned(),
+                    remote_reset: true,
+                    route_changed: false,
+                    draft: None,
+                });
+            }
             return Err(fault);
         }
         {
@@ -232,6 +252,7 @@ impl SessionController {
                     .transcript
                     .records
                     .as_deref()
+                    .map(Vec::as_slice)
                     .unwrap_or_default()
                     .iter()
                     .rev()
@@ -263,15 +284,27 @@ impl SessionController {
         &self,
         caller: &CallerContext,
         turn_id: Option<TurnId>,
+        binding: BindingExpectation,
     ) -> Result<Vec<HistoryRecord>, Fault> {
-        if let Some(records) = self.read_state(caller, |s| {
+        let (binding_revision, retained) = self.read_state(caller, |s| {
+            let revision = Self::check_binding(s, binding)?;
             tree_idle(s)?;
-            s.transcript
+            let rows = s
+                .transcript
                 .records
                 .as_ref()
-                .map(|r| branch_export(r, &s.transcript.tree, turn_id.as_ref()))
-                .transpose()
-        })? {
+                .map(|r| {
+                    branch_export(
+                        r,
+                        &s.transcript.tree,
+                        turn_id.as_ref(),
+                        s.legacy_origin.as_ref(),
+                    )
+                })
+                .transpose()?;
+            Ok((revision, rows))
+        })?;
+        if let Some(records) = retained {
             return Ok(records);
         }
         let records = self
@@ -282,11 +315,17 @@ impl SessionController {
         let tree = HistoryTree::from_records(&records)
             .map_err(|e| err(FaultKind::SessionHistoryLoadFailed, e.to_string()))?;
         self.read_state(caller, |s| {
+            Self::check_binding(s, BindingExpectation::Revision { binding_revision })?;
             tree_idle(s)?;
             if let Some(cur) = &s.transcript.records {
-                branch_export(cur, &s.transcript.tree, turn_id.as_ref())
+                branch_export(
+                    cur,
+                    &s.transcript.tree,
+                    turn_id.as_ref(),
+                    s.legacy_origin.as_ref(),
+                )
             } else {
-                branch_export(&records, &tree, turn_id.as_ref())
+                branch_export(&records, &tree, turn_id.as_ref(), s.legacy_origin.as_ref())
             }
         })
     }
@@ -345,7 +384,12 @@ fn tree_index(t: &TranscriptState) -> Option<&HistoryTree> {
 
 fn tree_idle(state: &SessionState) -> Result<(), Fault> {
     SessionController::open(state)?;
+    SessionController::check_team_admission(state)?;
     if state.runner.active.is_some()
+        || state.initial_delivery_pending
+        || state.metadata.update_saving != 0
+        || state.lifecycle.block_reason.is_some()
+        || state.transcript.flushed_position != state.transcript.position
         || state.runner.preparing
         || state.compactor.active.is_some()
         || state.inbox.has_any_input()
@@ -412,6 +456,7 @@ fn branch_export(
     records: &[HistoryRecord],
     tree: &HistoryTree,
     turn_id: Option<&TurnId>,
+    legacy: Option<&LegacyExecutionBaseline>,
 ) -> Result<Vec<HistoryRecord>, Fault> {
     let route = tree.route_to(turn_id).map_err(|_| anchor_missing())?;
     Ok(route
@@ -419,6 +464,7 @@ fn branch_export(
         .enumerate()
         .map(|(pos, src)| {
             let mut r = records[src].clone();
+            r.execution = resolve_record_execution(&records[src], legacy);
             r.position = pos as u64;
             if let HistoryEntry::Compaction {
                 source_position, ..

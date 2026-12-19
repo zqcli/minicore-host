@@ -11,6 +11,7 @@ test-support = []
 
 [dependencies]
 futures-util.workspace = true
+getrandom.workspace = true
 ignore.workspace = true
 minicore-host-protocol.workspace = true
 minicore-host-provider.workspace = true

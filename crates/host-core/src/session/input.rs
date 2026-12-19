@@ -3,6 +3,8 @@ use super::*;
 
 #[derive(Clone)]
 pub(super) struct QueuedInput {
+    pub(super) history_scope: Option<HistoryScope>,
+    pub(super) bootstrap_fit: Option<BootstrapFitPolicy>,
     pub(super) received_at: Timestamp,
     pub(super) message: MessageInput,
     pub(super) source: MessageSource,
@@ -148,21 +150,45 @@ impl SessionController {
         caller: &CallerContext,
         message: MessageInput,
     ) -> Result<MessageAccepted, Fault> {
-        self.send_with_source(caller, message, caller.source())
+        self.send_with_source(
+            caller,
+            message,
+            caller.source(),
+            BindingExpectation::Current {},
+            None,
+            None,
+        )
     }
     pub(crate) fn send_with_source(
         self: &Arc<Self>,
         caller: &CallerContext,
         message: MessageInput,
         source: MessageSource,
+        binding: BindingExpectation,
+        history_scope: Option<HistoryScope>,
+        bootstrap_fit: Option<BootstrapFitPolicy>,
     ) -> Result<MessageAccepted, Fault> {
-        self.send_checked(Some(caller), message, source)
+        self.send_checked(
+            Some(caller),
+            message,
+            source,
+            binding,
+            history_scope,
+            bootstrap_fit,
+        )
     }
     pub(crate) fn send_owned(
         self: &Arc<Self>,
         message: MessageInput,
     ) -> Result<MessageAccepted, Fault> {
-        self.send_checked(None, message, MessageSource::User {})
+        self.send_checked(
+            None,
+            message,
+            MessageSource::User {},
+            BindingExpectation::Current {},
+            None,
+            None,
+        )
     }
     pub(crate) fn ensure_input_driver(&self) -> Result<(), Fault> {
         let source = self.lock().info.config.source.clone();
@@ -177,34 +203,51 @@ impl SessionController {
         caller: Option<&CallerContext>,
         message: MessageInput,
         source: MessageSource,
+        binding: BindingExpectation,
+        history_scope: Option<HistoryScope>,
+        bootstrap_fit: Option<BootstrapFitPolicy>,
     ) -> Result<MessageAccepted, Fault> {
         self.ensure_executor()?;
         self.access.ensure_execution_owned()?;
         let runtime = UserInput::text(&message.text)
             .map_err(|_| err(FaultKind::SessionInputInvalid, "input must not be empty"))?;
+        let binding_revision = Self::check_binding(&self.lock(), binding)?;
         self.ensure_input_driver()?;
-        let (receipt, record) = match caller {
-            Some(c) => self
-                .access
-                .accept_business(c, || self.accept_message(message, runtime, source))?,
-            None => self.accept_message(message, runtime, source)?,
+        let accept = || {
+            let mut state = self.lock();
+            Self::check_binding(&state, BindingExpectation::Revision { binding_revision })?;
+            Self::check_team_admission(&state)?;
+            let initiator =
+                matches!(source, MessageSource::User {}) && message.mode == MessageMode::FollowUp;
+            if initiator
+                && history_scope == Some(HistoryScope::FullRawRoute)
+                && matches!(
+                    state.external.current(),
+                    ExternalContinuity::Confirmed { .. }
+                )
+            {
+                return Err(err(
+                    FaultKind::SessionConfigInvalid,
+                    "reset_remote is required before replaying the full raw route",
+                ));
+            }
+            let mut entry =
+                self.prepare_input_locked(&mut state, message, runtime, source, Vec::new())?;
+            if initiator {
+                entry.history_scope = history_scope;
+                entry.bootstrap_fit = bootstrap_fit;
+            }
+            let accepted = self.enqueue_input_locked(&mut state, entry);
+            Ok((accepted, Self::labels_from_state(&state, None)))
         };
+        let ((receipt, record), labels) = match caller {
+            Some(c) => self.access.accept_business(c, accept)?,
+            None => accept()?,
+        };
+        self.push_usage_labels(labels);
         record.emit();
         self.wake();
         Ok(receipt)
-    }
-    pub(super) fn accept_message(
-        self: &Arc<Self>,
-        message: MessageInput,
-        runtime: UserInput,
-        source: MessageSource,
-    ) -> Result<(MessageAccepted, Record), Fault> {
-        let mut state = self.lock();
-        let res = self.accept_message_locked(&mut state, message, runtime, source)?;
-        let labels = Self::labels_from_state(&state, None);
-        drop(state);
-        self.push_usage_labels(labels);
-        Ok(res)
     }
     pub(super) fn accept_message_locked(
         self: &Arc<Self>,
@@ -224,6 +267,7 @@ impl SessionController {
         source: MessageSource,
         delegations: Vec<DelegationAssociation>,
     ) -> Result<QueuedInput, Fault> {
+        Self::check_binding(state, BindingExpectation::Current {})?;
         Self::open(state)?;
         self.access.ensure_execution_owned()?;
         if state.lifecycle.host_stopping {
@@ -251,6 +295,8 @@ impl SessionController {
         let channel = source.channel();
         let order = state.inbox.lanes_mut(channel).alloc_order(queue)?;
         Ok(QueuedInput {
+            history_scope: None,
+            bootstrap_fit: None,
             delegations,
             received_at: Timestamp::now(),
             message,
@@ -301,7 +347,7 @@ impl SessionController {
                 self.host_id.clone(),
                 self.incarnation.clone(),
                 SessionRef {
-                    agent_id: self.agent_id.clone(),
+                    agent_id: state.binding.agent_id.clone(),
                     session_id: self.id.clone(),
                 },
                 message_id,
@@ -407,6 +453,7 @@ impl SessionController {
             let position = state.transcript.position;
             let recorded_at = Timestamp::now();
             let mut record = HistoryRecord::at(self.id.clone(), position, recorded_at, entry);
+            record.execution = Some(transcript::execution_origin(state));
             record.delegations = input.delegations.clone();
             state.info.last_activity_at = state.info.last_activity_at.max(recorded_at);
             let _ = state.transcript.push_input(user, record);

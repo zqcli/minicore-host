@@ -83,6 +83,7 @@ impl ResourceResolver for Resources {
                 .unwrap(),
             ));
             Ok(BoundResources {
+                replay_origin: None,
                 execution: ExecutionConfig::new(
                     self.0.clone(),
                     RuntimeReasoning::Auto,
@@ -161,13 +162,10 @@ fn fixture(rounds: usize, persistent: bool) -> Fixture {
                     },
                     mode: StorageMode::Persistent,
                     config_revision: 0,
-                    default_session_id: None,
                 },
             ))
             .unwrap();
-        let store = agent
-            .session(session_id.clone(), StorageMode::Persistent)
-            .unwrap();
+        let store = host.session(session_id.clone(), StorageMode::Persistent);
         store
             .create(&SessionRecord::new(
                 session_id.clone(),
@@ -189,7 +187,9 @@ fn fixture(rounds: usize, persistent: bool) -> Fixture {
                     parent: None,
                     delegation_root: None,
                     closed: None,
-                    external_session: None,
+                    binding_revision: 0,
+                    legacy_origin: None,
+                    external_continuity: ExternalContinuity::None {},
                     external_context: None,
                 },
             ))
@@ -213,7 +213,10 @@ fn fixture(rounds: usize, persistent: bool) -> Fixture {
         Arc::new(Resources(model)),
         backend,
         Vec::new(),
+        0,
         Arc::new(AtomicBool::new(true)),
+        0,
+        store.clone(),
     );
     Fixture {
         _directory: directory,
@@ -291,7 +294,8 @@ async fn original_config_and_actual_indexes_survive_tool_only_empty_response_and
         .update_control(
             &caller,
             SessionUpdateRequest {
-                target: fixture.session.session_ref(),
+                target: (&fixture.session.id).into(),
+                binding: BindingExpectation::Current {},
                 operation_id: OperationId::new().unwrap(),
                 expected_config_revision: 0,
                 changes: SessionUpdateChanges {
@@ -436,7 +440,7 @@ async fn original_config_and_actual_indexes_survive_tool_only_empty_response_and
     );
     assert_eq!(rows[partial.position as usize].response_index, Some(2));
     let terminal_row = rows.last().unwrap();
-    let HistoryItemData::TurnFinished { terminal } = &terminal_row.item else {
+    let HistoryItemData::TurnFinished { terminal, .. } = &terminal_row.item else {
         panic!("actual memory terminal")
     };
     let state = result.info().unwrap();

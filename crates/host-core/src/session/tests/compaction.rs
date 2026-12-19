@@ -38,10 +38,12 @@ async fn manual_prompt_refresh_preserves_a_concurrent_persistent_update() {
     let update = session.update_control(
         &caller,
         SessionUpdateRequest {
-            target: session.session_ref(),
+            binding: BindingExpectation::Current {},
+            target: session.session_ref().into(),
             operation_id: OperationId::new().unwrap(),
             expected_config_revision: 0,
             changes: SessionUpdateChanges {
+                reset_remote: false,
                 title: NullablePatch::Unchanged,
                 config: SessionConfigPatch {
                     instructions: Some("session override".into()),
@@ -277,6 +279,7 @@ impl ResourceResolver for UtilityResources {
     fn resolve<'a>(&'a self, config: &'a SessionConfig) -> ResourceFuture<'a> {
         Box::pin(async move {
             Ok(BoundResources {
+                replay_origin: None,
                 execution: ExecutionConfig::new(
                     self.model.clone(),
                     ReasoningPreference::Auto,
@@ -346,6 +349,7 @@ fn seed_entries(pairs: usize) -> Vec<HistoryEntry> {
             }),
         });
         entries.push(HistoryEntry::TurnFinished {
+            remote_delivery: None,
             finished_at: minicore_host_protocol::Timestamp::now(),
             requests: 1,
             tool_rounds: 0,
@@ -361,6 +365,7 @@ async fn seed(fixture: &Fixture, automatic: bool) {
     seed_history(fixture, automatic, seed_entries(3)).await;
 }
 async fn seed_history(fixture: &Fixture, automatic: bool, entries: Vec<HistoryEntry>) {
+    let execution = crate::session::transcript::execution_origin(&fixture.session.lock());
     fixture
         .session
         .backend
@@ -369,7 +374,10 @@ async fn seed_history(fixture: &Fixture, automatic: bool, entries: Vec<HistoryEn
                 .into_iter()
                 .enumerate()
                 .map(|(position, entry)| {
-                    HistoryRecord::new(fixture.session.id.clone(), position as u64, entry)
+                    let mut record =
+                        HistoryRecord::new(fixture.session.id.clone(), position as u64, entry);
+                    record.execution = Some(execution.clone());
+                    record
                 })
                 .collect(),
         )
@@ -388,7 +396,8 @@ async fn seed_history(fixture: &Fixture, automatic: bool, entries: Vec<HistoryEn
         .control(
             &fixture.connection.caller(),
             SessionControlRequest {
-                target: fixture.session.session_ref(),
+                binding: BindingExpectation::Current {},
+                target: fixture.session.session_ref().into(),
                 operation_id: OperationId::new().unwrap(),
             },
             SessionControlAction::Load,
@@ -406,7 +415,8 @@ fn start(fixture: &Fixture) -> OperationId {
         .compact(
             &fixture.connection.caller(),
             CompactRequest {
-                target: fixture.session.session_ref(),
+                binding: BindingExpectation::Current {},
+                target: fixture.session.session_ref().into(),
                 operation_id: id.clone(),
             },
         )
@@ -444,7 +454,8 @@ fn cancel(fixture: &Fixture, target: OperationId) -> CompactCancelReceipt {
         .compact_cancel(
             &fixture.connection.caller(),
             CompactCancelRequest {
-                target: fixture.session.session_ref(),
+                binding: BindingExpectation::Current {},
+                target: fixture.session.session_ref().into(),
                 operation_id: OperationId::new().unwrap(),
                 target_operation_id: target,
             },
@@ -534,7 +545,8 @@ async fn compaction_repeated_durable_coverage_reloads_without_touching_raw_histo
         .control(
             &fixture.connection.caller(),
             SessionControlRequest {
-                target: fixture.session.session_ref(),
+                binding: BindingExpectation::Current {},
+                target: fixture.session.session_ref().into(),
                 operation_id: OperationId::new().unwrap(),
             },
             SessionControlAction::Unload,
@@ -545,7 +557,8 @@ async fn compaction_repeated_durable_coverage_reloads_without_touching_raw_histo
         .control(
             &fixture.connection.caller(),
             SessionControlRequest {
-                target: fixture.session.session_ref(),
+                binding: BindingExpectation::Current {},
+                target: fixture.session.session_ref().into(),
                 operation_id: OperationId::new().unwrap(),
             },
             SessionControlAction::Load,
@@ -622,7 +635,8 @@ async fn compaction_manual_keeps_both_queues_and_explicit_pause_and_stale_cancel
             .control(
                 &fixture.connection.caller(),
                 SessionControlRequest {
-                    target: fixture.session.session_ref(),
+                    binding: BindingExpectation::Current {},
+                    target: fixture.session.session_ref().into(),
                     operation_id: OperationId::new().unwrap()
                 },
                 SessionControlAction::Unload
@@ -694,7 +708,8 @@ async fn compaction_reused_operation_id_does_not_redirect_cancellation_to_later_
         .compact(
             &fixture.connection.caller(),
             CompactRequest {
-                target: fixture.session.session_ref(),
+                binding: BindingExpectation::Current {},
+                target: fixture.session.session_ref().into(),
                 operation_id: operation.clone(),
             },
         )
@@ -705,7 +720,8 @@ async fn compaction_reused_operation_id_does_not_redirect_cancellation_to_later_
         .compact_cancel(
             &fixture.connection.caller(),
             CompactCancelRequest {
-                target: fixture.session.session_ref(),
+                binding: BindingExpectation::Current {},
+                target: fixture.session.session_ref().into(),
                 operation_id: OperationId::new().unwrap(),
                 target_operation_id: operation.clone(),
             },
@@ -755,7 +771,8 @@ async fn compaction_manual_and_turn_preparation_share_one_admission_boundary() {
             .compact(
                 &fixture.connection.caller(),
                 CompactRequest {
-                    target: fixture.session.session_ref(),
+                    binding: BindingExpectation::Current {},
+                    target: fixture.session.session_ref().into(),
                     operation_id: OperationId::new().unwrap()
                 }
             )
@@ -941,7 +958,13 @@ async fn compaction_original_failure_survives_cancel_and_independent_save_failur
         let outcome = if cancel_first {
             let (cancel, _) = fixture
                 .session
-                .cancel(&fixture.connection.caller(), Some(&turn), true, None)
+                .cancel(
+                    &fixture.connection.caller(),
+                    Some(&turn),
+                    true,
+                    None,
+                    BindingExpectation::Current {},
+                )
                 .unwrap();
             assert_eq!(cancel.status, controls::CancelStatus::AlreadyEnding);
             TurnOutcome::Failed
@@ -1004,7 +1027,13 @@ async fn compaction_prompt_cancellation_fences_terminal_handoff_then_commits_mar
         .clone();
     fixture
         .session
-        .cancel(&fixture.connection.caller(), Some(&turn), true, None)
+        .cancel(
+            &fixture.connection.caller(),
+            Some(&turn),
+            true,
+            None,
+            BindingExpectation::Current {},
+        )
         .unwrap();
     let accepted = fixture
         .session
@@ -1220,6 +1249,9 @@ async fn automatic_compaction_only_anchors_to_usage_from_the_current_projection(
                     agent_id: AgentId::new().unwrap(),
                     session_id: SessionId::new().unwrap(),
                 }),
+                BindingExpectation::Current {},
+                None,
+                None,
             )
             .unwrap();
         model.utility_gate.as_ref().unwrap().add_permits(16);
@@ -1450,7 +1482,10 @@ async fn compaction_memory_releases_ram_on_unload_and_reloads_projection_without
         UtilityResources::new(model, ToolSet::default()),
         Arc::new(MemoryHistory::default()),
         Vec::new(),
+        0,
         Arc::new(AtomicBool::new(true)),
+        0,
+        None,
     );
     session
         .backend
@@ -1461,7 +1496,8 @@ async fn compaction_memory_releases_ram_on_unload_and_reloads_projection_without
         .control(
             &connection.caller(),
             SessionControlRequest {
-                target: session.session_ref(),
+                binding: BindingExpectation::Current {},
+                target: session.session_ref().into(),
                 operation_id: OperationId::new().unwrap(),
             },
             SessionControlAction::Load,
@@ -1486,7 +1522,8 @@ async fn compaction_memory_releases_ram_on_unload_and_reloads_projection_without
         .compact(
             &connection.caller(),
             CompactRequest {
-                target: session.session_ref(),
+                binding: BindingExpectation::Current {},
+                target: session.session_ref().into(),
                 operation_id: OperationId::new().unwrap(),
             },
         )
@@ -1510,7 +1547,8 @@ async fn compaction_memory_releases_ram_on_unload_and_reloads_projection_without
         .control(
             &connection.caller(),
             SessionControlRequest {
-                target: session.session_ref(),
+                binding: BindingExpectation::Current {},
+                target: session.session_ref().into(),
                 operation_id: OperationId::new().unwrap(),
             },
             SessionControlAction::Unload,
@@ -1535,7 +1573,8 @@ async fn compaction_memory_releases_ram_on_unload_and_reloads_projection_without
         .control(
             &connection.caller(),
             SessionControlRequest {
-                target: session.session_ref(),
+                binding: BindingExpectation::Current {},
+                target: session.session_ref().into(),
                 operation_id: OperationId::new().unwrap(),
             },
             SessionControlAction::Load,
@@ -1558,6 +1597,138 @@ async fn compaction_memory_releases_ram_on_unload_and_reloads_projection_without
     assert_eq!(state.transcript.projection.as_ref(), Some(&projection));
     assert_eq!(*state.transcript.runtime_items, raw);
     assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+}
+
+fn delayed_history() -> Vec<HistoryEntry> {
+    use minicore_host_runtime::{
+        ToolResultHistory,
+        model::ToolCall,
+        tools::{ToolOutput, ToolResultOutcome},
+    };
+    let mut entries = seed_entries(3);
+    let HistoryEntry::Runtime {
+        turn_id,
+        item: HistoryItem::Assistant(template),
+        ..
+    } = &entries[1]
+    else {
+        unreachable!()
+    };
+    let assistant = |wave, ids: &[&str]| {
+        let mut a = template.clone();
+        a.request_index = wave;
+        a.finish_reason = ModelFinishReason::ToolCalls;
+        for (index, id) in ids.iter().enumerate() {
+            a.content.push(AssistantPart::ToolCall(
+                ToolCall::new(
+                    id.parse().unwrap(),
+                    "read".parse().unwrap(),
+                    serde_json::json!({"file": id}),
+                    index as u32,
+                )
+                .unwrap(),
+            ));
+        }
+        HistoryEntry::Runtime {
+            turn_id: turn_id.clone(),
+            response_index: wave,
+            item: HistoryItem::Assistant(a),
+        }
+    };
+    let result = |wave, id: &str, output: &str| HistoryEntry::Runtime {
+        turn_id: turn_id.clone(),
+        response_index: wave,
+        item: HistoryItem::ToolResult(ToolResultHistory {
+            loop_id: template.loop_id,
+            request_index: wave,
+            call_id: id.parse().unwrap(),
+            tool_name: "read".parse().unwrap(),
+            outcome: ToolResultOutcome::Success,
+            output: ToolOutput::new(output).unwrap(),
+        }),
+    };
+    // Reused ID in a later wave, interrupted between two sibling results.
+    let waves = [
+        assistant(0, &["a"]),
+        assistant(1, &["a", "b"]),
+        result(1, "a", "first sibling"),
+        result(0, "a", "late result"),
+        result(1, "b", "second sibling"),
+    ];
+    let HistoryEntry::Runtime {
+        response_index,
+        item: HistoryItem::Assistant(final_answer),
+        ..
+    } = &mut entries[1]
+    else {
+        unreachable!()
+    };
+    *response_index = 2;
+    final_answer.request_index = 2;
+    let HistoryEntry::TurnFinished {
+        requests,
+        tool_rounds,
+        model_attempts,
+        ..
+    } = &mut entries[2]
+    else {
+        unreachable!()
+    };
+    *requests = 3;
+    *tool_rounds = 2;
+    *model_attempts = vec![1; 3];
+    entries.splice(1..1, waves);
+    entries
+}
+
+#[tokio::test]
+async fn manual_and_automatic_compaction_keep_interleaved_waves_whole() {
+    for automatic in [false, true] {
+        let model = UtilityModel::new(vec![final_events("normal response")], false);
+        let fixture = setup(
+            UtilityResources::new(model.clone(), ToolSet::default()),
+            |inner| inner,
+        );
+        seed_history(&fixture, automatic, delayed_history()).await;
+        if automatic {
+            send(&fixture, "continue");
+            until(&fixture, |state| state.runner.completed.len() == 1).await;
+            assert_eq!(
+                fixture
+                    .session
+                    .lock()
+                    .runner
+                    .completed
+                    .values()
+                    .next()
+                    .unwrap()
+                    .info
+                    .outcome,
+                Some(TurnOutcome::Completed)
+            );
+        } else {
+            start(&fixture);
+        }
+        let activity = compacted(&fixture).await;
+        assert!(
+            matches!(&activity.state, CompactionState::Finished {
+            result: CompactionOutcome::Compacted { change }
+        } if change.covered_items >= 6),
+            "{activity:?}"
+        );
+        assert_eq!(markers(&fixture), 1);
+        let requests = model.requests.lock().unwrap();
+        assert!(requests.iter().any(|(utility, request, _)| {
+            if !*utility {
+                return false;
+            }
+            let wire = serde_json::to_string(request).unwrap();
+            ["first sibling", "late result", "second sibling"]
+                .into_iter()
+                .all(|text| wire.contains(text))
+                && !wire.contains("missing; execution and outcome are unknown")
+        }));
+    }
 }
 
 #[tokio::test]
@@ -1595,7 +1766,8 @@ async fn compaction_old_missing_result_remains_unknown_and_no_tool_is_replayed()
         .control(
             &fixture.connection.caller(),
             SessionControlRequest {
-                target: fixture.session.session_ref(),
+                binding: BindingExpectation::Current {},
+                target: fixture.session.session_ref().into(),
                 operation_id: OperationId::new().unwrap(),
             },
             SessionControlAction::Load,
@@ -1970,7 +2142,6 @@ async fn automatic_compaction_preserves_bound_input_positions_and_cold_snapshot(
             &fixture.access,
             SubscribeRequest {
                 scope: SubscriptionScope::Session {
-                    agent_id: fixture.session.agent_id.clone(),
                     session_id: fixture.session.id.clone(),
                 },
                 categories: BTreeSet::from([EventCategory::Completion, EventCategory::Message]),
@@ -2000,7 +2171,7 @@ async fn automatic_compaction_preserves_bound_input_positions_and_cold_snapshot(
         assert_eq!(rows[3].position, 3);
         assert_eq!(state.transcript.position, 4);
         assert_eq!(state.runner.active.as_ref().unwrap().save_cursor, 2);
-        HistoryRecordData::from_record(&rows[3], &AgentSource::Native).unwrap()
+        HistoryRecordData::from_record(&rows[3], None).unwrap()
     };
     backend.release.add_permits(1);
     until(&fixture, |state| {
@@ -2025,7 +2196,7 @@ async fn automatic_compaction_preserves_bound_input_positions_and_cold_snapshot(
     let disk = records(&fixture);
     let projected = disk
         .iter()
-        .map(|record| HistoryRecordData::from_record(record, &AgentSource::Native).unwrap())
+        .map(|record| HistoryRecordData::from_record(record, None).unwrap())
         .collect::<Vec<_>>();
     assert_eq!(
         serde_json::to_value(&rows).unwrap(),
@@ -2103,7 +2274,7 @@ async fn automatic_compaction_preserves_bound_input_positions_and_cold_snapshot(
                 let row = &rows[data.history_position.unwrap() as usize];
                 assert_eq!(data.recorded_at, Some(row.recorded_at));
                 assert!(
-                    matches!(&row.item, HistoryItemData::TurnFinished { terminal } if Some(terminal.finished_at) == data.finished_at)
+                    matches!(&row.item, HistoryItemData::TurnFinished { terminal,.. } if Some(terminal.finished_at) == data.finished_at)
                 );
                 finished += 1;
             }
@@ -2126,7 +2297,7 @@ async fn automatic_compaction_preserves_bound_input_positions_and_cold_snapshot(
     let connection = access.connect().unwrap();
     let cold = SessionController::new(
         fixture.session.id.clone(),
-        fixture.session.agent_id.clone(),
+        fixture.session.agent_id(),
         fixture.session.host_id.clone(),
         incarnation,
         config,
@@ -2134,7 +2305,10 @@ async fn automatic_compaction_preserves_bound_input_positions_and_cold_snapshot(
         resources,
         Arc::new(JournalHistory::new(fixture.store.clone())),
         Vec::new(),
+        0,
         Arc::new(AtomicBool::new(true)),
+        0,
+        None,
     );
     let cold_rows = cold
         .history_read(&connection.caller(), &request)
@@ -2203,6 +2377,8 @@ async fn selecting_before_compaction_excludes_future_summary_from_actual_model_r
         .tree_select(
             &caller,
             SessionTreeSelectRequest {
+                binding: BindingExpectation::Current {},
+                reset_remote: false,
                 turn_id: Some(first),
                 edit_prompt: false,
             },
@@ -2247,7 +2423,7 @@ async fn selecting_before_compaction_excludes_future_summary_from_actual_model_r
         .selected;
     let branch = fixture
         .session
-        .export_for_fork(&caller, selected)
+        .export_for_fork(&caller, selected, BindingExpectation::Current {})
         .await
         .unwrap();
     assert!(
@@ -2257,7 +2433,11 @@ async fn selecting_before_compaction_excludes_future_summary_from_actual_model_r
     );
     let original = fixture
         .session
-        .export_for_fork(&caller, Some(original_tip.clone()))
+        .export_for_fork(
+            &caller,
+            Some(original_tip.clone()),
+            BindingExpectation::Current {},
+        )
         .await
         .unwrap();
     let marker = original
@@ -2272,6 +2452,8 @@ async fn selecting_before_compaction_excludes_future_summary_from_actual_model_r
         .tree_select(
             &caller,
             SessionTreeSelectRequest {
+                binding: BindingExpectation::Current {},
+                reset_remote: false,
                 turn_id: Some(original_tip),
                 edit_prompt: false,
             },

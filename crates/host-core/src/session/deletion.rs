@@ -7,22 +7,25 @@ impl SessionController {
         &self,
         close: bool,
         operation: &OperationId,
+        binding: BindingExpectation,
     ) -> Result<(SessionDeleteAccepted, Vec<Record>), Fault> {
-        self.claim_delete_state_owned(close, Some(operation.clone()))
+        self.claim_delete_state_owned(close, Some(operation.clone()), binding)
     }
     pub(crate) fn claim_cascade_delete_owned(
         &self,
         close: bool,
     ) -> Result<(SessionDeleteAccepted, Vec<Record>), Fault> {
-        self.claim_delete_state_owned(close, None)
+        self.claim_delete_state_owned(close, None, BindingExpectation::Current {})
     }
 
     fn claim_delete_state_owned(
         &self,
         close: bool,
         operation: Option<OperationId>,
+        binding: BindingExpectation,
     ) -> Result<(SessionDeleteAccepted, Vec<Record>), Fault> {
         let mut state = self.lock();
+        Self::check_binding(&state, binding)?;
         if state.lifecycle.reclaimed {
             return Err(err(
                 FaultKind::AgentSessionNotFound,

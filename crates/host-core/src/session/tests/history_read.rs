@@ -149,6 +149,7 @@ fn seed_cold_turns(count: usize, reason: Option<String>) -> (Fixture, Arc<Journa
         .append_entries(
             (0..count)
                 .map(|_| HistoryEntry::TurnFinished {
+                    remote_delivery: None,
                     turn_id: TurnId::new().unwrap(),
                     finished_at: Timestamp::now(),
                     requests: 0,
@@ -259,6 +260,8 @@ async fn cold_history_partial_consumption_keeps_its_cursor_and_route() {
         .tree_select(
             &caller,
             SessionTreeSelectRequest {
+                binding: BindingExpectation::Current {},
+                reset_remote: false,
                 turn_id: anchor,
                 edit_prompt: false,
             },

@@ -22,14 +22,16 @@ impl SessionController {
         if states && turn.is_none() {
             initial.push(StateEvent::Session {
                 source: self.identity(),
-                data: Self::make_snapshot(
-                    &state,
-                    &self.host_id,
-                    &self.incarnation,
-                    &self.agent_id,
-                    &self.id,
-                )
-                .data,
+                data: Box::new(
+                    Self::make_snapshot(
+                        &state,
+                        &self.host_id,
+                        &self.incarnation,
+                        &state.binding.agent_id,
+                        &self.id,
+                    )
+                    .data,
+                ),
             });
         }
         let visible = (turn.is_none() && state.transcript.tree.generation() != 0).then(|| {
@@ -95,7 +97,7 @@ impl SessionController {
                 (states, outputs),
                 &mut initial,
                 &mut watermarks,
-            );
+            )?;
         }
         if !found {
             return Err(err(
@@ -114,16 +116,16 @@ impl SessionController {
         (states, outputs): (bool, bool),
         initial: &mut Vec<StateEvent>,
         watermarks: &mut Vec<OutputPosition>,
-    ) {
-        let source = self.turn_identity(info);
+    ) -> Result<(), Fault> {
+        let source = self.retained_identity(state, info)?;
         if states {
             initial.push(StateEvent::Turn {
                 source: source.clone(),
-                data: Self::retained_turn_state(state, info),
+                data: Box::new(Self::retained_turn_state(state, info)),
             });
         }
         let Some(obs) = state.live_output.turns.get(&info.id) else {
-            return;
+            return Ok(());
         };
         if let Some(records) = records {
             if states {
@@ -188,6 +190,7 @@ impl SessionController {
                 push_model_watermarks(watermarks, &source, obs.models.iter().map(|(&i, c)| (i, c)));
             }
         }
+        Ok(())
     }
 
     pub(in crate::session) fn make_snapshot(
@@ -199,11 +202,15 @@ impl SessionController {
     ) -> SessionSnapshot {
         let control = Self::control_facts(state);
         SessionSnapshot {
+            binding_revision: state.binding.binding_revision,
             host_id: host_id.clone(),
             host_incarnation: incarnation.clone(),
             agent_id: agent_id.clone(),
             session_id: id.clone(),
             data: SessionStateData {
+                pending_reconcile_operation_id: state.pending_reconcile_op.clone(),
+                binding_revision: state.binding.binding_revision,
+                external_continuity: state.external.current().clone(),
                 delegation: state.team.projected_delegation(),
                 owned_work: Self::owned_work(state),
                 end_reason: state.lifecycle.end_reason.clone(),
@@ -244,6 +251,8 @@ impl SessionController {
     }
 
     pub(in crate::session) fn publish(&self, state: &mut SessionState) {
+        state.metadata_revision += 1;
+        state.info.external_continuity = state.external.current().clone();
         state.controller_revision = state
             .controller_revision
             .checked_add(1)
@@ -256,7 +265,7 @@ impl SessionController {
             state,
             &self.host_id,
             &self.incarnation,
-            &self.agent_id,
+            &state.binding.agent_id,
             &self.id,
         );
         self.publish_observation(state, &snap);

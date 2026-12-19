@@ -36,6 +36,7 @@ impl SessionController {
                 prepared.record,
                 Some(prepared.diag),
                 None,
+                None,
                 move |state| {
                     state.transcript.projection = Some(proj_at);
                     if let Some(a) = state.runner.active.as_mut() {
@@ -128,6 +129,7 @@ impl SessionController {
                 after_tokens: change.after_tokens,
             }));
         let mut record = HistoryRecord::at(self.id.clone(), source_position, recorded_at, entry);
+        record.execution = Some(transcript::execution_origin(&state));
         attach_utility_usage(&mut record, model, &candidate.utility_usage);
         state.info.last_activity_at = state.info.last_activity_at.max(recorded_at);
         let proj_at = ProjectionAtSource {
@@ -178,6 +180,7 @@ impl SessionController {
                     state.transcript.position,
                     HistoryEntry::UtilityUsage,
                 );
+                rec.execution = Some(transcript::execution_origin(&state));
                 attach_utility_usage(&mut rec, model, usage);
                 state.info.last_activity_at = state.info.last_activity_at.max(rec.recorded_at);
                 rec
@@ -189,7 +192,7 @@ impl SessionController {
             return;
         };
         let f = fault.clone();
-        self.append_compaction_entry(binding, record, None, Some(fault), move |_| {
+        self.append_compaction_entry(binding, record, None, Some(fault), None, move |_| {
             CompactionOutcome::Failed { fault: f }
         })
         .await;
@@ -201,6 +204,7 @@ impl SessionController {
         entry: HistoryRecord,
         pre_diag: Option<Record>,
         force_err: Option<Fault>,
+        after_append: Option<external::ExternalCommit>,
         on_ok: impl FnOnce(&mut SessionState) -> CompactionOutcome,
     ) -> bool {
         let (to_append, inherited, labels, ctx, pre) = {
@@ -231,15 +235,27 @@ impl SessionController {
             self.push_filtered_usage_records(labels, usage_records);
         }
         let saved_ok = save_res.is_ok();
-        let diags = {
+        let (diags, invalidate) = {
             // Prompt refresh changes Session config. Serialize publication with
             // pending metadata writes, without holding the lock during append.
             let _io = self.metadata_lock.lock().await;
+            let save_res = save_res.and_then(|()| {
+                let mut state = self.lock();
+                state.transcript.push_record(entry)?;
+                state.transcript.flushed_position = state.transcript.position;
+                Ok(())
+            });
+            let save_res = match (save_res, after_append) {
+                (Ok(()), Some(commit)) => self.publish_external_compaction(commit).await,
+                (Err(fault), Some(commit)) => {
+                    self.discard_external_compaction(commit.generation);
+                    Err(fault)
+                }
+                (result, None) => result,
+            };
             let mut state = self.lock();
             match save_res {
                 Ok(()) => {
-                    let _ = state.transcript.push_record(entry);
-                    state.transcript.flushed_position = state.transcript.position;
                     let outcome = on_ok(&mut state);
                     self.complete_compaction_locked(
                         &mut state,
@@ -260,18 +276,22 @@ impl SessionController {
                         .published(state.controller_revision, state.runner_revision),
                     ];
                     let final_fault = force_err.unwrap_or(err);
-                    d.extend(self.complete_compaction_locked(
+                    let (finished, invalidate) = self.complete_compaction_locked(
                         &mut state,
                         binding,
                         CompactionOutcome::Failed {
                             fault: final_fault.clone(),
                         },
                         Err(final_fault),
-                    ));
-                    d
+                    );
+                    d.extend(finished);
+                    (d, invalidate)
                 }
             }
         };
+        if invalidate {
+            self.finish_prefix_invalidation();
+        }
         diagnostic::emit(diags);
         self.checkpoint_activity();
         saved_ok
@@ -299,10 +319,13 @@ impl SessionController {
         result: CompactionOutcome,
         completion: Result<(), Fault>,
     ) {
-        let records = {
+        let (records, invalidate) = {
             let _io = self.metadata_lock.lock().await;
             self.complete_compaction_locked(&mut self.lock(), binding, result, completion)
         };
+        if invalidate {
+            self.finish_prefix_invalidation();
+        }
         diagnostic::emit(records);
     }
 
@@ -312,14 +335,14 @@ impl SessionController {
         binding: &CompactionBinding,
         mut result: CompactionOutcome,
         mut completion: Result<(), Fault>,
-    ) -> Vec<Record> {
+    ) -> (Vec<Record>, bool) {
         let Some(work) = state
             .compactor
             .active
             .as_ref()
             .filter(|w| &w.binding == binding)
         else {
-            return Vec::new();
+            return (Vec::new(), false);
         };
         if work.committing()
             && !matches!(
@@ -329,7 +352,7 @@ impl SessionController {
                     | CompactionOutcome::Failed { .. }
             )
         {
-            return Vec::new();
+            return (Vec::new(), false);
         }
         // Once dispatched, only the external backend can confirm cancellation.
         if !work.external_dispatched && !work.committing() && work.cancellation.is_cancelled() {
@@ -388,7 +411,7 @@ impl SessionController {
                 },
             );
         }
-        if matches!(
+        let invalidate = if matches!(
             work.activity.state,
             CompactionState::CommittingExternal { .. }
         ) || matches!(
@@ -397,7 +420,12 @@ impl SessionController {
         ) || (matches!(binding, CompactionBinding::Manual { .. })
             && matches!(result, CompactionOutcome::Unchanged {}))
         {
-            self.refresh_prompts_after_compaction_locked(state);
+            self.refresh_prompts_after_compaction_locked(state)
+        } else {
+            false
+        };
+        if invalidate {
+            state.metadata.invalidating_prefix += 1;
         }
         work.activity.state = CompactionState::Finished { result };
         let record = diagnostics::compaction(
@@ -413,7 +441,7 @@ impl SessionController {
         self.publish(state);
         let mut records = vec![record.published(state.controller_revision, state.runner_revision)];
         records.extend(self.closed_record(state, previous));
-        records
+        (records, invalidate)
     }
 }
 

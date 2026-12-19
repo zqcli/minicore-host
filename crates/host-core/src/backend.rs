@@ -1,11 +1,12 @@
 use crate::storage::{
-    HistoryRecord, HistoryTree, SessionJournal, SessionStore, StorageError, TREE_INDEX_PAGE_SIZE,
-    TreeIndexMeta, TreeIndexNode, TreeIndexPage,
+    HistoryRecord, HistoryTree, LegacyExecutionBaseline, SessionJournal, SessionStore,
+    StorageError, TREE_INDEX_PAGE_SIZE, TreeIndexMeta, TreeIndexNode, TreeIndexPage,
 };
 use minicore_host_protocol::{
-    Fault, FaultDetails,
+    AgentId, AgentSource, Fault, FaultDetails,
     FaultKind::{self, SessionHistoryLoadFailed as LoadErr, SessionHistoryWriteFailed as WriteErr},
-    HistoryLoadDetails, SessionTreeRequest, StorageMode, TurnId,
+    HistoryExecutionOrigin, HistoryLoadDetails, SessionTreeRequest, StorageMode, TurnId,
+    UsageScope,
 };
 use std::sync::{Arc, Mutex, RwLock};
 use std::{future::Future, pin::Pin};
@@ -50,7 +51,13 @@ pub trait HistoryBackend: Send + Sync + std::any::Any {
         Box::pin(async {})
     }
     /// Read validated records of one saved Turn without loading execution.
-    fn read_saved_turn(&self, _id: &TurnId) -> LoadFuture<'_> {
+    /// Resolve execution using physical journal positions before translating
+    /// records into branch-relative positions.
+    fn read_saved_turn(
+        &self,
+        _id: &TurnId,
+        _legacy: Option<LegacyExecutionBaseline>,
+    ) -> LoadFuture<'_> {
         unsupported("this history backend does not support saved Turn reads")
     }
     fn append<'a>(&'a self, entries: Vec<HistoryRecord>) -> SaveFuture<'a>;
@@ -111,8 +118,12 @@ impl HistoryBackend for MemoryHistory {
     fn read_cold(&self) -> HistoryReadFuture<'_> {
         self.run(|r| Ok(Some(r.clone())))
     }
-    fn read_saved_turn(&self, id: &TurnId) -> LoadFuture<'_> {
-        self.run(|r| saved_turn_records(r, id))
+    fn read_saved_turn(
+        &self,
+        id: &TurnId,
+        legacy: Option<LegacyExecutionBaseline>,
+    ) -> LoadFuture<'_> {
+        self.run(|r| saved_turn_records(r, id, legacy.as_ref()))
     }
     fn append<'a>(&'a self, entries: Vec<HistoryRecord>) -> SaveFuture<'a> {
         self.run(|r| {
@@ -256,14 +267,22 @@ impl HistoryBackend for JournalHistory {
             .await;
         })
     }
-    fn read_saved_turn(&self, id: &TurnId) -> LoadFuture<'_> {
+    fn read_saved_turn(
+        &self,
+        id: &TurnId,
+        legacy: Option<LegacyExecutionBaseline>,
+    ) -> LoadFuture<'_> {
         let id = id.clone();
         self.spawn(LoadErr, move |cur| {
             let store = cur.store()?;
             cur.maybe_block();
             match &cur.journal {
-                Some(j) => saved_turn_records(j.loaded_records(), &id),
-                None => saved_turn_records(&store.read_history().map_err(load_fault)?.records, &id),
+                Some(j) => saved_turn_records(j.loaded_records(), &id, legacy.as_ref()),
+                None => saved_turn_records(
+                    &store.read_history().map_err(load_fault)?.records,
+                    &id,
+                    legacy.as_ref(),
+                ),
             }
         })
     }
@@ -392,15 +411,40 @@ fn tree_page_blocking(
     }))
 }
 
+pub(crate) fn origin_for(agent_id: &AgentId, source: &AgentSource) -> HistoryExecutionOrigin {
+    HistoryExecutionOrigin {
+        agent_id: agent_id.clone(),
+        source: source.clone(),
+        usage_scope: UsageScope::for_source(source),
+    }
+}
+
+pub(crate) fn resolve_record_execution(
+    record: &HistoryRecord,
+    legacy_origin: Option<&LegacyExecutionBaseline>,
+) -> Option<HistoryExecutionOrigin> {
+    record.execution.clone().or_else(|| {
+        let legacy = legacy_origin.filter(|l| record.position < l.end_position_exclusive)?;
+        Some(origin_for(&legacy.agent_id, &legacy.source))
+    })
+}
+
 /// Saved-result views use the same stable branch-relative positions as history
 /// pages and live events. The original on-disk envelopes are never rewritten.
-fn saved_turn_records(records: &[HistoryRecord], id: &TurnId) -> Result<Vec<HistoryRecord>, Fault> {
+fn saved_turn_records(
+    records: &[HistoryRecord],
+    id: &TurnId,
+    legacy: Option<&LegacyExecutionBaseline>,
+) -> Result<Vec<HistoryRecord>, Fault> {
     let tree = parse_tree(records)?;
     Ok(records
         .iter()
         .filter(|r| r.entry.turn_id() == Some(id))
         .map(|r| {
             let mut r = r.clone();
+            if r.execution.is_none() {
+                r.execution = resolve_record_execution(&r, legacy);
+            }
             r.position = tree.position(r.position as usize) as u64;
             r
         })

@@ -1,0 +1,381 @@
+//! Resume is probed before the business prompt. A definitive miss may rebind
+//! once; no outcome of run_turn ever enters the bootstrap path again.
+use super::*;
+use crate::session::history_projection::{
+    BootstrapError, ProjectionScope, pack_external_text_bootstrap, project_external_structured,
+    select_history,
+};
+
+fn interrupted() -> Fault {
+    err(
+        FaultKind::TurnModelRequestFailed,
+        "external Turn interrupted before dispatch",
+    )
+}
+
+// Setup has no business input, including the current-input footer of a text bootstrap.
+async fn prepare(
+    resources: &BoundExternalAgentResources,
+    req: &mut ExternalAgentTurnRequest,
+) -> ExternalPrepareOutcome {
+    let prompt = std::mem::take(&mut req.prompt_text);
+    let history = if matches!(
+        req.history_mode,
+        ExternalTurnHistoryMode::TextBootstrap { .. }
+    ) {
+        Some(std::mem::replace(
+            &mut req.history_mode,
+            ExternalTurnHistoryMode::Fresh,
+        ))
+    } else {
+        None
+    };
+    let outcome = resources.runner.prepare_session(req).await;
+    req.prompt_text = prompt;
+    if let Some(history) = history {
+        req.history_mode = history;
+    }
+    outcome
+}
+
+fn bootstrap(
+    session: &SessionController,
+    req: &ExternalAgentTurnRequest,
+    resources: &BoundExternalAgentResources,
+) -> Result<(ExternalTurnHistoryMode, ExternalHistoryCoverage), Fault> {
+    let invalid = || {
+        err(
+            FaultKind::SessionHistoryLoadFailed,
+            "invalid external bootstrap history",
+        )
+    };
+    // The frame serializer may consult live team/prompt owners; invoke it outside the Session lock.
+    let (entries, tree, start_record, history_scope, bootstrap_fit) = {
+        let state = session.lock();
+        let active = state.runner.active.as_ref().expect("owned Turn");
+        (
+            state.transcript.records.clone().ok_or_else(invalid)?,
+            state.transcript.tree.clone(),
+            active.start_record,
+            active.history_scope,
+            active.bootstrap_fit,
+        )
+    };
+    let selection = select_history(
+        &entries,
+        &tree,
+        ProjectionScope::PriorToTurn {
+            end_record_exclusive: start_record,
+        },
+        history_scope,
+    )
+    .map_err(|_| invalid())?;
+    if selection.items.is_empty() {
+        return Ok((ExternalTurnHistoryMode::Fresh, selection.coverage));
+    }
+    if resources.capabilities.structured_history_replay {
+        let entries = project_external_structured(&selection).map_err(|_| invalid())?;
+        return Ok((
+            ExternalTurnHistoryMode::StructuredBootstrap { entries },
+            selection.coverage,
+        ));
+    }
+    let limit = resources.runner.text_bootstrap_limit_bytes();
+    let packed = pack_external_text_bootstrap(
+        &selection,
+        &req.prompt_text,
+        bootstrap_fit,
+        limit,
+        |text, _, writer| {
+            resources.runner.write_text_bootstrap_frame(
+                &req.turn_id,
+                text,
+                &req.prompt_fragments,
+                writer,
+            )
+        },
+    )
+    .map_err(|error| {
+        let kind = match error {
+            BootstrapError::CapacityExceeded(_) => FaultKind::SessionHistoryCapacityExceeded,
+            BootstrapError::InvalidHistory => FaultKind::SessionHistoryLoadFailed,
+            _ => FaultKind::TurnInternalUnexpected,
+        };
+        err(kind, error.to_string())
+    })?;
+    debug_assert!(packed.payload_bytes <= limit);
+    Ok((
+        ExternalTurnHistoryMode::TextBootstrap {
+            packed_prompt: packed.text,
+        },
+        packed.coverage,
+    ))
+}
+
+impl SessionController {
+    pub(super) fn external_sink(
+        self: &Arc<Self>,
+        turn_id: &TurnId,
+        resources: &BoundExternalAgentResources,
+        cancellation: &CancellationToken,
+        steer_tx: mpsc::Sender<()>,
+    ) -> Arc<SessionExternalAgentSink> {
+        Arc::new(SessionExternalAgentSink {
+            session: self.clone(),
+            turn_id: turn_id.clone(),
+            resources: resources.clone(),
+            cancellation: cancellation.clone(),
+            coordinator: ExternalTurnCoordinator::default(),
+            steer_tx,
+            callbacks: tokio::sync::RwLock::new(true),
+        })
+    }
+
+    async fn begin_external(
+        &self,
+        resources: &BoundExternalAgentResources,
+        req: &mut ExternalAgentTurnRequest,
+    ) -> Result<bool, Fault> {
+        let instance = resources.runner.extension_instance_id();
+        let _io = self.metadata_lock.lock().await;
+        let (checkpoint, valid) = {
+            let state = self.lock();
+            let active = state
+                .runner
+                .active
+                .as_ref()
+                .filter(|a| a.info.id == req.turn_id && a.external_current(&state))
+                .ok_or_else(interrupted)?;
+            let checkpoint = ExternalCheckpoint::current(&state);
+            let ExternalContinuity::Confirmed { reference, .. } = &checkpoint.continuity else {
+                return Ok(false);
+            };
+            if active.history_scope == HistoryScope::FullRawRoute {
+                return Err(err(
+                    FaultKind::SessionConfigInvalid,
+                    "full_raw_route requires reset_remote: true before resuming a confirmed external session",
+                ));
+            }
+            let valid = checkpoint.valid_prefix(&state, active.start_record)
+                && resources.capabilities.accepts_checkpoint(
+                    &active.info.config.source,
+                    &resources.resume_domain,
+                    instance,
+                    reference,
+                    checkpoint.instance,
+                );
+            (checkpoint, valid)
+        };
+        self.save_external_checkpoint(ExternalCheckpoint::empty())
+            .await?;
+        if !valid {
+            return Ok(true);
+        }
+        let mut state = self.lock();
+        let active = state.runner.active.as_mut().expect("owned Turn");
+        if let ExternalContinuity::Confirmed {
+            reference,
+            coverage,
+            ..
+        } = &checkpoint.continuity
+        {
+            req.history_mode = ExternalTurnHistoryMode::Resume {
+                reference: reference.clone(),
+            };
+            active.external_turn.coverage = Some(*coverage);
+            active.external_turn.register_remote(reference.clone());
+            active.external_turn.resume = Some(checkpoint);
+        }
+        Ok(false)
+    }
+
+    async fn rebind_external(
+        &self,
+        binding: crate::PreparedTurnBinding,
+        req: &mut ExternalAgentTurnRequest,
+    ) -> Result<BoundExternalAgentResources, Fault> {
+        let (old, config) = {
+            let _io = self.metadata_lock.lock().await;
+            let mut state = self.lock();
+            let active = state
+                .runner
+                .active
+                .as_ref()
+                .filter(|a| a.info.id == req.turn_id && a.external_current(&state))
+                .ok_or_else(interrupted)?;
+            if active.external_turn.observed != HostObservedDelivery::NotStarted {
+                return Err(err(
+                    FaultKind::TurnModelRequestFailed,
+                    "remote session missing after possible dispatch; input was not resent",
+                ));
+            }
+            let old = state.external.invalidate();
+            let state = &mut *state;
+            let active = state.runner.active.as_mut().expect("owned Turn");
+            active.external_turn = ExternalTurnState::default();
+            active.turn_invalidation_epoch = state.external.invalidation_epoch;
+            active.remote_generation = state.external.next_remote_generation;
+            active.info.context_used_tokens = None;
+            active.info.context_window_tokens = None;
+            req.remote_generation = active.remote_generation;
+            req.history_mode = ExternalTurnHistoryMode::Fresh;
+            (old, active.info.config.clone())
+        };
+        self.close_external_generation_owned(old);
+        if req.cancellation.is_cancelled() {
+            return Err(interrupted());
+        }
+        let binding = binding.for_external_rebind(req.remote_generation);
+        let rebound = self.prepare_resources(&config, binding.clone()).await;
+        let handles = binding.take_rebound_cleanup();
+        self.lock()
+            .runner
+            .active
+            .as_mut()
+            .expect("owned Turn")
+            .tool_cleanup
+            .extend(handles);
+        let PreparedTurnResources::ExternalAgent(resources) = rebound? else {
+            return Err(source_mismatch());
+        };
+        Ok(resources)
+    }
+
+    fn check_dispatch(&self, req: &ExternalAgentTurnRequest) -> Result<(), Fault> {
+        let state = self.lock();
+        if req.cancellation.is_cancelled()
+            || !state.runner.active.as_ref().is_some_and(|a| {
+                a.info.id == req.turn_id
+                    && a.external_current(&state)
+                    && a.remote_generation == req.remote_generation
+                    && a.info.state == TurnState::Running
+            })
+        {
+            return Err(interrupted());
+        }
+        Ok(())
+    }
+
+    pub(super) async fn dispatch_external(
+        self: &Arc<Self>,
+        resources: &mut BoundExternalAgentResources,
+        binding: crate::PreparedTurnBinding,
+        mut req: ExternalAgentTurnRequest,
+        sink: &mut Arc<SessionExternalAgentSink>,
+    ) -> Result<(), Fault> {
+        let mut rebind = self.begin_external(resources, &mut req).await?;
+        if matches!(req.history_mode, ExternalTurnHistoryMode::Resume { .. })
+            && resources.capabilities.separate_session_prepare
+        {
+            self.check_dispatch(&req)?;
+            match prepare(resources, &mut req).await {
+                ExternalPrepareOutcome::Ready => (),
+                ExternalPrepareOutcome::Failed(fault) => {
+                    if fault.kind() == Some(FaultKind::SessionConfigConflict) {
+                        self.lock()
+                            .runner
+                            .active
+                            .as_mut()
+                            .expect("owned Turn")
+                            .external_turn
+                            .identity_conflict = true;
+                    }
+                    return Err(fault);
+                }
+                ExternalPrepareOutcome::RemoteSessionNotFound { .. } => rebind = true,
+            }
+        }
+        if rebind {
+            *sink.callbacks.write().await = false;
+            *resources = self.rebind_external(binding, &mut req).await?;
+            *sink = self.external_sink(
+                &req.turn_id,
+                resources,
+                &req.cancellation,
+                sink.steer_tx.clone(),
+            );
+            req.sink = sink.clone();
+        }
+        if matches!(req.history_mode, ExternalTurnHistoryMode::Fresh) {
+            let (mode, coverage) = bootstrap(self, &req, resources)?;
+            req.history_mode = mode;
+            self.lock()
+                .runner
+                .active
+                .as_mut()
+                .expect("owned Turn")
+                .external_turn
+                .coverage = Some(coverage);
+            if resources.capabilities.separate_session_prepare {
+                self.check_dispatch(&req)?;
+                match prepare(resources, &mut req).await {
+                    ExternalPrepareOutcome::Ready => (),
+                    ExternalPrepareOutcome::Failed(fault) => return Err(fault),
+                    ExternalPrepareOutcome::RemoteSessionNotFound { reason } => {
+                        return Err(err(FaultKind::TurnModelRequestFailed, reason));
+                    }
+                }
+            }
+        }
+        self.check_dispatch(&req)?;
+        {
+            let mut state = self.lock();
+            let turn = &mut state
+                .runner
+                .active
+                .as_mut()
+                .expect("owned Turn")
+                .external_turn;
+            if turn.identity_conflict {
+                return Err(source_mismatch());
+            }
+            turn.entering_runner();
+        }
+        let settlement = resources.runner.run_turn(req).await;
+        *sink.callbacks.write().await = false;
+        let instance = resources.runner.extension_instance_id();
+        let mut state = self.lock();
+        let active = state.runner.active.as_mut().expect("owned Turn");
+        active.external_turn.record_settlement(
+            settlement,
+            resources,
+            &active.info.config.source,
+            instance,
+        )
+    }
+    pub(super) fn has_pending_external_agent_steering(&self, turn_id: &TurnId) -> bool {
+        self.external_agent_steering_ready(&self.lock(), turn_id)
+    }
+
+    fn external_agent_steering_ready(&self, state: &SessionState, turn_id: &TurnId) -> bool {
+        let has_running_tools = state.live_output.turns.get(turn_id).is_some_and(|out| {
+            out.tools
+                .values()
+                .any(|t| t.data.state.state != ToolCallState::Finished && t.data.result.is_none())
+        });
+        self.schedulable(state)
+            && !has_running_tools
+            && state
+                .runner
+                .active
+                .as_ref()
+                .is_some_and(|a| &a.info.id == turn_id && a.info.state == TurnState::Running)
+            && state.inbox.has_any_next_step()
+    }
+
+    pub(super) fn consume_external_agent_steering(&self, turn_id: &TurnId) -> Option<String> {
+        let (text, records) = {
+            let mut state = self.lock();
+            if !self.external_agent_steering_ready(&state, turn_id) {
+                return None;
+            }
+            let batch = take_batch(&mut state, false, turn_id);
+            let text = format_external_agent_input_batch(&batch);
+            let records = self.accept_bound_inputs(&mut state, batch);
+            self.publish(&mut state);
+            (text, records)
+        };
+        diagnostic::emit(records);
+        (!text.trim().is_empty()).then_some(text)
+    }
+}

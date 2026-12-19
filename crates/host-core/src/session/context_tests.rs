@@ -3,14 +3,17 @@
 //! backend wraps the real journal, including its original-range reconciliation.
 use super::*;
 use crate::extensions::ExternalResumeDomain;
+use crate::session::runner::external_agent::ExternalCheckpoint;
 use crate::storage::testing::read_history_bytes;
 use crate::storage::{AgentData, AgentRecord, DataRoot, HostRecord, SessionData};
 use crate::{
-    BoundExternalAgentResources, ExternalAgentCompactionFuture, ExternalAgentCompactionResult,
-    ExternalAgentResourceFuture, ExternalAgentRunner, ExternalAgentTurnRequest,
-    PreparedTurnBinding,
+    BoundExternalAgentResources, ExternalAgentCapabilities, ExternalAgentCompactionFuture,
+    ExternalAgentCompactionResult, ExternalAgentResourceFuture, ExternalAgentRunner,
+    ExternalAgentTurnRequest, ExternalPrepareOutcome, ExternalTurnHistoryMode,
+    ExternalTurnSettlement, PreparedTurnBinding, RemoteContinuityEvidence,
     backend::{JournalHistory, TestAppendFault},
 };
+use futures_util::future::BoxFuture;
 use minicore_host_runtime::{
     AssistantHistory,
     model::{
@@ -39,6 +42,11 @@ struct ScriptedModel {
     ordinary: AtomicUsize,
     utility: AtomicUsize,
     external_turns: AtomicUsize,
+    instance: Mutex<Option<u64>>,
+    mismatched_prepare: AtomicBool,
+    conflicting_callback: AtomicBool,
+    mismatched_reply: AtomicBool,
+    last_dispatch: Mutex<Option<(u64, ExternalTurnHistoryMode)>>,
     driver_missing: AtomicBool,
     closed: AtomicUsize,
     cancel_compaction: AtomicBool,
@@ -91,75 +99,155 @@ fn reported_response(loop_id: LoopId, prompt_tokens: u64) -> HistoryItem {
 }
 
 impl ExternalAgentRunner for ScriptedModel {
+    fn extension_instance_id(&self) -> Option<u64> {
+        *self.instance.lock().unwrap()
+    }
     fn descriptor(&self) -> &ModelDescriptor {
         &self.descriptor
     }
     fn usage_source(&self) -> Option<&minicore_host_runtime::model::ModelUsageSource> {
         None
     }
-    fn run_turn(
-        self: Arc<Self>,
-        request: ExternalAgentTurnRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<(), Fault>> + Send>> {
+    fn prepare_session<'a>(
+        &'a self,
+        request: &'a ExternalAgentTurnRequest,
+    ) -> BoxFuture<'a, ExternalPrepareOutcome> {
         Box::pin(async move {
-            let sink = request.sink;
-            if matches!(self.resume_domain, ExternalResumeDomain::Required(_)) {
-                self.external_turns.fetch_add(1, Ordering::SeqCst);
-                sink.begin_model_step();
-                sink.report_context_usage(1200, Some(8000));
-                self.compact_entered.add_permits(1);
-                tokio::select! {
-                    _ = request.cancellation.cancelled() => {}
-                    permit = self.compact_release.acquire() => {
-                        permit.unwrap().forget();
-                        sink.commit_history_items(vec![reported_response(request.loop_id, 1200)])
-                            .await?;
-                        assert!(sink.try_complete_turn().await?.is_none());
-                    }
+            assert!(request.prompt_text.is_empty());
+            if matches!(self.resume_domain, ExternalResumeDomain::Unscoped) {
+                let mut reference = Self::reference(&request.history_mode);
+                if self.mismatched_prepare.load(Ordering::SeqCst) {
+                    reference.session_id.push_str("-other");
                 }
-                if self.fail_cleanup {
-                    let fault = Fault::new(FaultKind::HostLifecycleUnavailable, "unconfirmed exit");
-                    sink.record_unconfirmed_cleanup(fault.clone());
-                    return Err(fault);
-                }
-                return Ok(());
+                request.sink.register_provisional_remote(reference);
             }
-            sink.record_external_session(ExternalSessionRef {
+            ExternalPrepareOutcome::Ready
+        })
+    }
+    fn run_turn(&self, request: ExternalAgentTurnRequest) -> BoxFuture<'_, ExternalTurnSettlement> {
+        Box::pin(async move {
+            let mut reference = Self::reference(&request.history_mode);
+            if self.conflicting_callback.load(Ordering::SeqCst) {
+                let mut other = reference.clone();
+                other.session_id.push_str("-other");
+                request.sink.register_provisional_remote(other);
+                request.sink.register_provisional_remote(reference.clone());
+            }
+            if self.mismatched_reply.load(Ordering::SeqCst) {
+                reference.session_id.push_str("-other");
+            }
+            let result = self.run_script(request).await;
+            let delivered = result.is_ok();
+            ExternalTurnSettlement {
+                result,
+                delivery: if delivered {
+                    RemoteDeliveryState::Delivered
+                } else {
+                    RemoteDeliveryState::UncertainOrInterrupted
+                },
+                continuity: if delivered
+                    && matches!(self.resume_domain, ExternalResumeDomain::Unscoped)
+                {
+                    RemoteContinuityEvidence::Confirmed {
+                        reference,
+                        capability: self.capabilities().resume_capability,
+                    }
+                } else {
+                    RemoteContinuityEvidence::None
+                },
+            }
+        })
+    }
+}
+
+impl ScriptedModel {
+    fn capabilities(&self) -> ExternalAgentCapabilities {
+        ExternalAgentCapabilities {
+            resume_capability: if self.extension_instance_id().is_some() {
+                ExternalResumeCapability::ProcessLocal
+            } else {
+                ExternalResumeCapability::Durable
+            },
+            separate_session_prepare: true,
+            compaction: true,
+            ..Default::default()
+        }
+    }
+    fn reference(mode: &ExternalTurnHistoryMode) -> ExternalSessionRef {
+        match mode {
+            ExternalTurnHistoryMode::Resume { reference } => reference.clone(),
+            ExternalTurnHistoryMode::Fresh
+            | ExternalTurnHistoryMode::StructuredBootstrap { .. }
+            | ExternalTurnHistoryMode::TextBootstrap { .. } => ExternalSessionRef {
                 resume_domain: None,
                 external_agent: agy(),
                 session_id: "fixture-external-session".into(),
-            })
-            .await?;
+            },
+        }
+    }
+
+    async fn run_script(&self, request: ExternalAgentTurnRequest) -> Result<(), Fault> {
+        *self.last_dispatch.lock().unwrap() =
+            Some((request.remote_generation, request.history_mode));
+        let sink = request.sink;
+        sink.mark_business_input_dispatched();
+        if matches!(self.resume_domain, ExternalResumeDomain::Required(_)) {
+            self.external_turns.fetch_add(1, Ordering::SeqCst);
             sink.begin_model_step();
-            match self.external_turns.fetch_add(1, Ordering::SeqCst) {
-                0 => {}
-                1 => {
-                    sink.report_external_title("Fixture External Title".into());
-                    sink.report_context_usage(278_862, Some(512_000));
+            sink.report_context_usage(1200, Some(8000));
+            self.compact_entered.add_permits(1);
+            let result = tokio::select! {
+                _ = request.cancellation.cancelled() => Err(Fault::new(FaultKind::TurnModelRequestFailed, "fixture Turn interrupted")),
+                permit = self.compact_release.acquire() => {
+                    permit.unwrap().forget();
+                    sink.commit_history_items(vec![reported_response(request.loop_id, 1200)])
+                        .await?;
+                    assert!(sink.try_complete_turn().await?.is_none());
+                    Ok(())
                 }
-                2 => {
-                    sink.report_context_usage(90_000, Some(512_000));
-                    sink.report_external_compaction();
-                    self.compact_entered.add_permits(1);
-                    self.compact_release.acquire().await.unwrap().forget();
-                }
-                3 => {
-                    // Both reports arrive before the metadata task can complete.
-                    sink.report_context_usage(1, Some(512_000));
-                    sink.report_context_usage(0, Some(512_000));
-                }
-                _ => unreachable!("unexpected fixture Turn"),
+            };
+            if self.fail_cleanup {
+                let fault = Fault::new(FaultKind::HostLifecycleUnavailable, "unconfirmed exit");
+                sink.record_unconfirmed_cleanup(fault.clone());
+                return Err(fault);
             }
-            sink.commit_history_items(vec![reported_response(request.loop_id, 1_820_000)])
-                .await?;
-            let _ = sink.try_complete_turn().await?;
-            Ok(())
-        })
+            return result;
+        }
+        sink.begin_model_step();
+        match self.external_turns.fetch_add(1, Ordering::SeqCst) {
+            0 => {}
+            1 => {
+                sink.report_external_title("Fixture External Title".into());
+                sink.report_context_usage(278_862, Some(512_000));
+            }
+            2 => {
+                sink.report_context_usage(90_000, Some(512_000));
+                sink.report_external_compaction();
+                self.compact_entered.add_permits(1);
+                self.compact_release.acquire().await.unwrap().forget();
+            }
+            3 => {
+                // The final report, including zero, wins at settlement.
+                sink.report_context_usage(1, Some(512_000));
+                sink.report_context_usage(0, Some(512_000));
+            }
+            _ => unreachable!("unexpected fixture Turn"),
+        }
+        sink.commit_history_items(vec![reported_response(request.loop_id, 1_820_000)])
+            .await?;
+        assert!(sink.try_complete_turn().await?.is_none());
+        Ok(())
     }
 }
 
 struct Resources(Arc<ScriptedModel>);
 impl ResourceResolver for Resources {
+    fn external_resume_binding(
+        &self,
+        _: &AgentSource,
+    ) -> Option<(ExternalAgentCapabilities, Option<u64>)> {
+        Some((self.0.capabilities(), self.0.extension_instance_id()))
+    }
     fn external_resume_domain(&self, _: &AgentSource) -> ExternalResumeDomain {
         self.0.resume_domain.clone()
     }
@@ -174,7 +262,7 @@ impl ResourceResolver for Resources {
             ))
         }
     }
-    fn close_external_session(&self, _: &SessionId) {
+    fn close_external_session_generation(&self, _: &SessionId, _: u64) {
         self.0.closed.fetch_add(1, Ordering::SeqCst);
     }
     fn classify_config_change(
@@ -195,6 +283,7 @@ impl ResourceResolver for Resources {
     fn resolve<'a>(&'a self, _: &'a SessionConfig) -> ResourceFuture<'a> {
         Box::pin(async move {
             Ok(BoundResources {
+                replay_origin: None,
                 execution: ExecutionConfig::new(
                     self.0.clone(),
                     RuntimeReasoning::Auto,
@@ -215,7 +304,7 @@ impl ResourceResolver for Resources {
         Box::pin(async {
             Ok(Some(BoundExternalAgentResources {
                 resume_domain: self.0.resume_domain.clone(),
-                dynamic_prompt_fragments: false,
+                capabilities: self.0.capabilities(),
                 tools: None,
                 runner: self.0.clone(),
                 options: ExecutionOptions::default(),
@@ -385,12 +474,11 @@ fn scripted_fixture(
                 },
                 mode: StorageMode::Persistent,
                 config_revision: 0,
-                default_session_id: None,
             },
         ))
         .unwrap();
     let id = SessionId::new().unwrap();
-    let store = agent.session(id.clone(), StorageMode::Persistent).unwrap();
+    let store = host.session(id.clone(), StorageMode::Persistent);
     let record = SessionRecord::new(
         id,
         agent_id,
@@ -412,7 +500,9 @@ fn scripted_fixture(
             parent: None,
             delegation_root: None,
             closed: None,
-            external_session: None,
+            binding_revision: 0,
+            legacy_origin: None,
+            external_continuity: ExternalContinuity::None {},
             external_context: None,
         },
     );
@@ -430,6 +520,11 @@ fn scripted_fixture(
         ordinary: AtomicUsize::new(0),
         utility: AtomicUsize::new(0),
         external_turns: AtomicUsize::new(0),
+        instance: Mutex::new(None),
+        mismatched_prepare: AtomicBool::new(false),
+        conflicting_callback: AtomicBool::new(false),
+        mismatched_reply: AtomicBool::new(false),
+        last_dispatch: Mutex::new(None),
         driver_missing: AtomicBool::new(false),
         closed: AtomicUsize::new(0),
         cancel_compaction: AtomicBool::new(false),
@@ -456,6 +551,7 @@ fn scripted_fixture(
         access,
         Arc::new(Resources(model.clone())),
         Arc::new(AtomicBool::new(true)),
+        0,
         false, // This fixture has just created the durable record.
     );
     // Fixture construction only, before publication and before any execution.
@@ -529,17 +625,15 @@ async fn failed_turn_save_sets_block_reason_and_resume_reloads_validated_history
     })
     .await;
     // Wait for Turn 1's asynchronous flushes to commit on disk.
-    let turn1_bytes = {
-        let mut out = Vec::new();
-        for _ in 0..100 {
-            out = read_history_bytes(fixture.store.canonical_path().join("history.jsonl")).unwrap();
-            if fixture.backend.appends.load(Ordering::SeqCst) >= 2 && !out.is_empty() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        out
-    };
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        fixture.session.wait_quiescent_owned(),
+    )
+    .await
+    .unwrap();
+    assert!(fixture.backend.appends.load(Ordering::SeqCst) >= 2);
+    let turn1_bytes =
+        read_history_bytes(fixture.store.canonical_path().join("history.jsonl")).unwrap();
     assert!(!turn1_bytes.is_empty());
 
     fixture.backend.armed.store(true, Ordering::SeqCst);
@@ -599,10 +693,8 @@ async fn compaction_candidate_is_not_a_committed_projection_during_pending_or_fa
         .compact(
             &fixture.connection.caller(),
             CompactRequest {
-                target: SessionRef {
-                    agent_id: fixture.session.agent_id.clone(),
-                    session_id: fixture.session.id.clone(),
-                },
+                binding: BindingExpectation::Current {},
+                target: (&fixture.session.id).into(),
                 operation_id: OperationId::new().unwrap(),
             },
         )
@@ -657,10 +749,8 @@ async fn compaction_candidate_is_not_a_committed_projection_during_pending_or_fa
         .compact(
             &fixture.connection.caller(),
             CompactRequest {
-                target: SessionRef {
-                    agent_id: fixture.session.agent_id.clone(),
-                    session_id: fixture.session.id.clone(),
-                },
+                binding: BindingExpectation::Current {},
+                target: (&fixture.session.id).into(),
                 operation_id: OperationId::new().unwrap(),
             },
         )
@@ -756,6 +846,91 @@ fn compacted_native_suffix_is_not_current_occupancy_until_a_new_request() {
     assert_eq!(occupancy.used_tokens, Some(250));
 }
 
+#[tokio::test]
+async fn remote_identity_conflicts_cannot_confirm_even_after_coordinator_completion() {
+    for callback in [false, true] {
+        let f = fixture_for(agy());
+        f.model
+            .conflicting_callback
+            .store(callback, Ordering::SeqCst);
+        f.model.mismatched_reply.store(!callback, Ordering::SeqCst);
+        send(&f);
+        f.session.wait_quiescent_owned().await;
+        assert_eq!(
+            f.session.lock().runner.last_outcome,
+            Some(TurnOutcome::Completed)
+        );
+        assert!(matches!(
+            f.session.lock().external.current(),
+            ExternalContinuity::None {}
+        ));
+        assert!(matches!(
+            f.store.load().unwrap().data.external_continuity,
+            ExternalContinuity::None {}
+        ));
+        assert_eq!(f.model.closed.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn resume_prepare_identity_mismatch_closes_generation_before_business_dispatch() {
+    let f = fixture_for(agy());
+    send(&f);
+    f.session.wait_quiescent_owned().await;
+    assert!(matches!(
+        f.session.lock().external.current(),
+        ExternalContinuity::Confirmed { .. }
+    ));
+    f.model.mismatched_prepare.store(true, Ordering::SeqCst);
+    send(&f);
+    f.session.wait_quiescent_owned().await;
+    assert_eq!(f.model.external_turns.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        f.session.lock().runner.last_outcome,
+        Some(TurnOutcome::Failed)
+    );
+    assert!(matches!(
+        f.store.load().unwrap().data.external_continuity,
+        ExternalContinuity::None {}
+    ));
+    assert_eq!(f.model.closed.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn process_local_context_and_compaction_reject_replacement_before_next_turn() {
+    let f = fixture_for(agy());
+    *f.model.instance.lock().unwrap() = Some(41);
+    for _ in 0..2 {
+        send(&f);
+        f.session.wait_quiescent_owned().await;
+    }
+    let occupancy = read(&f).await.data.occupancy.unwrap();
+    assert_eq!(occupancy.source, ContextOccupancySource::ExternalReported);
+    assert_eq!(occupancy.used_tokens, Some(278_862));
+    assert_eq!(
+        ExternalCheckpoint::current(&f.session.lock()).instance,
+        Some(41)
+    );
+    for instance in [Some(42), None] {
+        *f.model.instance.lock().unwrap() = instance;
+        assert!(read(&f).await.data.occupancy.is_none());
+        let fault = f
+            .session
+            .compact(
+                &f.connection.caller(),
+                CompactRequest {
+                    binding: BindingExpectation::Current {},
+                    target: (&f.session.id).into(),
+                    operation_id: OperationId::new().unwrap(),
+                },
+            )
+            .unwrap_err();
+        assert_eq!(fault.kind(), Some(FaultKind::SessionConfigInvalid));
+        assert!(f.session.lock().compactor.active.is_none());
+        assert_eq!(f.model.compact_entered.available_permits(), 0);
+    }
+}
+
 async fn external_fixture_with_occupancy() -> Fixture {
     let fixture = fixture_for(agy());
     for _ in 0..2 {
@@ -763,6 +938,10 @@ async fn external_fixture_with_occupancy() -> Fixture {
         fixture.session.wait_quiescent_owned().await;
     }
     let saved = fixture.store.load().unwrap();
+    assert!(matches!(
+        saved.data.external_continuity,
+        ExternalContinuity::Confirmed { .. }
+    ));
     assert_eq!(saved.data.external_context.unwrap().used_tokens, 278_862);
     fixture
 }
@@ -773,7 +952,8 @@ fn request_external_compaction(fixture: &Fixture) {
         .compact(
             &fixture.connection.caller(),
             CompactRequest {
-                target: fixture.session.session_ref(),
+                binding: BindingExpectation::Current {},
+                target: (&fixture.session.id).into(),
                 operation_id: OperationId::new().unwrap(),
             },
         )
@@ -797,21 +977,15 @@ async fn cancelled_external_compaction_cannot_restore_reported_occupancy() {
         }
     ));
     assert!(fixture.session.lock().external.context.is_none());
-    assert!(
-        fixture
-            .store
-            .load()
-            .unwrap()
-            .data
-            .external_context
-            .is_none()
-    );
+    let saved = fixture.store.load().unwrap().data;
+    assert_eq!(saved.external_continuity, ExternalContinuity::None {});
+    assert!(saved.external_context.is_none());
 }
 
 #[tokio::test]
 async fn missing_driver_keeps_cold_history_readable_but_rejects_execution() {
     let fixture = external_fixture_with_occupancy().await;
-    let target = fixture.session.session_ref();
+    let target = SessionTarget::from(&fixture.session.id);
     fixture.session.begin_host_shutdown_owned(true);
     fixture
         .session
@@ -867,6 +1041,7 @@ async fn missing_driver_keeps_cold_history_readable_but_rejects_execution() {
         .compact(
             &caller,
             CompactRequest {
+                binding: BindingExpectation::Current {},
                 target: target.clone(),
                 operation_id: OperationId::new().unwrap(),
             },
@@ -877,6 +1052,7 @@ async fn missing_driver_keeps_cold_history_readable_but_rejects_execution() {
             &caller,
             &target,
             SessionForkRequest {
+                binding: BindingExpectation::Current {},
                 operation_id: OperationId::new().unwrap(),
                 turn_id: None,
                 placement: SessionForkPlacement::Child,
@@ -891,7 +1067,7 @@ async fn missing_driver_keeps_cold_history_readable_but_rejects_execution() {
                 operation_id: OperationId::new().unwrap(),
                 target: AgentRef {
                     host_id: host.info(&caller).unwrap().host_id,
-                    agent_id: target.agent_id,
+                    agent_id: session.agent_id(),
                 },
                 mode: None,
                 overrides: None,
@@ -918,8 +1094,9 @@ async fn driver_classifies_remote_binding_changes_before_durable_commit() {
             .update_control(
                 &fixture.connection.caller(),
                 SessionUpdateRequest {
+                    binding: BindingExpectation::Current {},
                     operation_id: OperationId::new().unwrap(),
-                    target: session.session_ref(),
+                    target: (&session.id).into(),
                     expected_config_revision: revision,
                     changes: SessionUpdateChanges {
                         config: SessionConfigPatch {
@@ -934,15 +1111,19 @@ async fn driver_classifies_remote_binding_changes_before_durable_commit() {
             .unwrap();
         let saved = fixture.store.load().unwrap().data;
         assert_eq!(
-            saved.external_session,
-            (!invalidate).then(|| original.external_session.clone().unwrap())
+            saved.external_continuity,
+            if invalidate {
+                ExternalContinuity::None {}
+            } else {
+                original.external_continuity.clone()
+            }
         );
         assert_eq!(
             saved.external_context,
             (!invalidate).then(|| original.external_context.clone().unwrap())
         );
         let state = session.lock();
-        assert_eq!(state.external.session, saved.external_session);
+        assert_eq!(state.external.continuity, saved.external_continuity);
         assert_eq!(state.external.context, saved.external_context);
         assert_eq!(state.binding_epoch, epoch + u64::from(invalidate));
         assert_eq!(
@@ -975,7 +1156,13 @@ async fn external_cleanup_failure_preserves_outcome_and_blocks_reloaded_driver()
         if outcome == TurnOutcome::Cancelled {
             fixture
                 .session
-                .cancel(&caller, Some(&id), true, None)
+                .cancel(
+                    &caller,
+                    Some(&id),
+                    true,
+                    None,
+                    BindingExpectation::Current {},
+                )
                 .unwrap();
         } else {
             fixture.model.compact_release.add_permits(1);
@@ -1009,7 +1196,8 @@ async fn external_cleanup_failure_preserves_outcome_and_blocks_reloaded_driver()
             .compact(
                 &caller,
                 CompactRequest {
-                    target: fixture.session.session_ref(),
+                    binding: BindingExpectation::Current {},
+                    target: (&fixture.session.id).into(),
                     operation_id: OperationId::new().unwrap(),
                 },
             )
@@ -1034,7 +1222,8 @@ async fn external_compaction_reap_failure_blocks_reloaded_turn_and_second_compac
         .compact(
             &caller,
             CompactRequest {
-                target: session.session_ref(),
+                binding: BindingExpectation::Current {},
+                target: (&session.id).into(),
                 operation_id: OperationId::new().unwrap(),
             },
         )
@@ -1061,6 +1250,18 @@ async fn external_compaction_reap_failure_blocks_reloaded_turn_and_second_compac
         } if fault.kind() == Some(FaultKind::SessionCompactionFailed)
     ));
 
+    // A failed dispatch invalidates the remote. Establish a new checkpoint first.
+    session.wait_quiescent_owned().await;
+    assert_eq!(
+        fixture.store.load().unwrap().data.external_continuity,
+        ExternalContinuity::None {}
+    );
+    send(&fixture);
+    session.wait_quiescent_owned().await;
+    assert!(matches!(
+        fixture.model.last_dispatch.lock().unwrap().as_ref(),
+        Some((_, ExternalTurnHistoryMode::TextBootstrap { .. }))
+    ));
     check_reap_failure(fixture, REAP_FAILURE).await;
 }
 
@@ -1083,7 +1284,8 @@ async fn check_reap_failure(fixture: Fixture, fail_mode: usize) {
         .compact(
             &caller,
             CompactRequest {
-                target: session.session_ref(),
+                binding: BindingExpectation::Current {},
+                target: (&session.id).into(),
                 operation_id: OperationId::new().unwrap(),
             },
         )
@@ -1166,7 +1368,8 @@ async fn check_reap_failure(fixture: Fixture, fail_mode: usize) {
             .control(
                 &caller,
                 SessionControlRequest {
-                    target: session.session_ref(),
+                    binding: BindingExpectation::Current {},
+                    target: (&session.id).into(),
                     operation_id: OperationId::new().unwrap(),
                 },
                 SessionControlAction::Load,
@@ -1187,7 +1390,8 @@ async fn check_reap_failure(fixture: Fixture, fail_mode: usize) {
         .compact(
             &caller,
             CompactRequest {
-                target: session.session_ref(),
+                binding: BindingExpectation::Current {},
+                target: (&session.id).into(),
                 operation_id: OperationId::new().unwrap(),
             },
         )
@@ -1199,7 +1403,10 @@ async fn check_reap_failure(fixture: Fixture, fail_mode: usize) {
 async fn live_external_usage_precedes_remote_binding_but_saved_usage_requires_matching_domain() {
     for domain in [Some("domain-a".into()), None] {
         let fixture = start_unbound_turn(domain, false).await;
-        assert!(fixture.session.lock().external.session.is_none());
+        assert_eq!(
+            fixture.session.lock().external.current(),
+            &ExternalContinuity::None {}
+        );
         let live = read(&fixture).await.data;
         let turn = live.active_turn.unwrap();
         assert_eq!(turn.context_used_tokens, Some(1200));
@@ -1216,36 +1423,60 @@ async fn live_external_usage_precedes_remote_binding_but_saved_usage_requires_ma
         let saved = external_fixture_with_occupancy().await;
         *saved.session.resources.lock().unwrap() = Some(fixture.session.resources_owned().unwrap());
         for domain in [None, Some("domain-b".into())] {
-            saved
-                .session
-                .lock()
-                .external
-                .session
-                .as_mut()
-                .unwrap()
-                .resume_domain = domain;
+            {
+                let mut state = saved.session.lock();
+                let ExternalContinuity::Confirmed { reference, .. } =
+                    &mut state.external.continuity
+                else {
+                    panic!("missing confirmed remote");
+                };
+                reference.resume_domain = domain;
+            }
             assert!(read(&saved).await.data.occupancy.is_none());
         }
     }
 }
 
 #[tokio::test]
-async fn wrong_remote_source_fails_turn_before_driver_dispatch() {
+async fn wrong_remote_source_is_rejected_before_dispatch_to_that_remote() {
     let fixture = fixture_for(agy());
-    fixture.session.lock().external.session = Some(ExternalSessionRef {
-        resume_domain: None,
-        external_agent: AgentSource::External("other".parse().unwrap()),
-        session_id: "wrong-source".into(),
-    });
     send(&fixture);
     fixture.session.wait_quiescent_owned().await;
-    let turns = fixture.session.turns(&fixture.connection.caller()).unwrap();
-    assert_eq!(turns[0].outcome, Some(TurnOutcome::Failed));
-    assert_eq!(
-        turns[0].fault.as_ref().unwrap().kind(),
-        Some(FaultKind::SessionConfigInvalid)
+    let generation = {
+        let mut state = fixture.session.lock();
+        let ExternalContinuity::Confirmed { reference, .. } = &mut state.external.continuity else {
+            panic!("missing confirmed remote");
+        };
+        reference.external_agent = AgentSource::External("other".parse().unwrap());
+        state.external.next_remote_generation
+    };
+    let fault = fixture
+        .session
+        .compact(
+            &fixture.connection.caller(),
+            CompactRequest {
+                target: (&fixture.session.id).into(),
+                binding: BindingExpectation::Current {},
+                operation_id: OperationId::new().unwrap(),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(fault.kind(), Some(FaultKind::SessionConfigInvalid));
+    assert_eq!(fixture.model.compact_entered.available_permits(), 0);
+
+    // A Turn can rebind from local history, but must never resume the wrong source.
+    send(&fixture);
+    fixture.session.wait_quiescent_owned().await;
+    assert_eq!(fixture.model.closed.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.model.external_turns.load(Ordering::SeqCst), 2);
+    assert!(
+        matches!(fixture.model.last_dispatch.lock().unwrap().as_ref(),
+        Some((next, ExternalTurnHistoryMode::TextBootstrap { .. })) if *next > generation)
     );
-    assert_eq!(fixture.model.external_turns.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        fixture.session.turns(&fixture.connection.caller()).unwrap()[1].outcome,
+        Some(TurnOutcome::Completed)
+    );
 }
 
 #[tokio::test]
@@ -1260,15 +1491,9 @@ async fn external_compaction_clears_durable_occupancy_before_dispatch() {
     .unwrap()
     .unwrap()
     .forget();
-    assert!(
-        fixture
-            .store
-            .load()
-            .unwrap()
-            .data
-            .external_context
-            .is_none()
-    );
+    let saved = fixture.store.load().unwrap().data;
+    assert_eq!(saved.external_continuity, ExternalContinuity::None {});
+    assert!(saved.external_context.is_none());
     assert_eq!(
         read(&fixture).await.data.occupancy.unwrap().source,
         ContextOccupancySource::Unknown
@@ -1331,7 +1556,8 @@ async fn external_compaction_preserves_facts_after_model_update_or_late_cancel()
             .compact(
                 &caller,
                 CompactRequest {
-                    target: session.session_ref(),
+                    binding: BindingExpectation::Current {},
+                    target: (&session.id).into(),
                     operation_id: operation_id.clone(),
                 },
             )
@@ -1349,7 +1575,8 @@ async fn external_compaction_preserves_facts_after_model_update_or_late_cancel()
                 .update_control(
                     &caller,
                     SessionUpdateRequest {
-                        target: session.session_ref(),
+                        binding: BindingExpectation::Current {},
+                        target: (&session.id).into(),
                         operation_id: OperationId::new().unwrap(),
                         expected_config_revision: before.data.config_revision,
                         changes: SessionUpdateChanges {
@@ -1368,7 +1595,8 @@ async fn external_compaction_preserves_facts_after_model_update_or_late_cancel()
                 .compact_cancel(
                     &caller,
                     CompactCancelRequest {
-                        target: session.session_ref(),
+                        binding: BindingExpectation::Current {},
+                        target: (&session.id).into(),
                         operation_id: OperationId::new().unwrap(),
                         target_operation_id: operation_id,
                     },
@@ -1416,50 +1644,46 @@ async fn external_compaction_preserves_facts_after_model_update_or_late_cancel()
 }
 
 #[tokio::test]
-async fn external_session_reference_save_failure_preserves_id_for_explicit_retry() {
-    let fixture = fixture_for(agy());
-    let reference = ExternalSessionRef {
-        resume_domain: None,
-        external_agent: agy(),
-        session_id: "created-upstream-before-first-prompt".into(),
-    };
-    fixture.session.lock().external.session = Some(reference.clone());
+async fn external_checkpoint_save_failure_preserves_confirmed_id_for_explicit_retry() {
+    let fixture = external_fixture_with_occupancy().await;
+    let session = &fixture.session;
+    let _io = session.metadata_lock.lock().await;
+    let checkpoint = ExternalCheckpoint::current(&session.lock());
+    session
+        .save_external_checkpoint(ExternalCheckpoint::empty())
+        .await
+        .unwrap();
     let path = fixture.store.canonical_path().join("session.json");
     let backup = fixture._directory.path().join("original-session.json");
     std::fs::rename(&path, &backup).unwrap();
     std::fs::create_dir(&path).unwrap();
 
-    let fault = fixture
-        .session
-        .save_external_session_reference()
+    let fault = session
+        .save_external_checkpoint(checkpoint.clone())
         .await
         .unwrap_err();
     assert_eq!(fault.kind(), Some(FaultKind::SessionHistoryWriteFailed));
     {
-        let state = fixture.session.lock();
-        assert_eq!(state.external.session.as_ref(), Some(&reference));
-        assert!(
-            state
-                .metadata
-                .record_base
-                .as_ref()
-                .unwrap()
-                .data
-                .external_session
-                .is_none()
-        );
+        let state = session.lock();
+        assert_eq!(state.external.current(), &ExternalContinuity::None {});
+        assert!(state.external.context.is_none());
+        let saved = &state.metadata.record_base.as_ref().unwrap().data;
+        assert_eq!(saved.external_continuity, ExternalContinuity::None {});
+        assert!(saved.external_context.is_none());
     }
 
     std::fs::remove_dir(&path).unwrap();
     std::fs::rename(&backup, &path).unwrap();
-    fixture
-        .session
-        .save_external_session_reference()
+    session
+        .save_external_checkpoint(checkpoint.clone())
         .await
         .unwrap();
+    let saved = fixture.store.load().unwrap().data;
+    assert_eq!(saved.external_continuity, checkpoint.continuity);
+    assert_eq!(saved.external_context, checkpoint.context);
     assert_eq!(
-        fixture.store.load().unwrap().data.external_session,
-        Some(reference)
+        session.lock().external.current(),
+        &saved.external_continuity
     );
 }
 
@@ -1478,6 +1702,13 @@ async fn external_occupancy_uses_only_reports_and_survives_reopen_until_model_ch
             .unwrap()
             .unwrap()
             .forget();
+            let saved = fixture.store.load().unwrap().data;
+            assert_eq!(saved.external_continuity, ExternalContinuity::None {});
+            assert!(saved.external_context.is_none());
+            assert!(matches!(
+                fixture.model.last_dispatch.lock().unwrap().as_ref(),
+                Some((_, ExternalTurnHistoryMode::Resume { .. }))
+            ));
             let live = read(&fixture).await.data;
             assert_eq!(live.active_turn.unwrap().context_used_tokens, None);
             assert_eq!(
@@ -1535,13 +1766,15 @@ async fn external_occupancy_uses_only_reports_and_survives_reopen_until_model_ch
         .tree_select(
             &caller,
             SessionTreeSelectRequest {
+                binding: BindingExpectation::Current {},
                 turn_id: None,
                 edit_prompt: false,
+                reset_remote: false,
             },
         )
         .await
         .unwrap_err();
-    assert_eq!(fault.kind(), Some(FaultKind::SessionConfigInvalid));
+    assert_eq!(fault.kind(), Some(FaultKind::SessionTreeUnsupported));
 
     let Fixture {
         _directory,
@@ -1570,6 +1803,7 @@ async fn external_occupancy_uses_only_reports_and_survives_reopen_until_model_ch
         access,
         resources,
         Arc::new(AtomicBool::new(true)),
+        0,
         true,
     );
     let _keep = (&_directory, &connection);
@@ -1616,7 +1850,8 @@ async fn external_occupancy_uses_only_reports_and_survives_reopen_until_model_ch
         .update_control(
             &caller,
             SessionUpdateRequest {
-                target: reopened.session_ref(),
+                binding: BindingExpectation::Current {},
+                target: (&reopened.id).into(),
                 operation_id: OperationId::new().unwrap(),
                 expected_config_revision: cold.data.config_revision,
                 changes: SessionUpdateChanges {

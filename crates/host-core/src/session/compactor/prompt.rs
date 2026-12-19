@@ -7,6 +7,7 @@ use minicore_host_runtime::{
 };
 use std::collections::BTreeSet;
 use std::time::Duration;
+use transcript::native::NativeProjection;
 
 pub(in crate::session) struct RequestHistory {
     raw: Arc<Vec<HistoryItem>>,
@@ -57,20 +58,38 @@ impl RequestHistory {
             .active
             .as_ref()
             .map(|a| prefix + a.start_history.saturating_sub(covered_index));
+        let mut usage_from = state
+            .transcript
+            .projection
+            .as_ref()
+            .map_or(0, |p| p.source_items);
+        // Stop at a foreign or unknown response even when an older model matches.
+        for (index, origin) in state
+            .transcript
+            .assistant_origins(state.legacy_origin.as_ref())
+        {
+            if index < usage_from {
+                break;
+            }
+            if !origin.is_some_and(|e| {
+                e.agent_id == state.binding.agent_id
+                    && e.source.is_native()
+                    && e.usage_scope == UsageScope::SingleRequest
+            }) {
+                usage_from = index + 1;
+                break;
+            }
+        }
         Ok(Self {
             raw: Arc::clone(&state.transcript.runtime_items),
             summary,
             input_provenance,
             revision: state.transcript.position,
             covered: covered_index,
-            usage_from: state
-                .transcript
-                .projection
-                .as_ref()
-                .map_or(0, |p| p.source_items),
+            usage_from,
             preserve_from: prefix + preserve.saturating_sub(covered_index),
             active_turn_start,
-            delegated_by: state.info.delegated_by.clone(),
+            delegated_by: None,
             previous_coverage: covered,
         })
     }
@@ -167,6 +186,7 @@ impl RequestHistory {
     async fn run_prompt(
         &self,
         prompt: &dyn PromptProvider,
+        target: NativeProjection,
         loop_id: LoopId,
         request_index: u32,
         model: &minicore_host_runtime::model::ModelDescriptor,
@@ -176,7 +196,7 @@ impl RequestHistory {
         deadline: tokio::time::Instant,
     ) -> Result<PreparedPrompt, PromptError> {
         let child = cancellation.child_token();
-        let prepare = prompt.prepare(PromptRequest {
+        let request = || PromptRequest {
             loop_id,
             request_index,
             history: self.view(),
@@ -185,7 +205,11 @@ impl RequestHistory {
             tools,
             cancellation: child.clone(),
             deadline,
-        });
+        };
+        let prepare = async {
+            let frame = prompt.prepare(request()).await?;
+            target.compose(request(), frame).await
+        };
         tokio::pin!(prepare);
         let _cancel = child.clone().drop_guard();
         let result = tokio::select! {
@@ -197,18 +221,28 @@ impl RequestHistory {
         self.input_provenance.project(self.view(), result?)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::session) async fn prepare_manual(
         &self,
         source: HistorySnapshot,
         resources: &crate::BoundCompactionResources,
+        session: &SessionController,
         loop_id: LoopId,
         settings: &CompactionSettings,
         cancellation: &CancellationToken,
         deadline: tokio::time::Instant,
     ) -> Result<Option<engine::CompactionPlan>, Fault> {
+        let projection = {
+            let state = session.lock();
+            if !self.matches(&state) {
+                return Err(stale());
+            }
+            NativeProjection::capture_for(&state, resources.replay_origin.as_ref())?
+        };
         let prompt = self
             .run_prompt(
                 resources.prompt.as_ref(),
+                projection,
                 loop_id,
                 0,
                 resources.model.descriptor(),
@@ -262,8 +296,7 @@ pub(in crate::session) fn is_authoritative_directive(
             if *message_kind == Some(AgentMessageKind::Result) {
                 return false;
             }
-            *relation == Some(AgentMessageRelation::Parent)
-                || (relation.is_none() && sender == parent)
+            sender == parent && matches!(relation, None | Some(AgentMessageRelation::Parent))
         }
     }
 }
@@ -343,7 +376,7 @@ impl SessionController {
         prompt_deadline: &mut tokio::time::Instant,
         options: &minicore_host_runtime::ExecutionOptions,
     ) -> Result<ModelRequest, Fault> {
-        let (history, loop_id, load_id, settings) = {
+        let (mut history, target, loop_id, load_id, settings) = {
             let state = self.lock();
             let active = state
                 .runner
@@ -353,6 +386,7 @@ impl SessionController {
                 .ok_or_else(stale)?;
             (
                 RequestHistory::new(&state)?,
+                NativeProjection::capture(&state)?,
                 active.loop_id,
                 active.info.load_id.clone(),
                 active.info.config.execution.compaction.clone(),
@@ -361,6 +395,7 @@ impl SessionController {
         let mut prompt = history
             .run_prompt(
                 execution.prompt(),
+                target,
                 loop_id,
                 request_index,
                 execution.descriptor(),
@@ -394,6 +429,11 @@ impl SessionController {
         else {
             return Ok(request);
         };
+        history.delegated_by = self
+            .resources_owned()?
+            .current()?
+            .team_manager()
+            .and_then(|team| team.live_parent(&self.id));
         let plan = plan.with_continuation(history.continuation_hint());
         if plan.covered().end <= usize::from(history.previous_coverage > 0) {
             return Ok(request);
@@ -424,9 +464,13 @@ impl SessionController {
         }
         drop(history);
         *prompt_deadline = clamp_deadline(options.deadline, options.prompt_timeout);
-        let (history, latest_config) = {
+        let (history, target, latest_config) = {
             let state = self.lock();
-            (RequestHistory::new(&state)?, state.info.config.clone())
+            (
+                RequestHistory::new(&state)?,
+                NativeProjection::capture(&state)?,
+                state.info.config.clone(),
+            )
         };
         if let Ok(resolver) = self.resources_owned()
             && let Some(refreshed) = resolver
@@ -439,6 +483,7 @@ impl SessionController {
         let mut prompt = history
             .run_prompt(
                 execution.prompt(),
+                target,
                 loop_id,
                 request_index,
                 execution.descriptor(),

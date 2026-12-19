@@ -25,7 +25,10 @@ fn idle_closed_memory_reclaims_bodies_and_root_without_a_runtime() {
                 content: Text::new("provided memory fixture context"),
             },
         )],
+        0,
         Arc::new(AtomicBool::new(true)),
+        0,
+        None,
     )
     .hold_root(Some(Arc::new(root)));
     let observer = session.subscribe_state(&connection.caller()).unwrap();
@@ -33,7 +36,7 @@ fn idle_closed_memory_reclaims_bodies_and_root_without_a_runtime() {
     assert_eq!(session.history(&connection.caller()).unwrap().len(), 1);
     assert!(DataRoot::acquire(dir.path().join("root")).is_err());
     let (_, records) = session
-        .begin_close_owned(OperationId::new().unwrap())
+        .begin_close_owned(OperationId::new().unwrap(), BindingExpectation::Current {})
         .unwrap();
     diagnostic::emit(records);
     assert!(session.release_closed_immediately_owned().unwrap());
@@ -85,7 +88,10 @@ async fn save_acknowledgement_does_not_replace_actual_worker_retirement() {
         }),
         Arc::new(MemoryHistory::default()),
         Vec::new(),
+        0,
         Arc::new(AtomicBool::new(true)),
+        0,
+        None,
     )
     .hold_root(Some(Arc::new(root)));
     let gate = Arc::new(Semaphore::new(0));

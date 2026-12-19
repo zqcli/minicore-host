@@ -35,19 +35,22 @@ impl SessionController {
             && !state.team.handoff_pending
     }
 
+    #[cfg(test)]
     pub(in crate::session) fn close_owned(
         &self,
         operation: OperationId,
     ) -> Result<(SessionCloseReceipt, Option<CancellationToken>, Vec<Record>), Fault> {
-        self.close_owned_inner(operation, false)
+        self.close_owned_inner(operation, false, BindingExpectation::Current {})
     }
 
     fn close_owned_inner(
         &self,
         operation: OperationId,
         idle_only: bool,
+        binding: BindingExpectation,
     ) -> Result<(SessionCloseReceipt, Option<CancellationToken>, Vec<Record>), Fault> {
         let mut state = self.lock();
+        Self::check_binding(&state, binding)?;
         Self::available(&state)?;
         if idle_only && !Self::idle_for_reclaim_locked(&state) {
             return Err(err(
@@ -74,7 +77,7 @@ impl SessionController {
             host_id: self.host_id.clone(),
             host_incarnation: self.incarnation.clone(),
             operation_id: operation,
-            agent_id: self.agent_id.clone(),
+            agent_id: state.binding.agent_id.clone(),
             session_id: self.id.clone(),
             result: SessionCloseResult {
                 lifecycle: match state.lifecycle.lifecycle {
@@ -139,8 +142,9 @@ impl SessionController {
     pub(crate) fn begin_close_owned(
         &self,
         operation: OperationId,
+        binding: BindingExpectation,
     ) -> Result<(SessionCloseReceipt, Vec<Record>), Fault> {
-        let (receipt, handle, records) = self.close_owned(operation)?;
+        let (receipt, handle, records) = self.close_owned_inner(operation, false, binding)?;
         if let Some(handle) = handle {
             handle.cancel();
         }
@@ -151,7 +155,7 @@ impl SessionController {
         &self,
         operation: OperationId,
     ) -> Result<Option<(SessionCloseReceipt, Vec<Record>)>, Fault> {
-        match self.close_owned_inner(operation, true) {
+        match self.close_owned_inner(operation, true, BindingExpectation::Current {}) {
             Ok((receipt, handle, records)) => {
                 if let Some(handle) = handle {
                     handle.cancel();

@@ -16,7 +16,13 @@ async fn terminal_claim_failure_precedes_cancel_during_original_partial_save() {
     };
     let (cancel, _) = fixture
         .session
-        .cancel(&fixture.connection.caller(), Some(&before.id), false, None)
+        .cancel(
+            &fixture.connection.caller(),
+            Some(&before.id),
+            false,
+            None,
+            BindingExpectation::Current {},
+        )
         .unwrap();
     release.add_permits(1);
     until(&fixture, |state| state.runner.completed.len() == 1).await;
@@ -53,7 +59,13 @@ async fn terminal_claim_cancel_precedes_later_history_failure() {
     };
     let (cancel, _) = fixture
         .session
-        .cancel(&fixture.connection.caller(), Some(&turn), false, None)
+        .cancel(
+            &fixture.connection.caller(),
+            Some(&turn),
+            false,
+            None,
+            BindingExpectation::Current {},
+        )
         .unwrap();
     assert_eq!(cancel.status, controls::CancelStatus::Claimed);
     release.add_permits(1);
@@ -131,7 +143,13 @@ async fn terminal_claim_cancel_precedes_real_runtime_panic_report() {
         .clone();
     let (cancel, _) = fixture
         .session
-        .cancel(&fixture.connection.caller(), Some(&turn), false, None)
+        .cancel(
+            &fixture.connection.caller(),
+            Some(&turn),
+            false,
+            None,
+            BindingExpectation::Current {},
+        )
         .unwrap();
     assert_eq!(cancel.status, controls::CancelStatus::Claimed);
     until(&fixture, |state| state.runner.completed.len() == 1).await;

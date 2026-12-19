@@ -64,6 +64,7 @@ impl HistoryItemData {
                 context_tokens: *context_tokens,
             })),
             HistoryEntry::TurnFinished {
+                remote_delivery,
                 finished_at,
                 requests,
                 tool_rounds,
@@ -72,6 +73,7 @@ impl HistoryItemData {
                 reason,
                 ..
             } => Ok(Some(Self::TurnFinished {
+                remote_delivery: *remote_delivery,
                 terminal: TurnTerminalData {
                     finished_at: *finished_at,
                     requests: *requests,
@@ -88,7 +90,7 @@ impl HistoryItemData {
 impl HistoryRecordData {
     pub(in crate::session) fn from_record(
         record: &HistoryRecord,
-        source: &AgentSource,
+        legacy: Option<&LegacyExecutionBaseline>,
     ) -> Result<Self, Fault> {
         let response_index = match &record.entry {
             HistoryEntry::Runtime {
@@ -107,10 +109,14 @@ impl HistoryRecordData {
                     "history metadata record has no public projection",
                 )
             })?;
+        let execution = resolve_record_execution(record, legacy);
         if let HistoryItemData::Assistant { response } = &mut item {
-            response.apply_recorded_usage(source);
+            response.usage_scope = execution
+                .as_ref()
+                .map_or(UsageScope::Unknown, |e| e.usage_scope);
         }
         Ok(Self {
+            execution,
             position: record.position,
             recorded_at: record.recorded_at,
             turn_id: record.entry.turn_id().cloned(),
@@ -124,9 +130,9 @@ impl HistoryRecordData {
 pub(super) fn route_record(
     record: &HistoryRecord,
     tree: &crate::storage::HistoryTree,
-    source: &AgentSource,
+    legacy: Option<&LegacyExecutionBaseline>,
 ) -> Result<HistoryRecordData, Fault> {
-    let mut row = HistoryRecordData::from_record(record, source)?;
+    let mut row = HistoryRecordData::from_record(record, legacy)?;
     row.position = tree.position(record.position as usize) as u64;
     if let HistoryItemData::Compaction {
         source_position, ..
@@ -146,8 +152,9 @@ impl SessionController {
         if let Some(result) = self.retained_result_snapshot(caller, id)? {
             return Ok(result);
         }
+        let legacy = self.lock().legacy_origin.clone();
         let saved = tokio::select! {
-            result = AssertUnwindSafe(self.backend.read_saved_turn(id)).catch_unwind() => {
+            result = AssertUnwindSafe(self.backend.read_saved_turn(id,legacy)).catch_unwind() => {
                 result.unwrap_or_else(|_| Err(err(FaultKind::SessionHistoryLoadFailed, "saved Turn reader failed unexpectedly")))
             }
             _ = read::read_revoked(caller) => return Err(err(FaultKind::HostAccessInvalid, "saved Turn reader connection is no longer valid")),
@@ -168,11 +175,11 @@ impl SessionController {
         if let Some(result) = self.retained_result_snapshot(caller, id)? {
             return Ok(result);
         }
-        let source = self.lock().info.config.source.clone();
         let saved = saved?;
+        let execution = saved.iter().find_map(|r| r.execution.as_ref());
         let rows = saved
             .iter()
-            .map(|r| HistoryRecordData::from_record(r, &source))
+            .map(|r| HistoryRecordData::from_record(r, None))
             .collect::<Result<Vec<_>, _>>()?;
         let (records, terminal) = project_records(id, rows);
         let terminal = terminal.ok_or_else(|| {
@@ -184,7 +191,10 @@ impl SessionController {
         if let Some(result) = self.retained_result_snapshot(caller, id)? {
             return Ok(result);
         }
-        let identity = self.identity();
+        let mut identity = self.identity();
+        if let Some(execution) = execution {
+            identity.agent_id = execution.agent_id.clone();
+        }
         Ok(TurnResultSnapshot {
             session: identity,
             turn_id: id.clone(),
@@ -208,7 +218,9 @@ pub(in crate::session) fn project_records(
                     partial,
                 }))
             }
-            HistoryItemData::TurnFinished { terminal: facts } => {
+            HistoryItemData::TurnFinished {
+                terminal: facts, ..
+            } => {
                 terminal = Some(SavedTurnTerminal {
                     position: row.position,
                     recorded_at: row.recorded_at,

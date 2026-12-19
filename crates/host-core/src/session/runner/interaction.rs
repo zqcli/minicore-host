@@ -15,12 +15,14 @@ pub(in crate::session) struct SessionToolHost {
 
 impl minicore_host_runtime::tools::ToolBatchHost for SessionToolHost {
     fn interaction_queue(&self) -> Option<Arc<tokio::sync::Mutex<()>>> {
-        self.session
-            .lock()
+        let state = self.session.lock();
+        state
             .runner
             .active
             .as_ref()
-            .filter(|a| a.info.id == self.turn_id)
+            .filter(|a| {
+                a.info.id == self.turn_id && a.binding_revision == state.binding.binding_revision
+            })
             .map(|a| a._activation.approvals.clone())
     }
 
@@ -32,12 +34,9 @@ impl minicore_host_runtime::tools::ToolBatchHost for SessionToolHost {
         use crate::ToolcallGateDecision::*;
         use minicore_host_runtime::tools::{ApprovalRequest, ToolDecision};
         let state = self.session.lock();
-        let Some(active) = state
-            .runner
-            .active
-            .as_ref()
-            .filter(|a| a.info.id == self.turn_id)
-        else {
+        let Some(active) = state.runner.active.as_ref().filter(|a| {
+            a.info.id == self.turn_id && a.binding_revision == state.binding.binding_revision
+        }) else {
             return Some(Box::pin(async {
                 Err(minicore_host_runtime::tools::ToolPolicyError::Cancelled)
             }));
@@ -72,7 +71,10 @@ impl minicore_host_runtime::tools::ToolBatchHost for SessionToolHost {
                 .runner
                 .active
                 .as_ref()
-                .filter(|a| a.info.id == self.turn_id)
+                .filter(|a| {
+                    a.info.id == self.turn_id
+                        && a.binding_revision == state.binding.binding_revision
+                })
                 .and_then(|a| {
                     Some((
                         a._activation.observers.clone()?,
@@ -124,6 +126,7 @@ impl minicore_host_runtime::tools::ToolBatchHost for SessionToolHost {
             .as_ref()
             .filter(|a| {
                 a.info.id == self.turn_id
+                    && a.binding_revision == state.binding.binding_revision
                     && a.info.state == TurnState::Running
                     && !a.cancellation.is_cancelled()
             })
@@ -174,11 +177,12 @@ impl minicore_host_runtime::tools::ToolBatchHost for SessionToolHost {
 
     fn finish_interaction(&self, id: minicore_host_runtime::InteractionId) {
         let mut state = self.session.lock();
+        let binding_revision = state.binding.binding_revision;
         let Some(active) = state
             .runner
             .active
             .as_mut()
-            .filter(|a| a.info.id == self.turn_id)
+            .filter(|a| a.info.id == self.turn_id && a.binding_revision == binding_revision)
         else {
             return;
         };
@@ -244,7 +248,9 @@ impl SessionController {
                 .runner
                 .active
                 .as_ref()
-                .filter(|a| a.info.id == *turn_id)
+                .filter(|a| {
+                    a.info.id == *turn_id && a.binding_revision == state.binding.binding_revision
+                })
                 .map(|a| a._activation.approvals.clone())
         }
         .ok_or_else(|| err(FaultKind::SessionTurnNotFound, "Turn is no longer active"))?;
@@ -283,6 +289,7 @@ impl SessionController {
     ) -> Result<InteractionAnswerReceipt, Fault> {
         let (receipt, resolved_record) = self.access.accept(caller, || {
             let mut state = self.lock();
+            let revision = Self::check_binding(&state, request.binding)?;
             Self::available(&state)?;
             let active = state.runner.active.as_ref().ok_or_else(|| {
                 err(
@@ -291,7 +298,8 @@ impl SessionController {
                 )
             })?;
             let (turn_id, load_id) = (active.info.id.clone(), active.info.load_id.clone());
-            if active.info.state != TurnState::Running
+            if active.binding_revision != revision
+                || active.info.state != TurnState::Running
                 || active.cancellation.is_cancelled()
                 || state.lifecycle.host_stopping
                 || !self.access.execution_allowed_owned()

@@ -14,7 +14,7 @@ fn restored(
     let connection = access.connect().unwrap();
     let session = SessionController::new(
         original.id.clone(),
-        original.agent_id.clone(),
+        original.agent_id(),
         original.host_id.clone(),
         incarnation,
         original.info(&fixture.connection.caller()).unwrap().config,
@@ -22,11 +22,18 @@ fn restored(
         original.resources_owned().unwrap(),
         backend,
         Vec::new(),
+        0,
         Arc::new(AtomicBool::new(true)),
+        0,
+        fixture.store.clone(),
     );
     (session, connection)
 }
 fn seed(fixture: &Fixture) -> TurnId {
+    seed_terminal(fixture, TurnOutcome::Failed)
+}
+
+fn seed_terminal(fixture: &Fixture, outcome: TurnOutcome) -> TurnId {
     let id = TurnId::new().unwrap();
     let mut journal = fixture.store.as_ref().unwrap().open_journal().unwrap();
     journal
@@ -39,13 +46,15 @@ fn seed(fixture: &Fixture) -> TurnId {
                 },
             },
             HistoryEntry::TurnFinished {
+                remote_delivery: None,
                 finished_at: minicore_host_protocol::Timestamp::now(),
                 requests: 0,
                 tool_rounds: 0,
                 model_attempts: Vec::new(),
                 turn_id: id.clone(),
-                outcome: TurnOutcome::Failed,
-                reason: Some("explicit terminal-only storage fixture".into()),
+                outcome,
+                reason: (outcome == TurnOutcome::Failed)
+                    .then(|| "explicit terminal-only storage fixture".into()),
             },
         ])
         .unwrap();
@@ -161,10 +170,8 @@ fn load(session: &Arc<SessionController>, caller: &CallerContext) {
         .control(
             caller,
             SessionControlRequest {
-                target: SessionRef {
-                    agent_id: session.agent_id.clone(),
-                    session_id: session.id.clone(),
-                },
+                target: (&session.id).into(),
+                binding: BindingExpectation::Current {},
                 operation_id: OperationId::new().unwrap(),
             },
             SessionControlAction::Load,
@@ -211,8 +218,12 @@ impl HistoryBackend for LoadPublicationGate {
             result
         })
     }
-    fn read_saved_turn(&self, id: &TurnId) -> LoadFuture<'_> {
-        self.inner.read_saved_turn(id)
+    fn read_saved_turn(
+        &self,
+        id: &TurnId,
+        legacy: Option<crate::storage::LegacyExecutionBaseline>,
+    ) -> LoadFuture<'_> {
+        self.inner.read_saved_turn(id, legacy)
     }
     fn append<'a>(&'a self, entries: Vec<crate::storage::HistoryRecord>) -> SaveFuture<'a> {
         self.inner.append(entries)
@@ -484,4 +495,70 @@ async fn saved_results_keep_public_response_indexes_within_one_public_turn() {
             before
         );
     }
+}
+
+#[tokio::test]
+async fn failed_route_append_after_remote_reset_does_not_restore_remote() {
+    let fixture = fixture(0, true);
+    let caller = fixture.connection.caller();
+    let store = fixture.store.as_ref().unwrap();
+    // Only a completed Turn is a selectable branch tip.
+    let original = seed_terminal(&fixture, TurnOutcome::Completed);
+    let mut saved = store.load().unwrap();
+    let source = AgentSource::External("agy".parse().unwrap());
+    let continuity = ExternalContinuity::Confirmed {
+        reference: ExternalSessionRef {
+            external_agent: source.clone(),
+            session_id: "remote".into(),
+            resume_domain: None,
+        },
+        binding_revision: 0,
+        route_generation: 0,
+        confirmed_position_exclusive: 2,
+        coverage: ExternalHistoryCoverage::FullActiveRoute {},
+    };
+    saved.data.effective_config.source = source.clone();
+    saved.data.external_continuity = continuity.clone();
+    store.save(&saved).unwrap();
+    {
+        let mut state = fixture.session.lock();
+        state.info.config.source = source;
+        state.metadata.record_base = Some(saved);
+        state.external.continuity = continuity.clone();
+    }
+    let select = |reset_remote| {
+        fixture.session.tree_select(
+            &caller,
+            SessionTreeSelectRequest {
+                binding: BindingExpectation::Current {},
+                reset_remote,
+                turn_id: None,
+                edit_prompt: false,
+            },
+        )
+    };
+    assert_eq!(
+        select(false).await.unwrap_err().kind(),
+        Some(FaultKind::SessionTreeUnsupported)
+    );
+    assert_eq!(store.load().unwrap().data.external_continuity, continuity);
+    fixture
+        .journal
+        .as_ref()
+        .unwrap()
+        .inject_next_append_fault(TestAppendFault::NoWrite);
+    let outcome = select(true).await.unwrap();
+    assert!(outcome.remote_reset);
+    assert!(!outcome.route_changed);
+    assert_eq!(outcome.selected.as_ref(), Some(&original));
+    assert_eq!(
+        store.load().unwrap().data.external_continuity,
+        ExternalContinuity::None {}
+    );
+    let state = fixture.session.lock();
+    assert_eq!(state.external.current(), &ExternalContinuity::None {});
+    assert_eq!(state.external.invalidation_epoch, 1);
+    assert_eq!(state.external.next_remote_generation, 1);
+    assert_eq!(state.transcript.tree.selected(), Some(&original));
+    assert_eq!(state.transcript.tree.generation(), 0);
 }

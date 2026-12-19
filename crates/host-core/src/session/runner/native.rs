@@ -58,9 +58,14 @@ impl SessionController {
                     .await
             }
             PreparedTurnResources::ExternalAgent(b) => {
-                AssertUnwindSafe(self.run_external_agent_steps(&turn_id, b, initial_prompt))
-                    .catch_unwind()
-                    .await
+                AssertUnwindSafe(self.run_external_agent_steps(
+                    &turn_id,
+                    b,
+                    initial_prompt,
+                    binding,
+                ))
+                .catch_unwind()
+                .await
             }
         };
         let (outcome, fault) = result.unwrap_or_else(|_| {

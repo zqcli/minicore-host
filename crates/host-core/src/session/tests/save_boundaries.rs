@@ -492,7 +492,13 @@ async fn cancellation_during_save_keeps_save_owner_and_complete_response() {
     assert_eq!(
         fixture
             .session
-            .cancel(&fixture.connection.caller(), None, false, None)
+            .cancel(
+                &fixture.connection.caller(),
+                None,
+                false,
+                None,
+                BindingExpectation::Current {}
+            )
             .unwrap()
             .0
             .status,
@@ -569,6 +575,7 @@ async fn synchronous_backend_panics_are_failed_saves_not_lost_owners() {
             .transcript
             .records
             .as_deref()
+            .map(Vec::as_slice)
             .unwrap_or_default()
             .iter()
             .any(|record| matches!(
@@ -626,7 +633,7 @@ async fn usage_only_failed_request_is_saved_and_cold_read_without_invented_text(
     let connection = access.connect().unwrap();
     let cold = SessionController::new(
         original.id.clone(),
-        original.agent_id.clone(),
+        original.agent_id(),
         original.host_id.clone(),
         incarnation,
         original.info(&fixture.connection.caller()).unwrap().config,
@@ -634,7 +641,10 @@ async fn usage_only_failed_request_is_saved_and_cold_read_without_invented_text(
         original.resources_owned().unwrap(),
         Arc::new(JournalHistory::new(fixture.store.clone())),
         Vec::new(),
+        0,
         Arc::new(AtomicBool::new(true)),
+        0,
+        None,
     );
     original.begin_host_shutdown_owned(false);
     original.release_host_resources_owned().await.unwrap();
@@ -714,7 +724,8 @@ async fn resume_after_journal_rollback_flushes_unsaved_tool_result_without_rerun
         .control(
             &fixture.connection.caller(),
             SessionControlRequest {
-                target: fixture.session.session_ref(),
+                binding: BindingExpectation::Current {},
+                target: fixture.session.session_ref().into(),
                 operation_id: OperationId::new().unwrap(),
             },
             SessionControlAction::Load,
@@ -807,7 +818,7 @@ async fn failed_history_save_blocks_shutdown_release_and_close() {
 
         fixture
             .session
-            .begin_close_owned(OperationId::new().unwrap())
+            .begin_close_owned(OperationId::new().unwrap(), BindingExpectation::Current {})
             .unwrap();
         let fault = fixture.session.finish_close_owned(None).await.unwrap_err();
         assert_eq!(fault.kind(), Some(FaultKind::SessionHistoryWriteFailed));
@@ -932,6 +943,8 @@ async fn failed_cold_tree_save_requires_explicit_verified_resume() {
             .tree_select(
                 &caller,
                 SessionTreeSelectRequest {
+                    binding: BindingExpectation::Current {},
+                    reset_remote: false,
                     turn_id: None,
                     edit_prompt: false,
                 },
@@ -952,7 +965,8 @@ async fn failed_cold_tree_save_requires_explicit_verified_resume() {
                 .control(
                     &caller,
                     SessionControlRequest {
-                        target: fixture.session.session_ref(),
+                        binding: BindingExpectation::Current {},
+                        target: fixture.session.session_ref().into(),
                         operation_id: OperationId::new().unwrap(),
                     },
                     kind,
@@ -1012,6 +1026,7 @@ async fn resume_after_uncertain_write_preserves_in_memory_tail_and_stays_blocked
             .transcript
             .records
             .as_deref()
+            .map(Vec::as_slice)
             .unwrap_or_default()
             .iter()
             .any(|r| matches!(

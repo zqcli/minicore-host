@@ -25,7 +25,7 @@ fn seed_session_with_messages(count: usize) -> Fixture {
     {
         let mut state = fixture.session.state.lock().unwrap();
         state.transcript.loaded = true;
-        state.transcript.records = Some(Vec::new());
+        state.transcript.records = Some(Arc::new(Vec::new()));
         state
             .inbox
             .bound_ids
@@ -45,7 +45,7 @@ fn attach_active_turn(session: &Arc<SessionController>, turn_id: &TurnId) {
             host_id: session.host_id.clone(),
             host_incarnation: session.incarnation.clone(),
             session: SessionRef {
-                agent_id: session.agent_id.clone(),
+                agent_id: session.agent_id(),
                 session_id: session.id.clone(),
             },
             turn: TurnRef {
@@ -67,6 +67,13 @@ fn attach_active_turn(session: &Arc<SessionController>, turn_id: &TurnId) {
     )
     .unwrap();
     state.runner.active = Some(runner::ActiveTurn {
+        binding_revision: 0,
+        turn_invalidation_epoch: 0,
+        remote_generation: 0,
+        external_turn: Default::default(),
+        replay_origin: None,
+        history_scope: Default::default(),
+        bootstrap_fit: Default::default(),
         binding_epoch: state.binding_epoch,
         started_at: Instant::now(),
         _activation: activation,
@@ -135,7 +142,8 @@ async fn duplicate_message_ids_bind_independently_and_remain_removable_while_que
         session.remove_control(
             &caller,
             InputRemoveRequest {
-                target: session.session_ref(),
+                binding: BindingExpectation::Current {},
+                target: session.session_ref().into(),
                 operation_id: OperationId::new().unwrap(),
                 message_id: id.clone(),
                 expected_controller_revision: None,
@@ -176,7 +184,8 @@ async fn duplicate_message_ids_bind_independently_and_remain_removable_while_que
         .control(
             &caller,
             SessionControlRequest {
-                target: session.session_ref(),
+                binding: BindingExpectation::Current {},
+                target: session.session_ref().into(),
                 operation_id: OperationId::new().unwrap(),
             },
             SessionControlAction::Unload,
@@ -377,7 +386,6 @@ async fn perf_observation_fanout_baseline() {
                         &registry,
                         SubscribeRequest {
                             scope: SubscriptionScope::Session {
-                                agent_id: agent_id.clone(),
                                 session_id: session_id.clone(),
                             },
                             categories: BTreeSet::from([EventCategory::Output]),

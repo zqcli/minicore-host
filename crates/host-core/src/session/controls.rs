@@ -28,6 +28,7 @@ impl SessionController {
         let message_id = &request.message_id;
         let receipt = self.access.accept(caller, || {
             let mut state = self.lock();
+            Self::check_binding(&state, request.binding)?;
             Self::available(&state)?;
             let position = state
                 .inbox
@@ -70,7 +71,7 @@ impl SessionController {
                 host_id: self.host_id.clone(),
                 host_incarnation: self.incarnation.clone(),
                 operation_id: request.operation_id,
-                agent_id: self.agent_id.clone(),
+                agent_id: state.binding.agent_id.clone(),
                 session_id: self.id.clone(),
                 message_id: request.message_id.clone(),
                 result: InputRemoveResult {
@@ -162,9 +163,11 @@ impl SessionController {
         target: Option<&TurnId>,
         keep_inbox: bool,
         operation: Option<OperationId>,
+        binding: BindingExpectation,
     ) -> Result<(CancelResult, Option<SessionCancelReceiptKind>), Fault> {
         let (result, receipt, handle, record) = self.access.accept(caller, || {
             let mut state = self.lock();
+            Self::check_binding(&state, binding)?;
             Self::available(&state)?;
             if let Some(id) = target
                 && state
@@ -227,7 +230,7 @@ impl SessionController {
                         host_id: self.host_id.clone(),
                         host_incarnation: self.incarnation.clone(),
                         operation_id,
-                        agent_id: self.agent_id.clone(),
+                        agent_id: state.binding.agent_id.clone(),
                         session_id: self.id.clone(),
                         turn_id: id.clone(),
                         result: TurnCancelResult {
@@ -241,7 +244,7 @@ impl SessionController {
                         host_id: self.host_id.clone(),
                         host_incarnation: self.incarnation.clone(),
                         operation_id,
-                        agent_id: self.agent_id.clone(),
+                        agent_id: state.binding.agent_id.clone(),
                         session_id: self.id.clone(),
                         turn_id: turn.as_ref().map(|t| t.0.clone()),
                         result: SessionCancelResult {
@@ -262,13 +265,23 @@ impl SessionController {
         Ok((result, receipt))
     }
 
-    pub(crate) fn set_agent_enabled(
+    pub(crate) fn on_agent_enabled_changed(
         self: &Arc<Self>,
+        agent_id: &AgentId,
+        binding_revision: BindingRevision,
+        lifecycle_epoch: u64,
         enabled: bool,
         operation: Option<&OperationId>,
     ) {
         let (handle, record) = {
             let mut state = self.lock();
+            if &state.binding.agent_id != agent_id
+                || state.binding.binding_revision != binding_revision
+                || lifecycle_epoch <= state.binding.last_applied_agent_lifecycle_epoch
+            {
+                return;
+            }
+            state.binding.last_applied_agent_lifecycle_epoch = lifecycle_epoch;
             if state.lifecycle.releasing || state.lifecycle.released || state.lifecycle.reclaimed {
                 return;
             }
@@ -306,17 +319,12 @@ impl SessionController {
     }
 
     pub(crate) fn delegation_pause_link(&self) -> (SessionRef, Option<SessionRef>, bool) {
+        let parent = self.live_parent();
         let s = self.lock();
         let self_ref = SessionRef {
-            agent_id: self.agent_id.clone(),
+            agent_id: s.binding.agent_id.clone(),
             session_id: self.id.clone(),
         };
-        let parent = s
-            .team
-            .active_child
-            .as_ref()
-            .map(|c| c.spec.parent.clone())
-            .or_else(|| s.info.delegated_by.clone());
         (self_ref, parent, s.lifecycle.paused)
     }
 

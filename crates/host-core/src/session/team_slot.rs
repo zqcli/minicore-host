@@ -109,7 +109,10 @@ impl SessionController {
         seal_token: Option<CancellationToken>,
         on_root_close: RootCloseHook,
     ) -> Result<(), Fault> {
+        let delegated = self.is_delegated_owned();
         let mut s = self.lock();
+        Self::check_binding(&s, BindingExpectation::Current {})?;
+        Self::check_team_admission(&s)?;
         Self::open(&s)?;
         if s.lifecycle.deleting || s.team.root_sealed {
             return Err(err(
@@ -117,7 +120,7 @@ impl SessionController {
                 "delegation root scope is sealed",
             ));
         }
-        if s.info.delegated_by.is_some() {
+        if delegated || s.team.active_child.is_some() {
             return Err(err(
                 FaultKind::SessionOwnershipMismatch,
                 "delegated child Session cannot own a root scope",
@@ -158,12 +161,19 @@ impl SessionController {
     }
 
     pub(crate) fn sender_facts_owned(&self) -> SessionSenderFacts {
+        let (delegated_by, delegation_root) = self
+            .access
+            .host_owned()
+            .ok()
+            .and_then(|host| host.team_manager())
+            .and_then(|team| team.live_lineage(&self.id))
+            .unzip();
         let s = self.lock();
         SessionSenderFacts {
             role: s.info.config.role.name.clone(),
             member: s.team.member_name.clone(),
-            delegated_by: s.info.delegated_by.clone(),
-            delegation_root: s.info.delegation_root.clone(),
+            delegation_root,
+            delegated_by,
             is_root_scope: s.team.is_root_scope,
         }
     }
@@ -180,6 +190,7 @@ impl SessionController {
             .map_err(|_| err(FaultKind::SessionInputInvalid, "input must not be empty"))?;
         let mut s = self.lock();
         Self::open(&s)?;
+        Self::check_team_admission(&s)?;
         if s.team.is_root_scope || s.team.active_child.is_some() {
             let kind = if s.team.is_root_scope {
                 FaultKind::SessionOwnershipMismatch
@@ -191,10 +202,12 @@ impl SessionController {
                 "target Session cannot accept delegated dispatch in current state",
             ));
         }
-        let is_first = s.info.delegated_by.is_none();
-        if !is_first
-            && (s.info.delegated_by.as_ref() != Some(&spec.parent)
-                || s.info.delegation_root.as_ref() != Some(&spec.root))
+        let is_first = s.team.retained_spec.is_none();
+        if s.binding.agent_id != spec.child.agent_id
+            || s.team
+                .retained_spec
+                .as_ref()
+                .is_some_and(|(old, _)| old.parent != spec.parent || old.root != spec.root)
         {
             return Err(err(
                 FaultKind::SessionOwnershipMismatch,
@@ -217,8 +230,12 @@ impl SessionController {
             });
         }
         if is_first {
-            s.info.delegated_by = Some(spec.parent.clone());
-            s.info.delegation_root = Some(spec.root.clone());
+            s.info
+                .delegated_by
+                .get_or_insert_with(|| spec.parent.clone());
+            s.info
+                .delegation_root
+                .get_or_insert_with(|| spec.root.clone());
             s.team.member_name = Some(spec.member.clone());
             s.info.title.get_or_insert_with(|| spec.member.clone());
         }
@@ -257,6 +274,7 @@ impl SessionController {
         let runtime = UserInput::text(&input.text)
             .map_err(|_| err(FaultKind::SessionInputInvalid, "input must not be empty"))?;
         let mut state = self.lock();
+        Self::check_team_admission(&state)?;
         if to_child {
             // Registry entries may be provisional or already settling. Check the
             // committed slot under the same lock as the actual inbox mutation.
@@ -352,7 +370,7 @@ impl SessionController {
             let Some(rows) = s.transcript.records.as_mut() else {
                 return;
             };
-            let Some(row) = rows.iter_mut().find(|r| matches!(&r.entry, HistoryEntry::Runtime { turn_id, item: HistoryItem::ToolResult(res), .. } if turn_id == &origin.turn_id && res.call_id.as_str() == origin.tool_call_id.as_str())) else { return; };
+            let Some(row) = Arc::make_mut(rows).iter_mut().find(|r| matches!(&r.entry, HistoryEntry::Runtime { turn_id, item: HistoryItem::ToolResult(res), .. } if turn_id == &origin.turn_id && res.call_id.as_str() == origin.tool_call_id.as_str())) else { return; };
             if !f(&mut row.delegations) {
                 return;
             }
@@ -478,10 +496,18 @@ impl SessionController {
     }
 
     pub(crate) fn is_delegated_owned(&self) -> bool {
-        let s = self.lock();
-        s.team.active_child.is_some()
-            || s.team.retained_spec.is_some()
-            || s.info.delegated_by.is_some()
+        self.access
+            .host_owned()
+            .ok()
+            .and_then(|h| h.team_manager())
+            .is_some_and(|team| team.is_live_delegated_child(&self.id))
+    }
+    pub(super) fn live_parent(&self) -> Option<SessionRef> {
+        self.access
+            .host_owned()
+            .ok()?
+            .team_manager()?
+            .live_parent(&self.id)
     }
 }
 

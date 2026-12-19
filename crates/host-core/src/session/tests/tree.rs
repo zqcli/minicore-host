@@ -74,6 +74,8 @@ async fn branch_selection_changes_actual_requests_without_replaying_work() {
         .tree_select(
             &caller,
             SessionTreeSelectRequest {
+                binding: BindingExpectation::Current {},
+                reset_remote: false,
                 turn_id: Some(second.clone()),
                 edit_prompt: true,
             },
@@ -202,7 +204,11 @@ async fn branch_selection_changes_actual_requests_without_replaying_work() {
     );
     let branch = fixture
         .session
-        .export_for_fork(&caller, Some(second.clone()))
+        .export_for_fork(
+            &caller,
+            Some(second.clone()),
+            BindingExpectation::Current {},
+        )
         .await
         .unwrap();
     assert_eq!(branch.len(), 6);
@@ -214,6 +220,8 @@ async fn branch_selection_changes_actual_requests_without_replaying_work() {
         .tree_select(
             &caller,
             SessionTreeSelectRequest {
+                binding: BindingExpectation::Current {},
+                reset_remote: false,
                 turn_id: Some(second),
                 edit_prompt: false,
             },
@@ -225,10 +233,8 @@ async fn branch_selection_changes_actual_requests_without_replaying_work() {
         .control(
             &caller,
             SessionControlRequest {
-                target: SessionRef {
-                    agent_id: fixture.session.agent_id.clone(),
-                    session_id: fixture.session.id.clone(),
-                },
+                binding: BindingExpectation::Current {},
+                target: (&fixture.session.id).into(),
                 operation_id: OperationId::new().unwrap(),
             },
             SessionControlAction::Load,
@@ -265,7 +271,7 @@ async fn branch_selection_changes_actual_requests_without_replaying_work() {
     let saved = fixture
         .session
         .backend
-        .read_saved_turn(&third)
+        .read_saved_turn(&third, None)
         .await
         .unwrap();
     assert_eq!(
@@ -288,7 +294,7 @@ async fn queued_input_blocks_tree_selection_and_root_export_is_empty() {
     assert!(
         fixture
             .session
-            .export_for_fork(&caller, None)
+            .export_for_fork(&caller, None, BindingExpectation::Current {})
             .await
             .unwrap()
             .is_empty()
@@ -300,6 +306,8 @@ async fn queued_input_blocks_tree_selection_and_root_export_is_empty() {
         .tree_select(
             &caller,
             SessionTreeSelectRequest {
+                binding: BindingExpectation::Current {},
+                reset_remote: false,
                 turn_id: None,
                 edit_prompt: false,
             },
@@ -341,6 +349,8 @@ async fn failed_tree_selection_save_blocks_and_resume_reloads_disk_state() {
             .tree_select(
                 &caller,
                 SessionTreeSelectRequest {
+                    binding: BindingExpectation::Current {},
+                    reset_remote: false,
                     turn_id: None,
                     edit_prompt: false,
                 },
@@ -403,6 +413,7 @@ async fn cold_tree_pages_rebuild_once_and_resident_append_checkpoints_only_the_t
         .append_entries(
             ids.iter()
                 .map(|id| HistoryEntry::TurnFinished {
+                    remote_delivery: None,
                     turn_id: id.clone(),
                     finished_at: Timestamp::now(),
                     requests: 0,
@@ -483,10 +494,8 @@ async fn cold_tree_pages_rebuild_once_and_resident_append_checkpoints_only_the_t
         .control(
             &caller,
             SessionControlRequest {
-                target: SessionRef {
-                    agent_id: fixture.session.agent_id.clone(),
-                    session_id: fixture.session.id.clone(),
-                },
+                binding: BindingExpectation::Current {},
+                target: (&fixture.session.id).into(),
                 operation_id: OperationId::new().unwrap(),
             },
             SessionControlAction::Unload,

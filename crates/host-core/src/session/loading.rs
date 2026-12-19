@@ -11,7 +11,7 @@ pub(crate) enum SessionControlAction {
 }
 
 impl SessionController {
-    pub(super) fn start_load_owned(
+    fn start_load_owned(
         self: &Arc<Self>,
         state: &mut SessionState,
         resume: bool,
@@ -130,7 +130,7 @@ impl SessionController {
         Ok(())
     }
 
-    pub(super) fn start_flush_resume_owned(
+    fn start_flush_resume_owned(
         self: &Arc<Self>,
         state: &mut SessionState,
         operation: OperationId,
@@ -175,6 +175,7 @@ impl SessionController {
                             .transcript
                             .records
                             .as_deref()
+                            .map(Vec::as_slice)
                             .unwrap_or_default()
                             .get(..flushed_idx)
                             .unwrap_or_default()
@@ -258,14 +259,21 @@ impl SessionController {
         request: SessionControlRequest,
         kind: SessionControlAction,
     ) -> Result<SessionControlReceipt, Fault> {
-        if matches!(
+        let may_prepare = matches!(
             kind,
             SessionControlAction::Load | SessionControlAction::Resume
-        ) {
+        );
+        if may_prepare {
             self.ensure_executor()?;
         }
         let (receipt, record) = self.access.accept(caller, || {
             let mut state = self.lock();
+            Self::check_binding(&state, request.binding)?;
+            // Resume can clear a block or claim a load/flush worker. Fence it
+            // before any mutation, with the lock held through the claim.
+            if may_prepare {
+                Self::check_team_admission(&state)?;
+            }
             let previous = diagnostics::Schedule::capture(&state);
             match kind {
                 SessionControlAction::Pause => {
@@ -388,7 +396,7 @@ impl SessionController {
                 host_id: self.host_id.clone(),
                 host_incarnation: self.incarnation.clone(),
                 operation_id: request.operation_id,
-                agent_id: self.agent_id.clone(),
+                agent_id: state.binding.agent_id.clone(),
                 session_id: self.id.clone(),
                 result: Self::control_facts(&state),
             };
@@ -406,7 +414,8 @@ impl SessionController {
         self.control(
             caller,
             SessionControlRequest {
-                target: self.session_ref(),
+                binding: BindingExpectation::Current {},
+                target: (&self.id).into(),
                 operation_id: OperationId::new().unwrap(),
             },
             SessionControlAction::Pause,
@@ -418,7 +427,8 @@ impl SessionController {
         self.control(
             caller,
             SessionControlRequest {
-                target: self.session_ref(),
+                binding: BindingExpectation::Current {},
+                target: (&self.id).into(),
                 operation_id: OperationId::new().unwrap(),
             },
             SessionControlAction::Resume,

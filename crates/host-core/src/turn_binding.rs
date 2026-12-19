@@ -27,6 +27,7 @@ pub struct TurnSource {
 /// Candidate binding supplied to the resource assembler before Session claims input.
 #[derive(Clone)]
 pub struct PreparedTurnBinding {
+    pub(crate) remote_generation: u64,
     pub(crate) snapshot: Option<Arc<crate::configuration::PublishedConfiguration>>,
     pub(crate) generation_lease: Option<crate::extensions::GenerationLease>,
     pub(crate) observers: Option<Arc<crate::ObserveDispatcher>>,
@@ -39,6 +40,19 @@ pub struct PreparedTurnBinding {
 type ToolCleanupHandles = Vec<Arc<dyn crate::TurnToolCleanup>>;
 
 impl PreparedTurnBinding {
+    pub(crate) fn for_external_rebind(mut self, generation: u64) -> Self {
+        self.remote_generation = generation;
+        self.cleanup = Arc::new(Mutex::new(Some(Vec::new())));
+        self
+    }
+
+    pub(crate) fn take_rebound_cleanup(&self) -> ToolCleanupHandles {
+        self.cleanup
+            .lock()
+            .expect("prepared cleanup mutex poisoned")
+            .take()
+            .expect("remote rebound handles transferred once")
+    }
     /// A resolver may retain the binding after the Turn (including for a
     /// rejected candidate). Only the runner and activation own the generation;
     /// handing its snapshot back to the resolver would also create a cycle.
@@ -59,6 +73,7 @@ impl PreparedTurnBinding {
     ) -> Self {
         let authority = Arc::new(TurnAuthority {
             source,
+            binding_revision: owner.binding_revision(),
             owner: Arc::downgrade(owner),
             active: AtomicBool::new(false),
         });
@@ -68,6 +83,7 @@ impl PreparedTurnBinding {
             observers: None,
             hooks: None,
             close_routes: None,
+            remote_generation: owner.remote_generation(),
             cleanup: Arc::new(Mutex::new(Some(Vec::new()))),
             delegated: owner.is_delegated_owned(),
             capability: TurnCapability {
@@ -149,12 +165,18 @@ impl Drop for ActivationLease {
 
 struct TurnAuthority {
     source: TurnSource,
+    binding_revision: BindingRevision,
     owner: Weak<SessionController>,
     active: AtomicBool,
 }
 impl InternalAuthority for TurnAuthority {
     fn check(&self) -> Result<(), Fault> {
-        if self.active.load(Ordering::SeqCst) && self.owner.strong_count() != 0 {
+        if self.active.load(Ordering::SeqCst)
+            && self
+                .owner
+                .upgrade()
+                .is_some_and(|owner| owner.published_binding_revision() == self.binding_revision)
+        {
             Ok(())
         } else {
             Err(inactive())
@@ -231,10 +253,10 @@ impl TurnCapability {
         self.host()?.session_summary(&self.caller()?, t)
     }
     pub fn session_snapshot(&self, target: &SessionRef) -> Result<SessionInfo, Fault> {
-        self.host()?.session_info(&self.caller()?, target)
+        self.host()?.session_info(&self.caller()?, &target.into())
     }
     pub fn session_state(&self, target: &SessionRef) -> Result<SessionSnapshot, Fault> {
-        self.host()?.session_state(&self.caller()?, target)
+        self.host()?.session_state(&self.caller()?, &target.into())
     }
     pub fn sessions(&self, target: &AgentRef) -> Result<Vec<crate::SessionSummary>, Fault> {
         self.host()?.sessions(&self.caller()?, target)
@@ -245,7 +267,7 @@ impl TurnCapability {
         id: &TurnId,
     ) -> Result<TurnResultSnapshot, Fault> {
         self.host()?
-            .turn_result_snapshot(&self.caller()?, t, id)
+            .turn_result_snapshot(&self.caller()?, &t.into(), id)
             .await
     }
     pub async fn create_agent(&self, req: AgentCreate) -> Result<AgentCreateReceipt, Fault> {
@@ -355,7 +377,7 @@ impl TurnCapability {
         t: &SessionRef,
         tool: &ToolCallRef,
     ) -> Result<ToolCallSnapshot, Fault> {
-        self.host()?.toolcall_get(&self.caller()?, t, tool)
+        self.host()?.toolcall_get(&self.caller()?, &t.into(), tool)
     }
     pub fn toolcall_output_read(
         &self,
@@ -364,7 +386,7 @@ impl TurnCapability {
         req: &TextReadRequest,
     ) -> Result<ToolTextSnapshot, Fault> {
         self.host()?
-            .toolcall_output_read(&self.caller()?, t, tool, req)
+            .toolcall_output_read(&self.caller()?, &t.into(), tool, req)
     }
     pub fn turn_output_read(
         &self,
@@ -374,7 +396,7 @@ impl TurnCapability {
         req: &TextReadRequest,
     ) -> Result<ModelTextSnapshot, Fault> {
         self.host()?
-            .turn_output_read(&self.caller()?, t, turn, idx, req)
+            .turn_output_read(&self.caller()?, &t.into(), turn, idx, req)
     }
     pub async fn history_read_with_cursor(
         &self,
@@ -382,7 +404,7 @@ impl TurnCapability {
         req: &HistoryReadRequest,
     ) -> Result<(SessionHistorySnapshot, HistoryPageCursor), Fault> {
         self.host()?
-            .history_read_with_cursor(&self.caller()?, t, req)
+            .history_read_with_cursor(&self.caller()?, &t.into(), req)
             .await
     }
 }

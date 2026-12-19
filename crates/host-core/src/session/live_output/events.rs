@@ -23,7 +23,6 @@ impl SessionController {
             state.runner_revision,
             active.info.id.clone(),
         );
-        let cfg_source = &state.info.config.source;
         for native in records {
             let HistoryEntry::Runtime { item, .. } = &native.entry else {
                 continue;
@@ -31,16 +30,22 @@ impl SessionController {
             let pos = state.transcript.tree.position(native.position as usize) as u64;
             let obs = state.live_output.turns.entry(turn_id.clone()).or_default();
             match item {
-                HistoryItem::Assistant(result) => diags.extend(self.observe_assistant_item(
-                    obs,
-                    &source,
-                    loop_id,
-                    rev,
-                    cfg_source,
-                    pos,
-                    native.recorded_at,
-                    result,
-                )),
+                HistoryItem::Assistant(result) => diags.extend(
+                    self.observe_assistant_item(
+                        obs,
+                        &source,
+                        loop_id,
+                        rev,
+                        &native
+                            .execution
+                            .as_ref()
+                            .expect("new runtime execution")
+                            .source,
+                        pos,
+                        native.recorded_at,
+                        result,
+                    ),
+                ),
                 HistoryItem::ToolResult(result) => {
                     let Some(rec) = obs.tools.get_mut(&result.call_id) else {
                         continue;
@@ -110,12 +115,12 @@ impl SessionController {
         response.apply_recorded_usage(cfg_source);
         self.pub_act(ActivityEvent::ModelFinished {
             source: model_id(source.clone(), idx),
-            data: ModelFinishedData {
+            data: Box::new(ModelFinishedData {
                 history_position,
                 recorded_at,
                 result: response,
                 output_positions: positions(ch),
-            },
+            }),
         });
         diags
     }
@@ -150,12 +155,12 @@ impl SessionController {
         });
         let event = ActivityEvent::ToolFinished {
             source,
-            data: ToolFinishedData {
+            data: Box::new(ToolFinishedData {
                 history_position,
                 recorded_at,
                 result,
                 output_positions: positions(&rec.output),
-            },
+            }),
         };
         if let Some(dispatcher) = observers {
             dispatcher.activity(&event);
@@ -524,9 +529,12 @@ impl SessionController {
             .terminal_state = Some(data.clone());
         self.pub_state(StateEvent::Turn {
             source: source.clone(),
-            data: data.clone(),
+            data: Box::new(data.clone()),
         });
-        let event = ActivityEvent::TurnFinished { source, data };
+        let event = ActivityEvent::TurnFinished {
+            source,
+            data: Box::new(data),
+        };
         if let Some(dispatcher) = observers {
             dispatcher.activity(&event);
         }

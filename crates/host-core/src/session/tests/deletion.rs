@@ -71,7 +71,7 @@ async fn task051_confirmed_file_bytes_do_not_bypass_save_callback_or_resource_re
     let operation = OperationId::new().unwrap();
     let (accepted, records) = fixture
         .session
-        .claim_delete_owned(true, &operation)
+        .claim_delete_owned(true, &operation, BindingExpectation::Current {})
         .unwrap();
     diagnostic::emit(records);
     assert_eq!(accepted.lifecycle, SessionCloseLifecycle::Closing);

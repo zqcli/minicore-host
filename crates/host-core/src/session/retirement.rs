@@ -130,7 +130,8 @@ impl SessionController {
     }
 
     pub(in crate::session) fn work_settled(s: &SessionState) -> bool {
-        s.runner.active.is_none()
+        s.rebind_barrier.is_none()
+            && s.runner.active.is_none()
             && s.compactor.active.is_none()
             && !s.runner.preparing
             && !s.runner.driver_running

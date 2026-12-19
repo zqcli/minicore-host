@@ -103,6 +103,19 @@ impl SessionController {
         let owner_resources = self.resources_owned()?;
         let (resources, lease) = owner_resources.acquire_leased()?;
         resources.ensure_driver(&info.config.source)?;
+        let resume = info
+            .config
+            .source
+            .is_external()
+            .then(|| resources.external_resume_binding(&info.config.source))
+            .flatten()
+            .map(|(caps, id)| {
+                (
+                    caps,
+                    id,
+                    resources.external_resume_domain(&info.config.source),
+                )
+            });
         let native = if info.config.source.is_native() {
             Some((
                 resources.compaction_prompts(),
@@ -116,16 +129,32 @@ impl SessionController {
         };
         let (receipt, record) = self.access.accept_business(caller, || {
             let mut state = self.lock();
+            Self::check_binding(&state, request.binding)?;
             self.check_compact_admissible(&state, info.config_revision)?;
-            if state
+            let reference = match state.external.current() {
+                ExternalContinuity::Confirmed { reference, .. } => Some(reference.clone()),
+                ExternalContinuity::None {} => None,
+            };
+            let expected_instance = state
                 .external
-                .session
+                .process_local
                 .as_ref()
-                .is_some_and(|r| r.external_agent != info.config.source)
+                .map(|p| p.extension_instance_id);
+            if let Some(reference) = &reference
+                && !resume.as_ref().is_some_and(|(caps, id, domain)| {
+                    caps.compaction
+                        && caps.accepts_checkpoint(
+                            &info.config.source,
+                            domain,
+                            *id,
+                            reference,
+                            expected_instance,
+                        )
+                })
             {
                 return Err(err(
                     FaultKind::SessionConfigInvalid,
-                    "external session does not match the effective Agent source",
+                    "external checkpoint cannot be compacted by the current driver generation",
                 ));
             }
             let op_id = request.operation_id;
@@ -168,16 +197,19 @@ impl SessionController {
             );
             let work = state.compactor.active.as_ref().expect("accepted");
             let receipt = self.compact_receipt(&state, op_id, &work.activity);
-            let external = state.external.session.clone().map(|external_session| {
-                crate::ExternalAgentCompactionRequest::new(
+            let external = reference.map(|external_session| {
+                let mut request = crate::ExternalAgentCompactionRequest::new(
                     self.incarnation.clone(),
                     self.id.clone(),
+                    state.external.next_remote_generation,
                     info.config.clone(),
                     external_session,
                     state.external.context.clone(),
                     work.cancellation.clone(),
                     owner_resources.tool_environment_exclusions(),
-                )
+                );
+                request.expected_instance_id = expected_instance;
+                request
             });
             if let Some(request) = &external {
                 let work = state.compactor.active.as_mut().expect("accepted");
@@ -244,7 +276,7 @@ impl SessionController {
             host_id: self.host_id.clone(),
             host_incarnation: self.incarnation.clone(),
             operation_id,
-            agent_id: self.agent_id.clone(),
+            agent_id: state.binding.agent_id.clone(),
             session_id: self.id.clone(),
             result: compact_facts(state, act),
         }
@@ -253,6 +285,7 @@ impl SessionController {
     fn check_compact_admissible(&self, state: &SessionState, rev: u64) -> Result<(), Fault> {
         Self::open(state)?;
         self.access.ensure_execution_owned()?;
+        Self::check_team_admission(state)?;
         if state.lifecycle.host_draining || !state.agent_enabled.load(Ordering::SeqCst) {
             return Err(err(
                 FaultKind::AgentLifecycleUnavailable,
@@ -293,6 +326,7 @@ impl SessionController {
     ) -> Result<CompactCancelReceipt, Fault> {
         let (receipt, record) = self.access.accept(caller, || {
             let mut state = self.lock();
+            Self::check_binding(&state, request.binding)?;
             Self::available(&state)?;
             let finished: Vec<_> =
                 manual_compactions(&state, &request.target_operation_id).collect();
@@ -354,7 +388,7 @@ impl SessionController {
                     host_incarnation: self.incarnation.clone(),
                     operation_id: request.operation_id,
                     target_operation_id: request.target_operation_id,
-                    agent_id: self.agent_id.clone(),
+                    agent_id: state.binding.agent_id.clone(),
                     session_id: self.id.clone(),
                     result: CompactCancelResult {
                         cancel_claimed: claimed,

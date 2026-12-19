@@ -14,7 +14,7 @@ impl SessionController {
         self.read_state(caller, |state| {
             let info = find_turn(state, turn)?;
             let data = read_output_locked(state, turn, Some(response_index), None, request)?;
-            Ok((self.turn_identity(info), data))
+            Ok((self.retained_identity(state, info)?, data))
         })
     }
 
@@ -46,7 +46,7 @@ impl SessionController {
             let data = read_output_locked(state, turn, None, Some(tool), request)?;
             Ok((
                 ToolCallIdentity {
-                    turn: self.turn_identity(info),
+                    turn: self.retained_identity(state, info)?,
                     tool_call_id: tool.clone(),
                 },
                 data,
@@ -61,7 +61,7 @@ impl SessionController {
         tool: &ToolCallId,
     ) -> Result<(ToolCallIdentity, ToolCallData), Fault> {
         self.read_state(caller, |state| {
-            let turn_identity = self.turn_identity(find_turn(state, turn)?);
+            let turn_identity = self.retained_identity(state, find_turn(state, turn)?)?;
             let data = state
                 .live_output
                 .tool_mut(turn, tool)

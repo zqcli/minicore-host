@@ -24,6 +24,7 @@ async fn upstream_reason_and_source_survive_turn_result_state_and_saved_terminal
         fn resolve<'a>(&'a self, _: &'a SessionConfig) -> ResourceFuture<'a> {
             Box::pin(async move {
                 Ok(BoundResources {
+                    replay_origin: None,
                     execution: ExecutionConfig::new(
                         self.0.clone(),
                         ReasoningPreference::Auto,
@@ -139,6 +140,7 @@ impl ResourceResolver for PreparingResources {
     fn resolve<'a>(&'a self, _: &'a SessionConfig) -> ResourceFuture<'a> {
         Box::pin(async move {
             Ok(BoundResources {
+                replay_origin: None,
                 execution: ExecutionConfig::new(
                     self.model.clone(),
                     ReasoningPreference::Auto,
@@ -271,7 +273,13 @@ async fn cancellation_after_binding_before_model_keeps_each_input_once_without_m
         .clone();
     let (cancel, _) = fixture
         .session
-        .cancel(&fixture.connection.caller(), Some(&turn_id), true, None)
+        .cancel(
+            &fixture.connection.caller(),
+            Some(&turn_id),
+            true,
+            None,
+            BindingExpectation::Current {},
+        )
         .unwrap();
     assert_eq!(cancel.status, controls::CancelStatus::Claimed);
     until(&fixture, |state| state.runner.completed.len() == 1).await;
@@ -593,7 +601,6 @@ async fn hosted_web_search_streams_output_activity_and_persists_without_tool_rou
             &fixture.access,
             SubscribeRequest {
                 scope: SubscriptionScope::Session {
-                    agent_id: fixture.session.agent_id.clone(),
                     session_id: fixture.session.id.clone(),
                 },
                 categories: BTreeSet::from([EventCategory::Output, EventCategory::Completion]),

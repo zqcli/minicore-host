@@ -86,6 +86,7 @@ impl ResourceResolver for Resources {
     fn resolve<'a>(&'a self, _: &'a SessionConfig) -> ResourceFuture<'a> {
         Box::pin(async move {
             Ok(BoundResources {
+                replay_origin: None,
                 execution: ExecutionConfig::new(
                     self.model.clone(),
                     ReasoningPreference::Auto,
@@ -104,6 +105,7 @@ impl ResourceResolver for Resources {
 }
 pub(in crate::session) struct Fixture {
     pub(super) _dir: tempfile::TempDir,
+    pub(super) host_store: crate::storage::HostStore,
     pub(super) store: SessionStore,
     pub(super) access: Arc<ConnectionRegistry>,
     pub(super) connection: crate::ConnectionHandle,
@@ -153,12 +155,11 @@ pub(super) fn setup(
                 },
                 mode: StorageMode::Persistent,
                 config_revision: 0,
-                default_session_id: None,
             },
         ))
         .unwrap();
     let id = SessionId::new().unwrap();
-    let store = agent.session(id.clone(), StorageMode::Persistent).unwrap();
+    let store = host.session(id.clone(), StorageMode::Persistent);
     let config = SessionConfig {
         instructions: String::new(),
         model: "test/model".parse().unwrap(),
@@ -185,7 +186,9 @@ pub(super) fn setup(
                 parent: None,
                 delegation_root: None,
                 closed: None,
-                external_session: None,
+                external_continuity: ExternalContinuity::None {},
+                binding_revision: 0,
+                legacy_origin: None,
                 external_context: None,
             },
         ))
@@ -204,10 +207,14 @@ pub(super) fn setup(
         resources,
         backend,
         Vec::new(),
+        0,
         Arc::new(AtomicBool::new(true)),
+        0,
+        None,
     );
     Fixture {
         _dir: dir,
+        host_store: host,
         store,
         access,
         connection,
@@ -409,8 +416,7 @@ pub(super) fn assert_single_terminal(fixture: &Fixture, outcome: TurnOutcome, pa
     let partial_count = state
         .transcript
         .records
-        .as_deref()
-        .unwrap_or_default()
+        .as_deref().map(Vec::as_slice).unwrap_or_default()
         .iter()
         .filter(|record| matches!(&record.entry, HistoryEntry::Partial { turn_id: tid, .. } if tid == turn_id))
         .count();

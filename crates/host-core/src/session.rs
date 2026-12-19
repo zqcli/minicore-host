@@ -23,12 +23,15 @@ mod compactor;
 mod controls;
 mod deletion;
 mod diagnostics;
+pub(crate) mod history_projection;
 mod input;
 mod live_output;
 mod loading;
 mod metadata;
 mod persistent;
 mod query;
+mod rebind;
+pub(crate) use rebind::*;
 mod retirement;
 mod runner;
 mod team_slot;
@@ -152,6 +155,13 @@ impl InboxState {
 }
 
 pub(in crate::session) struct SessionState {
+    binding: SessionBinding,
+    rebind_barrier: Option<u64>,
+    team_retiring: bool,
+    pending_reconcile_op: Option<OperationId>,
+    initial_delivery_pending: bool,
+    metadata_revision: u64,
+    legacy_origin: Option<crate::storage::LegacyExecutionBaseline>,
     pub(in crate::session) info: SessionInfo,
     pub(in crate::session) agent_enabled: Arc<AtomicBool>,
     pub(in crate::session) controller_revision: u64,
@@ -190,7 +200,6 @@ impl SessionState {
 
 pub(crate) struct SessionController {
     pub(crate) id: SessionId,
-    pub(crate) agent_id: AgentId,
     host_id: HostId,
     incarnation: HostIncarnation,
     access: Arc<ConnectionRegistry>,
@@ -220,7 +229,10 @@ impl SessionController {
         resources: impl Into<OwnerResources>,
         backend: Arc<dyn HistoryBackend>,
         history: Vec<HistoryItem>,
+        binding_revision: BindingRevision,
         agent_enabled: Arc<AtomicBool>,
+        agent_lifecycle_epoch: u64,
+        store: Option<SessionStore>,
     ) -> Arc<Self> {
         let created_at = Timestamp::now();
         let edits_complete = history.is_empty();
@@ -237,8 +249,22 @@ impl SessionController {
             ..Default::default()
         };
         let state = SessionState {
+            binding: SessionBinding {
+                agent_id: agent_id.clone(),
+                binding_revision,
+                last_applied_agent_lifecycle_epoch: agent_lifecycle_epoch,
+            },
+            rebind_barrier: None,
+            team_retiring: false,
+            pending_reconcile_op: None,
+            initial_delivery_pending: false,
+            metadata_revision: 0,
+            legacy_origin: None,
             binding_epoch: 0,
             info: SessionInfo {
+                pending_reconcile_operation_id: None,
+                binding_revision,
+                external_continuity: ExternalContinuity::None {},
                 created_at,
                 last_activity_at: created_at,
                 agent_config_revision: 0,
@@ -271,14 +297,13 @@ impl SessionController {
         let (snapshots, _) = watch::channel(snapshot);
         Arc::new(Self {
             id,
-            agent_id,
             host_id,
             incarnation,
             access,
             resources: Mutex::new(Some(resources.into())),
             agent_prompts: Mutex::new(None),
             backend,
-            store: Mutex::new(None),
+            store: Mutex::new(store),
             root_lease: Mutex::new(None),
             parent_changed: None,
             state: Mutex::new(state),
@@ -338,6 +363,9 @@ impl SessionController {
 
     fn schedulable(&self, state: &SessionState) -> bool {
         self.access.execution_allowed_owned()
+            && state.rebind_barrier.is_none()
+            && state.pending_reconcile_op.is_none()
+            && state.metadata.invalidating_prefix == 0
             && !state.lifecycle.host_stopping
             && !state.lifecycle.releasing
             && !state.lifecycle.released
@@ -352,18 +380,10 @@ impl SessionController {
             && state.lifecycle.block_reason.is_none()
     }
 
-    pub(crate) fn is_open_owned(&self) -> bool {
-        let s = self.lock();
-        s.lifecycle.lifecycle == SessionLifecycle::Open
-            && !s.lifecycle.reclaimed
-            && !s.lifecycle.releasing
-            && !s.lifecycle.released
-    }
-
     #[cfg(test)]
     pub(crate) fn session_ref(&self) -> SessionRef {
         SessionRef {
-            agent_id: self.agent_id.clone(),
+            agent_id: self.agent_id(),
             session_id: self.id.clone(),
         }
     }

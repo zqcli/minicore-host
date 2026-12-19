@@ -28,13 +28,55 @@ pub(in crate::session) struct RunnerState {
     pub(in crate::session) append_task: Option<tokio::task::JoinHandle<()>>,
 }
 
-#[derive(Default)]
+#[derive(Clone)]
+pub(in crate::session) struct ProcessLocalContinuity {
+    pub(in crate::session) extension_instance_id: u64,
+    pub(in crate::session) continuity: ExternalContinuity,
+}
+
 pub(in crate::session) struct ExternalAgentState {
-    pub(in crate::session) session: Option<ExternalSessionRef>,
+    pub(in crate::session) continuity: ExternalContinuity,
+    pub(in crate::session) process_local: Option<ProcessLocalContinuity>,
+    pub(in crate::session) next_remote_generation: u64,
+    pub(in crate::session) invalidation_epoch: u64,
     pub(in crate::session) context: Option<ExternalContextSnapshot>,
+}
+impl Default for ExternalAgentState {
+    fn default() -> Self {
+        Self {
+            continuity: ExternalContinuity::None {},
+            process_local: None,
+            next_remote_generation: 0,
+            invalidation_epoch: 0,
+            context: None,
+        }
+    }
+}
+impl ExternalAgentState {
+    pub(in crate::session) fn current(&self) -> &ExternalContinuity {
+        self.process_local
+            .as_ref()
+            .map_or(&self.continuity, |local| &local.continuity)
+    }
+    pub(in crate::session) fn invalidate(&mut self) -> u64 {
+        let old = self.next_remote_generation;
+        self.next_remote_generation += 1;
+        self.invalidation_epoch += 1;
+        self.continuity = ExternalContinuity::None {};
+        self.process_local = None;
+        self.context = None;
+        old
+    }
 }
 
 pub(in crate::session) struct ActiveTurn {
+    pub(in crate::session) binding_revision: BindingRevision,
+    pub(in crate::session) turn_invalidation_epoch: u64,
+    pub(in crate::session) remote_generation: u64,
+    pub(in crate::session) external_turn: external_agent::ExternalTurnState,
+    pub(in crate::session) replay_origin: Option<ReplayOrigin>,
+    pub(in crate::session) history_scope: HistoryScope,
+    pub(in crate::session) bootstrap_fit: BootstrapFitPolicy,
     pub(in crate::session) binding_epoch: u64,
     pub(in crate::session) started_at: Instant,
     pub(in crate::session) _activation: crate::turn_binding::ActivationLease,
@@ -274,6 +316,11 @@ impl SessionController {
                 }
                 s.transcript.cold_cache = None;
                 s.runner.preparing = true;
+                if s.info.config.source.is_external()
+                    && matches!(s.external.current(), ExternalContinuity::None {})
+                {
+                    s.external.next_remote_generation += 1;
+                }
                 let cand = (s.info.config.clone(), s.info.config_revision);
                 self.publish(&mut s);
                 cand
@@ -295,7 +342,7 @@ impl SessionController {
                 host_id: self.host_id.clone(),
                 host_incarnation: self.incarnation.clone(),
                 session: SessionRef {
-                    agent_id: self.agent_id.clone(),
+                    agent_id: self.agent_id(),
                     session_id: self.id.clone(),
                 },
                 turn: TurnRef {
@@ -358,7 +405,21 @@ impl SessionController {
                     .as_ref()
                     .map(|lease| lease.cancellation())
                     .unwrap_or_default();
+                let initiator = batch.iter().find(|i| {
+                    matches!(i.source, MessageSource::User {})
+                        && i.message.mode == MessageMode::FollowUp
+                });
                 s.runner.active = Some(ActiveTurn {
+                    binding_revision: s.binding.binding_revision,
+                    turn_invalidation_epoch: s.external.invalidation_epoch,
+                    remote_generation: binding.remote_generation,
+                    external_turn: Default::default(),
+                    replay_origin: match &resources {
+                        PreparedTurnResources::Native(b, _) => b.replay_origin.clone(),
+                        _ => None,
+                    },
+                    history_scope: initiator.and_then(|i| i.history_scope).unwrap_or_default(),
+                    bootstrap_fit: initiator.and_then(|i| i.bootstrap_fit).unwrap_or_default(),
                     binding_epoch: s.binding_epoch,
                     started_at: Instant::now(),
                     _activation: activation,

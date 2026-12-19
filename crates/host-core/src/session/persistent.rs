@@ -3,6 +3,11 @@ use super::*;
 use crate::backend::JournalHistory;
 
 impl SessionController {
+    pub(crate) fn seed_metadata_revision(&self, floor: u64) {
+        let mut s = self.lock();
+        s.metadata_revision = s.metadata_revision.max(floor);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_record(
         record: SessionRecord,
@@ -12,6 +17,7 @@ impl SessionController {
         access: Arc<ConnectionRegistry>,
         resources: impl Into<OwnerResources>,
         enabled: Arc<AtomicBool>,
+        agent_lifecycle_epoch: u64,
         reopened: bool,
     ) -> Arc<Self> {
         let backend: Arc<dyn HistoryBackend> = Arc::new(JournalHistory::new(store.clone()));
@@ -25,11 +31,13 @@ impl SessionController {
             resources,
             backend,
             Vec::new(),
+            record.data.binding_revision,
             enabled,
+            agent_lifecycle_epoch,
+            Some(store.clone()),
         );
         let mutable = Arc::get_mut(&mut owner).expect("new unpublished Session");
         *mutable.root_lease.get_mut().expect("lease poisoned") = Some(Arc::new(store.clone()));
-        *mutable.store.get_mut().expect("store poisoned") = Some(store);
         let s = mutable.state.get_mut().expect("Session mutex poisoned");
         s.metadata.record_base = Some(record.clone());
         s.live_output.edits_complete = !reopened;
@@ -50,7 +58,10 @@ impl SessionController {
             .delegation_root
             .clone()
             .or_else(|| record.data.parent.clone());
-        s.external.session = record.data.external_session.clone();
+        s.legacy_origin = record.data.legacy_origin.clone();
+        s.external.continuity = record.data.external_continuity.clone();
+        s.info.external_continuity = s.external.continuity.clone();
+        s.compactor.prompt_inheritance = record.data.prompt_inheritance;
         s.external.context = record.data.external_context.clone();
         if let Some(closed) = &record.data.closed {
             s.lifecycle.end_reason = Some(closed.reason.clone());
@@ -60,7 +71,7 @@ impl SessionController {
             s,
             &mutable.host_id,
             &mutable.incarnation,
-            &mutable.agent_id,
+            &s.binding.agent_id,
             &mutable.id,
         ));
         owner

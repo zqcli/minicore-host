@@ -177,6 +177,8 @@ impl SessionController {
                 active.usage_source.clone(),
                 active.info.load_id.clone(),
             );
+            let execution = execution_origin(&state);
+            let replay_origin = active.replay_origin.clone();
             let accepted_at = Timestamp::now();
             let SessionState {
                 transcript,
@@ -195,6 +197,10 @@ impl SessionController {
                             item: item.clone(),
                         },
                     );
+                    record.execution = Some(execution.clone());
+                    if matches!(item, HistoryItem::Assistant(_)) {
+                        record.replay_origin = replay_origin.clone();
+                    }
                     match item {
                         HistoryItem::ToolResult(res) => {
                             record.delegations = live_output
@@ -265,6 +271,7 @@ impl SessionController {
                     partial,
                 },
             );
+            record.execution = Some(execution_origin(&state));
             record.usage_source = active.usage_source.clone();
             record.usage_model = Some(active.context_binding.model.model.clone());
             state.transcript.push_record(record)?;
@@ -315,11 +322,17 @@ impl SessionController {
                             .into()
                         })
                     });
-                let record = HistoryRecord::at(
+                let mut record = HistoryRecord::at(
                     self.id.clone(),
                     state.transcript.position,
                     recorded_at,
                     HistoryEntry::TurnFinished {
+                        remote_delivery: active
+                            .info
+                            .config
+                            .source
+                            .is_external()
+                            .then(|| active.external_turn.remote_delivery()),
                         finished_at: recorded_at,
                         requests: active.info.requests,
                         tool_rounds: active.info.tool_rounds,
@@ -329,6 +342,7 @@ impl SessionController {
                         reason,
                     },
                 );
+                record.execution = Some(execution_origin(&state));
                 state.transcript.push_record(record)?;
                 state
                     .runner

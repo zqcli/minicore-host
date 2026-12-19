@@ -1,24 +1,39 @@
 //! Authoritative in-session transcript, provenance, branching, and usage-sink push boundary.
 pub(super) mod append;
+pub(super) mod native;
 pub(super) mod provenance;
 pub(super) mod read;
 pub(super) mod saved;
+#[cfg(test)]
+mod tests;
 pub(super) mod tree;
 
 use super::*;
 use crate::session::compactor::ProjectionAtSource;
+use crate::storage::LegacyExecutionBaseline;
 use crate::storage::{CompactionProjection, HistoryTree};
 use crate::usage::{SessionUsageLabels, SessionUsageSink, UsageRecordFact};
 
+pub(super) use crate::backend::{origin_for, resolve_record_execution};
+
+pub(super) fn execution_origin(state: &SessionState) -> HistoryExecutionOrigin {
+    let source = state
+        .runner
+        .active
+        .as_ref()
+        .map_or(&state.info.config.source, |a| &a.info.config.source);
+    origin_for(&state.binding.agent_id, source)
+}
+
 pub(in crate::session) struct TranscriptState {
-    pub(in crate::session) records: Option<Vec<HistoryRecord>>,
+    pub(in crate::session) records: Option<Arc<Vec<HistoryRecord>>>,
     pub(in crate::session) runtime_items: Arc<Vec<HistoryItem>>,
     pub(in crate::session) provenance: provenance::InputProvenance,
     pub(in crate::session) position: u64,
     pub(in crate::session) flushed_position: u64,
     pub(in crate::session) inherited_len: u64,
     pub(in crate::session) projection: Option<ProjectionAtSource>,
-    pub(in crate::session) tree: HistoryTree,
+    pub(in crate::session) tree: Arc<HistoryTree>,
     pub(in crate::session) cold_tree: Option<HistoryTree>,
     pub(in crate::session) cold_cache: Option<read::ColdHistoryCache>,
     /// Cold history failed to reconcile with usage. Not a Runner block or a ledger row.
@@ -28,6 +43,40 @@ pub(in crate::session) struct TranscriptState {
 }
 
 impl TranscriptState {
+    /// Physical metadata and partial observations have no Runtime index.
+    pub(super) fn assistant_origins<'a>(
+        &'a self,
+        legacy: Option<&'a LegacyExecutionBaseline>,
+    ) -> impl Iterator<Item = (usize, Option<HistoryExecutionOrigin>)> + 'a {
+        let records = self
+            .records
+            .as_deref()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        self.tree
+            .route()
+            .iter()
+            .rev()
+            .map(|&index| &records[index])
+            .filter(|record| {
+                matches!(
+                    record.entry,
+                    HistoryEntry::Input { .. } | HistoryEntry::Runtime { .. }
+                )
+            })
+            .zip((0..self.runtime_items.len()).rev())
+            .filter(|(record, _)| {
+                matches!(
+                    record.entry,
+                    HistoryEntry::Runtime {
+                        item: HistoryItem::Assistant(_),
+                        ..
+                    }
+                )
+            })
+            .map(move |(record, index)| (index, resolve_record_execution(record, legacy)))
+    }
+
     pub(in crate::session) fn new(
         _id: &SessionId,
         _created_at: Timestamp,
@@ -35,11 +84,11 @@ impl TranscriptState {
         history: Vec<HistoryItem>,
     ) -> (Self, Option<Vec<HistoryRecord>>) {
         let records = (mode == StorageMode::Memory).then(Vec::new);
-        let tree = HistoryTree::default();
+        let tree = Arc::new(HistoryTree::default());
         let position = history.len() as u64;
         let flushed_position = 0;
         let state = Self {
-            records: records.clone(),
+            records: records.clone().map(Arc::new),
             runtime_items: Arc::new(history),
             provenance: Default::default(),
             position,
@@ -60,7 +109,7 @@ impl TranscriptState {
         self.records = None;
         self.runtime_items = Arc::new(Vec::new());
         self.provenance = Default::default();
-        self.tree = HistoryTree::default();
+        self.tree = Arc::new(HistoryTree::default());
         self.cold_tree = None;
         self.cold_cache = None;
         self.projection = None;
@@ -68,13 +117,14 @@ impl TranscriptState {
     }
 
     pub(in crate::session) fn push_record(&mut self, record: HistoryRecord) -> Result<(), Fault> {
-        self.tree
+        let records = self
+            .records
+            .as_mut()
+            .ok_or_else(|| err(FaultKind::SessionHistoryLoadFailed, "history is not loaded"))?;
+        Arc::make_mut(&mut self.tree)
             .push(&record.entry)
             .map_err(|e| err(FaultKind::SessionHistoryLoadFailed, e.to_string()))?;
-        self.records
-            .as_mut()
-            .ok_or_else(|| err(FaultKind::SessionHistoryLoadFailed, "history is not loaded"))?
-            .push(record);
+        Arc::make_mut(records).push(record);
         self.position += 1;
         Ok(())
     }
@@ -95,6 +145,7 @@ impl TranscriptState {
         let flushed = self.flushed_position as usize;
         self.records
             .as_deref()
+            .map(Vec::as_slice)
             .unwrap_or_default()
             .get(flushed..)
             .unwrap_or_default()
@@ -130,7 +181,7 @@ impl TranscriptState {
         }
         self.position = entries.len() as u64;
         self.flushed_position = entries.len() as u64;
-        self.tree = tree;
+        self.tree = Arc::new(tree);
         self.cold_cache = None;
         self.cold_tree = None;
         for r in &entries {
@@ -142,7 +193,7 @@ impl TranscriptState {
         if last_outcome.is_none() {
             *last_outcome = SessionController::history_last_outcome(&entries);
         }
-        self.records = Some(entries);
+        self.records = Some(Arc::new(entries));
         self.runtime_items = Arc::new(raw);
         self.provenance = provenance;
         self.projection = projection;
@@ -238,7 +289,6 @@ impl SessionController {
         let state = self.lock();
         if let Some(fault) = state.transcript.usage_fault.as_deref()
             && request.includes_session(
-                &self.agent_id,
                 &self.id,
                 state.info.delegated_by.as_ref(),
                 state.info.delegation_root.as_ref(),
@@ -300,6 +350,8 @@ impl SessionController {
             return None;
         }
         Some(SessionUsageLabels {
+            binding_revision: state.binding.binding_revision,
+            metadata_revision: state.metadata_revision,
             agent_id: state.info.agent_id.clone(),
             session_id: state.info.id.clone(),
             agent_name,
@@ -357,7 +409,7 @@ impl SessionController {
         let Some(sink) = self.upgrade_usage_sink() else {
             return;
         };
-        let ingested = sink.ingested_position(&self.agent_id, &self.id);
+        let ingested = sink.ingested_position(&self.id);
         let (labels, tail, recovering) = {
             let mut state = self.lock();
             let Some(records) = state.transcript.records.as_deref() else {

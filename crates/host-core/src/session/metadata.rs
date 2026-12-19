@@ -13,11 +13,13 @@ pub(in crate::session) struct MetadataSaveGate {
 
 #[derive(Default)]
 pub(in crate::session) struct MetadataState {
+    pub(in crate::session) rebind_candidate: Option<SessionRecord>,
     pub(in crate::session) record_base: Option<SessionRecord>,
     pub(in crate::session) activity_saving: bool,
     pub(in crate::session) activity_dirty: bool,
     pub(in crate::session) activity_task: Option<tokio::task::JoinHandle<()>>,
     pub(in crate::session) update_saving: usize,
+    pub(in crate::session) invalidating_prefix: u64,
     pub(in crate::session) update_task: Option<tokio::task::JoinHandle<()>>,
     #[cfg(test)]
     pub(in crate::session) save_gate: Option<Arc<MetadataSaveGate>>,
@@ -53,37 +55,62 @@ impl PreparedUpdate {
     }
 }
 
-enum SessionUpdatePlan {
-    Committed(
-        Box<(
-            Option<crate::usage::SessionUsageLabels>,
-            Record,
-            ConfigRevision,
-        )>,
-    ),
-    Pending(tokio::sync::oneshot::Receiver<Result<SessionUpdateReceipt, Fault>>),
-}
-
 impl SessionController {
-    pub(in crate::session) async fn save_external_session_reference(
-        self: &Arc<Self>,
-    ) -> Result<(), Fault> {
-        let _io = self.metadata_lock.lock().await;
-        let candidate = {
-            let state = self.lock();
-            if state.info.mode == StorageMode::Memory
-                || state
-                    .metadata
-                    .record_base
-                    .as_ref()
-                    .is_some_and(|saved| saved.data.external_session == state.external.session)
-            {
-                return Ok(());
+    // The resolver is supplied by the embedding application. Call only outside
+    // the Session lock: cache maintenance cannot roll back a committed change.
+    pub(super) fn invalidate_prefix(&self) {
+        let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            if let Ok(resolver) = self.resources_owned().and_then(|r| r.current()) {
+                resolver.invalidate_session_prefix(&self.id);
             }
-            self.record(&state)
+        }));
+    }
+
+    // Keep scheduling fenced until the last overlapping callback returns.
+    pub(super) fn finish_prefix_invalidation(self: &Arc<Self>) {
+        self.invalidate_prefix();
+        let ready = {
+            let mut state = self.lock();
+            state.metadata.invalidating_prefix -= 1;
+            state.metadata.invalidating_prefix == 0 && state.inbox.has_any_input()
         };
-        self.save_record(Some(candidate.clone())).await?;
-        self.lock().metadata.record_base = Some(candidate);
+        if ready {
+            self.wake();
+        }
+    }
+
+    pub(crate) fn close_external_generation_owned(&self, generation: u64) {
+        if let Ok(resources) = self.resources_owned() {
+            resources.close_external_session_generation(&self.id, generation);
+        }
+    }
+
+    pub(super) async fn reset_remote_for_tree(
+        &self,
+        binding_revision: BindingRevision,
+    ) -> Result<(), Fault> {
+        let io = self.metadata_lock.lock().await;
+        let candidate = {
+            let s = self.lock();
+            Self::check_binding(&s, BindingExpectation::Revision { binding_revision })?;
+            (s.info.mode == StorageMode::Persistent).then(|| {
+                let mut r = self.record(&s);
+                r.data.external_continuity = ExternalContinuity::None {};
+                r.data.external_context = None;
+                r
+            })
+        };
+        self.save_record(candidate.clone()).await?;
+        let old = {
+            let mut s = self.lock();
+            s.metadata.record_base = candidate;
+            let old = s.external.invalidate();
+            s.binding_epoch += 1;
+            self.publish(&mut s);
+            old
+        };
+        drop(io);
+        self.close_external_generation_owned(old);
         Ok(())
     }
 
@@ -96,6 +123,8 @@ impl SessionController {
         state: &mut SessionState,
     ) {
         if state.info.mode != StorageMode::Persistent
+            || state.rebind_barrier.is_some()
+            || state.pending_reconcile_op.is_some()
             || state.lifecycle.releasing
             || state.lifecycle.released
             || state.lifecycle.reclaimed
@@ -154,8 +183,13 @@ impl SessionController {
         d.last_outcome = state.runner.last_outcome;
         d.parent = state.info.delegated_by.clone();
         d.delegation_root = state.info.delegation_root.clone();
-        d.external_session = state.external.session.clone();
-        d.external_context = state.external.context.clone();
+        d.external_continuity = state.external.continuity.clone();
+        d.external_context =
+            if matches!(d.external_continuity, ExternalContinuity::Confirmed { .. }) {
+                state.external.context.clone()
+            } else {
+                None
+            };
         d.config_revision = state.info.config_revision;
         d.effective_config = state.info.config.clone();
         d.prompt_inheritance = state.compactor.prompt_inheritance;
@@ -184,6 +218,12 @@ impl SessionController {
         candidate: Option<SessionRecord>,
     ) -> Result<(), Fault> {
         if let Some(saved) = candidate {
+            if self.lock().pending_reconcile_op.is_some() {
+                return Err(err(
+                    FaultKind::SessionReconcileRequired,
+                    "reconcile Session metadata before writing",
+                ));
+            }
             let store = self.store_owned().ok_or_else(|| {
                 err(
                     FaultKind::SessionHistoryWriteFailed,
@@ -257,7 +297,13 @@ impl SessionController {
             .changes
             .validate()
             .map_err(|e| err(FaultKind::SessionConfigInvalid, e.to_string()))?;
-        let orig = self.info(caller)?;
+        let orig = self.read_state(caller, |s| {
+            Self::check_binding(s, request.binding)?;
+            Self::check_team_admission(s)?;
+            Ok(s.info.clone())
+        })?;
+        let binding_revision = orig.binding_revision;
+        let reset_remote = request.changes.reset_remote;
         check_revision(orig.config_revision, &request)?;
         let config = orig
             .config
@@ -297,7 +343,8 @@ impl SessionController {
             .expect("checked runtime")
             .spawn_blocking(move || {
                 let config = resolver.prepare_session_config(config)?;
-                let invalidate_remote = orig.config.source != config.source
+                let invalidate_remote = reset_remote
+                    || orig.config.source != config.source
                     || resolver.classify_config_change(&orig.config, &config)
                         == crate::extensions::ExternalConfigChangeEffect::InvalidateRemote;
                 Ok::<_, Fault>(PreparedUpdate {
@@ -314,18 +361,15 @@ impl SessionController {
                     "configuration validation task ended unexpectedly",
                 )
             })??;
-        let invalidate_remote = update.invalidate_remote;
-        let operation_id = request.operation_id.clone();
-        let plan = self.access.accept_execution(caller, || {
+        // Serialize both storage modes through the same owned update task.
+        // The previous task includes post-commit prefix invalidation.
+        let rx = self.access.accept_execution(caller, || {
             update.check_host()?;
             let mut s = self.lock();
+            Self::check_binding(&s, BindingExpectation::Revision { binding_revision })?;
+            Self::check_team_admission(&s)?;
             Self::open(&s)?;
             check_revision(s.info.config_revision, &request)?;
-            let rev = next_cfg_rev(s.info.config_revision)?;
-            if s.info.mode == StorageMode::Memory {
-                let (labels, diag) = self.commit_update_locked(&mut s, &request, update, rev, None);
-                return Ok(SessionUpdatePlan::Committed(Box::new((labels, diag, rev))));
-            }
             let executor = s.runner.executor.clone().expect("checked runtime");
             s.metadata.update_saving += 1;
             let prev = s.metadata.update_task.take();
@@ -338,45 +382,24 @@ impl SessionController {
                         if let Some(p) = prev {
                             let _ = p.await;
                         }
-                        let res = owner.commit_persistent_update(request, update).await;
+                        let res = owner.commit_update(request, update).await;
                         let _ = tx.send(res);
                     }
                     .with_current_subscriber(),
                 ),
             );
             self.publish(&mut s);
-            Ok(SessionUpdatePlan::Pending(rx))
+            Ok(rx)
         })?;
-        match plan {
-            SessionUpdatePlan::Committed(boxed) => {
-                if invalidate_remote {
-                    resources.close_external_session(&self.id);
-                }
-                let (labels, updated_diag, rev) = *boxed;
-                updated_diag.emit();
-                self.push_usage_labels(labels);
-                self.wake();
-                Ok(SessionUpdateReceipt {
-                    host_id: self.host_id.clone(),
-                    host_incarnation: self.incarnation.clone(),
-                    agent_id: self.agent_id.clone(),
-                    session_id: self.id.clone(),
-                    operation_id,
-                    result: MetadataUpdateResult::Committed {
-                        config_revision: rev,
-                    },
-                })
-            }
-            SessionUpdatePlan::Pending(rx) => rx.await.map_err(|_| {
-                err(
-                    FaultKind::SessionInternalUnexpected,
-                    "metadata owner ended without a result",
-                )
-            })?,
-        }
+        rx.await.map_err(|_| {
+            err(
+                FaultKind::SessionInternalUnexpected,
+                "metadata owner ended without a result",
+            )
+        })?
     }
 
-    async fn commit_persistent_update(
+    async fn commit_update(
         self: &Arc<Self>,
         request: SessionUpdateRequest,
         update: PreparedUpdate,
@@ -392,21 +415,34 @@ impl SessionController {
             if let Some(rec) = &mut cand {
                 rec.data.prompt_inheritance.apply(&request.changes.config);
                 if update.invalidate_remote {
-                    rec.data.external_session = None;
+                    rec.data.external_continuity = ExternalContinuity::None {};
                     rec.data.external_context = None;
                 }
             }
             (cand, rev)
         };
         self.save_record(candidate.clone()).await?;
-        let invalidate_remote = update.invalidate_remote;
-        let (labels, updated_diag) = {
+        let ((labels, updated_diag), old, invalidate) = {
             let mut s = self.lock();
-            self.commit_update_locked(&mut s, &request, update, rev, candidate)
+            let old = update
+                .invalidate_remote
+                .then_some(s.external.next_remote_generation);
+            let invalidate = s.info.config != update.config;
+            if invalidate {
+                s.metadata.invalidating_prefix += 1;
+            }
+            (
+                self.commit_update_locked(&mut s, &request, update, rev, candidate),
+                old,
+                invalidate,
+            )
         };
         drop(io);
-        if invalidate_remote {
-            self.close_external_session_owned();
+        if invalidate {
+            self.finish_prefix_invalidation();
+        }
+        if let Some(old) = old {
+            self.close_external_generation_owned(old);
         }
         updated_diag.emit();
         self.push_usage_labels(labels);
@@ -414,7 +450,7 @@ impl SessionController {
         Ok(SessionUpdateReceipt {
             host_id: self.host_id.clone(),
             host_incarnation: self.incarnation.clone(),
-            agent_id: self.agent_id.clone(),
+            agent_id: self.agent_id(),
             session_id: self.id.clone(),
             operation_id: request.operation_id,
             result: MetadataUpdateResult::Committed {
@@ -442,7 +478,7 @@ impl SessionController {
         } = update;
         let title_changed = s.info.title != title;
         if invalidate_remote {
-            s.external.session = None;
+            s.external.invalidate();
         }
         if invalidate_remote || s.info.config.model != config.model {
             s.binding_epoch += 1;

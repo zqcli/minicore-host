@@ -54,6 +54,7 @@ impl SessionController {
             .prepare_manual(
                 source,
                 &resources,
+                self,
                 loop_id,
                 &config.execution.compaction,
                 &cancellation,

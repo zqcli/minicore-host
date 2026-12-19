@@ -32,6 +32,8 @@ pub struct SessionTreeSnapshot {
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionTreeSelectionData {
+    pub remote_reset: bool,
+    pub route_changed: bool,
     pub selected: Option<TurnId>,
     pub draft: Option<String>,
 }
