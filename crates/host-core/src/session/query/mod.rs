@@ -45,10 +45,11 @@ impl SessionController {
                 .iter()
                 .filter(|r| r.entry.turn_id() == Some(id))
                 .map(|r| {
-                    let mut row = HistoryRecordData::from_record(r, &result.info.config.source);
+                    let mut row = HistoryRecordData::from_record(r, &result.info.config.source)?;
                     row.position = state.transcript.tree.position(r.position as usize) as u64;
-                    row
-                });
+                    Ok::<_, Fault>(row)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
             let (records, _) = transcript::saved::project_records(id, rows);
             let identity = self.turn_identity(&result.info);
             Ok(Some(TurnResultSnapshot {
@@ -61,6 +62,25 @@ impl SessionController {
                     records,
                 },
             }))
+        })
+    }
+
+    pub(crate) fn command_context(
+        &self,
+        caller: &CallerContext,
+        session: SessionRef,
+    ) -> Result<crate::extensions::CommandSessionContext, Fault> {
+        self.read_state(caller, |s| {
+            Ok(crate::extensions::CommandSessionContext {
+                session,
+                session_config_revision: s.info.config_revision,
+                workspace_root: s
+                    .info
+                    .config
+                    .workspace
+                    .as_ref()
+                    .map(|w| w.path.clone().into()),
+            })
         })
     }
 
@@ -88,6 +108,7 @@ impl SessionController {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn turn_info(&self, caller: &CallerContext, id: &TurnId) -> Result<TurnInfo, Fault> {
         self.read_state(caller, |s| {
             s.runner

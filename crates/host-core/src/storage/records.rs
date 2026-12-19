@@ -365,8 +365,6 @@ pub enum HistoryEntry {
         outcome: TurnOutcome,
         reason: Option<String>,
     },
-    /// A literal native summary item, with no implied replacement coverage.
-    Summary { summary: SummaryHistory },
     /// An actual prefix replacement in model context, not in the raw transcript.
     /// Its source is this marker's existing Session-local log position.
     Compaction {
@@ -384,8 +382,7 @@ impl HistoryEntry {
             | Self::Runtime { turn_id, .. }
             | Self::Partial { turn_id, .. }
             | Self::TurnFinished { turn_id, .. } => Some(turn_id),
-            Self::Summary { .. }
-            | Self::ExternalCompaction { .. }
+            Self::ExternalCompaction { .. }
             | Self::Compaction { .. }
             | Self::TreeSelected { .. }
             | Self::UtilityUsage => None,
@@ -397,7 +394,6 @@ impl HistoryEntry {
         match self {
             Self::Input { user, .. } => Some(HistoryItem::User(user.clone())),
             Self::Runtime { item, .. } => Some(item.clone()),
-            Self::Summary { summary } => Some(HistoryItem::Summary(summary.clone())),
             Self::Partial { .. }
             | Self::ExternalCompaction { .. }
             | Self::TurnFinished { .. }

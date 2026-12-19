@@ -3,8 +3,8 @@ use super::*;
 use crate::{ActivityEvent, InteractionResolution};
 
 pub(in crate::session) struct PendingAnswer {
-    request: minicore_host_runtime::interaction::PendingInteraction,
-    reply: tokio::sync::oneshot::Sender<minicore_host_runtime::interaction::InteractionAnswer>,
+    request: minicore_host_runtime::PendingInteraction,
+    reply: tokio::sync::oneshot::Sender<ApprovalDecision>,
     pub(in crate::session) data: crate::PendingInteractionData,
 }
 
@@ -110,8 +110,8 @@ impl minicore_host_runtime::tools::ToolBatchHost for SessionToolHost {
 
     fn request_interaction(
         &self,
-        pending: minicore_host_runtime::interaction::PendingInteraction,
-        reply: tokio::sync::oneshot::Sender<minicore_host_runtime::interaction::InteractionAnswer>,
+        pending: minicore_host_runtime::PendingInteraction,
+        reply: tokio::sync::oneshot::Sender<ApprovalDecision>,
     ) -> Result<(), minicore_host_runtime::tools::ToolBatchStop> {
         use minicore_host_runtime::tools::ToolBatchStop;
         let mut state = self.session.lock();
@@ -237,10 +237,7 @@ impl SessionController {
         prompt: String,
         risk: minicore_host_runtime::tools::ApprovalRisk,
     ) -> Result<bool, Fault> {
-        use minicore_host_runtime::interaction::{
-            InteractionAnswer, InteractionKind, PendingInteraction,
-        };
-        use minicore_host_runtime::tools::{ApprovalRequest, ToolBatchHost};
+        use minicore_host_runtime::tools::{ApprovalRequest, PendingInteraction, ToolBatchHost};
         let queue = {
             let state = self.lock();
             state
@@ -260,7 +257,7 @@ impl SessionController {
             interaction_id: interaction_id.clone(),
             tool_call_id: call_id,
             tool_name,
-            kind: InteractionKind::Approval(request),
+            approval: request,
         };
         let host = SessionToolHost {
             session: Arc::clone(self),
@@ -277,10 +274,7 @@ impl SessionController {
             return Ok(false);
         }
         let _guard = FinishGuard(host, interaction_id);
-        Ok(matches!(
-            rx.await,
-            Ok(InteractionAnswer::Approval(ApprovalDecision::AllowOnce))
-        ))
+        Ok(matches!(rx.await, Ok(ApprovalDecision::AllowOnce)))
     }
     pub(crate) fn answer_interaction(
         &self,
@@ -305,23 +299,18 @@ impl SessionController {
                 return Err(not_pending());
             }
             let source = self.turn_identity(&active.info);
-            let pending = active
+            if !active
                 .pending_interaction
                 .as_ref()
-                .filter(|p| p.data.interaction_id == request.interaction_id)
-                .ok_or_else(not_pending)?;
+                .is_some_and(|p| p.data.interaction_id == request.interaction_id)
+            {
+                return Err(not_pending());
+            }
             let decision = match request.decision {
                 ApprovalDecision::AllowOnce => "allow_once",
                 ApprovalDecision::Deny => "deny",
             };
-            let answer =
-                minicore_host_runtime::interaction::InteractionAnswer::Approval(request.decision);
-            pending.request.validate_answer(&answer).map_err(|_| {
-                err(
-                    FaultKind::SessionInteractionAnswerInvalid,
-                    "answer does not match the original pending request",
-                )
-            })?;
+            let answer = request.decision;
             let active = state.runner.active.as_mut().expect("checked Turn");
             let pending = active.pending_interaction.take().expect("checked slot");
             if let Some(tx) = &active.approval_active {

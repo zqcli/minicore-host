@@ -183,7 +183,7 @@ impl SessionController {
         let items = tree.route()[cursor.range.clone()]
             .iter()
             .map(|&i| saved::route_record(&history[i], tree, source))
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
         self.history_snapshot(items, cursor)
     }
 
@@ -335,7 +335,7 @@ impl ColdHistoryCache {
             if serde_json::to_writer(&mut budget, record).is_err() {
                 break;
             }
-            items.push(saved::route_record(record, tree, source));
+            items.push(saved::route_record(record, tree, source).ok()?);
         }
         if items.is_empty() {
             return None;

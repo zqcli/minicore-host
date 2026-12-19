@@ -1,7 +1,7 @@
 use crate::compaction::{
     CompactionError,
     estimate::{
-        ContextEstimate, EstimateBasis, UsageAnchor, estimate_context_inner, estimate_messages,
+        ContextEstimate, EstimateBasis, UsageAnchor, estimate_context, estimate_messages,
         estimate_request_tokens, estimate_tools, scale_by_estimate, validate_history_indices,
     },
     source::exchange_ranges,
@@ -172,57 +172,25 @@ impl CompactionCandidate {
 /// The trigger and target are soft policy signals. Manual use is allowed below
 /// the trigger or when automatic compaction is disabled. A large indivisible
 /// item is never truncated or rejected by this estimate.
+/// Optional `anchor` calibrates against upstream usage, and optional
+/// `history_indices` supports non-contiguous interleaved runtime blocks.
 pub fn prepare(
     source: HistorySnapshot,
     preserve_from: usize,
     descriptor: &ModelDescriptor,
     settings: &CompactionSettings,
     request: ModelRequest,
-) -> Result<Option<CompactionPlan>, CompactionError> {
-    prepare_with_anchor(source, preserve_from, descriptor, settings, request, None)
-}
-
-/// Like [`prepare`], calibrating the context estimate against an optional
-/// upstream [`UsageAnchor`].
-pub fn prepare_with_anchor(
-    source: HistorySnapshot,
-    preserve_from: usize,
-    descriptor: &ModelDescriptor,
-    settings: &CompactionSettings,
-    request: ModelRequest,
     anchor: Option<UsageAnchor>,
-) -> Result<Option<CompactionPlan>, CompactionError> {
-    prepare_with_indices(
-        source,
-        preserve_from,
-        descriptor,
-        settings,
-        request,
-        anchor,
-        None,
-    )
-}
-
-/// Like [`prepare_with_anchor`], supporting non-contiguous `history_indices`
-/// when runtime blocks (such as `<current-team>` snapshots) are interleaved
-/// into `request.messages()`.
-pub fn prepare_with_indices(
-    source: HistorySnapshot,
-    preserve_from: usize,
-    descriptor: &ModelDescriptor,
-    settings: &CompactionSettings,
-    request: ModelRequest,
-    anchor: Option<UsageAnchor>,
-    history_indices: Option<Vec<usize>>,
+    history_indices: Option<&[usize]>,
 ) -> Result<Option<CompactionPlan>, CompactionError> {
     let source_len = source.items.len();
-    let estimate = estimate_context_inner(
+    let estimate = estimate_context(
         descriptor,
         settings,
         &request,
         source_len,
         anchor,
-        history_indices.as_deref(),
+        history_indices,
     )?;
     prepare_estimated(
         source,
@@ -238,64 +206,26 @@ pub fn prepare_with_indices(
 /// obtained when the soft trigger is due; it must describe this request's
 /// immutable history with the same contract as [`prepare`]. Manual callers
 /// continue to use [`prepare`] regardless of the automatic trigger.
+/// Optional `anchor` calibrates against upstream usage, and optional
+/// `history_indices` supports non-contiguous interleaved runtime blocks.
+#[allow(clippy::too_many_arguments)]
 pub fn prepare_automatic(
     source: impl FnOnce() -> HistorySnapshot,
-    preserve_from: usize,
-    descriptor: &ModelDescriptor,
-    settings: &CompactionSettings,
-    request: ModelRequest,
-) -> Result<Option<CompactionPlan>, CompactionError> {
-    let estimate = estimate_context_inner(descriptor, settings, &request, 0, None, None)?;
-    if !estimate.automatic_due {
-        return Ok(None);
-    }
-    prepare_estimated(source(), preserve_from, descriptor, request, estimate, None)
-}
-
-/// Like [`prepare_automatic`], using an optional upstream [`UsageAnchor`] to
-/// evaluate the soft trigger before taking a [`HistorySnapshot`].
-pub fn prepare_automatic_with_anchor(
-    source: impl FnOnce() -> HistorySnapshot,
     source_len: usize,
     preserve_from: usize,
     descriptor: &ModelDescriptor,
     settings: &CompactionSettings,
     request: ModelRequest,
     anchor: Option<UsageAnchor>,
+    history_indices: Option<&[usize]>,
 ) -> Result<Option<CompactionPlan>, CompactionError> {
-    prepare_automatic_with_indices(
-        source,
-        source_len,
-        preserve_from,
-        descriptor,
-        settings,
-        request,
-        anchor,
-        None,
-    )
-}
-
-/// Like [`prepare_automatic_with_anchor`], supporting non-contiguous
-/// `history_indices` when runtime blocks (such as `<current-team>` snapshots)
-/// are interleaved into `request.messages()`.
-#[allow(clippy::too_many_arguments)]
-pub fn prepare_automatic_with_indices(
-    source: impl FnOnce() -> HistorySnapshot,
-    source_len: usize,
-    preserve_from: usize,
-    descriptor: &ModelDescriptor,
-    settings: &CompactionSettings,
-    request: ModelRequest,
-    anchor: Option<UsageAnchor>,
-    history_indices: Option<Vec<usize>>,
-) -> Result<Option<CompactionPlan>, CompactionError> {
-    let estimate = estimate_context_inner(
+    let estimate = estimate_context(
         descriptor,
         settings,
         &request,
         source_len,
         anchor,
-        history_indices.as_deref(),
+        history_indices,
     )?;
     if !estimate.automatic_due {
         return Ok(None);
@@ -316,7 +246,7 @@ fn prepare_estimated(
     descriptor: &ModelDescriptor,
     request: ModelRequest,
     estimate: ContextEstimate,
-    history_indices: Option<Vec<usize>>,
+    history_indices: Option<&[usize]>,
 ) -> Result<Option<CompactionPlan>, CompactionError> {
     let length = source.items.len();
     if preserve_from > length || request.messages().len() < length {
@@ -396,7 +326,7 @@ fn prepare_estimated(
         descriptor: descriptor.clone(),
         original: request,
         message_offset,
-        history_indices,
+        history_indices: history_indices.map(<[usize]>::to_vec),
         summary_target,
         original_estimated_tokens,
         estimate,

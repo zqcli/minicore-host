@@ -319,7 +319,7 @@ impl SessionController {
     pub(crate) fn history_preview(records: &[HistoryRecord]) -> Option<String> {
         records.iter().find_map(|r| match &r.entry {
             HistoryEntry::Input {
-                source: MessageSource::User,
+                source: MessageSource::User {},
                 user,
                 ..
             } => Some(input::first_user_preview(user.input.as_text())),

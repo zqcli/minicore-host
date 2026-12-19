@@ -10,9 +10,10 @@ impl SessionController {
         request: Option<ExternalAgentCompactionRequest>,
         epoch: u64,
         resolver: Arc<dyn crate::ResourceResolver>,
+        close_routes: Option<Arc<crate::configuration::ExternalCloseRoutes>>,
     ) {
         let Some(request) = request else {
-            self.complete_compaction(binding, CompactionOutcome::Unchanged, Ok(()))
+            self.complete_compaction(binding, CompactionOutcome::Unchanged {}, Ok(()))
                 .await;
             return;
         };
@@ -30,16 +31,23 @@ impl SessionController {
             .await;
             return;
         }
-        if let Err(fault) = resolver.prepare_external_compaction(&request).await {
+        let mut prepared = match resolver.prepare_external_compaction(request).await {
+            Ok(prepared) => prepared,
+            Err(fault) => {
+                self.fail_compaction(binding, fault).await;
+                return;
+            }
+        };
+        prepared.close_routes = close_routes;
+        if let Err(fault) = self
+            .prepare_external(binding, epoch, &prepared.request)
+            .await
+        {
             self.fail_compaction(binding, fault).await;
             return;
         }
-        if let Err(fault) = self.prepare_external(binding, epoch, &request).await {
-            self.fail_compaction(binding, fault).await;
-            return;
-        }
-        let model = request.config.model.clone();
-        let result = match resolver.compact_external_session(request).await {
+        let model = prepared.request.config.model.clone();
+        let result = match resolver.compact_external_session(prepared).await {
             Ok(result) => result,
             Err(fault) => {
                 self.fail_compaction(binding, fault).await;

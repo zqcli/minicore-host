@@ -32,7 +32,7 @@ impl ExternalAgentTurnSink for SessionExternalAgentSink {
         }
     }
 
-    fn begin_model_step(&self, _: u64) -> u32 {
+    fn begin_model_step(&self) -> u32 {
         let mut state = self.session.lock();
         let active = state.runner.active.as_ref().expect("owned Turn");
         let response_index = active.info.requests;
@@ -194,16 +194,18 @@ impl ExternalAgentTurnSink for SessionExternalAgentSink {
 
     fn request_approval<'a>(
         &'a self,
-        _call_id: &'a str,
         tool_name: &'a str,
         prompt: String,
         risk: ApprovalRisk,
         cancel: CancellationToken,
     ) -> OwnerFuture<'a, bool> {
         Box::pin(async move {
-            let name = tool_name
-                .parse::<ToolName>()
-                .unwrap_or_else(|_| "external_tool".parse().expect("fallback tool name"));
+            let name = tool_name.parse::<ToolName>().map_err(|_| {
+                err(
+                    FaultKind::TurnModelRequestFailed,
+                    "external approval requested an invalid tool name",
+                )
+            })?;
             tokio::select! {
                 biased;
                 _ = self.cancellation.cancelled() => Ok(false),
@@ -371,7 +373,7 @@ pub(super) fn format_external_agent_input_batch(batch: &[QueuedInput]) -> String
                 return None;
             }
             Some(match &entry.source {
-                MessageSource::User => text.to_owned(),
+                MessageSource::User {} => text.to_owned(),
                 MessageSource::Agent {
                     source,
                     member,

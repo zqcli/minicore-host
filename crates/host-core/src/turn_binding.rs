@@ -31,6 +31,7 @@ pub struct PreparedTurnBinding {
     pub(crate) generation_lease: Option<crate::extensions::GenerationLease>,
     pub(crate) observers: Option<Arc<crate::ObserveDispatcher>>,
     pub(crate) hooks: Option<Arc<crate::hooks::TurnHooks>>,
+    pub(crate) close_routes: Option<Arc<crate::configuration::ExternalCloseRoutes>>,
     capability: TurnCapability,
     cleanup: Arc<Mutex<Option<ToolCleanupHandles>>>,
     delegated: bool,
@@ -66,6 +67,7 @@ impl PreparedTurnBinding {
             generation_lease: None,
             observers: None,
             hooks: None,
+            close_routes: None,
             cleanup: Arc::new(Mutex::new(Some(Vec::new()))),
             delegated: owner.is_delegated_owned(),
             capability: TurnCapability {
@@ -84,12 +86,7 @@ impl PreparedTurnBinding {
         self.capability.clone()
     }
     pub fn tool_environment_exclusions(&self) -> Result<ToolEnvironmentExclusions, Fault> {
-        Ok(self
-            .capability
-            .host()?
-            .configuration
-            .tool_environment
-            .clone())
+        Ok(self.capability.host()?.tool_environment_exclusions())
     }
     pub fn register_tool_cleanup(
         &self,

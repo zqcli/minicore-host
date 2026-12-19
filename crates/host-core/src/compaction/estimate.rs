@@ -73,28 +73,9 @@ pub(super) fn validate_history_indices(
 /// Estimate the actual prepared request and derive the Session's soft trigger
 /// and target from the current model/configured context. Works even when no
 /// prefix can be compacted, so context queries need not manufacture a plan.
+/// When provided, `anchor` locks the known prefix to real upstream token counts
+/// while `history_indices` maps effective items into non-contiguous request messages.
 pub fn estimate_context(
-    descriptor: &ModelDescriptor,
-    settings: &CompactionSettings,
-    request: &ModelRequest,
-) -> Result<ContextEstimate, CompactionError> {
-    estimate_context_inner(descriptor, settings, request, 0, None, None)
-}
-
-/// Like [`estimate_context`], incorporating an optional upstream [`UsageAnchor`]
-/// so the known prefix is fixed to real upstream token counts while only new
-/// post-anchor messages are estimated.
-pub fn estimate_context_with_anchor(
-    descriptor: &ModelDescriptor,
-    settings: &CompactionSettings,
-    request: &ModelRequest,
-    source_len: usize,
-    anchor: Option<UsageAnchor>,
-) -> Result<ContextEstimate, CompactionError> {
-    estimate_context_inner(descriptor, settings, request, source_len, anchor, None)
-}
-
-pub(super) fn estimate_context_inner(
     descriptor: &ModelDescriptor,
     settings: &CompactionSettings,
     request: &ModelRequest,

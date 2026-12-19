@@ -315,7 +315,7 @@ fn seed_entries(pairs: usize) -> Vec<HistoryEntry> {
             received_at: minicore_host_protocol::Timestamp::now(),
             turn_id: turn.clone(),
             message_id: MessageId::new().unwrap(),
-            source: MessageSource::User,
+            source: MessageSource::User {},
             mode: MessageMode::FollowUp,
             in_reply_to: None,
             user: UserHistory {
@@ -638,7 +638,7 @@ async fn compaction_manual_keeps_both_queues_and_explicit_pause_and_stale_cancel
     assert!(matches!(
         result.state,
         CompactionState::Finished {
-            result: CompactionOutcome::Cancelled
+            result: CompactionOutcome::Cancelled {}
         }
     ));
     assert_eq!(markers(&fixture), 0);
@@ -1751,7 +1751,7 @@ async fn compaction_close_cancels_utility_without_marker_and_retains_preclose_hi
     assert!(matches!(
         result.state,
         CompactionState::Finished {
-            result: CompactionOutcome::Cancelled
+            result: CompactionOutcome::Cancelled {}
         }
     ));
     assert_eq!(markers(&fixture), 0);
@@ -2000,7 +2000,7 @@ async fn automatic_compaction_preserves_bound_input_positions_and_cold_snapshot(
         assert_eq!(rows[3].position, 3);
         assert_eq!(state.transcript.position, 4);
         assert_eq!(state.runner.active.as_ref().unwrap().save_cursor, 2);
-        HistoryRecordData::from_record(&rows[3], &AgentSource::Native)
+        HistoryRecordData::from_record(&rows[3], &AgentSource::Native).unwrap()
     };
     backend.release.add_permits(1);
     until(&fixture, |state| {
@@ -2025,7 +2025,7 @@ async fn automatic_compaction_preserves_bound_input_positions_and_cold_snapshot(
     let disk = records(&fixture);
     let projected = disk
         .iter()
-        .map(|record| HistoryRecordData::from_record(record, &AgentSource::Native))
+        .map(|record| HistoryRecordData::from_record(record, &AgentSource::Native).unwrap())
         .collect::<Vec<_>>();
     assert_eq!(
         serde_json::to_value(&rows).unwrap(),

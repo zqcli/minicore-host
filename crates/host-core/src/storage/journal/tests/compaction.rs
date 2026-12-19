@@ -16,7 +16,7 @@ fn marker_fixture() -> (tempfile::TempDir, SessionStore, SessionJournal, Vec<u8>
             received_at: minicore_host_protocol::Timestamp::now(),
             turn_id: TurnId::new().unwrap(),
             message_id: minicore_host_protocol::MessageId::new().unwrap(),
-            source: minicore_host_protocol::MessageSource::User,
+            source: minicore_host_protocol::MessageSource::User {},
             mode: minicore_host_protocol::MessageMode::FollowUp,
             in_reply_to: None,
             user: UserHistory {

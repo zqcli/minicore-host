@@ -10,8 +10,8 @@ use minicore_host_runtime::diagnostics::{Context, EventData, LogValue, Scope};
 use minicore_host_runtime::model::Usage;
 pub(super) use runtime::{
     cleanup_failed, interaction_requested, interaction_resolved, model_reported, model_retry,
-    preparation_failed, process_exit, session_branch_selected, session_model_migrated,
-    session_updated, tool_finished, tool_started, web_search_finished,
+    preparation_failed, process_exit, session_branch_selected, session_updated, tool_finished,
+    tool_started, web_search_finished,
 };
 use tracing::Level;
 
@@ -105,7 +105,7 @@ pub(super) fn input(
             Some(source.agent_id.as_str()),
             Some(source.session_id.as_str()),
         ),
-        MessageSource::User => (None, None),
+        MessageSource::User {} => (None, None),
     };
     let c = Context {
         message_id: Some(r.message.message_id.clone()),

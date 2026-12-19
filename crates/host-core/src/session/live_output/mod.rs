@@ -125,7 +125,7 @@ impl TurnObservation {
     }
     pub(in crate::session) fn interaction(
         &mut self,
-        pending: &minicore_host_runtime::interaction::PendingInteraction,
+        pending: &minicore_host_runtime::PendingInteraction,
     ) -> &mut InteractionRecord {
         self.interactions
             .entry(pending.interaction_id.clone())

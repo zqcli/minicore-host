@@ -132,7 +132,10 @@ fn authoritative_directive_filters_agent_results_and_peers_by_session_role() {
     let parent_untyped = MessageSource::agent(parent.clone());
 
     // Top-level session: only User inputs are authoritative directives.
-    assert!(is_authoritative_directive(Some(&MessageSource::User), None));
+    assert!(is_authoritative_directive(
+        Some(&MessageSource::User {}),
+        None
+    ));
     assert!(!is_authoritative_directive(Some(&child_result), None));
     assert!(!is_authoritative_directive(Some(&parent_steer), None));
     assert!(!is_authoritative_directive(Some(&peer_message), None));
@@ -140,7 +143,7 @@ fn authoritative_directive_filters_agent_results_and_peers_by_session_role() {
     // Delegated subagent: User and direct Parent Task/Message are authoritative;
     // child results and peer messages are not.
     assert!(is_authoritative_directive(
-        Some(&MessageSource::User),
+        Some(&MessageSource::User {}),
         Some(&parent)
     ));
     assert!(is_authoritative_directive(

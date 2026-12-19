@@ -6,9 +6,7 @@ use minicore_host_protocol::*;
 use minicore_host_runtime::model::{
     AssistantPart, ModelFinishReason, ModelRef, ModelTiming, Usage, WebSearchAction, WebSearchPhase,
 };
-use minicore_host_runtime::{
-    AssistantHistory, ToolResultHistory, diagnostics::*, interaction::*, tools::*,
-};
+use minicore_host_runtime::{AssistantHistory, ToolResultHistory, diagnostics::*, tools::*};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, Weak};
@@ -204,10 +202,9 @@ pub struct PendingInteractionData {
 }
 impl PendingInteractionData {
     pub(crate) fn from_runtime(v: &PendingInteraction, interaction_id: InteractionId) -> Self {
-        let minicore_host_runtime::interaction::InteractionKind::Approval(r) = &v.kind;
         let request = InteractionRequestData::Approval {
-            prompt: r.prompt.as_str().to_owned(),
-            risk: r.risk,
+            prompt: v.approval.prompt.as_str().to_owned(),
+            risk: v.approval.risk,
         };
         Self {
             interaction_id,

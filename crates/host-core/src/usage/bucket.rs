@@ -92,10 +92,6 @@ impl ModelRollupKey {
 pub(crate) struct ModelRollupStats {
     pub requests: u64,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub succeeded: u64,
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub failed: u64,
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub total_tokens: u64,
     #[serde(default, skip_serializing_if = "is_false")]
     pub has_total: bool,
@@ -144,10 +140,6 @@ pub(crate) struct ModelRollupStats {
     #[serde(default, skip_serializing_if = "is_false")]
     pub incomplete_cache_hit: bool,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub total_duration_ms: u64,
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub duration_samples: u64,
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub total_ttft_ms: u64,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub ttft_samples: u64,
@@ -155,8 +147,6 @@ pub(crate) struct ModelRollupStats {
     pub speed_tokens: u64,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub speed_ms: u64,
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub active_minutes_mask: u64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub minute_buckets: BTreeMap<u8, MinuteRollupStats>,
     pub last_used_ms: i64,
@@ -234,12 +224,6 @@ impl ModelRollupStats {
     ) {
         let is_response = kind.is_response();
         self.requests = self.requests.saturating_add(1);
-        match kind {
-            UsageKind::Response | UsageKind::Compaction => {
-                self.succeeded = self.succeeded.saturating_add(1);
-            }
-            UsageKind::Partial => self.failed = self.failed.saturating_add(1),
-        }
         self.last_used_ms = self.last_used_ms.max(recorded_at_ms);
 
         let amount = usage_amount(&usage);
@@ -267,7 +251,6 @@ impl ModelRollupStats {
         if is_response {
             let minute_in_hour =
                 ((recorded_at_ms - bucket_hour_ms(recorded_at_ms)) / MINUTE_MS).clamp(0, 59) as u8;
-            self.active_minutes_mask |= 1u64 << u32::from(minute_in_hour);
             let minute = self.minute_buckets.entry(minute_in_hour).or_default();
             minute.requests = minute.requests.saturating_add(1);
             minute.tokens = minute.tokens.saturating_add(amount.total.unwrap_or(0));
@@ -321,18 +304,15 @@ impl ModelRollupStats {
             self.total_ttft_ms = self.total_ttft_ms.saturating_add(ttft);
             self.ttft_samples = self.ttft_samples.saturating_add(1);
         }
-        if let Some(dur) = timing.and_then(|t| t.duration_ms) {
-            self.total_duration_ms = self.total_duration_ms.saturating_add(dur);
-            self.duration_samples = self.duration_samples.saturating_add(1);
-            if let Some(out) = generated
-                && out >= 10
-                && let Some(ft) = timing.and_then(|t| t.first_token_ms)
-                && let Some(gen_ms) = dur.checked_sub(ft)
-                && gen_ms > 0
-            {
-                self.speed_tokens = self.speed_tokens.saturating_add(out);
-                self.speed_ms = self.speed_ms.saturating_add(gen_ms);
-            }
+        if let Some(dur) = timing.and_then(|t| t.duration_ms)
+            && let Some(out) = generated
+            && out >= 10
+            && let Some(ft) = timing.and_then(|t| t.first_token_ms)
+            && let Some(gen_ms) = dur.checked_sub(ft)
+            && gen_ms > 0
+        {
+            self.speed_tokens = self.speed_tokens.saturating_add(out);
+            self.speed_ms = self.speed_ms.saturating_add(gen_ms);
         }
     }
 
@@ -362,10 +342,6 @@ pub(crate) struct ToolRollupStats {
     pub calls: u64,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub succeeded: u64,
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub failed: u64,
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub total_duration_ms: u64,
 }
 
 #[derive(Clone, Copy, Default)]

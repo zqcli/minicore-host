@@ -217,7 +217,7 @@ async fn perf_input_binding_1k_10k_50k() {
                 let runtime = UserInput::text(&message.text).unwrap();
                 let _ = fixture
                     .session
-                    .accept_message_locked(&mut state, message, runtime, MessageSource::User)
+                    .accept_message_locked(&mut state, message, runtime, MessageSource::User {})
                     .unwrap();
                 let started = Instant::now();
                 let batch = take_batch(&mut state, false, &turn_id);
@@ -252,7 +252,7 @@ async fn perf_request_preparation_and_provenance_baseline() {
         let mut provenance = transcript::provenance::InputProvenance::default();
         for i in 0..turns {
             let source = if i % 2 == 0 {
-                MessageSource::User
+                MessageSource::User {}
             } else {
                 MessageSource::Agent {
                     source: SessionRef {
@@ -426,7 +426,7 @@ impl ToolBatchHost for NoopBatchHost {
     fn request_interaction(
         &self,
         _: minicore_host_runtime::PendingInteraction,
-        _: tokio::sync::oneshot::Sender<minicore_host_runtime::InteractionAnswer>,
+        _: tokio::sync::oneshot::Sender<ApprovalDecision>,
     ) -> Result<(), ToolBatchStop> {
         Ok(())
     }

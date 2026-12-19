@@ -345,8 +345,8 @@ impl SessionController {
                     .model_attempts
                     .resize(request_index as usize + 1, 0);
                 active.info.model_attempts[request_index as usize] = attempt;
-                if let Some(r) = &mut active.info.model_retry {
-                    r.phase = ModelRetryPhase::Requesting;
+                if let Some(r) = active.info.model_retry.take() {
+                    active.info.model_retry = Some(r.into_requesting());
                 }
                 if attempt > 1
                     && let Some(o) = s.live_output.turns.get_mut(turn_id)
@@ -363,15 +363,13 @@ impl SessionController {
                     request_index,
                     &retry,
                 ));
-                active.info.model_retry = Some(ModelRetryProgress {
-                    response_index: idx,
-                    attempt: retry.attempt,
-                    max_attempts: retry.max_attempts,
-                    fault: runtime_model_fault(&retry.error),
-                    phase: ModelRetryPhase::Waiting {
-                        retry_at: retry.retry_at.into(),
-                    },
-                });
+                active.info.model_retry = Some(ModelRetryProgress::waiting(
+                    idx,
+                    retry.attempt,
+                    retry.max_attempts,
+                    runtime_model_fault(&retry.error),
+                    retry.retry_at.into(),
+                ));
                 self.publish(&mut s);
             }
             ModelCallEvent::TextDelta(ref d) | ModelCallEvent::ReasoningDelta(ref d) => {

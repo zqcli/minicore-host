@@ -35,13 +35,11 @@ fn labels(agent_id: AgentId, session_id: SessionId, ephemeral: bool) -> SessionU
         agent_name: Some("default-agent".into()),
         title: Some("Test Session".into()),
         preview: Some("hello".into()),
-        default_model: "cus-resp/gpt-6-luna".into(),
         is_delegated: false,
         ephemeral,
         delegated_by: None,
         delegation_root: None,
         member_name: None,
-        created_at_ms: 1_795_860_000_000,
         last_activity_ms: 1_795_860_000_000,
     }
 }
@@ -97,7 +95,7 @@ fn input_record(sid: SessionId, position: u64, ts_ms: i64) -> HistoryRecord {
             received_at: ts,
             turn_id: TurnId::new().unwrap(),
             message_id: MessageId::new().unwrap(),
-            source: MessageSource::User,
+            source: MessageSource::User {},
             mode: MessageMode::Steer,
             in_reply_to: None,
             user: UserHistory {
@@ -389,7 +387,6 @@ fn push_ingestion_is_idempotent_across_overlapping_and_replayed_slices() {
     assert_eq!(entry.messages.assistant, 1);
     assert_eq!(entry.messages.tool, 1);
     assert_eq!(entry.turns_total, 1);
-    assert_eq!(entry.turns_completed, 1);
 
     let res = tracker.query(&UsageQueryRequest::default(), t0 + 5_000, &[]);
     assert_eq!(res.tokens.total, Some(150));
@@ -764,11 +761,9 @@ fn timezone_streaks_and_multi_dimensional_filters_work_consistently() {
         credential: ModelCredentialSource::Environment("KEY_B".into()),
     };
 
-    let mut l1 = labels(agent_id.clone(), s1.clone(), false);
-    l1.default_model = "m/a".into();
+    let l1 = labels(agent_id.clone(), s1.clone(), false);
     let mut l2 = labels(agent_id, s2.clone(), false);
     l2.is_delegated = true;
-    l2.default_model = "m/b".into();
 
     tracker.record_records(
         &l1,
@@ -875,8 +870,6 @@ fn zero_placeholder_acp_waves_do_not_inflate_requests_or_rpm() {
     tool_entry.or_insert(ToolRollupStats {
         calls: 1,
         succeeded: 1,
-        failed: 0,
-        total_duration_ms: 0,
     });
     assert_eq!(session.tool_rollups.len(), 1);
 }
@@ -1000,4 +993,85 @@ fn cross_session_and_multi_model_peak_rates_merge_by_natural_minute() {
     );
     assert_eq!(only_b.rates.peak_rpm, Some(1));
     assert_eq!(only_b.rates.peak_tpm, Some(500));
+}
+
+#[test]
+fn v6_index_ignores_removed_unused_fields_on_deserialize() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("usage")).unwrap();
+    let agent_id = AgentId::new().unwrap();
+    let session_id = SessionId::new().unwrap();
+    let key = UsageTracker::session_key(&agent_id, &session_id);
+    let hour = bucket_hour_ms(1_795_860_000_000);
+    let payload = serde_json::json!({
+        "schema_version": INDEX_SCHEMA_VERSION,
+        "sessions": {
+            &key: {
+                "agent_id": agent_id,
+                "session_id": session_id,
+                "agent_name": "default-agent",
+                "title": "Legacy v6",
+                "preview": "hello",
+                "default_model": "prov/old-default",
+                "is_delegated": false,
+                "delegated_tasks": 0,
+                "ephemeral": false,
+                "deleted": false,
+                "delegated_by": null,
+                "delegation_root": null,
+                "member_name": null,
+                "created_at_ms": 1_795_860_000_000u64,
+                "last_activity_ms": 1_795_860_005_000i64,
+                "ingested_records": 3,
+                "messages": { "user": 1, "assistant": 1, "tool": 1, "err": 0 },
+                "turns_total": 1,
+                "turns_completed": 1,
+                "turns_failed": 0
+            }
+        },
+        "model_rollups": [[
+            &key,
+            {
+                "bucket_hour_ms": hour,
+                "model": "prov/model-a",
+                "provider": "prov"
+            },
+            {
+                "requests": 2,
+                "succeeded": 2,
+                "failed": 0,
+                "total_tokens": 300,
+                "has_total": true,
+                "total_duration_ms": 2500,
+                "duration_samples": 2,
+                "active_minutes_mask": 3,
+                "minute_buckets": {
+                    "0": { "requests": 1, "tokens": 100 },
+                    "1": { "requests": 1, "tokens": 200 }
+                },
+                "last_used_ms": 1_795_860_060_000i64
+            }
+        ]],
+        "tool_rollups": [[
+            &key,
+            { "bucket_hour_ms": hour, "tool_name": "bash" },
+            { "calls": 1, "succeeded": 1, "failed": 0, "total_duration_ms": 120 }
+        ]]
+    });
+    fs::write(
+        dir.path().join("usage/index.json"),
+        serde_json::to_vec(&payload).unwrap(),
+    )
+    .unwrap();
+
+    let mut reloaded = UsageTracker::default();
+    assert!(reloaded.load_if_needed(Some(dir.path())).unwrap());
+    assert_eq!(reloaded.sessions[&key].turns_total, 1);
+    let res = reloaded.query(&UsageQueryRequest::default(), 1_795_860_120_000, &[]);
+    assert_eq!(res.tokens.total, Some(300));
+    assert_eq!(res.requests_total, 2);
+    assert_eq!(res.rates.active_rpm, Some(1.0));
+    assert_eq!(res.rates.peak_tpm, Some(200));
+    assert_eq!(res.by_tool[0].calls, 1);
+    assert_eq!(res.by_tool[0].ok, 1);
 }

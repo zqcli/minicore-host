@@ -2,6 +2,7 @@ use super::*;
 use crate::storage::{AgentData, AgentRecord, DataRoot, HostRecord, SessionData, SessionRecord};
 use minicore_host_protocol::{AgentConfig, AgentId, HostId, SessionConfig, StorageMode};
 use minicore_host_runtime::{Text, history::SummaryHistory};
+use std::io::Read;
 
 fn fixture() -> (tempfile::TempDir, SessionStore) {
     let temp = tempfile::tempdir().unwrap();
@@ -61,10 +62,13 @@ fn fixture() -> (tempfile::TempDir, SessionStore) {
     (temp, session)
 }
 fn entry(text: &str) -> HistoryEntry {
-    HistoryEntry::Summary {
+    HistoryEntry::Compaction {
+        source_position: 0,
+        covered_items: 0,
         summary: SummaryHistory {
             content: Text::new(text),
         },
+        context_tokens: None,
     }
 }
 
@@ -282,7 +286,7 @@ fn tree_routes_restore_branch_local_compaction_and_preserve_all_bytes() {
                 received_at: Timestamp::now(),
                 turn_id: id.clone(),
                 message_id: MessageId::new().unwrap(),
-                source: MessageSource::User,
+                source: MessageSource::User {},
                 mode: MessageMode::FollowUp,
                 in_reply_to: None,
                 user: UserHistory {
@@ -370,5 +374,52 @@ fn tree_routes_restore_branch_local_compaction_and_preserve_all_bytes() {
     assert!(matches!(
         &loaded.records[0].entry,
         HistoryEntry::Input { user, .. } if user.input.as_text() == "A"
+    ));
+}
+
+#[test]
+fn runtime_summary_entry_is_rejected_on_write_read_and_projection() {
+    use minicore_host_protocol::TurnId;
+    use minicore_host_runtime::history::HistoryItem;
+    let (_temp, store) = fixture();
+    let summary = SummaryHistory {
+        content: Text::new("nested summary"),
+    };
+    let bad_item = HistoryItem::Summary(summary.clone());
+    assert!(crate::HistoryItemData::try_from(&bad_item).is_err());
+    let bad_entry = HistoryEntry::Runtime {
+        turn_id: TurnId::new().unwrap(),
+        response_index: 0,
+        item: bad_item,
+    };
+    let mut journal = store.open_journal().unwrap();
+    let write_err = journal.append_entries(vec![bad_entry.clone()]).unwrap_err();
+    assert!(matches!(
+        write_err,
+        StorageError::InvalidHistory {
+            problem: HistoryProblem::InvalidRecord(_),
+            ..
+        }
+    ));
+    assert_eq!(
+        journal.positions(),
+        SavePositions {
+            accepted: 0,
+            persisted: Some(0),
+        }
+    );
+    assert!(read_owned(&journal).is_empty());
+    drop(journal);
+
+    let bad_record = HistoryRecord::new(store.id().clone(), 0, bad_entry);
+    let line = format!("{}\n", serde_json::to_string(&bad_record).unwrap());
+    std::fs::write(store.canonical_path().join("history.jsonl"), line).unwrap();
+    let read_err = store.read_history().unwrap_err();
+    assert!(matches!(
+        read_err,
+        StorageError::InvalidHistory {
+            problem: HistoryProblem::InvalidRecord(_),
+            ..
+        }
     ));
 }

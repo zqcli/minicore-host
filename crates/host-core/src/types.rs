@@ -247,9 +247,6 @@ pub enum HistoryItemData {
         name: String,
         result: crate::ToolResultData,
     },
-    Summary {
-        text: String,
-    },
     ExternalCompaction {
         compaction: ExternalCompaction,
     },
@@ -299,28 +296,30 @@ impl From<&ModelPartial> for ModelPartialData {
         }
     }
 }
-impl From<&HistoryItem> for HistoryItemData {
-    fn from(value: &HistoryItem) -> Self {
+impl TryFrom<&HistoryItem> for HistoryItemData {
+    type Error = &'static str;
+
+    fn try_from(value: &HistoryItem) -> Result<Self, Self::Error> {
         match value {
-            HistoryItem::User(value) => Self::User {
+            HistoryItem::User(value) => Ok(Self::User {
                 received_at: None,
                 text: value.input.as_text().to_owned(),
                 message_id: None,
                 source: None,
                 mode: None,
                 in_reply_to: None,
-            },
-            HistoryItem::Assistant(value) => Self::Assistant {
+            }),
+            HistoryItem::Assistant(value) => Ok(Self::Assistant {
                 response: value.into(),
-            },
-            HistoryItem::ToolResult(value) => Self::ToolResult {
+            }),
+            HistoryItem::ToolResult(value) => Ok(Self::ToolResult {
                 tool_call_id: value.call_id.clone(),
                 name: value.tool_name.as_str().to_owned(),
                 result: value.into(),
-            },
-            HistoryItem::Summary(value) => Self::Summary {
-                text: value.content.as_str().to_owned(),
-            },
+            }),
+            HistoryItem::Summary(_) => {
+                Err("HistoryItem::Summary cannot be projected as a runtime history item")
+            }
         }
     }
 }

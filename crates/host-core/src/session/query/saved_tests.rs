@@ -31,9 +31,11 @@ fn seed(fixture: &Fixture) -> TurnId {
     let mut journal = fixture.store.as_ref().unwrap().open_journal().unwrap();
     journal
         .append_entries(vec![
-            HistoryEntry::Summary {
-                summary: minicore_host_runtime::history::SummaryHistory {
-                    content: Text::new("global summary is not owned by this Turn"),
+            HistoryEntry::ExternalCompaction {
+                compaction: ExternalCompaction {
+                    compaction_id: "global-fixture".into(),
+                    summary: Some("global compaction is not owned by this Turn".into()),
+                    context_tokens: None,
                 },
             },
             HistoryEntry::TurnFinished {

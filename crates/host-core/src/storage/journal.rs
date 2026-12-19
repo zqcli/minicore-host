@@ -2,7 +2,9 @@
 mod read;
 
 pub use read::LoadedHistory;
-use read::{decode_history, invalid, validate_envelope};
+#[cfg(test)]
+use read::decode_history;
+use read::{invalid, read_verified_history, validate_envelope};
 
 use crate::storage::{
     FilePosition, HistoryEntry, HistoryProblem, HistoryRecord, SaveRange, SessionStore,
@@ -13,7 +15,7 @@ use minicore_host_protocol::SessionId;
 use std::os::unix::fs::MetadataExt;
 use std::{
     fs::File,
-    io::{Read, Seek, SeekFrom, Write},
+    io::{Seek, SeekFrom, Write},
     path::Path,
 };
 
@@ -79,15 +81,8 @@ impl SessionJournal {
     pub(crate) fn persistent(owner: SessionStore, dir: Directory) -> Result<Self, StorageError> {
         let file = dir.open_history(true)?;
         let mut file = lock_history(file, &dir.path)?;
-        let before = FileStamp::read(&file, &dir.path)?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes).map_err(|e| {
-            crate::storage::error::io_error("load history", dir.path.join("history.jsonl"), e)
-        })?;
-        let loaded = decode_history(&bytes, owner.id())?;
-        if before != FileStamp::read(&file, &dir.path)? {
-            return Err(StorageError::UncertainWrite);
-        }
+        let (before, bytes, loaded) =
+            read_verified_history(&mut file, &dir.path, owner.id(), "load history")?;
         // A reload proves readable content, not the old operation's confirmation.
         // Establish this writer's baseline with a fresh explicit sync, without
         // reconstructing any previous Turn, queue, pending save, or tool work.

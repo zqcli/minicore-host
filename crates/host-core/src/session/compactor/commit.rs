@@ -333,7 +333,7 @@ impl SessionController {
         }
         // Once dispatched, only the external backend can confirm cancellation.
         if !work.external_dispatched && !work.committing() && work.cancellation.is_cancelled() {
-            result = CompactionOutcome::Cancelled;
+            result = CompactionOutcome::Cancelled {};
             completion = Err(failure("compaction cancelled"));
         }
         let mut work = state.compactor.active.take().expect("checked work");
@@ -395,7 +395,7 @@ impl SessionController {
             result,
             CompactionOutcome::Compacted { .. } | CompactionOutcome::ExternalCompacted { .. }
         ) || (matches!(binding, CompactionBinding::Manual { .. })
-            && matches!(result, CompactionOutcome::Unchanged))
+            && matches!(result, CompactionOutcome::Unchanged {}))
         {
             self.refresh_prompts_after_compaction_locked(state);
         }

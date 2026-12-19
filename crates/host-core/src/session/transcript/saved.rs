@@ -24,9 +24,11 @@ impl HistoryItemData {
         }
     }
 
-    pub(in crate::session) fn from_entry(entry: &HistoryEntry) -> Option<Self> {
+    pub(in crate::session) fn from_entry(
+        entry: &HistoryEntry,
+    ) -> Result<Option<Self>, &'static str> {
         match entry {
-            HistoryEntry::TreeSelected { .. } | HistoryEntry::UtilityUsage => None,
+            HistoryEntry::TreeSelected { .. } | HistoryEntry::UtilityUsage => Ok(None),
             HistoryEntry::Input {
                 received_at,
                 user,
@@ -35,35 +37,32 @@ impl HistoryItemData {
                 mode,
                 in_reply_to,
                 ..
-            } => Some(Self::from_input(
+            } => Ok(Some(Self::from_input(
                 user,
                 Some(*received_at),
                 message_id,
                 source,
                 *mode,
                 in_reply_to.as_ref(),
-            )),
-            HistoryEntry::Runtime { item, .. } => Some(item.into()),
-            HistoryEntry::Partial { partial, .. } => Some(Self::Partial {
+            ))),
+            HistoryEntry::Runtime { item, .. } => Self::try_from(item).map(Some),
+            HistoryEntry::Partial { partial, .. } => Ok(Some(Self::Partial {
                 partial: partial.into(),
-            }),
-            HistoryEntry::Summary { summary } => Some(Self::Summary {
-                text: summary.content.as_str().to_owned(),
-            }),
-            HistoryEntry::ExternalCompaction { compaction } => Some(Self::ExternalCompaction {
+            })),
+            HistoryEntry::ExternalCompaction { compaction } => Ok(Some(Self::ExternalCompaction {
                 compaction: compaction.clone(),
-            }),
+            })),
             HistoryEntry::Compaction {
                 source_position,
                 covered_items,
                 summary,
                 context_tokens,
-            } => Some(Self::Compaction {
+            } => Ok(Some(Self::Compaction {
                 text: summary.content.as_str().to_owned(),
                 source_position: *source_position,
                 covered_items: *covered_items,
                 context_tokens: *context_tokens,
-            }),
+            })),
             HistoryEntry::TurnFinished {
                 finished_at,
                 requests,
@@ -72,7 +71,7 @@ impl HistoryItemData {
                 outcome,
                 reason,
                 ..
-            } => Some(Self::TurnFinished {
+            } => Ok(Some(Self::TurnFinished {
                 terminal: TurnTerminalData {
                     finished_at: *finished_at,
                     requests: *requests,
@@ -81,13 +80,16 @@ impl HistoryItemData {
                     outcome: *outcome,
                     reason: reason.clone(),
                 },
-            }),
+            })),
         }
     }
 }
 
 impl HistoryRecordData {
-    pub(in crate::session) fn from_record(record: &HistoryRecord, source: &AgentSource) -> Self {
+    pub(in crate::session) fn from_record(
+        record: &HistoryRecord,
+        source: &AgentSource,
+    ) -> Result<Self, Fault> {
         let response_index = match &record.entry {
             HistoryEntry::Runtime {
                 response_index,
@@ -98,18 +100,24 @@ impl HistoryRecordData {
             _ => None,
         };
         let mut item = HistoryItemData::from_entry(&record.entry)
-            .expect("every native record has a public projection");
+            .map_err(|msg| err(FaultKind::SessionHistoryLoadFailed, msg))?
+            .ok_or_else(|| {
+                err(
+                    FaultKind::SessionHistoryLoadFailed,
+                    "history metadata record has no public projection",
+                )
+            })?;
         if let HistoryItemData::Assistant { response } = &mut item {
             response.apply_recorded_usage(source);
         }
-        Self {
+        Ok(Self {
             position: record.position,
             recorded_at: record.recorded_at,
             turn_id: record.entry.turn_id().cloned(),
             response_index,
             delegations: record.delegations.clone(),
             item,
-        }
+        })
     }
 }
 
@@ -117,8 +125,8 @@ pub(super) fn route_record(
     record: &HistoryRecord,
     tree: &crate::storage::HistoryTree,
     source: &AgentSource,
-) -> HistoryRecordData {
-    let mut row = HistoryRecordData::from_record(record, source);
+) -> Result<HistoryRecordData, Fault> {
+    let mut row = HistoryRecordData::from_record(record, source)?;
     row.position = tree.position(record.position as usize) as u64;
     if let HistoryItemData::Compaction {
         source_position, ..
@@ -126,7 +134,7 @@ pub(super) fn route_record(
     {
         *source_position = row.position;
     }
-    row
+    Ok(row)
 }
 
 impl SessionController {
@@ -164,7 +172,8 @@ impl SessionController {
         let saved = saved?;
         let rows = saved
             .iter()
-            .map(|r| HistoryRecordData::from_record(r, &source));
+            .map(|r| HistoryRecordData::from_record(r, &source))
+            .collect::<Result<Vec<_>, _>>()?;
         let (records, terminal) = project_records(id, rows);
         let terminal = terminal.ok_or_else(|| {
             err(

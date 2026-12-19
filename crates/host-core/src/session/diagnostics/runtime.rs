@@ -34,15 +34,6 @@ pub(in crate::session) fn session_updated(
     };
     rec!(Level::INFO, Scope::Session, "session.metadata", "session.updated", "Session configuration or metadata committed", ctx; mode: if mode == StorageMode::Memory { "memory" } else { "persistent" }, config_revision: info.config_revision, model: info.config.model.as_str(), reasoning: reasoning_name(info.config.reasoning), tools_count: info.config.tools.len() as u64, title_changed: title_changed)
 }
-pub(in crate::session) fn session_model_migrated(
-    src: &SessionIdentity,
-    from: &str,
-    to: &str,
-    reasoning: ReasoningPreference,
-    rev: u64,
-) -> Record {
-    rec!(Level::WARN, Scope::Session, "session.metadata", "session.model_migrated", "Session migrated from removed model to Host fallback model", diagnostic::session_context(src); from_model: from, to_model: to, reasoning: reasoning_name(reasoning), config_revision: rev)
-}
 pub(in crate::session) fn session_branch_selected(
     src: &SessionIdentity,
     target_turn_id: Option<&TurnId>,

@@ -34,13 +34,11 @@ pub(crate) struct SessionUsageLabels {
     pub agent_name: Option<String>,
     pub title: Option<String>,
     pub preview: Option<String>,
-    pub default_model: String,
     pub is_delegated: bool,
     pub ephemeral: bool,
     pub delegated_by: Option<SessionRef>,
     pub delegation_root: Option<SessionRef>,
     pub member_name: Option<String>,
-    pub created_at_ms: u64,
     pub last_activity_ms: i64,
 }
 
@@ -51,7 +49,6 @@ pub(crate) struct SessionUsageEntry {
     pub agent_name: Option<String>,
     pub title: Option<String>,
     pub preview: Option<String>,
-    pub default_model: String,
     pub is_delegated: bool,
     pub delegated_tasks: u64,
     pub ephemeral: bool,
@@ -59,13 +56,10 @@ pub(crate) struct SessionUsageEntry {
     pub delegated_by: Option<SessionRef>,
     pub delegation_root: Option<SessionRef>,
     pub member_name: Option<String>,
-    pub created_at_ms: u64,
     pub last_activity_ms: i64,
     pub ingested_records: u64,
     pub messages: UsageMessageTotals,
     pub turns_total: u64,
-    pub turns_completed: u64,
-    pub turns_failed: u64,
     #[serde(skip)]
     pub model_rollups: BTreeMap<ModelRollupKey, ModelRollupStats>,
     #[serde(skip)]
@@ -83,7 +77,6 @@ impl SessionUsageEntry {
             agent_name: l.agent_name.clone(),
             title: l.title.clone(),
             preview: l.preview.clone(),
-            default_model: l.default_model.clone(),
             is_delegated: l.is_delegated,
             delegated_tasks: 0,
             ephemeral: l.ephemeral,
@@ -91,13 +84,10 @@ impl SessionUsageEntry {
             delegated_by: l.delegated_by.clone(),
             delegation_root: l.delegation_root.clone(),
             member_name: l.member_name.clone(),
-            created_at_ms: l.created_at_ms,
             last_activity_ms: l.last_activity_ms,
             ingested_records: 0,
             messages: UsageMessageTotals::default(),
             turns_total: 0,
-            turns_completed: 0,
-            turns_failed: 0,
             model_rollups: BTreeMap::new(),
             tool_rollups: BTreeMap::new(),
         }
@@ -122,12 +112,8 @@ impl SessionUsageEntry {
             ($($f:ident),+) => { $(if self.$f != l.$f { self.$f.clone_from(&l.$f); c = true; })+ };
         }
         sync!(agent_name, title, preview);
-        sync!(default_model, is_delegated, ephemeral);
+        sync!(is_delegated, ephemeral);
         sync!(delegated_by, delegation_root, member_name);
-        if self.created_at_ms == 0 && l.created_at_ms > 0 {
-            self.created_at_ms = l.created_at_ms;
-            c = true;
-        }
         if l.last_activity_ms > self.last_activity_ms {
             self.last_activity_ms = l.last_activity_ms;
             c = true;
@@ -197,7 +183,6 @@ impl SessionUsageEntry {
                         st.succeeded += 1;
                     }
                     if outcome == ToolResultOutcome::Failed {
-                        st.failed += 1;
                         self.messages.err += 1;
                     } else {
                         self.messages.tool += 1;
@@ -205,10 +190,7 @@ impl SessionUsageEntry {
                 }
                 UsageEntry::Finished(outcome) => {
                     self.turns_total += 1;
-                    if outcome == TurnOutcome::Completed {
-                        self.turns_completed += 1;
-                    } else if outcome == TurnOutcome::Failed {
-                        self.turns_failed += 1;
+                    if outcome == TurnOutcome::Failed {
                         self.messages.err += 1;
                     }
                 }

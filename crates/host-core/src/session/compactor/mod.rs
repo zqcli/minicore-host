@@ -100,7 +100,8 @@ impl SessionController {
     ) -> Result<CompactReceipt, Fault> {
         self.ensure_executor()?;
         let info = self.info(caller)?;
-        let (resources, lease) = self.resources_owned()?.acquire_leased()?;
+        let owner_resources = self.resources_owned()?;
+        let (resources, lease) = owner_resources.acquire_leased()?;
         resources.ensure_driver(&info.config.source)?;
         let native = if info.config.source.is_native() {
             Some((
@@ -175,6 +176,7 @@ impl SessionController {
                     external_session,
                     state.external.context.clone(),
                     work.cancellation.clone(),
+                    owner_resources.tool_environment_exclusions(),
                 )
             });
             if let Some(request) = &external {
@@ -182,6 +184,7 @@ impl SessionController {
                 work.unconfirmed_cleanup = Some(Arc::clone(&request.unconfirmed_cleanup));
             }
             let epoch = state.binding_epoch;
+            let close_routes = owner_resources.close_routes();
             self.spawn_compaction_task(&mut state, binding.clone(), true, async move |owner| {
                 let _lease = lease;
                 match native {
@@ -192,7 +195,7 @@ impl SessionController {
                     }
                     None => {
                         owner
-                            .run_external(&binding, external, epoch, resources)
+                            .run_external(&binding, external, epoch, resources, close_routes)
                             .await
                     }
                 }

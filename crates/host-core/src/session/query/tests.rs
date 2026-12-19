@@ -449,13 +449,12 @@ async fn original_config_and_actual_indexes_survive_tool_only_empty_response_and
     // Empty complete projections remain complete, while the readable body of
     // the failed request remains a partial and never adds an Assistant item.
     for (response_index, expected) in [(0, ""), (1, ""), (2, "unfinished 第二 Loop")] {
-        let output = fixture
+        let (_, output) = fixture
             .session
-            .output_read(
+            .turn_output_read(
                 &caller,
                 &first,
-                Some(response_index),
-                None,
+                response_index,
                 &TextReadRequest {
                     channel: "text".into(),
                     start: 0,
@@ -467,13 +466,12 @@ async fn original_config_and_actual_indexes_survive_tool_only_empty_response_and
         assert_eq!(output.text, expected);
         assert_eq!(output.end, expected.len() as u64);
     }
-    let reasoning = fixture
+    let (_, reasoning) = fixture
         .session
-        .output_read(
+        .turn_output_read(
             &caller,
             &first,
-            Some(2),
-            None,
+            2,
             &TextReadRequest {
                 channel: "reasoning".into(),
                 start: 0,
@@ -606,13 +604,12 @@ async fn accepted_complete_history_stays_queryable_across_save_failure_without_r
     let detail = fixture.session.turn_info(&caller, &turn).unwrap();
     assert_eq!(detail.config, original);
     assert_eq!(detail.outcome, Some(TurnOutcome::Completed));
-    let body = fixture
+    let (_, body) = fixture
         .session
-        .output_read(
+        .turn_output_read(
             &caller,
             &turn,
-            Some(0),
-            None,
+            0,
             &TextReadRequest {
                 channel: "text".into(),
                 start: 0,

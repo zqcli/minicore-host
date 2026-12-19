@@ -4,37 +4,53 @@ use super::*;
 use crate::observation::ToolCallData;
 
 impl SessionController {
-    pub(crate) fn output_read(
+    pub(crate) fn turn_output_read(
         &self,
         caller: &CallerContext,
         turn: &TurnId,
-        response: Option<u64>,
-        tool: Option<&ToolCallId>,
+        response_index: u64,
         request: &TextReadRequest,
-    ) -> Result<TextRangeData, Fault> {
+    ) -> Result<(TurnIdentity, TextRangeData), Fault> {
         self.read_state(caller, |state| {
-            request.validate().map_err(|e| Fault::new(FaultKind::SessionOutputRangeInvalid, e.to_string()))?;
-            let output = state.live_output.turns.get(turn).ok_or_else(|| Fault::new(FaultKind::SessionTurnNotFound, "Turn output is not retained"))?;
-            let channels = match (response, tool) {
-                (Some(index), None) => match output.models.get(&index) {
-                    Some(channels) => Some(channels),
-                    None => {
-                        let parts = state.transcript.records.as_deref().and_then(|records| {
-                            turn_model_parts(records, turn).rev().find(|(i, _)| *i == index).map(|(_, parts)| parts)
-                        }).ok_or_else(|| Fault::new(FaultKind::SessionOutputNotFound, "output source is not retained"))?;
-                        let text = model_channel_parts(parts, &request.channel)
-                            .ok_or_else(|| Fault::new(FaultKind::SessionOutputNotFound, "output channel is not retained"))?;
-                        return read_range(text, request);
-                    }
-                },
-                (None, Some(id)) => output.tools.get(id).map(|r| &r.output).or_else(|| output.finished_tool_outputs.get(id)),
-                _ => None,
-            }.ok_or_else(|| Fault::new(FaultKind::SessionOutputNotFound, "output source is not retained"))?;
-            let body = channels.get(&request.channel).ok_or_else(|| Fault::new(FaultKind::SessionOutputNotFound, "output channel is not retained"))?;
-            if body.non_utf8 && request.end > body.text().len() as u64 {
-                return Err(Fault::new(FaultKind::SessionOutputRangeInvalid, "tool channel contains non-UTF-8 bytes; only its observed UTF-8 prefix is text-readable"));
+            let info = find_turn(state, turn)?;
+            let data = read_output_locked(state, turn, Some(response_index), None, request)?;
+            Ok((self.turn_identity(info), data))
+        })
+    }
+
+    pub(crate) fn toolcall_output_read(
+        &self,
+        caller: &CallerContext,
+        turn: &TurnId,
+        tool: &ToolCallId,
+        request: &TextReadRequest,
+    ) -> Result<(ToolCallIdentity, TextRangeData), Fault> {
+        self.read_state(caller, |state| {
+            let info = find_turn(state, turn)?;
+            let exists = state
+                .live_output
+                .turns
+                .get(turn)
+                .is_some_and(|t| t.tools.contains_key(tool))
+                || state
+                    .transcript
+                    .records
+                    .as_deref()
+                    .is_some_and(|r| turn_tool(r, turn, tool, state.runner_revision).is_some());
+            if !exists {
+                return Err(Fault::new(
+                    FaultKind::SessionToolCallNotFound,
+                    "ToolCall is not retained by this Turn",
+                ));
             }
-            read_range([body.text()], request)
+            let data = read_output_locked(state, turn, None, Some(tool), request)?;
+            Ok((
+                ToolCallIdentity {
+                    turn: self.turn_identity(info),
+                    tool_call_id: tool.clone(),
+                },
+                data,
+            ))
         })
     }
 
@@ -45,16 +61,7 @@ impl SessionController {
         tool: &ToolCallId,
     ) -> Result<(ToolCallIdentity, ToolCallData), Fault> {
         self.read_state(caller, |state| {
-            let info = state
-                .runner
-                .active
-                .as_ref()
-                .filter(|a| &a.info.id == turn)
-                .map(|a| &a.info)
-                .or_else(|| state.runner.completed.get(turn).map(|r| &r.info))
-                .ok_or_else(|| {
-                    Fault::new(FaultKind::SessionTurnNotFound, "Turn is not retained")
-                })?;
+            let turn_identity = self.turn_identity(find_turn(state, turn)?);
             let data = state
                 .live_output
                 .tool_mut(turn, tool)
@@ -78,13 +85,97 @@ impl SessionController {
                 })?;
             Ok((
                 ToolCallIdentity {
-                    turn: self.turn_identity(info),
+                    turn: turn_identity,
                     tool_call_id: tool.clone(),
                 },
                 data,
             ))
         })
     }
+}
+
+fn find_turn<'a>(state: &'a SessionState, turn: &TurnId) -> Result<&'a TurnInfo, Fault> {
+    state
+        .runner
+        .active
+        .as_ref()
+        .filter(|a| &a.info.id == turn)
+        .map(|a| &a.info)
+        .or_else(|| state.runner.completed.get(turn).map(|r| &r.info))
+        .ok_or_else(|| Fault::new(FaultKind::SessionTurnNotFound, "Turn is not retained"))
+}
+
+fn read_output_locked(
+    state: &SessionState,
+    turn: &TurnId,
+    response: Option<u64>,
+    tool: Option<&ToolCallId>,
+    request: &TextReadRequest,
+) -> Result<TextRangeData, Fault> {
+    request
+        .validate()
+        .map_err(|e| Fault::new(FaultKind::SessionOutputRangeInvalid, e.to_string()))?;
+    let output = state.live_output.turns.get(turn).ok_or_else(|| {
+        Fault::new(
+            FaultKind::SessionTurnNotFound,
+            "Turn output is not retained",
+        )
+    })?;
+    let channels = match (response, tool) {
+        (Some(index), None) => match output.models.get(&index) {
+            Some(channels) => Some(channels),
+            None => {
+                let parts = state
+                    .transcript
+                    .records
+                    .as_deref()
+                    .and_then(|records| {
+                        turn_model_parts(records, turn)
+                            .rev()
+                            .find(|(i, _)| *i == index)
+                            .map(|(_, parts)| parts)
+                    })
+                    .ok_or_else(|| {
+                        Fault::new(
+                            FaultKind::SessionOutputNotFound,
+                            "output source is not retained",
+                        )
+                    })?;
+                let text = model_channel_parts(parts, &request.channel).ok_or_else(|| {
+                    Fault::new(
+                        FaultKind::SessionOutputNotFound,
+                        "output channel is not retained",
+                    )
+                })?;
+                return read_range(text, request);
+            }
+        },
+        (None, Some(id)) => output
+            .tools
+            .get(id)
+            .map(|r| &r.output)
+            .or_else(|| output.finished_tool_outputs.get(id)),
+        _ => None,
+    }
+    .ok_or_else(|| {
+        Fault::new(
+            FaultKind::SessionOutputNotFound,
+            "output source is not retained",
+        )
+    })?;
+    let body = channels.get(&request.channel).ok_or_else(|| {
+        Fault::new(
+            FaultKind::SessionOutputNotFound,
+            "output channel is not retained",
+        )
+    })?;
+    if body.non_utf8 && request.end > body.text().len() as u64 {
+        return Err(Fault::new(
+            FaultKind::SessionOutputRangeInvalid,
+            "tool channel contains non-UTF-8 bytes; only its observed UTF-8 prefix is text-readable",
+        ));
+    }
+    read_range([body.text()], request)
 }
 
 fn read_range<'a>(

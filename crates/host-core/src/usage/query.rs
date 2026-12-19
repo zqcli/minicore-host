@@ -10,12 +10,12 @@ use minicore_host_protocol::usage::{
 
 use super::bucket::{CacheReadRatio, ModelRollupKey, ModelRollupStats, ReportedSum, UsageKind};
 use super::calendar::{compute_streaks, format_date, local_parts, month_abbr};
-use super::tracker::{SessionUsageEntry, UsageTracker};
+use super::tracker::SessionUsageEntry;
 
 const DEFAULT_TOP_SESSIONS_LIMIT: usize = 50;
 
 #[derive(Default)]
-struct SharedBuckets {
+struct SharedBuckets<'a> {
     requests: u64,
     input: u64,
     output: u64,
@@ -23,11 +23,17 @@ struct SharedBuckets {
     cache_read: u64,
     cache_write: u64,
     amount: UsageAmount,
-    sessions: BTreeSet<String>,
+    sessions: BTreeSet<(&'a str, &'a str)>,
 }
 
-impl SharedBuckets {
-    fn add(&mut self, stats: &ModelRollupStats, amount: UsageAmount, reqs: u64, s_key: &str) {
+impl<'a> SharedBuckets<'a> {
+    fn add(
+        &mut self,
+        stats: &ModelRollupStats,
+        amount: UsageAmount,
+        reqs: u64,
+        s_key: (&'a str, &'a str),
+    ) {
         self.requests = self.requests.saturating_add(reqs);
         self.input = self.input.saturating_add(stats.input_tokens);
         self.output = self.output.saturating_add(stats.output_tokens);
@@ -35,31 +41,31 @@ impl SharedBuckets {
         self.cache_read = self.cache_read.saturating_add(stats.cache_read_tokens);
         self.cache_write = self.cache_write.saturating_add(stats.cache_write_tokens);
         self.amount.add(amount);
-        self.sessions.insert(s_key.to_owned());
+        self.sessions.insert(s_key);
     }
 }
 
 #[derive(Default)]
-struct DayAcc {
+struct DayAcc<'a> {
     date: String,
-    totals: SharedBuckets,
+    totals: SharedBuckets<'a>,
     model_tokens: HashMap<String, u64>,
 }
 
 #[derive(Default)]
-struct ModelAcc {
-    totals: SharedBuckets,
+struct ModelAcc<'a> {
+    totals: SharedBuckets<'a>,
     cache_ratio: CacheReadRatio,
 }
 
 #[derive(Default)]
-struct KeyAcc {
+struct KeyAcc<'a> {
     provider: String,
     api_key_env: Option<String>,
     requests: u64,
     amount: UsageAmount,
     models: BTreeSet<String>,
-    sessions: BTreeSet<String>,
+    sessions: BTreeSet<(&'a str, &'a str)>,
     last_used_ms: i64,
 }
 
@@ -86,11 +92,11 @@ pub(crate) fn aggregate_usage(
     let [mut overall, mut partial, mut compaction] = [UsageAmount::default(); 3];
     let mut cache_ratio = CacheReadRatio::default();
     let (mut main_sessions, mut delegated_sessions) = (0u64, 0u64);
-    let mut daily_map: BTreeMap<i64, DayAcc> = BTreeMap::new();
+    let mut daily_map: BTreeMap<i64, DayAcc<'_>> = BTreeMap::new();
     let mut hourly_tokens = [0u64; 24];
     let mut today = UsageAmount::default();
-    let mut model_map: HashMap<String, ModelAcc> = HashMap::new();
-    let mut key_map: HashMap<String, KeyAcc> = HashMap::new();
+    let mut model_map: HashMap<String, ModelAcc<'_>> = HashMap::new();
+    let mut key_map: HashMap<String, KeyAcc<'_>> = HashMap::new();
     let mut session_rows: Vec<SessionUsageRow> = Vec::new();
     let mut messages = UsageMessageTotals::default();
     let mut tool_map: BTreeMap<String, (u64, u64)> = BTreeMap::new();
@@ -108,7 +114,7 @@ pub(crate) fn aggregate_usage(
         ) {
             continue;
         }
-        let s_key = UsageTracker::session_key(&s.agent_id, &s.session_id);
+        let s_key = (s.agent_id.as_str(), s.session_id.as_str());
         let (mut sess_matched_any, mut sess_reqs, mut sess_last_ms) = (false, 0u64, 0i64);
         let (mut sess_amount, mut sess_cache) = (UsageAmount::default(), CacheReadRatio::default());
         let mut sess_date_match = request.date.is_none();
@@ -186,7 +192,7 @@ pub(crate) fn aggregate_usage(
                 date: date_str,
                 ..DayAcc::default()
             });
-            day.totals.add(stats, amount, req_n, &s_key);
+            day.totals.add(stats, amount, req_n, s_key);
             *day.model_tokens.entry(r_key.model.clone()).or_default() += req_tok;
 
             if r_days == today_days {
@@ -196,7 +202,7 @@ pub(crate) fn aggregate_usage(
             }
 
             let m_acc = model_map.entry(r_key.model.clone()).or_default();
-            m_acc.totals.add(stats, amount, req_n, &s_key);
+            m_acc.totals.add(stats, amount, req_n, s_key);
             m_acc.cache_ratio.add_bucket(stats);
 
             let k_acc = key_map.entry(kp).or_insert_with(|| KeyAcc {
@@ -207,7 +213,7 @@ pub(crate) fn aggregate_usage(
             k_acc.requests = k_acc.requests.saturating_add(req_n);
             k_acc.amount.add(amount);
             k_acc.models.insert(r_key.model.clone());
-            k_acc.sessions.insert(s_key.clone());
+            k_acc.sessions.insert(s_key);
             k_acc.last_used_ms = k_acc.last_used_ms.max(stats.last_used_ms);
         }
 
@@ -240,18 +246,16 @@ pub(crate) fn aggregate_usage(
             } else {
                 main_sessions += 1;
             }
-            if sess_date_match && !s.deleted {
-                let model = sess_model_tokens
-                    .into_iter()
-                    .max_by_key(|(_, tok)| *tok)
-                    .map(|(m, _)| m.to_owned())
-                    .unwrap_or_else(|| s.default_model.clone());
+            if sess_date_match
+                && !s.deleted
+                && let Some((model, _)) = sess_model_tokens.into_iter().max_by_key(|(_, tok)| *tok)
+            {
                 session_rows.push(SessionUsageRow {
                     agent_id: s.agent_id.clone(),
                     session_id: s.session_id.clone(),
                     title: s.title.clone(),
                     preview: s.preview.clone(),
-                    model,
+                    model: model.to_owned(),
                     is_delegated: s.is_delegated,
                     delegated_tasks: s.delegated_tasks,
                     requests: sess_reqs,
@@ -399,7 +403,6 @@ struct RateAccumulator {
     total_requests: u64,
     total_tok: u64,
     incomplete: bool,
-    hour_masks: HashMap<i64, u64>,
     minute_totals: HashMap<(i64, u8), (u64, u64)>,
     ttft_sum: u64,
     ttft_n: u64,
@@ -415,7 +418,6 @@ impl RateAccumulator {
             self.incomplete = true;
         }
 
-        *self.hour_masks.entry(key.bucket_hour_ms).or_default() |= stats.active_minutes_mask;
         for (&minute, mb) in &stats.minute_buckets {
             let entry = self
                 .minute_totals
@@ -439,12 +441,7 @@ impl RateAccumulator {
             .values()
             .fold((0u64, 0u64), |(pr, pt), &(r, t)| (pr.max(r), pt.max(t)));
 
-        let mins = self
-            .hour_masks
-            .values()
-            .map(|m| u64::from(m.count_ones()))
-            .sum::<u64>();
-        let mins = mins as f64;
+        let mins = self.minute_totals.len() as f64;
         let rates = UsageRateTotals {
             active_rpm: (mins > 0.0).then(|| self.total_requests as f64 / mins),
             peak_rpm: (self.total_requests > 0).then_some(peak_rpm),

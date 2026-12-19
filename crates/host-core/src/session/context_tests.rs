@@ -6,9 +6,9 @@ use crate::extensions::ExternalResumeDomain;
 use crate::storage::testing::read_history_bytes;
 use crate::storage::{AgentData, AgentRecord, DataRoot, HostRecord, SessionData};
 use crate::{
-    BoundExternalAgentResources, ExternalAgentCompactionFuture, ExternalAgentCompactionRequest,
-    ExternalAgentCompactionResult, ExternalAgentResourceFuture, ExternalAgentRunner,
-    ExternalAgentTurnRequest, PreparedTurnBinding,
+    BoundExternalAgentResources, ExternalAgentCompactionFuture, ExternalAgentCompactionResult,
+    ExternalAgentResourceFuture, ExternalAgentRunner, ExternalAgentTurnRequest,
+    PreparedTurnBinding,
     backend::{JournalHistory, TestAppendFault},
 };
 use minicore_host_runtime::{
@@ -105,7 +105,7 @@ impl ExternalAgentRunner for ScriptedModel {
             let sink = request.sink;
             if matches!(self.resume_domain, ExternalResumeDomain::Required(_)) {
                 self.external_turns.fetch_add(1, Ordering::SeqCst);
-                sink.begin_model_step(0);
+                sink.begin_model_step();
                 sink.report_context_usage(1200, Some(8000));
                 self.compact_entered.add_permits(1);
                 tokio::select! {
@@ -130,7 +130,7 @@ impl ExternalAgentRunner for ScriptedModel {
                 session_id: "fixture-external-session".into(),
             })
             .await?;
-            sink.begin_model_step(0);
+            sink.begin_model_step();
             match self.external_turns.fetch_add(1, Ordering::SeqCst) {
                 0 => {}
                 1 => {
@@ -224,8 +224,9 @@ impl ResourceResolver for Resources {
     }
     fn compact_external_session(
         self: Arc<Self>,
-        request: ExternalAgentCompactionRequest,
+        prepared: crate::PreparedExternalCompaction,
     ) -> ExternalAgentCompactionFuture {
+        let request = prepared.into_request();
         Box::pin(async move {
             self.0.compact_entered.add_permits(1);
             self.0.compact_release.acquire().await.unwrap().forget();
@@ -255,7 +256,7 @@ impl ResourceResolver for Resources {
             // including when the caller requested cancellation meanwhile.
             Ok(ExternalAgentCompactionResult {
                 outcome: if self.0.cancel_compaction.load(Ordering::SeqCst) {
-                    CompactionOutcome::Cancelled
+                    CompactionOutcome::Cancelled {}
                 } else {
                     CompactionOutcome::ExternalCompacted {
                         compaction: ExternalCompaction {
@@ -792,7 +793,7 @@ async fn cancelled_external_compaction_cannot_restore_reported_occupancy() {
     assert!(matches!(
         read(&fixture).await.data.compaction.unwrap().state,
         CompactionState::Finished {
-            result: CompactionOutcome::Cancelled
+            result: CompactionOutcome::Cancelled {}
         }
     ));
     assert!(fixture.session.lock().external.context.is_none());

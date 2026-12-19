@@ -12,13 +12,11 @@ mod source;
 mod utility;
 
 pub use estimate::{
-    ContextEstimate, EstimateBasis, UsageAnchor, estimate_context, estimate_context_with_anchor,
-    estimate_request_tokens,
+    ContextEstimate, EstimateBasis, UsageAnchor, estimate_context, estimate_request_tokens,
 };
 pub use plan::{
     CompactionCandidate, CompactionPlan, ContinuationHint, HistorySnapshot, prepare,
-    prepare_automatic, prepare_automatic_with_anchor, prepare_automatic_with_indices,
-    prepare_with_anchor, prepare_with_indices,
+    prepare_automatic,
 };
 pub use utility::{
     CompactionPrompts, GenerationFailure, UtilityUsage, generate, generate_with_prompts,

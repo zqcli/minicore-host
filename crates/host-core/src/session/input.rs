@@ -162,7 +162,7 @@ impl SessionController {
         self: &Arc<Self>,
         message: MessageInput,
     ) -> Result<MessageAccepted, Fault> {
-        self.send_checked(None, message, MessageSource::User)
+        self.send_checked(None, message, MessageSource::User {})
     }
     pub(crate) fn ensure_input_driver(&self) -> Result<(), Fault> {
         let source = self.lock().info.config.source.clone();
@@ -269,7 +269,7 @@ impl SessionController {
         let queue = entry.queue;
         let message_id = entry.message.message_id.clone();
         state.info.last_activity_at = state.info.last_activity_at.max(entry.received_at);
-        if entry.source == MessageSource::User && state.inbox.first_preview.is_none() {
+        if entry.source == (MessageSource::User {}) && state.inbox.first_preview.is_none() {
             let preview = first_user_preview(&entry.message.text);
             if !state.transcript.preview_needs_history && state.info.first_user_preview.is_none() {
                 state.info.first_user_preview = Some(preview.clone());

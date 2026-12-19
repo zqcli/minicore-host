@@ -18,20 +18,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-const RAW_DEFAULT_SYSTEM: &str = include_str!("../../prompts/compaction.md");
-const RAW_DEFAULT_CONTINUATION: &str = include_str!("../../prompts/compaction-continuation.md");
-
 fn normalize_line_endings(text: &str) -> std::borrow::Cow<'_, str> {
     if !text.contains('\r') {
         return std::borrow::Cow::Borrowed(text);
     }
     std::borrow::Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
-}
-
-fn normalize_default_template(raw: &str) -> String {
-    normalize_line_endings(raw)
-        .trim_end_matches('\n')
-        .to_owned()
 }
 
 fn wrap_compaction_resume(raw: &str) -> String {
@@ -74,8 +65,8 @@ impl CompactionPrompts {
 impl Default for CompactionPrompts {
     fn default() -> Self {
         Self {
-            system: normalize_default_template(RAW_DEFAULT_SYSTEM),
-            continuation: normalize_default_template(RAW_DEFAULT_CONTINUATION),
+            system: crate::config::default_compaction_prompt().to_owned(),
+            continuation: crate::config::default_compaction_continuation_prompt().to_owned(),
         }
     }
 }

@@ -119,7 +119,7 @@ async fn task055_native_only_identity_is_unknown_even_if_text_claims_a_source() 
 
 #[tokio::test]
 async fn task055_validated_load_and_summary_slices_keep_native_positions_not_rows() {
-    let first = input("same text", MessageSource::User, None);
+    let first = input("same text", MessageSource::User {}, None);
     let peer = input(
         "same text",
         MessageSource::agent(SessionRef {
@@ -128,7 +128,7 @@ async fn task055_validated_load_and_summary_slices_keep_native_positions_not_row
         }),
         Some(id(&first).clone()),
     );
-    let final_input = input("same text", MessageSource::User, Some(id(&peer).clone()));
+    let final_input = input("same text", MessageSource::User {}, Some(id(&peer).clone()));
     let entries = vec![
         first,
         HistoryEntry::TurnFinished {
@@ -154,10 +154,10 @@ async fn task055_validated_load_and_summary_slices_keep_native_positions_not_row
             },
         },
         peer.clone(),
-        HistoryEntry::Summary {
-            summary: SummaryHistory {
-                content: Text::new("literal summary"),
-            },
+        HistoryEntry::Runtime {
+            turn_id: TurnId::new().unwrap(),
+            response_index: 0,
+            item: HistoryItem::User(user("literal runtime text")),
         },
         final_input.clone(),
     ];
@@ -187,8 +187,7 @@ async fn task055_validated_load_and_summary_slices_keep_native_positions_not_row
         known(&messages[2], &peer);
         assert_eq!(
             messages[3],
-            ModelMessage::system("<compaction-summary>\nliteral summary\n</compaction-summary>")
-                .unwrap()
+            ModelMessage::user("literal runtime text").unwrap()
         );
         known(&messages[4], &final_input);
     }
@@ -205,14 +204,14 @@ async fn task055_validated_load_and_summary_slices_keep_native_positions_not_row
                     .history_item(position, &state.transcript.runtime_items[position])
             )
             .unwrap(),
-            serde_json::to_value(HistoryItemData::from_entry(entry).unwrap()).unwrap(),
+            serde_json::to_value(HistoryItemData::from_entry(entry).unwrap().unwrap()).unwrap(),
         );
     }
 }
 
 #[tokio::test]
 async fn task055_failed_history_replacement_does_not_publish_new_input_metadata() {
-    let entry = input("original", MessageSource::User, None);
+    let entry = input("original", MessageSource::User {}, None);
     let owner = session(vec![]);
     owner
         .state
@@ -222,7 +221,7 @@ async fn task055_failed_history_replacement_does_not_publish_new_input_metadata(
         .unwrap();
     let original = compactor::prompt::RequestHistory::new(&owner.state.lock().unwrap()).unwrap();
     let invalid = vec![
-        input("replacement", MessageSource::User, None),
+        input("replacement", MessageSource::User {}, None),
         HistoryEntry::Compaction {
             source_position: 1,
             covered_items: 9,
@@ -249,7 +248,7 @@ async fn task055_failed_history_replacement_does_not_publish_new_input_metadata(
 
 #[tokio::test]
 async fn task055_native_legacy_rows_are_not_assigned_adjacent_known_input_facts() {
-    let entry = input("same text", MessageSource::User, None);
+    let entry = input("same text", MessageSource::User {}, None);
     let owner = session(vec![]);
     let entries = [
         HistoryEntry::Runtime {
@@ -282,7 +281,7 @@ async fn task055_native_legacy_rows_are_not_assigned_adjacent_known_input_facts(
         .as_ref()
         .unwrap()
         .iter()
-        .map(|record| HistoryRecordData::from_record(record, &AgentSource::Native))
+        .map(|record| HistoryRecordData::from_record(record, &AgentSource::Native).unwrap())
         .collect::<Vec<_>>();
     for position in [0, 2] {
         let expected = serde_json::json!({"kind":"user", "text":"same text"});
@@ -327,7 +326,7 @@ fn task055_unbound_or_misprojected_input_is_rejected_without_guessing() {
         serde_json::to_value(metadata.history_item(0, &item)).unwrap(),
         serde_json::json!({"kind": "user", "text": "input"})
     );
-    let entry = input("input", MessageSource::User, None);
+    let entry = input("input", MessageSource::User {}, None);
     metadata.record(0, &entry);
     for messages in [
         vec![],
@@ -345,4 +344,24 @@ fn task055_unbound_or_misprojected_input_is_rejected_without_guessing() {
             Err(PromptError::InvalidHistory)
         ));
     }
+}
+
+#[test]
+fn runtime_summary_record_returns_error_instead_of_panicking_during_projection() {
+    let summary = SummaryHistory {
+        content: Text::new("nested summary"),
+    };
+    let entry = HistoryEntry::Runtime {
+        turn_id: TurnId::new().unwrap(),
+        response_index: 0,
+        item: HistoryItem::Summary(summary),
+    };
+    assert!(HistoryItemData::from_entry(&entry).is_err());
+    let record = HistoryRecord::new(SessionId::new().unwrap(), 0, entry);
+    assert_eq!(
+        HistoryRecordData::from_record(&record, &AgentSource::Native)
+            .unwrap_err()
+            .kind(),
+        Some(FaultKind::SessionHistoryLoadFailed)
+    );
 }

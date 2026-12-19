@@ -70,8 +70,8 @@ fn build_data(src: &SessionIdentity, b: &CompactionBinding, a: &CompactionActivi
                 match result {
                     CompactionOutcome::Compacted { .. } => "compacted",
                     CompactionOutcome::ExternalCompacted { .. } => "external_compacted",
-                    CompactionOutcome::Unchanged => "unchanged",
-                    CompactionOutcome::Cancelled => "cancelled",
+                    CompactionOutcome::Unchanged {} => "unchanged",
+                    CompactionOutcome::Cancelled {} => "cancelled",
                     CompactionOutcome::Failed { .. } => "failed",
                 },
             );

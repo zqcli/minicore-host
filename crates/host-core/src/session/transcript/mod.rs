@@ -29,33 +29,15 @@ pub(in crate::session) struct TranscriptState {
 
 impl TranscriptState {
     pub(in crate::session) fn new(
-        id: &SessionId,
-        created_at: Timestamp,
+        _id: &SessionId,
+        _created_at: Timestamp,
         mode: StorageMode,
         history: Vec<HistoryItem>,
     ) -> (Self, Option<Vec<HistoryRecord>>) {
-        let records = (mode == StorageMode::Memory).then(|| {
-            history
-                .iter()
-                .filter_map(|item| match item {
-                    HistoryItem::Summary(s) => Some(s.clone()),
-                    _ => None,
-                })
-                .enumerate()
-                .map(|(pos, summary)| {
-                    HistoryRecord::at(
-                        id.clone(),
-                        pos as u64,
-                        created_at,
-                        HistoryEntry::Summary { summary },
-                    )
-                })
-                .collect::<Vec<_>>()
-        });
-        let tree = HistoryTree::from_records(records.as_deref().unwrap_or_default())
-            .expect("new history contains literal summaries only");
+        let records = (mode == StorageMode::Memory).then(Vec::new);
+        let tree = HistoryTree::default();
         let position = history.len() as u64;
-        let flushed_position = records.as_ref().map_or(0, |r| r.len() as u64);
+        let flushed_position = 0;
         let state = Self {
             records: records.clone(),
             runtime_items: Arc::new(history),
@@ -135,7 +117,7 @@ impl TranscriptState {
                 .filter_map(|r| match &r.entry {
                     HistoryEntry::Input {
                         received_at,
-                        source: MessageSource::User,
+                        source: MessageSource::User {},
                         user,
                         ..
                     } => Some((*received_at, user.input.as_text())),
@@ -323,14 +305,11 @@ impl SessionController {
             agent_name,
             title: state.info.title.clone(),
             preview: state.info.first_user_preview.clone(),
-            default_model: state.info.config.model.to_string(),
             is_delegated: state.info.delegated_by.is_some(),
             ephemeral: state.info.mode == StorageMode::Memory,
             delegated_by: state.info.delegated_by.clone(),
             delegation_root: state.info.delegation_root.clone(),
             member_name: state.team.member_name.clone(),
-            created_at_ms: u64::try_from(state.info.created_at.unix_milliseconds().max(0))
-                .unwrap_or(0),
             last_activity_ms: state.info.last_activity_at.unix_milliseconds(),
         })
     }

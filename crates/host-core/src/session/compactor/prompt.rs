@@ -230,14 +230,14 @@ impl RequestHistory {
         .with_web_search(Some(minicore_host_runtime::model::WebSearchMode::Off));
         let anchor = self.usage_anchor(resources.model.descriptor().model_ref.as_str());
         let continuation = self.continuation_hint();
-        engine::prepare_with_indices(
+        engine::prepare(
             source,
             self.view().len(),
             resources.model.descriptor(),
             settings,
             request,
             anchor,
-            history_indices,
+            history_indices.as_deref(),
         )
         .map(|plan| plan.map(|p| p.with_continuation(continuation)))
         .map_err(|e| failure(e.to_string()))
@@ -249,7 +249,7 @@ pub(in crate::session) fn is_authoritative_directive(
     delegated_by: Option<&SessionRef>,
 ) -> bool {
     match source {
-        None | Some(MessageSource::User) => true,
+        None | Some(MessageSource::User {}) => true,
         Some(MessageSource::Agent {
             source: sender,
             relation,
@@ -380,7 +380,7 @@ impl SessionController {
             return Ok(request);
         }
         let anchor = history.usage_anchor(execution.descriptor().model_ref.as_str());
-        let Some(plan) = engine::prepare_automatic_with_indices(
+        let Some(plan) = engine::prepare_automatic(
             || history.snapshot(),
             history.view().len(),
             history.preserve_from,
@@ -388,7 +388,7 @@ impl SessionController {
             &settings,
             request.clone(),
             anchor,
-            history_indices,
+            history_indices.as_deref(),
         )
         .map_err(|e| failure(e.to_string()))?
         else {

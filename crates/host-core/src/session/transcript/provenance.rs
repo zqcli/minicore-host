@@ -70,7 +70,7 @@ impl InputProvenance {
                 context.mode,
                 context.in_reply_to.as_ref(),
             ),
-            _ => item.into(),
+            _ => HistoryItemData::try_from(item).expect("test runtime item is projectable"),
         }
     }
 

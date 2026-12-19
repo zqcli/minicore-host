@@ -22,6 +22,7 @@ mod objects;
 mod records;
 pub(crate) mod strict_json;
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-support"))]
 pub mod testing;
 mod tree;
 mod tree_index;

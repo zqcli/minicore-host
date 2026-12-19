@@ -24,7 +24,7 @@ impl SessionController {
             (w.cancellation.clone(), w.source.clone())
         };
         if source.items.is_empty() {
-            self.complete_compaction(binding, CompactionOutcome::Unchanged, Ok(()))
+            self.complete_compaction(binding, CompactionOutcome::Unchanged {}, Ok(()))
                 .await;
             return;
         }
@@ -77,7 +77,7 @@ impl SessionController {
                     .await;
             }
             Ok(_) => {
-                self.complete_compaction(binding, CompactionOutcome::Unchanged, Ok(()))
+                self.complete_compaction(binding, CompactionOutcome::Unchanged {}, Ok(()))
                     .await
             }
             Err(fault) => self.fail_compaction(binding, fault).await,
