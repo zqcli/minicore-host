@@ -11,7 +11,9 @@ use crate::{AgentInfo, PreparedTurnBinding, TurnCapability, TurnSource};
 use minicore_host_protocol::{SessionConfig, SessionId};
 use minicore_host_runtime::{
     model::ModelMessage,
-    prompt::{PromptFuture, PromptProvider, PromptRequest},
+    prompt::{
+        PreparedPrompt, PromptError, PromptFuture, PromptHistory, PromptProvider, PromptRequest,
+    },
 };
 use serde_json::{Value, json};
 use std::sync::{Arc, OnceLock};
@@ -302,18 +304,15 @@ pub(super) fn build_external_agent_context(
 impl PromptProvider for BoundPrompt {
     fn prepare<'a>(&'a self, request: PromptRequest<'a>) -> PromptFuture<'a> {
         Box::pin(async move {
-            let first_item = request.history.iter().next();
-            let mut prompt = crate::prepare_prompt_history(request).await?;
+            let PromptHistory::Projected { messages, head } = request.history else {
+                return Err(PromptError::InvalidHistory);
+            };
             let (projected_history, history_indices) = if let Some(tail) = &self.team_tail {
                 let latest = (tail.snapshot)();
-                tail.registry.project_with_anchors(
-                    &tail.session_id,
-                    first_item,
-                    prompt.messages,
-                    latest,
-                )
+                tail.registry
+                    .project_with_anchors(&tail.session_id, head, messages, latest)
             } else {
-                (prompt.messages, None)
+                (messages, None)
             };
             let context = self
                 .agent_context
@@ -324,10 +323,11 @@ impl PromptProvider for BoundPrompt {
             prefix.extend_from_slice(&self.prefix);
             prefix.extend_from_slice(context);
             prefix.extend(projected_history);
-            prompt.messages = prefix;
-            prompt.history_indices = history_indices
-                .map(|indices| indices.into_iter().map(|i| prefix_len + i).collect());
-            Ok(prompt)
+            Ok(PreparedPrompt {
+                messages: prefix,
+                history_indices: history_indices
+                    .map(|indices| indices.into_iter().map(|i| prefix_len + i).collect()),
+            })
         })
     }
 }
@@ -415,6 +415,18 @@ impl ProductionResources {
         }
         (prompt, pending_pin)
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_bound_prompt(
+    session: SessionId,
+    snapshot: impl Fn() -> Option<String> + Send + Sync + 'static,
+) -> impl PromptProvider {
+    BoundPrompt::new("Host framework instructions.", "", "", None).with_team_tail(
+        session,
+        TeamTailRegistry::default(),
+        Arc::new(snapshot),
+    )
 }
 
 #[cfg(test)]

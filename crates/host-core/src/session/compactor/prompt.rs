@@ -1,13 +1,15 @@
 //! Session request preparation over a shared accepted history view.
 use super::*;
+use history_projection::NativeProjection;
 use minicore_host_runtime::{
     HistoryView,
     model::{ModelLimits, ModelRequest, ReasoningPreference},
-    prompt::{PreparedPrompt, PromptError, PromptProvider, PromptRequest},
+    prompt::{
+        HistoryHead, PreparedPrompt, PromptError, PromptHistory, PromptProvider, PromptRequest,
+    },
 };
 use std::collections::BTreeSet;
 use std::time::Duration;
-use transcript::native::NativeProjection;
 
 pub(in crate::session) struct RequestHistory {
     raw: Arc<Vec<HistoryItem>>,
@@ -183,7 +185,7 @@ impl RequestHistory {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn run_prompt(
+    pub(in crate::session) async fn run_prompt(
         &self,
         prompt: &dyn PromptProvider,
         target: NativeProjection,
@@ -195,30 +197,49 @@ impl RequestHistory {
         cancellation: &CancellationToken,
         deadline: tokio::time::Instant,
     ) -> Result<PreparedPrompt, PromptError> {
+        let history = self.view();
         let child = cancellation.child_token();
-        let request = || PromptRequest {
-            loop_id,
-            request_index,
-            history: self.view(),
-            model,
-            reasoning,
-            tools,
-            cancellation: child.clone(),
-            deadline,
-        };
         let prepare = async {
-            let frame = prompt.prepare(request()).await?;
-            target.compose(request(), frame).await
+            let messages = target.project(history, loop_id)?;
+            if child.is_cancelled() || deadline <= tokio::time::Instant::now() {
+                return Err(PromptError::Cancelled);
+            }
+            let request = PromptRequest {
+                loop_id,
+                request_index,
+                history: PromptHistory::Projected {
+                    messages,
+                    head: history.iter().next().map(HistoryHead::from),
+                },
+                model,
+                reasoning,
+                tools,
+                cancellation: child.clone(),
+                deadline,
+            };
+            let prompt = prompt.prepare(request).await?;
+            if child.is_cancelled() || deadline <= tokio::time::Instant::now() {
+                return Err(PromptError::Cancelled);
+            }
+            Ok(prompt)
         };
         tokio::pin!(prepare);
         let _cancel = child.clone().drop_guard();
         let result = tokio::select! {
+            biased;
             _ = cancellation.cancelled() => Err(PromptError::Cancelled),
             _ = tokio::time::sleep_until(deadline) => Err(PromptError::Cancelled),
             result = &mut prepare => result,
         };
         child.cancel();
-        self.input_provenance.project(self.view(), result?)
+        let prompt = result?;
+        if let Some(indices) = &prompt.history_indices
+            && (indices.last().is_some_and(|&i| i >= prompt.messages.len())
+                || indices.windows(2).any(|pair| pair[0] >= pair[1]))
+        {
+            return Err(PromptError::InvalidHistory);
+        }
+        self.input_provenance.project(history, prompt)
     }
 
     #[allow(clippy::too_many_arguments)]

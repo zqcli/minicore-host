@@ -18,7 +18,10 @@ use minicore_host_runtime::{
         ModelMessage, ModelPartial, ModelRequest, ModelValueError, ProviderReplay,
         ReasoningContent, ReasoningPreference as Reasoning, ToolCall, Usage,
     },
-    prompt::{DefaultPromptProvider, PromptError, PromptFuture, PromptProvider, PromptRequest},
+    prompt::{
+        DefaultPromptProvider, PromptError, PromptFuture, PromptHistory, PromptProvider,
+        PromptRequest,
+    },
     tools::{
         Tool, ToolContext, ToolExecutionOutcome, ToolFuture, ToolInvocation, ToolOutput,
         ToolResultOutcome, ToolSet, ToolSpec,
@@ -52,7 +55,7 @@ fn prompt_request<'a>(
     PromptRequest {
         loop_id: LoopId::new().unwrap(),
         request_index: 0,
-        history: HistoryView::new(base, appended),
+        history: PromptHistory::Runtime(HistoryView::new(base, appended)),
         model,
         reasoning: Reasoning::Auto,
         tools: &[],

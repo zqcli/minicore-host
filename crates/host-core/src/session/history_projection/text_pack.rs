@@ -29,7 +29,7 @@ pub(crate) struct PackedBootstrap {
 /// Constant space, even on rejection. Counting continues past the limit so
 /// ExactExceeds reports the true frame size, never just limit + 1.
 #[derive(Default)]
-struct CountingWriter(u64);
+pub(super) struct CountingWriter(pub(super) u64);
 impl Write for CountingWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.0 = self

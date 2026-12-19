@@ -71,15 +71,12 @@ fn history_facts(
         HistoryScope::EffectiveContext,
     )
     .map_err(|_| err(FaultKind::SessionHistoryLoadFailed, "invalid Session route"))?;
-    let portable = history_projection::project_external_structured(&selection).map_err(|_| {
+    let bytes = history_projection::portable_bytes(&selection).map_err(|_| {
         err(
             FaultKind::SessionHistoryLoadFailed,
             "invalid Session projection",
         )
     })?;
-    let bytes = portable.iter().try_fold(0u64, |n, item| {
-        n.checked_add(serde_json::to_vec(item).ok()?.len() as u64)
-    });
     Ok((selection.coverage, bytes))
 }
 

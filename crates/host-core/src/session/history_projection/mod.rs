@@ -7,8 +7,9 @@ mod native;
 mod tests;
 mod text_pack;
 
+pub(super) use external::portable_bytes;
 pub(crate) use external::project_external_structured;
-pub(crate) use native::prepare_prompt_history_for_target;
+pub(super) use native::NativeProjection;
 #[cfg(test)]
 pub(crate) use text_pack::PackedBootstrap;
 pub(crate) use text_pack::{BootstrapError, estimate_tokens, pack_external_text_bootstrap};
@@ -101,7 +102,9 @@ pub(crate) fn select_history<'a>(
                 ..
             } => {
                 raw_count += 1;
-                if *mode == MessageMode::Steer || user.kind == UserMessageKind::Steering {
+                if current.is_none()
+                    && (*mode == MessageMode::Steer || user.kind == UserMessageKind::Steering)
+                {
                     steered.insert(turn_id);
                 }
             }
@@ -111,7 +114,7 @@ pub(crate) fn select_history<'a>(
                 outcome,
                 remote_delivery,
                 ..
-            } => {
+            } if current.is_none() => {
                 // A turn-level acknowledgement cannot prove delivery of later
                 // steering inputs; no per-steer acknowledgement is persisted.
                 let status = match remote_delivery {
@@ -159,12 +162,12 @@ pub(crate) fn select_history<'a>(
             last_turn = turn;
         }
         let status = match &record.entry {
-            HistoryEntry::Input { turn_id, .. } => Some(
+            HistoryEntry::Input { turn_id, .. } => current.is_none().then(|| {
                 delivery
                     .get(turn_id)
                     .copied()
-                    .unwrap_or(InputDeliveryStatus::Unknown),
-            ),
+                    .unwrap_or(InputDeliveryStatus::Unknown)
+            }),
             HistoryEntry::Runtime { .. } | HistoryEntry::Partial { .. } => None,
             _ => continue,
         };
@@ -174,7 +177,7 @@ pub(crate) fn select_history<'a>(
             continue;
         }
         #[cfg(test)]
-        if !partial {
+        if current.is_none() && !partial {
             provenance.record(canonical, &record.entry);
             canonical += 1;
         }

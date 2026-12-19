@@ -12,7 +12,10 @@ use minicore_host_runtime::{
         ModelRequest, ModelValueError, ProviderReplay, ReasoningContent, ReasoningPreference,
         ToolCall, Usage,
     },
-    prompt::{PreparedPrompt, PromptRequest},
+    prompt::{
+        DefaultPromptProvider, HistoryHead, PreparedPrompt, PromptHistory, PromptProvider,
+        PromptRequest,
+    },
     tools::{ToolOutput, ToolResultOutcome},
 };
 use serde_json::json;
@@ -166,6 +169,7 @@ async fn prepare(
         HistoryScope::EffectiveContext,
     )
     .unwrap();
+    assert!(selection.items.iter().all(|row| row.delivery.is_none()));
     let history = selection
         .items
         .iter()
@@ -178,22 +182,24 @@ async fn prepare(
         true,
     )
     .unwrap();
-    prepare_prompt_history_for_target(
-        PromptRequest {
+    let messages =
+        native::project_for_target(HistoryView::new(&history, &[]), target, &selection).unwrap();
+    DefaultPromptProvider::new(None)
+        .prepare(PromptRequest {
             loop_id: current,
             request_index: 0,
-            history: HistoryView::new(&history, &[]),
+            history: PromptHistory::Projected {
+                messages,
+                head: history.first().map(HistoryHead::from),
+            },
             model: &model,
             reasoning: ReasoningPreference::Auto,
             tools: &[],
             cancellation: Default::default(),
             deadline: tokio::time::Instant::now() + Duration::from_secs(10),
-        },
-        target,
-        &selection,
-    )
-    .await
-    .unwrap()
+        })
+        .await
+        .unwrap()
 }
 fn validate(prompt: PreparedPrompt) -> Result<ModelRequest, ModelValueError> {
     ModelRequest::new(
@@ -436,6 +442,36 @@ fn compaction_counts_only_native_items_and_keeps_pre_marker_suffix_on_active_bra
     )
     .unwrap();
     assert_eq!(cut.items[0].delivery, Some(InputDeliveryStatus::Unknown));
+}
+
+#[test]
+fn rebind_preview_byte_count_matches_individually_encoded_portable_entries() {
+    let turn = TurnId::new().unwrap();
+    let id = LoopId::new().unwrap();
+    let rows = records(vec![
+        input(&turn, id, "用户\n\"quote\"\\\t"),
+        assistant(&turn, id, 0, &["tool"]),
+        result(&turn, id, 0, "tool", &"<output>界\n".repeat(4096)),
+        partial(&turn, id),
+    ]);
+    let tree = HistoryTree::from_records(&rows).unwrap();
+    for end_record_exclusive in 0..=rows.len() {
+        let selection = select_history(
+            &rows,
+            &tree,
+            ProjectionScope::Preview {
+                end_record_exclusive,
+            },
+            HistoryScope::EffectiveContext,
+        )
+        .unwrap();
+        let portable = project_external_structured(&selection).unwrap();
+        let expected = portable
+            .iter()
+            .map(|item| serde_json::to_vec(item).unwrap().len() as u64)
+            .sum::<u64>();
+        assert_eq!(portable_bytes(&selection).unwrap(), Some(expected));
+    }
 }
 
 #[test]

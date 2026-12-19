@@ -6,7 +6,7 @@ use crate::storage::testing::read_history_bytes;
 use minicore_host_runtime::{
     AssistantHistory, UserHistory, UserMessageKind,
     model::{AssistantPart, ModelMessage, Usage},
-    prompt::{PromptFuture, PromptProvider, PromptRequest},
+    prompt::{PromptFuture, PromptHistory, PromptProvider, PromptRequest},
 };
 use std::time::Duration;
 
@@ -251,6 +251,7 @@ impl Model for UtilityModel {
 struct HistoryPrompt;
 impl PromptProvider for HistoryPrompt {
     fn prepare<'a>(&'a self, request: PromptRequest<'a>) -> PromptFuture<'a> {
+        assert!(matches!(&request.history, PromptHistory::Projected { .. }));
         Box::pin(crate::prepare_prompt_history(request))
     }
 }
@@ -309,7 +310,7 @@ impl ResourceResolver for UtilityResources {
         })
     }
 }
-fn seed_entries(pairs: usize) -> Vec<HistoryEntry> {
+pub(super) fn seed_entries(pairs: usize) -> Vec<HistoryEntry> {
     let mut entries = Vec::new();
     for index in 0..pairs {
         let turn = TurnId::new().unwrap();
@@ -1690,6 +1691,7 @@ async fn manual_and_automatic_compaction_keep_interleaved_waves_whole() {
             |inner| inner,
         );
         seed_history(&fixture, automatic, delayed_history()).await;
+        let before = crate::prompt_history::HISTORY_REWRITES.get();
         if automatic {
             send(&fixture, "continue");
             until(&fixture, |state| state.runner.completed.len() == 1).await;
@@ -1717,6 +1719,11 @@ async fn manual_and_automatic_compaction_keep_interleaved_waves_whole() {
             "{activity:?}"
         );
         assert_eq!(markers(&fixture), 1);
+        // Automatic compaction builds a second prompt from the new summary.
+        assert_eq!(
+            crate::prompt_history::HISTORY_REWRITES.get() - before,
+            1 + usize::from(automatic)
+        );
         let requests = model.requests.lock().unwrap();
         assert!(requests.iter().any(|(utility, request, _)| {
             if !*utility {

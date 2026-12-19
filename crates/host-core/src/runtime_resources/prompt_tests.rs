@@ -1,5 +1,6 @@
 use super::*;
 use minicore_host_runtime::history::{SummaryHistory, UserHistory, UserMessageKind};
+use minicore_host_runtime::prompt::HistoryHead;
 use minicore_host_runtime::{HistoryItem, LoopId, Text, UserInput};
 
 fn user_item(text: &str) -> HistoryItem {
@@ -28,8 +29,12 @@ fn team_tail_registry_anchors_append_only_and_resets_on_compaction() {
     // Step 0: no subagents -> zero overhead, no extra message.
     let u0 = user_item("start");
     let h0 = [u0.clone()];
-    let (out0, idx0) =
-        registry.project_with_anchors(&session_id, h0.first(), vec![user_msg("start")], None);
+    let (out0, idx0) = registry.project_with_anchors(
+        &session_id,
+        h0.first().map(HistoryHead::from),
+        vec![user_msg("start")],
+        None,
+    );
     assert_eq!(out0, vec![user_msg("start")]);
     assert_eq!(idx0, None);
 
@@ -37,7 +42,7 @@ fn team_tail_registry_anchors_append_only_and_resets_on_compaction() {
     let snap1 = "<current-team>\ncapacity: 1/12 (running=1, idle=0, closed=0)\n- w1 | state=running\n</current-team>";
     let (out1, idx1) = registry.project_with_anchors(
         &session_id,
-        h0.first(),
+        h0.first().map(HistoryHead::from),
         vec![user_msg("start")],
         Some(snap1.to_owned()),
     );
@@ -48,7 +53,7 @@ fn team_tail_registry_anchors_append_only_and_resets_on_compaction() {
     let h2 = [u0, user_item("follow")];
     let (out2, idx2) = registry.project_with_anchors(
         &session_id,
-        h2.first(),
+        h2.first().map(HistoryHead::from),
         vec![user_msg("start"), user_msg("follow")],
         Some(snap1.to_owned()),
     );
@@ -62,7 +67,7 @@ fn team_tail_registry_anchors_append_only_and_resets_on_compaction() {
     let snap2 = "<current-team>\ncapacity: 0/12 (running=0, idle=1, closed=0)\n- w1 | state=idle\n</current-team>";
     let (out3, idx3) = registry.project_with_anchors(
         &session_id,
-        h2.first(),
+        h2.first().map(HistoryHead::from),
         vec![user_msg("start"), user_msg("follow")],
         Some(snap2.to_owned()),
     );
@@ -81,7 +86,7 @@ fn team_tail_registry_anchors_append_only_and_resets_on_compaction() {
     let compacted = [summary_item("sum-1"), user_item("resume")];
     let (out4, idx4) = registry.project_with_anchors(
         &session_id,
-        compacted.first(),
+        compacted.first().map(HistoryHead::from),
         vec![
             ModelMessage::system("<compaction-summary>\nsum-1\n</compaction-summary>").unwrap(),
             user_msg("resume"),
@@ -97,6 +102,31 @@ fn team_tail_registry_anchors_append_only_and_resets_on_compaction() {
         ]
     );
     assert_eq!(idx4, Some(vec![0, 1]));
+}
+
+#[test]
+fn team_tail_replaces_the_same_position_and_resets_after_history_shrinks() {
+    let registry = TeamTailRegistry::default();
+    let session = SessionId::new().unwrap();
+    let head = HistoryHead::from(&user_item("first"));
+    let project = |len, block: &str| {
+        registry.project_with_anchors(
+            &session,
+            Some(head.clone()),
+            vec![user_msg("item"); len],
+            Some(block.to_owned()),
+        )
+    };
+    project(2, "old");
+    let (replaced, indices) = project(2, "latest");
+    assert_eq!(indices, Some(vec![0, 1]));
+    assert_eq!(
+        replaced,
+        [user_msg("item"), user_msg("item"), user_msg("latest")]
+    );
+    let (shorter, indices) = project(1, "latest");
+    assert_eq!(indices, Some(vec![0]));
+    assert_eq!(shorter, [user_msg("item"), user_msg("latest")]);
 }
 
 #[test]

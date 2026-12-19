@@ -1,10 +1,193 @@
 //! Deterministic races at the Session's direct request boundary.
 use super::*;
 use minicore_host_runtime::{
-    model::ModelMessage,
-    prompt::{PromptFuture, PromptProvider, PromptRequest},
+    model::{AssistantPart, ModelMessage, ProviderReplay, ReasoningContent},
+    prompt::{
+        PreparedPrompt, PromptError, PromptFuture, PromptHistory, PromptProvider, PromptRequest,
+    },
 };
 use std::time::Duration;
+
+fn replay_origin(api_family: ReplayApiFamily) -> ReplayOrigin {
+    ReplayOrigin {
+        api_family,
+        provider_id: "test".into(),
+        provider_model: "model".into(),
+        compatibility_domain: "domain".into(),
+    }
+}
+
+fn append_records(session: &SessionController, records: Vec<HistoryRecord>) {
+    let mut state = session.lock();
+    state.transcript.records.get_or_insert_default();
+    for record in records {
+        state.transcript.push_record(record).unwrap();
+    }
+    state.transcript.rebuild_context().unwrap();
+}
+
+async fn run_native(
+    session: &SessionController,
+    provider: &dyn PromptProvider,
+) -> Result<PreparedPrompt, PromptError> {
+    let (history, target) = {
+        let state = session.lock();
+        let chat = replay_origin(ReplayApiFamily::ChatCompletions);
+        (
+            compactor::prompt::RequestHistory::new(&state).unwrap(),
+            history_projection::NativeProjection::capture_for(&state, Some(&chat)).unwrap(),
+        )
+    };
+    let before = crate::prompt_history::HISTORY_REWRITES.get();
+    let result = history
+        .run_prompt(
+            provider,
+            target,
+            LoopId::new().unwrap(),
+            0,
+            model(vec![]).descriptor(),
+            ReasoningPreference::Auto,
+            &[],
+            &CancellationToken::new(),
+            tokio::time::Instant::now() + Duration::from_secs(5),
+        )
+        .await;
+    assert_eq!(crate::prompt_history::HISTORY_REWRITES.get() - before, 1);
+    result
+}
+
+struct InterleavedPrompt(Vec<usize>);
+impl PromptProvider for InterleavedPrompt {
+    fn prepare<'a>(&'a self, request: PromptRequest<'a>) -> PromptFuture<'a> {
+        Box::pin(async move {
+            let PromptHistory::Projected { mut messages, .. } = request.history else {
+                panic!("raw Responses history must not reach a Chat prompt provider");
+            };
+            assert!(matches!(
+                &messages[1],
+                ModelMessage::Assistant { parts, provider_replay: None }
+                    if matches!(parts.as_slice(), [AssistantPart::Text(_)])
+            ));
+            messages.insert(0, ModelMessage::system("custom prefix").unwrap());
+            messages.insert(3, ModelMessage::user("custom anchor").unwrap());
+            Ok(PreparedPrompt {
+                messages,
+                history_indices: Some(self.0.clone()),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn native_projection_preserves_prefix_and_interleaved_team_anchors() {
+    let (fixture, _, _) = fixture();
+    let session = &fixture.session;
+    let mut records = test_history_records(&session.id, compaction::seed_entries(2));
+    let first = &mut records[1];
+    first.replay_origin = Some(replay_origin(ReplayApiFamily::Responses));
+    let HistoryEntry::Runtime {
+        item: HistoryItem::Assistant(assistant),
+        ..
+    } = &mut first.entry
+    else {
+        unreachable!()
+    };
+    assistant.provider_replay = Some(
+        ProviderReplay::new(
+            "minicore-host.openai-responses.v1",
+            serde_json::json!({"private": "opaque-replay"}),
+        )
+        .unwrap(),
+    );
+    assistant.content.push(AssistantPart::Reasoning(
+        ReasoningContent::new(Some("private summary".into()), None, None, None).unwrap(),
+    ));
+    let tail = records.split_off(3);
+    let owner = Arc::clone(session);
+    let bound = crate::runtime_resources::test_bound_prompt(session.id.clone(), move || {
+        let state = owner.lock();
+        let transcript = &state.transcript;
+        assert_eq!(Arc::strong_count(transcript.records.as_ref().unwrap()), 1);
+        assert_eq!(Arc::strong_count(&transcript.tree), 1);
+        Some(format!("team-{}", transcript.position))
+    });
+    for (entries, expected_len) in [(records, 4), (tail, 7)] {
+        append_records(session, entries);
+        let prepared = run_native(session, &bound).await.unwrap();
+        assert_eq!(prepared.messages.len(), expected_len);
+        assert!(
+            matches!(&prepared.messages[0], ModelMessage::System(s) if s.contains("Host framework instructions."))
+        );
+        assert!(matches!(
+            &prepared.messages[2],
+            ModelMessage::Assistant { parts, provider_replay: None }
+                if matches!(parts.as_slice(), [AssistantPart::Text(s)] if s.starts_with("old answer 0"))
+        ));
+        assert_eq!(prepared.messages[3], ModelMessage::user("team-3").unwrap());
+        if expected_len == 7 {
+            assert_eq!(prepared.history_indices, Some(vec![1, 2, 4, 5]));
+            assert_eq!(prepared.messages[6], ModelMessage::user("team-6").unwrap());
+        }
+    }
+    let custom = run_native(session, &InterleavedPrompt(vec![1, 2, 4, 5]))
+        .await
+        .unwrap();
+    assert_eq!(
+        custom.messages[0],
+        ModelMessage::system("custom prefix").unwrap()
+    );
+    assert_eq!(
+        custom.messages[3],
+        ModelMessage::user("custom anchor").unwrap()
+    );
+    assert!(
+        matches!(&custom.messages[4], ModelMessage::User(s) if s.starts_with("Input context") && s.contains("old task 1"))
+    );
+    for invalid in [vec![1, 2, 4], vec![1, 2, 4, 4], vec![1, 2, 4, 6]] {
+        assert_eq!(
+            run_native(session, &InterleavedPrompt(invalid))
+                .await
+                .unwrap_err(),
+            PromptError::InvalidHistory
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn custom_prompt_errors_and_deadlines_cancel_the_retained_child() {
+    struct FailingPrompt {
+        wait: bool,
+        child: Mutex<Option<CancellationToken>>,
+    }
+    impl PromptProvider for FailingPrompt {
+        fn prepare<'a>(&'a self, request: PromptRequest<'a>) -> PromptFuture<'a> {
+            *self.child.lock().unwrap() = Some(request.cancellation);
+            if self.wait {
+                Box::pin(std::future::pending())
+            } else {
+                Box::pin(async { Err(PromptError::EmptyPrompt) })
+            }
+        }
+    }
+    let (fixture, _, _) = fixture();
+    let session = &fixture.session;
+    append_records(
+        session,
+        test_history_records(&session.id, compaction::seed_entries(1)),
+    );
+    for (wait, expected) in [
+        (true, PromptError::Cancelled),
+        (false, PromptError::EmptyPrompt),
+    ] {
+        let prompt = FailingPrompt {
+            wait,
+            child: Mutex::new(None),
+        };
+        assert_eq!(run_native(session, &prompt).await.unwrap_err(), expected);
+        let child = prompt.child.into_inner().unwrap().unwrap();
+        assert!(child.is_cancelled());
+    }
+}
 
 #[tokio::test]
 async fn upstream_reason_and_source_survive_turn_result_state_and_saved_terminal() {

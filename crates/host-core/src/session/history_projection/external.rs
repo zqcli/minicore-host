@@ -1,4 +1,4 @@
-use super::{HistoryEntry, HistoryItem, Selection};
+use super::{HistoryEntry, HistoryItem, Selection, text_pack::CountingWriter};
 use minicore_host_protocol::{
     ExternalHistoryEntry as Entry, ExternalToolOutcome, MessageSource, PortableAssistantPart,
 };
@@ -18,6 +18,20 @@ pub(crate) fn project_external_structured(
         .iter()
         .map(|item| project(&item.record.entry))
         .collect()
+}
+
+/// Sum compact JSON entries without array brackets, separators or framing.
+/// Encoding failure makes the size unknown; still validate all remaining rows.
+pub(in crate::session) fn portable_bytes(
+    selection: &Selection<'_>,
+) -> Result<Option<u64>, PromptError> {
+    let mut counter = CountingWriter::default();
+    let mut known = true;
+    for item in &selection.items {
+        let entry = project(&item.record.entry)?;
+        known = known && serde_json::to_writer(&mut counter, &entry).is_ok();
+    }
+    Ok(known.then_some(counter.0))
 }
 
 pub(super) fn project(entry: &HistoryEntry) -> Result<Entry, PromptError> {

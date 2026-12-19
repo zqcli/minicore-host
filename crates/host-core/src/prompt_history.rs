@@ -2,7 +2,10 @@ use minicore_host_runtime::{
     HistoryItem, LoopId,
     history::{AssistantHistory, ToolResultHistory},
     model::{AssistantPart, ModelMessage, ToolCall},
-    prompt::{DefaultPromptProvider, PreparedPrompt, PromptError, PromptProvider, PromptRequest},
+    prompt::{
+        DefaultPromptProvider, PreparedPrompt, PromptError, PromptHistory, PromptProvider,
+        PromptRequest,
+    },
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -146,28 +149,36 @@ pub(crate) fn classify<'a>(
     Ok(exchanges)
 }
 
-/// Compatibility entry for callers with native Runtime history only. Complete
-/// native messages retain replay. Session callers with record provenance use
-/// `prepare_prompt_history_for_target` to enforce provider-domain isolation.
+/// Rewrite historical tool exchanges for standalone Runtime callers. Session
+/// messages already reflect the effective route, exchanges and replay domain.
 pub async fn prepare_prompt_history(
     request: PromptRequest<'_>,
 ) -> Result<PreparedPrompt, PromptError> {
-    let history = request.history;
+    let PromptHistory::Runtime(history) = request.history else {
+        return DefaultPromptProvider::new(None).prepare(request).await;
+    };
     let current = request.loop_id;
     let mut prompt = DefaultPromptProvider::new(None).prepare(request).await?;
     let exchanges = classify(history.iter().map(|item| (0, item.into())), Some(current))?;
-    rewrite_history(&mut prompt, history, current, &exchanges, |_| true)?;
+    rewrite_history(&mut prompt.messages, history, current, &exchanges, |_| true)?;
     Ok(prompt)
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static HISTORY_REWRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) fn rewrite_history(
-    prompt: &mut PreparedPrompt,
+    messages: &mut [ModelMessage],
     history: minicore_host_runtime::HistoryView<'_>,
     current: LoopId,
     exchanges: &Exchanges,
     replay_allowed: impl Fn(usize) -> bool,
 ) -> Result<(), PromptError> {
-    for (position, (item, message)) in history.iter().zip(&mut prompt.messages).enumerate() {
+    #[cfg(test)]
+    HISTORY_REWRITES.set(HISTORY_REWRITES.get() + 1);
+    for (position, (item, message)) in history.iter().zip(messages).enumerate() {
         match item {
             HistoryItem::ToolResult(r)
                 if r.loop_id != current && exchanges.historical_results.contains(&position) =>

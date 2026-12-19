@@ -1,6 +1,5 @@
 //! Authoritative in-session transcript, provenance, branching, and usage-sink push boundary.
 pub(super) mod append;
-pub(super) mod native;
 pub(super) mod provenance;
 pub(super) mod read;
 pub(super) mod saved;

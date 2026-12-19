@@ -13,8 +13,8 @@ use minicore_host_runtime::model::{
     ReasoningPreference, Usage,
 };
 use minicore_host_runtime::prompt::{
-    PreparedPrompt, PromptError, PromptFuture, PromptProvider, PromptRequest,
-    project_history_messages,
+    DefaultPromptProvider, PreparedPrompt, PromptError, PromptFuture, PromptHistory,
+    PromptProvider, PromptRequest, project_history_messages,
 };
 use minicore_host_runtime::tools::{
     Tool, ToolContext, ToolExecutionOutcome, ToolFuture, ToolInvocation, ToolName, ToolOutput,
@@ -79,7 +79,10 @@ impl PromptProvider for CapturingPrompt {
             if let Some(system) = &self.system {
                 messages.push(ModelMessage::system(system.as_str()).unwrap());
             }
-            for item in request.history.iter() {
+            let PromptHistory::Runtime(history) = request.history else {
+                panic!("standalone Runtime fixture requires raw history");
+            };
+            for item in history.iter() {
                 match item {
                     HistoryItem::User(user) => {
                         messages.push(ModelMessage::user(user.input.as_text()).unwrap())
@@ -570,7 +573,7 @@ async fn prompt_provider_receives_the_full_history_view() {
     let request = PromptRequest {
         loop_id,
         request_index: 0,
-        history: HistoryView::new(&base, &appended),
+        history: PromptHistory::Runtime(HistoryView::new(&base, &appended)),
         model: &descriptor,
         reasoning: ReasoningPreference::Auto,
         tools: &[],
@@ -598,6 +601,32 @@ async fn prompt_provider_receives_the_full_history_view() {
 }
 
 #[tokio::test]
+async fn default_prompt_moves_projected_history_without_rebuilding_messages() {
+    let model = text_model(&[ReasoningPreference::Auto], false);
+    let messages = vec![ModelMessage::user("target-safe projection").unwrap()];
+    let allocation = messages.as_ptr();
+    let request = PromptRequest {
+        loop_id: LoopId::new().unwrap(),
+        request_index: 0,
+        history: PromptHistory::Projected {
+            messages,
+            head: None,
+        },
+        model: model.descriptor(),
+        reasoning: ReasoningPreference::Auto,
+        tools: &[],
+        cancellation: CancellationToken::new(),
+        deadline: tokio::time::Instant::now() + Duration::from_secs(30),
+    };
+    let prepared = DefaultPromptProvider::new(None)
+        .prepare(request)
+        .await
+        .unwrap();
+    assert_eq!(prepared.messages.as_ptr(), allocation);
+    assert_eq!(prepared.history_indices, None);
+}
+
+#[tokio::test]
 async fn prompt_provider_rejects_an_empty_prompt() {
     let loop_id = LoopId::new().unwrap();
     let descriptor = ModelDescriptor::new(
@@ -611,7 +640,7 @@ async fn prompt_provider_rejects_an_empty_prompt() {
     let request = PromptRequest {
         loop_id,
         request_index: 0,
-        history: HistoryView::new(&[][..], &[][..]),
+        history: PromptHistory::Runtime(HistoryView::new(&[], &[])),
         model: &descriptor,
         reasoning: ReasoningPreference::Auto,
         tools: &[],

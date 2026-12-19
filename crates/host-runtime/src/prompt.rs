@@ -6,7 +6,7 @@ use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
 use crate::history::{HistoryItem, HistoryView};
-use crate::ids::LoopId;
+use crate::ids::{LoopId, ToolCallId};
 use crate::model::{ModelDescriptor, ModelMessage, ReasoningPreference};
 use crate::tools::ToolSpec;
 use crate::value::Text;
@@ -23,6 +23,65 @@ pub enum PromptError {
     EmptyPrompt,
 }
 
+/// Identity of the first effective item for providers that anchor context to
+/// history positions. Does not expose assistant content or provider replay.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HistoryHead {
+    Summary(Text),
+    User(LoopId),
+    Assistant(LoopId, u32),
+    ToolResult(LoopId, ToolCallId),
+}
+
+impl From<&HistoryItem> for HistoryHead {
+    fn from(item: &HistoryItem) -> Self {
+        match item {
+            HistoryItem::Summary(s) => Self::Summary(s.content.clone()),
+            HistoryItem::User(u) => Self::User(u.loop_id),
+            HistoryItem::Assistant(a) => Self::Assistant(a.loop_id, a.request_index),
+            HistoryItem::ToolResult(t) => Self::ToolResult(t.loop_id, t.call_id.clone()),
+        }
+    }
+}
+
+/// One authoritative input. A Session supplies only its target-safe projection;
+/// providers cannot accidentally replay the original records across domains.
+#[derive(Debug)]
+pub enum PromptHistory<'a> {
+    Runtime(HistoryView<'a>),
+    Projected {
+        messages: Vec<ModelMessage>,
+        head: Option<HistoryHead>,
+    },
+}
+
+impl PromptHistory<'_> {
+    /// Move the Session projection unchanged, or project standalone Runtime items.
+    pub fn into_messages(self) -> Result<Vec<ModelMessage>, PromptError> {
+        self.with_system(None)
+    }
+
+    fn with_system(self, system: Option<ModelMessage>) -> Result<Vec<ModelMessage>, PromptError> {
+        match self {
+            Self::Projected { mut messages, .. } => {
+                if let Some(system) = system {
+                    messages.insert(0, system);
+                }
+                Ok(messages)
+            }
+            Self::Runtime(history) => {
+                let mut messages =
+                    Vec::with_capacity(history.len() + usize::from(system.is_some()));
+                messages.extend(system);
+                for item in history.iter() {
+                    messages.push(project_history_item(item)?);
+                }
+                Ok(messages)
+            }
+        }
+    }
+}
+
 /// Everything a `PromptProvider` may observe about one model request.
 ///
 /// `deadline` uses Tokio clock semantics so providers can drive `sleep_until`
@@ -31,7 +90,7 @@ pub enum PromptError {
 pub struct PromptRequest<'a> {
     pub loop_id: LoopId,
     pub request_index: u32,
-    pub history: HistoryView<'a>,
+    pub history: PromptHistory<'a>,
     pub model: &'a ModelDescriptor,
     pub reasoning: ReasoningPreference,
     pub tools: &'a [ToolSpec],
@@ -46,7 +105,7 @@ pub struct PromptRequest<'a> {
 #[derive(Clone, Debug)]
 pub struct PreparedPrompt {
     pub messages: Vec<ModelMessage>,
-    /// Optional explicit mapping from each `HistoryView` index (`0..history.len()`)
+    /// Optional explicit mapping from each canonical history index
     /// to its exact index in `messages` when append-only runtime blocks (such as
     /// `<current-team>`) are interleaved after history items. When `None`,
     /// `messages` ends with the 1-to-1 projection of `history`.
@@ -61,7 +120,8 @@ pub type PromptFuture<'a> =
 /// The host injects request context (instructions, memory, retrieved content,
 /// or an existing summary) through `prepare`. Session lifecycle, summary
 /// generation policy, and durable compaction remain host responsibilities;
-/// this interface does not schedule them.
+/// this interface does not schedule them. Preserve projected messages in order
+/// and provide `history_indices` when inserting context between or after them.
 pub trait PromptProvider: Send + Sync + 'static {
     fn prepare<'a>(&'a self, request: PromptRequest<'a>) -> PromptFuture<'a>;
 }
@@ -109,18 +169,13 @@ impl PromptProvider for DefaultPromptProvider {
         if request.cancellation.is_cancelled() || request.deadline <= tokio::time::Instant::now() {
             return Box::pin(async { Err(PromptError::Cancelled) });
         }
-        let system = self.system_prompt.clone();
+        let system = self
+            .system_prompt
+            .as_ref()
+            .filter(|value| !value.is_empty())
+            .map(|value| ModelMessage::System(value.shared()));
         Box::pin(async move {
-            let mut messages =
-                Vec::with_capacity(request.history.len() + usize::from(system.is_some()));
-            if let Some(system) = system
-                && !system.is_empty()
-            {
-                messages.push(ModelMessage::System(system.shared()));
-            }
-            for item in request.history.iter() {
-                messages.push(project_history_item(item)?);
-            }
+            let messages = request.history.with_system(system)?;
             if messages.is_empty() {
                 return Err(PromptError::EmptyPrompt);
             }
@@ -134,11 +189,7 @@ impl PromptProvider for DefaultPromptProvider {
 
 /// Synchronously projects native [`HistoryItem`] records into [`ModelMessage`]s.
 pub fn project_history_messages(history: &[HistoryItem]) -> Result<Vec<ModelMessage>, PromptError> {
-    let mut messages = Vec::with_capacity(history.len());
-    for item in history {
-        messages.push(project_history_item(item)?);
-    }
-    Ok(messages)
+    PromptHistory::Runtime(HistoryView::new(history, &[])).into_messages()
 }
 
 fn project_history_item(item: &HistoryItem) -> Result<ModelMessage, PromptError> {

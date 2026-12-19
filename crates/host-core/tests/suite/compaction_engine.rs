@@ -12,7 +12,7 @@ use minicore_host_runtime::{
         ModelEvent, ModelFinishReason, ModelLimits, ModelMessage, ModelRequest, ModelStartFuture,
         ProviderReplay, ReasoningPreference, ToolCall, Usage,
     },
-    prompt::{DefaultPromptProvider, PromptProvider, PromptRequest},
+    prompt::{DefaultPromptProvider, PromptHistory, PromptProvider, PromptRequest},
     tools::{ToolName, ToolOutput, ToolResultOutcome},
 };
 use serde_json::{Value, json};
@@ -158,7 +158,7 @@ async fn request(items: &[HistoryItem], descriptor: &ModelDescriptor) -> ModelRe
         .prepare(PromptRequest {
             loop_id: LoopId::new().unwrap(),
             request_index: 0,
-            history: HistoryView::new(items, &[]),
+            history: PromptHistory::Runtime(HistoryView::new(items, &[])),
             model: descriptor,
             reasoning: ReasoningPreference::Auto,
             tools: &[],

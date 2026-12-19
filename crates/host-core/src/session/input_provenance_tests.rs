@@ -5,7 +5,10 @@ use super::*;
 use minicore_host_runtime::{
     HistoryView, SummaryHistory, UserHistory, UserMessageKind,
     model::{ModelDescriptor, ModelMessage, ReasoningPreference},
-    prompt::{DefaultPromptProvider, PreparedPrompt, PromptError, PromptProvider, PromptRequest},
+    prompt::{
+        DefaultPromptProvider, PreparedPrompt, PromptError, PromptHistory, PromptProvider,
+        PromptRequest,
+    },
 };
 use std::{collections::BTreeSet, time::Duration};
 
@@ -73,7 +76,7 @@ async fn project(history: &compactor::prompt::RequestHistory) -> Vec<ModelMessag
         .prepare(PromptRequest {
             loop_id: LoopId::new().unwrap(),
             request_index: 0,
-            history: history.view(),
+            history: PromptHistory::Runtime(history.view()),
             model: &descriptor,
             reasoning: ReasoningPreference::Auto,
             tools: &[],

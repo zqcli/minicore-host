@@ -2,7 +2,7 @@
 //! persisted Session history.
 
 use minicore_host_protocol::SessionId;
-use minicore_host_runtime::{HistoryItem, model::ModelMessage};
+use minicore_host_runtime::{model::ModelMessage, prompt::HistoryHead};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -10,12 +10,11 @@ use std::{
 
 #[derive(Default)]
 struct TeamTailState {
-    last_sent: Option<String>,
     /// Append-only `(after_history_len, block)` anchors so previously emitted
     /// `<current-team>` blocks stay at their exact historical index and never
     /// mutate earlier prompt prefixes.
     anchors: Vec<(usize, Arc<str>)>,
-    first_item_marker: Option<String>,
+    head: Option<HistoryHead>,
 }
 
 /// Per-Session append-only `<current-team>` projection state shared across
@@ -36,30 +35,26 @@ impl TeamTailRegistry {
     pub(super) fn project_with_anchors(
         &self,
         session_id: &SessionId,
-        first_item: Option<&HistoryItem>,
+        head: Option<HistoryHead>,
         mut projected: Vec<ModelMessage>,
         latest_block: Option<String>,
     ) -> (Vec<ModelMessage>, Option<Vec<usize>>) {
         let msg_len = projected.len();
-        let first_marker = first_item.map(history_head_marker);
         let anchors_snapshot = {
             let mut map = self.sessions.lock().expect("team tail mutex poisoned");
             let state = map.entry(session_id.clone()).or_default();
             // Reset anchors if compaction shortened or replaced the history head.
-            let head_changed =
-                state.first_item_marker.is_some() && state.first_item_marker != first_marker;
+            let head_changed = state.head.is_some() && state.head != head;
             let shrunk = state.anchors.last().is_some_and(|(pos, _)| *pos > msg_len);
             if head_changed || shrunk {
                 state.anchors.clear();
-                state.last_sent = None;
             }
-            if state.first_item_marker.is_none() || head_changed {
-                state.first_item_marker = first_marker;
+            if state.head.is_none() || head_changed {
+                state.head = head;
             }
             if let Some(block) = latest_block
-                && state.last_sent.as_deref() != Some(block.as_str())
+                && state.anchors.last().map(|(_, text)| text.as_ref()) != Some(block.as_str())
             {
-                state.last_sent = Some(block.clone());
                 let shared: Arc<str> = Arc::from(block);
                 if let Some((pos, existing)) = state.anchors.last_mut()
                     && *pos == msg_len
@@ -100,15 +95,6 @@ impl TeamTailRegistry {
             anchor_idx += 1;
         }
         (out, Some(indices))
-    }
-}
-
-fn history_head_marker(item: &HistoryItem) -> String {
-    match item {
-        HistoryItem::Summary(s) => format!("summary:{}", s.content.as_str()),
-        HistoryItem::User(u) => format!("user:{}", u.loop_id),
-        HistoryItem::Assistant(a) => format!("assistant:{}:{}", a.loop_id, a.request_index),
-        HistoryItem::ToolResult(t) => format!("tool:{}:{}", t.loop_id, t.call_id),
     }
 }
 
