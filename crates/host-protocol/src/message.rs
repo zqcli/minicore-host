@@ -1,6 +1,7 @@
 use crate::{
-    AgentConfig, AgentId, AgentRef, Fault, HostId, HostIncarnation, LoadId, MessageId, OperationId,
-    Revision, SessionId, SessionOverrides, SessionRef, StorageMode, ValidationError, invalid,
+    AgentConfig, AgentId, AgentRef, BindingExpectation, BootstrapFitPolicy, Fault, HistoryScope,
+    HostId, HostIncarnation, LoadId, MessageId, OperationId, Revision, SessionId, SessionOverrides,
+    SessionRef, SessionTarget, StorageMode, ValidationError, invalid,
 };
 use serde::{Deserialize, Serialize};
 
@@ -24,35 +25,6 @@ impl MessageMode {
         match self {
             Self::FollowUp => InputQueue::NextTurn,
             Self::Steer => InputQueue::NextStep,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum MessageTarget {
-    AgentDefault {
-        host_id: HostId,
-        agent_id: AgentId,
-    },
-    Session {
-        agent_id: AgentId,
-        session_id: SessionId,
-    },
-}
-impl From<AgentRef> for MessageTarget {
-    fn from(value: AgentRef) -> Self {
-        Self::AgentDefault {
-            host_id: value.host_id,
-            agent_id: value.agent_id,
-        }
-    }
-}
-impl From<SessionRef> for MessageTarget {
-    fn from(value: SessionRef) -> Self {
-        Self::Session {
-            agent_id: value.agent_id,
-            session_id: value.session_id,
         }
     }
 }
@@ -84,16 +56,26 @@ pub struct SendMessage {
         deserialize_with = "crate::present"
     )]
     pub in_reply_to: Option<MessageId>,
-    pub target: MessageTarget,
+    pub target: SessionTarget,
+    pub binding: BindingExpectation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_scope: Option<HistoryScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bootstrap_fit: Option<BootstrapFitPolicy>,
 }
 impl SendMessage {
-    pub fn new(input: MessageInput, target: impl Into<MessageTarget>) -> Self {
+    /// Address the current binding. Set `binding` to `Revision` to guard a
+    /// send against a rebind since the caller's last observation.
+    pub fn new(input: MessageInput, target: impl Into<SessionTarget>) -> Self {
         Self {
             message_id: input.message_id,
             mode: input.mode,
             text: input.text,
             in_reply_to: input.in_reply_to,
             target: target.into(),
+            binding: BindingExpectation::Current {},
+            history_scope: None,
+            bootstrap_fit: None,
         }
     }
     pub fn input(&self) -> MessageInput {
@@ -323,8 +305,6 @@ crate::validated_dto!(AgentCreate, AgentCreateWire {
     mode: StorageMode,
     config: AgentConfig,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
-    default_session: Option<SessionOptions>,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
     initial_message: Option<MessageInput>,
 });
 impl AgentCreate {
@@ -332,15 +312,7 @@ impl AgentCreate {
         if self.name.trim().is_empty() {
             return Err(invalid("Agent name must be nonblank"));
         }
-        self.config.validate()?;
-        let default_options = SessionOptions::default();
-        let options = self.default_session.as_ref().unwrap_or(&default_options);
-        self.mode.session_mode(options.mode)?;
-        crate::SessionConfig::from_agent(
-            &self.config,
-            options.overrides.as_ref().unwrap_or(&Default::default()),
-        )?;
-        Ok(())
+        self.config.validate()
     }
 }
 

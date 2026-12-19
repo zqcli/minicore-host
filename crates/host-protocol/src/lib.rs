@@ -25,6 +25,7 @@ pub use usage::*;
 /// Unsigned, monotonically increasing versions, scoped to the owning object and
 /// Host incarnation. Owners must use checked arithmetic rather than wraparound.
 pub type Revision = u64;
+pub type BindingRevision = Revision;
 pub type ConfigRevision = Revision;
 pub type ControllerRevision = Revision;
 
@@ -95,6 +96,11 @@ macro_rules! control_receipt {
     };
 }
 pub(crate) use control_receipt;
+
+mod history;
+pub use history::*;
+mod rebind;
+pub use rebind::*;
 
 mod message;
 pub use message::*;

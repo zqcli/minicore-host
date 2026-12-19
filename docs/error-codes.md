@@ -1,7 +1,7 @@
 # Error Codes & Diagnostic Taxonomy
 
 > - **Purpose**: Authoritative registry of all MiniCore `FaultKind` error codes (`1xxx–4xxx`), `FaultDetails` schemas, client `CallError` mappings, internal-to-public error boundaries, and `diagnostic_id` log correlation.
-> - **Baseline**: `0.24.0` · **Updated**: `2026-12-18`
+> - **Baseline**: `0.26.1` · **Updated**: `2026-12-19`
 > - **Update when**: Adding or modifying any `FaultKind`, `FaultClass`, `FaultDetails` schema, `allows_retry_after_ms` flag, or `CallError` mapping in [`crates/host-protocol/src/fault.rs`](../crates/host-protocol/src/fault.rs). Keep normative error-handling semantics in [SPEC.md](../SPEC.md#11-异常与错误处理).
 
 ## Table of Contents
@@ -51,11 +51,11 @@ MiniCore separates **external raw failures**, **internal execution errors**, **p
 | Range | Prefix | Count | Ownership & scope |
 | --- | --- | --- | --- |
 | `1000–1999` | `HOST_` | 21 | Host service, access control, shared storage, catalogs, config, Host workspace queries, and Host unexpected internals (`1999`) |
-| `2000–2999` | `AGENT_` | 8 | Agent configuration, lifecycle, lookup, deletion, and Agent unexpected internals (`2999`) |
-| `3000–3999` | `SESSION_` | 36 | Session lifecycle, busy state, input/queue, history read/write, config/resources, outputs/cursors, interactions, compaction, Session workspace/diff, deletion, and Session unexpected internals (`3999`) |
-| `4000–4999` | `TURN_` | 10 | Turn execution, model upstream & local/stream failures (`4201–4299`), and Turn unexpected internals (`4999`) |
+| `2000–2999` | `AGENT_` | 7 | Agent configuration, lifecycle, lookup, deletion, and Agent unexpected internals (`2999`) |
+| `3000–3999` | `SESSION_` | 43 | Session lifecycle, busy state, input/queue, history read/write, config/resources, binding/rebind, outputs/cursors, interactions, compaction, Session workspace/diff, deletion, and Session unexpected internals (`3999`) |
+| `4000–4999` | `TURN_` | 11 | Turn execution, model upstream & local/stream failures (`4201–4299`), external session lookup (`4301`), and Turn unexpected internals (`4999`) |
 
-Total registered leaves: **75**.
+Total registered leaves: **82**.
 
 ---
 
@@ -95,7 +95,6 @@ Total registered leaves: **75**.
 | `2102` | `AGENT_CONFIG_CONFLICT` | None | No | Agent configuration update conflicts with current revision, mode, or active state |
 | `2201` | `AGENT_LIFECYCLE_UNAVAILABLE` | None | No | Agent is stopped, stopping, or disabled and cannot perform the requested action |
 | `2202` | `AGENT_SESSION_NOT_FOUND` | None | No | Referenced `SessionId` does not exist under this Agent |
-| `2203` | `AGENT_DEFAULT_SESSION_UNAVAILABLE` | None | No | Agent has no available default Session for the requested operation |
 | `2301` | `AGENT_DELETE_INVALID` | None | No | Agent cannot be deleted in its current state (e.g. active work or invalid delete precondition) |
 | `2302` | `AGENT_DELETE_FAILED` | None | No | Agent deletion failed during cleanup or storage removal |
 | `2999` | `AGENT_INTERNAL_UNEXPECTED` | None | No | Unexpected internal Agent failure, invariant violation, or task panic |
@@ -109,6 +108,9 @@ Total registered leaves: **75**.
 | `3101` | `SESSION_LIFECYCLE_CLOSED` | None | No | Operation is forbidden on an already `closed` Session |
 | `3102` | `SESSION_LIFECYCLE_CLOSING` | None | No | Operation rejected because the Session is `closing` or being deleted |
 | `3103` | `SESSION_BUSY` | None | No | Session is currently running a Turn, compacting, or executing a conflicting operation |
+| `3104` | `SESSION_DELEGATION_ACTIVE` | None | No | Operation rejected because the Session is an active delegated child inside a live Team scope |
+| `3105` | `SESSION_TEAM_SCOPE_ACTIVE` | None | No | Operation rejected because the root Session still owns an active or unretired Team scope |
+| `3106` | `SESSION_RECONCILE_REQUIRED` | None | No | Session metadata persistence outcome is uncertain and requires explicit reconciliation before further execution |
 | `3201` | `SESSION_TURN_NOT_FOUND` | None | No | Referenced `TurnId` does not exist in this Session |
 | `3202` | `SESSION_INPUT_NOT_FOUND` | None | No | Referenced queued `MessageId` was not found (e.g. already bound or removed) |
 | `3203` | `SESSION_INPUT_ALREADY_BOUND` | None | No | Queued input cannot be edited/removed because it is already bound to a Turn |
@@ -116,9 +118,13 @@ Total registered leaves: **75**.
 | `3205` | `SESSION_OWNERSHIP_MISMATCH` | None | No | Reference or delegation scope does not match this Session |
 | `3301` | `SESSION_HISTORY_WRITE_FAILED` | `HistoryWrite` | No | Appending or syncing `history.jsonl` failed (`stage: "write" \| "sync"`); Session blocks further unsafe writes |
 | `3302` | `SESSION_HISTORY_LOAD_FAILED` | `HistoryLoad` | No | Reading or validating `history.jsonl` failed (corrupt/truncated record), with `line`/`byte_offset` when known |
+| `3303` | `SESSION_HISTORY_CAPACITY_EXCEEDED` | None | No | Projected history and prompt exceed target wire frame or context capacity without silent truncation |
+| `3304` | `SESSION_TREE_UNSUPPORTED` | None | No | Tree branch selection is unsupported in the Session's current external continuity state without explicit reset |
 | `3401` | `SESSION_CONFIG_INVALID` | None | No | Session configuration, overrides, fork/tree selection, or model preference failed validation |
 | `3402` | `SESSION_CONFIG_CONFLICT` | None | No | Session configuration update conflicts with current revision or immutable constraints |
 | `3403` | `SESSION_RESOURCE_MISSING` | None | No | Required execution resource (configured model, provider, toolset, or runtime executor) is unavailable |
+| `3404` | `SESSION_BINDING_CONFLICT` | None | No | Session Agent binding revision does not match the caller's expected binding revision |
+| `3405` | `SESSION_REBIND_PREVIEW_STALE` | None | No | Session, Agent, Host, or history state drifted after `session.rebind.preview`; re-preview before committing |
 | `3501` | `SESSION_OUTPUT_NOT_FOUND` | None | No | Referenced tool output or artifact does not exist in this Session |
 | `3502` | `SESSION_OUTPUT_RANGE_INVALID` | None | No | Requested byte/line range for tool output or history window is invalid |
 | `3503` | `SESSION_HISTORY_CURSOR_INVALID` | None | No | Paged history or tree query cursor is invalid or out of range |
@@ -158,6 +164,7 @@ Total registered leaves: **75**.
 | `4210` | `TURN_MODEL_STREAM_INTERRUPTED` | `Upstream` | No | Established SSE or WebSocket stream dropped or ended before a terminal completion event (`IncompleteResponse` / `StreamInterrupted`); partial output is preserved |
 | `4211` | `TURN_MODEL_REQUEST_FAILED` | `Upstream` | No | Local/transport-side model request failure or generic temporary availability failure: missing local credentials, local request encoding/compatibility failure (e.g. cross-protocol replay mismatch, unsupported reasoning, invalid WS URL), DNS/TCP/TLS/proxy connect failure, local `request_timeout_ms` / `model_timeout` expiry (including mid-stream after HTTP `200`/`101`), `Unavailable` (HTTP `425`/`500`/unlisted `5xx`), or unknown delivery outcome |
 | `4299` | `TURN_MODEL_UPSTREAM_UNCLASSIFIED` | `Upstream` | No | Confirmed upstream rejection (`http_status >= 400` or upstream `provider_type`/`provider_code`, including `InvalidRequest` and `ContextOverflow`) or malformed/unexpected upstream response not matched to `4201–4206` / `4211`; actual upstream message is passed through in `Fault.message` |
+| `4301` | `TURN_EXTERNAL_SESSION_NOT_FOUND` | None | No | External Agent backend explicitly confirmed that the referenced remote session no longer exists or its resume domain no longer matches |
 | `4999` | `TURN_INTERNAL_UNEXPECTED` | None | No | Unexpected internal Turn failure: Runtime/provider/tool panic, tool infrastructure/cleanup failure (`ToolError::Internal`/`Panicked`), or internal invariant violation |
 
 ---

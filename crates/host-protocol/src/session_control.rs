@@ -1,14 +1,15 @@
 //! Session scheduling, residency, close, and exact Turn cancellation facts.
 use crate::{
     AgentId, Fault, HostId, HostIncarnation, InteractionId, LoadId, OperationId, Residency,
-    Revision, Scheduling, SessionId, SessionRef, TurnId, TurnState, ValidationError, invalid,
+    Revision, Scheduling, SessionId, SessionTarget, TurnId, TurnState, ValidationError, invalid,
 };
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TurnCancelRequest {
-    pub target: SessionRef,
+    pub target: SessionTarget,
+    pub binding: crate::BindingExpectation,
     pub operation_id: OperationId,
     pub turn_id: TurnId,
     #[serde(default)]
@@ -17,7 +18,8 @@ pub struct TurnCancelRequest {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionCancelRequest {
-    pub target: SessionRef,
+    pub target: SessionTarget,
+    pub binding: crate::BindingExpectation,
     pub operation_id: OperationId,
     #[serde(default)]
     pub keep_inbox: bool,
@@ -25,13 +27,15 @@ pub struct SessionCancelRequest {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionCloseRequest {
-    pub target: SessionRef,
+    pub target: SessionTarget,
+    pub binding: crate::BindingExpectation,
     pub operation_id: OperationId,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionControlRequest {
-    pub target: SessionRef,
+    pub target: SessionTarget,
+    pub binding: crate::BindingExpectation,
     pub operation_id: OperationId,
 }
 
@@ -206,7 +210,8 @@ pub enum ApprovalDecision {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InteractionAnswerRequest {
-    pub target: SessionRef,
+    pub target: SessionTarget,
+    pub binding: crate::BindingExpectation,
     pub operation_id: OperationId,
     pub interaction_id: InteractionId,
     pub decision: ApprovalDecision,

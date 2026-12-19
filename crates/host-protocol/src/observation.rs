@@ -24,7 +24,6 @@ pub enum SubscriptionScope {
         agent_id: AgentId,
     },
     Session {
-        agent_id: AgentId,
         session_id: SessionId,
     },
     Turn {
@@ -32,6 +31,24 @@ pub enum SubscriptionScope {
         turn_id: TurnId,
     },
 }
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SessionMembershipChangeKind {
+    Entered { from_agent_id: AgentId },
+    Left { to_agent_id: AgentId },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionMembershipChanged {
+    pub host_id: HostId,
+    pub host_incarnation: HostIncarnation,
+    pub agent_id: AgentId,
+    pub session_id: SessionId,
+    pub binding_revision: BindingRevision,
+    pub change: SessionMembershipChangeKind,
+}
+
 validated_dto!(SubscribeRequest, SubscribeRequestWire {
     scope: SubscriptionScope,
     categories: BTreeSet<EventCategory>,

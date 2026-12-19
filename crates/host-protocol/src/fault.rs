@@ -78,13 +78,15 @@ fault_registry! {
     AgentConfigConflict = 2102, "AGENT_CONFIG_CONFLICT", [Agent, AgentConfig], None, false;
     AgentLifecycleUnavailable = 2201, "AGENT_LIFECYCLE_UNAVAILABLE", [Agent, AgentLifecycle], None, false;
     AgentSessionNotFound = 2202, "AGENT_SESSION_NOT_FOUND", [Agent, AgentLookup], None, false;
-    AgentDefaultSessionUnavailable = 2203, "AGENT_DEFAULT_SESSION_UNAVAILABLE", [Agent, AgentLookup], None, false;
     AgentDeleteInvalid = 2301, "AGENT_DELETE_INVALID", [Agent, AgentLifecycle], None, false;
     AgentDeleteFailed = 2302, "AGENT_DELETE_FAILED", [Agent], None, false;
     AgentInternalUnexpected = 2999, "AGENT_INTERNAL_UNEXPECTED", [Agent], None, false;
     SessionLifecycleClosed = 3101, "SESSION_LIFECYCLE_CLOSED", [Session, SessionLifecycle], None, false;
     SessionLifecycleClosing = 3102, "SESSION_LIFECYCLE_CLOSING", [Session, SessionLifecycle], None, false;
     SessionBusy = 3103, "SESSION_BUSY", [Session], None, false;
+    SessionDelegationActive = 3104, "SESSION_DELEGATION_ACTIVE", [Session, SessionLifecycle], None, false;
+    SessionTeamScopeActive = 3105, "SESSION_TEAM_SCOPE_ACTIVE", [Session, SessionLifecycle], None, false;
+    SessionReconcileRequired = 3106, "SESSION_RECONCILE_REQUIRED", [Session, SessionLifecycle], None, false;
     SessionTurnNotFound = 3201, "SESSION_TURN_NOT_FOUND", [Session, SessionLookup], None, false;
     SessionInputNotFound = 3202, "SESSION_INPUT_NOT_FOUND", [Session, SessionInput], None, false;
     SessionInputAlreadyBound = 3203, "SESSION_INPUT_ALREADY_BOUND", [Session, SessionInput], None, false;
@@ -92,9 +94,13 @@ fault_registry! {
     SessionOwnershipMismatch = 3205, "SESSION_OWNERSHIP_MISMATCH", [Session], None, false;
     SessionHistoryWriteFailed = 3301, "SESSION_HISTORY_WRITE_FAILED", [Session, SessionHistory], HistoryWrite, false;
     SessionHistoryLoadFailed = 3302, "SESSION_HISTORY_LOAD_FAILED", [Session, SessionHistory], HistoryLoad, false;
+    SessionHistoryCapacityExceeded = 3303, "SESSION_HISTORY_CAPACITY_EXCEEDED", [Session, SessionHistory], None, false;
+    SessionTreeUnsupported = 3304, "SESSION_TREE_UNSUPPORTED", [Session, SessionHistory], None, false;
     SessionConfigInvalid = 3401, "SESSION_CONFIG_INVALID", [Session, SessionConfig], None, false;
     SessionConfigConflict = 3402, "SESSION_CONFIG_CONFLICT", [Session, SessionConfig], None, false;
     SessionResourceMissing = 3403, "SESSION_RESOURCE_MISSING", [Session, SessionConfig], None, false;
+    SessionBindingConflict = 3404, "SESSION_BINDING_CONFLICT", [Session, SessionConfig], None, false;
+    SessionRebindPreviewStale = 3405, "SESSION_REBIND_PREVIEW_STALE", [Session, SessionConfig], None, false;
     SessionOutputNotFound = 3501, "SESSION_OUTPUT_NOT_FOUND", [Session, SessionLookup], None, false;
     SessionOutputRangeInvalid = 3502, "SESSION_OUTPUT_RANGE_INVALID", [Session], None, false;
     SessionHistoryCursorInvalid = 3503, "SESSION_HISTORY_CURSOR_INVALID", [Session, SessionHistory], None, false;
@@ -127,6 +133,7 @@ fault_registry! {
     TurnModelStreamInterrupted = 4210, "TURN_MODEL_STREAM_INTERRUPTED", [Turn, TurnModel, TurnModelStream], Upstream, false;
     TurnModelRequestFailed = 4211, "TURN_MODEL_REQUEST_FAILED", [Turn, TurnModel], Upstream, false;
     TurnModelUpstreamUnclassified = 4299, "TURN_MODEL_UPSTREAM_UNCLASSIFIED", [Turn, TurnModel, TurnModelUpstream], Upstream, false;
+    TurnExternalSessionNotFound = 4301, "TURN_EXTERNAL_SESSION_NOT_FOUND", [Turn], None, false;
     TurnInternalUnexpected = 4999, "TURN_INTERNAL_UNEXPECTED", [Turn], None, false;
 }
 

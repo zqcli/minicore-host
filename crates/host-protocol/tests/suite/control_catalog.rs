@@ -93,18 +93,22 @@ fn shutdown_receipt_has_only_host_identity_and_operation() {
 }
 #[test]
 fn cancel_targets_exact_turn_and_defaults_to_clearing_only_on_claim() {
-    let target = json!({"agent_id":ID,"session_id":ID});
-    let request: TurnCancelRequest =
-        serde_json::from_value(json!({"target":target,"operation_id":ID,"turn_id":ID})).unwrap();
+    let target = json!({"session_id":ID});
+    let request: TurnCancelRequest = serde_json::from_value(
+        json!({"target":target,"binding":{"mode":"current"},"operation_id":ID,"turn_id":ID}),
+    )
+    .unwrap();
     assert!(!request.keep_inbox);
     let kept: TurnCancelRequest = serde_json::from_value(
-        json!({"target":target,"operation_id":ID,"turn_id":ID,"keep_inbox":true}),
+        json!({"target":target,"binding":{"mode":"current"},"operation_id":ID,"turn_id":ID,"keep_inbox":true}),
     )
     .unwrap();
     assert!(kept.keep_inbox);
     assert!(
-        serde_json::from_value::<TurnCancelRequest>(json!({"target":target,"operation_id":ID}))
-            .is_err()
+        serde_json::from_value::<TurnCancelRequest>(
+            json!({"target":target,"binding":{"mode":"current"},"operation_id":ID})
+        )
+        .is_err()
     );
     for state in ["cancelling", "finalizing", "finished"] {
         for claim in [true, false] {
@@ -179,16 +183,16 @@ fn close_and_stop_do_not_claim_running_or_open() {
     assert!(serde_json::from_value::<AgentStopResult>(json!({"lifecycle":"active"})).is_err());
     assert!(
         serde_json::from_value::<CompactCancelRequest>(
-            json!({"target":{"agent_id":ID,"session_id":ID},"operation_id":ID})
+            json!({"target":{"session_id":ID},"binding":{"mode":"current"},"operation_id":ID})
         )
         .is_err()
     );
 }
 #[test]
 fn catalog_invariants_and_method_lookup_are_strict() {
-    assert_eq!(PUBLIC_METHODS.len(), 57);
+    assert_eq!(PUBLIC_METHODS.len(), 60);
     assert_eq!(METHOD_CATALOG.len(), PUBLIC_METHODS.len());
-    assert_eq!(PUBLIC_METHODS.iter().collect::<BTreeSet<_>>().len(), 57);
+    assert_eq!(PUBLIC_METHODS.iter().collect::<BTreeSet<_>>().len(), 60);
     for (method, descriptor) in PUBLIC_METHODS.iter().zip(METHOD_CATALOG.iter()) {
         assert_eq!(descriptor.method, *method);
         assert_eq!(method.descriptor(), *descriptor);
@@ -200,6 +204,7 @@ fn catalog_invariants_and_method_lookup_are_strict() {
     }
     for unknown in [
         "host.state",
+        "agent.set_default_session",
         "host.receipt.get",
         "message.get",
         "turn.get",

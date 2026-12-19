@@ -1,4 +1,6 @@
-use crate::{ConfigRevision, ExtensionId, HostIncarnation, OperationId, SessionRef};
+use crate::{
+    BindingExpectation, ConfigRevision, ExtensionId, HostIncarnation, OperationId, SessionId,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -15,7 +17,14 @@ pub struct ExtensionCallRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub args: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session: Option<SessionRef>,
+    pub session: Option<ExtensionCallSession>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtensionCallSession {
+    pub session_id: SessionId,
+    pub binding: BindingExpectation,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

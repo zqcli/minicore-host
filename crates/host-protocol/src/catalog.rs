@@ -62,12 +62,15 @@ methods! {
     AgentUpdate, "agent.update", Command, Operate;
     AgentStart, "agent.start", Command, Operate;
     AgentStop, "agent.stop", Command, Operate;
-    AgentSetDefaultSession, "agent.set_default_session", Command, Operate;
     AgentDelete, "agent.delete", Command, Operate;
     SessionCreate, "session.create", CommandWithDelivery, Operate;
     SessionGet, "session.get", Query, Read;
     SessionList, "session.list", Query, Read;
     SessionUpdate, "session.update", Command, Operate;
+    SessionRebindPreview, "session.rebind.preview", Query, Read;
+    SessionRebind, "session.rebind", Command, Operate;
+    SessionReconcile, "session.reconcile", Command, Operate;
+    TeamRetireScope, "team.retire_scope", Command, Operate;
     SessionState, "session.state", Query, Read;
     SessionLoad, "session.load", Command, Operate;
     SessionUnload, "session.unload", Command, Operate;

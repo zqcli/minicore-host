@@ -1,7 +1,7 @@
 //! Atomic metadata and configuration updates for Agent and Session owners.
 use crate::{
     AgentConfigPatch, AgentId, AgentRef, ConfigRevision, NullablePatch, OperationId,
-    SessionConfigPatch, SessionId, SessionRef, ValidationError, invalid,
+    SessionConfigPatch, SessionId, SessionTarget, ValidationError, invalid,
 };
 use serde::{Deserialize, Serialize};
 
@@ -27,10 +27,12 @@ validated_dto!(#[derive(Default)] SessionUpdateChanges, SessionUpdateChangesWire
     title: NullablePatch<String>,
     #[serde(default)]
     config: SessionConfigPatch,
+    #[serde(default)]
+    reset_remote: bool,
 });
 impl SessionUpdateChanges {
     pub fn validate(&self) -> Result<(), ValidationError> {
-        if self.title.is_unchanged() && self.config.is_empty() {
+        if !self.reset_remote && self.title.is_unchanged() && self.config.is_empty() {
             return Err(invalid("Session changes must include an allowed field"));
         }
         if let NullablePatch::Set(title) = &self.title {
@@ -58,7 +60,8 @@ pub struct AgentUpdateRequest {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionUpdateRequest {
-    pub target: SessionRef,
+    pub target: SessionTarget,
+    pub binding: crate::BindingExpectation,
     pub operation_id: OperationId,
     pub expected_config_revision: ConfigRevision,
     pub changes: SessionUpdateChanges,

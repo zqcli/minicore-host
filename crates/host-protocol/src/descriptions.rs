@@ -9,14 +9,29 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AgentRef, AgentSource, ConfigRevision, ExtensionId, ExternalAgentId, HostIncarnation, ModelRef,
-    ReasoningPreference, SessionRef, WebSearchMode,
+    ReasoningPreference, SessionId, WebSearchMode,
 };
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ExternalAgentCapabilityDescription {
-    pub id: ExternalAgentId,
-    pub supports_compaction: bool,
+crate::validated_dto!(
+    ExternalAgentCapabilityDescription,
+    ExternalAgentCapabilityDescriptionWire {
+        id: ExternalAgentId,
+        supports_compaction: bool,
+        resume_capability: crate::ExternalResumeCapability,
+        structured_history_replay: bool,
+        chunked_history_import: bool,
+        separate_session_prepare: bool,
+    }
+);
+impl ExternalAgentCapabilityDescription {
+    pub fn validate(&self) -> Result<(), crate::ValidationError> {
+        if self.chunked_history_import && !self.structured_history_replay {
+            return Err(crate::invalid(
+                "chunked history import requires structured history replay",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -324,10 +339,10 @@ pub struct ToolListRequest {
 /// disjoint required fields and reject unknown fields, so mixed targets fail
 /// rather than dropping a Host or Session qualifier.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 pub enum ToolListTarget {
     Agent(AgentRef),
-    Session(SessionRef),
+    Session { session_id: SessionId },
 }
 
 /// Select a runtime outbound network override for one provider (affecting all

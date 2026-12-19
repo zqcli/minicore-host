@@ -4,8 +4,8 @@ use serde_json::json;
 #[test]
 fn answer_request_requires_target_operation_interaction_and_decision() {
     let request = InteractionAnswerRequest {
-        target: SessionRef {
-            agent_id: AgentId::new().unwrap(),
+        binding: BindingExpectation::Current {},
+        target: SessionTarget {
             session_id: SessionId::new().unwrap(),
         },
         operation_id: OperationId::new().unwrap(),
@@ -17,7 +17,13 @@ fn answer_request_requires_target_operation_interaction_and_decision() {
         serde_json::from_value::<InteractionAnswerRequest>(value.clone()).unwrap(),
         request
     );
-    for field in ["target", "operation_id", "interaction_id", "decision"] {
+    for field in [
+        "binding",
+        "target",
+        "operation_id",
+        "interaction_id",
+        "decision",
+    ] {
         let mut missing = value.clone();
         missing.as_object_mut().unwrap().remove(field);
         assert!(serde_json::from_value::<InteractionAnswerRequest>(missing).is_err());

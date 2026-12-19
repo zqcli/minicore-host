@@ -1,7 +1,7 @@
 //! The Session owner's user and agent input queues and explicit removal of unconsumed input.
 use crate::{
     AgentId, ControllerRevision, DelegationAssociation, HostId, HostIncarnation, InputChannel,
-    InputQueue, MessageId, MessageInput, MessageSource, OperationId, SessionId, SessionRef,
+    InputQueue, MessageId, MessageInput, MessageSource, OperationId, SessionId, SessionTarget,
     Timestamp, ValidationError, invalid,
 };
 use serde::{Deserialize, Serialize};
@@ -55,7 +55,8 @@ impl InputList {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InputRemoveRequest {
-    pub target: SessionRef,
+    pub target: SessionTarget,
+    pub binding: crate::BindingExpectation,
     pub operation_id: OperationId,
     pub message_id: MessageId,
     #[serde(

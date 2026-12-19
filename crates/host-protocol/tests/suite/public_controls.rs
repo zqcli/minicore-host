@@ -33,36 +33,22 @@ fn metadata_changes_reject_empty_unknown_and_illegal_null_values() {
     assert_eq!(clear.config.workspace, NullablePatch::Clear);
     assert_eq!(
         serde_json::to_string(&clear).unwrap(),
-        r#"{"title":null,"config":{"tools":[],"workspace":null}}"#
+        r#"{"title":null,"config":{"tools":[],"workspace":null},"reset_remote":false}"#
     );
     let mut omitted = clear;
     omitted.title = NullablePatch::Unchanged;
     assert_eq!(
         serde_json::to_string(&omitted).unwrap(),
-        r#"{"config":{"tools":[],"workspace":null}}"#
+        r#"{"config":{"tools":[],"workspace":null},"reset_remote":false}"#
     );
     assert!(AgentUpdateChanges::default().validate().is_err());
 }
 #[test]
-fn default_target_must_be_explicit_and_cannot_claim_another_owner() {
-    let target = json!({"host_id":HostId::new().unwrap(),"agent_id":AgentId::new().unwrap()});
-    assert!(
-        serde_json::from_value::<AgentSetDefaultSessionRequest>(
-            json!({"target":target,"operation_id":operation()})
-        )
-        .is_err()
-    );
-    let clear: AgentSetDefaultSessionRequest = serde_json::from_value(
-        json!({"target":target,"operation_id":operation(),"session_id":null}),
-    )
-    .unwrap();
-    assert_eq!(clear.session_id, None);
-    assert!(
-        serde_json::from_value::<AgentSetDefaultSessionRequest>(
-            json!({"target":target,"operation_id":operation(),"session_id":null,"agent_id":AgentId::new().unwrap()})
-        )
-        .is_err()
-    );
+fn reset_remote_is_an_explicit_standalone_change() {
+    let changes: SessionUpdateChanges =
+        serde_json::from_value(json!({"reset_remote":true})).unwrap();
+    assert!(changes.reset_remote);
+    assert!(serde_json::from_value::<SessionUpdateChanges>(json!({"reset_remote":false})).is_err());
 }
 #[test]
 fn saving_and_committed_receipts_have_distinct_strict_facts() {
@@ -136,7 +122,7 @@ fn queued_inputs_validate_each_fifo_without_inventing_global_order_or_turn() {
 #[test]
 fn removal_has_required_identity_and_strict_optional_precondition() {
     let value = json!({
-        "target":{"agent_id":AgentId::new().unwrap(),"session_id":SessionId::new().unwrap()},
+        "binding":{"mode":"current"},"target":{"session_id":SessionId::new().unwrap()},
         "operation_id":operation(),
         "message_id":MessageId::new().unwrap()
     });

@@ -8,19 +8,20 @@ fn omitted_scope_never_authorizes_cascade_or_close() {
         host_id: HostId::new().unwrap(),
         agent_id: AgentId::new().unwrap(),
     };
-    let session_target = SessionRef {
-        agent_id: agent_target.agent_id.clone(),
+    let session_target = SessionTarget {
         session_id: SessionId::new().unwrap(),
     };
     let agent: AgentDeleteRequest =
         serde_json::from_value(json!({"target":agent_target,"operation_id":operation})).unwrap();
     assert_eq!(agent.scope, AgentDeleteScope::Empty {});
-    let session: SessionDeleteRequest =
-        serde_json::from_value(json!({"target":session_target,"operation_id":operation})).unwrap();
+    let session: SessionDeleteRequest = serde_json::from_value(
+        json!({"target":session_target,"binding":{"mode":"current"},"operation_id":operation}),
+    )
+    .unwrap();
     assert!(!session.close);
     assert!(
         serde_json::from_value::<SessionDeleteRequest>(
-            json!({"target":session_target,"operation_id":operation,"recursive":true})
+            json!({"target":session_target,"binding":{"mode":"current"},"operation_id":operation,"recursive":true})
         )
         .is_err()
     );

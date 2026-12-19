@@ -57,29 +57,31 @@ pub struct UsageQueryRequest {
     pub top_sessions_limit: Option<usize>,
     /// Optional root session filter; matches the root session plus any delegated descendants.
     #[serde(default)]
-    pub root_session: Option<SessionRef>,
+    pub root_session: Option<SessionId>,
     /// Optional exact single-session filter (matches live, persistent, or reclaimed ephemeral).
     #[serde(default)]
-    pub session: Option<SessionRef>,
+    pub session: Option<SessionId>,
 }
 
 impl UsageQueryRequest {
     pub fn includes_session(
         &self,
-        agent_id: &AgentId,
         session_id: &SessionId,
         delegated_by: Option<&SessionRef>,
         delegation_root: Option<&SessionRef>,
         is_delegated: bool,
     ) -> bool {
         if let Some(target) = &self.session {
-            return agent_id == &target.agent_id && session_id == &target.session_id;
+            return session_id == target;
         }
         if let Some(root) = &self.root_session {
-            let is_root = agent_id == &root.agent_id && session_id == &root.session_id;
+            let is_root = session_id == root;
             return is_root
                 || (self.include_delegated
-                    && (delegation_root == Some(root) || delegated_by == Some(root)));
+                    && ([delegation_root, delegated_by]
+                        .into_iter()
+                        .flatten()
+                        .any(|identity| &identity.session_id == root)));
         }
         self.include_delegated || !is_delegated
     }

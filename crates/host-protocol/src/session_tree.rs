@@ -41,6 +41,9 @@ impl Default for SessionTreeRequest {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionTreeSelectRequest {
+    pub binding: crate::BindingExpectation,
+    #[serde(default)]
+    pub reset_remote: bool,
     /// None selects the root before the first Turn.
     pub turn_id: Option<TurnId>,
     /// Select the Turn's parent and return its original user prompt as a draft.
@@ -51,6 +54,7 @@ pub struct SessionTreeSelectRequest {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionForkRequest {
+    pub binding: crate::BindingExpectation,
     pub operation_id: OperationId,
     /// None copies the empty route at the root.
     pub turn_id: Option<TurnId>,

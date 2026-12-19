@@ -2,7 +2,7 @@ use minicore_host_protocol::*;
 use serde_json::{Value, json};
 const ID: &str = "9k3m7x2p5v8c4r6t0w1z";
 fn request() -> Value {
-    json!({"jsonrpc":"2.0","id":"rpc-1","method":"message.send","params":{"message_id":ID,"mode":"follow_up","text":"Review /repo/app","target":{"kind":"session","agent_id":ID,"session_id":ID}}})
+    json!({"jsonrpc":"2.0","id":"rpc-1","method":"message.send","params":{"message_id":ID,"mode":"follow_up","text":"Review /repo/app","binding":{"mode":"current"},"target":{"session_id":ID}}})
 }
 fn receipt() -> MessageAccepted {
     MessageAccepted::new(

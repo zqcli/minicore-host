@@ -18,6 +18,8 @@ mod messages;
 mod observation;
 #[path = "suite/public_controls.rs"]
 mod public_controls;
+#[path = "suite/rebind.rs"]
+mod rebind;
 #[path = "suite/reload.rs"]
 mod reload;
 #[path = "suite/rpc.rs"]

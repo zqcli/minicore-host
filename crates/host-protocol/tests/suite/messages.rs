@@ -7,7 +7,8 @@ fn input() -> Value {
 }
 fn send() -> Value {
     let mut value = input();
-    value["target"] = json!({"kind":"session","agent_id":ID,"session_id":ID});
+    value["target"] = json!({"session_id":ID});
+    value["binding"] = json!({"mode":"current"});
     value
 }
 fn accepted() -> Value {
@@ -54,8 +55,10 @@ fn input_requires_text_and_rejects_attachments_source_and_control_claims() {
     assert!(serde_json::from_value::<MessageInput>(value).is_err());
 }
 #[test]
-fn message_target_requires_exact_kind_and_direct_owner() {
+fn message_target_is_only_a_stable_session_id() {
     for target in [
+        json!({"agent_id":ID,"session_id":ID}),
+        json!({"kind":"agent_default","host_id":ID,"agent_id":ID}),
         json!({"kind":"session","host_id":ID,"agent_id":ID,"session_id":ID}),
         json!({"kind":"session","session_id":ID}),
         json!({"kind":"agent_default","agent_id":ID}),
@@ -66,9 +69,9 @@ fn message_target_requires_exact_kind_and_direct_owner() {
         value["target"] = target;
         assert!(serde_json::from_value::<SendMessage>(value).is_err());
     }
-    let target: MessageTarget =
-        serde_json::from_value(json!({"kind":"agent_default","host_id":ID,"agent_id":ID})).unwrap();
-    assert!(matches!(target, MessageTarget::AgentDefault { .. }));
+    let mut missing = send();
+    missing.as_object_mut().unwrap().remove("binding");
+    assert!(serde_json::from_value::<SendMessage>(missing).is_err());
 }
 #[test]
 fn accepted_receipt_preserves_real_queue_and_known_start_failure() {
@@ -218,8 +221,8 @@ fn create_requests_validate_mode_config_and_target_semantics() {
     let mut value =
         json!({"operation_id":ID,"name":"Worker","mode":"memory","config":AgentConfig::default()});
     let request: AgentCreate = serde_json::from_value(value.clone()).unwrap();
-    assert!(request.default_session.is_none());
-    value["default_session"] = json!({"mode":"persistent"});
+    assert_eq!(request.mode, StorageMode::Memory);
+    value["default_session"] = json!({"mode":"memory"});
     assert!(serde_json::from_value::<AgentCreate>(value).is_err());
     let request: SessionCreate = serde_json::from_value(
         json!({"operation_id":ID,"target":{"host_id":ID,"agent_id":ID},"initial_message":input()}),

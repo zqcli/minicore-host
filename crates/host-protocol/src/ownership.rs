@@ -12,6 +12,42 @@ pub struct AgentRef {
 }
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct SessionTarget {
+    pub session_id: SessionId,
+}
+impl From<SessionId> for SessionTarget {
+    fn from(session_id: SessionId) -> Self {
+        Self { session_id }
+    }
+}
+impl From<&SessionId> for SessionTarget {
+    fn from(id: &SessionId) -> Self {
+        id.clone().into()
+    }
+}
+impl From<SessionRef> for SessionTarget {
+    fn from(value: SessionRef) -> Self {
+        value.session_id.into()
+    }
+}
+impl From<&SessionRef> for SessionTarget {
+    fn from(value: &SessionRef) -> Self {
+        (&value.session_id).into()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BindingExpectation {
+    Revision {
+        binding_revision: crate::BindingRevision,
+    },
+    Current {},
+}
+
+/// Frozen identity at the time a historical fact was recorded.
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SessionRef {
     pub agent_id: AgentId,
     pub session_id: SessionId,
@@ -42,27 +78,27 @@ pub struct AgentTargetRequest {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionTargetRequest {
-    pub target: SessionRef,
+    pub target: SessionTarget,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionScopedRequest<T> {
-    pub target: SessionRef,
+    pub target: SessionTarget,
     pub request: T,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TurnTargetRequest {
-    pub target: SessionRef,
+    pub target: SessionTarget,
     pub turn_id: TurnId,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TurnOutputReadRequest {
-    pub target: SessionRef,
+    pub target: SessionTarget,
     pub turn_id: TurnId,
     pub response_index: u64,
     pub request: TextReadRequest,
@@ -71,14 +107,14 @@ pub struct TurnOutputReadRequest {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolcallGetRequest {
-    pub target: SessionRef,
+    pub target: SessionTarget,
     pub tool: ToolCallRef,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolcallOutputReadRequest {
-    pub target: SessionRef,
+    pub target: SessionTarget,
     pub tool: ToolCallRef,
     pub request: TextReadRequest,
 }

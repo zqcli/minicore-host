@@ -50,7 +50,8 @@ impl AgentDeleteRequest {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionDeleteRequest {
-    pub target: SessionRef,
+    pub target: SessionTarget,
+    pub binding: crate::BindingExpectation,
     pub operation_id: OperationId,
     /// False requires already closed and settled. True authorizes normal close.
     #[serde(default)]

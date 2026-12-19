@@ -1,6 +1,6 @@
 //! Manual compaction requests, cancellation, progress, and confirmed result facts.
 use crate::{
-    AgentId, Fault, HostId, HostIncarnation, OperationId, Revision, SessionId, SessionRef,
+    AgentId, Fault, HostId, HostIncarnation, OperationId, Revision, SessionId, SessionTarget,
     ValidationError, invalid,
 };
 use serde::{Deserialize, Serialize};
@@ -8,13 +8,15 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CompactRequest {
-    pub target: SessionRef,
+    pub target: SessionTarget,
+    pub binding: crate::BindingExpectation,
     pub operation_id: OperationId,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CompactCancelRequest {
-    pub target: SessionRef,
+    pub target: SessionTarget,
+    pub binding: crate::BindingExpectation,
     pub operation_id: OperationId,
     pub target_operation_id: OperationId,
 }
