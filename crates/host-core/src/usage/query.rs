@@ -10,7 +10,7 @@ use minicore_host_protocol::usage::{
 
 use super::bucket::{CacheReadRatio, ModelRollupKey, ModelRollupStats, ReportedSum, UsageKind};
 use super::calendar::{compute_streaks, format_date, local_parts, month_abbr};
-use super::tracker::SessionUsageEntry;
+use super::tracker::{SessionUsageEntry, SessionUsageLabels};
 
 const DEFAULT_TOP_SESSIONS_LIMIT: usize = 50;
 
@@ -23,17 +23,11 @@ struct SharedBuckets<'a> {
     cache_read: u64,
     cache_write: u64,
     amount: UsageAmount,
-    sessions: BTreeSet<(&'a str, &'a str)>,
+    sessions: BTreeSet<&'a str>,
 }
 
 impl<'a> SharedBuckets<'a> {
-    fn add(
-        &mut self,
-        stats: &ModelRollupStats,
-        amount: UsageAmount,
-        reqs: u64,
-        s_key: (&'a str, &'a str),
-    ) {
+    fn add(&mut self, stats: &ModelRollupStats, amount: UsageAmount, reqs: u64, s_key: &'a str) {
         self.requests = self.requests.saturating_add(reqs);
         self.input = self.input.saturating_add(stats.input_tokens);
         self.output = self.output.saturating_add(stats.output_tokens);
@@ -65,12 +59,12 @@ struct KeyAcc<'a> {
     requests: u64,
     amount: UsageAmount,
     models: BTreeSet<String>,
-    sessions: BTreeSet<(&'a str, &'a str)>,
+    sessions: BTreeSet<&'a str>,
     last_used_ms: i64,
 }
 
 pub(crate) fn aggregate_usage(
-    sessions: &[&SessionUsageEntry],
+    sessions: &[(&SessionUsageEntry, Option<&SessionUsageLabels>)],
     request: &UsageQueryRequest,
     now_ms: i64,
 ) -> UsageQueryResult {
@@ -80,7 +74,7 @@ pub(crate) fn aggregate_usage(
 
     let mut available_models = BTreeSet::new();
     let mut available_keys = BTreeSet::new();
-    for s in sessions {
+    for &(s, _) in sessions {
         for key in s.model_rollups.keys() {
             available_models.insert(key.model.clone());
             available_keys.insert(key.key_profile());
@@ -101,20 +95,22 @@ pub(crate) fn aggregate_usage(
     let mut messages = UsageMessageTotals::default();
     let mut tool_map: BTreeMap<String, (u64, u64)> = BTreeMap::new();
 
-    for s in sessions {
+    for &(s, live) in sessions {
+        let is_delegated = live.map_or(s.is_delegated, |l| l.is_delegated);
+        let delegated_by = live.map_or(&s.delegated_by, |l| &l.delegated_by);
+        let delegation_root = live.map_or(&s.delegation_root, |l| &l.delegation_root);
         if s.deleted && (request.session.is_some() || request.root_session.is_some()) {
             continue;
         }
         if !request.includes_session(
-            &s.agent_id,
             &s.session_id,
-            s.delegated_by.as_ref(),
-            s.delegation_root.as_ref(),
-            s.is_delegated,
+            delegated_by.as_ref(),
+            delegation_root.as_ref(),
+            is_delegated,
         ) {
             continue;
         }
-        let s_key = (s.agent_id.as_str(), s.session_id.as_str());
+        let s_key = s.session_id.as_str();
         let (mut sess_matched_any, mut sess_reqs, mut sess_last_ms) = (false, 0u64, 0i64);
         let (mut sess_amount, mut sess_cache) = (UsageAmount::default(), CacheReadRatio::default());
         let mut sess_date_match = request.date.is_none();
@@ -241,7 +237,7 @@ pub(crate) fn aggregate_usage(
         }
 
         if sess_matched_any {
-            if s.is_delegated {
+            if is_delegated {
                 delegated_sessions += 1;
             } else {
                 main_sessions += 1;
@@ -251,22 +247,24 @@ pub(crate) fn aggregate_usage(
                 && let Some((model, _)) = sess_model_tokens.into_iter().max_by_key(|(_, tok)| *tok)
             {
                 session_rows.push(SessionUsageRow {
-                    agent_id: s.agent_id.clone(),
+                    agent_id: live.map_or(&s.agent_id, |l| &l.agent_id).clone(),
                     session_id: s.session_id.clone(),
-                    title: s.title.clone(),
-                    preview: s.preview.clone(),
+                    title: live.map_or(&s.title, |l| &l.title).clone(),
+                    preview: live.map_or(&s.preview, |l| &l.preview).clone(),
                     model: model.to_owned(),
-                    is_delegated: s.is_delegated,
+                    is_delegated,
                     delegated_tasks: s.delegated_tasks,
                     requests: sess_reqs,
                     total: sess_amount.total.unwrap_or(0),
                     total_coverage: sess_amount.total_coverage,
                     cache_hit_pct: sess_cache.pct(),
-                    last_activity_ms: sess_last_ms.max(s.last_activity_ms),
-                    ephemeral: s.ephemeral,
-                    delegated_by: s.delegated_by.clone(),
-                    delegation_root: s.delegation_root.clone(),
-                    member_name: s.member_name.clone(),
+                    last_activity_ms: sess_last_ms
+                        .max(s.last_activity_ms)
+                        .max(live.map_or(i64::MIN, |l| l.last_activity_ms)),
+                    ephemeral: live.map_or(s.ephemeral, |l| l.ephemeral),
+                    delegated_by: delegated_by.clone(),
+                    delegation_root: delegation_root.clone(),
+                    member_name: live.map_or(&s.member_name, |l| &l.member_name).clone(),
                 });
             }
         }

@@ -29,6 +29,7 @@ mod tree_index;
 
 pub use compaction::*;
 pub use error::*;
+pub(crate) use filesystem::AtomicWriteError;
 pub use journal::*;
 pub use objects::*;
 pub use records::*;

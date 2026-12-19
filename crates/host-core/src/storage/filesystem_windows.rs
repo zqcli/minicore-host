@@ -5,12 +5,13 @@
 //! blocking the write access used by an atomic rename into that directory.
 
 use crate::storage::{StorageError, error::io_error, file_handle::FileHandle};
+pub(crate) use atomic::AtomicWriteError;
 pub(crate) use checks::identity;
 use checks::{check_directory, check_directory_kind, check_file, check_ntfs, component};
 use metadata::MetadataGates;
 use std::{
     fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    io::Read,
     os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::Arc,
@@ -247,46 +248,14 @@ impl Directory {
         sync_file(&self.file, &self.path, "sync storage directory")
     }
 
-    pub fn atomic_write(&self, name: &str, bytes: &[u8]) -> Result<(), StorageError> {
-        component(name)?;
-        self.verify_attached()?;
-        let nonce =
-            minicore_host_protocol::OperationId::new().map_err(|_| StorageError::UnsafePath {
-                reason: "secure temporary filename generation failed",
-            })?;
-        let temporary = format!(".{name}.{nonce}.tmp");
-        let mut file = self.open_file(&temporary, true, true)?;
-        let result = (|| {
-            let temp_path = self.path.join(&temporary);
-            let target_path = self.path.join(name);
-            file.write_all(bytes)
-                .map_err(|e| io_error("write object temporary file", &temp_path, e))?;
-            file.sync_all()
-                .map_err(|e| io_error("sync object temporary file", &temp_path, e))?;
-            let gate = self.metadata.get(target_path.clone())?;
-            let _publication = gate.write()?;
-            self.verify_attached()?;
-            if self.contains(name)? {
-                self.open_file(name, false, false)?;
-            }
-            fs::rename(&temp_path, &target_path)
-                .map_err(|e| io_error("publish object file", &target_path, e))?;
-            self.sync()?;
-            self.verify_attached()?;
-            self.verify_file_identity(name, &file)?;
-            let len = file
-                .metadata()
-                .map_err(|e| io_error("inspect published object", &target_path, e))?
-                .len();
-            if len != bytes.len() as u64 {
-                return Err(StorageError::UncertainWrite);
-            }
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(self.path.join(&temporary));
-        }
-        result
+    fn replace(&self, temporary: &str, name: &str) -> Result<(), StorageError> {
+        let target = self.path.join(name);
+        fs::rename(self.path.join(temporary), &target)
+            .map_err(|e| io_error("publish object file", target, e))
+    }
+
+    fn discard_temporary(&self, temporary: &str) {
+        let _ = fs::remove_file(self.path.join(temporary));
     }
 
     pub fn remove_file(&self, name: &str) -> Result<(), StorageError> {
@@ -356,6 +325,8 @@ fn open_directory(path: &Path, write: bool, exclusive: bool) -> std::io::Result<
     options.open(path)
 }
 
+#[path = "filesystem/atomic.rs"]
+mod atomic;
 #[path = "filesystem/windows_checks.rs"]
 mod checks;
 #[path = "filesystem/metadata.rs"]

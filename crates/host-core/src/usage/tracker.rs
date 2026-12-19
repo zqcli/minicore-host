@@ -1,15 +1,16 @@
-//! Single-ledger event-push usage tracker backed by `data_root/usage/index.json` (v6).
+//! Single-ledger event-push usage tracker backed by `data_root/usage/index.json` (v7).
 //!
 //! Security boundary: attribution identifies the model's actual credential
 //! source (if known), never its credential value.
 
-use std::collections::BTreeMap;
-use std::fs;
-use std::io::Write;
+#[cfg(test)]
+use super::index::write_index_file;
+use super::index::{UsageIndexFile, read_index_file};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use minicore_host_protocol::usage::{UsageMessageTotals, UsageQueryRequest, UsageQueryResult};
-use minicore_host_protocol::{AgentId, SessionId, SessionRef, TurnOutcome};
+use minicore_host_protocol::{AgentId, BindingRevision, SessionId, SessionRef, TurnOutcome};
 use minicore_host_runtime::model::{ModelTiming, ModelUsageSource, Usage};
 use minicore_host_runtime::tools::ToolResultOutcome;
 use serde::{Deserialize, Serialize};
@@ -25,10 +26,12 @@ use super::bucket::{
 use super::calendar::bucket_hour_ms;
 use super::query;
 
-pub(crate) const INDEX_SCHEMA_VERSION: u32 = 6;
+pub(crate) const INDEX_SCHEMA_VERSION: u32 = 7;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct SessionUsageLabels {
+    pub binding_revision: BindingRevision,
+    pub metadata_revision: u64,
     pub agent_id: AgentId,
     pub session_id: SessionId,
     pub agent_name: Option<String>,
@@ -42,8 +45,20 @@ pub(crate) struct SessionUsageLabels {
     pub last_activity_ms: i64,
 }
 
+impl SessionUsageLabels {
+    fn version(&self) -> (BindingRevision, u64) {
+        (self.binding_revision, self.metadata_revision)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct SessionUsageEntry {
+    #[serde(default)]
+    pub binding_revision: BindingRevision,
+    #[serde(default)]
+    pub metadata_revision: u64,
+    #[serde(default)]
+    pub inherited_history_len: u64,
     pub agent_id: AgentId,
     pub session_id: SessionId,
     pub agent_name: Option<String>,
@@ -72,6 +87,9 @@ pub(crate) type StoredSessionUsage = SessionUsageEntry;
 impl SessionUsageEntry {
     pub(crate) fn from_labels(l: &SessionUsageLabels) -> Self {
         Self {
+            binding_revision: l.binding_revision,
+            metadata_revision: l.metadata_revision,
+            inherited_history_len: 0,
             agent_id: l.agent_id.clone(),
             session_id: l.session_id.clone(),
             agent_name: l.agent_name.clone(),
@@ -103,14 +121,19 @@ impl SessionUsageEntry {
             && self.turns_total == 0
     }
 
+    fn accepts(&self, l: &SessionUsageLabels) -> bool {
+        !self.deleted && l.version() >= (self.binding_revision, self.metadata_revision)
+    }
+
     pub(crate) fn apply_labels(&mut self, l: &SessionUsageLabels) -> bool {
-        if self.deleted {
+        if !self.accepts(l) {
             return false;
         }
         let mut c = false;
         macro_rules! sync {
             ($($f:ident),+) => { $(if self.$f != l.$f { self.$f.clone_from(&l.$f); c = true; })+ };
         }
+        sync!(binding_revision, metadata_revision, agent_id);
         sync!(agent_name, title, preview);
         sync!(is_delegated, ephemeral);
         sync!(delegated_by, delegation_root, member_name);
@@ -154,7 +177,7 @@ impl SessionUsageEntry {
 
     fn ingest_facts(&mut self, records: impl IntoIterator<Item = UsageRecordFact>) {
         for r in records {
-            if r.position < self.ingested_records {
+            if r.position < self.ingested_records.max(self.inherited_history_len) {
                 continue;
             }
             self.ingested_records = r.position.saturating_add(1);
@@ -205,14 +228,6 @@ impl SessionUsageEntry {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-pub(crate) struct UsageIndexFile {
-    schema_version: u32,
-    sessions: BTreeMap<String, SessionUsageEntry>,
-    model_rollups: Vec<(String, ModelRollupKey, ModelRollupStats)>,
-    tool_rollups: Vec<(String, ToolRollupKey, ToolRollupStats)>,
-}
-
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum LedgerLoadState {
     #[default]
@@ -237,41 +252,6 @@ pub(crate) struct UsageTracker {
 
 pub(crate) type UsageLedger = UsageTracker;
 
-pub(crate) fn read_index_file(root: &Path) -> std::io::Result<Option<UsageIndexFile>> {
-    let bytes = match fs::read(root.join("usage/index.json")) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    let idx = serde_json::from_slice::<UsageIndexFile>(&bytes).map_err(|e| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("corrupt usage index: {e}"),
-        )
-    })?;
-    if idx.schema_version != INDEX_SCHEMA_VERSION {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!(
-                "unsupported usage index schema version {} (expected {})",
-                idx.schema_version, INDEX_SCHEMA_VERSION
-            ),
-        ));
-    }
-    Ok(Some(idx))
-}
-
-pub(crate) fn write_index_file(root: &Path, payload: &UsageIndexFile) -> std::io::Result<()> {
-    let dir = root.join("usage");
-    fs::create_dir_all(&dir)?;
-    let bytes = serde_json::to_vec(payload)?;
-    let tmp = dir.join("index.json.tmp");
-    let mut file = fs::File::create(&tmp)?;
-    file.write_all(&bytes)?;
-    file.sync_all()?;
-    fs::rename(tmp, dir.join("index.json"))
-}
-
 impl UsageTracker {
     pub(crate) fn new_ready() -> Self {
         Self {
@@ -280,8 +260,8 @@ impl UsageTracker {
         }
     }
 
-    pub(crate) fn session_key(agent_id: &AgentId, session_id: &SessionId) -> String {
-        format!("{agent_id}/{session_id}")
+    pub(crate) fn session_key(session_id: &SessionId) -> String {
+        session_id.to_string()
     }
 
     #[cfg(test)]
@@ -302,30 +282,18 @@ impl UsageTracker {
         self.dirty_generation = self.dirty_generation.wrapping_add(1);
     }
 
-    pub(crate) fn apply_loaded_index(&mut self, index: Option<UsageIndexFile>) -> bool {
+    pub(crate) fn apply_loaded_index(
+        &mut self,
+        index: Option<BTreeMap<String, SessionUsageEntry>>,
+    ) -> bool {
         if self.load_state == LedgerLoadState::Ready {
             return true;
         }
-        let Some(mut idx) = index else {
+        let Some(sessions) = index else {
             self.load_state = LedgerLoadState::NeedsBootstrap;
             return false;
         };
-        for e in idx.sessions.values_mut() {
-            if e.ephemeral || e.deleted {
-                e.clear_labels();
-            }
-        }
-        for (sk, k, st) in idx.model_rollups {
-            if let Some(s) = idx.sessions.get_mut(&sk) {
-                s.model_rollups.insert(k, st);
-            }
-        }
-        for (sk, k, st) in idx.tool_rollups {
-            if let Some(s) = idx.sessions.get_mut(&sk) {
-                s.tool_rollups.insert(k, st);
-            }
-        }
-        for (k, e) in idx.sessions {
+        for (k, e) in sessions {
             self.sessions.entry(k).or_insert(e);
         }
         self.load_state = LedgerLoadState::Ready;
@@ -385,21 +353,24 @@ impl UsageTracker {
             self.sync_labels(labels);
             self.dirty_generation != before
         } else {
-            let key = Self::session_key(&labels.agent_id, &labels.session_id);
+            let key = Self::session_key(&labels.session_id);
+            if self
+                .pending_labels
+                .get(&key)
+                .is_some_and(|stored| labels.version() < stored.version())
+            {
+                return false;
+            }
             self.pending_labels.insert(key, labels.clone());
             true
         }
     }
 
-    pub(crate) fn ingested_position(
-        &self,
-        agent_id: &AgentId,
-        session_id: &SessionId,
-    ) -> Option<u64> {
+    pub(crate) fn ingested_position(&self, session_id: &SessionId) -> Option<u64> {
         if self.load_state != LedgerLoadState::Ready {
             return None;
         }
-        let key = Self::session_key(agent_id, session_id);
+        let key = Self::session_key(session_id);
         self.sessions.get(&key).map(|e| e.ingested_records)
     }
 
@@ -417,7 +388,7 @@ impl UsageTracker {
         labels: &SessionUsageLabels,
         records: impl IntoIterator<Item = UsageRecordFact>,
     ) {
-        let key = Self::session_key(&labels.agent_id, &labels.session_id);
+        let key = Self::session_key(&labels.session_id);
         let mut created = false;
         let entry = self.sessions.entry(key).or_insert_with(|| {
             created = true;
@@ -432,7 +403,7 @@ impl UsageTracker {
     }
 
     pub(crate) fn sync_labels(&mut self, labels: &SessionUsageLabels) {
-        let key = Self::session_key(&labels.agent_id, &labels.session_id);
+        let key = Self::session_key(&labels.session_id);
         if let Some(entry) = self.sessions.get_mut(&key) {
             if entry.apply_labels(labels) {
                 self.mark_dirty();
@@ -446,8 +417,8 @@ impl UsageTracker {
         }
     }
 
-    pub(crate) fn retire_ephemeral(&mut self, agent_id: &AgentId, session_id: &SessionId) {
-        let key = Self::session_key(agent_id, session_id);
+    pub(crate) fn retire_ephemeral(&mut self, session_id: &SessionId) {
+        let key = Self::session_key(session_id);
         let Some(entry) = self.sessions.get_mut(&key) else {
             return;
         };
@@ -460,8 +431,8 @@ impl UsageTracker {
         }
     }
 
-    pub(crate) fn anonymize_deleted(&mut self, agent_id: &AgentId, session_id: &SessionId) {
-        let key = Self::session_key(agent_id, session_id);
+    pub(crate) fn anonymize_deleted(&mut self, session_id: &SessionId) {
+        let key = Self::session_key(session_id);
         let Some(entry) = self.sessions.get_mut(&key) else {
             return;
         };
@@ -474,47 +445,18 @@ impl UsageTracker {
         self.mark_dirty();
     }
 
-    pub(crate) fn anonymize_deleted_agent(&mut self, agent_id: &AgentId) {
-        let sids: Vec<_> = self
-            .sessions
-            .values()
-            .filter(|e| &e.agent_id == agent_id)
-            .map(|e| e.session_id.clone())
-            .collect();
-        for sid in sids {
-            self.anonymize_deleted(agent_id, &sid);
+    pub(crate) fn anonymize_deleted_agent(&mut self, deleted_sessions: &BTreeSet<SessionId>) {
+        for sid in deleted_sessions {
+            self.anonymize_deleted(sid);
         }
     }
 
     fn build_index_file(&self) -> UsageIndexFile {
-        let (mut sessions, mut model_rollups, mut tool_rollups) =
-            (BTreeMap::new(), Vec::new(), Vec::new());
-        for (key, entry) in &self.sessions {
-            if entry.ephemeral && entry.is_empty_shell() {
-                continue;
-            }
-            let mut persisted = entry.clone();
-            if persisted.ephemeral || persisted.deleted {
-                persisted.clear_labels();
-            }
-            push_rollups(
-                &mut model_rollups,
-                key,
-                std::mem::take(&mut persisted.model_rollups),
-            );
-            push_rollups(
-                &mut tool_rollups,
-                key,
-                std::mem::take(&mut persisted.tool_rollups),
-            );
-            sessions.insert(key.clone(), persisted);
-        }
-        UsageIndexFile {
-            schema_version: INDEX_SCHEMA_VERSION,
-            sessions,
-            model_rollups,
-            tool_rollups,
-        }
+        UsageIndexFile::from_sessions(
+            self.sessions
+                .iter()
+                .filter(|(_, entry)| !entry.ephemeral || !entry.is_empty_shell()),
+        )
     }
 
     pub(crate) fn snapshot_for_flush(&self) -> Option<(u64, UsageIndexFile)> {
@@ -544,19 +486,31 @@ impl UsageTracker {
         &self,
         request: &UsageQueryRequest,
         now_ms: i64,
-        extra_empty_live: &[SessionUsageLabels],
+        live: &[SessionUsageLabels],
     ) -> UsageQueryResult {
-        let sk = Self::session_key;
-        let extra: Vec<_> = extra_empty_live
-            .iter()
-            .filter(|l| !self.sessions.contains_key(&sk(&l.agent_id, &l.session_id)))
-            .map(SessionUsageEntry::from_labels)
+        // Empty live Sessions have no accounting facts. For existing Sessions
+        // borrow the rollups and overlay only the newest eligible metadata.
+        let mut overlays = BTreeMap::<&str, &SessionUsageLabels>::new();
+        for labels in live {
+            let key = labels.session_id.as_str();
+            if overlays
+                .get(key)
+                .is_none_or(|old| labels.version() >= old.version())
+            {
+                overlays.insert(key, labels);
+            }
+        }
+        let refs: Vec<_> = self
+            .sessions
+            .values()
+            .map(|s| {
+                let live = overlays
+                    .get(s.session_id.as_str())
+                    .copied()
+                    .filter(|l| s.accepts(l));
+                (s, live)
+            })
             .collect();
-        let refs: Vec<&SessionUsageEntry> = self.sessions.values().chain(extra.iter()).collect();
         query::aggregate_usage(&refs, request, now_ms)
     }
-}
-
-fn push_rollups<K, S>(d: &mut Vec<(String, K, S)>, sk: &str, m: BTreeMap<K, S>) {
-    d.extend(m.into_iter().map(|(k, v)| (sk.into(), k, v)));
 }

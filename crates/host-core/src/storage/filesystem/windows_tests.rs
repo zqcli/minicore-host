@@ -100,6 +100,12 @@ fn actual_file_permissions_and_links_are_checked_on_the_handle() {
     let path = root.path.join("object.json");
     fs::hard_link(&path, temp.path().join("foreign-link")).unwrap();
     assert!(matches!(
+        root.atomic_write_classified("object.json", b"replacement"),
+        Err(AtomicWriteError::NotPublished(
+            StorageError::UnsafePath { .. }
+        ))
+    ));
+    assert!(matches!(
         root.read_metadata("object.json"),
         Err(StorageError::UnsafePath { .. })
     ));
@@ -111,6 +117,23 @@ fn actual_file_permissions_and_links_are_checked_on_the_handle() {
     ));
     crate::storage::test_support::set_mode(&path, 0o600);
     assert_eq!(root.read_metadata("object.json").unwrap(), b"original");
+}
+
+#[test]
+fn failed_directory_flush_leaves_replacement_unconfirmed() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = Directory::root(&temp.path().join("host")).unwrap();
+    root.atomic_write("object.json", b"first").unwrap();
+    SYNC_FAILURE.with(|failure| *failure.borrow_mut() = Some(root.path.clone()));
+    assert!(matches!(
+        root.atomic_write_classified("object.json", b"second"),
+        Err(AtomicWriteError::UncertainSync(StorageError::Io {
+            operation: "sync storage directory",
+            ..
+        }))
+    ));
+    assert_eq!(root.read_metadata("object.json").unwrap(), b"second");
+    root.sync_dir().unwrap();
 }
 
 #[test]

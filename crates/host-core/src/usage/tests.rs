@@ -30,6 +30,8 @@ use crate::storage::{HistoryEntry, HistoryRecord, UtilityUsageSample};
 
 fn labels(agent_id: AgentId, session_id: SessionId, ephemeral: bool) -> SessionUsageLabels {
     SessionUsageLabels {
+        binding_revision: 0,
+        metadata_revision: 0,
         agent_id,
         session_id,
         agent_name: Some("default-agent".into()),
@@ -145,6 +147,7 @@ fn turn_finished_record(
         position,
         ts,
         HistoryEntry::TurnFinished {
+            remote_delivery: None,
             finished_at: ts,
             requests: 1,
             tool_rounds: 0,
@@ -208,8 +211,9 @@ fn measured_totals_include_partial_and_utility_without_manufacturing_coverage() 
     let wire = serde_json::to_vec(&[ordinary, partial, utility]).unwrap();
     let native: Vec<HistoryRecord> = serde_json::from_slice(&wire).unwrap();
     session.ingest(&native);
-    let query =
-        |s: &SessionUsageEntry| aggregate_usage(&[s], &UsageQueryRequest::default(), now_unix_ms());
+    let query = |s: &SessionUsageEntry| {
+        aggregate_usage(&[(s, None)], &UsageQueryRequest::default(), now_unix_ms())
+    };
     let result = query(&session);
     assert_eq!(result.tokens.total, Some(135));
     assert_eq!(result.tokens.total_coverage, None);
@@ -280,7 +284,11 @@ fn usage_less_partials_do_not_poison_totals_breakdowns_or_models() {
     session.ingest(&[response, empty_partial]);
     assert_eq!(session.model_rollups.len(), 1);
 
-    let clean = aggregate_usage(&[&session], &UsageQueryRequest::default(), now_unix_ms());
+    let clean = aggregate_usage(
+        &[(&session, None)],
+        &UsageQueryRequest::default(),
+        now_unix_ms(),
+    );
     assert_eq!(clean.tokens.total, Some(10_400));
     assert_eq!(clean.tokens.total_coverage, None);
     assert_eq!(clean.tokens.input, Some(6_000));
@@ -318,7 +326,11 @@ fn usage_less_partials_do_not_poison_totals_breakdowns_or_models() {
     metered_partial.usage_source = Some(actual_source);
     session.ingest(&[metered_partial]);
 
-    let with_metered = aggregate_usage(&[&session], &UsageQueryRequest::default(), now_unix_ms());
+    let with_metered = aggregate_usage(
+        &[(&session, None)],
+        &UsageQueryRequest::default(),
+        now_unix_ms(),
+    );
     assert_eq!(with_metered.tokens.total, Some(10_415));
     assert_eq!(with_metered.tokens.total_coverage, None);
     assert_eq!(with_metered.tokens.input, Some(6_000));
@@ -379,7 +391,7 @@ fn push_ingestion_is_idempotent_across_overlapping_and_replayed_slices() {
         "new positions need a write"
     );
 
-    let key = UsageTracker::session_key(&agent_id, &sid);
+    let key = UsageTracker::session_key(&sid);
     let entry = tracker.sessions.get(&key).unwrap();
     assert_eq!(entry.ingested_records, 4);
     assert_eq!(entry.last_activity_ms, t0 + 3_000);
@@ -415,7 +427,7 @@ fn push_ingestion_is_idempotent_across_overlapping_and_replayed_slices() {
 }
 
 #[test]
-fn ephemeral_retirement_strips_labels_or_drops_empty_and_persists_in_v6() {
+fn ephemeral_retirement_strips_labels_or_drops_empty_and_persists_in_v7() {
     let dir = tempfile::tempdir().unwrap();
     let mut tracker = UsageTracker::default();
     assert!(!tracker.load_if_needed(Some(dir.path())).unwrap());
@@ -432,11 +444,11 @@ fn ephemeral_retirement_strips_labels_or_drops_empty_and_persists_in_v6() {
     let empty_lbl = labels(agent_id.clone(), empty_eph.clone(), true);
     tracker.sync_labels(&empty_lbl);
     assert!(!tracker.dirty);
-    tracker.retire_ephemeral(&agent_id, &empty_eph);
+    tracker.retire_ephemeral(&empty_eph);
     assert!(
         !tracker
             .sessions
-            .contains_key(&UsageTracker::session_key(&agent_id, &empty_eph))
+            .contains_key(&UsageTracker::session_key(&empty_eph))
     );
 
     // Active ephemeral subagent retains rollups, loses labels on retire, and persists in index.json.
@@ -483,7 +495,7 @@ fn ephemeral_retirement_strips_labels_or_drops_empty_and_persists_in_v6() {
             ),
         ],
     );
-    tracker.retire_ephemeral(&agent_id, &active_eph);
+    tracker.retire_ephemeral(&active_eph);
     tracker.flush(Some(dir.path())).unwrap();
     assert!(!tracker.dirty);
     assert!(!dir.path().join("usage/ephemeral.jsonl").exists());
@@ -497,7 +509,7 @@ fn ephemeral_retirement_strips_labels_or_drops_empty_and_persists_in_v6() {
     assert!(reloaded.load_if_needed(Some(dir.path())).unwrap());
     let tree = reloaded.query(
         &UsageQueryRequest {
-            root_session: Some(main_ref.clone()),
+            root_session: Some(main_ref.session_id.clone()),
             include_delegated: true,
             ..UsageQueryRequest::default()
         },
@@ -557,15 +569,15 @@ fn deleted_session_and_agent_anonymization_preserve_rollups_across_reload() {
         )],
     );
 
-    tracker.anonymize_deleted_agent(&agent_a);
+    tracker.anonymize_deleted_agent(&[sid_empty.clone(), sid_used.clone()].into());
     assert!(
         !tracker
             .sessions
-            .contains_key(&UsageTracker::session_key(&agent_a, &sid_empty))
+            .contains_key(&UsageTracker::session_key(&sid_empty))
     );
     let used_entry = tracker
         .sessions
-        .get(&UsageTracker::session_key(&agent_a, &sid_used))
+        .get(&UsageTracker::session_key(&sid_used))
         .unwrap();
     assert!(used_entry.deleted);
     assert_eq!(used_entry.title, None);
@@ -577,7 +589,7 @@ fn deleted_session_and_agent_anonymization_preserve_rollups_across_reload() {
     assert_eq!(
         tracker
             .sessions
-            .get(&UsageTracker::session_key(&agent_a, &sid_used))
+            .get(&UsageTracker::session_key(&sid_used))
             .unwrap()
             .title,
         None
@@ -601,10 +613,7 @@ fn deleted_session_and_agent_anonymization_preserve_rollups_across_reload() {
     // Scoped session query excludes deleted sessions completely.
     let scoped = reloaded.query(
         &UsageQueryRequest {
-            session: Some(SessionRef {
-                agent_id: agent_a,
-                session_id: sid_used,
-            }),
+            session: Some(sid_used),
             ..UsageQueryRequest::default()
         },
         t0 + 1_000,
@@ -650,7 +659,8 @@ fn load_if_needed_rejects_legacy_schema_and_flush_failure_preserves_dirty() {
     let sid = SessionId::new().unwrap();
     bad.sync_labels(&labels(agent_id, sid, false));
     assert!(bad.dirty);
-    fs::create_dir_all(dir.path().join("usage/index.json.tmp")).unwrap();
+    fs::remove_file(dir.path().join("usage/index.json")).unwrap();
+    fs::create_dir(dir.path().join("usage/index.json")).unwrap();
     assert!(bad.flush(Some(dir.path())).is_err());
     assert!(bad.dirty);
 }
@@ -703,7 +713,7 @@ fn index_persists_compact_rollups_and_extra_empty_live_scoped_query() {
             ),
         ],
     );
-    let main_key = UsageTracker::session_key(&agent_id, &main_id);
+    let main_key = UsageTracker::session_key(&main_id);
     assert_eq!(tracker.sessions[&main_key].model_rollups.len(), 1);
     tracker.flush(Some(dir.path())).unwrap();
 
@@ -712,10 +722,7 @@ fn index_persists_compact_rollups_and_extra_empty_live_scoped_query() {
     let live_empty_lbl = labels(agent_id.clone(), live_empty_id.clone(), false);
     let res = reloaded.query(
         &UsageQueryRequest {
-            session: Some(SessionRef {
-                agent_id,
-                session_id: live_empty_id,
-            }),
+            session: Some(live_empty_id),
             ..UsageQueryRequest::default()
         },
         t0 + 80_000,
@@ -897,7 +904,7 @@ fn external_profile_requests_do_not_pollute_speed_or_ttft_rates() {
         }),
     );
     let res = aggregate_usage(
-        &[&session],
+        &[(&session, None)],
         &UsageQueryRequest::default(),
         1_795_860_015_000,
     );
@@ -996,15 +1003,69 @@ fn cross_session_and_multi_model_peak_rates_merge_by_natural_minute() {
 }
 
 #[test]
-fn v6_index_ignores_removed_unused_fields_on_deserialize() {
+fn stale_labels_preserve_rebinding_without_losing_facts_or_relabeling_queries() {
+    let mut tracker = UsageTracker::default();
+    let sid = SessionId::new().unwrap();
+    let mut old = labels(AgentId::new().unwrap(), sid.clone(), false);
+    old.metadata_revision = 99;
+    let mut current = labels(AgentId::new().unwrap(), sid.clone(), false);
+    current.binding_revision = 1;
+    current.metadata_revision = 2;
+    current.title = Some("new binding".into());
+    assert!(tracker.sync_labels_live(&current));
+    assert!(!tracker.sync_labels_live(&old));
+    let ts = current.last_activity_ms;
+    let fact = assistant_record(
+        sid.clone(),
+        0,
+        ts,
+        "prov/model".parse().unwrap(),
+        None,
+        Usage::new(20, 10, 0).with_provider_total_tokens(Some(30)),
+        None,
+    );
+    tracker.record_records_live(&old, vec![super::UsageRecordFact::extract(&fact).unwrap()]);
+    tracker.finish_bootstrap();
+    let mut stale = current.clone();
+    stale.metadata_revision = 1;
+    stale.title = None;
+    tracker.record_records(&stale, &[input_record(sid.clone(), 1, ts)]);
+    let entry = &tracker.sessions[sid.as_str()];
+    assert_eq!(entry.agent_id, current.agent_id);
+    assert_eq!(entry.title, current.title);
+    assert_eq!(entry.ingested_records, 2);
+    assert_eq!(entry.messages.user, 1);
+    let req = UsageQueryRequest::default();
+    let result = tracker.query(&req, ts, &[old.clone(), stale.clone()]);
+    assert_eq!(result.tokens.total, Some(30));
+    assert_eq!(result.top_sessions[0].title, current.title);
+    let mut next = current.clone();
+    next.binding_revision += 1;
+    next.agent_id = AgentId::new().unwrap();
+    let result = tracker.query(&req, ts, &[next.clone(), stale]);
+    assert_eq!(result.top_sessions[0].agent_id, next.agent_id);
+    assert_eq!(tracker.sessions[sid.as_str()].agent_id, current.agent_id);
+    // Deletion can race a delayed label update: even an old stored owner
+    // cannot expand the exact set of actually deleted Sessions.
+    let deleted = SessionId::new().unwrap();
+    tracker.sync_labels(&labels(current.agent_id.clone(), deleted.clone(), false));
+    tracker.anonymize_deleted_agent(&[deleted].into());
+    tracker.sync_labels(&next);
+    assert_eq!(tracker.sessions.len(), 1);
+    assert_eq!(tracker.sessions[sid.as_str()].agent_id, next.agent_id);
+    assert!(!tracker.sessions[sid.as_str()].deleted);
+}
+
+#[test]
+fn v6_index_migrates_all_keys_and_preserves_rollups_and_cursors() {
     let dir = tempfile::tempdir().unwrap();
     fs::create_dir_all(dir.path().join("usage")).unwrap();
     let agent_id = AgentId::new().unwrap();
     let session_id = SessionId::new().unwrap();
-    let key = UsageTracker::session_key(&agent_id, &session_id);
+    let key = format!("{agent_id}/{session_id}");
     let hour = bucket_hour_ms(1_795_860_000_000);
     let payload = serde_json::json!({
-        "schema_version": INDEX_SCHEMA_VERSION,
+        "schema_version": 6,
         "sessions": {
             &key: {
                 "agent_id": agent_id,
@@ -1023,6 +1084,7 @@ fn v6_index_ignores_removed_unused_fields_on_deserialize() {
                 "created_at_ms": 1_795_860_000_000u64,
                 "last_activity_ms": 1_795_860_005_000i64,
                 "ingested_records": 3,
+                "inherited_history_len": 1,
                 "messages": { "user": 1, "assistant": 1, "tool": 1, "err": 0 },
                 "turns_total": 1,
                 "turns_completed": 1,
@@ -1058,15 +1120,58 @@ fn v6_index_ignores_removed_unused_fields_on_deserialize() {
             { "calls": 1, "succeeded": 1, "failed": 0, "total_duration_ms": 120 }
         ]]
     });
-    fs::write(
-        dir.path().join("usage/index.json"),
-        serde_json::to_vec(&payload).unwrap(),
-    )
-    .unwrap();
+    let path = dir.path().join("usage/index.json");
+    let reject = |bad: serde_json::Value| {
+        let bytes = serde_json::to_vec(&bad).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            super::read_index_file(dir.path()).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    };
+    for table in ["model_rollups", "tool_rollups"] {
+        let mut bad = payload.clone();
+        bad[table][0][0] = serde_json::json!("orphan");
+        reject(bad);
+    }
+    let mut duplicate = payload.clone();
+    let other = AgentId::new().unwrap();
+    let second = format!("{other}/{session_id}");
+    duplicate["sessions"][&second] = payload["sessions"][&key].clone();
+    duplicate["sessions"][&second]["agent_id"] = serde_json::json!(other);
+    reject(duplicate);
+    for flag in ["ephemeral", "deleted"] {
+        let mut retained = payload.clone();
+        retained["sessions"][&key][flag] = serde_json::json!(true);
+        fs::write(&path, serde_json::to_vec(&retained).unwrap()).unwrap();
+        let sessions = super::read_index_file(dir.path()).unwrap().unwrap();
+        let saved = &sessions[session_id.as_str()];
+        assert_eq!(saved.model_rollups.len(), 1);
+        assert_eq!(saved.tool_rollups.len(), 1);
+        assert_eq!(saved.ingested_records, 3);
+        assert!(saved.title.is_none() && saved.preview.is_none());
+        let migrated = fs::read_to_string(&path).unwrap();
+        assert!(!migrated.contains("Legacy v6"));
+        assert!(!migrated.contains("default-agent"));
+    }
+    fs::write(&path, serde_json::to_vec(&payload).unwrap()).unwrap();
 
     let mut reloaded = UsageTracker::default();
     assert!(reloaded.load_if_needed(Some(dir.path())).unwrap());
-    assert_eq!(reloaded.sessions[&key].turns_total, 1);
+    let stable = session_id.as_str();
+    let migrated: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.path().join("usage/index.json")).unwrap()).unwrap();
+    assert_eq!(migrated["schema_version"], 7);
+    assert!(migrated["sessions"].get(&key).is_none());
+    assert_eq!(migrated["sessions"][stable]["inherited_history_len"], 1);
+    for table in ["model_rollups", "tool_rollups"] {
+        assert_eq!(migrated[table][0][0], stable);
+    }
+    let mut reloaded = UsageTracker::default();
+    assert!(reloaded.load_if_needed(Some(dir.path())).unwrap());
+    assert_eq!(reloaded.sessions[stable].ingested_records, 3);
+    assert_eq!(reloaded.sessions[stable].turns_total, 1);
     let res = reloaded.query(&UsageQueryRequest::default(), 1_795_860_120_000, &[]);
     assert_eq!(res.tokens.total, Some(300));
     assert_eq!(res.requests_total, 2);

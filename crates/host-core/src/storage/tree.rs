@@ -257,6 +257,7 @@ mod tests {
                 session.clone(),
                 records.len() as u64,
                 HistoryEntry::TurnFinished {
+                    remote_delivery: None,
                     finished_at: Timestamp::now(),
                     requests: 0,
                     tool_rounds: 0,

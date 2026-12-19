@@ -69,13 +69,10 @@ fn failed_initial_history_sync_keeps_reserved_id_without_publishing_or_recreatin
                 },
                 mode: StorageMode::Persistent,
                 config_revision: 1,
-                default_session_id: None,
             },
         ))
         .unwrap();
-    let session = agent
-        .session(SessionId::new().unwrap(), StorageMode::Persistent)
-        .unwrap();
+    let session = host.session(SessionId::new().unwrap(), StorageMode::Persistent);
     let record = SessionRecord::new(
         session.id().clone(),
         agent.id().clone(),
@@ -95,8 +92,10 @@ fn failed_initial_history_sync_keeps_reserved_id_without_publishing_or_recreatin
             prompt_inheritance: Default::default(),
             parent: None,
             delegation_root: None,
+            binding_revision: 0,
+            external_continuity: ExternalContinuity::None {},
+            legacy_origin: None,
             closed: None,
-            external_session: None,
             external_context: None,
         },
     );
@@ -139,13 +138,10 @@ fn partial_explicit_delete_can_continue_while_closed_ownership_record_remains() 
                 },
                 mode: StorageMode::Persistent,
                 config_revision: 1,
-                default_session_id: None,
             },
         ))
         .unwrap();
-    let session = agent
-        .session(SessionId::new().unwrap(), StorageMode::Persistent)
-        .unwrap();
+    let session = host.session(SessionId::new().unwrap(), StorageMode::Persistent);
     session
         .create(&SessionRecord::new(
             session.id().clone(),
@@ -166,10 +162,12 @@ fn partial_explicit_delete_can_continue_while_closed_ownership_record_remains() 
                 prompt_inheritance: Default::default(),
                 parent: None,
                 delegation_root: None,
+                binding_revision: 0,
+                external_continuity: ExternalContinuity::None {},
+                legacy_origin: None,
                 closed: Some(SessionClosure {
                     reason: "explicit".into(),
                 }),
-                external_session: None,
                 external_context: None,
             },
         ))
@@ -319,6 +317,81 @@ fn metadata_snapshot_rejects_detached_directory_and_history_stays_single_linked(
         Err(StorageError::UnsafePath { .. })
     ));
     assert!(root.open_file("history.jsonl", false, false).is_err());
+}
+
+#[test]
+fn invalid_target_prevents_publication_and_preserves_original() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = Directory::root(&temp.path().join("host")).unwrap();
+    root.atomic_write("object.json", b"old").unwrap();
+    let target = root.path.join("object.json");
+    std::fs::hard_link(&target, root.path.join("alias")).unwrap();
+    assert!(matches!(
+        root.atomic_write_classified("object.json", b"new"),
+        Err(AtomicWriteError::NotPublished(
+            StorageError::UnsafePath { .. }
+        ))
+    ));
+    assert_eq!(std::fs::read(target).unwrap(), b"old");
+    assert_eq!(root.entries().unwrap(), ["alias", "object.json"]);
+}
+
+#[test]
+fn failed_rename_or_published_length_check_is_uncertain() {
+    for remove in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Directory::root(&temp.path().join("host")).unwrap();
+        let dir = root.clone();
+        METADATA_PUBLISH_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                let temporary = dir.path.join(&dir.entries().unwrap()[0]);
+                if remove {
+                    std::fs::remove_file(temporary).unwrap();
+                } else {
+                    std::fs::write(temporary, b"short").unwrap();
+                }
+            }));
+        });
+        let error = root
+            .atomic_write_classified("object.json", b"expected")
+            .unwrap_err();
+        assert!(error.is_uncertain());
+        if remove {
+            assert!(matches!(
+                error.into_storage_error(),
+                StorageError::Io {
+                    operation: "publish object file",
+                    ..
+                }
+            ));
+            assert!(!root.contains("object.json").unwrap());
+        } else {
+            assert!(matches!(
+                error.into_storage_error(),
+                StorageError::UncertainWrite
+            ));
+            assert_eq!(root.read_metadata("object.json").unwrap(), b"short");
+        }
+    }
+}
+
+#[test]
+fn uncertain_directory_sync_can_be_confirmed_after_explicit_readback() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = Directory::root(&temp.path().join("host")).unwrap();
+    fail(&root.path);
+    assert!(matches!(
+        root.atomic_write_classified("object.json", b"new"),
+        Err(AtomicWriteError::UncertainSync(StorageError::Io {
+            operation: "sync storage directory",
+            ..
+        }))
+    ));
+    clear_trace();
+    assert_eq!(root.read_metadata("object.json").unwrap(), b"new");
+    assert!(!traced(&root.path));
+    root.sync_dir().unwrap();
+    assert!(traced(&root.path));
 }
 
 #[test]

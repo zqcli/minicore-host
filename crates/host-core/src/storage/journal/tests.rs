@@ -5,6 +5,11 @@ use minicore_host_runtime::{Text, history::SummaryHistory};
 use std::io::Read;
 
 fn fixture() -> (tempfile::TempDir, SessionStore) {
+    let (temp, _, session) = fixture_with_host();
+    (temp, session)
+}
+
+fn fixture_with_host() -> (tempfile::TempDir, crate::storage::HostStore, SessionStore) {
     let temp = tempfile::tempdir().unwrap();
     let root = DataRoot::acquire(temp.path().join("host")).unwrap();
     let host = root.host(HostId::new().unwrap());
@@ -26,13 +31,10 @@ fn fixture() -> (tempfile::TempDir, SessionStore) {
                 },
                 mode: StorageMode::Persistent,
                 config_revision: 1,
-                default_session_id: None,
             },
         ))
         .unwrap();
-    let session = agent
-        .session(SessionId::new().unwrap(), StorageMode::Persistent)
-        .unwrap();
+    let session = host.session(SessionId::new().unwrap(), StorageMode::Persistent);
     session
         .create(&SessionRecord::new(
             session.id().clone(),
@@ -54,13 +56,123 @@ fn fixture() -> (tempfile::TempDir, SessionStore) {
                 parent: None,
                 delegation_root: None,
                 closed: None,
-                external_session: None,
+                external_continuity: minicore_host_protocol::ExternalContinuity::None {},
+                binding_revision: 0,
+                legacy_origin: None,
                 external_context: None,
             },
         ))
         .unwrap();
-    (temp, session)
+    (temp, host, session)
 }
+
+#[test]
+fn legacy_metadata_discards_only_retired_fields_and_can_rebind_in_place() {
+    let (_temp, host, store) = fixture_with_host();
+    let dir = store.canonical_path();
+    let original = store.load().unwrap();
+    let agent_path = host
+        .canonical_path()
+        .join("agents")
+        .join(format!("{}.json", original.agent_id));
+    let mut agent: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&agent_path).unwrap()).unwrap();
+    agent["data"]["default_session_id"] = serde_json::json!(SessionId::new().unwrap());
+    assert!(serde_json::from_value::<AgentRecord>(agent.clone()).is_err());
+    std::fs::write(&agent_path, serde_json::to_vec(&agent).unwrap()).unwrap();
+    let mut session = serde_json::to_value(&original).unwrap();
+    let data = session["data"].as_object_mut().unwrap();
+    data.remove("binding_revision");
+    data.remove("external_continuity");
+    data.insert(
+        "external_session".into(),
+        serde_json::json!({"external_agent":"driver", "session_id":"legacy"}),
+    );
+    assert!(serde_json::from_value::<SessionRecord>(session.clone()).is_err());
+    let path = dir.join("session.json");
+    std::fs::write(&path, serde_json::to_vec(&session).unwrap()).unwrap();
+    assert_eq!(store.load().unwrap(), original);
+    session["data"]["unknown"] = serde_json::json!(1);
+    std::fs::write(&path, serde_json::to_vec(&session).unwrap()).unwrap();
+    assert!(store.load().is_err());
+    session["data"].as_object_mut().unwrap().remove("unknown");
+    std::fs::write(&path, serde_json::to_vec(&session).unwrap()).unwrap();
+
+    let mut moved = original.clone();
+    moved.agent_id = AgentId::new().unwrap();
+    moved.data.binding_revision = 1;
+    assert!(!store.save_classified(&moved).unwrap_err().is_uncertain());
+    assert_eq!(store.load().unwrap(), original);
+    let source = host.agent(original.agent_id.clone(), StorageMode::Persistent);
+    let target = host.agent(moved.agent_id.clone(), StorageMode::Persistent);
+    let mut record = source.load().unwrap();
+    record.id = moved.agent_id.clone();
+    target.save(&record).unwrap();
+    assert!(source.delete_empty().is_err());
+    store.save_classified(&moved).unwrap();
+    store.sync_dir().unwrap();
+    assert_eq!(
+        host.discover_all_sessions().unwrap()[store.id()],
+        moved.agent_id
+    );
+    source.delete_empty().unwrap();
+    assert!(target.delete_empty().is_err());
+    assert_eq!(store.load().unwrap(), moved);
+    assert!(
+        !std::fs::read_to_string(path)
+            .unwrap()
+            .contains("external_session")
+    );
+}
+
+#[test]
+fn mixed_history_envelopes_retain_execution_and_delivery_across_selection() {
+    use minicore_host_protocol::{
+        HistoryExecutionOrigin, RemoteDeliveryState, ReplayApiFamily, ReplayOrigin, Timestamp,
+        TurnId, TurnOutcome,
+    };
+    let (_temp, store) = fixture();
+    let mut journal = store.open_journal().unwrap();
+    let old = HistoryRecord::new(store.id().clone(), 0, HistoryEntry::UtilityUsage);
+    let mut finished = HistoryRecord::new(
+        store.id().clone(),
+        1,
+        HistoryEntry::TurnFinished {
+            remote_delivery: Some(RemoteDeliveryState::Delivered),
+            finished_at: Timestamp::now(),
+            requests: 1,
+            tool_rounds: 0,
+            model_attempts: vec![1],
+            turn_id: TurnId::new().unwrap(),
+            outcome: TurnOutcome::Completed,
+            reason: None,
+        },
+    );
+    finished.execution = Some(HistoryExecutionOrigin {
+        agent_id: AgentId::new().unwrap(),
+        source: Default::default(),
+        usage_scope: Default::default(),
+    });
+    finished.replay_origin = Some(ReplayOrigin {
+        api_family: ReplayApiFamily::Responses,
+        provider_id: "provider".into(),
+        provider_model: "model".into(),
+        compatibility_domain: "domain".into(),
+    });
+    let selection = HistoryRecord::new(
+        store.id().clone(),
+        2,
+        HistoryEntry::TreeSelected { turn_id: None },
+    );
+    let records = vec![old, finished, selection];
+    journal.append_batch(records.clone()).unwrap();
+    drop(journal);
+    let loaded = store.read_history().unwrap();
+    assert_eq!(loaded.records, records);
+    let tree = crate::storage::HistoryTree::from_records(&loaded.records).unwrap();
+    assert_eq!(tree.generation(), 3);
+}
+
 fn entry(text: &str) -> HistoryEntry {
     HistoryEntry::Compaction {
         source_position: 0,
@@ -296,6 +408,7 @@ fn tree_routes_restore_branch_local_compaction_and_preserve_all_bytes() {
                 },
             },
             HistoryEntry::TurnFinished {
+                remote_delivery: None,
                 finished_at: Timestamp::now(),
                 requests: 0,
                 tool_rounds: 0,

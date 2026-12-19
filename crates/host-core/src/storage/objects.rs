@@ -1,6 +1,6 @@
 use crate::storage::{
-    AgentRecord, HostRecord, SCHEMA_VERSION, SessionJournal, SessionRecord, StorageError,
-    filesystem::Directory, strict_json,
+    AgentRecord, AtomicWriteError, HostRecord, SCHEMA_VERSION, SessionJournal, SessionRecord,
+    StorageError, filesystem::Directory, strict_json,
 };
 use minicore_host_protocol::{AgentId, HostId, SessionId, StorageMode};
 use serde::{Serialize, de::DeserializeOwned};
@@ -113,13 +113,26 @@ impl HostStore {
             })
         }).collect()
     }
-    /// Scan Session ownership once at startup. Direct Agents load their own
-    /// records afterwards; no second persistent ownership index is maintained.
+    pub fn session(&self, session_id: SessionId, mode: StorageMode) -> SessionStore {
+        SessionStore {
+            host: self.clone(),
+            session_id,
+            mode,
+        }
+    }
     pub fn discover_sessions(&self) -> Result<BTreeMap<AgentId, Vec<SessionId>>, StorageError> {
-        let agents: BTreeSet<_> = self.list_agents()?.into_iter().collect();
         let mut grouped: BTreeMap<AgentId, Vec<SessionId>> = BTreeMap::new();
+        for (id, agent) in self.discover_all_sessions()? {
+            grouped.entry(agent).or_default().push(id);
+        }
+        Ok(grouped)
+    }
+    /// Only discover identities here; individual loads validate the full metadata.
+    pub fn discover_all_sessions(&self) -> Result<BTreeMap<SessionId, AgentId>, StorageError> {
+        let agents: BTreeSet<_> = self.list_agents()?.into_iter().collect();
+        let mut sessions = BTreeMap::new();
         if !self.root.inner.directory.contains("sessions")? {
-            return Ok(grouped);
+            return Ok(sessions);
         }
         let directory = self.root.inner.directory.child("sessions", false)?;
         for id in list_ids::<SessionId>(&directory)? {
@@ -140,9 +153,13 @@ impl HostStore {
             if stored_id != id || !agents.contains(&agent) {
                 return Err(StorageError::OwnershipMismatch);
             }
-            grouped.entry(agent).or_default().push(id);
+            if sessions.insert(id, agent).is_some() {
+                return Err(StorageError::InvalidObject {
+                    reason: "duplicate Session ID".into(),
+                });
+            }
         }
-        Ok(grouped)
+        Ok(sessions)
     }
     fn check_host(&self) -> Result<(), StorageError> {
         // Only identity is needed here. The Host remains the owner of its actual
@@ -175,20 +192,13 @@ impl AgentStore {
     fn filename(&self) -> String {
         format!("{}.json", self.agent_id)
     }
-    /// Read only this Agent's authoritative record. Initialization uses this
-    /// boundary so a broken default Session cannot block healthy siblings. The
-    /// owner initializes each child independently and keeps an unusable default
-    /// unavailable; it must not silently choose another Session.
     pub fn load_record(&self) -> Result<AgentRecord, StorageError> {
         let record: AgentRecord = read_object(&self.directory(false)?, &self.filename())?;
         self.validate(&record)?;
         Ok(record)
     }
-    /// Strict convenience read including the saved default reference.
     pub fn load(&self) -> Result<AgentRecord, StorageError> {
-        let record = self.load_record()?;
-        self.check_default(&record)?;
-        Ok(record)
+        self.load_record()
     }
     fn validate(&self, record: &AgentRecord) -> Result<(), StorageError> {
         check_schema(record.schema_version)?;
@@ -201,17 +211,6 @@ impl AgentStore {
         record.data.configuration.validate()?;
         Ok(())
     }
-    fn check_default(&self, record: &AgentRecord) -> Result<(), StorageError> {
-        if let Some(id) = &record.data.default_session_id {
-            let session = self.session(id.clone(), StorageMode::Persistent)?.load()?;
-            if session.data.closed.is_some() {
-                return Err(StorageError::InvalidObject {
-                    reason: "default Session is closed".into(),
-                });
-            }
-        }
-        Ok(())
-    }
     pub fn save(&self, record: &AgentRecord) -> Result<(), StorageError> {
         self.validate(record)?;
         if self.mode == StorageMode::Memory {
@@ -220,20 +219,6 @@ impl AgentStore {
         let dir = self.directory(true)?;
         let filename = self.filename();
         write_object(&dir, &filename, record)
-    }
-    pub fn session(
-        &self,
-        session_id: SessionId,
-        mode: StorageMode,
-    ) -> Result<SessionStore, StorageError> {
-        if self.mode == StorageMode::Memory && mode == StorageMode::Persistent {
-            return Err(StorageError::InvalidStorageMode);
-        }
-        Ok(SessionStore {
-            agent: self.clone(),
-            session_id,
-            mode,
-        })
     }
     /// Explicit query for this Agent; startup uses one Host-wide discovery pass.
     pub fn list_sessions(&self) -> Result<Vec<SessionId>, StorageError> {
@@ -246,7 +231,6 @@ impl AgentStore {
     }
     /// The direct owner has stopped the Agent and deleted its exact child scope.
     pub fn delete_empty(&self) -> Result<(), StorageError> {
-        self.load()?;
         if !self.list_sessions()?.is_empty() {
             return Err(StorageError::DirectoryNotEmpty);
         }
@@ -256,7 +240,7 @@ impl AgentStore {
 
 #[derive(Clone)]
 pub struct SessionStore {
-    agent: AgentStore,
+    host: HostStore,
     session_id: SessionId,
     mode: StorageMode,
 }
@@ -268,8 +252,7 @@ impl SessionStore {
         self.mode
     }
     pub fn canonical_path(&self) -> PathBuf {
-        self.agent
-            .host
+        self.host
             .canonical_path()
             .join("sessions")
             .join(self.session_id.as_str())
@@ -278,9 +261,8 @@ impl SessionStore {
         if self.mode != StorageMode::Persistent {
             return Err(StorageError::InvalidStorageMode);
         }
-        self.agent.load_record()?;
-        self.agent
-            .host
+        self.host.check_host()?;
+        self.host
             .root
             .inner
             .directory
@@ -289,11 +271,16 @@ impl SessionStore {
     }
     fn validate(&self, record: &SessionRecord) -> Result<(), StorageError> {
         check_schema(record.schema_version)?;
-        if record.id != self.session_id || record.agent_id != self.agent.agent_id {
+        if record.id != self.session_id {
             return Err(StorageError::OwnershipMismatch);
         }
         if record.data.mode != self.mode {
             return Err(StorageError::InvalidStorageMode);
+        }
+        if self.mode == StorageMode::Persistent {
+            self.host
+                .agent(record.agent_id.clone(), self.mode)
+                .load_record()?;
         }
         if record.data.last_activity_at < record.data.created_at {
             return Err(StorageError::InvalidObject {
@@ -350,14 +337,7 @@ impl SessionStore {
         if self.mode == StorageMode::Memory {
             return Ok(());
         }
-        self.agent.load_record()?;
-        let parent = self
-            .agent
-            .host
-            .root
-            .inner
-            .directory
-            .child("sessions", true)?;
+        let parent = self.host.root.inner.directory.child("sessions", true)?;
         let dir = parent.create_child(self.session_id.as_str())?;
         let history = dir.open_file("history.jsonl", true, true)?;
         crate::storage::filesystem::sync_file(
@@ -378,13 +358,23 @@ impl SessionStore {
     }
     /// Update an existing object. Missing metadata is an error, never creation.
     pub fn save(&self, record: &SessionRecord) -> Result<(), StorageError> {
+        self.save_classified(record)
+            .map_err(AtomicWriteError::into_storage_error)
+    }
+    pub(crate) fn save_classified(&self, record: &SessionRecord) -> Result<(), AtomicWriteError> {
         self.validate(record)?;
         if self.mode == StorageMode::Memory {
             return Ok(());
         }
         let dir = self.directory(false)?;
         dir.open_file("session.json", false, false)?;
-        write_object(&dir, "session.json", record)
+        let bytes = serde_json::to_vec(record).map_err(|e| StorageError::InvalidObject {
+            reason: e.to_string(),
+        })?;
+        dir.atomic_write_classified("session.json", &bytes)
+    }
+    pub(crate) fn sync_dir(&self) -> Result<(), StorageError> {
+        self.directory(false)?.sync_dir()
     }
     /// Open the persistent history writer. Memory Sessions have no disk journal.
     pub fn open_journal(&self) -> Result<SessionJournal, StorageError> {
@@ -398,8 +388,7 @@ impl SessionStore {
     /// save workers have actually released the file and root handles.
     pub fn delete_closed(&self) -> Result<(), StorageError> {
         let dir = self.directory(false)?;
-        let record: SessionRecord = read_object(&dir, "session.json")?;
-        self.validate(&record)?;
+        let record = self.load_from_directory(&dir)?;
         if record.data.closed.is_none() {
             return Err(StorageError::InvalidObject {
                 reason: "Session is not closed".into(),
@@ -420,8 +409,7 @@ impl SessionStore {
         }
         dir.remove_file("session.json")?;
         drop(dir);
-        self.agent
-            .host
+        self.host
             .root
             .inner
             .directory
@@ -461,7 +449,7 @@ fn read_object<T: DeserializeOwned + Serialize>(
     name: &str,
 ) -> Result<T, StorageError> {
     let bytes = dir.read_metadata(name)?;
-    let value =
+    let mut value =
         strict_json::value(&bytes).map_err(|reason| StorageError::InvalidObject { reason })?;
     let version = value
         .get("schema_version")
@@ -478,6 +466,11 @@ fn read_object<T: DeserializeOwned + Serialize>(
     }
     // Value maps sort keys. Decode metadata from the original bytes so opaque
     // external-agent configurations keep their wire order across reads/saves.
+    let bytes = decode_legacy_metadata(name, bytes, &mut value).map_err(|e| {
+        StorageError::InvalidObject {
+            reason: e.to_string(),
+        }
+    })?;
     let record = serde_json::from_slice(&bytes).map_err(|e| StorageError::InvalidObject {
         reason: e.to_string(),
     })?;
@@ -488,4 +481,46 @@ fn write_object<T: Serialize>(dir: &Directory, name: &str, record: &T) -> Result
         reason: e.to_string(),
     })?;
     dir.atomic_write(name, &bytes)
+}
+
+// Decode only the two retired 0.25 fields. Keep opaque configurations as raw
+// JSON and leave all other fields subject to the strict current schema.
+fn decode_legacy_metadata(
+    name: &str,
+    bytes: Vec<u8>,
+    value: &mut serde_json::Value,
+) -> serde_json::Result<Vec<u8>> {
+    use serde_json::value::RawValue;
+    let Some(data) = value
+        .get_mut("data")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return Ok(bytes);
+    };
+    let field = match name {
+        "host.json" => return Ok(bytes),
+        "session.json"
+            if ["binding_revision", "external_continuity", "legacy_origin"]
+                .iter()
+                .any(|k| data.contains_key(*k)) =>
+        {
+            return Ok(bytes);
+        }
+        "session.json" => "external_session",
+        _ => "default_session_id",
+    };
+    let Some(old) = data.remove(field) else {
+        return Ok(bytes);
+    };
+    if field == "external_session" {
+        serde_json::from_value::<Option<minicore_host_protocol::ExternalSessionRef>>(old)?;
+    } else {
+        serde_json::from_value::<Option<SessionId>>(old)?;
+    }
+    let mut object: BTreeMap<String, &RawValue> = serde_json::from_slice(&bytes)?;
+    let mut fields: BTreeMap<String, &RawValue> = serde_json::from_str(object["data"].get())?;
+    fields.remove(field);
+    let filtered = serde_json::value::to_raw_value(&fields)?;
+    object.insert("data".into(), &filtered);
+    serde_json::to_vec(&object)
 }

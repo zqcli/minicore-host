@@ -1,9 +1,10 @@
 use crate::storage::{StorageError, error::io_error, file_handle::FileHandle};
+pub(crate) use atomic::AtomicWriteError;
 use metadata::MetadataGates;
 use rustix::fs::{self, AtFlags, Mode, OFlags};
 use std::{
     fs::{DirBuilder, File},
-    io::{Read, Write},
+    io::Read,
     os::unix::{
         ffi::OsStringExt,
         fs::{DirBuilderExt, MetadataExt},
@@ -178,51 +179,13 @@ impl Directory {
         sync_file(&self.file, &self.path, "sync storage directory")
     }
 
-    pub fn atomic_write(&self, name: &str, bytes: &[u8]) -> Result<(), StorageError> {
-        component(name)?;
-        self.verify_attached()?;
-        let nonce =
-            minicore_host_protocol::OperationId::new().map_err(|_| StorageError::UnsafePath {
-                reason: "secure temporary filename generation failed",
-            })?;
-        let temporary = format!(".{name}.{nonce}.tmp");
-        let mut file = self.open_file(&temporary, true, true)?;
-        let result = (|| {
-            file.write_all(bytes).map_err(|e| {
-                io_error("write object temporary file", self.path.join(&temporary), e)
-            })?;
-            file.sync_all().map_err(|e| {
-                io_error("sync object temporary file", self.path.join(&temporary), e)
-            })?;
-            #[cfg(test)]
-            run_hook(&METADATA_PUBLISH_HOOK);
-            let gate = self.metadata.get(self.path.join(name))?;
-            let _publication = gate.write()?;
-            self.verify_attached()?;
-            if self.contains(name)? {
-                self.open_file(name, false, false)?;
-            }
-            fs::renameat(&*self.file, &temporary, &*self.file, name)
-                .map_err(|e| io_error("publish object file", self.path.join(name), e))?;
-            self.sync()?;
-            self.verify_attached()?;
-            self.verify_file_identity(name, &file)?;
-            if file
-                .metadata()
-                .map_err(|e| io_error("inspect published object", self.path.join(name), e))?
-                .len()
-                != bytes.len() as u64
-            {
-                return Err(StorageError::UncertainWrite);
-            }
-            Ok(())
-        })();
-        // Only our private unpublished temporary is eligible for cleanup. Never
-        // remove, truncate, replace, or repair an existing failed object file.
-        if result.is_err() {
-            let _ = fs::unlinkat(&*self.file, &temporary, AtFlags::empty());
-        }
-        result
+    fn replace(&self, temporary: &str, name: &str) -> Result<(), StorageError> {
+        fs::renameat(&*self.file, temporary, &*self.file, name)
+            .map_err(|e| io_error("publish object file", self.path.join(name), e))
+    }
+
+    fn discard_temporary(&self, temporary: &str) {
+        let _ = fs::unlinkat(&*self.file, temporary, AtFlags::empty());
     }
 
     pub fn remove_file(&self, name: &str) -> Result<(), StorageError> {
@@ -401,6 +364,7 @@ fn run_hook(hook: &'static MetadataHook) {
         callback();
     }
 }
+mod atomic;
 mod metadata;
 #[cfg(test)]
 mod tests;

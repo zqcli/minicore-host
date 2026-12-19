@@ -1,7 +1,8 @@
 use crate::storage::StorageError;
 use minicore_host_protocol::{
-    AgentConfig, AgentConfigurationSource, AgentId, ConfigRevision, DelegationAssociation,
-    ExternalContextSnapshot, ExternalSessionRef, HostId, MessageId, MessageMode, MessageSource,
+    AgentConfig, AgentConfigurationSource, AgentId, AgentSource, BindingRevision, ConfigRevision,
+    DelegationAssociation, ExternalContextSnapshot, ExternalContinuity, HistoryExecutionOrigin,
+    HostId, MessageId, MessageMode, MessageSource, RemoteDeliveryState, ReplayOrigin,
     SessionConfig, SessionConfigPatch, SessionForkOrigin, SessionId, SessionRef, StorageMode,
     Timestamp, TurnId, TurnOutcome,
 };
@@ -206,8 +207,6 @@ pub struct AgentData {
     pub configuration: AgentConfiguration,
     pub mode: StorageMode,
     pub config_revision: ConfigRevision,
-    /// Memory defaults are represented by None, never restored as objects.
-    pub default_session_id: Option<SessionId>,
 }
 impl AgentRecord {
     pub fn new(id: AgentId, host_id: HostId, data: AgentData) -> Self {
@@ -277,9 +276,12 @@ pub struct SessionData {
     /// Historical root Session of the first accepted delegation scope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegation_root: Option<SessionRef>,
-    /// External agent conversation identity for resume across restarts.
+    #[serde(default)]
+    pub binding_revision: BindingRevision,
+    #[serde(default = "default_external_continuity")]
+    pub external_continuity: ExternalContinuity,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub external_session: Option<ExternalSessionRef>,
+    pub legacy_origin: Option<LegacyExecutionBaseline>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_context: Option<ExternalContextSnapshot>,
     /// Persist only a committed close, never a runtime closing transition.
@@ -289,6 +291,18 @@ pub struct SessionData {
 #[serde(deny_unknown_fields)]
 pub struct SessionClosure {
     pub reason: String,
+}
+
+fn default_external_continuity() -> ExternalContinuity {
+    ExternalContinuity::None {}
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LegacyExecutionBaseline {
+    pub agent_id: AgentId,
+    pub source: AgentSource,
+    pub end_position_exclusive: u64,
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -357,6 +371,8 @@ pub enum HistoryEntry {
         partial: ModelPartial,
     },
     TurnFinished {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote_delivery: Option<RemoteDeliveryState>,
         finished_at: Timestamp,
         requests: u64,
         tool_rounds: u64,
@@ -421,6 +437,10 @@ pub struct HistoryRecord {
     pub usage_model: Option<ModelRef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub utility_usage: Vec<UtilityUsageSample>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<HistoryExecutionOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_origin: Option<ReplayOrigin>,
     pub entry: HistoryEntry,
 }
 
@@ -450,6 +470,8 @@ impl HistoryRecord {
             position,
             recorded_at,
             delegations: Vec::new(),
+            execution: None,
+            replay_origin: None,
             usage_source: None,
             usage_model: None,
             utility_usage: Vec::new(),

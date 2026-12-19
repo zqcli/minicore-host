@@ -51,24 +51,7 @@ pub struct SessionContextData {
     pub block_reason: Option<Fault>,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum UsageScope {
-    #[default]
-    SingleRequest,
-    TurnAggregate,
-    Unknown,
-}
-
-impl UsageScope {
-    pub(crate) fn for_source(source: &AgentSource) -> Self {
-        if source.is_native() {
-            Self::SingleRequest
-        } else {
-            Self::TurnAggregate
-        }
-    }
-}
+pub use minicore_host_protocol::UsageScope;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
