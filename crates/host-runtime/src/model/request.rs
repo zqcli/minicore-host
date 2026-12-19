@@ -1,4 +1,6 @@
+use super::message::collect_validated_tool_call_ids;
 use super::{ModelMessage, ModelValueError, ReasoningPreference, WebSearchMode};
+use crate::ids::ToolCallId;
 use crate::tools::ToolSpec;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::{collections::BTreeSet, fmt, sync::Arc};
@@ -179,21 +181,22 @@ impl<'de> Deserialize<'de> for ModelRequest {
 }
 
 fn validate_tool_exchange(messages: &[ModelMessage]) -> Result<(), ModelValueError> {
-    let mut pending = BTreeSet::new();
-    let mut completed = BTreeSet::new();
+    let mut pending: BTreeSet<&ToolCallId> = BTreeSet::new();
+    let mut completed: BTreeSet<&ToolCallId> = BTreeSet::new();
     for message in messages {
         match message {
-            ModelMessage::Assistant { parts, .. } => {
+            ModelMessage::Assistant {
+                parts,
+                provider_replay,
+            } => {
                 if !pending.is_empty() {
                     return Err(ModelValueError::IncompleteToolExchange);
                 }
-                message.validate()?;
-                completed.clear();
-                for part in parts {
-                    if let Some(call) = part.as_tool_call() {
-                        pending.insert(call.tool_call_id().clone());
-                    }
+                if parts.is_empty() && provider_replay.is_none() {
+                    return Err(ModelValueError::EmptyAssistantParts);
                 }
+                completed.clear();
+                collect_validated_tool_call_ids(parts, &mut pending)?;
             }
             ModelMessage::Tool { tool_call_id, .. } => {
                 if completed.contains(tool_call_id) {
@@ -202,7 +205,7 @@ fn validate_tool_exchange(messages: &[ModelMessage]) -> Result<(), ModelValueErr
                 if pending.is_empty() || !pending.remove(tool_call_id) {
                     return Err(ModelValueError::OrphanToolResult);
                 }
-                completed.insert(tool_call_id.clone());
+                completed.insert(tool_call_id);
             }
             ModelMessage::System(_) | ModelMessage::User(_) => {
                 if !pending.is_empty() {

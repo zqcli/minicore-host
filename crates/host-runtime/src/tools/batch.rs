@@ -7,15 +7,15 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    ApprovalDecision, ApprovalRequest, BoundToolOutputSink, EnabledTool, ToolContext, ToolDecision,
-    ToolError, ToolExecutionOutcome, ToolInvocation, ToolName, ToolOutput, ToolOutputEmitter,
-    ToolPolicy, ToolPolicyError, ToolPolicyRequest, ToolResultOutcome, ToolSet, ToolSpec,
+    ApprovalDecision, ApprovalRequest, BoundToolOutputSink, EnabledTool, PendingInteraction,
+    ToolContext, ToolDecision, ToolError, ToolExecutionOutcome, ToolInvocation, ToolName,
+    ToolOutput, ToolOutputEmitter, ToolPolicy, ToolPolicyError, ToolPolicyRequest,
+    ToolResultOutcome, ToolSet, ToolSpec,
 };
 use crate::error::DiagnosticSummary;
 use crate::execution::ExecutionConfig;
 use crate::history::ToolResultHistory;
 use crate::ids::{InteractionId, LoopId, ToolCallId};
-use crate::interaction::{InteractionAnswer, InteractionKind, PendingInteraction};
 use crate::model::ToolCall;
 use crate::port_call::{PortCallOutcome, run_port_call};
 use crate::time::DeadlineSource;
@@ -97,7 +97,7 @@ pub trait ToolBatchHost: Send + Sync + 'static {
     fn request_interaction(
         &self,
         pending: PendingInteraction,
-        reply: oneshot::Sender<InteractionAnswer>,
+        reply: oneshot::Sender<ApprovalDecision>,
     ) -> Result<(), ToolBatchStop>;
     /// Clears this waiting point without replacing an answer already accepted by the owner.
     fn finish_interaction(&self, interaction_id: InteractionId);
@@ -286,8 +286,7 @@ async fn execute(
         let ToolDecision::RequireApproval { request } = decision else {
             return Ok((decision, source));
         };
-        let InteractionAnswer::Approval(answer) =
-            wait_interaction(ctx, call, InteractionKind::Approval(request)).await?;
+        let answer = wait_interaction(ctx, call, request).await?;
         let decision = match answer {
             ApprovalDecision::AllowOnce => ToolDecision::Allow,
             ApprovalDecision::Deny => ToolDecision::Deny {
@@ -526,8 +525,8 @@ impl Drop for InteractionGuard<'_> {
 async fn wait_interaction(
     ctx: &Batch<'_>,
     call: &ToolCall,
-    kind: InteractionKind,
-) -> Result<InteractionAnswer, ToolBatchStop> {
+    approval: ApprovalRequest,
+) -> Result<ApprovalDecision, ToolBatchStop> {
     let queue = catch_unwind(AssertUnwindSafe(|| ctx.host.interaction_queue()))
         .map_err(|_| interaction_failure())?;
     let _permit = tokio::select! {
@@ -543,7 +542,7 @@ async fn wait_interaction(
         interaction_id: interaction_id.clone(),
         tool_call_id: call.tool_call_id().clone(),
         tool_name: call.name().clone(),
-        kind,
+        approval,
     };
     let mut guard = InteractionGuard {
         host: ctx.host,

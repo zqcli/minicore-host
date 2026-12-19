@@ -21,13 +21,8 @@ pub(crate) struct EnabledTool {
 
 #[derive(Default)]
 pub struct ToolSetBuilder {
-    tools: BTreeMap<ToolName, RegisteredTool>,
+    tools: BTreeMap<ToolName, EnabledTool>,
     error: Option<ToolSetError>,
-}
-
-struct RegisteredTool {
-    tool: Arc<dyn Tool>,
-    spec: ToolSpec,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
@@ -141,7 +136,13 @@ impl ToolSetBuilder {
             self.error = Some(ToolSetError::DuplicateTool);
             return self;
         }
-        self.tools.insert(name, RegisteredTool { tool, spec });
+        self.tools.insert(
+            name,
+            EnabledTool {
+                implementation: tool,
+                spec,
+            },
+        );
         self
     }
 
@@ -149,21 +150,15 @@ impl ToolSetBuilder {
         if let Some(error) = self.error {
             return Err(error);
         }
-        let mut specs = Vec::with_capacity(self.tools.len());
-        let mut entries = BTreeMap::new();
-        for (name, registered) in self.tools {
-            specs.push(registered.spec.clone());
-            entries.insert(
-                name,
-                EnabledTool {
-                    implementation: registered.tool,
-                    spec: registered.spec,
-                },
-            );
-        }
+        let specs = self
+            .tools
+            .values()
+            .map(|entry| entry.spec.clone())
+            .collect::<Vec<_>>()
+            .into();
         Ok(ToolSet {
-            specs: specs.into(),
-            entries: Arc::new(entries),
+            specs,
+            entries: Arc::new(self.tools),
         })
     }
 }

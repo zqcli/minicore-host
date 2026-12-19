@@ -5,8 +5,8 @@ mod tool;
 mod types;
 
 pub use policy::{
-    ApprovalDecision, ApprovalRequest, ApprovalRisk, ToolDecision, ToolPolicy, ToolPolicyError,
-    ToolPolicyRequest,
+    ApprovalDecision, ApprovalRequest, ApprovalRisk, PendingInteraction, ToolDecision, ToolPolicy,
+    ToolPolicyError, ToolPolicyRequest,
 };
 pub(crate) use set::EnabledTool;
 pub use set::{ToolSet, ToolSetBuilder, ToolSetError};

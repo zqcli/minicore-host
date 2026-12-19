@@ -4,7 +4,6 @@ pub mod execution;
 pub mod framing;
 pub mod history;
 mod ids;
-pub mod interaction;
 pub mod model;
 mod port_call;
 pub mod prompt;
@@ -21,8 +20,7 @@ pub use history::{
     UserMessageKind,
 };
 pub use ids::{IdError, InteractionId, LoopId, ToolCallId, ToolCallIdError};
-pub use interaction::{InteractionAnswer, InteractionKind, PendingInteraction};
 pub use model::ModelRetryProgress;
 pub use time::DeadlineSource;
-pub use tools::ToolDecisionSource;
+pub use tools::{PendingInteraction, ToolDecisionSource};
 pub use value::Text;

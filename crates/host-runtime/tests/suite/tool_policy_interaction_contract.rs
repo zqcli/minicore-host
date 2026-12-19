@@ -5,9 +5,7 @@ use minicore_host_runtime::tools::{
     ToolPolicyError, ToolPolicyRequest, ToolSpec,
 };
 use minicore_host_runtime::value::Text;
-use minicore_host_runtime::{
-    InteractionAnswer, InteractionId, InteractionKind, PendingInteraction, ToolCallId,
-};
+use minicore_host_runtime::{InteractionId, PendingInteraction, ToolCallId};
 use serde_json::json;
 
 fn interaction_id() -> InteractionId {
@@ -195,32 +193,22 @@ fn policy_text_is_checked_at_the_exact_boundary_and_debug_is_redacted() {
     }
 }
 
-fn pending(kind: InteractionKind) -> PendingInteraction {
+fn pending(approval: ApprovalRequest) -> PendingInteraction {
     PendingInteraction {
         interaction_id: interaction_id(),
         tool_call_id: tool_call_id(),
         tool_name: "deploy".parse().unwrap(),
-        kind,
+        approval,
     }
 }
 
 #[test]
 fn pending_interactions_keep_checked_ids_kinds_and_redacted_debug() {
     let approval = ApprovalRequest::new("approve secret deploy", ApprovalRisk::High).unwrap();
-    let pending_approval = pending(InteractionKind::Approval(approval));
+    let pending_approval = pending(approval);
     assert_eq!(pending_approval.interaction_id, interaction_id());
     assert_eq!(pending_approval.tool_call_id, tool_call_id());
     assert_eq!(pending_approval.tool_name.as_str(), "deploy");
+    assert_eq!(pending_approval.approval.risk, ApprovalRisk::High);
     assert!(!format!("{pending_approval:?}").contains("approve secret deploy"));
-}
-
-#[test]
-fn interaction_answers_validate_approval_decisions() {
-    let pending_approval = pending(InteractionKind::Approval(
-        ApprovalRequest::new("approve", ApprovalRisk::Low).unwrap(),
-    ));
-    let allow_once = InteractionAnswer::Approval(ApprovalDecision::AllowOnce);
-    let deny = InteractionAnswer::Approval(ApprovalDecision::Deny);
-    assert!(pending_approval.validate_answer(&allow_once).is_ok());
-    assert!(pending_approval.validate_answer(&deny).is_ok());
 }

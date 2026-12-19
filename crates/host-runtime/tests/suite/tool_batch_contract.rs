@@ -13,9 +13,7 @@ use minicore_host_runtime::tools::{
     ToolExecutionOutcome, ToolFuture, ToolInvocation, ToolOutput, ToolPolicy, ToolPolicyError,
     ToolPolicyRequest, ToolResultOutcome, ToolSet, ToolSpec, run_tool_batch,
 };
-use minicore_host_runtime::{
-    ExecutionConfig, InteractionAnswer, InteractionId, LoopId, PendingInteraction,
-};
+use minicore_host_runtime::{ExecutionConfig, InteractionId, LoopId, PendingInteraction};
 use serde_json::json;
 use tokio::sync::{Notify, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -112,21 +110,20 @@ impl ToolPolicy for FixedPolicy {
 }
 #[derive(Default)]
 struct TestOwner {
-    pending: Mutex<Option<(PendingInteraction, oneshot::Sender<InteractionAnswer>)>>,
+    pending: Mutex<Option<(PendingInteraction, oneshot::Sender<ApprovalDecision>)>>,
     waiting: Notify,
     accepted: Mutex<Vec<InteractionId>>,
     finished: Mutex<Vec<InteractionId>>,
     events: Mutex<Vec<ToolBatchEvent>>,
 }
 impl TestOwner {
-    fn answer(&self, answer: InteractionAnswer) {
+    fn answer(&self, answer: ApprovalDecision) {
         let (pending, sender) = self
             .pending
             .lock()
             .unwrap()
             .take()
             .expect("pending test interaction");
-        pending.validate_answer(&answer).unwrap();
         self.accepted.lock().unwrap().push(pending.interaction_id);
         sender.send(answer).unwrap();
     }
@@ -138,7 +135,7 @@ impl ToolBatchHost for TestOwner {
     fn request_interaction(
         &self,
         pending: PendingInteraction,
-        reply: oneshot::Sender<InteractionAnswer>,
+        reply: oneshot::Sender<ApprovalDecision>,
     ) -> Result<(), ToolBatchStop> {
         assert!(
             self.pending
@@ -357,7 +354,7 @@ async fn approval_has_no_implicit_turn_deadline_and_executes_only_after_answer()
     tokio::time::advance(Duration::from_secs(48 * 60 * 60)).await;
     assert!(!task.is_finished());
     assert!(tool.calls.lock().unwrap().is_empty());
-    owner.answer(InteractionAnswer::Approval(ApprovalDecision::AllowOnce));
+    owner.answer(ApprovalDecision::AllowOnce);
     let report = task.await.unwrap();
     assert!(report.stop.is_none());
     assert_eq!(report.results[0].outcome, ToolResultOutcome::Success);
@@ -441,7 +438,7 @@ async fn accepted_answer_is_retained_when_cancellation_wins_before_tool_executio
         owner.clone(),
     ));
     owner.waiting.notified().await;
-    owner.answer(InteractionAnswer::Approval(ApprovalDecision::AllowOnce));
+    owner.answer(ApprovalDecision::AllowOnce);
     cancellation.cancel();
     let report = task.await.unwrap();
     assert_eq!(report.stop, Some(ToolBatchStop::Cancelled));

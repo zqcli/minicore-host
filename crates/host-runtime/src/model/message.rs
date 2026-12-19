@@ -513,6 +513,13 @@ impl<'de> Deserialize<'de> for ModelMessage {
 
 pub(super) fn validate_tool_call_order(parts: &[AssistantPart]) -> Result<(), ModelValueError> {
     let mut ids = BTreeSet::new();
+    collect_validated_tool_call_ids(parts, &mut ids)
+}
+
+pub(super) fn collect_validated_tool_call_ids<'a>(
+    parts: &'a [AssistantPart],
+    ids: &mut BTreeSet<&'a ToolCallId>,
+) -> Result<(), ModelValueError> {
     let mut expected_index = 0_u32;
     for part in parts {
         part.validate()?;
@@ -523,7 +530,7 @@ pub(super) fn validate_tool_call_order(parts: &[AssistantPart]) -> Result<(), Mo
             if call.call_index() != expected_index {
                 return Err(ModelValueError::InvalidToolCallOrder);
             }
-            if !ids.insert(call.tool_call_id().clone()) {
+            if !ids.insert(call.tool_call_id()) {
                 return Err(ModelValueError::DuplicateToolCallId);
             }
             expected_index = expected_index

@@ -9,6 +9,7 @@ use thiserror::Error;
 use crate::value::Text;
 
 use super::tool::{ToolInvocation, ToolSpec};
+use super::types::ToolName;
 
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum ToolPolicyError {
@@ -30,6 +31,14 @@ pub struct ToolPolicyRequest<'a> {
     pub spec: &'a ToolSpec,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingInteraction {
+    pub interaction_id: crate::ids::InteractionId,
+    pub tool_call_id: crate::ids::ToolCallId,
+    pub tool_name: ToolName,
+    pub approval: ApprovalRequest,
+}
+
 #[derive(Clone, Eq, PartialEq)]
 pub struct ApprovalRequest {
     pub prompt: Text,
@@ -38,12 +47,10 @@ pub struct ApprovalRequest {
 
 impl ApprovalRequest {
     pub fn new(prompt: impl AsRef<str>, risk: ApprovalRisk) -> Result<Self, ToolPolicyError> {
-        let request = Self {
+        Ok(Self {
             prompt: checked_policy_text(prompt.as_ref())?,
             risk,
-        };
-        request.validate()?;
-        Ok(request)
+        })
     }
 
     pub fn validate(&self) -> Result<(), ToolPolicyError> {
@@ -71,19 +78,15 @@ pub enum ToolDecision {
 
 impl ToolDecision {
     pub fn invalid_invocation(reason: impl AsRef<str>) -> Result<Self, ToolPolicyError> {
-        let decision = Self::InvalidInvocation {
+        Ok(Self::InvalidInvocation {
             reason: checked_policy_text(reason.as_ref())?,
-        };
-        decision.validate()?;
-        Ok(decision)
+        })
     }
 
     pub fn deny(reason: impl AsRef<str>) -> Result<Self, ToolPolicyError> {
-        let decision = Self::Deny {
+        Ok(Self::Deny {
             reason: checked_policy_text(reason.as_ref())?,
-        };
-        decision.validate()?;
-        Ok(decision)
+        })
     }
 
     pub fn require_approval(request: ApprovalRequest) -> Result<Self, ToolPolicyError> {
