@@ -6,7 +6,6 @@
 
 #![forbid(unsafe_code)]
 
-mod collaboration;
 mod config;
 mod descriptions;
 mod extension_call;
@@ -15,7 +14,6 @@ mod id;
 mod ownership;
 pub mod usage;
 
-pub use collaboration::*;
 pub use config::*;
 pub use descriptions::*;
 pub use extension_call::*;
@@ -55,7 +53,7 @@ pub(crate) fn present<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'d
 // Cross-field validated DTOs reject invalid combinations on deserialization;
 // outbound serialization borrows already-validated owner values without re-running validation.
 macro_rules! validated_dto {
-    ($(#[$meta:meta])* $name:ident, $wire:ident, $_wire_name:literal { $($(#[$attr:meta])* $field:ident: $ty:ty),* $(,)? }) => {
+    ($(#[$meta:meta])* $name:ident, $wire:ident { $($(#[$attr:meta])* $field:ident: $ty:ty),* $(,)? }) => {
         $(#[$meta])*
         #[derive(Clone, Debug, Eq, PartialEq)]
         pub struct $name { $(pub $field: $ty),* }
@@ -110,9 +108,6 @@ pub use receipt::*;
 mod connection;
 pub use connection::*;
 
-mod host_control;
-pub use host_control::*;
-
 mod agent_control;
 pub use agent_control::*;
 mod session_tree;
@@ -137,9 +132,6 @@ pub(crate) fn nullable<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'
 mod observation;
 pub use observation::*;
 
-mod interaction;
-pub use interaction::*;
-
 mod compaction;
 pub use compaction::*;
 
@@ -148,9 +140,6 @@ pub use metadata::*;
 
 mod input;
 pub use input::*;
-
-mod resources;
-pub use resources::*;
 
 mod directories;
 pub use directories::*;

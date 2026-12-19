@@ -126,10 +126,6 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for NullablePatch<T> {
     }
 }
 
-fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
-    T::deserialize(d).map(Some)
-}
-
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionConfigPatch {
@@ -138,37 +134,37 @@ pub struct SessionConfigPatch {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "present"
+        deserialize_with = "crate::present"
     )]
     pub role: Option<Role>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "present"
+        deserialize_with = "crate::present"
     )]
     pub instructions: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "present"
+        deserialize_with = "crate::present"
     )]
     pub model: Option<ModelRef>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "present"
+        deserialize_with = "crate::present"
     )]
     pub reasoning: Option<ReasoningPreference>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "present"
+        deserialize_with = "crate::present"
     )]
     pub web_search: Option<WebSearchMode>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "present"
+        deserialize_with = "crate::present"
     )]
     pub tools: Option<Vec<ToolBinding>>,
     #[serde(default, skip_serializing_if = "NullablePatch::is_unchanged")]
@@ -176,7 +172,7 @@ pub struct SessionConfigPatch {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "present"
+        deserialize_with = "crate::present"
     )]
     pub execution: Option<ExecutionSettings>,
 }
@@ -206,7 +202,7 @@ pub struct AgentConfigPatch {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "present"
+        deserialize_with = "crate::present"
     )]
     pub source: Option<AgentSource>,
     #[serde(default, skip_serializing_if = "NullablePatch::is_unchanged")]
@@ -214,19 +210,19 @@ pub struct AgentConfigPatch {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "present"
+        deserialize_with = "crate::present"
     )]
     pub role: Option<Role>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "present"
+        deserialize_with = "crate::present"
     )]
     pub instructions: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "present"
+        deserialize_with = "crate::present"
     )]
     pub session_defaults: Option<SessionDefaults>,
 }

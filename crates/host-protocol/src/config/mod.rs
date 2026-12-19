@@ -143,12 +143,15 @@ pub enum ApprovalMode {
     Ask,
 }
 
-validated_dto!(Role, RoleWire, "RoleWire" {
-    name: String,
-    description: String,
-    #[serde(default)]
-    instructions: String,
-});
+validated_dto!(
+    Role,
+    RoleWire {
+        name: String,
+        description: String,
+        #[serde(default)]
+        instructions: String,
+    }
+);
 impl Role {
     pub fn validate(&self) -> Result<(), ValidationError> {
         nonblank(&self.name, "role name")
@@ -164,13 +167,13 @@ impl Default for Role {
     }
 }
 
-validated_dto!(ToolBinding, ToolBindingWire, "ToolBindingWire" { name: String });
+validated_dto!(ToolBinding, ToolBindingWire { name: String });
 impl ToolBinding {
     pub fn validate(&self) -> Result<(), ValidationError> {
         nonblank(&self.name, "tool name")
     }
 }
-validated_dto!(WorkspaceRef, WorkspaceRefWire, "WorkspaceRefWire" { path: String });
+validated_dto!(WorkspaceRef, WorkspaceRefWire { path: String });
 impl WorkspaceRef {
     pub fn validate(&self) -> Result<(), ValidationError> {
         nonblank(&self.path, "workspace path")
@@ -187,14 +190,17 @@ fn default_compaction_target_percent() -> u8 {
     50
 }
 
-validated_dto!(CompactionSettings, CompactionSettingsWire, "CompactionSettingsWire" {
-    #[serde(default = "default_compaction_enabled")]
-    enabled: bool,
-    #[serde(default = "default_compaction_trigger_percent")]
-    trigger_percent: u8,
-    #[serde(default = "default_compaction_target_percent")]
-    target_percent: u8,
-});
+validated_dto!(
+    CompactionSettings,
+    CompactionSettingsWire {
+        #[serde(default = "default_compaction_enabled")]
+        enabled: bool,
+        #[serde(default = "default_compaction_trigger_percent")]
+        trigger_percent: u8,
+        #[serde(default = "default_compaction_target_percent")]
+        target_percent: u8,
+    }
+);
 impl Default for CompactionSettings {
     fn default() -> Self {
         Self {
@@ -232,7 +238,7 @@ fn default_model_retry_base_delay_ms() -> u64 {
 validated_dto!(
     /// Supported execution values only. No application capacities, counts,
     /// entity quotas, input-size caps, or mutable process-global directory.
-    ExecutionSettings, ExecutionSettingsWire, "ExecutionSettingsWire" {
+    ExecutionSettings, ExecutionSettingsWire {
         #[serde(default)]
         approval: ApprovalMode,
         #[serde(default = "default_model_timeout_ms")]
@@ -282,7 +288,7 @@ pub enum WebSearchMode {
     Cached,
 }
 
-validated_dto!(SessionDefaults, SessionDefaultsWire, "SessionDefaultsWire" {
+validated_dto!(SessionDefaults, SessionDefaultsWire {
     model: ModelRef,
     #[serde(default)]
     reasoning: ReasoningPreference,
@@ -335,7 +341,7 @@ fn validate_session_fields(
     Ok(())
 }
 
-validated_dto!(#[derive(Default)] AgentConfig, AgentConfigWire, "AgentConfigWire" {
+validated_dto!(#[derive(Default)] AgentConfig, AgentConfigWire {
     #[serde(default, skip_serializing_if = "AgentSource::is_native")]
     source: AgentSource,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -357,7 +363,7 @@ impl AgentConfig {
     }
 }
 
-validated_dto!(SessionConfig, SessionConfigWire, "SessionConfigWire" {
+validated_dto!(SessionConfig, SessionConfigWire {
     #[serde(default, skip_serializing_if = "AgentSource::is_native")]
     source: AgentSource,
     #[serde(default, skip_serializing_if = "Option::is_none")]

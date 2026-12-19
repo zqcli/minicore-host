@@ -120,16 +120,17 @@ fn output_source_has_one_identity_and_no_fabricated_load() {
 
 #[test]
 fn retry_state_validates_attempts_and_source_rfc3339_time() {
-    let progress = ModelRetryProgress {
-        response_index: 0,
-        attempt: 2,
-        max_attempts: 3,
-        fault: Fault::new(FaultKind::TurnModelUpstreamOverloaded, "retry fixture"),
-        phase: ModelRetryPhase::Waiting {
-            retry_at: time::OffsetDateTime::UNIX_EPOCH,
-        },
-    };
+    let fault = Fault::new(FaultKind::TurnModelUpstreamOverloaded, "retry fixture");
+    let progress =
+        ModelRetryProgress::waiting(0, 2, 3, fault.clone(), time::OffsetDateTime::UNIX_EPOCH);
+    assert_eq!(progress.response_index(), 0);
+    assert_eq!(progress.attempt(), 2);
+    assert_eq!(progress.max_attempts(), 3);
+    assert_eq!(progress.fault(), &fault);
+    assert_eq!(progress.retry_at(), Some(time::OffsetDateTime::UNIX_EPOCH));
+    assert!(!progress.is_requesting());
     let value = serde_json::to_value(&progress).unwrap();
+    assert_eq!(value["phase"], "waiting");
     assert_eq!(value["retry_at"], "1970-01-01T00:00:00Z");
     assert_eq!(
         serde_json::from_value::<ModelRetryProgress>(value.clone()).unwrap(),
@@ -138,7 +139,30 @@ fn retry_state_validates_attempts_and_source_rfc3339_time() {
     let mut invalid = value.clone();
     invalid["attempt"] = json!(1);
     assert!(serde_json::from_value::<ModelRetryProgress>(invalid).is_err());
-    let mut invalid = value;
+    let mut invalid = value.clone();
+    invalid["attempt"] = json!(4);
+    assert!(serde_json::from_value::<ModelRetryProgress>(invalid).is_err());
+    let mut invalid = value.clone();
     invalid["retry_at"] = json!("yesterday");
     assert!(serde_json::from_value::<ModelRetryProgress>(invalid).is_err());
+    let mut invalid = value.clone();
+    invalid.as_object_mut().unwrap().remove("retry_at");
+    assert!(serde_json::from_value::<ModelRetryProgress>(invalid).is_err());
+    let mut invalid = value.clone();
+    invalid["extra"] = json!(true);
+    assert!(serde_json::from_value::<ModelRetryProgress>(invalid).is_err());
+    let mut invalid = value;
+    invalid["phase"] = json!("requesting");
+    assert!(serde_json::from_value::<ModelRetryProgress>(invalid).is_err());
+
+    let requesting = progress.into_requesting();
+    assert!(requesting.is_requesting());
+    assert_eq!(requesting.retry_at(), None);
+    let requesting_value = serde_json::to_value(&requesting).unwrap();
+    assert_eq!(requesting_value["phase"], "requesting");
+    assert!(requesting_value.get("retry_at").is_none());
+    assert_eq!(
+        serde_json::from_value::<ModelRetryProgress>(requesting_value).unwrap(),
+        requesting
+    );
 }

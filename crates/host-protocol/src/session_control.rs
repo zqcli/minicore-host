@@ -1,7 +1,7 @@
 //! Session scheduling, residency, close, and exact Turn cancellation facts.
 use crate::{
-    AgentId, Fault, HostId, HostIncarnation, LoadId, OperationId, Residency, Revision, Scheduling,
-    SessionId, SessionRef, TurnId, TurnState, ValidationError, invalid,
+    AgentId, Fault, HostId, HostIncarnation, InteractionId, LoadId, OperationId, Residency,
+    Revision, Scheduling, SessionId, SessionRef, TurnId, TurnState, ValidationError, invalid,
 };
 use serde::{Deserialize, Serialize};
 
@@ -35,11 +35,14 @@ pub struct SessionControlRequest {
     pub operation_id: OperationId,
 }
 
-crate::validated_dto!(TurnCancelResult, TurnCancelResultWire, "TurnCancelResultWire" {
-    cancel_claimed: bool,
-    turn_state: TurnState,
-    controller_revision: Revision,
-});
+crate::validated_dto!(
+    TurnCancelResult,
+    TurnCancelResultWire {
+        cancel_claimed: bool,
+        turn_state: TurnState,
+        controller_revision: Revision,
+    }
+);
 impl TurnCancelResult {
     pub fn validate(&self) -> Result<(), ValidationError> {
         match self.turn_state {
@@ -72,7 +75,7 @@ pub enum PauseReason {
     ParentPaused,
     UnloadedWithInput,
 }
-crate::validated_dto!(BlockReason, BlockReasonWire, "BlockReasonWire" {
+crate::validated_dto!(BlockReason, BlockReasonWire {
     message: String,
     resolution: String,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
@@ -89,7 +92,7 @@ impl BlockReason {
         }
     }
 }
-crate::validated_dto!(SessionControlFacts, SessionControlFactsWire, "SessionControlFactsWire" {
+crate::validated_dto!(SessionControlFacts, SessionControlFactsWire {
     scheduling: Scheduling,
     pause_reasons: Vec<PauseReason>,
     #[serde(deserialize_with = "crate::nullable")]
@@ -125,21 +128,24 @@ impl SessionControlFacts {
         Ok(())
     }
 }
-crate::validated_dto!(SessionControlReceipt, SessionControlReceiptWire, "SessionControlReceiptWire" {
-    host_id: HostId,
-    host_incarnation: HostIncarnation,
-    operation_id: OperationId,
-    agent_id: AgentId,
-    session_id: SessionId,
-    result: SessionControlFacts,
-});
+crate::validated_dto!(
+    SessionControlReceipt,
+    SessionControlReceiptWire {
+        host_id: HostId,
+        host_incarnation: HostIncarnation,
+        operation_id: OperationId,
+        agent_id: AgentId,
+        session_id: SessionId,
+        result: SessionControlFacts,
+    }
+);
 impl SessionControlReceipt {
     pub fn validate(&self) -> Result<(), ValidationError> {
         self.result.validate()
     }
 }
 
-crate::validated_dto!(SessionCancelResult, SessionCancelResultWire, "SessionCancelResultWire" {
+crate::validated_dto!(SessionCancelResult, SessionCancelResultWire {
     cancel_claimed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
     turn_state: Option<TurnState>,
@@ -159,7 +165,7 @@ impl SessionCancelResult {
         }
     }
 }
-crate::validated_dto!(SessionCancelReceipt, SessionCancelReceiptWire, "SessionCancelReceiptWire" {
+crate::validated_dto!(SessionCancelReceipt, SessionCancelReceiptWire {
     host_id: HostId,
     host_incarnation: HostIncarnation,
     operation_id: OperationId,
@@ -181,3 +187,49 @@ impl SessionCancelReceipt {
         }
     }
 }
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalRisk {
+    Low,
+    Medium,
+    High,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalDecision {
+    AllowOnce,
+    Deny,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InteractionAnswerRequest {
+    pub target: SessionRef,
+    pub operation_id: OperationId,
+    pub interaction_id: InteractionId,
+    pub decision: ApprovalDecision,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InteractionAnswerStatus {
+    Answered,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InteractionAnswerResult {
+    pub status: InteractionAnswerStatus,
+}
+
+crate::control_receipt!(
+    InteractionAnswerReceipt,
+    InteractionAnswerResult,
+    agent_id: AgentId,
+    session_id: SessionId,
+    turn_id: TurnId,
+    load_id: LoadId,
+    interaction_id: InteractionId
+);

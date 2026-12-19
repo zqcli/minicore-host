@@ -4,55 +4,24 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CreateStep {
-    Pending,
-    Running,
-    Succeeded,
-    NotAttempted,
+    Pending {},
+    Running {},
+    Succeeded {},
+    NotAttempted {},
     Failed { error: Fault },
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum CreateStatus {
-    Pending,
-    Running,
-    Succeeded,
-    NotAttempted,
-    Failed,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CreateStepWire {
-    status: CreateStatus,
-    #[serde(default, deserialize_with = "crate::present")]
-    error: Option<Fault>,
-}
-impl<'de> Deserialize<'de> for CreateStep {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let wire = CreateStepWire::deserialize(d)?;
-        match (wire.status, wire.error) {
-            (CreateStatus::Pending, None) => Ok(Self::Pending),
-            (CreateStatus::Running, None) => Ok(Self::Running),
-            (CreateStatus::Succeeded, None) => Ok(Self::Succeeded),
-            (CreateStatus::NotAttempted, None) => Ok(Self::NotAttempted),
-            (CreateStatus::Failed, Some(error)) => Ok(Self::Failed { error }),
-            _ => Err(serde::de::Error::custom(
-                "exactly the failed creation step must carry an error",
-            )),
-        }
-    }
 }
 impl CreateStep {
     pub fn succeeded(&self) -> bool {
-        matches!(self, Self::Succeeded)
+        matches!(self, Self::Succeeded {})
     }
     pub fn in_progress(&self) -> bool {
-        matches!(self, Self::Pending | Self::Running)
+        matches!(self, Self::Pending {} | Self::Running {})
     }
     fn prevents_following(&self) -> bool {
-        matches!(self, Self::Failed { .. } | Self::NotAttempted)
+        matches!(self, Self::Failed { .. } | Self::NotAttempted {})
     }
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -79,12 +48,12 @@ pub struct SessionCreateSteps {
     pub message: Option<CreateStep>,
 }
 
-crate::validated_dto!(AgentCreateResult, AgentCreateResultWire, "AgentCreateResultWire" {
+crate::validated_dto!(AgentCreateResult, AgentCreateResultWire {
     steps: AgentCreateSteps,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
     accepted: Option<MessageAcceptedFacts>,
 });
-crate::validated_dto!(SessionCreateResult, SessionCreateResultWire, "SessionCreateResultWire" {
+crate::validated_dto!(SessionCreateResult, SessionCreateResultWire {
     steps: SessionCreateSteps,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
     accepted: Option<MessageAcceptedFacts>,
@@ -92,7 +61,7 @@ crate::validated_dto!(SessionCreateResult, SessionCreateResultWire, "SessionCrea
 
 impl AgentCreateResult {
     pub fn validate(&self) -> Result<(), ValidationError> {
-        if self.steps.agent == CreateStep::NotAttempted {
+        if self.steps.agent == (CreateStep::NotAttempted {}) {
             return Err(invalid(
                 "the primary Agent creation step cannot be not_attempted",
             ));
@@ -123,7 +92,7 @@ impl AgentCreateResult {
 }
 impl SessionCreateResult {
     pub fn validate(&self) -> Result<(), ValidationError> {
-        if self.steps.session == CreateStep::NotAttempted {
+        if self.steps.session == (CreateStep::NotAttempted {}) {
             return Err(invalid(
                 "the primary Session creation step cannot be not_attempted",
             ));
@@ -153,17 +122,17 @@ impl SessionCreateResult {
 }
 
 fn validate_order(previous: &CreateStep, next: &CreateStep) -> Result<(), ValidationError> {
-    if previous.prevents_following() && *next != CreateStep::NotAttempted {
+    if previous.prevents_following() && *next != (CreateStep::NotAttempted {}) {
         return Err(invalid(
             "a failed prerequisite requires the next step to be not_attempted",
         ));
     }
-    if previous.in_progress() && *next != CreateStep::Pending {
+    if previous.in_progress() && *next != (CreateStep::Pending {}) {
         return Err(invalid(
             "a step waiting for an unfinished prerequisite must remain pending",
         ));
     }
-    if previous.succeeded() && *next == CreateStep::NotAttempted {
+    if previous.succeeded() && *next == (CreateStep::NotAttempted {}) {
         return Err(invalid(
             "not_attempted must be justified by a failed prerequisite",
         ));
@@ -186,7 +155,7 @@ fn validate_delivery(
     }
 }
 
-crate::validated_dto!(AgentCreateReceipt, AgentCreateReceiptWire, "AgentCreateReceiptWire" {
+crate::validated_dto!(AgentCreateReceipt, AgentCreateReceiptWire {
     host_id: HostId,
     host_incarnation: HostIncarnation,
     operation_id: OperationId,
@@ -198,7 +167,7 @@ crate::validated_dto!(AgentCreateReceipt, AgentCreateReceiptWire, "AgentCreateRe
     message_id: Option<MessageId>,
     result: AgentCreateResult,
 });
-crate::validated_dto!(SessionCreateReceipt, SessionCreateReceiptWire, "SessionCreateReceiptWire" {
+crate::validated_dto!(SessionCreateReceipt, SessionCreateReceiptWire {
     host_id: HostId,
     host_incarnation: HostIncarnation,
     operation_id: OperationId,

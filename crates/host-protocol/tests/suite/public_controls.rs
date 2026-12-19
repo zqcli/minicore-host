@@ -98,7 +98,7 @@ fn queued_inputs_validate_each_fifo_without_inventing_global_order_or_turn() {
             text: "queued".into(),
             in_reply_to: None,
         },
-        source: MessageSource::User,
+        source: MessageSource::User {},
         queue,
         order,
         received_at: None,

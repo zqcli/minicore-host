@@ -50,16 +50,12 @@ impl ExternalCompaction {
     }
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(
-    tag = "outcome",
-    rename_all = "snake_case",
-    from = "CompactionOutcomeWire"
-)]
+#[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CompactionOutcome {
     Compacted { change: CompactionChange },
     ExternalCompacted { compaction: ExternalCompaction },
-    Unchanged,
-    Cancelled,
+    Unchanged {},
+    Cancelled {},
     Failed { fault: Fault },
 }
 /// Estimated model-context sizes, not the summarization request's usage.
@@ -70,31 +66,6 @@ pub struct CompactionContextTokens {
     pub after_tokens: u64,
 }
 
-// Serde's internally tagged unit variants ignore extra fields. Empty struct
-// variants in this private wire shape keep those outcomes strict while the
-// public Rust enum retains its ordinary unit constructors.
-#[derive(Deserialize)]
-#[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
-enum CompactionOutcomeWire {
-    Compacted { change: CompactionChange },
-    ExternalCompacted { compaction: ExternalCompaction },
-    Unchanged {},
-    Cancelled {},
-    Failed { fault: Fault },
-}
-impl From<CompactionOutcomeWire> for CompactionOutcome {
-    fn from(value: CompactionOutcomeWire) -> Self {
-        match value {
-            CompactionOutcomeWire::Compacted { change } => Self::Compacted { change },
-            CompactionOutcomeWire::ExternalCompacted { compaction } => {
-                Self::ExternalCompacted { compaction }
-            }
-            CompactionOutcomeWire::Unchanged {} => Self::Unchanged,
-            CompactionOutcomeWire::Cancelled {} => Self::Cancelled,
-            CompactionOutcomeWire::Failed { fault } => Self::Failed { fault },
-        }
-    }
-}
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "phase", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CompactionState {
@@ -141,33 +112,42 @@ impl CompactionState {
         matches!(self, Self::Finished { .. })
     }
 }
-crate::validated_dto!(CompactFacts, CompactFactsWire, "CompactFactsWire" {
-    state: CompactionState,
-    cancellation_requested: bool,
-    controller_revision: Revision,
-});
+crate::validated_dto!(
+    CompactFacts,
+    CompactFactsWire {
+        state: CompactionState,
+        cancellation_requested: bool,
+        controller_revision: Revision,
+    }
+);
 impl CompactFacts {
     pub fn validate(&self) -> Result<(), ValidationError> {
         self.state.validate()
     }
 }
-crate::validated_dto!(CompactReceipt, CompactReceiptWire, "CompactReceiptWire" {
-    host_id: HostId,
-    host_incarnation: HostIncarnation,
-    operation_id: OperationId,
-    agent_id: AgentId,
-    session_id: SessionId,
-    result: CompactFacts,
-});
+crate::validated_dto!(
+    CompactReceipt,
+    CompactReceiptWire {
+        host_id: HostId,
+        host_incarnation: HostIncarnation,
+        operation_id: OperationId,
+        agent_id: AgentId,
+        session_id: SessionId,
+        result: CompactFacts,
+    }
+);
 impl CompactReceipt {
     pub fn validate(&self) -> Result<(), ValidationError> {
         self.result.validate()
     }
 }
-crate::validated_dto!(CompactCancelResult, CompactCancelResultWire, "CompactCancelResultWire" {
-    cancel_claimed: bool,
-    target: CompactFacts,
-});
+crate::validated_dto!(
+    CompactCancelResult,
+    CompactCancelResultWire {
+        cancel_claimed: bool,
+        target: CompactFacts,
+    }
+);
 impl CompactCancelResult {
     pub fn validate(&self) -> Result<(), ValidationError> {
         self.target.validate()?;
@@ -187,15 +167,18 @@ impl CompactCancelResult {
         Ok(())
     }
 }
-crate::validated_dto!(CompactCancelReceipt, CompactCancelReceiptWire, "CompactCancelReceiptWire" {
-    host_id: HostId,
-    host_incarnation: HostIncarnation,
-    operation_id: OperationId,
-    target_operation_id: OperationId,
-    agent_id: AgentId,
-    session_id: SessionId,
-    result: CompactCancelResult,
-});
+crate::validated_dto!(
+    CompactCancelReceipt,
+    CompactCancelReceiptWire {
+        host_id: HostId,
+        host_incarnation: HostIncarnation,
+        operation_id: OperationId,
+        target_operation_id: OperationId,
+        agent_id: AgentId,
+        session_id: SessionId,
+        result: CompactCancelResult,
+    }
+);
 impl CompactCancelReceipt {
     pub fn validate(&self) -> Result<(), ValidationError> {
         self.result.validate()
@@ -242,13 +225,13 @@ mod tests {
             ),
             (
                 CompactionState::Finished {
-                    result: CompactionOutcome::Cancelled,
+                    result: CompactionOutcome::Cancelled {},
                 },
                 false,
             ),
             (
                 CompactionState::Finished {
-                    result: CompactionOutcome::Unchanged,
+                    result: CompactionOutcome::Unchanged {},
                 },
                 false,
             ),
@@ -322,7 +305,7 @@ mod tests {
                 result: CompactionOutcome::Compacted { change },
             },
             CompactionState::Finished {
-                result: CompactionOutcome::Cancelled,
+                result: CompactionOutcome::Cancelled {},
             },
             CompactionState::Finished {
                 result: CompactionOutcome::ExternalCompacted {

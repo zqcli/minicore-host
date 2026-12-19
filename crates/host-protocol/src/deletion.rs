@@ -33,12 +33,15 @@ impl AgentDeleteScope {
         Ok(())
     }
 }
-validated_dto!(AgentDeleteRequest, AgentDeleteRequestWire, "AgentDeleteRequestWire" {
-    target: AgentRef,
-    operation_id: OperationId,
-    #[serde(default)]
-    scope: AgentDeleteScope,
-});
+validated_dto!(
+    AgentDeleteRequest,
+    AgentDeleteRequestWire {
+        target: AgentRef,
+        operation_id: OperationId,
+        #[serde(default)]
+        scope: AgentDeleteScope,
+    }
+);
 impl AgentDeleteRequest {
     pub fn validate(&self) -> Result<(), ValidationError> {
         self.scope.validate()
@@ -95,10 +98,13 @@ pub struct SessionDeletionState {
     pub close: bool,
     pub data: DataDeletion,
 }
-validated_dto!(SessionDeleteAccepted, SessionDeleteAcceptedWire, "SessionDeleteAcceptedWire" {
-    lifecycle: SessionCloseLifecycle,
-    close: bool,
-});
+validated_dto!(
+    SessionDeleteAccepted,
+    SessionDeleteAcceptedWire {
+        lifecycle: SessionCloseLifecycle,
+        close: bool,
+    }
+);
 impl SessionDeleteAccepted {
     pub fn validate(&self) -> Result<(), ValidationError> {
         if !self.close && self.lifecycle != SessionCloseLifecycle::Closed {
@@ -112,10 +118,13 @@ impl SessionDeleteAccepted {
 pub enum AgentDeleteLifecycle {
     Retiring,
 }
-validated_dto!(AgentDeleteAccepted, AgentDeleteAcceptedWire, "AgentDeleteAcceptedWire" {
-    lifecycle: AgentDeleteLifecycle,
-    scope: AgentDeleteScope,
-});
+validated_dto!(
+    AgentDeleteAccepted,
+    AgentDeleteAcceptedWire {
+        lifecycle: AgentDeleteLifecycle,
+        scope: AgentDeleteScope,
+    }
+);
 impl AgentDeleteAccepted {
     pub fn validate(&self) -> Result<(), ValidationError> {
         self.scope.validate()

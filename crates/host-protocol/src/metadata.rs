@@ -5,7 +5,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
-validated_dto!(#[derive(Default)] AgentUpdateChanges, AgentUpdateChangesWire, "AgentUpdateChangesWire" {
+validated_dto!(#[derive(Default)] AgentUpdateChanges, AgentUpdateChangesWire {
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
     name: Option<String>,
     #[serde(default)]
@@ -22,7 +22,7 @@ impl AgentUpdateChanges {
         Ok(())
     }
 }
-validated_dto!(#[derive(Default)] SessionUpdateChanges, SessionUpdateChangesWire, "SessionUpdateChangesWire" {
+validated_dto!(#[derive(Default)] SessionUpdateChanges, SessionUpdateChangesWire {
     #[serde(default, skip_serializing_if = "NullablePatch::is_unchanged")]
     title: NullablePatch<String>,
     #[serde(default)]

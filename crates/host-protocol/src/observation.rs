@@ -32,7 +32,7 @@ pub enum SubscriptionScope {
         turn_id: TurnId,
     },
 }
-validated_dto!(SubscribeRequest, SubscribeRequestWire, "SubscribeRequest" {
+validated_dto!(SubscribeRequest, SubscribeRequestWire {
     scope: SubscriptionScope,
     categories: BTreeSet<EventCategory>,
 });
@@ -127,9 +127,15 @@ pub struct ChannelPosition {
     pub end: u64,
 }
 
-validated_dto!(OutputDelta, OutputDeltaWire, "OutputDelta" {
-    channel: String, start: u64, end: u64, text: String,
-});
+validated_dto!(
+    OutputDelta,
+    OutputDeltaWire {
+        channel: String,
+        start: u64,
+        end: u64,
+        text: String,
+    }
+);
 impl OutputDelta {
     pub fn validate(&self) -> Result<(), ValidationError> {
         validate_output_range(&self.channel, self.start, self.end, &self.text)
@@ -151,7 +157,7 @@ fn validate_output_range(
 validated_dto!(
 /// `end` is the fixed catch-up boundary; growth after it is not part of this read.
 /// `max_bytes` is a caller-selected page size, not a source retention quota.
-TextReadRequest, TextReadRequestWire, "TextReadRequest" {
+TextReadRequest, TextReadRequestWire {
     channel: String, start: u64, end: u64, max_bytes: u64,
 });
 impl TextReadRequest {
@@ -164,9 +170,16 @@ impl TextReadRequest {
         Ok(())
     }
 }
-validated_dto!(TextRangeData, TextRangeDataWire, "TextRangeData" {
-    channel: String, start: u64, end: u64, text: String, has_more: bool,
-});
+validated_dto!(
+    TextRangeData,
+    TextRangeDataWire {
+        channel: String,
+        start: u64,
+        end: u64,
+        text: String,
+        has_more: bool,
+    }
+);
 impl TextRangeData {
     pub fn validate(&self) -> Result<(), ValidationError> {
         validate_output_range(&self.channel, self.start, self.end, &self.text)?;
@@ -229,7 +242,7 @@ pub enum HistoryDirection {
     Backward,
 }
 
-validated_dto!(HistoryReadRequest, HistoryReadRequestWire, "HistoryReadRequest" {
+validated_dto!(HistoryReadRequest, HistoryReadRequestWire {
     cursor: Option<String>, limit: u64,
     #[serde(default)]
     direction: HistoryDirection,
@@ -250,26 +263,9 @@ pub enum TurnPhase {
     WaitingForInput,
     Finalizing,
 }
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(tag = "phase", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ModelRetryPhase {
-    Waiting {
-        #[serde(with = "time::serde::rfc3339")]
-        retry_at: time::OffsetDateTime,
-    },
-    Requesting,
-}
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ModelRetryProgress {
-    pub response_index: u64,
-    pub attempt: u8,
-    pub max_attempts: u8,
-    pub fault: Fault,
-    pub phase: ModelRetryPhase,
-}
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "phase", rename_all = "snake_case", deny_unknown_fields)]
-enum RetryProgressWire {
+pub enum ModelRetryProgress {
     Waiting {
         response_index: u64,
         attempt: u8,
@@ -285,53 +281,50 @@ enum RetryProgressWire {
         fault: Fault,
     },
 }
-impl Serialize for ModelRetryProgress {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self.phase {
-            ModelRetryPhase::Waiting { retry_at } => RetryProgressWire::Waiting {
-                response_index: self.response_index,
-                attempt: self.attempt,
-                max_attempts: self.max_attempts,
-                fault: self.fault.clone(),
-                retry_at,
-            },
-            ModelRetryPhase::Requesting => RetryProgressWire::Requesting {
-                response_index: self.response_index,
-                attempt: self.attempt,
-                max_attempts: self.max_attempts,
-                fault: self.fault.clone(),
-            },
-        }
-        .serialize(serializer)
-    }
-}
 impl<'de> Deserialize<'de> for ModelRetryProgress {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = match RetryProgressWire::deserialize(deserializer)? {
-            RetryProgressWire::Waiting {
+        #[derive(Deserialize)]
+        #[serde(tag = "phase", rename_all = "snake_case", deny_unknown_fields)]
+        enum Raw {
+            Waiting {
+                response_index: u64,
+                attempt: u8,
+                max_attempts: u8,
+                fault: Fault,
+                #[serde(with = "time::serde::rfc3339")]
+                retry_at: time::OffsetDateTime,
+            },
+            Requesting {
+                response_index: u64,
+                attempt: u8,
+                max_attempts: u8,
+                fault: Fault,
+            },
+        }
+        let value = match Raw::deserialize(deserializer)? {
+            Raw::Waiting {
                 response_index,
                 attempt,
                 max_attempts,
                 fault,
                 retry_at,
-            } => Self {
+            } => Self::Waiting {
                 response_index,
                 attempt,
                 max_attempts,
                 fault,
-                phase: ModelRetryPhase::Waiting { retry_at },
+                retry_at,
             },
-            RetryProgressWire::Requesting {
+            Raw::Requesting {
                 response_index,
                 attempt,
                 max_attempts,
                 fault,
-            } => Self {
+            } => Self::Requesting {
                 response_index,
                 attempt,
                 max_attempts,
                 fault,
-                phase: ModelRetryPhase::Requesting,
             },
         };
         value.validate().map_err(serde::de::Error::custom)?;
@@ -339,8 +332,86 @@ impl<'de> Deserialize<'de> for ModelRetryProgress {
     }
 }
 impl ModelRetryProgress {
+    pub fn waiting(
+        response_index: u64,
+        attempt: u8,
+        max_attempts: u8,
+        fault: Fault,
+        retry_at: time::OffsetDateTime,
+    ) -> Self {
+        Self::Waiting {
+            response_index,
+            attempt,
+            max_attempts,
+            fault,
+            retry_at,
+        }
+    }
+    pub fn requesting(response_index: u64, attempt: u8, max_attempts: u8, fault: Fault) -> Self {
+        Self::Requesting {
+            response_index,
+            attempt,
+            max_attempts,
+            fault,
+        }
+    }
+    pub fn response_index(&self) -> u64 {
+        match self {
+            Self::Waiting { response_index, .. } | Self::Requesting { response_index, .. } => {
+                *response_index
+            }
+        }
+    }
+    pub fn attempt(&self) -> u8 {
+        match self {
+            Self::Waiting { attempt, .. } | Self::Requesting { attempt, .. } => *attempt,
+        }
+    }
+    pub fn max_attempts(&self) -> u8 {
+        match self {
+            Self::Waiting { max_attempts, .. } | Self::Requesting { max_attempts, .. } => {
+                *max_attempts
+            }
+        }
+    }
+    pub fn fault(&self) -> &Fault {
+        match self {
+            Self::Waiting { fault, .. } | Self::Requesting { fault, .. } => fault,
+        }
+    }
+    pub fn retry_at(&self) -> Option<time::OffsetDateTime> {
+        match self {
+            Self::Waiting { retry_at, .. } => Some(*retry_at),
+            Self::Requesting { .. } => None,
+        }
+    }
+    pub fn is_requesting(&self) -> bool {
+        matches!(self, Self::Requesting { .. })
+    }
+    pub fn into_requesting(self) -> Self {
+        match self {
+            Self::Waiting {
+                response_index,
+                attempt,
+                max_attempts,
+                fault,
+                ..
+            }
+            | Self::Requesting {
+                response_index,
+                attempt,
+                max_attempts,
+                fault,
+            } => Self::Requesting {
+                response_index,
+                attempt,
+                max_attempts,
+                fault,
+            },
+        }
+    }
     pub fn validate(&self) -> Result<(), ValidationError> {
-        if self.attempt < 2 || self.attempt > self.max_attempts {
+        if self.attempt() < 2 || self.attempt() > self.max_attempts() {
             return Err(invalid(
                 "retry attempts include the initial request and start at two",
             ));

@@ -8,8 +8,8 @@ use std::net::SocketAddr;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AgentSource, ConfigRevision, ExtensionId, ExternalAgentId, HostIncarnation, ModelRef,
-    ReasoningPreference, WebSearchMode,
+    AgentRef, AgentSource, ConfigRevision, ExtensionId, ExternalAgentId, HostIncarnation, ModelRef,
+    ReasoningPreference, SessionRef, WebSearchMode,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -60,7 +60,6 @@ pub struct ExtensionPackageDescription {
     pub tools: Vec<String>,
     pub hook_points: Vec<String>,
     pub commands: Vec<ExtensionCommandDescription>,
-    #[serde(default)]
     pub model_provider: bool,
     pub external_agent: Option<ExternalAgentCapabilityDescription>,
 }
@@ -168,40 +167,6 @@ pub enum ResponsesStream {
     Sse,
 }
 
-/// Sanitized custom HTTP header name provenance (never exposes secret values).
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(
-    tag = "source",
-    content = "value",
-    rename_all = "snake_case",
-    deny_unknown_fields
-)]
-pub enum HeaderNameDescription {
-    Literal(String),
-    Env(String),
-}
-
-/// Sanitized custom HTTP header value provenance (never exposes secret bytes).
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "source", rename_all = "snake_case", deny_unknown_fields)]
-pub enum HeaderValueDescription {
-    Inline,
-    Env { env: String },
-}
-
-/// Sanitized custom HTTP header view (names and environment-variable references only).
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ProviderHeaderDescription {
-    Pair {
-        name: HeaderNameDescription,
-        value: HeaderValueDescription,
-    },
-    EnvLine {
-        env: String,
-    },
-}
-
 /// Read-only provider summary exposed by `provider.list` and `host.config.get`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -212,9 +177,10 @@ pub struct ProviderDescription {
     pub stream: Option<ResponsesStream>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_timeout_ms: Option<u64>,
-    pub default_network: String,
-    pub active_network: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_network: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_network: Option<String>,
     pub custom_header_count: usize,
 }
 
@@ -249,7 +215,6 @@ pub struct ModelDescription {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_reasoning: Option<ReasoningPreference>,
     pub supports_tools: bool,
-    #[serde(default)]
     pub supports_web_search: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_search: Option<WebSearchMode>,
@@ -336,18 +301,55 @@ pub struct HostConfigDescription {
     pub config_revision: ConfigRevision,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_model: Option<ModelRef>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub compaction_model: Option<ModelRef>,
     pub selected_network: String,
-    #[serde(default)]
     pub providers: Vec<ProviderDescription>,
-    #[serde(default)]
     pub models: Vec<ModelDescription>,
-    #[serde(default)]
     pub networks: Vec<NetworkDescription>,
-    #[serde(default)]
     pub workspace_roots: Vec<String>,
     pub logging: LogDescription,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<RemoteDescription>,
+}
+
+/// Omit the target to list every tool available on this Host. A target reads
+/// that owner's committed selection; it does not select a server-side Session.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolListRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<ToolListTarget>,
+}
+
+/// Existing complete owner references. Agent and Session references have
+/// disjoint required fields and reject unknown fields, so mixed targets fail
+/// rather than dropping a Host or Session qualifier.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ToolListTarget {
+    Agent(AgentRef),
+    Session(SessionRef),
+}
+
+/// Select a runtime outbound network override for one provider (affecting all
+/// models under that provider) or all configured providers (`provider: None`),
+/// or clear overrides (`network: None`) to restore configured defaults.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkSelectRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub network: Option<String>,
+}
+
+/// Effective runtime network state after `network.select`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkSelectResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_network: Option<String>,
+    pub default_network: String,
+    pub effective_network: String,
 }

@@ -18,7 +18,7 @@ pub struct QueuedInputRecord {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub delegations: Vec<DelegationAssociation>,
 }
-validated_dto!(InputList, InputListWire, "InputListWire" {
+validated_dto!(InputList, InputListWire {
     host_id: HostId,
     host_incarnation: HostIncarnation,
     agent_id: AgentId,

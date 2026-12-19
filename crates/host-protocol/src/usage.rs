@@ -298,7 +298,6 @@ pub struct UsageQueryResult {
     pub top_sessions: Vec<SessionUsageRow>,
     pub available_models: Vec<String>,
     pub available_keys: Vec<String>,
-    #[serde(default)]
     pub messages: UsageMessageTotals,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub by_tool: Vec<ToolUsageRow>,

@@ -16,10 +16,6 @@ pub struct ExtensionCallRequest {
     pub args: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<SessionRef>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub revision_token: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cursor: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -31,10 +27,6 @@ pub struct ExtensionCallResult {
     pub extension_id: ExtensionId,
     pub command: String,
     pub data: Value,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub revision_token: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub next_cursor: Option<String>,
 }
 
 #[cfg(test)]
@@ -48,6 +40,11 @@ mod tests {
             "operation_id": "0123456789abcdefghjk", "extension_id": "demo", "command": "read"
         });
         serde_json::from_value::<ExtensionCallRequest>(request.clone()).unwrap();
+        for key in ["cursor", "revision_token"] {
+            let mut legacy = request.clone();
+            legacy[key] = json!("old");
+            assert!(serde_json::from_value::<ExtensionCallRequest>(legacy).is_err());
+        }
         request["action"] = json!({"id": "open"});
         assert!(serde_json::from_value::<ExtensionCallRequest>(request).is_err());
 
@@ -58,6 +55,8 @@ mod tests {
         });
         serde_json::from_value::<ExtensionCallResult>(result.clone()).unwrap();
         for (field, value) in [
+            ("revision_token", json!("old")),
+            ("next_cursor", json!("old")),
             ("view", Value::Null),
             ("actions", json!([])),
             ("view_warning", json!("invalid view")),

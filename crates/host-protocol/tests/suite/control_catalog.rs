@@ -235,6 +235,17 @@ fn catalog_access_distinguishes_observation_from_business_operations() {
     );
 }
 #[test]
+fn extension_call_keeps_pagination_inside_business_data() {
+    let data = json!({"cursor":"a", "revision_token":"b", "next_cursor":"c"});
+    let request = json!({"operation_id":ID,"extension_id":"demo","command":"read","args":data});
+    let result = json!({"host_incarnation":ID,"config_revision":1,"operation_id":ID,"extension_id":"demo","command":"read","data":data});
+    let input: ExtensionCallRequest = serde_json::from_value(request.clone()).unwrap();
+    let output: ExtensionCallResult = serde_json::from_value(result.clone()).unwrap();
+    assert_eq!(serde_json::to_value(input).unwrap(), request);
+    assert_eq!(serde_json::to_value(output).unwrap(), result);
+}
+
+#[test]
 fn persisted_provenance_is_strict_and_does_not_grant_authority() {
     assert!(
         serde_json::from_value::<MessageSource>(
@@ -246,6 +257,14 @@ fn persisted_provenance_is_strict_and_does_not_grant_authority() {
         serde_json::from_value::<MessageSource>(json!({"kind":"user","internal":true})).is_err()
     );
     assert!(serde_json::from_value::<MessageSource>(json!({"kind":"agent"})).is_err());
+    assert!(
+        serde_json::from_value::<MessageSource>(json!({
+            "kind": "agent",
+            "source": {"agent_id": ID, "session_id": ID},
+            "member": null
+        }))
+        .is_err()
+    );
     let source: MessageSource =
         serde_json::from_value(json!({"kind":"agent","source":{"agent_id":ID,"session_id":ID}}))
             .unwrap();

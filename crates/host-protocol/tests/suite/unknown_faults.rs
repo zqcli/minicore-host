@@ -71,7 +71,7 @@ fn unknown_faults_survive_nested_partial_creation_receipts() {
         session_id: None,
         message_id: None,
         result: AgentCreateResult::without_delivery(AgentCreateSteps {
-            agent: CreateStep::Succeeded,
+            agent: CreateStep::Succeeded {},
             session: CreateStep::Failed {
                 error: fault.clone(),
             },
