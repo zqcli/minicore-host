@@ -315,7 +315,7 @@ impl<'a> Turn<'a> {
                 loop_id: self.loop_id,
                 request_index,
                 model: self.runner.ctx.descriptor.model_ref.clone(),
-                reasoning: crate::runtime_resources::reasoning(self.runner.ctx.reasoning),
+                reasoning: self.runner.ctx.reasoning,
                 content,
                 provider_replay: None,
                 finish_reason,

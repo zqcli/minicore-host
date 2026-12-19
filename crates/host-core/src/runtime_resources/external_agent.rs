@@ -5,6 +5,7 @@ use crate::extensions::{
 };
 use crate::resources::{ExternalPrepareOutcome, ExternalTurnSettlement};
 use crate::runtime_resources::{
+    approval_policy,
     prompt::{PrefixConfigKey, build_external_agent_context, build_external_agent_prompt},
     resolver::{ProductionResources, session_invalid},
 };
@@ -14,11 +15,17 @@ use crate::{
 };
 use futures_util::future::BoxFuture;
 use minicore_host_protocol::{AgentSource, Fault, SessionConfig};
-use minicore_host_runtime::{
-    ExecutionOptions,
-    model::{ModelDescriptor, ModelUsageSource},
-};
-use std::{sync::Arc, time::Duration};
+use minicore_host_runtime::model::{ModelDescriptor, ModelUsageSource};
+use std::{path::PathBuf, sync::Arc};
+
+fn external_cwd(workspace: Option<&crate::workspace::Workspace>) -> Result<PathBuf, Fault> {
+    match workspace {
+        Some(ws) => Ok(ws.root().to_path_buf()),
+        None => std::env::current_dir().map_err(|error| {
+            session_invalid(format!("failed to determine working directory: {error}"))
+        }),
+    }
+}
 
 /// Preparation can be discarded by revision, resume-domain or prompt checks.
 /// Only a dispatched Turn may replace the physical close route.
@@ -157,13 +164,9 @@ impl ProductionResources {
         })
     }
 
-    async fn compaction_cwd(&self, config: &SessionConfig) -> Result<std::path::PathBuf, Fault> {
-        Ok(match &config.workspace {
-            Some(selection) => self.workspaces.bind(selection).await?.root().to_path_buf(),
-            None => std::env::current_dir().map_err(|error| {
-                session_invalid(format!("failed to determine working directory: {error}"))
-            })?,
-        })
+    async fn compaction_cwd(&self, config: &SessionConfig) -> Result<PathBuf, Fault> {
+        let workspace = self.bind_workspace(config.workspace.as_ref()).await?;
+        external_cwd(workspace.as_deref())
     }
 
     pub(super) async fn dispatch_external_compaction(
@@ -249,16 +252,8 @@ impl ProductionResources {
             }
         };
 
-        let workspace = match &config.workspace {
-            Some(selection) => Some(self.workspaces.bind(selection).await?),
-            None => None,
-        };
-        let workspace_cwd = match &workspace {
-            Some(ws) => ws.root().to_path_buf(),
-            None => std::env::current_dir().map_err(|err| {
-                session_invalid(format!("failed to determine working directory: {err}"))
-            })?,
-        };
+        let workspace = self.bind_workspace(config.workspace.as_ref()).await?;
+        let workspace_cwd = external_cwd(workspace.as_deref())?;
 
         let driver = self.extensions.require(&config.source)?;
         let key = self.extensions.prepare_session_key(
@@ -339,17 +334,7 @@ impl ProductionResources {
                 built
             });
 
-        let settings = &config.execution;
-        let options = ExecutionOptions {
-            model_timeout: Duration::from_millis(settings.model_timeout_ms),
-            tool_timeout: Duration::from_millis(settings.tool_timeout_ms),
-            model_retry_attempts: self.model_retries + 1,
-            model_retry_base_delay: Duration::from_millis(settings.model_retry_base_delay_ms),
-            ..ExecutionOptions::default()
-        };
-        options
-            .validate()
-            .map_err(|error| session_invalid(error.to_string()))?;
+        let options = self.execution_options(&config.execution)?;
 
         let resolve_req = ExternalDriverResolveRequest {
             environment_exclusions,
@@ -407,13 +392,8 @@ impl ProductionResources {
             runner,
             tools: Some((
                 selected,
-                Arc::new(super::approval::Policy::new(
-                    config.execution.approval,
-                    true,
-                    true,
-                    workspace.as_ref().map(|ws| ws.root().to_path_buf()),
-                )),
-                super::resolver::reasoning(config.reasoning),
+                approval_policy(config.execution.approval, workspace.as_deref()),
+                config.reasoning,
             )),
             options,
         }))

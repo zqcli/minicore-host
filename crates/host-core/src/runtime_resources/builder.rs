@@ -6,7 +6,7 @@ use crate::extensions::ExtensionRegistry;
 use crate::runtime_resources::{
     outbound::{prepare_network, prepare_provider_headers},
     prompt::{SessionPrefixCache, TeamTailRegistry},
-    resolver::{PreparedModel, ProductionResources, reasoning},
+    resolver::{PreparedModel, ProductionResources},
     workspaces::WorkspaceBindings,
 };
 use crate::team::TeamManager;
@@ -344,12 +344,7 @@ impl HostResourceBuilder {
                 let descriptor = ModelDescriptor::new(
                     settings.model.clone(),
                     settings.context_window,
-                    settings
-                        .supported_reasoning
-                        .iter()
-                        .copied()
-                        .map(reasoning)
-                        .collect(),
+                    settings.supported_reasoning.iter().copied().collect(),
                     settings.supports_tools,
                 )
                 .map_err(|_| invalid("model capabilities are invalid"))?;

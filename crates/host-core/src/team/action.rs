@@ -1,5 +1,6 @@
+use crate::present;
 use minicore_host_protocol::*;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Five flat team-delegation actions.
@@ -146,9 +147,6 @@ struct ControlWire {
 
 fn steer() -> MessageMode {
     MessageMode::Steer
-}
-fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
-    T::deserialize(d).map(Some)
 }
 
 impl AgentAction {

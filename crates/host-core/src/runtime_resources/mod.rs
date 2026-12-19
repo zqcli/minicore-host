@@ -18,4 +18,45 @@ mod team_tail;
 mod workspaces;
 
 pub use builder::{HostCredentials, HostResourceBuilder};
-pub(crate) use resolver::reasoning;
+#[cfg(test)]
+pub(crate) use prompt::test_bound_prompt;
+
+use crate::workspace::Workspace;
+use minicore_host_protocol::{ApprovalMode, ExecutionSettings, Fault, WorkspaceRef};
+use minicore_host_runtime::ExecutionOptions;
+use std::{sync::Arc, time::Duration};
+
+impl resolver::ProductionResources {
+    async fn bind_workspace(
+        &self,
+        selection: Option<&WorkspaceRef>,
+    ) -> Result<Option<Arc<Workspace>>, Fault> {
+        match selection {
+            Some(selection) => self.workspaces.bind(selection).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    fn execution_options(&self, settings: &ExecutionSettings) -> Result<ExecutionOptions, Fault> {
+        let options = ExecutionOptions {
+            model_timeout: Duration::from_millis(settings.model_timeout_ms),
+            tool_timeout: Duration::from_millis(settings.tool_timeout_ms),
+            model_retry_attempts: self.model_retries + 1,
+            model_retry_base_delay: Duration::from_millis(settings.model_retry_base_delay_ms),
+            ..ExecutionOptions::default()
+        };
+        options
+            .validate()
+            .map_err(|error| resolver::session_invalid(error.to_string()))?;
+        Ok(options)
+    }
+}
+
+fn approval_policy(mode: ApprovalMode, workspace: Option<&Workspace>) -> Arc<approval::Policy> {
+    Arc::new(approval::Policy::new(
+        mode,
+        true,
+        true,
+        workspace.map(|ws| ws.root().to_path_buf()),
+    ))
+}

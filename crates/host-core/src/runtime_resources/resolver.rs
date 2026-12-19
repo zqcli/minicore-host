@@ -5,7 +5,7 @@ use crate::extensions::ExtensionRegistry;
 use crate::local_tools::{BoundLocalTools, is_local_tool_name};
 pub(super) use crate::runtime_resources::model::PreparedModel;
 use crate::runtime_resources::{
-    approval,
+    approval_policy,
     prompt::{BoundPrompt, SessionPrefixCache, TeamTailRegistry},
     workspaces::WorkspaceBindings,
 };
@@ -17,20 +17,14 @@ use crate::{
     ResourceFuture, ResourceResolver,
 };
 use minicore_host_protocol::{
-    AgentSource, Fault, FaultKind, ModelRef, ReasoningPreference, SessionConfig, SessionId,
-    ToolBinding,
+    AgentSource, Fault, FaultKind, ModelRef, SessionConfig, SessionId, ToolBinding,
 };
 use minicore_host_provider::OutboundTransport;
-use minicore_host_runtime::{
-    ExecutionConfig, ExecutionOptions,
-    model::{Model, ReasoningPreference as RuntimeReasoning},
-    tools::ToolSet,
-};
+use minicore_host_runtime::{ExecutionConfig, model::Model, tools::ToolSet};
 use std::{
     collections::BTreeMap,
     path::Path,
     sync::{Arc, Mutex},
-    time::Duration,
 };
 
 pub(crate) struct ProductionResources {
@@ -84,10 +78,7 @@ impl ProductionResources {
             }
             _ => {}
         }
-        if !model
-            .descriptor()
-            .supports_reasoning(reasoning(config.reasoning))
-        {
+        if !model.descriptor().supports_reasoning(config.reasoning) {
             return Err(session_invalid(format!(
                 "model {} does not support the selected reasoning preference",
                 config.model
@@ -241,13 +232,7 @@ impl ProductionResources {
         binding: Option<PreparedTurnBinding>,
     ) -> Result<BoundResources, Fault> {
         self.validate(config)?;
-        let workspace = match &config.workspace {
-            Some(selection) => Some(self.workspaces.bind(selection).await?),
-            None => None,
-        };
-        let workspace_root = workspace
-            .as_ref()
-            .map(|workspace| workspace.root().to_path_buf());
+        let workspace = self.bind_workspace(config.workspace.as_ref()).await?;
         let (prompt, pending_pin) =
             self.build_native_prompt(config, binding.as_ref(), workspace.clone(), true);
 
@@ -262,37 +247,17 @@ impl ProductionResources {
         let model = self.resolve_model(config)?;
         let execution = ExecutionConfig::new(
             model,
-            reasoning(config.reasoning),
+            config.reasoning,
             selected,
-            Some(Arc::new(approval::Policy::new(
+            Some(approval_policy(
                 config.execution.approval,
-                true,
-                true,
-                workspace_root,
-            ))),
+                workspace.as_deref(),
+            )),
             Arc::new(prompt),
         )
         .map_err(|error| session_invalid(error.to_string()))?
-        .with_web_search(config.web_search.map(|mode| {
-            use minicore_host_protocol::WebSearchMode;
-            use minicore_host_runtime::model::WebSearchMode as RuntimeSearch;
-            match mode {
-                WebSearchMode::Off => RuntimeSearch::Off,
-                WebSearchMode::Live => RuntimeSearch::Live,
-                WebSearchMode::Cached => RuntimeSearch::Cached,
-            }
-        }));
-        let settings = &config.execution;
-        let options = ExecutionOptions {
-            model_timeout: Duration::from_millis(settings.model_timeout_ms),
-            tool_timeout: Duration::from_millis(settings.tool_timeout_ms),
-            model_retry_attempts: self.model_retries + 1,
-            model_retry_base_delay: Duration::from_millis(settings.model_retry_base_delay_ms),
-            ..ExecutionOptions::default()
-        };
-        options
-            .validate()
-            .map_err(|error| session_invalid(error.to_string()))?;
+        .with_web_search(config.web_search);
+        let options = self.execution_options(&config.execution)?;
         if let Some((session_id, key, prefix)) = pending_pin {
             self.session_prefixes
                 .set_native_prefix(session_id, key, prefix);
@@ -380,10 +345,7 @@ impl ResourceResolver for ProductionResources {
             if config.source.is_external() {
                 return Ok(None);
             }
-            let workspace = match &config.workspace {
-                Some(selection) => Some(self.workspaces.bind(selection).await?),
-                None => None,
-            };
+            let workspace = self.bind_workspace(config.workspace.as_ref()).await?;
             let (prompt, pending_pin) =
                 self.build_native_prompt(config, Some(&binding), workspace, false);
             if let Some((session_id, key, prefix)) = pending_pin {
@@ -433,7 +395,7 @@ impl ResourceResolver for ProductionResources {
             Ok(BoundCompactionResources {
                 replay_origin: self.replay_origins.get(&config.model).cloned(),
                 model,
-                reasoning: reasoning(config.reasoning),
+                reasoning: config.reasoning,
                 tools,
                 prompt: Arc::new(BoundPrompt::new(
                     &self.prompts.host,
@@ -570,19 +532,6 @@ impl ResourceResolver for ProductionResources {
         binding: PreparedTurnBinding,
     ) -> ResourceFuture<'a> {
         Box::pin(self.prepare_turn(config, Some(binding)))
-    }
-}
-
-pub(crate) fn reasoning(value: ReasoningPreference) -> RuntimeReasoning {
-    match value {
-        ReasoningPreference::Auto => RuntimeReasoning::Auto,
-        ReasoningPreference::Disabled => RuntimeReasoning::Disabled,
-        ReasoningPreference::Low => RuntimeReasoning::Low,
-        ReasoningPreference::Medium => RuntimeReasoning::Medium,
-        ReasoningPreference::High => RuntimeReasoning::High,
-        ReasoningPreference::XHigh => RuntimeReasoning::XHigh,
-        ReasoningPreference::Max => RuntimeReasoning::Max,
-        ReasoningPreference::Ultra => RuntimeReasoning::Ultra,
     }
 }
 

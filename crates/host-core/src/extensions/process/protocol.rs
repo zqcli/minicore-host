@@ -1,8 +1,9 @@
 use crate::config::ProcessLogMode;
+pub(super) use crate::present;
 pub(super) use minicore_host_protocol::RpcRawError as RpcError;
 use minicore_host_protocol::{ApprovalRisk, ExtensionCommandDescription};
 use minicore_host_runtime::tools::ToolSpec;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
 
 pub const EXT_PROTOCOL_VERSION: u32 = 4;
@@ -145,12 +146,6 @@ pub(super) struct PromptResult {
 }
 
 // Preserve explicit null results and duplicate-field errors (notably gate decisions).
-pub(super) fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
-    d: D,
-) -> Result<Option<T>, D::Error> {
-    T::deserialize(d).map(Some)
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Envelope {

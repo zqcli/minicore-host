@@ -90,5 +90,31 @@ pub use observation::{
     TurnSnapshot, TurnStateData, WebSearchEventData,
 };
 
+/// With `serde(default)`, only a missing field becomes `None`. Explicit null
+/// must decode as `T`, including a literal null for raw JSON results.
+pub(crate) fn present<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
 #[cfg(test)]
 extern crate self as minicore_host_core;
+
+#[cfg(test)]
+struct UnusedResources(&'static str);
+
+#[cfg(test)]
+impl ResourceResolver for UnusedResources {
+    fn validate(
+        &self,
+        _: &minicore_host_protocol::SessionConfig,
+    ) -> Result<(), minicore_host_protocol::Fault> {
+        Ok(())
+    }
+
+    fn resolve<'a>(&'a self, _: &'a minicore_host_protocol::SessionConfig) -> ResourceFuture<'a> {
+        use minicore_host_protocol::{Fault, FaultKind};
+        Box::pin(async move { Err(Fault::new(FaultKind::SessionResourceMissing, self.0)) })
+    }
+}

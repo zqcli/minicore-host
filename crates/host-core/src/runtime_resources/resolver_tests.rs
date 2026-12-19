@@ -1,10 +1,11 @@
 use super::*;
 use crate::DIRECT_NETWORK;
-use minicore_host_protocol::{ToolBinding, WorkspaceRef};
+use minicore_host_protocol::{ReasoningPreference, ToolBinding, WorkspaceRef};
 use minicore_host_provider::{OpenAiChatConfig, OpenAiChatModel, SecretApiKey};
 use minicore_host_runtime::model::{ModelDescriptor, ModelLimits, ModelMessage, ModelRequest};
 use minicore_host_runtime::tools::ToolSpec;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 #[derive(Default)]
 struct SchemaOnly(AtomicUsize);
@@ -52,7 +53,7 @@ async fn production_compaction_resolver_normalizes_tools_and_rejects_invalid_sel
     let descriptor = ModelDescriptor::new(
         config.model.clone(),
         128_000,
-        [RuntimeReasoning::Auto].into(),
+        [ReasoningPreference::Auto].into(),
         true,
     )
     .unwrap();
@@ -201,7 +202,7 @@ async fn production_resolver_supports_multi_provider_concurrent_networks_and_run
 
     let make_model = |m: &ModelRef| {
         let descriptor =
-            ModelDescriptor::new(m.clone(), 128_000, [RuntimeReasoning::Auto].into(), true)
+            ModelDescriptor::new(m.clone(), 128_000, [ReasoningPreference::Auto].into(), true)
                 .unwrap();
         PreparedModel::Chat(Arc::new(
             OpenAiChatModel::new(

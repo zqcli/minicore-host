@@ -1,8 +1,5 @@
 //! Observation setup and the lifetime of one stream on a shared connection.
-use super::{
-    Deadline, HostClient,
-    connection::{Connection, LocalConnection},
-};
+use super::{Connection, Deadline, HostClient, LocalConnection};
 use crate::{
     diagnostics::{Call, Correlation},
     operations::Unsubscribe,

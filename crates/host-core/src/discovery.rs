@@ -165,7 +165,7 @@ pub struct OwnedToolWork {
     pub state: ToolCallState,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct OwnedCompactionWork {
     pub source: CompactionSource,
     pub state: CompactionState,

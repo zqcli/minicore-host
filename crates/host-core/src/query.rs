@@ -1,6 +1,6 @@
 //! Public query values. Source owners retain the underlying data; these values
 //! neither reconstruct previous executions nor add a second retention store.
-use crate::{HistoryItemData, ModelPartialData, TurnStateData};
+use crate::{HistoryItemData, ModelPartialData, TurnStateData, present};
 use minicore_host_protocol::*;
 use serde::{Deserialize, Serialize};
 
@@ -109,13 +109,6 @@ fn ordered_records<'de, D: serde::Deserializer<'de>>(
         ));
     }
     Ok(records)
-}
-
-// A present branch field must decode as its concrete type, even when set to null.
-fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
-    d: D,
-) -> Result<Option<T>, D::Error> {
-    T::deserialize(d).map(Some)
 }
 
 #[derive(Deserialize)]

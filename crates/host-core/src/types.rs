@@ -390,7 +390,7 @@ pub struct CompactionUsage {
     pub usage: Option<minicore_host_runtime::model::Usage>,
     pub completed: bool,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CompactionSource {
     Manual {
