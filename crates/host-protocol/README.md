@@ -1,7 +1,7 @@
 # MiniCore Host protocol foundation
 
-> - **Purpose**: Shared wire DTOs, IDs, Fault registry (`src/fault.rs`), and canonical 57-method RPC catalog (`src/catalog.rs`).
-> - **Baseline**: `0.25.0` · **Updated**: `2026-12-19`
+> - **Purpose**: Shared wire DTOs, IDs, Fault registry (`src/fault.rs`), and canonical 60-method RPC catalog (`src/catalog.rs`).
+> - **Baseline**: `0.26.1` · **Updated**: `2026-12-19`
 > - **Update when**: Public wire DTOs, ID grammars, Fault kinds, or RPC catalog entries change.
 
 Shared value contracts for the design in [SPEC.md](../../SPEC.md).
@@ -44,10 +44,16 @@ keep their requests, facts, and receipts together:
   `OrderedJsonObject` extension settings.
 - [`extension_call.rs`](src/extension_call.rs) contains `ExtensionCallRequest` and
   `ExtensionCallResult` for command data, revision tokens and pagination.
-  Only `session` scope accepts a Session reference (required) and an optional
+  Only `session` scope accepts an `ExtensionCallSession` (`session_id`, `binding`) and an optional
   `expected_session_revision`; `host` scope rejects both.
 - [`ownership.rs`](src/ownership.rs) contains `DelegationAssociation`
   and team delegation metadata shared across queues, history, and observations.
+- [`rebind.rs`](src/rebind.rs) defines binding previews and changes, reconciliation
+  and team scope retirement. Omitted overrides preserve the Session selection;
+  explicit null clears only `workspace` or `web_search`.
+- [`history.rs`](src/history.rs) defines execution and replay provenance,
+  portable history entries, continuity and delivery facts. `history_scope` and
+  `bootstrap_fit` apply to one send only. Chunked import requires structured replay.
 - [`observation.rs`](src/observation.rs) defines scopes, source identities,
   UTF-8 range contracts, and `ModelRetryProgress` (`Waiting` / `Requesting`).
 - [`usage.rs`](src/usage.rs) contains `UsageQueryRequest`/`UsageQueryResult` DTOs.
@@ -73,9 +79,12 @@ ownership; intentional wire changes are tracked in [CHANGELOG.md](../../CHANGELO
   Configuration-named identifiers (`ExtensionId`, `ExternalAgentId`) use their
   own validated slug grammar and reserved-name checks (`src/config/external_agent.rs`).
   Upstream ToolCall IDs remain unchanged.
-- References carry only their immediate owner. Session mode inherits its direct
-  Agent when omitted; a memory Agent cannot own a persistent Session.
-- `Revision`, `ConfigRevision` and `ControllerRevision` use unsigned `u64` integers
+- Live Session targets contain only `session_id`. `SessionRef` freezes the Agent
+  and Session at the time of a historical fact. Binding-sensitive requests must
+  supply `binding` as `{"mode":"current"}` or `{"mode":"revision","binding_revision":3}`.
+  Session mode inherits its direct Agent when omitted; a memory Agent cannot own
+  a persistent Session.
+- `Revision`, `BindingRevision`, `ConfigRevision` and `ControllerRevision` use unsigned `u64` integers
   in Rust and JSON, not IDs or timestamps. Consumers must retain integer precision
   and compare only within the documented Host incarnation and owner scope. Owners
   must use checked increments. Wall-clock metadata is separately encoded by `Timestamp` as UTC RFC3339;
@@ -96,7 +105,7 @@ ownership; intentional wire changes are tracked in [CHANGELOG.md](../../CHANGELO
   contain pending/running; `validate_call_return()` rejects them in ordinary
   creation-call returns.
 - Fault type/code pairs and explicit classification are registered centrally in
-  `src/fault.rs` (75 registered `FaultKind` leaves) and cataloged in
+  `src/fault.rs` (82 registered `FaultKind` leaves) and cataloged in
   [docs/error-codes.md](../../docs/error-codes.md)
   (kept in sync by `tests/suite/unknown_faults.rs`). Details are typed and limited to
   relevant branches. Retry hints are not retry permission. `CallError` preserves
@@ -166,8 +175,8 @@ Tagged unit variants use Rust empty-struct variant syntax (`{}`) with `#[serde(d
 Wire JSON retains the discriminator tag object (for example `{"kind":"user"}`,
 `{"status":"pending"}`, `{"outcome":"unchanged"}`) and rejects unexpected fields.
 
-`PUBLIC_METHODS` and `METHOD_CATALOG` are the exact 57 resource methods in SPEC §8
-(including `host.extensions` and `extension.call`).
+`PUBLIC_METHODS` and `METHOD_CATALOG` enumerate 60 resource methods, including
+`session.rebind.preview`, `session.rebind`, `session.reconcile`, and `team.retire_scope`.
 Host state events are not a new `host.state` method. The catalog describes canonical
 names, interaction forms and access requirements; the transport router reports
 its supported methods. `events.unsubscribe` requires ownership of the observation

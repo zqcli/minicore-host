@@ -1,7 +1,7 @@
 # Architecture
 
 > - **Purpose**: Workspace module overview, direct ownership hierarchy, crate layering, concurrency boundaries, and core execution invariants.
-> - **Baseline**: `0.25.0` · **Updated**: `2026-12-19`
+> - **Baseline**: `0.26.1` · **Updated**: `2026-12-19`
 > - **Update when**: Adding/splitting crates or major modules, changing lock/ownership boundaries, storage schema, or execution/compaction/usage architecture.
 
 ## Table of Contents
@@ -22,10 +22,10 @@ High-level map of the workspace crates, key internal modules, and tooling script
 
 | Area / Crate | Key modules & files | Role |
 |---|---|---|
-| [`crates/host-protocol`](../crates/host-protocol/README.md) | `id.rs`, `rpc.rs`, `ownership.rs`, `connection.rs`, `agent_control.rs`, `session_control.rs`, `message.rs`, `input.rs`, `descriptions.rs`, `extension_call.rs`, `usage.rs`, `reload.rs`, `receipt.rs`, `session_tree.rs`, `compaction.rs`, `config/`, `catalog.rs`, `fault.rs` | Shared JSON-RPC envelopes (`rpc.rs`), canonical IDs, snapshots, sanitized `HostConfigDescription`, package discovery & `ExtensionCall*` DTOs, `UsageQuery*` DTOs, embedded-`target` RPC request/receipt contracts, paged tree/fork, and `Fault`/`CallError` (75 registered `FaultKind` leaves; [error codes](error-codes.md)) |
+| [`crates/host-protocol`](../crates/host-protocol/README.md) | `id.rs`, `rpc.rs`, `rebind.rs`, `history.rs`, `ownership.rs`, `connection.rs`, `agent_control.rs`, `session_control.rs`, `message.rs`, `input.rs`, `descriptions.rs`, `extension_call.rs`, `usage.rs`, `reload.rs`, `receipt.rs`, `session_tree.rs`, `compaction.rs`, `config/`, `catalog.rs`, `fault.rs` | Shared JSON-RPC envelopes (`rpc.rs`), canonical IDs, snapshots, sanitized `HostConfigDescription`, package discovery & `ExtensionCall*` DTOs, `UsageQuery*` DTOs, 60 RPC request/receipt contracts, paged tree/fork, and `Fault`/`CallError` (82 registered `FaultKind` leaves; [error codes](error-codes.md)) |
 | [`crates/host-runtime`](../crates/host-runtime/README.md) | `execution.rs`, `framing.rs`, `model/`, `tools/`, `history.rs`, `prompt.rs`, `diagnostics/` | Stateless model/tool execution primitives (including `PendingInteraction` in `tools/policy.rs`), cancellable bounded line framing (`framing.rs`), and structured `diagnostics` pipeline (`diagnostic_events!`, zero Host owner deps) |
 | [`crates/host-provider`](../crates/host-provider/README.md) | `startup.rs`, `request/`, `responses/`, `outbound.rs`, `sse.rs`, `stream/`, `config.rs`, `error.rs`, `diagnostics.rs` | OpenAI-compatible Chat Completions & Responses (SSE/WSS) adapters, shared startup/timeout helper (`startup.rs`), shared stream controls, coarse HTTP-status error classification, and shared rustls root-store / proxy / header validators |
-| [`crates/host-core`](../crates/host-core/README.md) | `host/`, `agent/`, `session/` (`transcript/`, `runner/`, `live_output/`, `compactor/`, `query/`, `diagnostics/`), `control/`, `config/`, `storage/`, `backend.rs`, `compaction/`, `workspace/`, `local_tools/`, `team/`, `hooks/`, `extensions/`, `runtime_resources/`, `usage/` | Direct owners (`Host -> AgentOwner -> SessionController`), `SessionState` 9 sub-states, schema v3 atomic JSON/JSONL storage & `HistoryBackend` (`JournalHistory` with tail rollback / `MemoryHistory` with true `session.unload` RAM release), compaction, workspace/Git queries, built-in `read`/`write`/`edit`/`apply_patch`/`bash` tools, single-track `team/` `agent` delegation tool, extension contracts, `OwnerResources` assembly, and single-ledger event-push `usage/index.json` (schema v6) |
+| [`crates/host-core`](../crates/host-core/README.md) | `host/`, `agent/`, `session/` (`transcript/`, `runner/`, `live_output/`, `compactor/`, `query/`, `diagnostics/`), `control/`, `config/`, `storage/`, `backend.rs`, `compaction/`, `workspace/`, `local_tools/`, `team/`, `hooks/`, `extensions/`, `runtime_resources/`, `usage/` | Direct owners (`Host -> {AgentOwner, SessionController}`), `SessionState` 9 sub-states, schema v3 atomic JSON/JSONL storage & `HistoryBackend` (`JournalHistory` with tail rollback / `MemoryHistory` with true `session.unload` RAM release), compaction, workspace/Git queries, built-in `read`/`write`/`edit`/`apply_patch`/`bash` tools, single-track `team/` `agent` delegation tool, extension contracts, `OwnerResources` assembly, and single-ledger event-push `usage/index.json` (schema v7) |
 | [`crates/host`](../crates/host/README.md) | `client/`, `client.rs`, `rpc/`, `rpc.rs`, `wss.rs`, `operations.rs`, `output.rs`, `main.rs`, `app/` | Typed in-process `HostClient`/`SessionClient`, stdio JSON-RPC, authenticated `serve_wss`/`serve_ws` (`MAX_PREAUTH_WIRE_BYTES = 64 KiB`), and standalone `minicore-host` CLI executable |
 | `scripts/` | `check.sh`, `check-whitespace.sh`, `package-release.py`, `windows-user-tests.ps1`, perf scripts | Local quality gates, release archive packaging and benchmark helpers |
 
@@ -36,19 +36,20 @@ shortcuts:
 
 ```text
 Host
- └── AgentOwner (1..N, persistent or memory)
-      └── SessionController (0..N, persistent or memory)
-           ├── Turn driver (single active public Turn per Session)
-           ├── Input queues (next-step steer / next-turn follow-up)
-           ├── Durable storage handles (session.json + history.jsonl)
-           └── Delegation scope & bounded terminal receipts
+ ├── AgentOwner (0..N, persistent or memory)
+ └── SessionController (0..N, persistent or memory)
+      ├── Turn driver (single active public Turn per Session)
+      ├── Input queues (next-step steer / next-turn follow-up)
+      ├── Durable storage handles (session.json + history.jsonl)
+      └── Delegation scope & bounded terminal receipts
 ```
 
 - **Host** owns the incarnation identity, bound configuration directory,
   credential environment names, shared provider/tool resource graph, graceful &
   force shutdown barriers, and the derived `usage` index.
-- **AgentOwner** owns Agent metadata, default Session binding, and child
-  Session registry.
+- **AgentOwner** owns Agent metadata and lifecycle. Host indexes Session
+  controllers by stable `SessionId`; Agent membership follows the binding.
+  `SessionMembershipChanged` exposes changes without rewriting past executions.
 - **SessionController** owns the full Turn lifecycle, builds complete model
   requests, drives internal continuation loops directly through `host-runtime`
   model/tool primitives, and serializes persistence checkpoints.
@@ -106,7 +107,7 @@ grants. Sharing the envelope and byte handling grants no control-plane access.
 `PackageRegistrar` collects each package in isolation. The builder derives a
 candidate from the static registry and `extensions.json`. Host excludes `ui`
 from its configuration fingerprint. It validates `depends_on`, starts enabled
-processes by dependency level and ID, checks protocol v3 before decoding declarations,
+processes by dependency level and ID, checks protocol v4 before decoding declarations,
 and checks grants, required contributions and name conflicts before publication.
 Discovery reads one configuration snapshot. Disabled packages retain an entry
 but expose no active contributions. A rejected candidate cannot replace the
@@ -129,11 +130,17 @@ Successful publication extends that history. `Host::tool_environment_exclusions(
 returns a shared handle to local embedders only; it has no WebSocket or RPC
 endpoint. Bind it to a fresh builder before preparing a replacement candidate.
 
-The [v3 protocol](../SPEC.md#本机进程协议与权限) negotiates drivers and model
+The [v4 protocol](../SPEC.md#本机进程协议与权限) negotiates drivers and model
 providers independently. The single stdout reader routes callbacks by Turn
 token and model events by stream token. A terminal reply seals its model queue;
 Runtime drains admitted events before consuming the terminal result. Driver
 cancellation waits for a reply or process reaping before Session reuse.
+
+`remote_generation` isolates each remote conversation. `driver.session.prepare`
+probes resume separately from dispatch. `ExternalContinuity` is authoritative:
+persist invalidation before dispatch, then settle from the driver result.
+Structured import stages `begin` and `batch` before `commit`; text bootstrap
+uses the same Host projection with an explicit `BootstrapFitPolicy`.
 
 Consult each crate's `crates/<crate>/README.md` for module-level contracts and
 [SPEC.md](../SPEC.md) for the complete normative baseline.
@@ -149,11 +156,10 @@ Consult each crate's `crates/<crate>/README.md` for module-level contracts and
 - **Independent revisions**: controller/config revisions and runner/load
   revisions advance independently; stale Turn or interaction results never
   replace newer active state.
-- **Direct atomic metadata persistence & journal tail rollback**: `session.update`,
-  `agent.update`, and `agent.set_default_session` write atomically to disk
-  BEFORE mutating in-memory state; failed writes return `Err(Fault)` directly
-  and keep prior in-memory state intact (no `PersistenceState` half-committed
-  state machine or `metadata_saving`/`metadata_fault` replay). History appends
+- **Atomic metadata persistence & journal tail rollback**: a rebind guards the
+  observed binding and preview revisions and replaces one `session.json`.
+  `Confirmed` publishes membership, `NotPublished` retains the old binding,
+  and `UncertainSync` fences the Session for `session.reconcile`. History appends
   roll back partial bytes via `set_len` on write/sync failure and record
   `block_reason` on `SessionStateData` until explicit `session.resume`.
 - **Truthful state & receipts**: mutation receipts confirm admission or real
@@ -168,6 +174,13 @@ Consult each crate's `crates/<crate>/README.md` for module-level contracts and
 
 - A public Turn freezes its effective model, reasoning, tools, approval policy,
   Role/Agent instructions and workspace at Turn start.
+- `session.update` and `session.rebind` apply explicit prompt changes next Turn.
+  Background reload and `agent.update` refresh inherited prompts after compaction.
+  Native history projection preserves compatible replay; `host-provider` uses
+  portable history for foreign replay, excludes private Responses summaries and
+  degrades tool exchanges that span incompatible waves.
+- Live team state drives collaboration and retirement checks. Historical
+  delegation associations provide provenance only.
 - Ordinary and compaction model calls share transport safety and explicit
   deadlines; transient retries occur only before output begins. Compaction
   utility requests explicitly set `WebSearchMode::Off`, produce structured
@@ -229,8 +242,9 @@ delegation-tree aggregation via single-ledger event-push tracking:
   remain dirty for the next pass. The actual blocking write retains its I/O lock
   and data-root lease even if its caller stops waiting.
 - Peak RPM/TPM sum the selected sessions and models within each natural minute,
-  then take the maximum. Schema v6 records these minute buckets; unsupported
-  older indexes fail explicitly and remain untouched.
+  then take the maximum. Schema v7 keys usage by stable `SessionId`. Migration
+  from v6 validates identities and rollup references before atomic replacement;
+  unsupported or inconsistent indexes fail explicitly.
 
 ## Security & credential boundaries
 

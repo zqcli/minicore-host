@@ -1,7 +1,7 @@
 # minicore-host
 
 > - **Purpose**: Human landing page, quickstart, and top-level documentation index for `minicore-host`.
-> - **Baseline**: `0.24.0` · **Updated**: `2026-12-18`
+> - **Baseline**: `0.26.1` · **Updated**: `2026-12-19`
 > - **Update when**: Quickstart commands, core capabilities, or top-level doc links change. Keep detailed config/approval rules in `docs/guide.md`.
 
 Multi-agent, multi-session Host backend workspace for MiniCore (5 crates). The
@@ -11,12 +11,16 @@ OpenAI-compatible providers (Chat Completions and Responses SSE/WSS), scoped
 workspace/diff queries, native `usage.query` telemetry indexing, and the
 owner-bound `agent` delegation tool.
 
+Host owns Sessions directly. Keep a stable Session ID while changing Agent,
+model or workspace independently. [Preview a rebind](docs/guide.md#switching-agents)
+to check model compatibility and whether history may cross backends.
+
 The CLI and embedders share `minicore_host::default_host_builder()`. It provides
 native resources with no pre-registered extension packages. Embedders can add
 packages with `with_extension()`. The ACP framework and Antigravity adapter
 live in the separate `minicore-extension` repository.
 Use [extensions.json](example-config/extensions.json) to toggle packages,
-declare `depends_on` or launch trusted protocol v3 processes without rebuilding Host.
+declare `depends_on` or launch trusted protocol v4 processes without rebuilding Host.
 Discover tools, hooks, commands, drivers and model providers with `host.extensions`; invoke a
 `host` or `session` command with `extension.call`. Frontends own plugin UI.
 See [plugin setup](docs/guide.md#extension-features).

@@ -1,7 +1,7 @@
 # Engineering Rules
 
 > - **Purpose**: Single authoritative source of engineering, architecture, protocol, error-handling, verification, and Git rules for `minicore-host`.
-> - **Baseline**: `0.22.0` · **Updated**: `2026-12-16`
+> - **Baseline**: `0.26.1` · **Updated**: `2026-12-19`
 > - **Update when**: Any engineering principle, protocol boundary rule, error-design rule, verification gate, or cross-repo collaboration discipline changes. Keep normative backend semantics in [SPEC.md](../SPEC.md) and build/CI/release procedures in [docs/development.md](development.md).
 
 Read this document before non-trivial implementation work. [AGENTS.md](../AGENTS.md) stays a concise navigation map with top-level red lines; this document consolidates the rules that previously lived across multiple files.
@@ -62,7 +62,7 @@ audit, including checks whose real consumers justify keeping them.
 2. **Coarse action-oriented error codes and lossless upstream passthrough.**
    Classify errors by ownership boundary and caller action rather than inventing fine-grained codes or manual translations for every upstream network/API failure mode. Carry upstream failures under stable categories with credential-redacted original messages and structured metadata (`http_status`, `provider_type`, `provider_code`, `request_id`). Every observable fault must carry a `diagnostic_id` and be emitted to structured logs. Any change to `FaultKind`, `FaultDetails`, or `CallError` in `crates/host-protocol/src/fault.rs` must update [docs/error-codes.md](error-codes.md) in the same change (enforced by `crates/host-protocol/tests/suite/unknown_faults.rs`).
 3. **Direct ownership, lock discipline, and crate boundaries.**
-   Keep direct ownership (`Host -> Agent -> SessionController`); never hold owner state locks across I/O or child calls. Accepted work must outlive a caller's wait. Keep `host-runtime` free of Host owner dependencies. Never emit fake success or perform implicit retries outside the Runtime retry boundary. Keep `.rs` modules cohesive and decomposed by responsibility (`<= 600` pure-production LOC per `.rs` file).
+   Host directly owns both Agents and SessionControllers; each Session has a versioned Agent binding. Never hold owner state locks across I/O or child calls. Accepted work must outlive a caller's wait. Keep `host-runtime` free of Host owner dependencies. Never emit fake success or perform implicit retries outside the Runtime retry boundary. Keep `.rs` modules cohesive and decomposed by responsibility (`<= 600` pure-production LOC per `.rs` file).
 4. **Zero credential leakage.**
    Never place real credentials or secrets in source code, logs, RPC responses, diagnostics, fixtures, tests, or examples (use `"$ENV_VAR"` in examples). Strip known credential environment variables from child processes (built-in `bash`, process extensions, external agents) and block their reintroduction via explicit `env` overrides.
 5. **Prompt layering by purpose: static configuration prefix vs append-only runtime tail.**

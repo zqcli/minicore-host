@@ -1,7 +1,7 @@
 # Host Configuration & Tool Approval Guide
 
 > - **Purpose**: Operator and user reference for the Host JSON configuration directory, `default_model` fallback, instruction layers, explicit reload, and built-in tool approval.
-> - **Baseline**: `0.25.0` · **Updated**: `2026-12-19`
+> - **Baseline**: `0.26.1` · **Updated**: `2026-12-19`
 > - **Update when**: Changing `host.json`/`extensions.json`/`agents/*.json`/`roles/*.json` schemas, CLI startup flags, fallback rules, or tool approval policies. Keep protocol semantics in `SPEC.md`.
 
 ## Table of Contents
@@ -10,6 +10,7 @@
 - [Startup & default model fallback](#startup--default-model-fallback)
 - [Extension features](#extension-features)
 - [Providers & models](#providers--models)
+- [Switching Agents](#switching-agents)
 - [External Agent sessions](#external-agent-sessions)
 - [Outbound network profiles & custom headers](#outbound-network-profiles--custom-headers)
 - [Agent identity & Role references](#agent-identity--role-references)
@@ -83,7 +84,7 @@ Existing files and the embedded fallback are not changed.
 ## Extension features
 
 The CLI and `minicore_host::default_host_builder()` provide native resources
-and support protocol v3 process plugins. No in-process packages are registered
+and support protocol v4 process plugins. No in-process packages are registered
 by default. Embedders can call `with_extension()` before `prepare()` to add
 packages. The ACP framework and Antigravity adapter live in `minicore-extension`.
 To use an existing `agy` configuration, run an embedder that registers
@@ -177,7 +178,7 @@ for line in sys.stdin:
         continue
     if method == "ext.initialize":
         title = req["params"]["settings"]["title"]
-        result = {"ext_protocol_version": 3, "commands": [
+        result = {"ext_protocol_version": 4, "commands": [
             {"name": "show", "description": "Show status", "scope": "host"}
         ]}
     elif method == "command.call" and req["params"]["command"] == "show":
@@ -191,12 +192,12 @@ Use an operator connection to send `extension.call` with a fresh `operation_id`,
 `extension_id: "panel"`, `command: "show"` and optionally `expected_revision`
 from discovery. A `host` command rejects `session` and `expected_session_revision`;
 Host omits the `session` key on the process call. A `session` command requires a
-`session` reference and can check `expected_session_revision`. In `command.call`,
+`session: {session_id, binding}` reference and can check `expected_session_revision`. In `command.call`,
 read the Agent ID from `params.session.session.agent_id`. Return `{"data": ...}`;
 put command-specific pagination or version information inside business `args`
 and `data`. Host checks the handshake version
 before decoding the plugin's declarations.
-Any language can implement the [v3 stdio protocol](../SPEC.md#本机进程协议与权限).
+Any language can implement the [v4 stdio protocol](../SPEC.md#本机进程协议与权限).
 Set `backend.process.logging` to `{"kind":"none"}` (default), `{"kind":"own"}`
 for plugin-managed logging or `{"kind":"host"}` to send rate-limited `ext.log`
 notifications with `level`, integer `event_code` and optional integer `detail_code`.
@@ -298,6 +299,22 @@ invalid. Secret bytes are never returned by RPC or written to data records or
 diagnostics. See [host-provider README](../crates/host-provider/README.md#responses)
 for Responses streaming semantics.
 
+## Switching Agents
+
+Address a Session with `target: {session_id}`. Use `session.rebind.preview`
+to inspect the target Agent, model compatibility, tools, approval changes,
+history coverage and backend disclosure. Omitted overrides preserve the
+Session's model and workspace. If the model is incompatible, explicitly choose
+a replacement and preview again. Retire an active team with `team.retire_scope`
+only when intended. Confirm with `session.rebind` using the preview revisions.
+Refresh on conflict; use `session.reconcile` for an uncertain publication.
+
+For a send tied to an observed binding, pass `binding: {mode: "revision",
+binding_revision: ...}`. `{mode: "current"}` explicitly accepts the current
+binding. Session history and ID survive a switch. For external tree selection,
+authorize a remote reset with `reset_remote: true`; check `remote_reset` and
+`route_changed` separately in the result.
+
 ## External Agent sessions
 
 Set the Agent's `source` and the provider's `api` to the same external driver
@@ -313,6 +330,13 @@ In `persistent` mode Host saves metadata and observed content in `session.json`
 and `history.jsonl`, including the external conversation reference needed for
 resume. In `memory` mode Host creates no Session files. Neither mode controls
 the backend's own disk persistence.
+
+Protocol v4 drivers can prepare resume separately, import structured history
+or receive Host-generated text bootstrap. `history_scope` and `bootstrap_fit`
+apply to one send only. Oversized bootstrap defaults to rejection. Explicit
+`explicit_trim_tool_outputs_then_oldest` permits trimming tool outputs first,
+then the oldest history. A remote interruption after Host acceptance does not
+authorize resending the input.
 
 For drivers advertising compaction, use `session.compact` and
 `session.compact.cancel` after loading the Session. Compaction runs exclusively
@@ -433,7 +457,7 @@ and [example-config/roles/coding.json](../example-config/roles/coding.json).
 so Agent files only need to declare `model` plus any settings they override.
 
 - `key` is the stable declaration identity within one Host; `name` is the
-  display name. First application creates one persistent Agent and its default
+  display name. First application creates one persistent Agent and an initial
   Session; later startups/reloads reuse that Agent ID even if the filename or
   display name changes.
 - `role` is one exact filename stem under `roles/` (no path segments).
@@ -497,7 +521,8 @@ catalogs. [team/schema.rs](../crates/host-core/src/team/schema.rs) defines the
 `agent` actions and arguments.
 
 New Sessions use the latest prompts after an applied `host.reload` or restart.
-Existing Sessions keep their bound prefix across reload until successful manual
+Explicit `session.update` or `session.rebind` prompt changes apply next Turn.
+Existing Sessions keep their bound prefix across reload or `agent.update` until successful manual
 or automatic compaction refreshes Host instructions, inherited Role and Agent
 instructions, and collaboration catalogs. Explicit Session overrides for Role
 and `instructions` survive independently, even after restart and compaction.
@@ -528,14 +553,15 @@ caller disconnect and participates in the Host shutdown barrier.
 | Data-root path | Contents |
 | --- | --- |
 | `host.json` | Host ID, configuration source/fingerprint and revision |
-| `agents/<AgentId>.json` | Agent ID, Host ID, configuration source, mode, revision and default Session |
-| `sessions/<SessionId>/session.json` | Session ID, Agent ID, effective config, optional title and first-user preview |
+| `agents/<AgentId>.json` | Agent ID, Host ID, configuration source, mode and revision |
+| `sessions/<SessionId>/session.json` | Stable Session ID, Agent binding and revision, effective config, optional title and first-user preview |
 | `sessions/<SessionId>/history.jsonl` | Canonical native history records |
-| `usage/index.json` | Single-ledger incremental usage index (schema v6, compact hourly rollups incl. delegation attribution & tool/message counts; in-place label anonymization on deletion/retirement) |
+| `usage/index.json` | Single-ledger incremental usage index (schema v7, compact hourly rollups incl. delegation attribution & tool/message counts; in-place label anonymization on deletion/retirement) |
 | `tui/history.jsonl` | Confirmed TUI prompt recall (owned by TUI) |
 
 Object and history schemas are both v3; older schemas and nested Agent/Session
-layouts are rejected without silent conversion.
+layouts are rejected without silent conversion. The separate usage index
+migrates v6 to v7 atomically after validating Session IDs and rollup references.
 
 ---
 

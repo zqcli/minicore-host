@@ -1,7 +1,7 @@
 # minicore-host-provider
 
 > - **Purpose**: OpenAI-compatible provider transport, streaming and history projection contracts.
-> - **Baseline**: `0.25.0` · **Updated**: `2026-12-19`
+> - **Baseline**: `0.26.1` · **Updated**: `2026-12-19`
 > - **Update when**: Provider wire behavior, replay formats or model request boundaries change.
 
 A `minicore_host_runtime::model::Model` adapter for OpenAI-compatible
@@ -256,9 +256,11 @@ The completed format may also appear in a ModelPartial after Runtime rejects an
 argument at tool end; its format tag never proves success. Earlier failures use
 `minicore-host.openai-responses.partial.v2`, preserving completed native reasoning,
 received status/usage, and an invalid tool header where applicable. Partial replay
-is not accepted as complete input. Unsupported replay formats, inconsistent tool
-identities, and standalone reasoning without a native item identity fail before
-submission. Model changes retain ordinary history while dropping model-bound
+is not accepted as complete input. Corrupted same-format replay payloads and
+inconsistent tool identities fail before submission; foreign or mismatched replay
+formats fall back to portable canonical projection (skipping non-native reasoning
+without fabricating item IDs, and rendering `WebSearch` parts as
+`<historical-web-search>` observations). Model changes retain ordinary history while dropping model-bound
 reasoning, message IDs/phases and message encrypted content. The old range-based v1 payload is not accepted
 for native continuation; stored history remains readable and is never rewritten
 or automatically migrated.

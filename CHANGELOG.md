@@ -1,12 +1,20 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.25.0` · **Updated**: `2026-12-19`
+> - **Baseline**: `0.26.1` · **Updated**: `2026-12-19`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
 
 ## [Unreleased]
+
+## [0.26.1] - 2026-12-19
+
+- **Breaking: address Sessions by stable ID.** Host owns Sessions independently of Agent bindings. Removed default Session routing, `agent.set_default_session` and fault 2203. The catalog now has 60 RPCs and 82 registered `FaultKind` leaves.
+- Added `session.rebind.preview`, `session.rebind`, `session.reconcile` and `team.retire_scope`. Guard mutations with `BindingExpectation`; reconcile uncertain publication before continuing. External tree selection supports explicit remote reset.
+- **Extension protocol v4** isolates remote generations and separates resume preparation, structured history import, text bootstrap and Turn settlement. Persistent dispatch invalidates prior continuity before sending.
+- Native replay projects incompatible records into portable history. Explicit Session prompt changes take effect next Turn; background template changes refresh after compaction.
+- Team membership follows live state. Usage schema v7 atomically migrates validated v6 entries to stable Session keys.
 
 ## [0.25.0] - 2026-12-19
 

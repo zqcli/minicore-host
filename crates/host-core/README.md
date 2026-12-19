@@ -1,12 +1,12 @@
 # In-process owners
 
-> - **Purpose**: Internal architecture and contracts for `minicore-host-core` (`Host -> AgentOwner -> SessionController`).
-> - **Baseline**: `0.25.0` · **Updated**: `2026-12-19`
+> - **Purpose**: Internal architecture and contracts for `minicore-host-core` (`Host -> {AgentOwner, SessionController}`).
+> - **Baseline**: `0.26.1` · **Updated**: `2026-12-19`
 > - **Update when**: Changing direct owner modules, extension/hook contracts, persistence/rollback rules, team collaboration, or usage ledger contracts.
 
-`minicore-host-core` owns the Host -> Agent -> SessionController path. The existing Session task drives a whole Turn and calls the internal `host-runtime` model and tool primitives directly. Memory and persistent Sessions share the same queues, configuration binding and result handling. A connection grants access; it never replaces the target's direct owner.
+`minicore-host-core` implements Host-owned Agent and Session registries. The existing Session task drives a whole Turn and calls the internal `host-runtime` model and tool primitives directly. Memory and persistent Sessions share the same queues, configuration binding and result handling. A connection grants access; it never replaces the target's direct owner.
 
-This crate implements the in-process business owners alongside configuration loading (`config/`), control/connection gating (`control/`), durable storage (`storage/` + `HistoryBackend` unifying `JournalHistory` with tail rollback and `MemoryHistory` with true `session.unload` RAM release), compaction (`compaction/`), workspace/Git inspection (`workspace/`), built-in local (`local_tools/`: `read`, `write`, `edit`, `apply_patch`, `bash`; `ToolEnvironmentExclusions` implements `CommandEnvironment` directly), single-track team collaboration (`team/` with `TeamManager`), lifecycle hooks (`hooks/`), extension package registry, supervisor and process-plugin runtime (`extensions/`, `extensions/process/`), single-ledger event-push telemetry (`usage/` ledger at `usage/index.json`, schema v6), and production resource assembly (`runtime_resources/`). Concrete drivers live outside this workspace. Transport servers and CLI executable assembly live in `crates/host`. Runtime (`crates/host-runtime`) is a workspace package with no separate loop lifecycle or history/input callbacks. Implemented APIs do not by themselves establish live-provider or TUI acceptance.
+This crate implements the in-process business owners alongside configuration loading (`config/`), control/connection gating (`control/`), durable storage (`storage/` + `HistoryBackend` unifying `JournalHistory` with tail rollback and `MemoryHistory` with true `session.unload` RAM release), compaction (`compaction/`), workspace/Git inspection (`workspace/`), built-in local (`local_tools/`: `read`, `write`, `edit`, `apply_patch`, `bash`; `ToolEnvironmentExclusions` implements `CommandEnvironment` directly), single-track team collaboration (`team/` with `TeamManager`), lifecycle hooks (`hooks/`), extension package registry, supervisor and process-plugin runtime (`extensions/`, `extensions/process/`), single-ledger event-push telemetry (`usage/` ledger at `usage/index.json`, schema v7), and production resource assembly (`runtime_resources/`). Concrete drivers live outside this workspace. Transport servers and CLI executable assembly live in `crates/host`. Runtime (`crates/host-runtime`) is a workspace package with no separate loop lifecycle or history/input callbacks. Implemented APIs do not by themselves establish live-provider or TUI acceptance.
 
 External-agent drivers supplied by embedders or process plugins plug into
 `SessionController` through the extension contracts in `extensions/` and
@@ -27,7 +27,7 @@ API has no Host owner, RPC, panel configuration or rendering responsibilities.
 
 `session.rs` keeps `SessionController` and `SessionState` across focused modules under `session/` (`transcript/`, `runner/`, `live_output/`, `compactor/`, `query/`, `diagnostics/`, `input`, `loading`, `metadata`, `close`, `deletion`, `retirement`, and `team_slot`), while crate-root [`observation.rs`](src/observation.rs) owns event and subscription projection. `query/` reads actual retained/saved data. `session/compactor/` prepares a request from the Session's shared history view and retains one manual/automatic commit path. Ordinary steps borrow the same history storage rather than copy a second cumulative history; only actual compaction captures an engine snapshot.
 
-`config/extensions.rs` validates declarations from `extensions.json` and computes `depends_on` levels. `extensions/registry.rs` resolves dependencies against registered built-ins and starts processes in level and ID order. `extensions/process/adapters.rs` checks protocol v3 before decoding contributions. `extensions/mod.rs` defines the native `ModelProvider` SPI. The process adapter binds Runtime models independently of external Agent drivers; see the [wire contract](../../SPEC.md#本机进程协议与权限).
+`config/extensions.rs` validates declarations from `extensions.json` and computes `depends_on` levels. `extensions/registry.rs` resolves dependencies against registered built-ins and starts processes in level and ID order. `extensions/process/adapters.rs` checks protocol v4 before decoding contributions. `extensions/mod.rs` defines the native `ModelProvider` SPI. The process adapter binds Runtime models independently of external Agent drivers; see the [wire contract](../../SPEC.md#本机进程协议与权限).
 
 `backend.rs` defines the `HistoryBackend` trait and its `JournalHistory` / `MemoryHistory` implementations (releasing in-memory loaded buffers cleanly on `session.unload` while keeping cold reads available); `resources.rs` defines the immutable `ResourceResolver` and external-agent execution/compaction ports. `extensions/registry.rs` holds package records and a shared tool binding index for built-in and process tools. `extensions/supervisor.rs` manages admission, leases and retirement per generation. `turn_binding.rs` contains active-Turn authority, while `collaboration.rs` and `team/` implement single-track team collaboration and handoff. Public crate-root exports remain available. Agent shutdown uses the existing strategy type, with monotonic graceful-to-force progression, instead of a numeric phase convention.
 
@@ -63,9 +63,10 @@ Shared core test fixtures live in `session/tests/support.rs` and `tests/`.
 
 `Host::open_persistent(path, initial_settings, resources).await` acquires the exclusive data root before constructing executable owners. A new root saves its identity; an existing root uses its saved Host ID and supported settings. Each open receives a fresh incarnation. The name-only `HostSettings` is an embedding construction convenience, converted to the single complete `HostConfig` disk shape. Directory composition uses `Host::open_directory_configured(data_root, config_dir, prepare)` and the `runtime_resources` builder. It reads current directory values on every startup; `open_configured` remains the separate programmatic embedding entry. Config queries, immutable resource catalogs, and accepted reload publication belong to Host; raw keys and execution handles are never stored in the record.
 
-Storage discovers Session metadata once and groups IDs by recorded Agent
-ownership. Host constructs its direct Agents and hands each only its discovered
-children; the Agent initializes Session metadata. History remains unloaded until
+Host loads Session metadata once into `host/registry.rs` by stable `SessionId`.
+Agent membership follows the current binding. `host/rebind.rs` coordinates the
+preview, reservation and publication with `session/rebind.rs`. An uncertain
+sync fences the binding until reconciliation. History remains unloaded until
 the Session validates it. Execution handles, queues, pauses, Load IDs, active
 Turns and tool processes are never reconstructed. Closed Sessions remain closed.
 
@@ -79,8 +80,7 @@ independent. Identity records use schema 3 and flat `agents/<id>.json` plus
 
 An untrusted or unknown Session owner makes discovery fail. Once ownership is
 known, invalid child configuration/history is exposed via the existing load
-failure facts without hiding healthy siblings. Unavailable defaults are not
-replaced automatically. Unsupported data is never overwritten with defaults.
+failure facts without hiding healthy siblings. Unsupported data is never overwritten with defaults.
 
 P/P, P/M and M/M are supported. M/P is rejected. Memory descendants of a persistent Host retain its root lease during accepted work but create no identity/history files of their own.
 
@@ -88,13 +88,13 @@ P/P, P/M and M/M are supported. M/P is rejected. Memory descendants of a persist
 
 - `create_agent_async` and `create_session_async` register owned work before disk I/O. Aborting the caller's wait or revoking its connection does not cancel that work. The returned receipt describes actual completed creation steps, partial failure, and initial-message delivery facts. An accepted initial message may still have an independently running Turn.
 - Every creation invocation has independent work state. `operation_id` is correlation data, not an idempotency or replay key; creation calls return their concrete `AgentCreateReceipt` / `SessionCreateReceipt` directly without a retained `Receipt` polling store. Published object/message IDs are never borrowed from another invocation.
-- `update_agent_async`, `update_session_async` and `set_default_session_async` own accepted saves through disk confirmation and in-memory metadata commit even after the caller stops waiting. Failed writes return `Err(Fault)` and keep prior metadata intact; successful commits preserve concurrent lifecycle changes. Agent metadata changes are accepted in Active/Stopped, not while initialization or stop is still running.
+- `update_agent_async` and `update_session_async` own accepted saves through disk confirmation and in-memory metadata commit even after the caller stops waiting. Failed writes return `Err(Fault)` and keep prior metadata intact; successful commits preserve concurrent lifecycle changes. Agent metadata changes are accepted in Active/Stopped, not while initialization or stop is still running.
 - `load_session` accepts owned loading work and refuses to overwrite unconfirmed history or clear a write fault. `resume` validates required unloaded history even with an empty inbox; a write fault instead uses the verified append-recovery path, including an empty retained tail. Uncertain writes stay blocked. A later explicit pause wins over an earlier pending resume. Inspect the Session snapshot/subscription for completion and its real blocking fault. Closed never reopens.
-- `close_session` fences reception and starts owned close work. The direct Agent confirms clearing its durable default before the Session saves and publishes `closed`. Failure leaves a visible `closing` state and the original save context. A memory default is represented as null on disk and is never recreated on restart.
+- `close_session` fences reception and starts owned close work. The Session saves and publishes `closed`. Failure leaves a visible `closing` state and the original save context.
 - `shutdown` returns the canonical immediate actual strategy/lifecycle receipt, then owns graceful draining or force cancellation, joins, saves and resource release. Both strategies retain history write faults and unconfirmed tails as shutdown blockers, including when execution has already settled. Explicit force can upgrade graceful; repeated requests report current facts without restarting work or retrying saves. Paused backlog remains observable while draining.
 - `stop_agent` fences new execution/creation and waits for its accepted work and children. Child state changes wake the parent's aggregate without cross-owner state access. `start_agent` resumes Stopped or is a no-op for Active; it cannot promote unfinished Creating/Stopping/retirement states.
 
-Creation uses `create_agent_async` and `create_session_async` for both storage modes and requires a live Tokio runtime. The synchronous configuration/default convenience entries remain available for memory ownership without a runtime. Persistent mutation uses the asynchronous entries; it never silently substitutes a memory backend. A completed creation or metadata waiter follows retirement of that temporary worker. A completed Turn snapshot or accepted stop/close/shutdown receipt is not a task-join promise. Host `stopped` requires the actual descendant and resource-release barriers.
+Creation uses `create_agent_async` and `create_session_async` for both storage modes and requires a live Tokio runtime. The synchronous configuration convenience entries remain available for memory ownership without a runtime. Persistent mutation uses the asynchronous entries; it never silently substitutes a memory backend. A completed creation or metadata waiter follows retirement of that temporary worker. A completed Turn snapshot or accepted stop/close/shutdown receipt is not a task-join promise. Host `stopped` requires the actual descendant and resource-release barriers.
 
 
 ## Canonical direct controls
@@ -136,7 +136,7 @@ All disk work runs outside owner/access locks. The backend's separate disk-only 
 
 The data-root lease lasts through accepted work, including memory execution and detached caller waits. It does not serialize unrelated Sessions. Controlled Host shutdown retains the directory through genuine joins, pending saves and cleanup, then drops the resource graph even if old observers or Host handles remain. Persistent Sessions are not implicitly closed or deleted.
 
-Closed memory Sessions are removed only after their work and resources retire. Their results and body reads then return missing-source Faults, not retained tombstones. Empty memory Agents retire at the same owner boundary that admits new child creation; persistent Agents remain. An ordinary completed/cancelled Turn or a retained inbox does not by itself reclaim a Session.
+Closed memory Sessions are removed only after their work and resources retire. Their results and body reads then return missing-source Faults, not retained tombstones. Empty memory Agents retire at the same owner boundary that admits new Session creation; persistent Agents remain. An ordinary completed/cancelled Turn or a retained inbox does not by itself reclaim a Session.
 
 The first version has no recovery entry for an unpublished creation whose necessary save failed. Such failures cannot be relabeled successful controlled shutdown, and repeated shutdown is not a retry. Dropping the final root `Arc<Host>` after an already-failed save without controlled shutdown is uncontrolled instance destruction, not a `stopped` claim. No permanent self-retention architecture is provided for that case.
 
@@ -151,7 +151,7 @@ in `../../CHANGELOG.md`, not inferred from those older counts.
 
 Current owner modules implement configuration/reload, explicit owned deletion,
 canonical controls, delegation/result handoff, output/event reads, compact
-single-ledger event-push `usage.query` (`usage/index.json` schema v6, with in-place label anonymization on deletion/retirement), and running approval interaction answers.
+single-ledger event-push `usage.query` (`usage/index.json` schema v7, with in-place label anonymization on deletion/retirement), and running approval interaction answers.
 `crates/host` provides the shared typed/stdio/WSS routes. These implementation
 boundaries do not claim actual TUI integration.
 
@@ -256,7 +256,7 @@ logging and network. It never starts with saved defaults and reloads afterward.
 
 Declared Agent keys live in optional `configuration_source` owner metadata,
 separate from native `AgentConfig`. The first Agent save binds the key. Later
-startup/reload reuses that identity and does not recreate its default Session.
+startup/reload reuses that identity without creating another Session.
 Missing declarations fail before startup writes or reload publication, retaining
 existing records and the running configuration. File-managed Agents reject ordinary
 configuration/name updates. Explicit deletion keeps the existing lifecycle and exact

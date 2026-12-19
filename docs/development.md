@@ -1,7 +1,7 @@
 # Development, Testing & Release Guide
 
 > - **Purpose**: Operational playbook for quality gates, test environment caveats, native CI setup, and paired Host-TUI release packaging. Engineering rules live in [docs/rules.md](rules.md).
-> - **Baseline**: `0.24.0` · **Updated**: `2026-12-18`
+> - **Baseline**: `0.26.1` · **Updated**: `2026-12-19`
 > - **Update when**: Quality-gate commands, test environment caveats, CI jobs, or release/packaging steps change.
 
 ## Table of Contents
@@ -108,8 +108,11 @@ bits on Unix.
 1. Bump workspace version and internal crate dependency pins in `Cargo.toml`;
    update `Cargo.lock`, `CHANGELOG.md`, and affected docs.
 2. Pass full checks, then (once authorized) commit and push `minicore-host` to `origin`.
-3. In `../minicore-tui`, pin all 5 direct `minicore-host*` dependencies in `Cargo.toml`
+3. Pin `../minicore-extension` to that Host revision, refresh its lockfile and
+   verify the v4 integration. Publish only with explicit authorization.
+4. In `../minicore-tui`, pin `minicore-ext-agy` to the matching published Extension
+   revision and all 5 direct `minicore-host*` dependencies in `Cargo.toml`
    (`minicore-host`, `minicore-host-core`, `minicore-host-protocol`, `minicore-host-runtime`,
    `minicore-host-provider`) to the exact pushed `minicore-host` commit SHA (never commit
    local `[patch]` overrides), refresh `Cargo.lock` against GitHub, pass full TUI checks,
-   and push `minicore-tui`.
+   and push `minicore-tui` only with explicit authorization.

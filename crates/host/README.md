@@ -1,7 +1,7 @@
 # MiniCore Host executable and transports
 
 > - **Purpose**: Standalone Host startup, built-ins and transport ownership.
-> - **Baseline**: `0.25.0` · **Updated**: `2026-12-19`
+> - **Baseline**: `0.26.1` · **Updated**: `2026-12-19`
 > - **Update when**: Changing the executable, built-ins or transport behavior.
 
 `minicore-host` assembles the existing Host owners, canonical persistent storage,
@@ -91,7 +91,7 @@ isolation; already running children are unchanged. See the
 [local-tool boundary](../host-core/README.md).
 
 A Host file with empty models and no Agent declarations permits management only.
-Each declared Agent is created with its default Session, without a task message.
+Each declared Agent is created with an initial Session, without a task message.
 Additional dynamic Agents and Sessions use canonical RPC. On stdio, send
 one UTF-8 JSON-RPC object per LF-terminated line and first complete `initialize`
 with `{}`. Stdout is reserved exclusively for protocol frames, including during
@@ -244,7 +244,7 @@ binaries remain separate so each can install its own process-global subscriber.
   returns the same typed method results through JSON-RPC.
 - `HostClient::wss(url, tls, access_key, options)` establishes authenticated WSS
   with one deadline covering TCP, verified TLS, WebSocket setup and initialization.
-- `client.session(SessionRef)` bundles only a target address and a shared client.
+- `client.session(SessionTarget)` bundles only a target address and a shared client.
   It creates no registration ID, authority claim or server-side current Session.
   Different Session contexts can issue concurrent calls on the same connection.
 - Cloning a client shares that connection. `close()` invalidates all its clones;
@@ -310,7 +310,8 @@ carry `target` plus that method's ordinary fields in `params`. For example:
   "id": "transport-17",
   "method": "session.pause",
   "params": {
-    "target": { "agent_id": "<AgentId>", "session_id": "<SessionId>" },
+    "target": { "session_id": "<SessionId>" },
+    "binding": { "mode": "revision", "binding_revision": 1 },
     "operation_id": "<OperationId>"
   }
 }
@@ -336,7 +337,7 @@ directly in the receipt's `result`.
 
 ## Implemented routing scope
 
-`SUPPORTED_METHODS` contains all 57 SPEC §8 resource routes:
+`SUPPORTED_METHODS` contains all 60 SPEC §8 resource routes:
 
 - Host: `host.info`, `host.config.get`, `host.reload`, `host.shutdown`, `host.extensions`.
 - Extensions: `extension.call` requires operation right and follows the command's `host` or `session` scope. Command-specific pagination or versioning belongs in `args` and returned `data`.
@@ -346,7 +347,8 @@ directly in the receipt's `result`.
 - Session workspace: `workspace.files`, `workspace.status`.
 - Changes: `changes.list`, `changes.diff`.
 - Agent: `agent.create`, `agent.get`, `agent.list`, `agent.update`, `agent.start`,
-  `agent.stop`, `agent.set_default_session`, `agent.delete`.
+  `agent.stop`, `agent.delete`.
+- Binding and team: `session.rebind.preview`, `session.rebind`, `session.reconcile`, `team.retire_scope`.
 - Session: `session.create`, `session.get`, `session.list`, `session.update`, `session.state`,
   `session.load`, `session.unload`, `session.pause`, `session.resume`,
   `session.cancel`, `session.close`, `session.delete`, `session.history.read`,
@@ -395,7 +397,7 @@ Missing/reclaimed sources return the real owner's Fault, not an empty success.
 `HostClient::config`, `models` and `tools` use the same operation table and real
 Host configuration owners on all three connections. `host.config.get` and
 `model.list` take `{}`. `tool.list` takes `{}` for available tools, or
-`{ "target": AgentRef }` / `{ "target": SessionRef }` for that owner's committed
+`{ "target": AgentRef }` / `{ "target": SessionTarget }` for that owner's committed
 enabled selection. `ToolListRequest` and `ToolListTarget` are protocol query DTOs, reexported here
 for the existing typed API.
 Mixed or incomplete references are rejected, and an Agent's Host qualifier is
@@ -467,8 +469,8 @@ programmatic embeddings without a directory binding. See the
 `Host::session_compact` and `Host::session_compact_cancel`. Independent RPC calls
 use the same flat target and operation fields as other Session controls:
 
-- `session.compact`: `{ target: SessionRef, operation_id: OperationId }`.
-- `session.compact.cancel`: `{ target: SessionRef, operation_id: OperationId,
+- `session.compact`: `{ target: SessionTarget, binding: BindingExpectation, operation_id: OperationId }`.
+- `session.compact.cancel`: `{ target: SessionTarget, binding: BindingExpectation, operation_id: OperationId,
   target_operation_id: OperationId }`.
 
 The cancellation has its own operation ID and explicitly targets the original
@@ -584,10 +586,10 @@ They are not live-provider or CLI/TUI validation.
 
 ## Exact interaction answers
 
-`SessionClient::answer_interaction` accepts `InteractionAnswerRequest { target,
+`SessionClient::answer_interaction` accepts `InteractionAnswerRequest { target, binding,
 operation_id, interaction_id, decision }` where `decision` is
 `ApprovalDecision` (`"allow_once" | "deny"`). RPC parameters are `{ target:
-SessionRef, operation_id, interaction_id, decision }`. The owner resolves the
+SessionTarget, binding: BindingExpectation, operation_id, interaction_id, decision }`. The owner resolves the
 public ID to its original Runtime waiting point, validates current operation
 rights and identities, and invokes that real slot exactly once. An answered
 `InteractionAnswerReceipt` means the slot accepted the answer, not tool/Turn
@@ -604,8 +606,8 @@ control call returns, with no Session lock held across the Runtime call or wait.
 
 `SessionClient::workspace_files`, `workspace_status`, `changes_list` and
 `changes_diff` route through the explicit Session's direct owners. All are
-available to read-only clients. RPC parameters are `{ target: SessionRef,
-request: <workspace request> }`; status takes only `{ target: SessionRef }`.
+available to read-only clients. RPC parameters are `{ target: SessionTarget,
+request: <workspace request> }`; status takes only `{ target: SessionTarget }`.
 Returned `WorkspaceSnapshot<T>` flattens the actual Session identity and puts
 the existing backend result in `data`.
 Filesystem/Git results include the committed `config_revision` that selected
@@ -641,13 +643,13 @@ embedding's own query cancellation; that context also cannot cancel a Turn.
 `SessionClient::delete` and `HostClient::delete_agent` share the same direct-owner
 admission and cleanup through typed calls, stdio and authenticated TLS WSS.
 
-- `session.delete` takes `{ target: SessionRef, operation_id, close?: boolean }`.
+- `session.delete` takes `{ target: SessionTarget, binding: BindingExpectation, operation_id, close?: boolean }`.
   Omitted/false `close` requires an already closed, settled Session. True requests
   normal close, required result/save/tool cleanup and then only its owned data.
 - `agent.delete` takes `{ target: AgentRef, operation_id, scope? }`. Omitted scope
   is `{ "kind": "empty" }`, requiring a stopped Agent with no retained Sessions.
   Explicit cascade is `{ "kind": "sessions", "session_ids": [...], "close": true }`.
-  IDs must exactly cover the current direct children; omission of `close` does
+  IDs must exactly cover the currently bound Sessions; omission of `close` does
   not authorize stopping/closing them. Unknown fields/duplicate IDs are rejected.
 
 The control receipt is formed when its actual owner accepts and fences the
@@ -677,7 +679,7 @@ directory as `WorkspaceRef.path`. `hidden` includes dot-prefixed entries.
 
 Set `include_files: true` to list regular files as well. A file entry carries
 `is_file: true`; directories omit it. For this mode only, optional
-`workspace_session: {agent_id,session_id}` lets Host add that Session's configured
+`workspace_session: SessionId` lets Host add that Session's configured
 workspace to the allowed roots for the read. A Session with no workspace adds
 nothing. Other Sessions, HOME and the process working directory are not
 implicit roots. `workspace.roots` and `workspace.mkdir` are unchanged.

@@ -1,7 +1,7 @@
 # Backend Requirements & Bug Tracker
 
 > - **Purpose**: Active feature roadmap and verified backend bugs owned by `minicore-host` (keep items version-free).
-> - **Baseline**: `0.24.0` · **Updated**: `2026-12-18`
+> - **Baseline**: `0.26.1` · **Updated**: `2026-12-19`
 > - **Update when**: Adding a new Host requirement or verified bug, moving status (`[ ]` / `[-]` / `[x]`), or closing completed work.
 > - **Cross-repo**: Terminal frontend → `../minicore-tui/docs/requirements.md` · Web frontend → `../minicore-web/AGENTS.md`
 > - **Status legend**: `[ ]` Planned · `[-]` In progress · `[x]` Completed
@@ -86,6 +86,7 @@
 
 ## Completed Milestones
 
+- [x] **0.26.1** — Host-owned Sessions, guarded rebind and reconciliation, explicit team retirement, portable history and protocol v4 remote continuity. Usage v7 preserves Session identity across Agent switches.
 - [x] **`H22` [P1] Extension capability parity (`0.24.0`)** — Delivered [process protocol v3](../SPEC.md#本机进程协议与权限), independent driver approval and model grants, native and process model providers, scoped hooks, tool identity, structured logging and source-marked faults. Drivers now support domain-checked resume, steering, observed tool lifecycles, approval, dynamic prompts, context and title updates, and explicit compaction outcomes.
 
 - [x] **`H20` [P1] Local usage ledger only (`0.23.0`)** — Removed `QuotaProvider`, `usage.quota`, quota DTOs, discovery, grants, requirements, process queries and AGY probes. Host retains `usage.query`; AGY account inspection belongs to a frontend plugin modal (TUI `T25`).
@@ -103,9 +104,9 @@
 - [x] **Default model & automatic stale-session fallback** — Use Host `default_model`, or the first configured model if omitted, on startup/reload for open persisted Sessions whose saved model was removed or renamed, leaving valid and closed Sessions untouched.
 - [x] **`F1` [P1] `agent` delegation tool orchestration overhaul (`H2`, `H3`, `H4`, `H7`, `H8`, `H9`, `H10`)**:
   - `create` guides `resource: "session"` (default `memory`) + inline initial `text` (`H8`, `H10`).
-  - `send` adds `target: { kind: "parent" }` and blocks `agent_default` / cross-scope sends inside delegated scopes (`H7`).
+  - `send` adds `target: { kind: "parent" }` and blocks implicit and cross-scope sends inside delegated scopes (`H7`).
   - `inspect` exposes compact default summaries + scope-wide `target: { kind: "team" }` (`H3`) and bounded terminal receipts (`lifecycle: "closed"`, `ephemeral_released: true`) for released `memory` children (`H2`).
   - `wait` uses minimal `(timeout_ms?, members?)` parameters and stays immediately wakeable on any `Steer` input or watched member settlement (`H10`).
   - `team/scope/` enforces the `host.json.max_active_team_members` shared cap (default 12, `H4`) and member spawn permission (`H9`), without per-Lead quotas.
-- [x] **`F2` [P1] Native `usage.query` aggregation engine & derived index** — Added read-only `usage.query` RPC, `HostClient::usage_query`, and single-ledger incremental `data_root/usage/index.json` (schema v6, with in-place label anonymization on deletion/retirement) with `by_model`, `by_key` (`provider · api_key_env` only, never secrets), `daily`, `hourly_tokens` and `top_sessions`.
+- [x] **`F2` [P1] Native `usage.query` aggregation engine & derived index** — Added read-only `usage.query` RPC, `HostClient::usage_query`, and single-ledger incremental `data_root/usage/index.json` (originally schema v6, with in-place label anonymization on deletion/retirement) with `by_model`, `by_key` (`provider · api_key_env` only, never secrets), `daily`, `hourly_tokens` and `top_sessions`.
 - [x] **Per-response telemetry** — Exposed `model` and wall-clock `timing` (`first_token_ms`, `duration_ms`) on `ModelResponseData`.
