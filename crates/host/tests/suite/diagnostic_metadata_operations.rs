@@ -41,7 +41,10 @@ async fn update_and_close_save_errors_preserve_prior_state_and_log_close_failure
             std::fs::create_dir(&metadata).unwrap();
             let operation = OperationId::new().unwrap();
             if closing {
-                session.close(operation.clone(), options()).await.unwrap();
+                session
+                    .close(BindingExpectation::Current {}, operation.clone(), options())
+                    .await
+                    .unwrap();
                 tokio::time::timeout(
                     WAIT,
                     emitted.wait_for(|records| {
@@ -60,7 +63,10 @@ async fn update_and_close_save_errors_preserve_prior_state_and_log_close_failure
                 std::fs::remove_dir(&metadata).unwrap();
                 std::fs::rename(&original, &metadata).unwrap();
                 let retry_op = OperationId::new().unwrap();
-                session.close(retry_op, options()).await.unwrap();
+                session
+                    .close(BindingExpectation::Current {}, retry_op, options())
+                    .await
+                    .unwrap();
                 tokio::time::timeout(WAIT, async {
                     while session.state(options()).await.unwrap().data.lifecycle
                         != SessionLifecycle::Closed
@@ -73,6 +79,7 @@ async fn update_and_close_save_errors_preserve_prior_state_and_log_close_failure
             } else {
                 let err = session
                     .update(
+                        BindingExpectation::Current {},
                         operation.clone(),
                         0,
                         SessionUpdateChanges {
@@ -94,6 +101,7 @@ async fn update_and_close_save_errors_preserve_prior_state_and_log_close_failure
                 std::fs::rename(&original, &metadata).unwrap();
                 let committed = session
                     .update(
+                        BindingExpectation::Current {},
                         OperationId::new().unwrap(),
                         0,
                         SessionUpdateChanges {
@@ -113,7 +121,11 @@ async fn update_and_close_save_errors_preserve_prior_state_and_log_close_failure
                     Some("PRIVATE_METADATA_TITLE")
                 );
                 session
-                    .close(OperationId::new().unwrap(), options())
+                    .close(
+                        BindingExpectation::Current {},
+                        OperationId::new().unwrap(),
+                        options(),
+                    )
                     .await
                     .unwrap();
             }

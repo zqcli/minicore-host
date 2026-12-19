@@ -64,16 +64,22 @@ async fn turn_result_carries_original_bound_config_and_current_host_after_update
     let session = create(&client).await;
     let original = session.info(options(2000)).await.unwrap().config;
     session
-        .send(input("hold the first turn"), options(2000))
+        .send(
+            BindingExpectation::Current {},
+            input("hold the first turn"),
+            options(2000),
+        )
         .await
         .unwrap();
     resources.model.started.acquire().await.unwrap().forget();
     let turn = running(&session).await;
     session
         .update(
+            BindingExpectation::Current {},
             op_id(),
             0,
             SessionUpdateChanges {
+                reset_remote: false,
                 title: NullablePatch::Unchanged,
                 config: SessionConfigPatch {
                     role: Some(Role {
@@ -131,21 +137,31 @@ async fn query_identity_and_values_match_over_real_pipes_for_readonly_and_replac
     let (host, resources) = fixture();
     let operator = HostClient::in_process(host.clone()).unwrap();
     let session = create(&operator).await;
-    let target = session.target().clone();
+    let target = session.target();
     let info = operator.info(options(2000)).await.unwrap();
     let expected = SessionIdentity {
         host_id: info.host_id,
         host_incarnation: info.host_incarnation,
-        agent_id: target.agent_id.clone(),
+        agent_id: session.info(options(2000)).await.unwrap().agent_id,
         session_id: target.session_id.clone(),
     };
     let (reader, server) = stdio_pipes(host.clone()).await;
     assert!(!reader.initial_info().can_operate);
     let observed = reader.session(target.clone());
-    session.pause(op_id(), options(2000)).await.unwrap();
+    session
+        .pause(BindingExpectation::Current {}, op_id(), options(2000))
+        .await
+        .unwrap();
     let mut message = input("actual retained message");
     message.in_reply_to = Some(MessageId::new().unwrap());
-    session.send(message.clone(), options(2000)).await.unwrap();
+    session
+        .send(
+            BindingExpectation::Current {},
+            message.clone(),
+            options(2000),
+        )
+        .await
+        .unwrap();
     let inputs_list = value(observed.inputs(options(2000)).await.unwrap());
     assert_eq!(inputs_list["next_turn"].as_array().unwrap().len(), 1);
     assert_eq!(
@@ -153,7 +169,10 @@ async fn query_identity_and_values_match_over_real_pipes_for_readonly_and_replac
         "actual retained message"
     );
     assert!(inputs_list["next_step"].as_array().unwrap().is_empty());
-    session.resume(op_id(), options(2000)).await.unwrap();
+    session
+        .resume(BindingExpectation::Current {}, op_id(), options(2000))
+        .await
+        .unwrap();
     resources.model.started.acquire().await.unwrap().forget();
     let turn = running(&session).await;
     let state = value(observed.state(options(2000)).await.unwrap());
@@ -164,7 +183,6 @@ async fn query_identity_and_values_match_over_real_pipes_for_readonly_and_replac
         .subscribe(
             SubscribeRequest {
                 scope: SubscriptionScope::Session {
-                    agent_id: target.agent_id.clone(),
                     session_id: target.session_id.clone(),
                 },
                 categories: [EventCategory::State].into_iter().collect(),
@@ -225,15 +243,12 @@ async fn query_identity_and_values_match_over_real_pipes_for_readonly_and_replac
         )
         .await
         .unwrap();
-    let other = reader.session(SessionRef {
-        agent_id: expected.agent_id.clone(),
-        session_id: other.session_id.unwrap(),
-    });
+    let other = reader.session(other.session_id.unwrap());
     assert!(
         matches!(other.turn_result(turn.clone(), options(2000)).await.unwrap_err(), CallError::Business(fault) if fault.kind() == Some(FaultKind::SessionTurnNotFound))
     );
     replacement_session
-        .close(op_id(), options(2000))
+        .close(BindingExpectation::Current {}, op_id(), options(2000))
         .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
@@ -264,8 +279,7 @@ async fn raw_result_keeps_complete_and_partial_indexes_within_one_turn() {
         .subscribe(
             SubscribeRequest {
                 scope: SubscriptionScope::Session {
-                    agent_id: session.target().agent_id.clone(),
-                    session_id: session.target().session_id.clone(),
+                    session_id: session.session_id().clone(),
                 },
                 categories: [EventCategory::Output].into_iter().collect(),
             },
@@ -274,7 +288,11 @@ async fn raw_result_keeps_complete_and_partial_indexes_within_one_turn() {
         .await
         .unwrap();
     session
-        .send(input("first complete request"), options(2000))
+        .send(
+            BindingExpectation::Current {},
+            input("first complete request"),
+            options(2000),
+        )
         .await
         .unwrap();
     resources.model.started.acquire().await.unwrap().forget();
@@ -282,7 +300,10 @@ async fn raw_result_keeps_complete_and_partial_indexes_within_one_turn() {
     let mut identity = None;
     let mut continuation = input("next request, same Turn");
     continuation.mode = MessageMode::Steer;
-    session.send(continuation, options(2000)).await.unwrap();
+    session
+        .send(BindingExpectation::Current {}, continuation, options(2000))
+        .await
+        .unwrap();
     resources.model.finish.add_permits(1);
     resources.model.started.acquire().await.unwrap().forget();
     assert_eq!(running(&session).await, turn);
@@ -304,7 +325,13 @@ async fn raw_result_keeps_complete_and_partial_indexes_within_one_turn() {
     .unwrap();
     let identity = identity.unwrap();
     session
-        .cancel_turn(op_id(), turn.clone(), false, options(2000))
+        .cancel_turn(
+            BindingExpectation::Current {},
+            op_id(),
+            turn.clone(),
+            false,
+            options(2000),
+        )
         .await
         .unwrap();
     let waited = wait_turn(&session, &turn, options(2000)).await.unwrap();
@@ -322,7 +349,7 @@ async fn raw_result_keeps_complete_and_partial_indexes_within_one_turn() {
     );
     let retained_reader = host.connect().unwrap();
     let native = host
-        .turn_result_snapshot(&retained_reader.caller(), session.target(), &turn)
+        .turn_result_snapshot(&retained_reader.caller(), &session.target(), &turn)
         .await
         .unwrap();
     assert_eq!(value(&native), value(&waited));
@@ -391,7 +418,11 @@ async fn sdk_drop_cleanup_reply_proves_both_pipe_close_orders() {
         let owner = HostClient::in_process(host.clone()).unwrap();
         let session = create(&owner).await;
         session
-            .send(input("real work survives observer cleanup"), options(2000))
+            .send(
+                BindingExpectation::Current {},
+                input("real work survives observer cleanup"),
+                options(2000),
+            )
             .await
             .unwrap();
         resources.model.started.acquire().await.unwrap().forget();
@@ -425,7 +456,7 @@ async fn sdk_drop_cleanup_reply_proves_both_pipe_close_orders() {
             .subscribe(
                 SubscribeRequest {
                     scope: SubscriptionScope::Turn {
-                        session_id: session.target().session_id.clone(),
+                        session_id: session.session_id().clone(),
                         turn_id: turn.clone(),
                     },
                     categories: [EventCategory::Completion].into_iter().collect(),

@@ -98,6 +98,7 @@ pub struct FixtureResources {
     pub model: Arc<FixtureModel>,
     pub resolve_failure: AtomicBool,
     pub validate_calls: AtomicUsize,
+    pub fail_validation: AtomicUsize,
     pub gate: Mutex<Option<(usize, Arc<ValidationGate>)>>,
 }
 impl ResourceResolver for FixtureResources {
@@ -109,7 +110,9 @@ impl ResourceResolver for FixtureResources {
         {
             gate.block();
         }
-        if config.model.as_str() == "fixture/model" {
+        if config.model.as_str() == "fixture/model"
+            && self.fail_validation.load(Ordering::SeqCst) != number
+        {
             Ok(())
         } else {
             Err(Fault::new(
@@ -127,6 +130,7 @@ impl ResourceResolver for FixtureResources {
                 ));
             }
             Ok(BoundResources {
+                replay_origin: None,
                 execution: ExecutionConfig::new(
                     self.model.clone(),
                     ReasoningPreference::Auto,
@@ -158,6 +162,7 @@ pub fn fixture() -> (Arc<Host>, Arc<FixtureResources>) {
         model,
         resolve_failure: AtomicBool::new(false),
         validate_calls: AtomicUsize::new(0),
+        fail_validation: AtomicUsize::new(0),
         gate: Mutex::new(None),
     });
     (Host::memory(resources.clone()).unwrap(), resources)
@@ -170,7 +175,6 @@ pub fn create_request() -> AgentCreate {
         name: "transport fixture".into(),
         mode: StorageMode::Memory,
         config,
-        default_session: None,
         initial_message: None,
     }
 }
@@ -195,10 +199,7 @@ pub async fn create(client: &HostClient) -> SessionClient {
         .create_agent(create_request(), options(2_000))
         .await
         .unwrap();
-    client.session(SessionRef {
-        agent_id: receipt.agent_id.unwrap(),
-        session_id: receipt.session_id.unwrap(),
-    })
+    client.session(receipt.session_id.unwrap())
 }
 pub async fn stdio(host: Arc<Host>) -> (HostClient, JoinHandle<std::io::Result<()>>) {
     let (client, server) = tokio::io::duplex(256);

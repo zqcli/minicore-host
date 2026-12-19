@@ -73,7 +73,10 @@ async fn seed(
     for idx in 0..2 {
         let mut message = input();
         message.text = BODY.repeat(65);
-        session.send(message, options()).await.unwrap();
+        session
+            .send(BindingExpectation::Current {}, message, options())
+            .await
+            .unwrap();
         assert_eq!(
             latest_result(&session, idx).await.info().unwrap().outcome,
             Some(TurnOutcome::Completed)
@@ -83,7 +86,11 @@ async fn seed(
 }
 async fn compact(session: &SessionClient) -> CompactReceipt {
     session
-        .compact(OperationId::new().unwrap(), options())
+        .compact(
+            BindingExpectation::Current {},
+            OperationId::new().unwrap(),
+            options(),
+        )
         .await
         .unwrap()
 }
@@ -149,9 +156,11 @@ async fn enable_automatic(session: &SessionClient) {
     execution.compaction.enabled = true;
     session
         .update(
+            BindingExpectation::Current {},
             OperationId::new().unwrap(),
             0,
             SessionUpdateChanges {
+                reset_remote: false,
                 config: SessionConfigPatch {
                     execution: Some(execution),
                     ..Default::default()
@@ -183,7 +192,7 @@ async fn enable_automatic(session: &SessionClient) {
 struct QueryTarget {
     host: Weak<Host>,
     caller: CallerContext,
-    session: SessionRef,
+    session: SessionTarget,
 }
 #[derive(Default)]
 struct Probe {
@@ -192,7 +201,7 @@ struct Probe {
     blocked: Mutex<Vec<&'static str>>,
 }
 impl Probe {
-    fn arm(&self, host: &Arc<Host>, caller: CallerContext, session: SessionRef) {
+    fn arm(&self, host: &Arc<Host>, caller: CallerContext, session: SessionTarget) {
         *self.target.lock().unwrap() = Some(QueryTarget {
             host: Arc::downgrade(host),
             caller,
@@ -327,11 +336,11 @@ async fn real_compaction_boundaries_preserve_original_saves_identities_and_lock_
         let root = directory.path().join("persistent");
         let (host, _client, session) = seed(&http, Some(&root)).await;
         let connection = host.connect().unwrap();
-        probe.arm(&host, connection.caller(), session.target().clone());
+        probe.arm(&host, connection.caller(), session.target());
         let accepted = compact(&session).await;
         utility_started(&http).await;
         let rejected = session
-            .compact(OperationId::new().unwrap(), options())
+            .compact(BindingExpectation::Current {}, OperationId::new().unwrap(), options())
             .await
             .unwrap_err();
         assert!(
@@ -370,7 +379,7 @@ async fn real_compaction_boundaries_preserve_original_saves_identities_and_lock_
         std::fs::remove_file(&history).unwrap();
         std::fs::rename(&original, &history).unwrap();
         session
-            .resume(OperationId::new().unwrap(), options())
+            .resume(BindingExpectation::Current {}, OperationId::new().unwrap(), options())
             .await
             .unwrap();
         let unblocked = state_where(&session, |state| state.data.block_reason.is_none()).await;
@@ -401,12 +410,12 @@ async fn real_compaction_boundaries_preserve_original_saves_identities_and_lock_
         let http = Http::start(replies([response(SUMMARY, Some(gate))])).await;
         let (host, _client, session) = seed(&http, None).await;
         let connection = host.connect().unwrap();
-        probe.arm(&host, connection.caller(), session.target().clone());
+        probe.arm(&host, connection.caller(), session.target());
         let cancelled = compact(&session).await;
         utility_started(&http).await;
         let cancel_operation = OperationId::new().unwrap();
         let claim = session
-            .cancel_compact(cancel_operation.clone(), cancelled.operation_id.clone(), options())
+            .cancel_compact(BindingExpectation::Current {}, cancel_operation.clone(), cancelled.operation_id.clone(), options())
             .await
             .unwrap();
         assert!(claim.result.cancel_claimed);
@@ -418,6 +427,7 @@ async fn real_compaction_boundaries_preserve_original_saves_identities_and_lock_
         );
         let repeated = session
             .cancel_compact(
+                BindingExpectation::Current {},
                 OperationId::new().unwrap(),
                 cancelled.operation_id.clone(),
                 options(),
@@ -447,9 +457,9 @@ async fn real_compaction_boundaries_preserve_original_saves_identities_and_lock_
         let (host, _client, session) = seed(&http, None).await;
         enable_automatic(&session).await;
         let connection = host.connect().unwrap();
-        probe.arm(&host, connection.caller(), session.target().clone());
+        probe.arm(&host, connection.caller(), session.target());
         let prior = finished_count(&session).await;
-        session.send(input(), options()).await.unwrap();
+        session.send(BindingExpectation::Current {}, input(), options()).await.unwrap();
         let turn = latest_result(&session, prior).await;
         assert_eq!(
             turn.info().unwrap().outcome,
@@ -469,7 +479,7 @@ async fn real_compaction_boundaries_preserve_original_saves_identities_and_lock_
         let (host, _client, session) = seed(&http, None).await;
         enable_automatic(&session).await;
         let prior = finished_count(&session).await;
-        session.send(input(), options()).await.unwrap();
+        session.send(BindingExpectation::Current {}, input(), options()).await.unwrap();
         let automatic_failure = latest_result(&session, prior).await;
         assert_eq!(
             automatic_failure.info().unwrap().outcome,
@@ -516,7 +526,7 @@ async fn real_compaction_boundaries_preserve_original_saves_identities_and_lock_
         let root = directory.path().join("automatic-save");
         let (host, _client, session) = seed(&http, Some(&root)).await;
         enable_automatic(&session).await;
-        session.send(input(), options()).await.unwrap();
+        session.send(BindingExpectation::Current {}, input(), options()).await.unwrap();
         utility_started(&http).await;
         let automatic_save_turn = active_turn(&session).await;
         let automatic_history = root
@@ -560,7 +570,7 @@ async fn real_compaction_boundaries_preserve_original_saves_identities_and_lock_
         std::fs::remove_file(&automatic_history).unwrap();
         std::fs::rename(&original, &automatic_history).unwrap();
         session
-            .resume(OperationId::new().unwrap(), options())
+            .resume(BindingExpectation::Current {}, OperationId::new().unwrap(), options())
             .await
             .unwrap();
         let unblocked = state_where(&session, |state| state.data.block_reason.is_none()).await;

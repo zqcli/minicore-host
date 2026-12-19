@@ -195,10 +195,7 @@ async fn file_picker_uses_session_workspace_and_configured_roots_across_transpor
             path: workspace.path().to_str().unwrap().into(),
         });
         let created = operator.create_agent(create, options()).await.unwrap();
-        let target = SessionRef {
-            agent_id: created.agent_id.unwrap(),
-            session_id: created.session_id.unwrap(),
-        };
+        let target = created.session_id.unwrap();
         let browse = |path: &Path| DirectoryListRequest {
             include_files: true,
             workspace_session: Some(target.clone()),

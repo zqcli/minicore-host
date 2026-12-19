@@ -11,8 +11,11 @@ use std::{
 
 async fn exercise(client: HostClient, reader: HostClient, resources: Arc<FixtureResources>) {
     let session = create(&client).await;
-    let readonly = reader.session(session.target().clone());
-    session.pause(op_id(), options(2000)).await.unwrap();
+    let readonly = reader.session(session.target());
+    session
+        .pause(BindingExpectation::Current {}, op_id(), options(2000))
+        .await
+        .unwrap();
     let validations = resources.validate_calls.load(Ordering::SeqCst);
     let empty = session.context(options(2000)).await.unwrap();
     assert_eq!(empty.source.session_id, session.target().session_id);
@@ -29,7 +32,11 @@ async fn exercise(client: HostClient, reader: HostClient, resources: Arc<Fixture
         None
     );
     session
-        .send(input("queued, not context history"), options(2000))
+        .send(
+            BindingExpectation::Current {},
+            input("queued, not context history"),
+            options(2000),
+        )
         .await
         .unwrap();
     let queued = session.context(options(2000)).await.unwrap();
@@ -44,7 +51,10 @@ async fn exercise(client: HostClient, reader: HostClient, resources: Arc<Fixture
     assert_eq!(resources.validate_calls.load(Ordering::SeqCst), validations);
     assert_eq!(resources.model.calls.load(Ordering::SeqCst), 0);
 
-    session.resume(op_id(), options(2000)).await.unwrap();
+    session
+        .resume(BindingExpectation::Current {}, op_id(), options(2000))
+        .await
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(3), resources.model.started.acquire())
         .await
         .unwrap()
@@ -55,9 +65,11 @@ async fn exercise(client: HostClient, reader: HostClient, resources: Arc<Fixture
     execution.compaction.enabled = false;
     session
         .update(
+            BindingExpectation::Current {},
             op_id(),
             0,
             SessionUpdateChanges {
+                reset_remote: false,
                 title: NullablePatch::Unchanged,
                 config: SessionConfigPatch {
                     execution: Some(execution),
@@ -140,16 +152,16 @@ async fn cold_persistent_context_stays_null_until_explicit_owner_load_over_stdio
     let mut request = create_request();
     request.mode = StorageMode::Persistent;
     let created = client.create_agent(request, options(5000)).await.unwrap();
-    let session = client.session(SessionRef {
-        agent_id: created.agent_id.unwrap(),
-        session_id: created.session_id.unwrap(),
-    });
+    let session = client.session(created.session_id.unwrap());
     let before = session.context(options(2000)).await.unwrap();
     assert!(!before.data.history_loaded);
     assert!(before.data.history.is_none());
     assert_eq!(value(&before)["data"]["history"], serde_json::Value::Null);
     assert_eq!(resources.model.calls.load(Ordering::SeqCst), 0);
-    session.load(op_id(), options(2000)).await.unwrap();
+    session
+        .load(BindingExpectation::Current {}, op_id(), options(2000))
+        .await
+        .unwrap();
     let loaded = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             let context = session.context(options(2000)).await.unwrap();

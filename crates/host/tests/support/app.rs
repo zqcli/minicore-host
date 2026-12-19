@@ -79,10 +79,10 @@ pub fn shutdown(strategy: &str) -> Value {
     json!({ "operation_id": OperationId::new().unwrap(), "strategy": strategy })
 }
 pub fn message(target: &Value, text: &str) -> Value {
-    json!({ "target": { "kind":"session", "agent_id":target["agent_id"], "session_id":target["session_id"] }, "message_id": MessageId::new().unwrap(), "mode":"follow_up", "text":text })
+    json!({ "target": target, "binding":{"mode":"current"}, "message_id": MessageId::new().unwrap(), "mode":"follow_up", "text":text })
 }
 pub fn target(receipt: &Value) -> Value {
-    json!({"agent_id": receipt["agent_id"], "session_id": receipt["session_id"]})
+    json!({"session_id": receipt["session_id"]})
 }
 
 #[derive(Default)]

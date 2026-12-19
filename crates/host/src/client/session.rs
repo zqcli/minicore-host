@@ -11,24 +11,136 @@ use minicore_host_protocol::*;
 #[derive(Clone)]
 pub struct SessionClient {
     pub(crate) client: HostClient,
-    pub(crate) target: SessionRef,
+    pub(crate) session_id: SessionId,
 }
 impl SessionClient {
-    pub fn target(&self) -> &SessionRef {
-        &self.target
+    pub fn session_id(&self) -> &SessionId {
+        &self.session_id
+    }
+    pub fn target(&self) -> SessionTarget {
+        self.session_id().into()
     }
     pub async fn send(
         &self,
+        binding: BindingExpectation,
         request: MessageInput,
         options: CallOptions,
     ) -> Result<MessageAccepted, CallError> {
+        self.send_message(binding, request, None, None, options)
+            .await
+    }
+    pub async fn send_message(
+        &self,
+        binding: BindingExpectation,
+        request: MessageInput,
+        history_scope: Option<HistoryScope>,
+        bootstrap_fit: Option<BootstrapFitPolicy>,
+        options: CallOptions,
+    ) -> Result<MessageAccepted, CallError> {
         self.client
-            .send(SendMessage::new(request, self.target.clone()), options)
+            .send_message(
+                SendMessage {
+                    binding,
+                    history_scope,
+                    bootstrap_fit,
+                    ..SendMessage::new(request, self.target())
+                },
+                options,
+            )
+            .await
+    }
+    pub async fn rebind_preview(
+        &self,
+        target_agent_id: AgentId,
+        overrides: RebindOverrides,
+        options: CallOptions,
+    ) -> Result<SessionRebindPreview, CallError> {
+        self.client
+            .session_rebind_preview(
+                SessionRebindPreviewRequest {
+                    target: self.target(),
+                    target_agent_id,
+                    overrides,
+                },
+                options,
+            )
+            .await
+    }
+    /// Apply exactly the previewed candidate, preserving its optimistic checks.
+    pub async fn rebind(
+        &self,
+        operation_id: OperationId,
+        preview: SessionRebindPreview,
+        options: CallOptions,
+    ) -> Result<SessionRebindReceipt, CallError> {
+        if preview.session_id != self.session_id {
+            return Err(CallError::Protocol {
+                message: "rebind preview belongs to another Session".into(),
+            });
+        }
+        self.client
+            .session_rebind(
+                SessionRebindRequest {
+                    target: self.target(),
+                    operation_id,
+                    target_agent_id: preview.target_agent_id,
+                    expected_host_incarnation: preview.host_incarnation,
+                    expected_host_config_revision: preview.host_config_revision,
+                    binding: BindingExpectation::Revision {
+                        binding_revision: preview.binding_revision,
+                    },
+                    expected_session_config_revision: preview.session_config_revision,
+                    expected_target_agent_config_revision: preview.target_agent_config_revision,
+                    expected_route_generation: preview.route_generation,
+                    expected_history_position: preview.history_position,
+                    overrides: preview.overrides,
+                },
+                options,
+            )
+            .await
+    }
+    pub async fn reconcile(
+        &self,
+        host_incarnation: HostIncarnation,
+        operation_id: OperationId,
+        reconcile_operation_id: OperationId,
+        options: CallOptions,
+    ) -> Result<SessionReconcileReceipt, CallError> {
+        self.client
+            .session_reconcile(
+                SessionReconcileRequest {
+                    target: self.target(),
+                    host_incarnation,
+                    operation_id,
+                    reconcile_operation_id,
+                },
+                options,
+            )
+            .await
+    }
+    pub async fn retire_team_scope(
+        &self,
+        binding: BindingExpectation,
+        operation_id: OperationId,
+        drain_handoffs: bool,
+        options: CallOptions,
+    ) -> Result<TeamRetireScopeReceipt, CallError> {
+        self.client
+            .team_retire_scope(
+                TeamRetireScopeRequest {
+                    target: self.target(),
+                    binding,
+                    operation_id,
+                    drain_handoffs,
+                },
+                options,
+            )
             .await
     }
     /// Changes commit as one candidate. A running Turn keeps its old binding.
     pub async fn update(
         &self,
+        binding: BindingExpectation,
         operation_id: OperationId,
         expected_config_revision: ConfigRevision,
         changes: SessionUpdateChanges,
@@ -37,7 +149,8 @@ impl SessionClient {
         self.client
             .call(
                 UpdateSession(SessionUpdateRequest {
-                    target: self.target.clone(),
+                    target: self.target(),
+                    binding,
                     operation_id,
                     expected_config_revision,
                     changes,
@@ -48,6 +161,7 @@ impl SessionClient {
     }
     pub async fn remove_input(
         &self,
+        binding: BindingExpectation,
         operation_id: OperationId,
         message_id: MessageId,
         expected_controller_revision: Option<ControllerRevision>,
@@ -56,7 +170,8 @@ impl SessionClient {
         self.client
             .call(
                 RemoveInput(InputRemoveRequest {
-                    target: self.target.clone(),
+                    target: self.target(),
+                    binding,
                     operation_id,
                     message_id,
                     expected_controller_revision,
@@ -70,13 +185,15 @@ impl SessionClient {
     /// later progress from Session state; abandoning this wait does not cancel it.
     pub async fn compact(
         &self,
+        binding: BindingExpectation,
         operation_id: OperationId,
         options: CallOptions,
     ) -> Result<CompactReceipt, CallError> {
         self.client
             .call(
                 CompactSession(CompactRequest {
-                    target: self.target.clone(),
+                    target: self.target(),
+                    binding,
                     operation_id,
                 }),
                 options,
@@ -88,6 +205,7 @@ impl SessionClient {
     /// rollback of an already committed history replacement.
     pub async fn cancel_compact(
         &self,
+        binding: BindingExpectation,
         operation_id: OperationId,
         target_operation_id: OperationId,
         options: CallOptions,
@@ -95,7 +213,8 @@ impl SessionClient {
         self.client
             .call(
                 CancelCompact(CompactCancelRequest {
-                    target: self.target.clone(),
+                    target: self.target(),
+                    binding,
                     operation_id,
                     target_operation_id,
                 }),
@@ -105,6 +224,7 @@ impl SessionClient {
     }
     pub async fn cancel(
         &self,
+        binding: BindingExpectation,
         operation_id: OperationId,
         keep_inbox: bool,
         options: CallOptions,
@@ -112,7 +232,8 @@ impl SessionClient {
         self.client
             .call(
                 CancelSession(SessionCancelRequest {
-                    target: self.target.clone(),
+                    target: self.target(),
+                    binding,
                     operation_id,
                     keep_inbox,
                 }),
@@ -122,13 +243,15 @@ impl SessionClient {
     }
     pub async fn close(
         &self,
+        binding: BindingExpectation,
         operation_id: OperationId,
         options: CallOptions,
     ) -> Result<SessionCloseReceipt, CallError> {
         self.client
             .call(
                 CloseSession(SessionCloseRequest {
-                    target: self.target.clone(),
+                    target: self.target(),
+                    binding,
                     operation_id,
                 }),
                 options,
@@ -138,6 +261,7 @@ impl SessionClient {
     /// Admission is separate from later close, worker settlement and file removal.
     pub async fn delete(
         &self,
+        binding: BindingExpectation,
         operation_id: OperationId,
         close: bool,
         options: CallOptions,
@@ -145,7 +269,8 @@ impl SessionClient {
         self.client
             .call(
                 DeleteSession(SessionDeleteRequest {
-                    target: self.target.clone(),
+                    target: self.target(),
+                    binding,
                     operation_id,
                     close,
                 }),
@@ -155,6 +280,7 @@ impl SessionClient {
     }
     pub async fn cancel_turn(
         &self,
+        binding: BindingExpectation,
         operation_id: OperationId,
         turn_id: TurnId,
         keep_inbox: bool,
@@ -163,7 +289,8 @@ impl SessionClient {
         self.client
             .call(
                 CancelTurn(TurnCancelRequest {
-                    target: self.target.clone(),
+                    target: self.target(),
+                    binding,
                     operation_id,
                     turn_id,
                     keep_inbox,
@@ -180,7 +307,7 @@ impl SessionClient {
         self.client
             .call(
                 GetTurnResult(TurnTargetRequest {
-                    target: self.target.clone(),
+                    target: self.target(),
                     turn_id,
                 }),
                 options,
@@ -189,6 +316,7 @@ impl SessionClient {
     }
     pub async fn answer_interaction(
         &self,
+        binding: BindingExpectation,
         operation_id: OperationId,
         interaction_id: InteractionId,
         decision: ApprovalDecision,
@@ -197,7 +325,8 @@ impl SessionClient {
         self.client
             .call(
                 AnswerInteraction(InteractionAnswerRequest {
-                    target: self.target.clone(),
+                    target: self.target(),
+                    binding,
                     operation_id,
                     interaction_id,
                     decision,
@@ -216,7 +345,7 @@ impl SessionClient {
         self.client
             .call(
                 ReadModelOutput(TurnOutputReadRequest {
-                    target: self.target.clone(),
+                    target: self.target(),
                     turn_id,
                     response_index,
                     request,
@@ -233,7 +362,7 @@ impl SessionClient {
         self.client
             .call(
                 GetToolcall(ToolcallGetRequest {
-                    target: self.target.clone(),
+                    target: self.target(),
                     tool,
                 }),
                 options,
@@ -249,7 +378,7 @@ impl SessionClient {
         self.client
             .call(
                 ReadToolOutput(ToolcallOutputReadRequest {
-                    target: self.target.clone(),
+                    target: self.target(),
                     tool,
                     request,
                 }),

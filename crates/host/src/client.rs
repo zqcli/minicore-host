@@ -9,7 +9,7 @@ pub use subscription::ClientSubscription;
 use crate::operations::{GetAgent, ListSessions, ListSessionsRequest};
 use connection::Connection;
 use minicore_host_core::{AgentDetails, SessionListPage, SessionListRequest};
-use minicore_host_protocol::{AgentRef, AgentTargetRequest, CallError, CallOptions, SessionRef};
+use minicore_host_protocol::{AgentRef, AgentTargetRequest, CallError, CallOptions, SessionTarget};
 use std::{future::Future, time::Duration};
 use tokio::time::{Instant, timeout_at};
 
@@ -59,10 +59,10 @@ pub struct HostClient {
     connection: Connection,
 }
 impl HostClient {
-    pub fn session(&self, target: SessionRef) -> SessionClient {
+    pub fn session(&self, target: impl Into<SessionTarget>) -> SessionClient {
         SessionClient {
             client: self.clone(),
-            target,
+            session_id: target.into().session_id,
         }
     }
     pub async fn agent(

@@ -33,7 +33,6 @@ async fn interactions(app: &App, target: &Value) -> ClientSubscription {
         .subscribe(
             SubscribeRequest {
                 scope: SubscriptionScope::Session {
-                    agent_id: serde_json::from_value(target["agent_id"].clone()).unwrap(),
                     session_id: serde_json::from_value(target["session_id"].clone()).unwrap(),
                 },
                 categories: [EventCategory::Interaction].into_iter().collect(),
@@ -67,7 +66,12 @@ async fn pending_with_risk(
         json!(source.turn.session.host_incarnation),
         app.initial["host_incarnation"]
     );
-    assert_eq!(json!(source.turn.session.agent_id), target["agent_id"]);
+    assert_eq!(
+        json!(source.turn.session.agent_id),
+        app.process
+            .rpc("session.get", json!({"target":target}))
+            .await["agent_id"]
+    );
     assert_eq!(json!(source.turn.session.session_id), target["session_id"]);
     let InteractionRequestData::Approval { risk, .. } = request;
     assert_eq!(risk, expected_risk);
@@ -109,7 +113,7 @@ async fn approve(
         .rpc(
             "interaction.answer",
             json!({
-                "target": target,
+                "binding":{"mode":"current"},"target": target,
                 "operation_id": OperationId::new().unwrap(),
                 "interaction_id": id,
                 "decision": decision,
@@ -191,13 +195,14 @@ async fn binary_omitted_approval_is_ask_and_allow_once_does_not_approve_the_next
     ));
     let (source, id) = pending(&mut app, &target, &mut events, "write-one").await;
     assert!(!workspace.path().join("output").exists());
-    let observer = app
-        .observer
-        .session(serde_json::from_value(target.clone()).unwrap());
+    let observer = app.observer.session(
+        serde_json::from_value::<minicore_host_protocol::SessionTarget>(target.clone()).unwrap(),
+    );
     assert_eq!(
         fault(
             observer
                 .answer_interaction(
+                    BindingExpectation::Current {},
                     OperationId::new().unwrap(),
                     id.clone(),
                     ApprovalDecision::AllowOnce,
@@ -452,7 +457,7 @@ async fn cancel_waiting_approval(force: bool) {
         app.process
             .rpc(
                 "turn.cancel",
-                json!({"target":target,"operation_id":OperationId::new().unwrap(),"turn_id":source.turn.turn_id}),
+                json!({"binding":{"mode":"current"},"target":target,"operation_id":OperationId::new().unwrap(),"turn_id":source.turn.turn_id}),
             )
             .await;
         let result = app
@@ -506,7 +511,7 @@ async fn binary_policy_update_is_frozen_through_internal_loops_and_applies_next_
         },
         ..Default::default()
     };
-    app.process.rpc("session.update", json!({"target":target,"operation_id":OperationId::new().unwrap(),"expected_config_revision":0,"changes":{"config":{"execution":execution}}})).await;
+    app.process.rpc("session.update", json!({"binding":{"mode":"current"},"target":target,"operation_id":OperationId::new().unwrap(),"expected_config_revision":0,"changes":{"config":{"execution":execution}}})).await;
     tokio::time::timeout(app_support::WAIT, async {
         loop {
             let config = app

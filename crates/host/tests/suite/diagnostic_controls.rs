@@ -29,17 +29,32 @@ async fn scheduling_and_cancel_records_use_committed_facts_and_only_first_claims
             let target = target(&created);
             let session = client.session(target.clone());
             let pause = session
-                .pause(OperationId::new().unwrap(), options())
+                .pause(
+                    BindingExpectation::Current {},
+                    OperationId::new().unwrap(),
+                    options(),
+                )
                 .await
                 .unwrap();
             let repeat = session
-                .pause(OperationId::new().unwrap(), options())
+                .pause(
+                    BindingExpectation::Current {},
+                    OperationId::new().unwrap(),
+                    options(),
+                )
                 .await
                 .unwrap();
             let message = input();
-            session.send(message, options()).await.unwrap();
+            session
+                .send(BindingExpectation::Current {}, message, options())
+                .await
+                .unwrap();
             let unload = session
-                .unload(OperationId::new().unwrap(), options())
+                .unload(
+                    BindingExpectation::Current {},
+                    OperationId::new().unwrap(),
+                    options(),
+                )
                 .await
                 .unwrap();
             assert_eq!(unload.result.scheduling, Scheduling::Paused);
@@ -49,7 +64,11 @@ async fn scheduling_and_cancel_records_use_committed_facts_and_only_first_claims
             assert!(queued.data.active_turn_id.is_none());
             assert_eq!(http.count(), 0);
             let load = session
-                .load(OperationId::new().unwrap(), options())
+                .load(
+                    BindingExpectation::Current {},
+                    OperationId::new().unwrap(),
+                    options(),
+                )
                 .await
                 .unwrap();
             assert_eq!(load.result.residency, Residency::Loading);
@@ -68,7 +87,11 @@ async fn scheduling_and_cancel_records_use_committed_facts_and_only_first_claims
             .await
             .unwrap();
             let resume = session
-                .resume(OperationId::new().unwrap(), options())
+                .resume(
+                    BindingExpectation::Current {},
+                    OperationId::new().unwrap(),
+                    options(),
+                )
                 .await
                 .unwrap();
             assert_eq!(resume.result.scheduling, Scheduling::Auto);
@@ -81,23 +104,45 @@ async fn scheduling_and_cancel_records_use_committed_facts_and_only_first_claims
             let operation = OperationId::new().unwrap();
             if target_turn {
                 let receipt = session
-                    .cancel_turn(operation.clone(), turn.clone(), true, options())
+                    .cancel_turn(
+                        BindingExpectation::Current {},
+                        operation.clone(),
+                        turn.clone(),
+                        true,
+                        options(),
+                    )
                     .await
                     .unwrap();
                 assert!(receipt.result.cancel_claimed);
                 let again = session
-                    .cancel_turn(OperationId::new().unwrap(), turn.clone(), true, options())
+                    .cancel_turn(
+                        BindingExpectation::Current {},
+                        OperationId::new().unwrap(),
+                        turn.clone(),
+                        true,
+                        options(),
+                    )
                     .await
                     .unwrap();
                 assert!(!again.result.cancel_claimed);
             } else {
                 let receipt = session
-                    .cancel(operation.clone(), true, options())
+                    .cancel(
+                        BindingExpectation::Current {},
+                        operation.clone(),
+                        true,
+                        options(),
+                    )
                     .await
                     .unwrap();
                 assert!(receipt.result.cancel_claimed);
                 let again = session
-                    .cancel(OperationId::new().unwrap(), true, options())
+                    .cancel(
+                        BindingExpectation::Current {},
+                        OperationId::new().unwrap(),
+                        true,
+                        options(),
+                    )
                     .await
                     .unwrap();
                 assert!(!again.result.cancel_claimed);

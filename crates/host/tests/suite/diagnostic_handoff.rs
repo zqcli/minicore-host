@@ -51,6 +51,7 @@ impl ResourceResolver for Resources {
                 tools.register(AgentTool::new(binding.capability(), Arc::clone(&self.team)));
             }
             Ok(BoundResources {
+                replay_origin: None,
                 execution: ExecutionConfig::new(
                     if parent {
                         self.parent.clone()
@@ -143,7 +144,10 @@ async fn run_handoff_case(close_root: bool) -> CaseResult {
     let parent = target(&client.create_agent(creation, options()).await.unwrap());
     let parent_client = client.session(parent.clone());
 
-    parent_client.send(input(), options()).await.unwrap();
+    parent_client
+        .send(BindingExpectation::Current {}, input(), options())
+        .await
+        .unwrap();
     let turn1 = active_turn(&parent_client).await;
     let turn1_result = wait_turn(&parent_client, &turn1).await;
     assert_eq!(
@@ -176,7 +180,11 @@ async fn run_handoff_case(close_root: bool) -> CaseResult {
 
     if close_root {
         parent_client
-            .close(OperationId::new().unwrap(), options())
+            .close(
+                BindingExpectation::Current {},
+                OperationId::new().unwrap(),
+                options(),
+            )
             .await
             .unwrap();
         tokio::time::timeout(WAIT, async {
@@ -235,7 +243,11 @@ async fn run_handoff_case(close_root: bool) -> CaseResult {
         assert_eq!(handoff_user.1[0].child, child);
 
         parent_client
-            .close(OperationId::new().unwrap(), options())
+            .close(
+                BindingExpectation::Current {},
+                OperationId::new().unwrap(),
+                options(),
+            )
             .await
             .unwrap();
         stop(&host).await;

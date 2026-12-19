@@ -382,19 +382,24 @@ async fn canonical_wss_rotation_keeps_an_accepted_http_turn_and_next_turn_binds_
                 name: "Actual HTTP turn".into(),
                 mode: StorageMode::Memory,
                 config: agent,
-                default_session: None,
                 initial_message: None,
             },
             options(),
         )
         .await
         .unwrap();
-    let target = SessionRef {
-        agent_id: created.agent_id.unwrap(),
+    let target = SessionTarget {
         session_id: created.session_id.unwrap(),
     };
     let session = operator.session(target.clone());
-    session.send(input("first task"), options()).await.unwrap();
+    session
+        .send(
+            BindingExpectation::Current {},
+            input("first task"),
+            options(),
+        )
+        .await
+        .unwrap();
     let first_request = provider_a.request().await;
     let first_turn = common::running(&session).await;
     let mut same_key = original.clone();
@@ -498,7 +503,14 @@ async fn canonical_wss_rotation_keeps_an_accepted_http_turn_and_next_turn_binds_
             .unwrap()
             .contains("A finished after rotation")
     );
-    session.send(input("next task"), options()).await.unwrap();
+    session
+        .send(
+            BindingExpectation::Current {},
+            input("next task"),
+            options(),
+        )
+        .await
+        .unwrap();
     let second_request = provider_b.request().await;
     let second_turn = common::running(&session).await;
     finish_b.add_permits(1);

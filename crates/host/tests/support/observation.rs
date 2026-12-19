@@ -67,6 +67,7 @@ impl ResourceResolver for Resources {
                 tools.register_arc(Arc::clone(tool));
             }
             Ok(BoundResources {
+                replay_origin: None,
                 execution: ExecutionConfig::new(
                     Arc::clone(&self.model),
                     RuntimeReasoning::Auto,
@@ -113,9 +114,8 @@ pub fn resources(
     (Arc::new(Resources { model, tool }), inputs, starts)
 }
 
-pub fn scope(target: &SessionRef) -> SubscriptionScope {
+pub fn scope(target: &SessionTarget) -> SubscriptionScope {
     SubscriptionScope::Session {
-        agent_id: target.agent_id.clone(),
         session_id: target.session_id.clone(),
     }
 }

@@ -27,9 +27,15 @@ async fn all_transports_compact_real_history_without_turns_and_preserve_paused_q
         let mut http = HttpFixture::start(replies).await;
         let peer = Connected::new(host(&http).await, transport).await;
         let session = seed(&peer.client, &mut http).await;
-        session.pause(common::op_id(), options()).await.unwrap();
+        session
+            .pause(BindingExpectation::Current {}, common::op_id(), options())
+            .await
+            .unwrap();
         let before = history(&session).await;
-        let accepted = session.compact(common::op_id(), options()).await.unwrap();
+        let accepted = session
+            .compact(BindingExpectation::Current {}, common::op_id(), options())
+            .await
+            .unwrap();
         assert_eq!(accepted.result.state, CompactionState::Preparing {});
         assert!(!accepted.result.cancellation_requested);
         assert_eq!(accepted.host_id, peer.client.initial_info().host_id);
@@ -37,7 +43,10 @@ async fn all_transports_compact_real_history_without_turns_and_preserve_paused_q
             accepted.host_incarnation,
             peer.client.initial_info().host_incarnation
         );
-        assert_eq!(accepted.agent_id, session.target().agent_id);
+        assert_eq!(
+            accepted.agent_id,
+            session.info(CallOptions::default()).await.unwrap().agent_id
+        );
         assert_eq!(accepted.session_id, session.target().session_id);
         let utility = http.request().await;
         assert!(is_utility(&utility));
@@ -45,7 +54,7 @@ async fn all_transports_compact_real_history_without_turns_and_preserve_paused_q
         assert_eq!(
             fault(
                 session
-                    .compact(common::op_id(), options())
+                    .compact(BindingExpectation::Current {}, common::op_id(), options())
                     .await
                     .unwrap_err()
             )
@@ -55,7 +64,7 @@ async fn all_transports_compact_real_history_without_turns_and_preserve_paused_q
         assert_eq!(
             fault(
                 session
-                    .unload(common::op_id(), options())
+                    .unload(BindingExpectation::Current {}, common::op_id(), options())
                     .await
                     .unwrap_err()
             )
@@ -71,7 +80,10 @@ async fn all_transports_compact_real_history_without_turns_and_preserve_paused_q
             ("follow up second", MessageMode::FollowUp),
             ("steer second", MessageMode::Steer),
         ] {
-            let receipt = session.send(input(text, mode), options()).await.unwrap();
+            let receipt = session
+                .send(BindingExpectation::Current {}, input(text, mode), options())
+                .await
+                .unwrap();
             if mode == MessageMode::Steer {
                 next_step.push(receipt.message_id);
             } else {
@@ -81,6 +93,7 @@ async fn all_transports_compact_real_history_without_turns_and_preserve_paused_q
         let other = create(&peer.client).await;
         other
             .send(
+                BindingExpectation::Current {},
                 input("Independent session", MessageMode::FollowUp),
                 options(),
             )
@@ -140,13 +153,21 @@ async fn all_transports_compact_real_history_without_turns_and_preserve_paused_q
         assert!(change.covered_items > 0);
         assert_eq!(after["upper_bound"], actual_items.len() as u64);
         let already_done = session
-            .cancel_compact(common::op_id(), accepted.operation_id.clone(), options())
+            .cancel_compact(
+                BindingExpectation::Current {},
+                common::op_id(),
+                accepted.operation_id.clone(),
+                options(),
+            )
             .await
             .unwrap();
         assert!(!already_done.result.cancel_claimed);
         assert_eq!(already_done.result.target.state, activity.state);
 
-        session.resume(common::op_id(), options()).await.unwrap();
+        session
+            .resume(BindingExpectation::Current {}, common::op_id(), options())
+            .await
+            .unwrap();
         let first = http.request().await;
         let second = http.request().await;
         settled(&session, 4).await;
@@ -186,21 +207,40 @@ async fn all_transports_cancel_exact_original_without_clearing_queues_or_later_w
         let mut http = HttpFixture::start(replies).await;
         let peer = Connected::new(host(&http).await, transport).await;
         let session = seed(&peer.client, &mut http).await;
-        session.pause(common::op_id(), options()).await.unwrap();
+        session
+            .pause(BindingExpectation::Current {}, common::op_id(), options())
+            .await
+            .unwrap();
         let raw = history(&session).await;
-        let original = session.compact(common::op_id(), options()).await.unwrap();
+        let original = session
+            .compact(BindingExpectation::Current {}, common::op_id(), options())
+            .await
+            .unwrap();
         assert!(is_utility(&http.request().await));
         let follow_up = session
-            .send(input("queued follow up", MessageMode::FollowUp), options())
+            .send(
+                BindingExpectation::Current {},
+                input("queued follow up", MessageMode::FollowUp),
+                options(),
+            )
             .await
             .unwrap();
         let steer = session
-            .send(input("queued steer", MessageMode::Steer), options())
+            .send(
+                BindingExpectation::Current {},
+                input("queued steer", MessageMode::Steer),
+                options(),
+            )
             .await
             .unwrap();
         let cancel_op = common::op_id();
         let cancellation = session
-            .cancel_compact(cancel_op.clone(), original.operation_id.clone(), options())
+            .cancel_compact(
+                BindingExpectation::Current {},
+                cancel_op.clone(),
+                original.operation_id.clone(),
+                options(),
+            )
             .await
             .unwrap();
         assert_eq!(cancellation.operation_id, cancel_op);
@@ -223,17 +263,30 @@ async fn all_transports_cancel_exact_original_without_clearing_queues_or_later_w
         assert_eq!(history(&session).await, raw);
         assert!(
             !session
-                .cancel_compact(common::op_id(), original.operation_id.clone(), options())
+                .cancel_compact(
+                    BindingExpectation::Current {},
+                    common::op_id(),
+                    original.operation_id.clone(),
+                    options()
+                )
                 .await
                 .unwrap()
                 .result
                 .cancel_claimed
         );
 
-        let second = session.compact(common::op_id(), options()).await.unwrap();
+        let second = session
+            .compact(BindingExpectation::Current {}, common::op_id(), options())
+            .await
+            .unwrap();
         assert!(is_utility(&http.request().await));
         let stale = session
-            .cancel_compact(common::op_id(), original.operation_id.clone(), options())
+            .cancel_compact(
+                BindingExpectation::Current {},
+                common::op_id(),
+                original.operation_id.clone(),
+                options(),
+            )
             .await
             .unwrap();
         assert!(!stale.result.cancel_claimed);
@@ -255,7 +308,12 @@ async fn all_transports_cancel_exact_original_without_clearing_queues_or_later_w
         assert_eq!(
             fault(
                 other
-                    .cancel_compact(common::op_id(), original.operation_id.clone(), options())
+                    .cancel_compact(
+                        BindingExpectation::Current {},
+                        common::op_id(),
+                        original.operation_id.clone(),
+                        options()
+                    )
                     .await
                     .unwrap_err()
             )
@@ -265,7 +323,12 @@ async fn all_transports_cancel_exact_original_without_clearing_queues_or_later_w
         assert_eq!(
             fault(
                 session
-                    .cancel_compact(common::op_id(), OperationId::new().unwrap(), options())
+                    .cancel_compact(
+                        BindingExpectation::Current {},
+                        common::op_id(),
+                        OperationId::new().unwrap(),
+                        options()
+                    )
                     .await
                     .unwrap_err()
             )
@@ -278,7 +341,10 @@ async fn all_transports_cancel_exact_original_without_clearing_queues_or_later_w
         assert_eq!(complete.data.next_step.len(), 1);
         assert_eq!(complete.data.next_turn.len(), 1);
 
-        session.resume(common::op_id(), options()).await.unwrap();
+        session
+            .resume(BindingExpectation::Current {}, common::op_id(), options())
+            .await
+            .unwrap();
         assert!(!is_utility(&http.request().await));
         let running = session
             .state(options())
@@ -290,7 +356,7 @@ async fn all_transports_cancel_exact_original_without_clearing_queues_or_later_w
         assert_eq!(
             fault(
                 session
-                    .compact(common::op_id(), options())
+                    .compact(BindingExpectation::Current {}, common::op_id(), options())
                     .await
                     .unwrap_err()
             )
@@ -299,7 +365,12 @@ async fn all_transports_cancel_exact_original_without_clearing_queues_or_later_w
         );
         assert!(
             !session
-                .cancel_compact(common::op_id(), original.operation_id, options())
+                .cancel_compact(
+                    BindingExpectation::Current {},
+                    common::op_id(),
+                    original.operation_id,
+                    options()
+                )
                 .await
                 .unwrap()
                 .result
@@ -325,11 +396,14 @@ async fn all_transports_use_current_connection_rights_and_allow_new_operator_to_
         let host = host(&http).await;
         let operator = Connected::new(host.clone(), transport).await;
         let session = seed(&operator.client, &mut http).await;
-        let receipt = session.compact(common::op_id(), options()).await.unwrap();
+        let receipt = session
+            .compact(BindingExpectation::Current {}, common::op_id(), options())
+            .await
+            .unwrap();
         assert!(is_utility(&http.request().await));
         let reader = Connected::new(host.clone(), transport).await;
         assert!(!reader.client.initial_info().can_operate);
-        let readonly = reader.client.session(session.target().clone());
+        let readonly = reader.client.session(session.target());
         for close in [false, true] {
             if close {
                 operator.client.close();
@@ -351,7 +425,7 @@ async fn all_transports_use_current_connection_rights_and_allow_new_operator_to_
             assert_eq!(
                 fault(
                     readonly
-                        .compact(common::op_id(), options())
+                        .compact(BindingExpectation::Current {}, common::op_id(), options())
                         .await
                         .unwrap_err()
                 )
@@ -361,7 +435,12 @@ async fn all_transports_use_current_connection_rights_and_allow_new_operator_to_
             assert_eq!(
                 fault(
                     readonly
-                        .cancel_compact(common::op_id(), receipt.operation_id.clone(), options())
+                        .cancel_compact(
+                            BindingExpectation::Current {},
+                            common::op_id(),
+                            receipt.operation_id.clone(),
+                            options()
+                        )
                         .await
                         .unwrap_err()
                 )
@@ -380,10 +459,15 @@ async fn all_transports_use_current_connection_rights_and_allow_new_operator_to_
         }
         let replacement = Connected::new(host, transport).await;
         assert!(replacement.client.initial_info().can_operate);
-        let adopted = replacement.client.session(session.target().clone());
+        let adopted = replacement.client.session(session.target());
         assert!(
             adopted
-                .cancel_compact(common::op_id(), receipt.operation_id.clone(), options())
+                .cancel_compact(
+                    BindingExpectation::Current {},
+                    common::op_id(),
+                    receipt.operation_id.clone(),
+                    options()
+                )
                 .await
                 .unwrap()
                 .result
@@ -503,14 +587,18 @@ async fn delayed_and_disconnected_compact_callers_leave_owned_work_intact() {
     let session = seed(&relay.client, &mut http).await;
     let mut subscription = relay
         .client
-        .subscribe(subscription(session.target()), options())
+        .subscribe(subscription(&session.target()), options())
         .await
         .unwrap();
     let compact_op = common::op_id();
     let pending = {
         let session = session.clone();
         let compact_op = compact_op.clone();
-        tokio::spawn(async move { session.compact(compact_op, options()).await })
+        tokio::spawn(async move {
+            session
+                .compact(BindingExpectation::Current {}, compact_op, options())
+                .await
+        })
     };
     let formed = relay.accepted().await;
     assert!(is_utility(&http.request().await));
@@ -562,12 +650,13 @@ async fn delayed_and_disconnected_compact_callers_leave_owned_work_intact() {
     let mut relay = DelayedStdio::new(host.clone(), true).await;
     let session = seed(&relay.client, &mut http).await;
     let observer = HostClient::in_process(host.clone()).unwrap();
-    let watching = observer.session(session.target().clone());
+    let watching = observer.session(session.target());
     let pending = {
         let session = session.clone();
         tokio::spawn(async move {
             session
                 .compact(
+                    BindingExpectation::Current {},
                     common::op_id(),
                     CallOptions {
                         wait_timeout_ms: Some(200),
@@ -599,7 +688,7 @@ async fn delayed_and_disconnected_compact_callers_leave_owned_work_intact() {
     let host = self::host(&http).await;
     let operator = HostClient::in_process(host.clone()).unwrap();
     let session = seed(&operator, &mut http).await;
-    let target = session.target().clone();
+    let target = session.target();
     operator.close();
     let server = tls_server(host.clone()).await;
     let mut original = server.raw().await;
@@ -611,7 +700,7 @@ async fn delayed_and_disconnected_compact_callers_leave_owned_work_intact() {
     let watching = observer.session(target.clone());
     let op = common::op_id();
     original
-        .write(json!({"jsonrpc":"2.0","id":811,"method":"session.compact","params":{"target":target,"operation_id":op}}))
+        .write(json!({"jsonrpc":"2.0","id":811,"method":"session.compact","params":{"binding":{"mode":"current"},"target":target,"operation_id":op}}))
         .await;
     assert!(is_utility(&http.request().await));
     original.socket.close(None).await.unwrap();
@@ -652,8 +741,11 @@ async fn stdio_and_tls_reject_forged_or_incomplete_params_and_keep_rpc_ids_separ
         let host = host(&http).await;
         let operator = Connected::new(host.clone(), 0).await;
         let session = seed(&operator.client, &mut http).await;
-        let target = session.target().clone();
-        session.pause(common::op_id(), options()).await.unwrap();
+        let target = session.target();
+        session
+            .pause(BindingExpectation::Current {}, common::op_id(), options())
+            .await
+            .unwrap();
         operator.client.close();
         let mut pipe = None;
         let mut tls = None;
@@ -671,15 +763,20 @@ async fn stdio_and_tls_reject_forged_or_incomplete_params_and_keep_rpc_ids_separ
         };
         let original_op = common::op_id();
         let cancel_op = common::op_id();
-        let start = json!({"target": target, "operation_id": original_op});
-        let stop = json!({"target": target, "operation_id": cancel_op, "target_operation_id": original_op});
+        let start =
+            json!({"binding":{"mode":"current"},"target": target, "operation_id": original_op});
+        let stop = json!({"binding":{"mode":"current"},"target": target, "operation_id": cancel_op, "target_operation_id": original_op});
         let mut id = 10;
         for (method, valid, required) in [
-            ("session.compact", &start, vec!["target", "operation_id"]),
+            (
+                "session.compact",
+                &start,
+                vec!["target", "binding", "operation_id"],
+            ),
             (
                 "session.compact.cancel",
                 &stop,
-                vec!["target", "operation_id", "target_operation_id"],
+                vec!["target", "binding", "operation_id", "target_operation_id"],
             ),
         ] {
             let mut invalid = vec![Value::Null, json!({"request": valid}), json!([])];
@@ -697,10 +794,10 @@ async fn stdio_and_tls_reject_forged_or_incomplete_params_and_keep_rpc_ids_separ
                 ("access_key", json!(KEY)),
                 ("keep_inbox", json!(false)),
                 ("operation_id", json!("invalid-operation-id")),
-                ("target", json!({"agent_id": target.agent_id})),
+                ("target", json!({"agent_id": AgentId::new().unwrap()})),
                 (
                     "target",
-                    json!({"agent_id": target.agent_id, "session_id": target.session_id, "host_id": HostId::new().unwrap()}),
+                    json!({"agent_id": AgentId::new().unwrap(), "session_id": target.session_id, "host_id": HostId::new().unwrap()}),
                 ),
             ] {
                 let mut params = valid.clone();

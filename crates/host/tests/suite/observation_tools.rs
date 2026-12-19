@@ -97,7 +97,7 @@ async fn real_file_tool_arguments_output_and_result_cross_os_pipes_and_tls() {
         let mut sub = client
             .subscribe(
                 request(
-                    scope(session.target()),
+                    scope(&session.target()),
                     &[
                         EventCategory::State,
                         EventCategory::Output,
@@ -109,7 +109,11 @@ async fn real_file_tool_arguments_output_and_result_cross_os_pipes_and_tls() {
             .await
             .unwrap();
         session
-            .send(input("read file"), options(2000))
+            .send(
+                BindingExpectation::Current {},
+                input("read file"),
+                options(2000),
+            )
             .await
             .unwrap();
         started.recv().await.unwrap();
@@ -212,8 +216,7 @@ async fn observed_and_unobserved_runs_preserve_native_content_and_cold_rpc_recor
         let mut create = create_request();
         create.mode = StorageMode::Persistent;
         let created = client.create_agent(create, options(2000)).await.unwrap();
-        let target = SessionRef {
-            agent_id: created.agent_id.unwrap(),
+        let target = SessionTarget {
             session_id: created.session_id.unwrap(),
         };
         let session = client.session(target.clone());
@@ -237,7 +240,14 @@ async fn observed_and_unobserved_runs_preserve_native_content_and_cold_rpc_recor
         } else {
             None
         };
-        session.send(message.clone(), options(2000)).await.unwrap();
+        session
+            .send(
+                BindingExpectation::Current {},
+                message.clone(),
+                options(2000),
+            )
+            .await
+            .unwrap();
         started.recv().await.unwrap();
         let turn = running(&session).await;
         events[0]
@@ -280,7 +290,7 @@ async fn observed_and_unobserved_runs_preserve_native_content_and_cold_rpc_recor
                 serde_json::to_value(&row.item).unwrap()
             );
         }
-        let HistoryItemData::TurnFinished { terminal } = &page.data.items[2].item else {
+        let HistoryItemData::TurnFinished { terminal, .. } = &page.data.items[2].item else {
             panic!("actual terminal record")
         };
         assert_eq!(terminal.requests, 1);
@@ -317,7 +327,7 @@ async fn observed_and_unobserved_runs_preserve_native_content_and_cold_rpc_recor
                 }
             }
         }
-        saved.push(serde_json::to_value(&page.data.items).unwrap());
+        let rows = serde_json::to_value(&page.data.items).unwrap();
         client
             .shutdown(
                 HostShutdownRequest {
@@ -367,10 +377,8 @@ async fn observed_and_unobserved_runs_preserve_native_content_and_cold_rpc_recor
             )
             .await
             .unwrap();
-        assert_eq!(
-            serde_json::to_value(page.data.items).unwrap(),
-            saved.last().unwrap().clone()
-        );
+        assert_eq!(serde_json::to_value(page.data.items).unwrap(), rows);
+        saved.push((created.agent_id.unwrap(), rows));
         assert_eq!(
             session.state(options(2000)).await.unwrap().data.residency,
             Residency::Unloaded
@@ -425,9 +433,12 @@ async fn observed_and_unobserved_runs_preserve_native_content_and_cold_rpc_recor
     }
     let normalized = saved
         .into_iter()
-        .map(|mut rows| {
+        .map(|(agent_id, mut rows)| {
             for row in rows.as_array_mut().unwrap() {
                 let object = row.as_object_mut().unwrap();
+                let execution = object["execution"].as_object_mut().unwrap();
+                assert_eq!(execution["agent_id"], agent_id.as_str());
+                execution.remove("agent_id");
                 serde_json::from_value::<TurnId>(
                     object.remove("turn_id").expect("original Turn identity"),
                 )

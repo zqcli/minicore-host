@@ -43,7 +43,10 @@ async fn readonly_clients_read_files_status_and_diffs_on_all_transports() {
             page.source.host_incarnation,
             client.initial_info().host_incarnation
         );
-        assert_eq!(page.source.agent_id, target.agent_id);
+        assert_eq!(
+            page.source.agent_id,
+            session.info(options()).await.unwrap().agent_id
+        );
         assert_eq!(page.source.session_id, target.session_id);
         assert_eq!(page.config_revision, Some(0));
         assert_eq!(page.data.entries[0].path, "a.txt");
@@ -111,10 +114,7 @@ async fn missing_and_wrong_targets_never_fall_back_and_raw_wire_rejects_extra_fi
         assert_eq!(
             fault(
                 client
-                    .session(SessionRef {
-                        agent_id: target.agent_id.clone(),
-                        session_id: other.session_id.clone(),
-                    })
+                    .session(SessionId::new().unwrap())
                     .workspace_status(options())
                     .await
                     .unwrap_err()
@@ -131,7 +131,7 @@ async fn missing_and_wrong_targets_never_fall_back_and_raw_wire_rejects_extra_fi
                     .unwrap_err()
             )
             .kind(),
-            Some(FaultKind::HostAgentNotFound)
+            Some(FaultKind::AgentSessionNotFound)
         );
     }
     let mut raw = peers.tls.raw().await;
@@ -373,10 +373,12 @@ async fn workspace_change_refs_reject_other_or_reconfigured_roots_but_accept_sam
     host.session_update(
         &operator.caller(),
         SessionUpdateRequest {
+            binding: BindingExpectation::Current {},
             target: target_a.clone(),
             operation_id: OperationId::new().unwrap(),
             expected_config_revision: 0,
             changes: SessionUpdateChanges {
+                reset_remote: false,
                 config: SessionConfigPatch {
                     workspace: NullablePatch::Set(WorkspaceRef {
                         path: b.path().to_string_lossy().into_owned(),
@@ -471,8 +473,7 @@ async fn actual_edits_remain_bound_to_original_tool_while_workspace_config_chang
         .create_agent_async(&operator.caller(), creation)
         .await
         .unwrap();
-    let target = SessionRef {
-        agent_id: receipt.agent_id.unwrap(),
+    let target = SessionTarget {
         session_id: receipt.session_id.unwrap(),
     };
     let other = create(&host, &operator.caller(), Some(current.path()), vec![]).await;
@@ -511,10 +512,12 @@ async fn actual_edits_remain_bound_to_original_tool_while_workspace_config_chang
         .session_update(
             &operator.caller(),
             SessionUpdateRequest {
+                binding: BindingExpectation::Current {},
                 target: target.clone(),
                 operation_id: OperationId::new().unwrap(),
                 expected_config_revision: 0,
                 changes: SessionUpdateChanges {
+                    reset_remote: false,
                     config: SessionConfigPatch {
                         workspace: NullablePatch::Set(WorkspaceRef {
                             path: current.path().to_string_lossy().into_owned(),
@@ -672,6 +675,7 @@ async fn actual_edits_remain_bound_to_original_tool_while_workspace_config_chang
     host.session_unload(
         &operator.caller(),
         SessionControlRequest {
+            binding: BindingExpectation::Current {},
             target: target.clone(),
             operation_id: OperationId::new().unwrap(),
         },
@@ -697,6 +701,7 @@ async fn actual_edits_remain_bound_to_original_tool_while_workspace_config_chang
     host.session_close(
         &operator.caller(),
         SessionCloseRequest {
+            binding: BindingExpectation::Current {},
             target: target.clone(),
             operation_id: OperationId::new().unwrap(),
         },
@@ -771,13 +776,16 @@ async fn reopened_sessions_expose_missing_edit_coverage_but_current_turn_edits_a
     create.config.session_defaults.execution.approval = ApprovalMode::Auto;
     create.mode = StorageMode::Persistent;
     let receipt = first.create_agent(create, options()).await.unwrap();
-    let target = SessionRef {
-        agent_id: receipt.agent_id.unwrap(),
+    let target = SessionTarget {
         session_id: receipt.session_id.unwrap(),
     };
     let session = first.session(target.clone());
     session
-        .send(input("first incarnation", MessageMode::FollowUp), options())
+        .send(
+            BindingExpectation::Current {},
+            input("first incarnation", MessageMode::FollowUp),
+            options(),
+        )
         .await
         .unwrap();
     http.request().await;
@@ -870,7 +878,11 @@ async fn reopened_sessions_expose_missing_edit_coverage_but_current_turn_edits_a
     }
     let current = operator.session(target.clone());
     current
-        .send(input("new incarnation", MessageMode::FollowUp), options())
+        .send(
+            BindingExpectation::Current {},
+            input("new incarnation", MessageMode::FollowUp),
+            options(),
+        )
         .await
         .unwrap();
     http.request().await;
@@ -1026,10 +1038,12 @@ fn query_timeout_disconnect_and_context_cancellation_leave_real_turn_running() {
             let mut update = Box::pin(host.session_update(
                 &caller,
                 SessionUpdateRequest {
+                    binding: BindingExpectation::Current {},
                     target: target.clone(),
                     operation_id: OperationId::new().unwrap(),
                     expected_config_revision: 0,
                     changes: SessionUpdateChanges {
+                        reset_remote: false,
                         config: SessionConfigPatch {
                             workspace: NullablePatch::Set(WorkspaceRef {
                                 path: new.path().to_string_lossy().into_owned(),
@@ -1044,6 +1058,7 @@ fn query_timeout_disconnect_and_context_cancellation_leave_real_turn_running() {
             host.session_pause(
                 &caller,
                 SessionControlRequest {
+                    binding: BindingExpectation::Current {},
                     target: target.clone(),
                     operation_id: OperationId::new().unwrap(),
                 },
@@ -1052,6 +1067,7 @@ fn query_timeout_disconnect_and_context_cancellation_leave_real_turn_running() {
             host.session_resume(
                 &caller,
                 SessionControlRequest {
+                    binding: BindingExpectation::Current {},
                     target: target.clone(),
                     operation_id: OperationId::new().unwrap(),
                 },
@@ -1127,10 +1143,12 @@ async fn missing_binding_and_invalid_edit_continuations_are_faults_not_empty_pag
     host.session_update(
         &operator.caller(),
         SessionUpdateRequest {
+            binding: BindingExpectation::Current {},
             target: target.clone(),
             operation_id: OperationId::new().unwrap(),
             expected_config_revision: 0,
             changes: SessionUpdateChanges {
+                reset_remote: false,
                 config: SessionConfigPatch {
                     workspace: NullablePatch::Set(WorkspaceRef {
                         path: missing_root.to_string_lossy().into_owned(),

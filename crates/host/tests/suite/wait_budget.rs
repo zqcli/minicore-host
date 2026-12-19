@@ -39,13 +39,13 @@ async fn one_default_budget_includes_partial_response_and_never_resends() {
         .create_agent_async(&handle.caller(), create_request())
         .await
         .unwrap();
-    let target = SessionRef {
-        agent_id: created.agent_id.unwrap(),
+    let target = SessionTarget {
         session_id: created.session_id.unwrap(),
     };
     host.session_pause(
         &handle.caller(),
         SessionControlRequest {
+            binding: BindingExpectation::Current {},
             target: target.clone(),
             operation_id: op_id(),
         },
@@ -60,7 +60,11 @@ async fn one_default_budget_includes_partial_response_and_never_resends() {
         tokio::spawn(async move {
             client
                 .session(target)
-                .send(message, CallOptions::default())
+                .send(
+                    BindingExpectation::Current {},
+                    message,
+                    CallOptions::default(),
+                )
                 .await
         })
     };
@@ -227,13 +231,13 @@ async fn unrecognized_start_error_does_not_discard_the_real_accepted_receipt() {
         .create_agent_async(&handle.caller(), create_request())
         .await
         .unwrap();
-    let target = SessionRef {
-        agent_id: created.agent_id.unwrap(),
+    let target = SessionTarget {
         session_id: created.session_id.unwrap(),
     };
     host.session_pause(
         &handle.caller(),
         SessionControlRequest {
+            binding: BindingExpectation::Current {},
             target: target.clone(),
             operation_id: op_id(),
         },
@@ -245,6 +249,7 @@ async fn unrecognized_start_error_does_not_discard_the_real_accepted_receipt() {
         tokio::spawn(async move {
             session
                 .send(
+                    BindingExpectation::Current {},
                     input("real accepted input, future wire fault"),
                     options(1_000),
                 )
@@ -278,16 +283,15 @@ async fn unrecognized_start_error_does_not_discard_the_real_accepted_receipt() {
 
 #[tokio::test]
 async fn unknown_partial_create_fault_retains_committed_agent_and_failed_session() {
-    let (host, _) = fixture();
+    let (host, resources) = fixture();
     let handle = host.connect().unwrap();
     let (client, mut peer) = delayed_peer(handle.initial_info().clone()).await;
-    let mut request = create_request();
-    let mut overrides = SessionOverrides::default();
-    overrides.0.model = Some("missing/model".parse().unwrap());
-    request.default_session = Some(SessionOptions {
-        mode: None,
-        overrides: Some(overrides),
-    });
+    let request = create_request();
+    // Fail Session preparation after Agent admission.
+    resources
+        .fail_validation
+        .store(2, std::sync::atomic::Ordering::SeqCst);
+
     let calling = {
         let client = client.clone();
         tokio::spawn(async move { client.create_agent(request, options(1_000)).await })

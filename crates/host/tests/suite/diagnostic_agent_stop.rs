@@ -27,7 +27,10 @@ async fn agent_stop_records_only_its_first_actual_child_claim_with_original_oper
         let target = target(&created);
         let session = client.session(target.clone());
         let message = input();
-        session.send(message, options()).await.unwrap();
+        session
+            .send(BindingExpectation::Current {}, message, options())
+            .await
+            .unwrap();
         let turn = active_turn(&session).await;
         tokio::time::timeout(WAIT, http.started.acquire())
             .await

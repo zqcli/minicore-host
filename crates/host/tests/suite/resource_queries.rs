@@ -33,7 +33,7 @@ fn selection() -> Vec<ToolBinding> {
         name: "agent".into(),
     }]
 }
-fn agent_request(tools: Vec<ToolBinding>, session_tools: Vec<ToolBinding>) -> AgentCreate {
+fn agent_request(tools: Vec<ToolBinding>) -> AgentCreate {
     let mut config = AgentConfig::default();
     config.session_defaults.model = MODEL.parse().unwrap();
     config.session_defaults.tools = tools;
@@ -43,13 +43,6 @@ fn agent_request(tools: Vec<ToolBinding>, session_tools: Vec<ToolBinding>) -> Ag
         name: "Resource query acceptance".into(),
         mode: StorageMode::Memory,
         config,
-        default_session: Some(SessionOptions {
-            mode: None,
-            overrides: Some(SessionOverrides(SessionConfigPatch {
-                tools: Some(session_tools),
-                ..Default::default()
-            })),
-        }),
         initial_message: None,
     }
 }
@@ -260,14 +253,36 @@ async fn readonly_queries_share_real_config_models_and_explicit_tool_selections(
     let operator = resources.host.connect().unwrap();
     let enabled = resources
         .host
-        .create_agent_async(&operator.caller(), agent_request(vec![], selection()))
+        .create_agent_async(&operator.caller(), agent_request(vec![]))
         .await
         .unwrap();
     let disabled = resources
         .host
-        .create_agent_async(&operator.caller(), agent_request(selection(), vec![]))
+        .create_agent_async(&operator.caller(), agent_request(selection()))
         .await
         .unwrap();
+    for (receipt, tools) in [(&enabled, selection()), (&disabled, vec![])] {
+        resources
+            .host
+            .session_update(
+                &operator.caller(),
+                SessionUpdateRequest {
+                    target: target(receipt).into(),
+                    binding: BindingExpectation::Current {},
+                    operation_id: OperationId::new().unwrap(),
+                    expected_config_revision: 0,
+                    changes: SessionUpdateChanges {
+                        config: SessionConfigPatch {
+                            tools: Some(tools),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                },
+            )
+            .await
+            .unwrap();
+    }
     let expected_tools = resources.host.tool_list(&operator.caller()).unwrap();
     assert_eq!(expected_tools.len(), 1);
     assert_eq!(expected_tools[0].name().as_str(), "agent");
@@ -317,7 +332,12 @@ async fn readonly_queries_share_real_config_models_and_explicit_tool_selections(
                 .await
                 .unwrap();
             let session_tools = client
-                .tools(selected(ToolListTarget::Session(session)), options())
+                .tools(
+                    selected(ToolListTarget::Session {
+                        session_id: session.session_id,
+                    }),
+                    options(),
+                )
                 .await
                 .unwrap();
             assert_eq!(
@@ -340,7 +360,7 @@ async fn readonly_queries_share_real_config_models_and_explicit_tool_selections(
         assert_eq!(
             fault(
                 client
-                    .create_agent(agent_request(vec![], vec![]), options())
+                    .create_agent(agent_request(vec![]), options())
                     .await
                     .unwrap_err()
             )
@@ -365,7 +385,7 @@ async fn reload_queries_expose_real_removals_and_keep_missing_selections_as_faul
     let operator = resources.host.connect().unwrap();
     let created = resources
         .host
-        .create_agent_async(&operator.caller(), agent_request(selection(), selection()))
+        .create_agent_async(&operator.caller(), agent_request(selection()))
         .await
         .unwrap();
     let session = target(&created);
@@ -403,7 +423,9 @@ async fn reload_queries_expose_real_removals_and_keep_missing_selections_as_faul
         );
         for selection in [
             ToolListTarget::Agent(agent_target(client, &session)),
-            ToolListTarget::Session(session.clone()),
+            ToolListTarget::Session {
+                session_id: session.session_id.clone(),
+            },
         ] {
             let missing = fault(
                 client
@@ -447,15 +469,13 @@ async fn reload_queries_expose_real_removals_and_keep_missing_selections_as_faul
             .kind(),
             Some(FaultKind::HostAgentNotFound)
         );
-        let missing_session = SessionRef {
-            agent_id: session.agent_id.clone(),
-            session_id: SessionId::new().unwrap(),
-        };
         assert_eq!(
             fault(
                 client
                     .tools(
-                        selected(ToolListTarget::Session(missing_session)),
+                        selected(ToolListTarget::Session {
+                            session_id: SessionId::new().unwrap()
+                        }),
                         options()
                     )
                     .await
@@ -490,12 +510,13 @@ async fn known_resource_references_execute_real_http_without_prior_list_queries(
             _ => unreachable!(),
         };
         let receipt = client
-            .create_agent(agent_request(selection(), selection()), options())
+            .create_agent(agent_request(selection()), options())
             .await
             .unwrap();
         let session = client.session(target(&receipt));
         session
             .send(
+                BindingExpectation::Current {},
                 MessageInput {
                     message_id: MessageId::new().unwrap(),
                     mode: MessageMode::FollowUp,
@@ -531,7 +552,9 @@ async fn known_resource_references_execute_real_http_without_prior_list_queries(
         );
         let specs = client
             .tools(
-                selected(ToolListTarget::Session(target(&receipt))),
+                selected(ToolListTarget::Session {
+                    session_id: target(&receipt).session_id,
+                }),
                 options(),
             )
             .await

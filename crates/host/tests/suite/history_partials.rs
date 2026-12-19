@@ -158,8 +158,7 @@ async fn cancelled_partial_keeps_order_through_paging_unload_reload_and_restart(
         let mut create = create_request();
         create.mode = mode;
         let made = client.create_agent(create, options(3000)).await.unwrap();
-        let target = SessionRef {
-            agent_id: made.agent_id.unwrap(),
+        let target = SessionTarget {
             session_id: made.session_id.unwrap(),
         };
         let session = client.session(target.clone());
@@ -181,7 +180,11 @@ async fn cancelled_partial_keeps_order_through_paging_unload_reload_and_restart(
             .unwrap();
         drop(observer);
         session
-            .send(input("first input"), options(3000))
+            .send(
+                BindingExpectation::Current {},
+                input("first input"),
+                options(3000),
+            )
             .await
             .unwrap();
         starts.recv().await.unwrap();
@@ -227,7 +230,13 @@ async fn cancelled_partial_keeps_order_through_paging_unload_reload_and_restart(
         .await
         .unwrap();
         session
-            .cancel_turn(op_id(), original.clone(), false, options(3000))
+            .cancel_turn(
+                BindingExpectation::Current {},
+                op_id(),
+                original.clone(),
+                false,
+                options(3000),
+            )
             .await
             .unwrap();
         let result = wait_turn(&session, &original, options(3000)).await.unwrap();
@@ -278,17 +287,27 @@ async fn cancelled_partial_keeps_order_through_paging_unload_reload_and_restart(
         assert!(partial.get("finish_reason").is_none());
         assert!(partial.get("request_index").is_none());
         assert_eq!(partial["usage"], value(usage));
-        session.unload(op_id(), options(3000)).await.unwrap();
+        session
+            .unload(BindingExpectation::Current {}, op_id(), options(3000))
+            .await
+            .unwrap();
         assert_eq!(pages(&session, 2).await, accepted);
         assert_eq!(
             session.state(options(3000)).await.unwrap().data.residency,
             Residency::Unloaded
         );
-        session.load(op_id(), options(3000)).await.unwrap();
+        session
+            .load(BindingExpectation::Current {}, op_id(), options(3000))
+            .await
+            .unwrap();
         loaded(&session).await;
         assert_eq!(pages(&session, 100).await, accepted);
         session
-            .send(input("second input"), options(3000))
+            .send(
+                BindingExpectation::Current {},
+                input("second input"),
+                options(3000),
+            )
             .await
             .unwrap();
         starts.recv().await.unwrap();
@@ -396,7 +415,11 @@ async fn cancelled_partial_keeps_order_through_paging_unload_reload_and_restart(
             "reads never rewrite JSONL"
         );
         session
-            .send(input("after restart"), options(3000))
+            .send(
+                BindingExpectation::Current {},
+                input("after restart"),
+                options(3000),
+            )
             .await
             .unwrap();
         starts.recv().await.unwrap();

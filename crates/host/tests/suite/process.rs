@@ -342,7 +342,8 @@ async fn stdio_eof_releases_only_connection_and_wss_observes_accepted_work_then_
         .unwrap();
     assert!(replacement.initial_info().can_operate);
     assert_eq!(replacement.initial_info().control.revision, 3);
-    let session = replacement.session(serde_json::from_value(address).unwrap());
+    let session = replacement
+        .session(serde_json::from_value::<minicore_host_protocol::SessionTarget>(address).unwrap());
     let turn: TurnId = serde_json::from_value(turn_id).unwrap();
     http.finish_response();
     let settled = crate::common::wait_turn(&session, &turn, options())
@@ -385,7 +386,7 @@ async fn repeated_signals_do_not_force_paused_backlog_but_explicit_rpc_force_fin
     child
         .rpc(
             "session.pause",
-            json!({"target":address,"operation_id":OperationId::new().unwrap()}),
+            json!({"binding":{"mode":"current"},"target":address,"operation_id":OperationId::new().unwrap()}),
         )
         .await;
     child

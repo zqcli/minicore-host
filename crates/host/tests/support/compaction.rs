@@ -222,15 +222,13 @@ pub async fn create(client: &HostClient) -> SessionClient {
                 name: "Compaction transport fixture".into(),
                 mode: StorageMode::Memory,
                 config,
-                default_session: None,
                 initial_message: None,
             },
             options(),
         )
         .await
         .unwrap();
-    client.session(SessionRef {
-        agent_id: receipt.agent_id.unwrap(),
+    client.session(SessionTarget {
         session_id: receipt.session_id.unwrap(),
     })
 }
@@ -239,6 +237,7 @@ pub async fn seed(client: &HostClient, http: &mut HttpFixture) -> SessionClient 
     for index in 0..2 {
         session
             .send(
+                BindingExpectation::Current {},
                 input(
                     &format!("task {index} {}", "recorded task ".repeat(100)),
                     MessageMode::FollowUp,
@@ -331,10 +330,9 @@ pub async fn history(session: &SessionClient) -> Value {
     )
     .unwrap()
 }
-pub fn subscription(target: &SessionRef) -> SubscribeRequest {
+pub fn subscription(target: &SessionTarget) -> SubscribeRequest {
     SubscribeRequest {
         scope: SubscriptionScope::Session {
-            agent_id: target.agent_id.clone(),
             session_id: target.session_id.clone(),
         },
         categories: [EventCategory::State].into_iter().collect(),

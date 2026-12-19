@@ -427,7 +427,10 @@ async fn phase1_diagnostics_cover_core_business_flows_without_leaking_private_co
         let main_session = client.session(main_ref.clone());
 
         let turn1_msg = input();
-        main_session.send(turn1_msg, options()).await.unwrap();
+        main_session
+            .send(BindingExpectation::Current {}, turn1_msg, options())
+            .await
+            .unwrap();
         let (turn_id, interaction_id) = tokio::time::timeout(WAIT, async {
             loop {
                 let state = main_session.state(options()).await.unwrap();
@@ -444,6 +447,7 @@ async fn phase1_diagnostics_cover_core_business_flows_without_leaking_private_co
         .unwrap();
         main_session
             .answer_interaction(
+                BindingExpectation::Current {},
                 OperationId::new().unwrap(),
                 interaction_id,
                 ApprovalDecision::AllowOnce,
@@ -458,15 +462,24 @@ async fn phase1_diagnostics_cover_core_business_flows_without_leaking_private_co
         );
 
         main_session
-            .pause(OperationId::new().unwrap(), options())
+            .pause(
+                BindingExpectation::Current {},
+                OperationId::new().unwrap(),
+                options(),
+            )
             .await
             .unwrap();
         main_session
-            .resume(OperationId::new().unwrap(), options())
+            .resume(
+                BindingExpectation::Current {},
+                OperationId::new().unwrap(),
+                options(),
+            )
             .await
             .unwrap();
 
         let update_changes = SessionUpdateChanges {
+            reset_remote: false,
             title: NullablePatch::Set(PRIVATE_TITLE.into()),
             config: SessionConfigPatch {
                 execution: Some(ExecutionSettings {
@@ -481,13 +494,20 @@ async fn phase1_diagnostics_cover_core_business_flows_without_leaking_private_co
             },
         };
         main_session
-            .update(OperationId::new().unwrap(), 0, update_changes, options())
+            .update(
+                BindingExpectation::Current {},
+                OperationId::new().unwrap(),
+                0,
+                update_changes,
+                options(),
+            )
             .await
             .unwrap();
 
         let forked = main_session
             .fork_session(
                 SessionForkRequest {
+                    binding: BindingExpectation::Current {},
                     operation_id: OperationId::new().unwrap(),
                     turn_id: Some(turn_id.clone()),
                     placement: SessionForkPlacement::Child,
@@ -500,6 +520,8 @@ async fn phase1_diagnostics_cover_core_business_flows_without_leaking_private_co
         main_session
             .tree_select(
                 SessionTreeSelectRequest {
+                    reset_remote: false,
+                    binding: BindingExpectation::Current {},
                     turn_id: Some(turn_id.clone()),
                     edit_prompt: false,
                 },
@@ -515,7 +537,10 @@ async fn phase1_diagnostics_cover_core_business_flows_without_leaking_private_co
 
         let prior = finished_count(&main_session).await;
         let turn2_msg = input();
-        main_session.send(turn2_msg, options()).await.unwrap();
+        main_session
+            .send(BindingExpectation::Current {}, turn2_msg, options())
+            .await
+            .unwrap();
         tokio::time::timeout(WAIT, child_http.started.acquire())
             .await
             .unwrap()
@@ -538,7 +563,12 @@ async fn phase1_diagnostics_cover_core_business_flows_without_leaking_private_co
 
         let forked_client = client.session(forked_ref.clone());
         forked_client
-            .delete(OperationId::new().unwrap(), true, options())
+            .delete(
+                BindingExpectation::Current {},
+                OperationId::new().unwrap(),
+                true,
+                options(),
+            )
             .await
             .unwrap();
         tokio::time::timeout(WAIT, async {

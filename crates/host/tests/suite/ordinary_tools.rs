@@ -129,7 +129,12 @@ async fn binary_tools_produce_exact_files_native_results_and_canonical_sources()
         json!(source.turn.session.host_incarnation),
         app.initial["host_incarnation"]
     );
-    assert_eq!(json!(source.turn.session.agent_id), target["agent_id"]);
+    assert_eq!(
+        json!(source.turn.session.agent_id),
+        app.process
+            .rpc("session.get", json!({"target":target}))
+            .await["agent_id"]
+    );
     assert_eq!(json!(source.turn.session.session_id), target["session_id"]);
     let tool_ref = json!({"turn_id":turn,"tool_call_id":"bash"});
     let call = app
@@ -280,7 +285,9 @@ async fn binary_tools_produce_exact_files_native_results_and_canonical_sources()
     assert_eq!(history(&mut reopened, &target).await, before);
     assert_eq!(fs::read(history_path(&app.root, &target)).unwrap(), saved);
     let observer = connect(&mut reopened, app.tls).await;
-    let session = observer.session(serde_json::from_value(target.clone()).unwrap());
+    let session = observer.session(
+        serde_json::from_value::<minicore_host_protocol::SessionTarget>(target.clone()).unwrap(),
+    );
     assert_eq!(
         fault(
             session
@@ -350,7 +357,9 @@ async fn binary_turns_keep_frozen_shared_roots_and_changes_reject_wrong_sources(
         )
         .await;
     let reference = listed["data"]["records"][0]["change_ref"].clone();
-    let wrong_session = app.observer.session(serde_json::from_value(wrong).unwrap());
+    let wrong_session = app
+        .observer
+        .session(serde_json::from_value::<minicore_host_protocol::SessionTarget>(wrong).unwrap());
     assert_eq!(
         fault(
             wrong_session
@@ -365,7 +374,7 @@ async fn binary_turns_keep_frozen_shared_roots_and_changes_reject_wrong_sources(
         Some(FaultKind::SessionChangeNotFound)
     );
 
-    let update = app.process.rpc("session.update", json!({"target":target,"operation_id":OperationId::new().unwrap(),"expected_config_revision":0,"changes":{"config":{"workspace":{"path":other.path()},"tools":bindings(&["read"])}}})).await;
+    let update = app.process.rpc("session.update", json!({"binding":{"mode":"current"},"target":target,"operation_id":OperationId::new().unwrap(),"expected_config_revision":0,"changes":{"config":{"workspace":{"path":other.path()},"tools":bindings(&["read"])}}})).await;
     assert_eq!(update["result"]["status"].as_str(), Some("committed"));
     tokio::time::timeout(app_support::WAIT, async {
         loop {
@@ -381,9 +390,9 @@ async fn binary_turns_keep_frozen_shared_roots_and_changes_reject_wrong_sources(
     })
     .await
     .unwrap();
-    let session = app
-        .observer
-        .session(serde_json::from_value(target.clone()).unwrap());
+    let session = app.observer.session(
+        serde_json::from_value::<minicore_host_protocol::SessionTarget>(target.clone()).unwrap(),
+    );
     assert_eq!(
         fault(
             session
@@ -414,9 +423,9 @@ async fn binary_turns_keep_frozen_shared_roots_and_changes_reject_wrong_sources(
         .await;
     assert_eq!(reloaded["status"], "applied");
     let sibling = app.create(&alias, &["edit", "read"]).await;
-    let same_root = app
-        .observer
-        .session(serde_json::from_value(sibling.clone()).unwrap());
+    let same_root = app.observer.session(
+        serde_json::from_value::<minicore_host_protocol::SessionTarget>(sibling.clone()).unwrap(),
+    );
     let positive = same_root
         .changes_diff(
             serde_json::from_value(diff(&reference, "head_to_worktree")).unwrap(),

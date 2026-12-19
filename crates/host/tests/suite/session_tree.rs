@@ -8,7 +8,10 @@ use std::time::Duration;
 
 async fn completed(session: &SessionClient, fixture: &FixtureResources, text: &str) -> TurnId {
     let message = input(text);
-    session.send(message, options(5000)).await.unwrap();
+    session
+        .send(BindingExpectation::Current {}, message, options(5000))
+        .await
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(5), fixture.model.started.acquire())
         .await
         .unwrap()
@@ -55,6 +58,8 @@ async fn select(session: &SessionClient, turn_id: TurnId) {
     let response = session
         .tree_select(
             SessionTreeSelectRequest {
+                reset_remote: false,
+                binding: BindingExpectation::Current {},
                 turn_id: Some(turn_id.clone()),
                 edit_prompt: false,
             },
@@ -128,6 +133,8 @@ async fn routes_copy_and_reopen_without_replaying_turns() {
         observer
             .tree_select(
                 SessionTreeSelectRequest {
+                    reset_remote: false,
+                    binding: BindingExpectation::Current {},
                     turn_id: Some(first.clone()),
                     edit_prompt: false,
                 },
@@ -140,6 +147,8 @@ async fn routes_copy_and_reopen_without_replaying_turns() {
     let draft = session
         .tree_select(
             SessionTreeSelectRequest {
+                reset_remote: false,
+                binding: BindingExpectation::Current {},
                 turn_id: Some(left.clone()),
                 edit_prompt: true,
             },
@@ -229,6 +238,7 @@ async fn routes_copy_and_reopen_without_replaying_turns() {
     let fork = session
         .fork_session(
             SessionForkRequest {
+                binding: BindingExpectation::Current {},
                 operation_id: OperationId::new().unwrap(),
                 turn_id: Some(right.clone()),
                 placement: SessionForkPlacement::Child,
@@ -253,6 +263,7 @@ async fn routes_copy_and_reopen_without_replaying_turns() {
     let duplicate = child
         .fork_session(
             SessionForkRequest {
+                binding: BindingExpectation::Current {},
                 operation_id: OperationId::new().unwrap(),
                 turn_id: Some(child_leaf),
                 placement: SessionForkPlacement::Sibling,
@@ -318,7 +329,10 @@ async fn an_executing_session_cannot_reselect_or_copy_its_route() {
     let client = HostClient::in_process(host).unwrap();
     let session = create(&client).await;
     let message = input("still running");
-    session.send(message, options(5000)).await.unwrap();
+    session
+        .send(BindingExpectation::Current {}, message, options(5000))
+        .await
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(5), fixture.model.started.acquire())
         .await
         .unwrap()
@@ -330,6 +344,8 @@ async fn an_executing_session_cannot_reselect_or_copy_its_route() {
         session
             .tree_select(
                 SessionTreeSelectRequest {
+                    reset_remote: false,
+                    binding: BindingExpectation::Current {},
                     turn_id: None,
                     edit_prompt: false,
                 },
@@ -342,6 +358,7 @@ async fn an_executing_session_cannot_reselect_or_copy_its_route() {
         session
             .fork_session(
                 SessionForkRequest {
+                     binding: BindingExpectation::Current {},
                     operation_id: OperationId::new().unwrap(),
                     turn_id: None,
                     placement: SessionForkPlacement::Child,

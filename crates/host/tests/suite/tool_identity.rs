@@ -129,10 +129,7 @@ impl Fixture {
         let mut request = create_request();
         request.mode = mode;
         let made = client.create_agent(request, options(3000)).await.unwrap();
-        let session = client.session(SessionRef {
-            agent_id: made.agent_id.unwrap(),
-            session_id: made.session_id.unwrap(),
-        });
+        let session = client.session(made.session_id.unwrap());
         Self {
             directory,
             resources,
@@ -249,7 +246,11 @@ async fn reject_duplicate(mode: StorageMode, continuation: bool) {
     let mut fixture = Fixture::new(mode, if continuation { 4 } else { 3 }).await;
     fixture
         .session
-        .send(input("identity check"), options(3000))
+        .send(
+            BindingExpectation::Current {},
+            input("identity check"),
+            options(3000),
+        )
         .await
         .unwrap();
     fixture.started().await;
@@ -260,7 +261,11 @@ async fn reject_duplicate(mode: StorageMode, continuation: bool) {
     let second = if continuation {
         let mut steer = input("same public Turn, next internal Loop");
         steer.mode = MessageMode::Steer;
-        fixture.session.send(steer, options(3000)).await.unwrap();
+        fixture
+            .session
+            .send(BindingExpectation::Current {}, steer, options(3000))
+            .await
+            .unwrap();
         fixture.events[1]
             .send(ModelEvent::text_delta("first Loop finished"))
             .unwrap();
@@ -394,7 +399,7 @@ async fn reject_duplicate(mode: StorageMode, continuation: bool) {
         .unwrap();
     stop(&fixture.client).await;
     if mode == StorageMode::Persistent {
-        let target = fixture.session.target().clone();
+        let target = fixture.session.target();
         let reopened = Host::open_persistent(
             fixture.directory.path(),
             HostSettings {
@@ -435,7 +440,7 @@ async fn different_public_turns_allow_same_raw_tool_id() {
     for (index, text) in ["first", "second"].into_iter().enumerate() {
         fixture
             .session
-            .send(input(text), options(3000))
+            .send(BindingExpectation::Current {}, input(text), options(3000))
             .await
             .unwrap();
         fixture.started().await;
@@ -467,7 +472,11 @@ async fn partial_id_and_pre_delivery_retry_do_not_reserve_a_tool_identity() {
     let mut fixture = Fixture::new(StorageMode::Persistent, 3).await;
     fixture
         .session
-        .send(input("incomplete response"), options(3000))
+        .send(
+            BindingExpectation::Current {},
+            input("incomplete response"),
+            options(3000),
+        )
         .await
         .unwrap();
     fixture.started().await;
@@ -496,7 +505,11 @@ async fn partial_id_and_pre_delivery_retry_do_not_reserve_a_tool_identity() {
         .store(true, Ordering::SeqCst);
     fixture
         .session
-        .send(input("explicit next Turn"), options(3000))
+        .send(
+            BindingExpectation::Current {},
+            input("explicit next Turn"),
+            options(3000),
+        )
         .await
         .unwrap();
     fixture.started().await;

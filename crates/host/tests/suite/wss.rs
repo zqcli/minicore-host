@@ -246,10 +246,7 @@ async fn accepted_creation_survives_timeout_disconnect_and_key_rotation() {
                         .unwrap()
                         .items;
                     if let Some(session) = sessions.first() {
-                        break SessionRef {
-                            agent_id: agent.id.clone(),
-                            session_id: session.id.clone(),
-                        };
+                        break session.id.clone();
                     }
                 }
                 tokio::task::yield_now().await;
@@ -291,13 +288,12 @@ async fn wss_results_and_business_faults_match_typed_and_stdio_reads() {
     let client = server.client(FIRST).await.unwrap();
     let typed = HostClient::in_process(host.clone()).unwrap();
     let (stdio, stdio_server) = stdio(host).await;
-    let mut request = create_request();
-    let mut overrides = SessionOverrides::default();
-    overrides.0.model = Some("missing/model".parse().unwrap());
-    request.default_session = Some(SessionOptions {
-        mode: None,
-        overrides: Some(overrides),
-    });
+    let request = create_request();
+    // Fail Session preparation after Agent admission.
+    resources
+        .fail_validation
+        .store(2, std::sync::atomic::Ordering::SeqCst);
+
     let partial = client.create_agent(request, options(2_000)).await.unwrap();
     let agent_ref = AgentRef {
         host_id: partial.host_id.clone(),
@@ -314,13 +310,20 @@ async fn wss_results_and_business_faults_match_typed_and_stdio_reads() {
         );
     }
     let session = create(&client).await;
-    session.pause(op_id(), options(500)).await.unwrap();
+    session
+        .pause(BindingExpectation::Current {}, op_id(), options(500))
+        .await
+        .unwrap();
     let accepted = session
-        .send(input("same owner receipt"), options(500))
+        .send(
+            BindingExpectation::Current {},
+            input("same owner receipt"),
+            options(500),
+        )
         .await
         .unwrap();
     for other in [&typed, &stdio] {
-        let other_session = other.session(session.target().clone());
+        let other_session = other.session(session.target());
         assert_eq!(
             value(other_session.state(options(500)).await.unwrap()),
             value(session.state(options(500)).await.unwrap())
@@ -330,11 +333,14 @@ async fn wss_results_and_business_faults_match_typed_and_stdio_reads() {
         assert_eq!(inputs.next_turn[0].input.message_id, accepted.message_id);
         assert_eq!(inputs.next_turn[0].input.text, "same owner receipt");
         assert!(
-            matches!(other_session.pause(op_id(), options(500)).await, Err(CallError::Business(fault)) if fault.kind() == Some(FaultKind::HostAccessReadOnly))
+            matches!(other_session.pause(BindingExpectation::Current {}, op_id(), options(500)).await, Err(CallError::Business(fault)) if fault.kind() == Some(FaultKind::HostAccessReadOnly))
         );
     }
     resources.resolve_failure.store(true, Ordering::SeqCst);
-    session.resume(op_id(), options(500)).await.unwrap();
+    session
+        .resume(BindingExpectation::Current {}, op_id(), options(500))
+        .await
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
         while session
             .state(options(500))
@@ -350,7 +356,11 @@ async fn wss_results_and_business_faults_match_typed_and_stdio_reads() {
     .await
     .unwrap();
     let accepted = session
-        .send(input("accepted with start error"), options(500))
+        .send(
+            BindingExpectation::Current {},
+            input("accepted with start error"),
+            options(500),
+        )
         .await
         .unwrap();
     assert_eq!(accepted.result.delivery, Delivery::Accepted);
@@ -656,13 +666,13 @@ async fn wss_preserves_unrecognized_faults_in_errors_and_accepted_results() {
         .create_agent_async(&peer.handle.caller(), create_request())
         .await
         .unwrap();
-    let target = SessionRef {
-        agent_id: created.agent_id.unwrap(),
+    let target = SessionTarget {
         session_id: created.session_id.unwrap(),
     };
     host.session_pause(
         &peer.handle.caller(),
         SessionControlRequest {
+            binding: BindingExpectation::Current {},
             target: target.clone(),
             operation_id: op_id(),
         },
@@ -672,7 +682,11 @@ async fn wss_preserves_unrecognized_faults_in_errors_and_accepted_results() {
         let session = client.session(target.clone());
         tokio::spawn(async move {
             session
-                .send(input("accepted WSS input"), options(1_000))
+                .send(
+                    BindingExpectation::Current {},
+                    input("accepted WSS input"),
+                    options(1_000),
+                )
                 .await
         })
     };

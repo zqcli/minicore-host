@@ -41,12 +41,20 @@ async fn close_and_delete_records_cross_all_admission_layers_once_with_the_origi
             let operation = OperationId::new().unwrap();
             match mode {
                 0 => {
-                    let receipt = session.close(operation.clone(), options()).await.unwrap();
+                    let receipt = session
+                        .close(BindingExpectation::Current {}, operation.clone(), options())
+                        .await
+                        .unwrap();
                     assert_eq!(receipt.operation_id, operation);
                 }
                 1 => {
                     let receipt = session
-                        .delete(operation.clone(), true, options())
+                        .delete(
+                            BindingExpectation::Current {},
+                            operation.clone(),
+                            true,
+                            options(),
+                        )
                         .await
                         .unwrap();
                     assert_eq!(receipt.operation_id, operation);
@@ -86,7 +94,11 @@ async fn close_and_delete_records_cross_all_admission_layers_once_with_the_origi
         let idle = target(&created);
         idle_client
             .session(idle.clone())
-            .close(OperationId::new().unwrap(), options())
+            .close(
+                BindingExpectation::Current {},
+                OperationId::new().unwrap(),
+                options(),
+            )
             .await
             .unwrap();
         stop(&idle_host).await;

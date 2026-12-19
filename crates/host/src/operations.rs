@@ -72,7 +72,7 @@ macro_rules! operations {
                 self.client
                     .call(
                         $name(SessionTargetRequest {
-                            target: self.target.clone(),
+                            target: self.target(),
                         }),
                         options,
                     )
@@ -85,13 +85,15 @@ macro_rules! operations {
             $(#[$meta])*
             pub async fn $fn_name(
                 &self,
+                binding: BindingExpectation,
                 operation_id: OperationId,
                 options: CallOptions,
             ) -> Result<$output, CallError> {
                 self.client
                     .call(
                         $name(SessionControlRequest {
-                            target: self.target.clone(),
+                            target: self.target(),
+                            binding,
                             operation_id,
                         }),
                         options,
@@ -111,7 +113,7 @@ macro_rules! operations {
                 self.client
                     .call(
                         $name(SessionScopedRequest {
-                            target: self.target.clone(),
+                            target: self.target(),
                             request,
                         }),
                         options,
@@ -162,7 +164,7 @@ operations! {
     HostExtensions, HostExtensions, EmptyRequest => HostExtensionsSnapshot, none,
         /// Read external agent capabilities for the current configuration revision.
         host_empty(host_extensions), |h, c, _p| { h.extensions(&c) };
-    ExtensionCall, ExtensionCall, ExtensionCallRequest => ExtensionCallResult, { p.session.as_ref().map(Correlation::session).unwrap_or_default().operation(&p.operation_id) },
+    ExtensionCall, ExtensionCall, ExtensionCallRequest => ExtensionCallResult, { Correlation::default().session_id(p.session.as_ref().map(|s| &s.session_id)).operation(&p.operation_id) },
         host(extension_call), |h, c, p| { h.extension_call(&c, p).await };
     Reload, HostReload, HostReloadRequest => HostReloadResult, op,
         /// Reread the startup-bound directory at the Host configuration owner and
@@ -188,7 +190,7 @@ operations! {
     WorkspaceMkdir, WorkspaceMkdir, DirectoryMkdirRequest => DirectoryMkdirReceipt, op, host(workspace_mkdir), |h, c, p| { h.workspace_mkdir(&c, p).await };
     ListTools, ToolList, ToolListRequest => Vec<ToolSpec>, { match p.target.as_ref() {
             Some(ToolListTarget::Agent(target)) => Correlation::agent(target),
-            Some(ToolListTarget::Session(target)) => Correlation::session(target),
+            Some(ToolListTarget::Session { session_id }) => Correlation::default().session_id(Some(session_id)),
             None => Correlation::default(),
         } },
         /// List the Host's available tools or an explicit owner's enabled set.
@@ -197,7 +199,7 @@ operations! {
         match p.target {
             None => h.tool_list(&c),
             Some(ToolListTarget::Agent(target)) => h.tool_list_for_agent(&c, &target),
-            Some(ToolListTarget::Session(target)) => h.tool_list_for_session(&c, &target),
+            Some(ToolListTarget::Session { session_id }) => h.tool_list_for_session(&c, &SessionTarget { session_id }),
         }
     };
     Shutdown, HostShutdown, HostShutdownRequest => HostShutdownReceipt, op, host(shutdown), |h, c, p| { h.shutdown(&c, p) };
@@ -211,7 +213,6 @@ operations! {
         /// Persistent metadata is accepted as saving, not yet committed. Inspect
         /// agent.get for completion; the original receipt stays unchanged.
         host(update_agent), |h, c, p| { h.agent_update(&c, p).await };
-    SetDefaultSession, AgentSetDefaultSession, AgentSetDefaultSessionRequest => AgentSetDefaultSessionReceipt, { Correlation::agent(&p.target).operation(&p.operation_id).session_id(p.session_id.as_ref()) }, host(set_default_session), |h, c, p| { h.agent_set_default_session(&c, p).await };
     StopAgent, AgentStop, AgentStopRequest => AgentStopReceipt, agent_op, host(stop_agent), |h, c, p| { h.agent_stop(&c, p) };
     DeleteAgent, AgentDelete, AgentDeleteRequest => AgentDeleteReceipt, agent_op,
         /// Delete only explicitly included owner data, after its lifecycle boundary.
@@ -224,6 +225,10 @@ operations! {
         session_get(context), |h, c, p| { h.session_context(&c, &p.target).await };
     ListSessions, SessionList, ListSessionsRequest => SessionListPage, agent, manual, |h, c, p| { h.list_sessions(&c, &p.target, &p.query) };
     UpdateSession, SessionUpdate, SessionUpdateRequest => SessionUpdateReceipt, session_op, manual, |h, c, p| { h.session_update(&c, p).await };
+    PreviewRebind, SessionRebindPreview, SessionRebindPreviewRequest => SessionRebindPreview, session, host(session_rebind_preview), |h, c, p| { h.session_rebind_preview(&c, p).await };
+    RebindSession, SessionRebind, SessionRebindRequest => SessionRebindReceipt, session_op, host(session_rebind), |h, c, p| { h.session_rebind(&c, p).await };
+    ReconcileSession, SessionReconcile, SessionReconcileRequest => SessionReconcileReceipt, { Correlation::session(&p.target).operation(&p.operation_id).target_operation(&p.reconcile_operation_id) }, host(session_reconcile), |h, c, p| { h.session_reconcile(&c, p).await };
+    RetireTeamScope, TeamRetireScope, TeamRetireScopeRequest => TeamRetireScopeReceipt, session_op, host(team_retire_scope), |h, c, p| { h.team_retire_scope(&c, p).await };
     ListInputs, InputList, SessionTargetRequest => InputList, session, session_get(inputs), |h, c, p| { h.input_list(&c, &p.target) };
     RemoveInput, InputRemove, InputRemoveRequest => InputRemoveReceipt, { Correlation::session(&p.target).operation(&p.operation_id).message(&p.message_id, None) }, manual, |h, c, p| { h.input_remove(&c, p) };
     SessionState, SessionState, SessionTargetRequest => SessionSnapshot, session, session_get(state), |h, c, p| { h.session_state(&c, &p.target) };
@@ -236,7 +241,7 @@ operations! {
     DeleteSession, SessionDelete, SessionDeleteRequest => SessionDeleteReceipt, session_op, manual, |h, c, p| { h.session_delete(&c, p) };
     CompactSession, SessionCompact, CompactRequest => CompactReceipt, session_op, manual, |h, c, p| { h.session_compact(&c, p) };
     CancelCompact, SessionCompactCancel, CompactCancelRequest => CompactCancelReceipt, { Correlation::session(&p.target).operation(&p.operation_id).target_operation(&p.target_operation_id) }, manual, |h, c, p| { h.session_compact_cancel(&c, p) };
-    SendMessageOp, MessageSend, SendMessage => MessageAccepted, { Correlation::send(p) }, host(send), |h, c, p| { h.send(&c, p) };
+    SendMessageOp, MessageSend, SendMessage => MessageAccepted, { Correlation::send(p) }, host(send_message), |h, c, p| { h.send(&c, p) };
     CancelTurn, TurnCancel, TurnCancelRequest => TurnCancelReceipt, { Correlation::session(&p.target).operation(&p.operation_id).turn(&p.turn_id) }, manual, |h, c, p| { h.turn_cancel(&c, p) };
     GetTurnResult, TurnResult, TurnTargetRequest => TurnResultSnapshot, { Correlation::session(&p.target).turn(&p.turn_id) }, manual, |h, c, p| { h.turn_result_snapshot(&c, &p.target, &p.turn_id).await };
     ReadHistory, SessionHistoryRead, SessionScopedRequest<HistoryReadRequest> => SessionHistorySnapshot, session, session_scoped(history, HistoryReadRequest), |h, c, p| { h.history_read(&c, &p.target, &p.request).await };

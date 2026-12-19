@@ -202,7 +202,7 @@ async fn binary_cancel_drains_real_buffered_tails_before_tool_and_turn_completio
     children.live();
     // All tail bytes are in real OS pipes while Host is confirmed stopped.
     // Queue the actual RPC, then resume the Host. Elapsed time proves nothing.
-    let cancel_id = app.process.send("turn.cancel", json!({"target":target,"operation_id":OperationId::new().unwrap(),"turn_id":turn,"keep_inbox":false}));
+    let cancel_id = app.process.send("turn.cancel", json!({"binding":{"mode":"current"},"target":target,"operation_id":OperationId::new().unwrap(),"turn_id":turn,"keep_inbox":false}));
     app.process.signal("-CONT");
     let mut stdout = String::from("ready");
     let mut stderr = String::new();

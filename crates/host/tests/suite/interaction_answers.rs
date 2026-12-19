@@ -48,7 +48,7 @@ async fn observed(client: &HostClient, session: &SessionClient) -> ClientSubscri
     client
         .subscribe(
             request(
-                scope(session.target()),
+                scope(&session.target()),
                 &[EventCategory::Interaction, EventCategory::Completion],
             ),
             options(2000),
@@ -149,7 +149,11 @@ async fn approval_answers_allow_or_deny_and_survive_operator_replacement_and_pau
             let session = create(&operator).await;
             let mut sub = observed(&operator, &session).await;
             session
-                .send(input("approval"), options(2000))
+                .send(
+                    BindingExpectation::Current {},
+                    input("approval"),
+                    options(2000),
+                )
                 .await
                 .unwrap();
             started.recv().await.unwrap();
@@ -160,6 +164,7 @@ async fn approval_answers_allow_or_deny_and_survive_operator_replacement_and_pau
                 kind(
                     session
                         .answer_interaction(
+                            BindingExpectation::Current {},
                             op_id(),
                             InteractionId::new().unwrap(),
                             decision,
@@ -174,14 +179,23 @@ async fn approval_answers_allow_or_deny_and_survive_operator_replacement_and_pau
             assert_eq!(
                 kind(
                     observer
-                        .session(session.target().clone())
-                        .answer_interaction(op_id(), id.clone(), decision, options(2000))
+                        .session(session.target())
+                        .answer_interaction(
+                            BindingExpectation::Current {},
+                            op_id(),
+                            id.clone(),
+                            decision,
+                            options(2000)
+                        )
                         .await
                         .unwrap_err()
                 ),
                 Some(FaultKind::HostAccessReadOnly)
             );
-            session.pause(op_id(), options(2000)).await.unwrap();
+            session
+                .pause(BindingExpectation::Current {}, op_id(), options(2000))
+                .await
+                .unwrap();
             operator.close();
             tokio::time::timeout(Duration::from_secs(3), async {
                 while observer.info(options(2000)).await.unwrap().control.occupied {
@@ -199,10 +213,16 @@ async fn approval_answers_allow_or_deny_and_survive_operator_replacement_and_pau
                 _ => (HostClient::in_process(host.clone()).unwrap(), None),
             };
             assert!(replacement.initial_info().can_operate);
-            let target = replacement.session(session.target().clone());
+            let target = replacement.session(session.target());
             let mut sub = observed(&replacement, &target).await;
             let receipt = target
-                .answer_interaction(op_id(), id.clone(), decision, options(2000))
+                .answer_interaction(
+                    BindingExpectation::Current {},
+                    op_id(),
+                    id.clone(),
+                    decision,
+                    options(2000),
+                )
                 .await
                 .unwrap();
             assert_eq!(receipt.result.status, InteractionAnswerStatus::Answered);
@@ -213,7 +233,13 @@ async fn approval_answers_allow_or_deny_and_survive_operator_replacement_and_pau
             );
             assert!(
                 target
-                    .answer_interaction(op_id(), id.clone(), decision, options(2000))
+                    .answer_interaction(
+                        BindingExpectation::Current {},
+                        op_id(),
+                        id.clone(),
+                        decision,
+                        options(2000)
+                    )
                     .await
                     .is_err()
             );
@@ -246,7 +272,10 @@ async fn approval_answers_allow_or_deny_and_survive_operator_replacement_and_pau
                     .is_err(),
                 "next model step must wait while Session remains explicitly paused"
             );
-            target.resume(op_id(), options(2000)).await.unwrap();
+            target
+                .resume(BindingExpectation::Current {}, op_id(), options(2000))
+                .await
+                .unwrap();
             started.recv().await.unwrap();
             finish(&events[1]);
             loop {
@@ -298,13 +327,21 @@ async fn cancel_before_answer_rejects_it_and_answer_before_cancel_keeps_the_answ
         let (client, server) = stdio_pipes(host).await;
         let session = create(&client).await;
         let mut sub = observed(&client, &session).await;
-        session.send(input("order"), options(2000)).await.unwrap();
+        session
+            .send(
+                BindingExpectation::Current {},
+                input("order"),
+                options(2000),
+            )
+            .await
+            .unwrap();
         started.recv().await.unwrap();
         call(&events[0]);
         let (source, id) = pending(&mut sub).await;
         if answer_first {
             session
                 .answer_interaction(
+                    BindingExpectation::Current {},
                     op_id(),
                     id.clone(),
                     ApprovalDecision::AllowOnce,
@@ -314,13 +351,20 @@ async fn cancel_before_answer_rejects_it_and_answer_before_cancel_keeps_the_answ
                 .unwrap();
         }
         session
-            .cancel_turn(op_id(), source.turn.turn_id.clone(), false, options(2000))
+            .cancel_turn(
+                BindingExpectation::Current {},
+                op_id(),
+                source.turn.turn_id.clone(),
+                false,
+                options(2000),
+            )
             .await
             .unwrap();
         if !answer_first {
             assert!(
                 session
                     .answer_interaction(
+                        BindingExpectation::Current {},
                         op_id(),
                         id.clone(),
                         ApprovalDecision::AllowOnce,
@@ -379,11 +423,25 @@ async fn concurrent_session_interactions_with_reused_tool_ids_answer_only_the_na
     let second = create(&client).await;
     let mut a = observed(&client, &first).await;
     let mut b = observed(&client, &second).await;
-    first.send(input("first"), options(2000)).await.unwrap();
+    first
+        .send(
+            BindingExpectation::Current {},
+            input("first"),
+            options(2000),
+        )
+        .await
+        .unwrap();
     started.recv().await.unwrap();
     call(&events[0]);
     let (source_a, id_a) = pending(&mut a).await;
-    second.send(input("second"), options(2000)).await.unwrap();
+    second
+        .send(
+            BindingExpectation::Current {},
+            input("second"),
+            options(2000),
+        )
+        .await
+        .unwrap();
     started.recv().await.unwrap();
     call(&events[1]);
     let (source_b, id_b) = pending(&mut b).await;
@@ -393,6 +451,7 @@ async fn concurrent_session_interactions_with_reused_tool_ids_answer_only_the_na
         kind(
             second
                 .answer_interaction(
+                    BindingExpectation::Current {},
                     op_id(),
                     id_a.clone(),
                     ApprovalDecision::AllowOnce,
@@ -404,7 +463,13 @@ async fn concurrent_session_interactions_with_reused_tool_ids_answer_only_the_na
         Some(FaultKind::SessionInteractionNotPending)
     );
     first
-        .answer_interaction(op_id(), id_a, ApprovalDecision::AllowOnce, options(2000))
+        .answer_interaction(
+            BindingExpectation::Current {},
+            op_id(),
+            id_a,
+            ApprovalDecision::AllowOnce,
+            options(2000),
+        )
         .await
         .unwrap();
     started.recv().await.unwrap();
@@ -419,7 +484,13 @@ async fn concurrent_session_interactions_with_reused_tool_ids_answer_only_the_na
             .any(|pending| pending.interaction_id == id_b)
     );
     second
-        .answer_interaction(op_id(), id_b, ApprovalDecision::AllowOnce, options(2000))
+        .answer_interaction(
+            BindingExpectation::Current {},
+            op_id(),
+            id_b,
+            ApprovalDecision::AllowOnce,
+            options(2000),
+        )
         .await
         .unwrap();
     started.recv().await.unwrap();
@@ -434,15 +505,14 @@ async fn concurrent_session_interactions_with_reused_tool_ids_answer_only_the_na
 
 #[test]
 fn answer_payload_rejects_unregistered_shapes() {
-    let target = SessionRef {
-        agent_id: AgentId::new().unwrap(),
+    let target = SessionTarget {
         session_id: SessionId::new().unwrap(),
     };
     let op = OperationId::new().unwrap();
     let id = InteractionId::new().unwrap();
     for value in [
-        serde_json::json!({"target": target, "operation_id": op, "interaction_id": id, "decision": "always"}),
-        serde_json::json!({"target": target, "operation_id": op, "interaction_id": id, "decision": "allow_once", "permission": "admin"}),
+        serde_json::json!({"binding":{"mode":"current"},"target": target, "operation_id": op, "interaction_id": id, "decision": "always"}),
+        serde_json::json!({"binding":{"mode":"current"},"target": target, "operation_id": op, "interaction_id": id, "decision": "allow_once", "permission": "admin"}),
         serde_json::json!({"decision": "allow_once"}),
     ] {
         assert!(serde_json::from_value::<InteractionAnswerRequest>(value).is_err());
@@ -482,7 +552,11 @@ async fn settle_at_original_deadline(before: BeforeDeadline) {
     let session = create(&client).await;
     let mut sub = observed(&client, &session).await;
     session
-        .send(input("original deadline"), options(2000))
+        .send(
+            BindingExpectation::Current {},
+            input("original deadline"),
+            options(2000),
+        )
         .await
         .unwrap();
     started.recv().await.unwrap();
@@ -493,6 +567,7 @@ async fn settle_at_original_deadline(before: BeforeDeadline) {
         BeforeDeadline::Answer => {
             session
                 .answer_interaction(
+                    BindingExpectation::Current {},
                     op_id(),
                     id.clone(),
                     ApprovalDecision::AllowOnce,
@@ -504,7 +579,13 @@ async fn settle_at_original_deadline(before: BeforeDeadline) {
         }
         BeforeDeadline::Cancel => {
             session
-                .cancel_turn(op_id(), source.turn.turn_id.clone(), false, options(2000))
+                .cancel_turn(
+                    BindingExpectation::Current {},
+                    op_id(),
+                    source.turn.turn_id.clone(),
+                    false,
+                    options(2000),
+                )
                 .await
                 .unwrap();
         }
@@ -538,7 +619,13 @@ async fn settle_at_original_deadline(before: BeforeDeadline) {
     }
     assert!(
         session
-            .answer_interaction(op_id(), id, ApprovalDecision::AllowOnce, options(2000))
+            .answer_interaction(
+                BindingExpectation::Current {},
+                op_id(),
+                id,
+                ApprovalDecision::AllowOnce,
+                options(2000)
+            )
             .await
             .is_err()
     );

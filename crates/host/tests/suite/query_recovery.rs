@@ -20,7 +20,7 @@ use tokio::{io::AsyncWrite, sync::oneshot};
 fn subscription(session: &SessionClient, turn: &TurnId) -> SubscribeRequest {
     SubscribeRequest {
         scope: SubscriptionScope::Turn {
-            session_id: session.target().session_id.clone(),
+            session_id: session.session_id().clone(),
             turn_id: turn.clone(),
         },
         categories: [EventCategory::State, EventCategory::Completion]
@@ -35,7 +35,11 @@ async fn original_terminal(
     resources: &FixtureResources,
 ) -> (TurnSnapshot, u64) {
     session
-        .send(input("first actual Runtime Turn"), options(5000))
+        .send(
+            BindingExpectation::Current {},
+            input("first actual Runtime Turn"),
+            options(5000),
+        )
         .await
         .unwrap();
     resources.model.started.acquire().await.unwrap().forget();
@@ -57,7 +61,10 @@ async fn original_terminal(
                     assert_eq!(source.turn_id, turn);
                     if data.state == TurnState::Finished {
                         assert_eq!(previous.as_ref().unwrap().0, TurnState::Finalizing);
-                        finished = Some(TurnSnapshot { source, data });
+                        finished = Some(TurnSnapshot {
+                            source,
+                            data: *data,
+                        });
                     } else {
                         previous = Some((data.state, data.runner_revision));
                     }
@@ -156,8 +163,7 @@ async fn assert_saved(client: &HostClient, session: &SessionClient, expected: &T
         .subscribe(
             SubscribeRequest {
                 scope: SubscriptionScope::Session {
-                    agent_id: session.target().agent_id.clone(),
-                    session_id: session.target().session_id.clone(),
+                    session_id: session.session_id().clone(),
                 },
                 categories: [EventCategory::State].into_iter().collect(),
             },
@@ -189,7 +195,7 @@ async fn finished_transition_owns_a_revision_and_all_queries_keep_it_during_late
     let session = create(&owner).await;
     let original = session.info(options(5000)).await.unwrap().config;
     let (reader, server) = crate::common::pipes::stdio(host, options(5000)).await;
-    let observed = reader.session(session.target().clone());
+    let observed = reader.session(session.target());
     let (finished, previous) = original_terminal(&session, &reader, &resources).await;
     assert!(
         finished.data.runner_revision > previous,
@@ -200,9 +206,11 @@ async fn finished_transition_owns_a_revision_and_all_queries_keep_it_during_late
     assert_retained(&reader, &observed, &finished, &original).await;
     session
         .update(
+            BindingExpectation::Current {},
             op_id(),
             0,
             SessionUpdateChanges {
+                reset_remote: false,
                 title: NullablePatch::Unchanged,
                 config: SessionConfigPatch {
                     role: Some(Role {
@@ -217,7 +225,11 @@ async fn finished_transition_owns_a_revision_and_all_queries_keep_it_during_late
         .await
         .unwrap();
     session
-        .send(input("second Turn"), options(5000))
+        .send(
+            BindingExpectation::Current {},
+            input("second Turn"),
+            options(5000),
+        )
         .await
         .unwrap();
     resources.model.started.acquire().await.unwrap().forget();
@@ -250,20 +262,23 @@ async fn persistent_unload_reload_preserves_original_terminal_revision_and_load(
     let mut request = create_request();
     request.mode = StorageMode::Persistent;
     let created = owner.create_agent(request, options(5000)).await.unwrap();
-    let session = owner.session(SessionRef {
-        agent_id: created.agent_id.unwrap(),
-        session_id: created.session_id.unwrap(),
-    });
+    let session = owner.session(created.session_id.unwrap());
     let _original = session.info(options(5000)).await.unwrap().config;
     let (reader, server) = crate::common::pipes::stdio(host, options(5000)).await;
-    let observed = reader.session(session.target().clone());
+    let observed = reader.session(session.target());
     let (finished, _) = original_terminal(&session, &reader, &resources).await;
     assert_eq!(finished.data.outcome, Some(TurnOutcome::Completed));
-    session.unload(op_id(), options(5000)).await.unwrap();
+    session
+        .unload(BindingExpectation::Current {}, op_id(), options(5000))
+        .await
+        .unwrap();
     let unloaded = session.state(options(5000)).await.unwrap();
     assert_eq!(unloaded.data.residency, Residency::Unloaded);
     assert!(unloaded.data.load_id.is_none());
-    session.load(op_id(), options(5000)).await.unwrap();
+    session
+        .load(BindingExpectation::Current {}, op_id(), options(5000))
+        .await
+        .unwrap();
     let loaded = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let state = session.state(options(5000)).await.unwrap();
@@ -279,7 +294,11 @@ async fn persistent_unload_reload_preserves_original_terminal_revision_and_load(
     assert_saved(&owner, &session, &finished).await;
     assert_saved(&reader, &observed, &finished).await;
     session
-        .send(input("new residency Turn"), options(5000))
+        .send(
+            BindingExpectation::Current {},
+            input("new residency Turn"),
+            options(5000),
+        )
         .await
         .unwrap();
     resources.model.started.acquire().await.unwrap().forget();
@@ -359,7 +378,7 @@ async fn retained_query_cleanup_proves_both_pipe_close_orders() {
         )
         .await
         .unwrap();
-        let observed = client.session(session.target().clone());
+        let observed = client.session(session.target());
         assert_retained(&client, &observed, &finished, &original).await;
         let bytes = tokio::time::timeout(Duration::from_secs(5), write_started)
             .await
@@ -401,7 +420,11 @@ async fn retained_query_cleanup_proves_both_pipe_close_orders() {
         }
         assert_retained(&owner, &session, &finished, &original).await;
         session
-            .send(input("work after observer teardown"), options(5000))
+            .send(
+                BindingExpectation::Current {},
+                input("work after observer teardown"),
+                options(5000),
+            )
             .await
             .unwrap();
         resources.model.started.acquire().await.unwrap().forget();

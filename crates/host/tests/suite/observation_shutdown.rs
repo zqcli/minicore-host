@@ -97,7 +97,7 @@ async fn request_eof_before_reader_close_is_clean_and_broken_reader_does_not_can
         assert!(serde_json::from_str::<Value>(&line).unwrap()["result"].is_object());
         let subscribe = json!({
             "jsonrpc":"2.0", "id":2, "method":"events.subscribe",
-            "params":request(scope(session.target()), &[EventCategory::Completion]),
+            "params":request(scope(&session.target()), &[EventCategory::Completion]),
         });
         wait_for(
             "subscribe request write",
@@ -114,7 +114,11 @@ async fn request_eof_before_reader_close_is_clean_and_broken_reader_does_not_can
         assert!(subscription_id.is_string());
 
         session
-            .send(input("before disconnect"), options(2000))
+            .send(
+                BindingExpectation::Current {},
+                input("before disconnect"),
+                options(2000),
+            )
             .await
             .unwrap();
         wait_for("first model start", started.recv()).await.unwrap();
@@ -134,7 +138,11 @@ async fn request_eof_before_reader_close_is_clean_and_broken_reader_does_not_can
         })
         .await;
         session
-            .send(input("accepted before disconnect"), options(2000))
+            .send(
+                BindingExpectation::Current {},
+                input("accepted before disconnect"),
+                options(2000),
+            )
             .await
             .unwrap();
         wait_for("second model start", started.recv())

@@ -38,6 +38,7 @@ impl ResourceResolver for FixtureResources {
                 return Err(self.fault.clone());
             }
             Ok(BoundResources {
+                replay_origin: None,
                 execution: ExecutionConfig::new(
                     self.model.clone(),
                     RuntimeReasoning::Auto,
@@ -100,7 +101,10 @@ async fn preparation_refusal_preserves_original_queued_input_without_invented_tu
             let target = target(&created);
             let session = client.session(target.clone());
             let message = input();
-            session.send(message.clone(), options()).await.unwrap();
+            session
+                .send(BindingExpectation::Current {}, message.clone(), options())
+                .await
+                .unwrap();
             let blocked = tokio::time::timeout(WAIT, async {
                 loop {
                     let value = session.state(options()).await.unwrap();
@@ -126,7 +130,11 @@ async fn preparation_refusal_preserves_original_queued_input_without_invented_tu
             resources.refuse.store(false, Ordering::SeqCst);
             if kind == FaultKind::SessionResourceMissing {
                 session
-                    .resume(OperationId::new().unwrap(), options())
+                    .resume(
+                        BindingExpectation::Current {},
+                        OperationId::new().unwrap(),
+                        options(),
+                    )
                     .await
                     .unwrap();
                 let result = latest_result(&session, 0).await;
@@ -136,7 +144,11 @@ async fn preparation_refusal_preserves_original_queued_input_without_invented_tu
             } else {
                 assert!(
                     session
-                        .resume(OperationId::new().unwrap(), options())
+                        .resume(
+                            BindingExpectation::Current {},
+                            OperationId::new().unwrap(),
+                            options()
+                        )
                         .await
                         .is_err()
                 );

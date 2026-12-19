@@ -128,8 +128,7 @@ fn typed_creation_passes_original_message_links_without_publishing_entities() {
 
 #[test]
 fn typed_tools_pass_actual_target_leaves_and_unknown_metadata_stays_absent() {
-    let target = SessionRef {
-        agent_id: AGENT.parse().unwrap(),
+    let target = SessionTarget {
         session_id: SESSION.parse().unwrap(),
     };
     let tool = ToolCallRef {
@@ -141,7 +140,7 @@ fn typed_tools_pass_actual_target_leaves_and_unknown_metadata_stays_absent() {
         "toolcall.get",
         Correlation::session(&target).tool(&tool),
     );
-    assert_eq!(call.entities.agent_id, Some(target.agent_id));
+    assert!(call.entities.agent_id.is_none());
     assert_eq!(call.entities.session_id, Some(target.session_id));
     assert_eq!(call.entities.turn_id, Some(tool.turn_id));
     assert_eq!(call.entities.tool_call_id, Some(tool.tool_call_id));
@@ -153,20 +152,35 @@ fn typed_tools_pass_actual_target_leaves_and_unknown_metadata_stays_absent() {
 #[test]
 fn subscription_scope_keeps_requested_identity_leaves() {
     let correlation = Correlation::from_params(&json!({
-        "scope": {"kind": "session", "agent_id": AGENT, "session_id": SESSION},
+        "scope": {"kind": "session", "session_id": SESSION},
         "categories": ["state"]
     }));
     let scope = correlation.scope.unwrap();
-    assert_eq!(scope.agent_id.unwrap().as_str(), AGENT);
+    assert!(scope.agent_id.is_none());
     assert_eq!(scope.session_id.unwrap().as_str(), SESSION);
     assert!(scope.host_id.is_none());
+}
+
+#[test]
+fn extension_and_reconcile_keep_original_session_and_operation_links() {
+    let extension = Correlation::from_params(&json!({
+        "session": { "session_id": SESSION, "binding": { "mode": "current" } },
+        "operation_id": OPERATION
+    }));
+    let target = extension.target.unwrap();
+    assert_eq!(target.session_id.unwrap().as_str(), SESSION);
+    assert!(target.agent_id.is_none());
+    let reconcile = Correlation::from_params(&json!({
+        "target": {"session_id": SESSION}, "reconcile_operation_id": OPERATION
+    }));
+    assert_eq!(reconcile.target_operation_id.unwrap().as_str(), OPERATION);
 }
 
 #[test]
 fn interaction_request_keeps_the_original_load_and_operation_without_answer_data() {
     let load = "00000000000000000008";
     let correlation = Correlation::from_params(&json!({
-        "target": {"agent_id": AGENT, "session_id": SESSION},
+        "target": {"session_id": SESSION},
         "request": {"operation_id": OPERATION, "turn_id": TURN, "load_id": load,
             "answer": {"private": "PRIVATE_TOOL_ANSWER"}}
     }));

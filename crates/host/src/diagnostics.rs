@@ -1,8 +1,8 @@
 //! RPC metadata never includes the request, response, credentials or raw errors.
 use minicore_host_protocol::{
     AgentId, AgentRef, CallError, ConnectionInfo, Fault, HostId, HostIncarnation, LoadId,
-    MessageId, MessageInput, MessageTarget, Method, OperationId, RpcError, SendMessage, SessionId,
-    SessionRef, SubscriptionScope, ToolCallId, ToolCallRef, TurnId,
+    MessageId, MessageInput, Method, OperationId, RpcError, SendMessage, SessionId, SessionTarget,
+    SubscriptionScope, ToolCallId, ToolCallRef, TurnId,
 };
 use minicore_host_runtime::diagnostics::{Context, EventData, EventSpec, Scope, diagnostic_events};
 use serde_json::Value;
@@ -68,7 +68,11 @@ impl Correlation {
     fn from_params(value: &Value) -> Self {
         Self {
             operation_id: identity(value.get("operation_id")),
-            target_operation_id: identity(value.get("target_operation_id")),
+            target_operation_id: identity(
+                value
+                    .get("target_operation_id")
+                    .or_else(|| value.get("reconcile_operation_id")),
+            ),
             message_id: identity(value.get("message_id")),
             in_reply_to: identity(value.get("in_reply_to")),
             initial_message: value
@@ -77,7 +81,10 @@ impl Correlation {
                     message_id: identity(message.get("message_id")),
                     in_reply_to: identity(message.get("in_reply_to")),
                 }),
-            target: value.get("target").map(Target::from_params),
+            target: value
+                .get("target")
+                .or_else(|| value.get("session"))
+                .map(Target::from_params),
             scope: value.get("scope").map(Target::from_params),
             session_id: identity(value.get("session_id")),
             turn_id: identity(value.get("turn_id")),
@@ -104,10 +111,9 @@ impl Correlation {
             ..Default::default()
         }
     }
-    pub(crate) fn session(target: &SessionRef) -> Self {
+    pub(crate) fn session(target: &SessionTarget) -> Self {
         Self {
             target: Some(Target {
-                agent_id: Some(target.agent_id.clone()),
                 session_id: Some(target.session_id.clone()),
                 ..Default::default()
             }),
@@ -150,26 +156,7 @@ impl Correlation {
         self
     }
     pub(crate) fn send(request: &SendMessage) -> Self {
-        let target = match &request.target {
-            MessageTarget::AgentDefault { host_id, agent_id } => Target {
-                host_id: Some(host_id.clone()),
-                agent_id: Some(agent_id.clone()),
-                ..Default::default()
-            },
-            MessageTarget::Session {
-                agent_id,
-                session_id,
-            } => Target {
-                agent_id: Some(agent_id.clone()),
-                session_id: Some(session_id.clone()),
-                ..Default::default()
-            },
-        };
-        Self {
-            target: Some(target),
-            ..Default::default()
-        }
-        .message(&request.message_id, request.in_reply_to.as_ref())
+        Self::session(&request.target).message(&request.message_id, request.in_reply_to.as_ref())
     }
     pub(crate) fn subscription(scope: &SubscriptionScope) -> Self {
         let target = match scope {
@@ -182,11 +169,7 @@ impl Correlation {
                 agent_id: Some(agent_id.clone()),
                 ..Default::default()
             },
-            SubscriptionScope::Session {
-                agent_id,
-                session_id,
-            } => Target {
-                agent_id: Some(agent_id.clone()),
+            SubscriptionScope::Session { session_id } => Target {
                 session_id: Some(session_id.clone()),
                 ..Default::default()
             },

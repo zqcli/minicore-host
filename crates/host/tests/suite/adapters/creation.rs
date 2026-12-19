@@ -5,7 +5,7 @@ async fn accepted_creation_outlives_timeout_abandonment_and_disconnect() {
     for rpc in [false, true] {
         // Agent admission awaits validation first, so an arbitrary short client
         // deadline does not establish that its creation was ever accepted.
-        // Exercise Agent abandonment only after its default-Session gate proves
+        // Exercise Agent abandonment only after its initial Session gate proves
         // acceptance. Session creation accepts before its first await and can
         // also deterministically exercise the SDK's real short wait timeout.
         accepted_creation_wait(rpc, false, true).await;
@@ -24,7 +24,7 @@ async fn accepted_creation_wait(rpc: bool, session_creation: bool, abandon: bool
         (HostClient::in_process(host.clone()).unwrap(), None)
     };
     let existing = if session_creation {
-        Some(create(&client).await.target().clone())
+        Some(create(&client).await.info(options(2000)).await.unwrap())
     } else {
         None
     };
@@ -133,12 +133,9 @@ async fn accepted_creation_wait(rpc: bool, session_creation: bool, abandon: bool
                 if sessions.len() == expected_sessions {
                     let created = sessions
                         .iter()
-                        .find(|s| existing.as_ref().is_none_or(|old| s.id != old.session_id))
+                        .find(|s| existing.as_ref().is_none_or(|old| s.id != old.id))
                         .unwrap();
-                    break SessionRef {
-                        agent_id: agent.id.clone(),
-                        session_id: created.id.clone(),
-                    };
+                    break created.id.clone();
                 }
             }
             tokio::task::yield_now().await;
@@ -146,7 +143,7 @@ async fn accepted_creation_wait(rpc: bool, session_creation: bool, abandon: bool
     })
     .await
     .expect("accepted creation did not finish after releasing validation");
-    let session = replacement.session(target.clone());
+    let session = replacement.session(target);
     tokio::time::timeout(Duration::from_secs(3), resources.model.started.acquire())
         .await
         .expect("accepted creation input did not start its model")

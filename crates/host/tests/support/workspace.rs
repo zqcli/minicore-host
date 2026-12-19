@@ -92,7 +92,6 @@ pub fn request(root: Option<&Path>, tools: Vec<ToolBinding>) -> AgentCreate {
         name: "workspace query owner".into(),
         mode: StorageMode::Memory,
         config,
-        default_session: None,
         initial_message: None,
     }
 }
@@ -101,13 +100,12 @@ pub async fn create(
     caller: &CallerContext,
     root: Option<&Path>,
     tools: Vec<ToolBinding>,
-) -> SessionRef {
+) -> SessionTarget {
     let receipt = host
         .create_agent_async(caller, request(root, tools))
         .await
         .unwrap();
-    SessionRef {
-        agent_id: receipt.agent_id.unwrap(),
+    SessionTarget {
         session_id: receipt.session_id.unwrap(),
     }
 }

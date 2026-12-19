@@ -8,13 +8,13 @@ async fn exercise(client: HostClient, reader: HostClient) {
     let first = create(&client).await;
     let agent = AgentRef {
         host_id: client.initial_info().host_id.clone(),
-        agent_id: first.target().agent_id.clone(),
+        agent_id: first.info(CallOptions::default()).await.unwrap().agent_id,
     };
     assert!(
-        matches!(reader.session(first.target().clone()).delete(op_id(), true, options(2000)).await.unwrap_err(), CallError::Business(f) if f.kind() == Some(FaultKind::HostAccessReadOnly))
+        matches!(reader.session(first.target()).delete(BindingExpectation::Current {}, op_id(), true, options(2000)).await.unwrap_err(), CallError::Business(f) if f.kind() == Some(FaultKind::HostAccessReadOnly))
     );
     assert!(
-        matches!(first.delete(op_id(), false, options(2000)).await.unwrap_err(), CallError::Business(f) if f.kind() == Some(FaultKind::SessionDeleteInvalid))
+        matches!(first.delete(BindingExpectation::Current {}, op_id(), false, options(2000)).await.unwrap_err(), CallError::Business(f) if f.kind() == Some(FaultKind::SessionDeleteInvalid))
     );
     let second = client
         .create_session(
@@ -29,7 +29,10 @@ async fn exercise(client: HostClient, reader: HostClient) {
         )
         .await
         .unwrap();
-    let _ = first.delete(op_id(), true, options(2000)).await.unwrap();
+    let _ = first
+        .delete(BindingExpectation::Current {}, op_id(), true, options(2000))
+        .await
+        .unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             if first.info(options(2000)).await.is_err() {
@@ -117,7 +120,7 @@ async fn in_flight_creation_and_agent_deletion_share_the_direct_owner_admission(
     let first = create(&client).await;
     let agent = AgentRef {
         host_id: client.initial_info().host_id.clone(),
-        agent_id: first.target().agent_id.clone(),
+        agent_id: first.info(CallOptions::default()).await.unwrap().agent_id,
     };
     let gate = ValidationGate::new();
     *resources.gate.lock().unwrap() = Some((
@@ -150,7 +153,7 @@ async fn in_flight_creation_and_agent_deletion_share_the_direct_owner_admission(
         target: agent.clone(),
         operation_id: OperationId::new().unwrap(),
         scope: AgentDeleteScope::Sessions {
-            session_ids: vec![first.target().session_id.clone()],
+            session_ids: vec![first.session_id().clone()],
             close: true,
         },
     };
@@ -179,10 +182,7 @@ async fn in_flight_creation_and_agent_deletion_share_the_direct_owner_admission(
                 target: agent.clone(),
                 operation_id: OperationId::new().unwrap(),
                 scope: AgentDeleteScope::Sessions {
-                    session_ids: vec![
-                        first.target().session_id.clone(),
-                        second.session_id.unwrap(),
-                    ],
+                    session_ids: vec![first.session_id().clone(), second.session_id.unwrap()],
                     close: true,
                 },
             },
@@ -228,7 +228,7 @@ async fn prepared_agent_and_session_updates_cannot_publish_after_delete_admissio
         let child = create(&client).await;
         let agent = AgentRef {
             host_id: client.initial_info().host_id.clone(),
-            agent_id: child.target().agent_id.clone(),
+            agent_id: child.info(CallOptions::default()).await.unwrap().agent_id,
         };
         let gate = ValidationGate::new();
         *resources.gate.lock().unwrap() = Some((
@@ -262,9 +262,11 @@ async fn prepared_agent_and_session_updates_cannot_publish_after_delete_admissio
                 } else {
                     child
                         .update(
+                            BindingExpectation::Current {},
                             op_id(),
                             0,
                             SessionUpdateChanges {
+                                reset_remote: false,
                                 title: NullablePatch::Set("must not publish".into()),
                                 config: Default::default(),
                             },
@@ -282,7 +284,7 @@ async fn prepared_agent_and_session_updates_cannot_publish_after_delete_admissio
                     target: agent,
                     operation_id: OperationId::new().unwrap(),
                     scope: AgentDeleteScope::Sessions {
-                        session_ids: vec![child.target().session_id.clone()],
+                        session_ids: vec![child.session_id().clone()],
                         close: true,
                     },
                 },

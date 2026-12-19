@@ -51,7 +51,10 @@ async fn primary_failure_is_recorded_and_write_failure_blocks_session_until_resu
         let target = target(&created);
         let session = client.session(target.clone());
         let message = input();
-        session.send(message, options()).await.unwrap();
+        session
+            .send(BindingExpectation::Current {}, message, options())
+            .await
+            .unwrap();
         let turn = active_turn(&session).await;
         tokio::time::timeout(WAIT, async {
             while http.count() != 1 {
@@ -121,7 +124,11 @@ async fn primary_failure_is_recorded_and_write_failure_blocks_session_until_resu
         std::fs::remove_file(&history).unwrap();
         std::fs::rename(&original, &history).unwrap();
         session
-            .resume(OperationId::new().unwrap(), options())
+            .resume(
+                BindingExpectation::Current {},
+                OperationId::new().unwrap(),
+                options(),
+            )
             .await
             .unwrap();
         assert_eq!(http.count(), 1);

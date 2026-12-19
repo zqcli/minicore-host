@@ -121,7 +121,7 @@ async fn actual_typed_and_rpc_calls_keep_original_metadata_and_never_duplicate_t
             (
                 2,
                 "message.send",
-                json!({"target":{"kind":"session","agent_id":remote_target.agent_id,"session_id":"PRIVATE_INVALID_TARGET"},"message_id":rejected.message_id,"in_reply_to":rejected.in_reply_to,"mode":"follow_up","text":BODY}),
+                json!({"target":{"session_id":"PRIVATE_INVALID_TARGET"},"message_id":rejected.message_id,"in_reply_to":rejected.in_reply_to,"mode":"follow_up","text":BODY}),
                 Some(-32602),
             ),
             (
@@ -157,7 +157,7 @@ async fn actual_typed_and_rpc_calls_keep_original_metadata_and_never_duplicate_t
         let denied = input();
         let refusal = observer
             .session(remote_target.clone())
-            .send(denied.clone(), options())
+            .send(BindingExpectation::Current {}, denied.clone(), options())
             .await
             .unwrap_err();
         let CallError::Business(refusal) = refusal else {
@@ -167,13 +167,13 @@ async fn actual_typed_and_rpc_calls_keep_original_metadata_and_never_duplicate_t
         assert_eq!(http.count(), 2);
 
         remote_session
-            .resume(OperationId::new().unwrap(), options())
+            .resume(BindingExpectation::Current {}, OperationId::new().unwrap(), options())
             .await
             .unwrap();
         let prior_finished = finished_count(&remote_session).await;
         let pending = input();
         let pending_receipt = remote_session
-            .send(pending.clone(), options())
+            .send(BindingExpectation::Current {}, pending.clone(), options())
             .await
             .unwrap();
         let turn = active_turn(&remote_session).await;
@@ -420,10 +420,7 @@ async fn actual_typed_and_rpc_calls_keep_original_metadata_and_never_duplicate_t
             .filter(|row| row["attributes"]["target_session_id"] == target.session_id.as_str())
             .collect();
         assert!(!state.is_empty());
-        assert_eq!(
-            state[0]["attributes"]["target_agent_id"],
-            target.agent_id.as_str()
-        );
+        assert!(state[0]["attributes"].get("target_agent_id").is_none());
     }
     let rejected_rows: Vec<_> = rows(&records, "host.rpc", "message.send")
         .into_iter()
@@ -436,10 +433,7 @@ async fn actual_typed_and_rpc_calls_keep_original_metadata_and_never_duplicate_t
         rejected.in_reply_to.unwrap().as_str()
     );
     assert_eq!(rejected_row["attributes"]["rpc_code"], -32602);
-    assert_eq!(
-        rejected_row["attributes"]["target_agent_id"],
-        remote_target.agent_id.as_str()
-    );
+    assert!(rejected_row["attributes"].get("target_agent_id").is_none());
     assert!(
         rejected_row["attributes"]
             .get("target_session_id")
@@ -459,7 +453,10 @@ async fn actual_typed_and_rpc_calls_keep_original_metadata_and_never_duplicate_t
     async {
         let prior = finished_count(&remote_session).await;
         let after_close = input();
-        let accepted = remote_session.send(after_close, options()).await.unwrap();
+        let accepted = remote_session
+            .send(BindingExpectation::Current {}, after_close, options())
+            .await
+            .unwrap();
         assert_eq!(accepted.result.delivery, Delivery::Accepted);
         let completed = latest_result(&remote_session, prior).await;
         assert_eq!(

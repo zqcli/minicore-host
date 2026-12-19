@@ -55,7 +55,11 @@ async fn saved_result_shares_exact_contract_on_typed_stdio_and_wss() {
     };
     let original = original_client.session(target.clone());
     original
-        .send(input("actual saved adapter result"), options(3000))
+        .send(
+            BindingExpectation::Current {},
+            input("actual saved adapter result"),
+            options(3000),
+        )
         .await
         .unwrap();
     resources.model.started.acquire().await.unwrap().forget();
@@ -96,7 +100,7 @@ async fn saved_result_shares_exact_contract_on_typed_stdio_and_wss() {
         if loaded {
             local
                 .session(target.clone())
-                .load(op_id(), options(3000))
+                .load(BindingExpectation::Current {}, op_id(), options(3000))
                 .await
                 .unwrap();
             tokio::time::timeout(Duration::from_secs(5), async {

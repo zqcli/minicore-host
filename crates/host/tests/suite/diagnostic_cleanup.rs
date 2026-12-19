@@ -68,6 +68,7 @@ impl ResourceResolver for FixtureResources {
         Box::pin(async move {
             binding.register_tool_cleanup(self.cleanup.clone())?;
             Ok(BoundResources {
+                replay_origin: None,
                 execution: ExecutionConfig::new(
                     self.model.clone(),
                     RuntimeReasoning::Auto,
@@ -135,7 +136,6 @@ async fn independent_cleanup_failures_do_not_replace_primary_or_falsely_finish_o
                 .subscribe(
                     SubscribeRequest {
                         scope: SubscriptionScope::Session {
-                            agent_id: target.agent_id.clone(),
                             session_id: target.session_id.clone(),
                         },
                         categories: [EventCategory::State].into_iter().collect(),
@@ -145,7 +145,10 @@ async fn independent_cleanup_failures_do_not_replace_primary_or_falsely_finish_o
                 .await
                 .unwrap();
             let message = input();
-            session.send(message, options()).await.unwrap();
+            session
+                .send(BindingExpectation::Current {}, message, options())
+                .await
+                .unwrap();
             let turn = active_turn(&session).await;
             let turn_state = tokio::time::timeout(WAIT, async {
                 loop {

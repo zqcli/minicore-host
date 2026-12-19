@@ -84,7 +84,10 @@ async fn real_cold_load_and_metadata_failures_keep_business_state_and_record_onl
             assert!(after.data.load_id.is_none());
             assert!(after.data.block_reason.is_none());
             let message = input();
-            session.send(message.clone(), options()).await.unwrap();
+            session
+                .send(BindingExpectation::Current {}, message.clone(), options())
+                .await
+                .unwrap();
             let failed = blocked(&session).await;
             assert_eq!(failed.data.next_turn.len(), 1);
             assert!(failed.data.active_turn_id.is_none());
@@ -104,14 +107,22 @@ async fn real_cold_load_and_metadata_failures_keep_business_state_and_record_onl
             assert_eq!(http.count(), 1);
             let load_operation = OperationId::new().unwrap();
             session
-                .load(load_operation.clone(), options())
+                .load(
+                    BindingExpectation::Current {},
+                    load_operation.clone(),
+                    options(),
+                )
                 .await
                 .unwrap();
             blocked(&session).await;
             assert_eq!(http.count(), 1);
             std::fs::write(&history, original).unwrap();
             session
-                .resume(OperationId::new().unwrap(), options())
+                .resume(
+                    BindingExpectation::Current {},
+                    OperationId::new().unwrap(),
+                    options(),
+                )
                 .await
                 .unwrap();
             let finished = latest_result(&session, 1).await;
@@ -129,6 +140,7 @@ async fn real_cold_load_and_metadata_failures_keep_business_state_and_record_onl
             let update_operation = OperationId::new().unwrap();
             let err = session
                 .update(
+                    BindingExpectation::Current {},
                     update_operation.clone(),
                     before.config_revision,
                     SessionUpdateChanges {
@@ -153,6 +165,7 @@ async fn real_cold_load_and_metadata_failures_keep_business_state_and_record_onl
             std::fs::rename(&saved, &metadata).unwrap();
             let updated = session
                 .update(
+                    BindingExpectation::Current {},
                     OperationId::new().unwrap(),
                     before.config_revision,
                     SessionUpdateChanges {
@@ -174,7 +187,11 @@ async fn real_cold_load_and_metadata_failures_keep_business_state_and_record_onl
                 Some("PRIVATE_NEW_TITLE")
             );
             session
-                .close(OperationId::new().unwrap(), options())
+                .close(
+                    BindingExpectation::Current {},
+                    OperationId::new().unwrap(),
+                    options(),
+                )
                 .await
                 .unwrap();
             tokio::time::timeout(WAIT, async {

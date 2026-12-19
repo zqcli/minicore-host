@@ -8,6 +8,224 @@ use minicore_host_protocol::*;
 use minicore_host_runtime::model::ModelEvent;
 use std::{sync::Arc, time::Duration};
 
+#[tokio::test]
+async fn stdio_rebind_preserves_session_address_and_notifies_new_agent() {
+    let (host, _) = fixture();
+    let (client, server) = stdio(host).await;
+    let session = create(&client).await;
+    let before = session.info(options(2000)).await.unwrap();
+    let destination = create(&client)
+        .await
+        .info(options(2000))
+        .await
+        .unwrap()
+        .agent_id;
+    let (binding, after) = rebind_and_observe(&client, &session, before, destination.clone()).await;
+    // The fixture resolver has no team manager. Preserve the owner's fault.
+    let unavailable = session
+        .retire_team_scope(binding, op_id(), false, options(2000))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(unavailable, CallError::Business(f) if f.kind() == Some(FaultKind::HostMethodUnavailable))
+    );
+    let updated = session
+        .update(
+            binding,
+            op_id(),
+            after.config_revision,
+            SessionUpdateChanges {
+                reset_remote: true,
+                ..Default::default()
+            },
+            options(2000),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        updated.result,
+        MetadataUpdateResult::Committed {
+            config_revision: after.config_revision + 1
+        }
+    );
+    let selected = session
+        .tree_select(
+            SessionTreeSelectRequest {
+                binding,
+                reset_remote: true,
+                turn_id: None,
+                edit_prompt: false,
+            },
+            options(2000),
+        )
+        .await
+        .unwrap();
+    assert_eq!(selected.source.agent_id, destination);
+    assert_eq!(selected.data.selected, None);
+    assert!(
+        !selected.data.remote_reset,
+        "a native Session has no remote to reset"
+    );
+    client.close();
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tls_wss_rebind_observations_and_scope_controls_enforce_operation_rights() {
+    use crate::compaction_common as configured;
+    let http = configured::HttpFixture::start(vec![]).await;
+    let server = wss_common::tls_server(configured::host(&http).await).await;
+    let operator = server.client(configured::KEY).await.unwrap();
+    let reader = server.client(configured::KEY).await.unwrap();
+    assert!(operator.initial_info().can_operate);
+    assert!(!reader.initial_info().can_operate);
+    let session = configured::create(&operator).await;
+    let before = session.info(options(2000)).await.unwrap();
+    let destination = configured::create(&operator)
+        .await
+        .info(options(2000))
+        .await
+        .unwrap()
+        .agent_id;
+    let readonly = reader.session(session.session_id());
+    let preview = readonly
+        .rebind_preview(
+            destination.clone(),
+            RebindOverrides::default(),
+            options(2000),
+        )
+        .await
+        .unwrap();
+    assert_eq!(preview.binding_revision, before.binding_revision);
+    for denied in [
+        readonly
+            .rebind(op_id(), preview, options(2000))
+            .await
+            .unwrap_err(),
+        readonly
+            .reconcile(
+                reader.initial_info().host_incarnation.clone(),
+                op_id(),
+                op_id(),
+                options(2000),
+            )
+            .await
+            .unwrap_err(),
+        readonly
+            .retire_team_scope(
+                BindingExpectation::Current {},
+                op_id(),
+                false,
+                options(2000),
+            )
+            .await
+            .unwrap_err(),
+    ] {
+        assert_eq!(
+            configured::fault(denied).kind(),
+            Some(FaultKind::HostAccessReadOnly)
+        );
+    }
+    let (binding, _) = rebind_and_observe(&operator, &session, before, destination).await;
+    let receipt = session
+        .retire_team_scope(binding, op_id(), false, options(2000))
+        .await
+        .unwrap();
+    assert_eq!(&receipt.session_id, session.session_id());
+    assert!(!receipt.result.retired, "no team scope was created");
+    reader.close();
+    operator.close();
+}
+
+async fn rebind_and_observe(
+    client: &HostClient,
+    session: &SessionClient,
+    before: SessionInfo,
+    destination: AgentId,
+) -> (BindingExpectation, SessionInfo) {
+    let mut events = client
+        .subscribe(
+            request(
+                SubscriptionScope::Agent {
+                    host_id: client.initial_info().host_id.clone(),
+                    agent_id: destination.clone(),
+                },
+                &[EventCategory::State],
+            ),
+            options(2000),
+        )
+        .await
+        .unwrap();
+    let preview = session
+        .rebind_preview(
+            destination.clone(),
+            RebindOverrides::default(),
+            options(2000),
+        )
+        .await
+        .unwrap();
+    assert_eq!(preview.source_agent_id, before.agent_id);
+    assert_eq!(preview.binding_revision, before.binding_revision);
+    let changed = session
+        .rebind(op_id(), preview.clone(), options(2000))
+        .await
+        .unwrap();
+    assert_eq!(&changed.session_id, session.session_id());
+    assert_eq!(changed.result.agent_id, destination);
+    assert!(changed.result.binding_revision > before.binding_revision);
+    let after = session.info(options(2000)).await.unwrap();
+    assert_eq!(after.id, before.id);
+    assert_eq!(after.agent_id, destination);
+    assert_eq!(after.binding_revision, changed.result.binding_revision);
+    loop {
+        if let ObservationEvent::State(StateEvent::Membership(change)) = next(&mut events).await {
+            assert_eq!(change.session_id, before.id);
+            assert_eq!(change.agent_id, destination);
+            assert_eq!(change.binding_revision, after.binding_revision);
+            assert_eq!(
+                change.change,
+                SessionMembershipChangeKind::Entered {
+                    from_agent_id: before.agent_id
+                }
+            );
+            break;
+        }
+    }
+    let error = session
+        .rebind(op_id(), preview, options(2000))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, CallError::Business(f) if f.kind() == Some(FaultKind::SessionBindingConflict))
+    );
+    let stale = BindingExpectation::Revision {
+        binding_revision: before.binding_revision,
+    };
+    let error = session
+        .send(stale, input("stale"), options(2000))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, CallError::Business(f) if f.kind() == Some(FaultKind::SessionBindingConflict))
+    );
+    let error = session
+        .reconcile(
+            changed.host_incarnation,
+            op_id(),
+            changed.operation_id,
+            options(2000),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, CallError::Business(f) if f.kind() == Some(FaultKind::SessionRebindPreviewStale))
+    );
+    let binding = BindingExpectation::Revision {
+        binding_revision: after.binding_revision,
+    };
+    (binding, after)
+}
+
 enum ServerGuard {
     Local,
     Pipes(tokio::task::JoinHandle<std::io::Result<()>>),
@@ -60,7 +278,7 @@ async fn typed_pipes_and_tls_share_real_scoped_push_snapshots_and_history() {
         let mut selected = client
             .subscribe(
                 request(
-                    scope(session.target()),
+                    scope(&session.target()),
                     &[EventCategory::Output, EventCategory::Completion],
                 ),
                 options(2000),
@@ -69,7 +287,11 @@ async fn typed_pipes_and_tls_share_real_scoped_push_snapshots_and_history() {
             .unwrap();
         assert!(selected.result().initial_states.is_empty());
         session
-            .send(input("真实输入"), options(2000))
+            .send(
+                BindingExpectation::Current {},
+                input("真实输入"),
+                options(2000),
+            )
             .await
             .unwrap();
         started.recv().await.unwrap();
@@ -107,7 +329,7 @@ async fn typed_pipes_and_tls_share_real_scoped_push_snapshots_and_history() {
             .subscribe(
                 request(
                     SubscriptionScope::Turn {
-                        session_id: session.target().session_id.clone(),
+                        session_id: session.session_id().clone(),
                         turn_id: end.turn_id.clone(),
                     },
                     &[EventCategory::State, EventCategory::Output],
@@ -204,7 +426,7 @@ async fn typed_pipes_and_tls_share_real_scoped_push_snapshots_and_history() {
             .await
             .unwrap();
         let row = &page.data.items[0];
-        let HistoryItemData::TurnFinished { terminal } = &row.item else {
+        let HistoryItemData::TurnFinished { terminal, .. } = &row.item else {
             panic!("actual terminal history fact")
         };
         assert_eq!(row.position, 2);
@@ -238,7 +460,7 @@ async fn typed_pipes_and_tls_share_real_scoped_push_snapshots_and_history() {
                     operation_id: OperationId::new().unwrap(),
                     target: AgentRef {
                         host_id: client.initial_info().host_id.clone(),
-                        agent_id: session.target().agent_id.clone(),
+                        agent_id: session.info(CallOptions::default()).await.unwrap().agent_id,
                     },
                     mode: None,
                     overrides: None,
@@ -248,11 +470,15 @@ async fn typed_pipes_and_tls_share_real_scoped_push_snapshots_and_history() {
             )
             .await
             .unwrap();
-        let newer = client.session(SessionRef {
-            agent_id: session.target().agent_id.clone(),
-            session_id: new_session.session_id.unwrap(),
-        });
-        newer.send(input("next turn"), options(2000)).await.unwrap();
+        let newer = client.session(new_session.session_id.unwrap());
+        newer
+            .send(
+                BindingExpectation::Current {},
+                input("next turn"),
+                options(2000),
+            )
+            .await
+            .unwrap();
         started.recv().await.unwrap();
         events[1].send(ModelEvent::text_delta("second")).unwrap();
         finish(&events[1]);
@@ -279,10 +505,10 @@ async fn readonly_observers_only_cancel_their_own_stream_and_source_can_be_recla
         let session = create(&owner).await;
         let (reader, _guard) = dial(host.clone(), kind).await;
         assert!(!reader.initial_info().can_operate);
-        let observer = reader.session(session.target().clone());
+        let observer = reader.session(session.target());
         let mut first = reader
             .subscribe(
-                request(scope(session.target()), &[EventCategory::Completion]),
+                request(scope(&session.target()), &[EventCategory::Completion]),
                 options(2000),
             )
             .await
@@ -315,7 +541,7 @@ async fn readonly_observers_only_cancel_their_own_stream_and_source_can_be_recla
         assert!(first.recv().await.unwrap().is_none());
         let mut second = reader
             .subscribe(
-                request(scope(session.target()), &[EventCategory::Completion]),
+                request(scope(&session.target()), &[EventCategory::Completion]),
                 options(2000),
             )
             .await
@@ -334,7 +560,11 @@ async fn readonly_observers_only_cancel_their_own_stream_and_source_can_be_recla
         );
         drop(first);
         session
-            .send(input("survive observer"), options(2000))
+            .send(
+                BindingExpectation::Current {},
+                input("survive observer"),
+                options(2000),
+            )
             .await
             .unwrap();
         started.recv().await.unwrap();
@@ -358,12 +588,15 @@ async fn readonly_observers_only_cancel_their_own_stream_and_source_can_be_recla
         );
         let keep_observing = reader
             .subscribe(
-                request(scope(session.target()), &[EventCategory::Output]),
+                request(scope(&session.target()), &[EventCategory::Output]),
                 options(2000),
             )
             .await
             .unwrap();
-        session.close(op_id(), options(2000)).await.unwrap();
+        session
+            .close(BindingExpectation::Current {}, op_id(), options(2000))
+            .await
+            .unwrap();
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 if observer.info(options(2000)).await.is_err() {
@@ -393,7 +626,7 @@ async fn established_stream_has_no_thirty_second_deadline() {
     let session = create(&client).await;
     let mut sub = client
         .subscribe(
-            request(scope(session.target()), &[EventCategory::Output]),
+            request(scope(&session.target()), &[EventCategory::Output]),
             CallOptions::default(),
         )
         .await
@@ -401,7 +634,11 @@ async fn established_stream_has_no_thirty_second_deadline() {
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(31)).await;
     session
-        .send(input("after thirty seconds"), options(2000))
+        .send(
+            BindingExpectation::Current {},
+            input("after thirty seconds"),
+            options(2000),
+        )
         .await
         .unwrap();
     started.recv().await.unwrap();
@@ -453,7 +690,11 @@ async fn actual_disconnect_and_key_rotation_publish_control_without_promoting_re
         .unwrap();
     let session = create(&operator).await;
     session
-        .send(input("survive rotation"), options(2000))
+        .send(
+            BindingExpectation::Current {},
+            input("survive rotation"),
+            options(2000),
+        )
         .await
         .unwrap();
     started.recv().await.unwrap();
@@ -493,7 +734,7 @@ async fn actual_disconnect_and_key_rotation_publish_control_without_promoting_re
     let ended = turn_finished(&mut local).await;
     assert_eq!(ended.turn_id, turn);
     let result = local_reader
-        .session(session.target().clone())
+        .session(session.target())
         .turn_result(turn, options(2000))
         .await
         .unwrap();
@@ -516,7 +757,7 @@ async fn invalid_wait_option_does_not_locally_end_a_live_rpc_subscription() {
     let session = create(&client).await;
     let mut sub = client
         .subscribe(
-            request(scope(session.target()), &[EventCategory::Output]),
+            request(scope(&session.target()), &[EventCategory::Output]),
             options(3000),
         )
         .await
@@ -533,7 +774,11 @@ async fn invalid_wait_option_does_not_locally_end_a_live_rpc_subscription() {
         .unwrap_err();
     assert!(matches!(error, CallError::Protocol { .. }));
     session
-        .send(input("normal execution after invalid call"), options(3000))
+        .send(
+            BindingExpectation::Current {},
+            input("normal execution after invalid call"),
+            options(3000),
+        )
         .await
         .unwrap();
     starts.recv().await.unwrap();

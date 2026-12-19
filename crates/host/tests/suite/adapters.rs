@@ -98,8 +98,7 @@ async fn typed_service_runtime_and_stdio_query_parity() {
         .create_agent_async(&handle.caller(), create_request())
         .await
         .unwrap();
-    let target = SessionRef {
-        agent_id: receipt.agent_id.unwrap(),
+    let target = SessionTarget {
         session_id: receipt.session_id.unwrap(),
     };
     let accepted = host
@@ -108,7 +107,8 @@ async fn typed_service_runtime_and_stdio_query_parity() {
             SendMessage::new(input("run through the actual Runtime"), target.clone()),
         )
         .unwrap();
-    assert_eq!(accepted.receiver(), target);
+    assert_eq!(accepted.session_id, target.session_id);
+    assert_eq!(accepted.agent_id, receipt.agent_id.unwrap());
     resources.model.started.acquire().await.unwrap().forget();
     let local = HostClient::in_process(host.clone()).unwrap();
     let (remote, server) = stdio(host.clone()).await;
@@ -183,7 +183,11 @@ async fn typed_service_runtime_and_stdio_query_parity() {
         )
     );
     let denied = rpc_session
-        .send(input("observer"), options(2_000))
+        .send(
+            BindingExpectation::Current {},
+            input("observer"),
+            options(2_000),
+        )
         .await
         .unwrap_err();
     assert!(
@@ -199,7 +203,11 @@ async fn actual_os_pipes_multiplex_cancel_and_queries() {
     let (client, server) = stdio_pipes(host.clone()).await;
     let session = create(&client).await;
     session
-        .send(input("gated Runtime"), options(2_000))
+        .send(
+            BindingExpectation::Current {},
+            input("gated Runtime"),
+            options(2_000),
+        )
         .await
         .unwrap();
     resources.model.started.acquire().await.unwrap().forget();
@@ -208,10 +216,19 @@ async fn actual_os_pipes_multiplex_cancel_and_queries() {
         client.info(options(500)).await.unwrap().lifecycle,
         HostLifecycle::Running
     );
-    let paused = session.pause(op_id(), options(500)).await.unwrap();
+    let paused = session
+        .pause(BindingExpectation::Current {}, op_id(), options(500))
+        .await
+        .unwrap();
     assert_eq!(paused.result.scheduling, Scheduling::Paused);
     let cancellation = session
-        .cancel_turn(op_id(), turn.clone(), true, options(500))
+        .cancel_turn(
+            BindingExpectation::Current {},
+            op_id(),
+            turn.clone(),
+            true,
+            options(500),
+        )
         .await
         .unwrap();
     assert!(cancellation.result.cancel_claimed);
@@ -266,8 +283,7 @@ async fn malformed_initialization_and_json_claims_never_acquire_authority() {
         .request(json!(4), "agent.create", value(create_request()))
         .await;
     let created: AgentCreateReceipt = serde_json::from_value(response["result"].clone()).unwrap();
-    let target = SessionRef {
-        agent_id: created.agent_id.unwrap(),
+    let target = SessionTarget {
         session_id: created.session_id.unwrap(),
     };
     let (observer, observer_server) = stdio(host.clone()).await;
@@ -280,12 +296,12 @@ async fn malformed_initialization_and_json_claims_never_acquire_authority() {
         -32602
     );
     assert!(
-        matches!(observer.session(target.clone()).send(input("read only"), options(500)).await, Err(CallError::Business(f)) if f.kind() == Some(FaultKind::HostAccessReadOnly))
+        matches!(observer.session(target.clone()).send(BindingExpectation::Current {}, input("read only"), options(500)).await, Err(CallError::Business(f)) if f.kind() == Some(FaultKind::HostAccessReadOnly))
     );
     drop(first);
     first_server.await.unwrap().unwrap();
     assert!(
-        matches!(observer.session(target.clone()).pause(op_id(), options(500)).await, Err(CallError::Business(f)) if f.kind() == Some(FaultKind::HostAccessReadOnly))
+        matches!(observer.session(target.clone()).pause(BindingExpectation::Current {}, op_id(), options(500)).await, Err(CallError::Business(f)) if f.kind() == Some(FaultKind::HostAccessReadOnly))
     );
     let (replacement, replacement_server) = stdio(host).await;
     assert!(replacement.initial_info().can_operate);
@@ -294,7 +310,7 @@ async fn malformed_initialization_and_json_claims_never_acquire_authority() {
     assert!(
         replacement
             .session(target)
-            .pause(op_id(), options(500))
+            .pause(BindingExpectation::Current {}, op_id(), options(500))
             .await
             .is_ok()
     );
@@ -344,14 +360,13 @@ async fn rpc_protocol_errors_and_notifications_do_not_dispatch_messages() {
         .request(json!(4), "agent.create", value(create_request()))
         .await;
     let created: AgentCreateReceipt = serde_json::from_value(response["result"].clone()).unwrap();
-    let target = SessionRef {
-        agent_id: created.agent_id.unwrap(),
+    let target = SessionTarget {
         session_id: created.session_id.unwrap(),
     };
     peer.request(
         json!(5),
         "session.pause",
-        json!({"target":target,"operation_id":OperationId::new().unwrap()}),
+        json!({"binding":{"mode":"current"},"target":target,"operation_id":OperationId::new().unwrap()}),
     )
     .await;
     let message = input("notification must not be accepted");
@@ -371,12 +386,11 @@ async fn partial_create_and_accepted_start_error_remain_full_rpc_results() {
     let (mut peer, server) = raw(host.clone());
     peer.initialize().await;
     let mut request = create_request();
-    let mut overrides = SessionOverrides::default();
-    overrides.0.model = Some("missing/model".parse().unwrap());
-    request.default_session = Some(SessionOptions {
-        mode: None,
-        overrides: Some(overrides),
-    });
+    // Fail Session preparation after Agent admission.
+    resources
+        .fail_validation
+        .store(2, std::sync::atomic::Ordering::SeqCst);
+
     request.initial_message = Some(input("not attempted"));
     let response = peer
         .request(json!(123), "agent.create", value(request))
@@ -398,8 +412,7 @@ async fn partial_create_and_accepted_start_error_remain_full_rpc_results() {
         .request(json!(125), "agent.create", value(create_request()))
         .await;
     let created: AgentCreateReceipt = serde_json::from_value(response["result"].clone()).unwrap();
-    let target = SessionRef {
-        agent_id: created.agent_id.unwrap(),
+    let target = SessionTarget {
         session_id: created.session_id.unwrap(),
     };
     resources.resolve_failure.store(true, Ordering::SeqCst);
@@ -451,14 +464,23 @@ async fn os_pipe_frames_have_no_added_application_size_quota_and_shutdown_is_rec
     let (host, resources) = fixture();
     let (client, server) = stdio_pipes(host).await;
     let session = create(&client).await;
-    session.pause(op_id(), options(500)).await.unwrap();
+    session
+        .pause(BindingExpectation::Current {}, op_id(), options(500))
+        .await
+        .unwrap();
     let text = "x\n".repeat(128_000);
-    let accepted = session.send(input(&text), options(5_000)).await.unwrap();
+    let accepted = session
+        .send(BindingExpectation::Current {}, input(&text), options(5_000))
+        .await
+        .unwrap();
     let inputs = session.inputs(options(5_000)).await.unwrap();
     assert_eq!(inputs.next_turn.len(), 1);
     assert_eq!(inputs.next_turn[0].input.message_id, accepted.message_id);
     assert_eq!(inputs.next_turn[0].input.text, text);
-    session.resume(op_id(), options(500)).await.unwrap();
+    session
+        .resume(BindingExpectation::Current {}, op_id(), options(500))
+        .await
+        .unwrap();
     resources.model.started.acquire().await.unwrap().forget();
     let shutdown = client
         .shutdown(
@@ -505,7 +527,7 @@ async fn old_channel_request_cannot_borrow_replacement_authority_at_acceptance()
     );
     assert!(
         replacement_session
-            .pause(op_id(), options(500))
+            .pause(BindingExpectation::Current {}, op_id(), options(500))
             .await
             .is_ok()
     );
@@ -519,7 +541,7 @@ async fn remaining_query_and_canonical_control_routes_return_real_owner_facts() 
     let first = create(&client).await;
     let agent = AgentRef {
         host_id: client.initial_info().host_id.clone(),
-        agent_id: first.target().agent_id.clone(),
+        agent_id: first.info(CallOptions::default()).await.unwrap().agent_id,
     };
     assert_eq!(
         client
@@ -552,10 +574,7 @@ async fn remaining_query_and_canonical_control_routes_return_real_owner_facts() 
         )
         .await
         .unwrap();
-    let session = client.session(SessionRef {
-        agent_id: created.agent_id.clone(),
-        session_id: created.session_id.unwrap(),
-    });
+    let session = client.session(created.session_id.unwrap());
     assert_eq!(
         client
             .list_sessions(agent.clone(), SessionListRequest::default(), options(500))
@@ -569,9 +588,18 @@ async fn remaining_query_and_canonical_control_routes_return_real_owner_facts() 
         session.info(options(500)).await.unwrap().id,
         session.target().session_id
     );
-    session.pause(op_id(), options(500)).await.unwrap();
-    let loaded = session.load(op_id(), options(500)).await.unwrap();
-    assert_eq!(loaded.agent_id, session.target().agent_id);
+    session
+        .pause(BindingExpectation::Current {}, op_id(), options(500))
+        .await
+        .unwrap();
+    let loaded = session
+        .load(BindingExpectation::Current {}, op_id(), options(500))
+        .await
+        .unwrap();
+    assert_eq!(
+        loaded.agent_id,
+        session.info(CallOptions::default()).await.unwrap().agent_id
+    );
     tokio::time::timeout(Duration::from_secs(3), async {
         while session.state(options(500)).await.unwrap().data.residency != Residency::Loaded {
             tokio::task::yield_now().await;
@@ -579,12 +607,21 @@ async fn remaining_query_and_canonical_control_routes_return_real_owner_facts() 
     })
     .await
     .unwrap();
-    let unloaded = session.unload(op_id(), options(500)).await.unwrap();
+    let unloaded = session
+        .unload(BindingExpectation::Current {}, op_id(), options(500))
+        .await
+        .unwrap();
     assert_eq!(unloaded.result.scheduling, Scheduling::Paused);
-    let cancelled = session.cancel(op_id(), false, options(500)).await.unwrap();
+    let cancelled = session
+        .cancel(BindingExpectation::Current {}, op_id(), false, options(500))
+        .await
+        .unwrap();
     assert!(!cancelled.result.cancel_claimed);
     assert!(cancelled.turn_id.is_none());
-    let closed = session.close(op_id(), options(500)).await.unwrap();
+    let closed = session
+        .close(BindingExpectation::Current {}, op_id(), options(500))
+        .await
+        .unwrap();
     assert_eq!(closed.session_id, session.target().session_id);
     assert!(matches!(
         closed.result.lifecycle,
@@ -619,9 +656,13 @@ async fn dropping_last_client_handle_releases_only_the_connection() {
     let (host, resources) = fixture();
     let (client, server) = stdio(host.clone()).await;
     let session = create(&client).await;
-    let target = session.target().clone();
+    let target = session.target();
     session
-        .send(input("outlive transport"), options(500))
+        .send(
+            BindingExpectation::Current {},
+            input("outlive transport"),
+            options(500),
+        )
         .await
         .unwrap();
     resources.model.started.acquire().await.unwrap().forget();

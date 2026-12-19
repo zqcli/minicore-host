@@ -94,7 +94,7 @@ async fn real_host_notification_before_subscribe_response_is_buffered_without_cl
     let (client, mut relay) = delayed_setup(host, false).await;
     let pending = {
         let client = client.clone();
-        let target = session.target().clone();
+        let target = session.target();
         tokio::spawn(async move {
             client
                 .subscribe(
@@ -106,7 +106,11 @@ async fn real_host_notification_before_subscribe_response_is_buffered_without_cl
     };
     let baseline = relay.setup.recv().await.unwrap();
     session
-        .send(input("before response"), options(2000))
+        .send(
+            BindingExpectation::Current {},
+            input("before response"),
+            options(2000),
+        )
         .await
         .unwrap();
     started.recv().await.unwrap();
@@ -135,7 +139,7 @@ async fn timed_out_setup_is_cleaned_by_its_late_result_without_closing_shared_co
     let (client, mut relay) = delayed_setup(host, false).await;
     let pending = {
         let client = client.clone();
-        let target = session.target().clone();
+        let target = session.target();
         tokio::spawn(async move {
             client
                 .subscribe(
@@ -158,13 +162,17 @@ async fn timed_out_setup_is_cleaned_by_its_late_result_without_closing_shared_co
     assert_eq!(cleanup["result"]["ended"], true);
     let mut fresh = client
         .subscribe(
-            request(scope(session.target()), &[EventCategory::Output]),
+            request(scope(&session.target()), &[EventCategory::Output]),
             options(2000),
         )
         .await
         .unwrap();
     session
-        .send(input("new stream"), options(2000))
+        .send(
+            BindingExpectation::Current {},
+            input("new stream"),
+            options(2000),
+        )
         .await
         .unwrap();
     started.recv().await.unwrap();
@@ -185,7 +193,7 @@ async fn malformed_subscribe_baseline_releases_its_real_host_subscription() {
     let (client, mut relay) = delayed_setup(host, true).await;
     let pending = {
         let client = client.clone();
-        let target = session.target().clone();
+        let target = session.target();
         tokio::spawn(async move {
             client
                 .subscribe(
@@ -209,7 +217,7 @@ async fn malformed_subscribe_baseline_releases_its_real_host_subscription() {
     assert_eq!(cleanup["result"]["ended"], true);
     let fresh = client
         .subscribe(
-            request(scope(session.target()), &[EventCategory::State]),
+            request(scope(&session.target()), &[EventCategory::State]),
             options(2000),
         )
         .await
@@ -227,14 +235,17 @@ async fn actual_utf8_gap_reads_merge_late_overlaps_and_completion_before_tail() 
     let mut sub = client
         .subscribe(
             request(
-                scope(session.target()),
+                scope(&session.target()),
                 &[EventCategory::Output, EventCategory::Completion],
             ),
             options(2000),
         )
         .await
         .unwrap();
-    session.send(input("gaps"), options(2000)).await.unwrap();
+    session
+        .send(BindingExpectation::Current {}, input("gaps"), options(2000))
+        .await
+        .unwrap();
     started.recv().await.unwrap();
     let mut deltas = Vec::new();
     for text in ["你", "好🙂", "尾"] {
@@ -362,7 +373,7 @@ async fn stopped_os_pipe_reader_does_not_block_real_owner_completion() {
         serde_json::from_str::<Value>(&response).unwrap()["result"]["can_operate"],
         false
     );
-    let mut wire = serde_json::to_vec(&serde_json::json!({"jsonrpc":"2.0", "id":2, "method":"events.subscribe", "params":request(scope(session.target()), &[EventCategory::Output, EventCategory::Completion])})).unwrap();
+    let mut wire = serde_json::to_vec(&serde_json::json!({"jsonrpc":"2.0", "id":2, "method":"events.subscribe", "params":request(scope(&session.target()), &[EventCategory::Output, EventCategory::Completion])})).unwrap();
     wire.push(b'\n');
     to_server.write_all(&wire).await.unwrap();
     response.clear();
@@ -373,7 +384,11 @@ async fn stopped_os_pipe_reader_does_not_block_real_owner_completion() {
             .is_some()
     );
     session
-        .send(crate::common::input("reader stalls"), options(2000))
+        .send(
+            BindingExpectation::Current {},
+            crate::common::input("reader stalls"),
+            options(2000),
+        )
         .await
         .unwrap();
     started.recv().await.unwrap();

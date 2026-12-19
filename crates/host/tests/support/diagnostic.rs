@@ -202,7 +202,6 @@ pub fn create(initial: Option<MessageInput>) -> AgentCreate {
         name: "Diagnostics acceptance".into(),
         mode: StorageMode::Memory,
         config,
-        default_session: None,
         initial_message: initial,
     }
 }
