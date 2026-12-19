@@ -1,7 +1,7 @@
 # Backend Requirements & Bug Tracker
 
 > - **Purpose**: Active feature roadmap and verified backend bugs owned by `minicore-host` (keep items version-free).
-> - **Baseline**: `0.26.1` · **Updated**: `2026-12-19`
+> - **Baseline**: `0.26.2` · **Updated**: `2026-12-19`
 > - **Update when**: Adding a new Host requirement or verified bug, moving status (`[ ]` / `[-]` / `[x]`), or closing completed work.
 > - **Cross-repo**: Terminal frontend → `../minicore-tui/docs/requirements.md` · Web frontend → `../minicore-web/AGENTS.md`
 > - **Status legend**: `[ ]` Planned · `[-]` In progress · `[x]` Completed
@@ -86,6 +86,7 @@
 
 ## Completed Milestones
 
+- [x] **0.26.2** — Single-pass Native prompt projection, streaming rebind byte counts and race-free close task registration.
 - [x] **0.26.1** — Host-owned Sessions, guarded rebind and reconciliation, explicit team retirement, portable history and protocol v4 remote continuity. Usage v7 preserves Session identity across Agent switches.
 - [x] **`H22` [P1] Extension capability parity (`0.24.0`)** — Delivered [process protocol v3](../SPEC.md#本机进程协议与权限), independent driver approval and model grants, native and process model providers, scoped hooks, tool identity, structured logging and source-marked faults. Drivers now support domain-checked resume, steering, observed tool lifecycles, approval, dynamic prompts, context and title updates, and explicit compaction outcomes.
 

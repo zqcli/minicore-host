@@ -1,7 +1,7 @@
 # Host Redundancy Review
 
 > - **Purpose**: Record the cause, implemented simplifications and retained boundaries from the audit prompted by redundant Responses replay integrity machinery.
-> - **Baseline**: `0.24.0`, audited commit [`bded8d9`](https://github.com/zqcli/minicore-host/commit/bded8d964678c4a36d9714db3109ee9d3efa0d4c) · **Updated**: `2026-12-18`
+> - **Baseline**: `0.26.2`, audited commit [`bded8d9`](https://github.com/zqcli/minicore-host/commit/bded8d964678c4a36d9714db3109ee9d3efa0d4c) · **Updated**: `2026-12-19`
 > - **Update when**: A finding or its relevant contract changes. Keep reusable engineering rules in [rules.md](rules.md), not in this report.
 > - **Archive note**: Historical audit snapshot from `0.17.10` (5-crate workspace). ACP and AGY modules moved into `crates/ext-acp` and `crates/ext-agy` in `0.20.0`, and further simplifications landed in `0.22.0` (see [CHANGELOG.md](../CHANGELOG.md)). Both crates have since moved to `minicore-extension`. The ACP paths below refer to Host commit `cdcae4c` before migration.
 
@@ -77,15 +77,22 @@ reasoning/text channel order, empty and opaque-only responses, UTF-8 ranges,
 source/revision facts and tool settlement/delegations remain covered. Selection
 uses the existing records; no new cache or persistent index was added.
 
-### R03 · P2 · Borrow the first history item for the team tail
+### R03 · P2 · Pass only the history head identity to the team tail
 
-[BoundPrompt::prepare](../crates/host-core/src/runtime_resources/prompt.rs) now
-passes the first borrowed history item to
-[team_tail::project_with_anchors](../crates/host-core/src/runtime_resources/team_tail.rs).
-It no longer collects a cloned history vector whose other items have no reader.
-This removes record/parts traversal and container copies; most payloads were
-already shared through `Arc`. Head markers, anchors and provenance indices still
-govern compaction resets and append-only prompt placement.
+[BoundPrompt::prepare](../crates/host-core/src/runtime_resources/prompt.rs) passes
+`Option<HistoryHead>` to [team_tail::project_with_anchors](../crates/host-core/src/runtime_resources/team_tail.rs).
+The head identifies compaction resets without borrowing the first item or cloning
+history. Anchors and provenance indices still govern append-only placement;
+the team tail no longer keeps a separate `last_sent` copy.
+
+[NativeProjection](../crates/host-core/src/session/history_projection/native.rs)
+projects Session history once per Native request. `PromptHistory::Projected`
+provides the target-safe messages and head identity without exposing raw Runtime
+history to the prompt provider. Native selection skips External delivery facts.
+[Rebind previews](../crates/host-core/src/session/rebind.rs) use
+[portable_bytes](../crates/host-core/src/session/history_projection/external.rs)
+to stream portable history into a counting writer instead of buffering the entire
+serialization for its length.
 
 ### R04 · P2 · Avoid cloning discarded command streams
 

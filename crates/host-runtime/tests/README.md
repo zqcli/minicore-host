@@ -1,7 +1,7 @@
 # Internal execution tests
 
 > - **Purpose**: Contract test map for `minicore-host-runtime`.
-> - **Baseline**: `0.22.0` · **Updated**: `2026-12-16`
+> - **Baseline**: `0.26.2` · **Updated**: `2026-12-19`
 > - **Update when**: Test modules in `tests/suite/` or unit contract coverage change.
 
 The unit suite retains the original model-driver protocol, retry, cancellation,
@@ -15,7 +15,7 @@ The single `tests/integration.rs` harness mounts 12 contract modules under `test
 
 | Module (`tests/suite/`) | Contract |
 | --- | --- |
-| `execution_contract.rs` | Native history formats, shared views, execution budgets, capability snapshots and prompt projection |
+| `execution_contract.rs` | Native history formats, shared views, execution budgets, capability snapshots and `PromptHistory::{Runtime, Projected}` prompt projection (including owned message reuse) |
 | `model_partial_contract.rs` | Direct model-call partials, raw invalid arguments, exact escaped controls and Unicode, request identity, usage without content, ambiguous usage, actual retry facts and observation isolation |
 | `tool_batch_contract.rs` | Ordered tools, output emitter forwarding, ordinary failures, policy denial, approval and input, cancellation, deadline scopes and accepted-answer retention |
 | `model_port_contract.rs` | Provider-facing request, response and context contract |

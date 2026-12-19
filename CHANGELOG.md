@@ -1,12 +1,19 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.26.1` · **Updated**: `2026-12-19`
+> - **Baseline**: `0.26.2` · **Updated**: `2026-12-19`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
 
 ## [Unreleased]
+
+## [0.26.2] - 2026-12-19
+
+- **Breaking: `PromptProvider` SPI.** `PromptRequest.history` now takes either `PromptHistory::Runtime` or `PromptHistory::Projected`. Native Session requests project once and expose only target-safe messages to custom providers, keeping incompatible reasoning private. `NativeProjection` moved into `session/history_projection/native.rs`.
+- Native requests skip unused External delivery facts. Rebind previews count serialized bytes as they stream, and `team_tail` no longer duplicates `last_sent`.
+- Fixed a close task registration race in `agent/close.rs` by holding the same lock across `spawn` and `close_tasks.insert`.
+- `CompactionSource` and `OwnedCompactionWork` now derive `Eq` and `PartialEq`. Merged `host/src/client/connection.rs` into `client.rs` and removed identity mappings for `WebSearchMode` and `ReasoningPreference` plus duplicate resource setup and deserialization helpers.
 
 ## [0.26.1] - 2026-12-19
 

@@ -1,7 +1,7 @@
 # MiniCore Host executable and transports
 
 > - **Purpose**: Standalone Host startup, built-ins and transport ownership.
-> - **Baseline**: `0.26.1` · **Updated**: `2026-12-19`
+> - **Baseline**: `0.26.2` · **Updated**: `2026-12-19`
 > - **Update when**: Changing the executable, built-ins or transport behavior.
 
 `minicore-host` assembles the existing Host owners, canonical persistent storage,
@@ -209,10 +209,9 @@ application; network access is disabled until configured on the Host.
 The public entry points remain reexported from the crate root. The implementation
 is grouped by the boundary each module adapts:
 
-- [`src/client/connection.rs`](src/client/connection.rs) owns connection setup
-  and the typed local `Operation::execute` call path.
-- [`src/client.rs`](src/client.rs), [`src/operations.rs`](src/operations.rs), and
-  [`src/client/session.rs`](src/client/session.rs) provide `HostClient` methods
+- [`src/client.rs`](src/client.rs) owns connection setup and the typed local
+  `Operation::execute` call path. It works with [`src/operations.rs`](src/operations.rs) and
+  [`src/client/session.rs`](src/client/session.rs) to provide `HostClient` methods
   (including `host_extensions(CallOptions)` and `extension_call(request, CallOptions)`)
   and the address-only `SessionClient` context. [`src/client/subscription.rs`](src/client/subscription.rs)
   keeps observation setup and the public stream lifetime together.

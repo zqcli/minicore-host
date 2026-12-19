@@ -1,7 +1,7 @@
 # Internal Host execution
 
 > - **Purpose**: Internal model/tool execution boundaries and structured `diagnostics` pipeline (`diagnostic_events!`, zero Host owner deps).
-> - **Baseline**: `0.25.0` · **Updated**: `2026-12-19`
+> - **Baseline**: `0.26.2` · **Updated**: `2026-12-19`
 > - **Update when**: Execution outcomes, model facts, diagnostics pipeline, or owner handoff contracts change.
 
 This workspace library is derived from minicore-runtime 0.10.0 at
@@ -12,6 +12,12 @@ Session owns the complete Turn and its history. This library provides the
 model-call and tool execution mechanisms and their shared native values.
 Provider HTTP/protocol adaptation remains in host-provider; actual side effects
 and resource cleanup remain in the concrete tool implementations.
+
+`PromptRequest.history` accepts one `PromptHistory` input. Standalone callers
+wrap their `HistoryView` in `Runtime`; Session requests supply `Projected` with
+owned, target-safe messages and the history head identity. Custom providers can
+call `into_messages()` for either input. Preserve the canonical messages in
+order and return `PreparedPrompt.history_indices` when interleaving context.
 
 `ModelDriver` borrows the already selected model and directly awaits one logical
 request. It owns protocol assembly, delivery-aware retry, deadline/cancellation,
