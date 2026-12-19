@@ -17,7 +17,8 @@ impl TeamManager {
     ) -> Result<SessionCancelReceipt, Fault> {
         let target = self.resolve_member_session(caller, member)?;
         cap.cancel_session(SessionCancelRequest {
-            target,
+            target: target.into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().map_err(id_fault)?,
             keep_inbox,
         })
@@ -31,18 +32,20 @@ impl TeamManager {
     ) -> Result<SessionCloseReceipt, Fault> {
         let target = self.resolve_member_session(caller, member)?;
         let receipt = cap.close_session(SessionCloseRequest {
-            target: target.clone(),
+            target: (&target).into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().map_err(id_fault)?,
         })?;
         let mut reg = self.registry();
-        reg.retained_lru.retain(|(_, s)| s != &target);
+        reg.retained_lru
+            .retain(|(_, s)| s.session_id != target.session_id);
         if let Some(scope) = reg.caller_scope(caller)
-            && let Some(entry) = scope.entries().get_mut(&target)
+            && let Some(entry) = scope.entries().get_mut(&target.session_id)
             && !entry.is_active()
         {
             entry.closed = true;
             entry.released = false;
-            reg.members.remove(&target);
+            reg.members.remove(&target.session_id);
         }
         Ok(receipt)
     }
@@ -55,7 +58,7 @@ impl TeamManager {
         let scope = self
             .registry()
             .roots
-            .get(&cap.source().session)
+            .get(&cap.source().session.session_id)
             .cloned()
             .ok_or_else(|| {
                 Fault::new(
@@ -63,6 +66,7 @@ impl TeamManager {
                     "caller is not a root scope holder",
                 )
             })?;
+        scope.ensure_open()?;
         let operation_id = OperationId::new().map_err(id_fault)?;
         let rt = tokio::runtime::Handle::try_current().map_err(|_| {
             Fault::new(
@@ -98,15 +102,24 @@ impl TeamManager {
         scope.closing.cancel();
         {
             let mut reg = self.registry();
-            reg.remove_root_if_same(scope);
+            if !reg
+                .roots
+                .get(&scope.root.session_id)
+                .is_some_and(|s| Arc::ptr_eq(s, scope))
+            {
+                return;
+            }
             reg.retained_lru
                 .retain(|(ws, _)| !ws.upgrade().is_some_and(|s| Arc::ptr_eq(&s, scope)));
-            reg.remove_scope_members(scope);
         }
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             let (mgr, sc) = (Arc::clone(self), Arc::clone(scope));
             rt.spawn(async move {
-                let _ = sc.cleanup_members(&mgr).await;
+                if sc.cleanup_members(&mgr).await.is_ok() {
+                    let mut reg = mgr.registry();
+                    reg.remove_scope_members(&sc);
+                    reg.remove_root_if_same(&sc);
+                }
             });
         }
     }
@@ -141,7 +154,6 @@ impl TeamScope {
                     let mut reg = manager.registry();
                     reg.retained_lru
                         .retain(|(ws, _)| !ws.upgrade().is_some_and(|s| Arc::ptr_eq(&s, self)));
-                    reg.remove_scope_members(self);
                 }
 
                 let mut first_err = None;

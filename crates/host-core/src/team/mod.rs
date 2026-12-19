@@ -11,6 +11,7 @@ mod lifecycle;
 mod projection;
 mod registry;
 mod resolve;
+pub(crate) mod retire;
 mod schema;
 mod tool;
 #[cfg(test)]

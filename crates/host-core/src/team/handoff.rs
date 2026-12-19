@@ -5,6 +5,7 @@ use crate::team::{
         MAX_RESULT_PREVIEW_CHARS, MAX_SETTLED_RECEIPTS, MemberEntry, Registry, TeamManager,
         TeamScope, now_unix_ms,
     },
+    retire::PendingHandoff,
 };
 use minicore_host_protocol::*;
 use std::collections::{HashMap, HashSet};
@@ -35,11 +36,18 @@ impl TeamManager {
         // new child settlement hook instead of falling back to a plain message.
         let (settled_info, immediate_evict, needs_lru_pass, scope_closed) = {
             let mut reg = self.registry();
+            if reg
+                .roots
+                .get(&scope.root.session_id)
+                .is_none_or(|s| !Arc::ptr_eq(s, scope))
+            {
+                return;
+            }
             let mut entries = scope.entries();
             let scope_closed = scope.closing.is_cancelled();
             let mut info = None;
             let mut immediate_evict = None;
-            if let Some(entry) = entries.get_mut(&spec.child)
+            if let Some(entry) = entries.get_mut(&spec.child.session_id)
                 && entry
                     .active_spec
                     .as_ref()
@@ -59,13 +67,19 @@ impl TeamManager {
                 {
                     entry.released = true;
                     entry.closed = true;
-                    reg.members.remove(&spec.child);
+                    reg.members.remove(&spec.child.session_id);
+                    reg.evicting.insert(spec.child.session_id.clone());
                     immediate_evict = Some(EvictionWork {
                         host_handle: scope.host_handle.clone(),
                         session: spec.child.clone(),
                     });
                 } else if entry.closed {
-                    reg.members.remove(&spec.child);
+                    reg.members.remove(&spec.child.session_id);
+                }
+                let mut work = scope.work.lock().unwrap();
+                work.delivering += 1;
+                if immediate_evict.is_some() {
+                    work.reclaiming += 1;
                 }
                 info = Some((depth, ms));
                 prune_settled_cap(&mut entries, &mut reg);
@@ -75,7 +89,8 @@ impl TeamManager {
             let mut needs_lru_pass = false;
             if info.is_some() {
                 reg.prune_retired_lru();
-                reg.retained_lru.retain(|(_, s)| s != &spec.child);
+                reg.retained_lru
+                    .retain(|(_, s)| s.session_id != spec.child.session_id);
                 if immediate_evict.is_none() && spec.temporary && !settlement.closed {
                     reg.retained_lru
                         .push_back((Arc::downgrade(scope), spec.child.clone()));
@@ -101,29 +116,31 @@ impl TeamManager {
             );
         }
 
-        let handoff_input = (!scope_closed && !scope.closing.is_cancelled())
-            .then(|| {
-                MessageId::new().ok().map(|id| MessageInput {
-                    message_id: id,
-                    mode: MessageMode::FollowUp,
-                    text: format_delegation_result(&spec, &settlement),
-                    in_reply_to: Some(spec.task_message_id.clone()),
-                })
-            })
-            .flatten();
-
-        let deliver_res = scope.host_handle.deliver_handoff(
-            &spec,
-            settlement.outcome,
-            settlement.terminal_turn_id,
-            handoff_input,
-        );
-        let delivered = matches!(deliver_res, Ok(Some(_)));
+        let pending = PendingHandoff {
+            spec: spec.clone(),
+            text: format_delegation_result(&spec, &settlement),
+            outcome: settlement.outcome,
+            terminal_turn_id: settlement.terminal_turn_id,
+        };
+        let deliver_res = if scope_closed || scope.closing.is_cancelled() {
+            scope
+                .host_handle
+                .deliver_handoff(
+                    &spec,
+                    pending.outcome,
+                    pending.terminal_turn_id.clone(),
+                    None,
+                )
+                .map(|_| false)
+        } else {
+            pending.deliver(scope).map(|()| true)
+        };
+        let delivered = matches!(deliver_res, Ok(true));
         let deliver_fault = deliver_res.err();
 
         {
             let mut entries = scope.entries();
-            if let Some(entry) = entries.get_mut(&spec.child)
+            if let Some(entry) = entries.get_mut(&spec.child.session_id)
                 && !entry.is_active()
                 && entry.last_task_message_id == spec.task_message_id
             {
@@ -131,6 +148,11 @@ impl TeamManager {
             }
             scope.settled_seq.fetch_add(1, Ordering::Release);
             scope.state_changed.notify_waiters();
+            let mut work = scope.work.lock().unwrap();
+            work.delivering -= 1;
+            if !delivered && !scope.closing.is_cancelled() {
+                work.pending.push_back(Arc::new(pending));
+            }
         }
 
         diagnostics::delegation_settled(
@@ -143,15 +165,20 @@ impl TeamManager {
             deliver_fault.as_ref(),
         );
 
-        if let Some(item) = immediate_evict
-            && let Ok(rt) = tokio::runtime::Handle::try_current()
-        {
-            rt.spawn(
-                async move {
-                    let _ = item.host_handle.reclaim_temporary(&item.session).await;
-                }
-                .with_current_subscriber(),
-            );
+        if let Some(item) = immediate_evict {
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                let scope = Arc::clone(scope);
+                let manager = Arc::clone(self);
+                rt.spawn(
+                    async move {
+                        let result = item.host_handle.reclaim_temporary(&item.session).await;
+                        manager.finish_reclaim(&scope, item.session, result.is_ok());
+                    }
+                    .with_current_subscriber(),
+                );
+            } else {
+                self.finish_reclaim(scope, item.session, false);
+            }
         }
         if needs_lru_pass {
             self.schedule_lru_pass();
@@ -190,7 +217,7 @@ impl TeamManager {
     }
 
     async fn evict_lru_overflow_async(&self) {
-        let mut skipped: HashSet<SessionRef> = HashSet::new();
+        let mut skipped: HashSet<SessionId> = HashSet::new();
         loop {
             let candidate = {
                 let mut reg = self.registry();
@@ -198,10 +225,9 @@ impl TeamManager {
                 if reg.retained_lru.len() <= self.retained_temporary_limit {
                     return;
                 }
-                let next_idx = reg
-                    .retained_lru
-                    .iter()
-                    .position(|(_, s)| !reg.evicting.contains(s) && !skipped.contains(s));
+                let next_idx = reg.retained_lru.iter().position(|(_, s)| {
+                    !reg.evicting.contains(&s.session_id) && !skipped.contains(&s.session_id)
+                });
                 let Some(idx) = next_idx else {
                     return;
                 };
@@ -212,7 +238,7 @@ impl TeamManager {
                 };
                 let info = {
                     let entries = scope.entries();
-                    entries.get(&session).and_then(|e| {
+                    entries.get(&session.session_id).and_then(|e| {
                         (!e.is_active() && e.temporary && !e.closed && !e.released)
                             .then(|| (e.parent.session_id.clone(), e.member.clone()))
                     })
@@ -221,7 +247,7 @@ impl TeamManager {
                     reg.retained_lru.remove(idx);
                     continue;
                 };
-                reg.evicting.insert(session.clone());
+                reg.evicting.insert(session.session_id.clone());
                 (scope, session, parent_session_id, member)
             };
 
@@ -230,13 +256,14 @@ impl TeamManager {
 
             let emit_evicted = {
                 let mut reg = self.registry();
-                reg.evicting.remove(&session);
+                reg.evicting.remove(&session.session_id);
                 match res {
                     Ok(true) => {
-                        reg.retained_lru.retain(|(_, s)| s != &session);
-                        reg.members.remove(&session);
+                        reg.retained_lru
+                            .retain(|(_, s)| s.session_id != session.session_id);
+                        reg.members.remove(&session.session_id);
                         let mut entries = scope.entries();
-                        if let Some(entry) = entries.get_mut(&session)
+                        if let Some(entry) = entries.get_mut(&session.session_id)
                             && !entry.is_active()
                         {
                             entry.released = true;
@@ -247,16 +274,19 @@ impl TeamManager {
                     Ok(false) => {
                         // Session is actively executing (e.g. a peer message) or
                         // has queued input; keep it alive and try the next idle entry.
-                        if let Some(pos) = reg.retained_lru.iter().position(|(_, s)| s == &session)
+                        if let Some(pos) = reg
+                            .retained_lru
+                            .iter()
+                            .position(|(_, s)| s.session_id == session.session_id)
                             && let Some(item) = reg.retained_lru.remove(pos)
                         {
                             reg.retained_lru.push_back(item);
                         }
-                        skipped.insert(session.clone());
+                        skipped.insert(session.session_id.clone());
                         None
                     }
                     Err(_) => {
-                        skipped.insert(session.clone());
+                        skipped.insert(session.session_id.clone());
                         Some(false)
                     }
                 }
@@ -290,10 +320,7 @@ fn clip_preview(text: Option<&str>) -> Option<String> {
     })
 }
 
-pub(super) fn prune_settled_cap(
-    entries: &mut HashMap<SessionRef, MemberEntry>,
-    reg: &mut Registry,
-) {
+pub(super) fn prune_settled_cap(entries: &mut HashMap<SessionId, MemberEntry>, reg: &mut Registry) {
     let settled = entries.values().filter(|e| !e.is_active()).count();
     if settled <= MAX_SETTLED_RECEIPTS {
         return;
@@ -302,8 +329,10 @@ pub(super) fn prune_settled_cap(
     let mut cands: Vec<_> = entries
         .values()
         .filter_map(|e| {
-            (!e.is_active() && (!e.temporary || e.closed || e.released))
-                .then_some((e.finished_at_ms.unwrap_or(0), e.session.clone()))
+            (!e.is_active()
+                && (e.closed || e.released)
+                && !reg.evicting.contains(&e.session.session_id))
+            .then_some((e.finished_at_ms.unwrap_or(0), e.session.session_id.clone()))
         })
         .collect();
     if cands.is_empty() {

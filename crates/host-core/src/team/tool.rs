@@ -50,6 +50,7 @@ impl AgentTool {
         ctx: ToolContext,
     ) -> Result<Value, ToolFailure> {
         self.capability.check_active()?;
+        let _lease = self.scopes.operation_lease(&self.capability)?;
         match action {
             AgentAction::Create(a) => self.create(a, origin, &ctx).await.map_err(Into::into),
             AgentAction::Send(r) => self.send(r, origin, ctx).await,
@@ -161,11 +162,8 @@ impl AgentTool {
             }
             ResolvedSendTarget::Message(t) => {
                 self.scopes.touch_retained(&t);
-                let target = MessageTarget::Session {
-                    agent_id: t.agent_id,
-                    session_id: t.session_id,
-                };
-                self.capability.send(SendMessage::new(input, target))?
+                self.capability
+                    .send(SendMessage::new(input, t.session_id))?
             }
             ResolvedSendTarget::ContinueMember {
                 target,
@@ -213,7 +211,16 @@ impl AgentTool {
                     MemberInspectTarget::Settled {
                         session,
                         projection,
-                    } => (session, Some(m), Some(*projection)),
+                    } => {
+                        if projection.state == SessionStatus::Closed {
+                            return Ok(settled_inspect_json(
+                                &self.capability,
+                                *projection,
+                                Some(m),
+                            ));
+                        }
+                        (session, Some(m), Some(*projection))
+                    }
                 }
             }
         };

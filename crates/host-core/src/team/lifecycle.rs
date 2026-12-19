@@ -30,11 +30,11 @@ impl CreateReservation {
         };
         let pending = registry
             .pending_creates
-            .get_mut(&self.root)
+            .get_mut(&self.root.session_id)
             .expect("pending create missing");
         pending.remove(&name);
         if pending.is_empty() {
-            registry.pending_creates.remove(&self.root);
+            registry.pending_creates.remove(&self.root.session_id);
         }
     }
 }
@@ -67,6 +67,7 @@ impl TeamManager {
         let limit = capability.max_active_team_members()?;
         let src = capability.source();
         let mut reg = self.registry();
+        reg.ensure_available(&src.session.session_id)?;
         let scope = reg.caller_scope(&src.session);
         let root = scope.as_ref().map_or(&src.session, |s| &s.root).clone();
         if let Some(s) = &scope {
@@ -75,7 +76,7 @@ impl TeamManager {
         let entries = scope.as_ref().map(|s| s.entries());
         let parent = entries
             .as_deref()
-            .and_then(|m| m.get(&src.session))
+            .and_then(|m| m.get(&src.session.session_id))
             .filter(|e| e.is_active());
         delegation_depth(&root, &src.session, parent, allow_delegation)?;
         let res = check_admission(&reg, &root, entries.as_deref(), name, limit);
@@ -96,7 +97,7 @@ impl TeamManager {
             return Err(fault);
         }
         reg.pending_creates
-            .entry(root.clone())
+            .entry(root.session_id.clone())
             .or_default()
             .insert(name.to_owned());
         Ok(CreateReservation {
@@ -114,6 +115,7 @@ impl TeamManager {
         cap.check_active()?;
         let src = cap.source();
         let handle = cap.team_host_handle()?;
+        let binding_revision = cap.session_snapshot(&src.session)?.binding_revision;
         let scope = {
             let mut reg = self.registry();
             let id = (src.host_id.clone(), src.host_incarnation.clone());
@@ -124,19 +126,39 @@ impl TeamManager {
                 ));
             }
             reg.host.get_or_insert(id);
+            reg.ensure_available(&src.session.session_id)?;
             let existing = reg.caller_scope(&src.session);
             let root = existing.as_ref().map_or(&src.session, |s| &s.root);
-            if reserved.is_some_and(|r| r != root) {
+            if reserved.is_some_and(|r| r.session_id != root.session_id)
+                || existing.as_ref().is_some_and(|scope| {
+                    root.session_id == src.session.session_id
+                        && scope.binding_revision != binding_revision
+                })
+            {
                 return Err(Fault::new(
                     FaultKind::SessionOwnershipMismatch,
                     "caller delegation changed before task acceptance",
                 ));
             }
-            existing.unwrap_or_else(|| {
-                let s = TeamScope::new(src.session.clone(), handle);
-                reg.roots.insert(src.session.clone(), Arc::clone(&s));
+            if let Some(scope) = existing {
+                scope
+            } else {
+                reg.last_incarnation = reg.last_incarnation.checked_add(1).ok_or_else(|| {
+                    Fault::new(
+                        FaultKind::HostInternalUnexpected,
+                        "team incarnation exhausted",
+                    )
+                })?;
+                let s = TeamScope::new(
+                    src.session.clone(),
+                    binding_revision,
+                    reg.last_incarnation,
+                    handle,
+                );
+                reg.roots
+                    .insert(src.session.session_id.clone(), Arc::clone(&s));
                 s
-            })
+            }
         };
         scope.ensure_open()?;
         if !scope.root_bound.load(Ordering::Acquire) {
@@ -177,7 +199,10 @@ impl TeamManager {
         let src = cap.source();
         let mut reg = self.registry();
         scope.ensure_open()?;
-        if reg.roots.contains_key(target) {
+        if !reg.is_current(scope) || reg.evicting.contains(&target.session_id) {
+            return Err(super::registry::closed());
+        }
+        if reg.roots.contains_key(&target.session_id) {
             return Err(Fault::new(
                 FaultKind::SessionOwnershipMismatch,
                 "a root scope holder cannot be its own delegated member",
@@ -193,11 +218,23 @@ impl TeamManager {
             ));
         }
         let mut entries = scope.entries();
-        if entries.get(target).is_some_and(MemberEntry::is_active) {
+        if entries
+            .get(&target.session_id)
+            .is_some_and(MemberEntry::is_active)
+        {
             return Err(invalid("delegated member already started another task"));
         }
-        let prev = entries.get(target).cloned();
-        let parent = entries.get(&src.session).filter(|e| e.is_active());
+        let prev = entries.get(&target.session_id).cloned();
+        if start.reservation.is_none()
+            && prev.as_ref().is_none_or(|p| {
+                p.closed || p.released || p.parent.session_id != src.session.session_id
+            })
+        {
+            return Err(invalid("delegated member is no longer reusable"));
+        }
+        let parent = entries
+            .get(&src.session.session_id)
+            .filter(|e| e.is_active());
         let depth = delegation_depth(&scope.root, &src.session, parent, start.allow_delegation)?;
         if let Some(mut res) = start.reservation.take() {
             res.release(&mut reg);
@@ -221,7 +258,8 @@ impl TeamManager {
                 return Err(fault);
             }
         }
-        reg.retained_lru.retain(|(_, s)| s != target);
+        reg.retained_lru
+            .retain(|(_, s)| s.session_id != target.session_id);
         let allow = start.allow_delegation.unwrap_or_default();
         let spec = ChildDelegationSpec {
             host_id: src.host_id.clone(),
@@ -235,10 +273,11 @@ impl TeamManager {
             temporary: start.temporary,
         };
         entries.insert(
-            target.clone(),
+            target.session_id.clone(),
             MemberEntry::new_active(spec.clone(), depth, allow),
         );
-        reg.members.insert(target.clone(), Arc::downgrade(scope));
+        reg.members
+            .insert(target.session_id.clone(), Arc::downgrade(scope));
         scope.state_changed.notify_waiters();
         Ok(StartPlan {
             spec,
@@ -258,7 +297,7 @@ impl TeamManager {
     ) -> Result<MessageAccepted, Fault> {
         dispatch.check()?;
         cap.check_active()?;
-        if target == cap.source().session {
+        if target.session_id == cap.source().session.session_id {
             return Err(Fault::new(
                 FaultKind::SessionOwnershipMismatch,
                 "a Session cannot delegate to itself",
@@ -313,7 +352,7 @@ impl TeamManager {
         let mut reg = self.registry();
         let mut entries = scope.entries();
         if !entries
-            .get(target)
+            .get(&target.session_id)
             .and_then(|e| e.active_spec.as_ref())
             .is_some_and(|s| &s.task_message_id == task_id)
         {
@@ -321,27 +360,27 @@ impl TeamManager {
         }
         if let Some(p) = prev {
             let lru = p.temporary && !p.closed && !p.released;
-            entries.insert(target.clone(), p);
+            entries.insert(target.session_id.clone(), p);
             if lru {
                 reg.retained_lru
                     .push_back((Arc::downgrade(scope), target.clone()));
             }
         } else {
-            entries.remove(target);
-            reg.members.remove(target);
+            entries.remove(&target.session_id);
+            reg.members.remove(&target.session_id);
         }
         scope.state_changed.notify_waiters();
     }
 }
 
-pub(crate) fn active_count(entries: &HashMap<SessionRef, MemberEntry>) -> usize {
+pub(crate) fn active_count(entries: &HashMap<SessionId, MemberEntry>) -> usize {
     entries.values().filter(|e| e.is_active()).count()
 }
 
 fn check_admission(
     reg: &Registry,
     root: &SessionRef,
-    entries: Option<&HashMap<SessionRef, MemberEntry>>,
+    entries: Option<&HashMap<SessionId, MemberEntry>>,
     name: &str,
     limit: NonZeroUsize,
 ) -> Result<(), Fault> {
@@ -353,7 +392,7 @@ fn check_admission(
     }
     if reg
         .pending_creates
-        .get(root)
+        .get(&root.session_id)
         .is_some_and(|p| p.contains(name))
         || entries.is_some_and(|m| m.values().any(|e| e.is_active() && e.member == name))
     {
@@ -397,7 +436,7 @@ fn delegation_depth(
             ));
         }
         Ok(p.depth + 1)
-    } else if caller == root {
+    } else if caller.session_id == root.session_id {
         Ok(1)
     } else {
         Err(Fault::new(

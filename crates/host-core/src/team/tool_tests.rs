@@ -6,6 +6,7 @@ fn history_page(text: &str) -> HistoryPageData<crate::HistoryRecordData> {
     HistoryPageData {
         items: (41..=46)
             .map(|position| crate::HistoryRecordData {
+                execution: None,
                 position,
                 recorded_at: Timestamp::from_unix_milliseconds(0).unwrap(),
                 turn_id: None,
@@ -118,7 +119,7 @@ fn prune_settled_cap_preserves_resident_temporary_members_and_cleans_members_map
         session_id: SessionId::new().unwrap(),
     };
     let handle = TeamHostHandle::new(std::sync::Weak::new(), host_id.clone(), inc.clone());
-    let scope = TeamScope::new(root.clone(), handle);
+    let scope = TeamScope::new(root.clone(), 1, 1, handle);
     let mut reg = Registry::default();
     let mut entries = HashMap::new();
 
@@ -149,11 +150,11 @@ fn prune_settled_cap_preserves_resident_temporary_members_and_cleans_members_map
         entry
     };
     entries.insert(
-        resident_temp.clone(),
+        resident_temp.session_id.clone(),
         make_entry(&resident_temp, true, false, 1),
     );
     reg.members
-        .insert(resident_temp.clone(), Arc::downgrade(&scope));
+        .insert(resident_temp.session_id.clone(), Arc::downgrade(&scope));
 
     // Add MAX_SETTLED_RECEIPTS + 5 older closed/persistent entries.
     let mut pruned_ids = Vec::new();
@@ -163,23 +164,24 @@ fn prune_settled_cap_preserves_resident_temporary_members_and_cleans_members_map
             session_id: SessionId::new().unwrap(),
         };
         entries.insert(
-            child.clone(),
+            child.session_id.clone(),
             make_entry(&child, false, true, 100 + i as i64),
         );
-        reg.members.insert(child.clone(), Arc::downgrade(&scope));
+        reg.members
+            .insert(child.session_id.clone(), Arc::downgrade(&scope));
         if i < 6 {
-            pruned_ids.push(child);
+            pruned_ids.push(child.session_id);
         }
     }
 
     prune_settled_cap(&mut entries, &mut reg);
 
     assert!(
-        entries.contains_key(&resident_temp),
+        entries.contains_key(&resident_temp.session_id),
         "resident temporary member must never be pruned from scope.entries"
     );
     assert!(
-        reg.members.contains_key(&resident_temp),
+        reg.members.contains_key(&resident_temp.session_id),
         "resident temporary member must stay indexed in Registry.members"
     );
     assert_eq!(entries.len(), MAX_SETTLED_RECEIPTS);

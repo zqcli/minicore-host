@@ -25,15 +25,15 @@ pub enum ObserveEvent {
     },
     ToolFinished {
         source: ToolCallIdentity,
-        data: crate::ToolFinishedData,
+        data: Box<crate::ToolFinishedData>,
     },
     TurnFinished {
         source: TurnIdentity,
-        data: crate::TurnStateData,
+        data: Box<crate::TurnStateData>,
     },
     SessionClosed {
         source: SessionIdentity,
-        data: crate::SessionStateData,
+        data: Box<crate::SessionStateData>,
     },
 }
 

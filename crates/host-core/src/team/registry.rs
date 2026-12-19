@@ -185,26 +185,46 @@ impl Default for TeamManager {
 
 #[derive(Default)]
 pub(crate) struct Registry {
+    pub last_incarnation: u64,
     pub host: Option<(HostId, HostIncarnation)>,
-    pub roots: HashMap<SessionRef, Arc<TeamScope>>,
-    pub members: HashMap<SessionRef, Weak<TeamScope>>,
-    pub pending_creates: HashMap<SessionRef, HashSet<String>>,
+    pub roots: HashMap<SessionId, Arc<TeamScope>>,
+    pub members: HashMap<SessionId, Weak<TeamScope>>,
+    pub pending_creates: HashMap<SessionId, HashSet<String>>,
     pub retained_lru: VecDeque<(Weak<TeamScope>, SessionRef)>,
-    pub evicting: HashSet<SessionRef>,
+    pub evicting: HashSet<SessionId>,
     pub lru_running: bool,
     pub lru_requested: bool,
 }
 
 impl Registry {
     pub(crate) fn member_scope(&self, session: &SessionRef) -> Option<Arc<TeamScope>> {
-        self.members.get(session)?.upgrade()
+        self.live_member_scope(&session.session_id)
+    }
+    pub(crate) fn live_member_scope(&self, id: &SessionId) -> Option<Arc<TeamScope>> {
+        let scope = self.members.get(id)?.upgrade()?;
+        self.is_current(&scope).then_some(scope)
+    }
+    pub(crate) fn is_current(&self, scope: &TeamScope) -> bool {
+        self.roots
+            .get(&scope.root.session_id)
+            .is_some_and(|current| {
+                current.binding_revision == scope.binding_revision
+                    && current.scope_incarnation == scope.scope_incarnation
+                    && !current.closing.is_cancelled()
+            })
     }
     pub(crate) fn caller_scope(&self, caller: &SessionRef) -> Option<Arc<TeamScope>> {
-        self.member_scope(caller)
-            .or_else(|| self.roots.get(caller).cloned())
+        self.member_scope(caller).or_else(|| {
+            self.roots
+                .get(&caller.session_id)
+                .filter(|s| !s.closing.is_cancelled())
+                .cloned()
+        })
     }
     pub(crate) fn pending_count(&self, root: &SessionRef) -> usize {
-        self.pending_creates.get(root).map_or(0, HashSet::len)
+        self.pending_creates
+            .get(&root.session_id)
+            .map_or(0, HashSet::len)
     }
     pub(crate) fn remove_scope_members(&mut self, scope: &Arc<TeamScope>) {
         self.members
@@ -213,17 +233,17 @@ impl Registry {
     pub(crate) fn remove_root_if_same(&mut self, scope: &Arc<TeamScope>) {
         if self
             .roots
-            .get(&scope.root)
+            .get(&scope.root.session_id)
             .is_some_and(|c| Arc::ptr_eq(c, scope))
         {
-            self.roots.remove(&scope.root);
+            self.roots.remove(&scope.root.session_id);
         }
     }
     pub(crate) fn prune_retired_lru(&mut self) {
         self.retained_lru.retain(|(ws, s)| {
             ws.upgrade().is_some_and(|sc| {
                 sc.entries()
-                    .get(s)
+                    .get(&s.session_id)
                     .is_some_and(|e| !e.is_active() && e.temporary && !e.closed && !e.released)
             })
         });
@@ -232,20 +252,33 @@ impl Registry {
 
 pub(crate) struct TeamScope {
     pub root: SessionRef,
+    pub binding_revision: BindingRevision,
+    pub scope_incarnation: u64,
+    pub operations: Arc<tokio::sync::RwLock<()>>,
+    pub(super) work: Mutex<super::retire::ScopeWork>,
     pub host_handle: TeamHostHandle,
     pub closing: CancellationToken,
     pub root_bound: AtomicBool,
     pub bind_gate: Mutex<()>,
-    pub entries: Mutex<HashMap<SessionRef, MemberEntry>>,
+    pub entries: Mutex<HashMap<SessionId, MemberEntry>>,
     pub settled_seq: AtomicU64,
     pub state_changed: Notify,
     pub cleanup_once: tokio::sync::OnceCell<()>,
 }
 
 impl TeamScope {
-    pub(crate) fn new(root: SessionRef, host_handle: TeamHostHandle) -> Arc<Self> {
+    pub(crate) fn new(
+        root: SessionRef,
+        binding_revision: BindingRevision,
+        scope_incarnation: u64,
+        host_handle: TeamHostHandle,
+    ) -> Arc<Self> {
         Arc::new(Self {
             root,
+            binding_revision,
+            scope_incarnation,
+            operations: Arc::default(),
+            work: Mutex::default(),
             host_handle,
             closing: CancellationToken::new(),
             root_bound: AtomicBool::new(false),
@@ -263,7 +296,7 @@ impl TeamScope {
             Ok(())
         }
     }
-    pub(crate) fn entries(&self) -> MutexGuard<'_, HashMap<SessionRef, MemberEntry>> {
+    pub(crate) fn entries(&self) -> MutexGuard<'_, HashMap<SessionId, MemberEntry>> {
         self.entries.lock().expect("scope entries poisoned")
     }
 }
@@ -334,7 +367,10 @@ impl TeamManager {
     pub fn touch_retained(&self, session: &SessionRef) {
         let mut reg = self.registry();
         reg.prune_retired_lru();
-        if let Some(i) = reg.retained_lru.iter().position(|(_, s)| s == session)
+        if let Some(i) = reg
+            .retained_lru
+            .iter()
+            .position(|(_, s)| s.session_id == session.session_id)
             && let Some(e) = reg.retained_lru.remove(i)
         {
             reg.retained_lru.push_back(e);
@@ -343,7 +379,7 @@ impl TeamManager {
     pub fn member_prompt_snapshot(&self, session: &SessionRef) -> Option<MemberPromptSnapshot> {
         let scope = self.registry().member_scope(session)?;
         let entries = scope.entries();
-        let entry = entries.get(session)?;
+        let entry = entries.get(&session.session_id)?;
         let spec = entry.active_spec.as_ref()?;
         Some(MemberPromptSnapshot {
             self_member: entry.member.clone(),
@@ -354,13 +390,19 @@ impl TeamManager {
     }
     pub(crate) fn caller_member_handle(&self, caller: &SessionRef) -> Option<String> {
         let scope = self.registry().caller_scope(caller)?;
-        if &scope.root == caller {
+        if scope.root.session_id == caller.session_id {
             return Some("root".to_owned());
         }
-        scope.entries().get(caller).map(|e| e.member.clone())
+        scope
+            .entries()
+            .get(&caller.session_id)
+            .map(|e| e.member.clone())
     }
     pub(crate) fn is_root(&self, caller: &SessionRef) -> bool {
-        self.registry().roots.contains_key(caller)
+        self.registry()
+            .roots
+            .get(&caller.session_id)
+            .is_some_and(|s| !s.closing.is_cancelled())
     }
     pub(crate) fn remove_root(&self, scope: &Arc<TeamScope>) {
         self.registry().remove_root_if_same(scope);

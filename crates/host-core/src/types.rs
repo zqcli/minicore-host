@@ -32,11 +32,14 @@ pub struct AgentInfo {
     pub lifecycle: AgentLifecycle,
     pub config_revision: ConfigRevision,
     pub config: AgentConfig,
-    pub default_session_id: Option<SessionId>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionInfo {
+    pub binding_revision: BindingRevision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_reconcile_operation_id: Option<OperationId>,
+    pub external_continuity: ExternalContinuity,
     pub created_at: Timestamp,
     pub last_activity_at: Timestamp,
     pub agent_config_revision: ConfigRevision,
@@ -91,6 +94,10 @@ pub struct MessageRecord {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionStateData {
+    pub binding_revision: BindingRevision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_reconcile_operation_id: Option<OperationId>,
+    pub external_continuity: ExternalContinuity,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegation: Option<Box<DelegationAssociation>>,
     pub owned_work: Box<crate::SessionOwnedWork>,
@@ -123,6 +130,7 @@ pub struct SessionStateData {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionSnapshot {
+    pub binding_revision: BindingRevision,
     pub host_id: HostId,
     pub host_incarnation: HostIncarnation,
     pub agent_id: AgentId,
@@ -258,6 +266,8 @@ pub enum HistoryItemData {
         context_tokens: Option<CompactionContextTokens>,
     },
     TurnFinished {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote_delivery: Option<RemoteDeliveryState>,
         #[serde(flatten)]
         terminal: crate::TurnTerminalData,
     },
@@ -267,6 +277,8 @@ pub enum HistoryItemData {
 /// result and event views; neither repeated MessageIds nor equal text identify it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HistoryRecordData {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<HistoryExecutionOrigin>,
     pub position: u64,
     pub recorded_at: Timestamp,
     #[serde(skip_serializing_if = "Option::is_none")]

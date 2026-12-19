@@ -33,14 +33,20 @@ impl TeamManager {
                 let entries = sc.entries();
                 let entry = find_member(&entries, &member)
                     .ok_or_else(|| unknown_member_fault(&known_names(&entries)))?;
-                if entry.session == *caller {
+                if entry.session.session_id == caller.session_id {
                     return Err(invalid("cannot send a message to yourself"));
                 }
-                if let Some(spec) = entry.active_spec.as_ref().filter(|s| s.parent == *caller) {
+                if let Some(spec) = entry
+                    .active_spec
+                    .as_ref()
+                    .filter(|s| s.parent.session_id == caller.session_id)
+                {
                     return Ok(ResolvedSendTarget::DelegatedReply(Box::new(spec.clone())));
                 }
-                if let Some(spec) = entries.get(caller).and_then(|e| e.active_spec.as_ref())
-                    && spec.parent == entry.session
+                if let Some(spec) = entries
+                    .get(&caller.session_id)
+                    .and_then(|e| e.active_spec.as_ref())
+                    && spec.parent.session_id == entry.session.session_id
                     && entry.is_active()
                 {
                     return Ok(ResolvedSendTarget::DelegatedReply(Box::new(spec.clone())));
@@ -53,17 +59,18 @@ impl TeamManager {
                         "target member '{member}' session was already released or closed and cannot continue; create a new member instead"
                     )));
                 }
-                if reg.roots.contains_key(&entry.session)
+                if reg.evicting.contains(&entry.session.session_id)
+                    || reg.roots.contains_key(&entry.session.session_id)
                     || reg
                         .member_scope(&entry.session)
-                        .is_some_and(|c| !Arc::ptr_eq(&c, &sc))
+                        .is_none_or(|c| !Arc::ptr_eq(&c, &sc))
                 {
                     return Err(Fault::new(
                         FaultKind::SessionOwnershipMismatch,
                         "target member now belongs to another delegation scope",
                     ));
                 }
-                if entry.parent == *caller {
+                if entry.parent.session_id == caller.session_id {
                     Ok(ResolvedSendTarget::ContinueMember {
                         target: entry.session.clone(),
                         member: entry.member.clone(),
@@ -94,7 +101,7 @@ impl TeamManager {
             .values()
             .filter_map(|e| {
                 let spec = e.active_spec.as_ref()?;
-                (spec.parent == *caller).then_some((e.started_at_ms, spec))
+                (spec.parent.session_id == caller.session_id).then_some((e.started_at_ms, spec))
             })
             .collect();
         if out.is_empty() {
@@ -113,7 +120,7 @@ impl TeamManager {
             invalid("target \"parent\" is only valid inside a delegated child session")
         })?;
         sc.entries()
-            .get(caller)
+            .get(&caller.session_id)
             .and_then(|e| e.active_spec.clone())
             .map(Box::new)
             .ok_or_else(|| {
@@ -138,6 +145,8 @@ impl TeamManager {
             return Ok(MemberInspectTarget::Active(e.session.clone()));
         }
         let names = name_map(&sc.root, &entries);
+        let e = e.clone();
+        drop(entries);
         let agent = agent_lookup(cap)
             .remove(&e.session.agent_id)
             .unwrap_or_else(|| e.session.agent_id.to_string());
@@ -145,7 +154,13 @@ impl TeamManager {
             .get(&e.parent.session_id)
             .map(String::as_str)
             .or(Some("root"));
-        let proj = project_entry(e, &agent, p, cap, &e.session != caller);
+        let proj = project_entry(
+            &e,
+            &agent,
+            p,
+            cap,
+            e.session.session_id != caller.session_id,
+        );
         Ok(MemberInspectTarget::Settled {
             session: e.session.clone(),
             projection: Box::new(proj),
@@ -160,6 +175,7 @@ impl TeamManager {
         let sc = self.require_scope(caller)?;
         let entries = sc.entries();
         find_member(&entries, member)
+            .filter(|e| !e.closed && !e.released)
             .map(|e| e.session.clone())
             .ok_or_else(|| unknown_member_fault(&known_names(&entries)))
     }
@@ -178,10 +194,13 @@ impl TeamManager {
         for name in names {
             let e = find_member(&entries, name)
                 .ok_or_else(|| unknown_member_fault(&known_names(&entries)))?;
-            if &e.session == caller {
+            if e.session.session_id == caller.session_id {
                 return Err(invalid("wait targets must not include the calling session"));
             }
-            if !out.contains(&e.session) {
+            if !out
+                .iter()
+                .any(|s: &SessionRef| s.session_id == e.session.session_id)
+            {
                 out.push(e.session.clone());
             }
         }
@@ -190,7 +209,7 @@ impl TeamManager {
 }
 
 pub(crate) fn find_member<'a>(
-    entries: &'a HashMap<SessionRef, MemberEntry>,
+    entries: &'a HashMap<SessionId, MemberEntry>,
     name: &str,
 ) -> Option<&'a MemberEntry> {
     let mut settled = None;
@@ -214,7 +233,7 @@ pub(crate) fn member_priority(e: &MemberEntry) -> (bool, i64, std::time::Instant
     )
 }
 
-fn known_names(entries: &HashMap<SessionRef, MemberEntry>) -> Vec<String> {
+fn known_names(entries: &HashMap<SessionId, MemberEntry>) -> Vec<String> {
     let mut names: Vec<_> = entries.values().map(|e| e.member.clone()).collect();
     names.sort();
     names.dedup();

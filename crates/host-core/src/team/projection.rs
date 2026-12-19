@@ -25,20 +25,23 @@ impl TeamManager {
             .remove(&target.agent_id)
             .unwrap_or_else(|| target.agent_id.to_string());
         let entries = sc.entries();
-        if target == &sc.root {
+        if target.session_id == sc.root.session_id {
             let addressable = can_send_to_root(&sc.root, caller, &entries);
             drop(entries);
             return Some(project_root(&sc.root, &agent, cap, caller, addressable));
         }
-        let e = entries.get(target)?;
-        let names = name_map(&sc.root, &entries);
+        let e = entries.get(&target.session_id)?.clone();
+        let parent = name_map(&sc.root, &entries).remove(&e.parent.session_id);
+        let addressable = target.session_id != caller.session_id
+            && find_member(&entries, &e.member)
+                .is_some_and(|m| m.session.session_id == target.session_id);
+        drop(entries);
         Some(project_entry(
-            e,
+            &e,
             &agent,
-            names.get(&e.parent.session_id).map(String::as_str),
+            parent.as_deref(),
             cap,
-            target != caller
-                && find_member(&entries, &e.member).is_some_and(|m| &m.session == target),
+            addressable,
         ))
     }
 
@@ -102,7 +105,7 @@ impl TeamManager {
         };
         let self_e = members
             .iter()
-            .find(|m| m.agent_id == caller.agent_id && m.session_id == caller.session_id)
+            .find(|m| m.session_id == caller.session_id)
             .unwrap_or(&members[0]);
         let parent_val = self_e
             .parent_session_id
@@ -173,7 +176,7 @@ impl TeamManager {
             }
             parts.push(format!("parent={p}"));
             parts.push(format!("can_send={}", e.can_send));
-            if e.agent_id == caller.agent_id && e.session_id == caller.session_id {
+            if e.session_id == caller.session_id {
                 parts.push("self=true".to_owned());
             }
             if e.pending_inbox.steer > 0 || e.pending_inbox.follow_up > 0 {
@@ -201,7 +204,11 @@ impl TeamManager {
             .map(|list| {
                 let entries = sc.entries();
                 list.iter()
-                    .filter(|t| entries.get(*t).is_some_and(MemberEntry::is_active))
+                    .filter(|t| {
+                        entries
+                            .get(&t.session_id)
+                            .is_some_and(MemberEntry::is_active)
+                    })
                     .cloned()
                     .collect()
             })
@@ -212,7 +219,11 @@ impl TeamManager {
             notified.as_mut().enable();
             let done = {
                 let entries = sc.entries();
-                let active = |t: &SessionRef| entries.get(t).is_some_and(MemberEntry::is_active);
+                let active = |t: &SessionRef| {
+                    entries
+                        .get(&t.session_id)
+                        .is_some_and(MemberEntry::is_active)
+                };
                 let adv = sc.settled_seq.load(Ordering::Acquire) > initial_seq;
                 match targets {
                     Some(list) if list.iter().all(|t| !active(t)) => Some("all_settled"),
@@ -248,11 +259,11 @@ fn inbox(summary: Option<&SessionSummary>) -> PendingInboxCounts {
 fn can_send_to_root(
     root: &SessionRef,
     caller: &SessionRef,
-    entries: &HashMap<SessionRef, MemberEntry>,
+    entries: &HashMap<SessionId, MemberEntry>,
 ) -> bool {
     entries
-        .get(caller)
-        .is_some_and(|e| e.is_active() && &e.parent == root)
+        .get(&caller.session_id)
+        .is_some_and(|e| e.is_active() && e.parent.session_id == root.session_id)
 }
 
 fn project_root(
@@ -264,7 +275,7 @@ fn project_root(
 ) -> ProjectedMember {
     let summary = cap.session_summary(root).ok().flatten();
     let state = summary.as_ref().map_or(
-        if root == caller {
+        if root.session_id == caller.session_id {
             SessionStatus::Running
         } else {
             SessionStatus::Idle
@@ -359,7 +370,8 @@ fn project_scope(
         .iter()
         .map(|e| (&e.agent_id, e.agent.as_str()))
         .collect();
-    let entries = sc.entries();
+    // Session queries can themselves consult the team registry.
+    let entries = sc.entries().clone();
     let names = name_map(&sc.root, &entries);
     let mut ordered: Vec<&MemberEntry> = entries.values().collect();
     ordered.sort_by_key(|e| (!e.is_active(), e.depth, e.started_at_ms));
@@ -396,7 +408,8 @@ fn project_scope(
                 .unwrap_or(e.session.agent_id.as_str()),
             Some(p),
             cap,
-            &e.session != caller && by_handle[e.member.as_str()].session == e.session,
+            e.session.session_id != caller.session_id
+                && by_handle[e.member.as_str()].session.session_id == e.session.session_id,
         ));
     }
     let counts = ScopeCounts::from_members(&members);
@@ -434,7 +447,7 @@ impl ScopeCounts {
 
 pub(crate) fn name_map(
     root: &SessionRef,
-    entries: &HashMap<SessionRef, MemberEntry>,
+    entries: &HashMap<SessionId, MemberEntry>,
 ) -> HashMap<SessionId, String> {
     let mut names = HashMap::from([(root.session_id.clone(), "root".to_owned())]);
     for e in entries.values() {

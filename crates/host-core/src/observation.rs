@@ -157,6 +157,8 @@ pub struct ToolFinishedData {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 pub enum StateEvent {
+    #[serde(rename = "session.membership_changed")]
+    Membership(SessionMembershipChanged),
     #[serde(rename = "host.state")]
     Host {
         host_id: HostId,
@@ -167,13 +169,13 @@ pub enum StateEvent {
     Session {
         #[serde(flatten)]
         source: SessionIdentity,
-        data: SessionStateData,
+        data: Box<SessionStateData>,
     },
     #[serde(rename = "turn.state")]
     Turn {
         #[serde(flatten)]
         source: TurnIdentity,
-        data: TurnStateData,
+        data: Box<TurnStateData>,
     },
     #[serde(rename = "toolcall.state")]
     Toolcall {
@@ -288,39 +290,39 @@ pub enum ActivityEvent {
     ModelFinished {
         #[serde(flatten)]
         source: ModelOutputIdentity,
-        data: ModelFinishedData,
+        data: Box<ModelFinishedData>,
     },
     #[serde(rename = "toolcall.finished")]
     ToolFinished {
         #[serde(flatten)]
         source: ToolCallIdentity,
-        data: ToolFinishedData,
+        data: Box<ToolFinishedData>,
     },
     #[serde(rename = "turn.finished")]
     TurnFinished {
         #[serde(flatten)]
         source: TurnIdentity,
-        data: TurnStateData,
+        data: Box<TurnStateData>,
     },
     #[serde(rename = "session.closed")]
     SessionClosed {
         #[serde(flatten)]
         source: SessionIdentity,
-        data: SessionStateData,
+        data: Box<SessionStateData>,
     },
     #[serde(rename = "message.accepted")]
     MessageAccepted {
         #[serde(flatten)]
         source: SessionIdentity,
         message_id: MessageId,
-        data: MessageEventData,
+        data: Box<MessageEventData>,
     },
     #[serde(rename = "message.bound")]
     MessageBound {
         #[serde(flatten)]
         source: TurnIdentity,
         message_id: MessageId,
-        data: MessageEventData,
+        data: Box<MessageEventData>,
     },
 }
 impl ObservationEvent {
@@ -342,6 +344,16 @@ impl ObservationEvent {
         use ActivityEvent::*;
         use SubscriptionScope as S;
         let (s, turn) = match self {
+            Self::State(StateEvent::Membership(change)) => {
+                return match scope {
+                    S::Host { host_id } => host_id == &change.host_id,
+                    S::Agent { host_id, agent_id } => {
+                        host_id == &change.host_id && agent_id == &change.agent_id
+                    }
+                    S::Session { session_id } => session_id == &change.session_id,
+                    S::Turn { .. } => false,
+                };
+            }
             Self::State(StateEvent::Host { host_id, .. }) => {
                 return matches!(scope, S::Host { host_id: id } if host_id == id);
             }
@@ -373,10 +385,7 @@ impl ObservationEvent {
                 host_id: h,
                 agent_id: a,
             } => &s.host_id == h && &s.agent_id == a,
-            S::Session {
-                agent_id: a,
-                session_id: id,
-            } => &s.agent_id == a && &s.session_id == id,
+            S::Session { session_id: id } => &s.session_id == id,
             S::Turn {
                 session_id: id,
                 turn_id: t,
