@@ -1,4 +1,5 @@
 //! Shared gated Runtime fixture for retirement and shutdown tests.
+pub use super::owners::input;
 use futures_util::{StreamExt, stream};
 use minicore_host_core::*;
 use minicore_host_protocol::*;
@@ -137,14 +138,6 @@ pub fn request(mode: StorageMode) -> AgentCreate {
         mode,
         config,
         initial_message: None,
-    }
-}
-pub fn input(text: &str) -> MessageInput {
-    MessageInput {
-        message_id: MessageId::new().unwrap(),
-        mode: MessageMode::FollowUp,
-        text: text.into(),
-        in_reply_to: None,
     }
 }
 pub async fn until<T>(mut f: impl FnMut() -> Option<T>) -> T {

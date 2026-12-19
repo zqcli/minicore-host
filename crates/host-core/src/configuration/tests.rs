@@ -7,20 +7,7 @@ pub(crate) struct SaveGate {
     pub(crate) entered: Semaphore,
     pub(crate) release: Semaphore,
 }
-struct UnusedResources;
-impl ResourceResolver for UnusedResources {
-    fn validate(&self, _: &SessionConfig) -> Result<(), Fault> {
-        Ok(())
-    }
-    fn resolve<'a>(&'a self, _: &'a SessionConfig) -> ResourceFuture<'a> {
-        Box::pin(async {
-            Err(Fault::new(
-                FaultKind::SessionResourceMissing,
-                "fixture has no model",
-            ))
-        })
-    }
-}
+const UNUSED_RESOURCES: crate::UnusedResources = crate::UnusedResources("fixture has no model");
 pub(super) fn config(name: &str) -> HostConfig {
     HostConfig {
         name: name.into(),
@@ -32,7 +19,7 @@ pub(super) fn config(name: &str) -> HostConfig {
     }
 }
 pub(super) fn prepared(config: HostConfig, key: &str) -> PreparedHostConfiguration {
-    PreparedHostConfiguration::new(config, Arc::new(UnusedResources), vec![], Some(key.into()))
+    PreparedHostConfiguration::new(config, Arc::new(UNUSED_RESOURCES), vec![], Some(key.into()))
         .unwrap()
 }
 pub(super) fn gate(host: &Host) -> Arc<SaveGate> {
@@ -491,10 +478,10 @@ async fn reject_override_replay(host: &Arc<Host>, caller: &CallerContext) {
     struct RejectReplay;
     impl ResourceResolver for RejectReplay {
         fn validate(&self, config: &SessionConfig) -> Result<(), Fault> {
-            UnusedResources.validate(config)
+            UNUSED_RESOURCES.validate(config)
         }
         fn resolve<'a>(&'a self, config: &'a SessionConfig) -> ResourceFuture<'a> {
-            UnusedResources.resolve(config)
+            UNUSED_RESOURCES.resolve(config)
         }
         fn validate_network_overrides(
             &self,
@@ -594,10 +581,10 @@ struct ResolverProbe {
 
 impl ResourceResolver for ResolverProbe {
     fn validate(&self, config: &SessionConfig) -> Result<(), Fault> {
-        UnusedResources.validate(config)
+        UNUSED_RESOURCES.validate(config)
     }
     fn resolve<'a>(&'a self, config: &'a SessionConfig) -> ResourceFuture<'a> {
-        UnusedResources.resolve(config)
+        UNUSED_RESOURCES.resolve(config)
     }
     fn validate_network_overrides(
         &self,

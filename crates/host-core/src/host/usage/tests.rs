@@ -1,5 +1,5 @@
 use super::*;
-use crate::ResourceFuture;
+use crate::UnusedResources;
 use crate::storage::HistoryEntry;
 use minicore_host_runtime::{
     AssistantHistory, HistoryItem, LoopId,
@@ -47,21 +47,6 @@ impl Drop for ReleaseOnDrop {
     }
 }
 
-struct UnusedResources;
-impl ResourceResolver for UnusedResources {
-    fn validate(&self, _: &SessionConfig) -> Result<(), Fault> {
-        Ok(())
-    }
-    fn resolve<'a>(&'a self, _: &'a SessionConfig) -> ResourceFuture<'a> {
-        Box::pin(async {
-            Err(Fault::new(
-                FaultKind::SessionResourceMissing,
-                "usage persistence fixture does not execute a model",
-            ))
-        })
-    }
-}
-
 async fn fixture() -> (
     tempfile::TempDir,
     Arc<Host>,
@@ -74,7 +59,9 @@ async fn fixture() -> (
         HostSettings {
             name: "usage persistence fixture".into(),
         },
-        Arc::new(UnusedResources),
+        Arc::new(UnusedResources(
+            "usage persistence fixture does not execute a model",
+        )),
     )
     .await
     .unwrap();

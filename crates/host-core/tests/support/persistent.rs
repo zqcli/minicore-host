@@ -1,4 +1,5 @@
 //! Shared scripted Runtime fixture for persistent owner and deletion tests.
+pub use super::owners::input;
 use futures_util::stream;
 use minicore_host_core::*;
 use minicore_host_protocol::*;
@@ -94,12 +95,4 @@ pub fn config() -> AgentConfig {
     let mut value = AgentConfig::default();
     value.session_defaults.model = "test/model".parse().unwrap();
     value
-}
-pub fn input(text: &str) -> MessageInput {
-    MessageInput {
-        message_id: MessageId::new().unwrap(),
-        mode: MessageMode::FollowUp,
-        text: text.into(),
-        in_reply_to: None,
-    }
 }

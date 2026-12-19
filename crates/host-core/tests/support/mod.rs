@@ -4,6 +4,7 @@ pub mod gated_host;
 pub use resources::http_server::http;
 pub mod input_context;
 pub mod local_tools;
+pub mod owners;
 pub mod persistent;
 pub mod provider;
 pub mod resources;

@@ -1,5 +1,9 @@
 //! Real temporary files, production owners and real Runtime. The model is an
 //! explicitly scripted in-process fixture, not a live provider or TUI test.
+use crate::support::owners::{
+    close_session, load_session, pause_session, resume_session, start_agent, stop_agent,
+    unload_session,
+};
 use crate::support::persistent as model_fixture;
 use crate::support::session_update;
 use futures_util::stream;
@@ -152,102 +156,6 @@ async fn commit_agent_config(
     )
     .await?;
     host.agent_info(caller, target)
-}
-fn pause_session(
-    host: &Host,
-    caller: &CallerContext,
-    target: &SessionRef,
-) -> Result<SessionControlReceipt, Fault> {
-    host.session_pause(
-        caller,
-        SessionControlRequest {
-            target: target.session_id.clone().into(),
-            binding: BindingExpectation::Current {},
-            operation_id: OperationId::new().unwrap(),
-        },
-    )
-}
-fn resume_session(
-    host: &Host,
-    caller: &CallerContext,
-    target: &SessionRef,
-) -> Result<SessionControlReceipt, Fault> {
-    host.session_resume(
-        caller,
-        SessionControlRequest {
-            target: target.session_id.clone().into(),
-            binding: BindingExpectation::Current {},
-            operation_id: OperationId::new().unwrap(),
-        },
-    )
-}
-fn load_session(
-    host: &Host,
-    caller: &CallerContext,
-    target: &SessionRef,
-) -> Result<SessionControlReceipt, Fault> {
-    host.session_load(
-        caller,
-        SessionControlRequest {
-            target: target.session_id.clone().into(),
-            binding: BindingExpectation::Current {},
-            operation_id: OperationId::new().unwrap(),
-        },
-    )
-}
-fn unload_session(
-    host: &Host,
-    caller: &CallerContext,
-    target: &SessionRef,
-) -> Result<SessionControlReceipt, Fault> {
-    host.session_unload(
-        caller,
-        SessionControlRequest {
-            target: target.session_id.clone().into(),
-            binding: BindingExpectation::Current {},
-            operation_id: OperationId::new().unwrap(),
-        },
-    )
-}
-fn close_session(
-    host: &Host,
-    caller: &CallerContext,
-    target: &SessionRef,
-) -> Result<SessionCloseReceipt, Fault> {
-    host.session_close(
-        caller,
-        SessionCloseRequest {
-            target: target.session_id.clone().into(),
-            binding: BindingExpectation::Current {},
-            operation_id: OperationId::new().unwrap(),
-        },
-    )
-}
-fn stop_agent(
-    host: &Host,
-    caller: &CallerContext,
-    target: &AgentRef,
-) -> Result<AgentStopReceipt, Fault> {
-    host.agent_stop(
-        caller,
-        AgentStopRequest {
-            target: target.clone(),
-            operation_id: OperationId::new().unwrap(),
-        },
-    )
-}
-fn start_agent(
-    host: &Host,
-    caller: &CallerContext,
-    target: &AgentRef,
-) -> Result<AgentStartReceipt, Fault> {
-    host.agent_start(
-        caller,
-        AgentStartRequest {
-            target: target.clone(),
-            operation_id: OperationId::new().unwrap(),
-        },
-    )
 }
 #[tokio::test]
 async fn stable_identity_exclusive_root_and_no_implicit_object_creation() {

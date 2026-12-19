@@ -1,6 +1,10 @@
 //! These tests use real Host/Session owners and internal execution primitives. Model responses are
 //! scripted fixtures; no external provider or TUI validation is implied.
 use crate::support::input_context;
+use crate::support::owners::{
+    close_session, pause_session, resume_session, start_agent, stop_agent, unload_session,
+};
+use crate::support::settled_turn_infos as settled;
 use futures_util::{StreamExt, stream};
 use minicore_host_core::*;
 use minicore_host_protocol::*;
@@ -212,97 +216,6 @@ fn system(request: &ModelRequest) -> String {
             _ => None,
         })
         .unwrap()
-}
-async fn settled(
-    host: &Host,
-    caller: &CallerContext,
-    target: &SessionRef,
-    count: usize,
-) -> Vec<TurnInfo> {
-    crate::support::settled_turn_infos(host, caller, target, count).await
-}
-
-fn pause_session(
-    host: &Host,
-    caller: &CallerContext,
-    target: &SessionRef,
-) -> Result<SessionControlReceipt, Fault> {
-    host.session_pause(
-        caller,
-        SessionControlRequest {
-            target: target.session_id.clone().into(),
-            binding: BindingExpectation::Current {},
-            operation_id: OperationId::new().unwrap(),
-        },
-    )
-}
-fn resume_session(
-    host: &Host,
-    caller: &CallerContext,
-    target: &SessionRef,
-) -> Result<SessionControlReceipt, Fault> {
-    host.session_resume(
-        caller,
-        SessionControlRequest {
-            target: target.session_id.clone().into(),
-            binding: BindingExpectation::Current {},
-            operation_id: OperationId::new().unwrap(),
-        },
-    )
-}
-fn unload_session(
-    host: &Host,
-    caller: &CallerContext,
-    target: &SessionRef,
-) -> Result<SessionControlReceipt, Fault> {
-    host.session_unload(
-        caller,
-        SessionControlRequest {
-            target: target.session_id.clone().into(),
-            binding: BindingExpectation::Current {},
-            operation_id: OperationId::new().unwrap(),
-        },
-    )
-}
-fn close_session(
-    host: &Host,
-    caller: &CallerContext,
-    target: &SessionRef,
-) -> Result<SessionCloseReceipt, Fault> {
-    host.session_close(
-        caller,
-        SessionCloseRequest {
-            target: target.session_id.clone().into(),
-            binding: BindingExpectation::Current {},
-            operation_id: OperationId::new().unwrap(),
-        },
-    )
-}
-fn stop_agent(
-    host: &Host,
-    caller: &CallerContext,
-    target: &AgentRef,
-) -> Result<AgentStopReceipt, Fault> {
-    host.agent_stop(
-        caller,
-        AgentStopRequest {
-            target: target.clone(),
-            operation_id: OperationId::new().unwrap(),
-        },
-    )
-}
-fn start_agent(
-    host: &Host,
-    caller: &CallerContext,
-    target: &AgentRef,
-) -> Result<AgentStartReceipt, Fault> {
-    host.agent_start(
-        caller,
-        AgentStartRequest {
-            target: target.clone(),
-            operation_id: OperationId::new().unwrap(),
-        },
-    )
 }
 fn cancel_turn(
     host: &Host,

@@ -1,5 +1,5 @@
 use super::*;
-use crate::{HostConfig, PreparedHostConfiguration, ResourceFuture};
+use crate::{HostConfig, PreparedHostConfiguration, UnusedResources};
 use std::{path::Path, sync::Condvar, time::Duration};
 use tokio::sync::Semaphore;
 
@@ -27,27 +27,13 @@ impl Drop for DirectoryGate {
     }
 }
 
-struct UnusedResources;
-impl ResourceResolver for UnusedResources {
-    fn validate(&self, _: &SessionConfig) -> Result<(), Fault> {
-        Ok(())
-    }
-    fn resolve<'a>(&'a self, _: &'a SessionConfig) -> ResourceFuture<'a> {
-        Box::pin(async {
-            Err(Fault::new(
-                FaultKind::SessionResourceMissing,
-                "directory fixture has no model",
-            ))
-        })
-    }
-}
 fn prepared(root: &Path) -> PreparedHostConfiguration {
     PreparedHostConfiguration::new(
         HostConfig {
             workspace_roots: vec![root.to_str().unwrap().into()],
             ..HostConfig::default()
         },
-        Arc::new(UnusedResources),
+        Arc::new(UnusedResources("directory fixture has no model")),
         vec![],
         None,
     )

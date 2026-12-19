@@ -114,23 +114,14 @@ fn descendant_baseline(
 #[cfg(test)]
 mod baseline_race_tests {
     use super::*;
-    struct UnusedResources;
-    impl crate::ResourceResolver for UnusedResources {
-        fn validate(&self, _: &SessionConfig) -> Result<(), Fault> {
-            Ok(())
-        }
-        fn resolve<'a>(&'a self, _: &'a SessionConfig) -> crate::ResourceFuture<'a> {
-            Box::pin(async {
-                Err(Fault::new(
-                    FaultKind::SessionResourceMissing,
-                    "no execution requested by baseline race test",
-                ))
-            })
-        }
-    }
+    use crate::UnusedResources;
+
     #[tokio::test]
     async fn enumerated_descendant_reclaimed_before_baseline_does_not_fail_a_broad_scope() {
-        let host = Host::memory(Arc::new(UnusedResources)).unwrap();
+        let host = Host::memory(Arc::new(UnusedResources(
+            "no execution requested by baseline race test",
+        )))
+        .unwrap();
         let conn = host.connect().unwrap();
         let caller = conn.caller();
         let receipt = host

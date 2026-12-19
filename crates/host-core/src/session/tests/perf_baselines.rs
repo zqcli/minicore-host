@@ -9,7 +9,7 @@ use minicore_host_protocol::{ModelOutputIdentity, OutputDelta};
 use minicore_host_runtime::{
     AssistantHistory, Text, UserHistory, UserMessageKind,
     model::{AssistantPart, ModelFinishReason, ToolCall, Usage},
-    prompt::{PromptProvider, PromptRequest},
+    prompt::{PromptHistory, PromptProvider, PromptRequest},
     tools::{ToolBatchContext, ToolBatchEvent, ToolBatchHost, ToolBatchStop, run_tool_batch},
 };
 use std::time::{Duration, Instant};
@@ -317,7 +317,7 @@ async fn perf_request_preparation_and_provenance_baseline() {
                 .prepare(PromptRequest {
                     loop_id,
                     request_index: step as u32,
-                    history: view,
+                    history: PromptHistory::Runtime(view),
                     model: &descriptor,
                     reasoning: ReasoningPreference::Auto,
                     tools: &[],
@@ -337,6 +337,55 @@ async fn perf_request_preparation_and_provenance_baseline() {
             turns,
             prepare_total.as_secs_f64() * 1_000_000.0 / iters as f64,
             provenance_total.as_secs_f64() * 1_000_000.0 / iters as f64,
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "performance baseline; run with --release -- --ignored --nocapture"]
+async fn perf_native_run_prompt_with_bound_prompt() {
+    let descriptor = model(vec![]).descriptor.clone();
+    let cancel = CancellationToken::new();
+    let loop_id = LoopId::new().unwrap();
+    const ITERS: u32 = 100;
+    for turns in [25, 100, 250] {
+        let fixture = seed_session_with_messages(0);
+        let session = &fixture.session;
+        let prompt = crate::runtime_resources::test_bound_prompt(session.id.clone(), || None);
+        let history = {
+            let mut state = session.lock();
+            for record in test_history_records(&session.id, compaction::seed_entries(turns)) {
+                state.transcript.push_record(record).unwrap();
+            }
+            state.transcript.rebuild_context().unwrap();
+            compactor::prompt::RequestHistory::new(&state).unwrap()
+        };
+        let mut elapsed = Duration::ZERO;
+        for index in 0..ITERS {
+            let target = history_projection::NativeProjection::capture(&session.lock()).unwrap();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            let start = Instant::now();
+            let prepared = history
+                .run_prompt(
+                    &prompt,
+                    target,
+                    loop_id,
+                    index,
+                    &descriptor,
+                    ReasoningPreference::Auto,
+                    &[],
+                    &cancel,
+                    deadline,
+                )
+                .await
+                .unwrap();
+            elapsed += start.elapsed();
+            assert_eq!(prepared.messages.len(), 2 * turns + 1);
+        }
+        println!(
+            "[perf_native_run_prompt] items={} iters={ITERS} run_prompt_us={:.2}",
+            history.view().len(),
+            elapsed.as_secs_f64() * 1_000_000.0 / f64::from(ITERS),
         );
     }
 }
