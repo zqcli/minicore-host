@@ -86,6 +86,10 @@ impl AgentOwner {
         }
         if let Some(runtime) = runtime {
             let (owner, id, task_id) = (Arc::clone(self), id.clone(), id.clone());
+            #[cfg(test)]
+            let (cleanup_gate, before_insert) = tests::NEXT_CLOSE.take().unzip();
+            // A fast close must not release its claim before its handle is published.
+            let mut state = self.lock_state();
             let task = runtime.spawn(
                 async move {
                     if let Err((fault, logged)) =
@@ -97,6 +101,10 @@ impl AgentOwner {
                                 .emit();
                         }
                         child.set_close_fault(fault);
+                    }
+                    #[cfg(test)]
+                    if let Some(gate) = cleanup_gate {
+                        gate.arrive(&owner).await;
                     }
                     {
                         let mut state = owner.lock_state();
@@ -113,7 +121,11 @@ impl AgentOwner {
                 }
                 .with_current_subscriber(),
             );
-            self.lock_state().close_tasks.insert(task_id, task);
+            #[cfg(test)]
+            if let Some(ready) = before_insert {
+                assert_eq!(ready.recv_timeout(tests::TIMEOUT), Ok(true));
+            }
+            state.close_tasks.insert(task_id, task);
             return Ok(receipt);
         }
         if child.release_closed_immediately_owned() == Ok(true) {
@@ -133,5 +145,115 @@ impl AgentOwner {
         self.changed.notify_waiters();
         self.try_retire_empty_owned(Some(&operation));
         Ok(receipt)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Host, HostSettings, UnusedResources};
+    use std::{cell::Cell, sync::mpsc, time::Duration};
+    use tokio::sync::oneshot;
+
+    pub(super) const TIMEOUT: Duration = Duration::from_secs(5);
+    pub(super) struct CleanupGate {
+        ready: mpsc::Sender<bool>,
+        release: oneshot::Receiver<()>,
+    }
+    impl CleanupGate {
+        pub(super) async fn arrive(self, owner: &AgentOwner) {
+            // Probe from the worker while the caller is still between spawn and insert.
+            self.ready.send(owner.state.try_lock().is_err()).unwrap();
+            self.release.await.unwrap();
+        }
+    }
+    thread_local! {
+        pub(super) static NEXT_CLOSE: Cell<Option<(CleanupGate, mpsc::Receiver<bool>)>> = const { Cell::new(None) };
+    }
+
+    async fn drained(owner: &AgentOwner, id: &SessionId) {
+        tokio::time::timeout(TIMEOUT, async {
+            loop {
+                let changed = owner.changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                {
+                    let state = owner.lock_state();
+                    if !state.close_running.contains(id) {
+                        assert!(!state.close_tasks.contains_key(id));
+                        return;
+                    }
+                }
+                changed.await;
+            }
+        })
+        .await
+        .expect("close worker did not drain");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fast_close_cannot_leave_a_stale_handle_or_replace_the_next_close() {
+        let root = tempfile::tempdir().unwrap();
+        let host = Host::open_persistent(
+            root.path(),
+            HostSettings {
+                name: "close".into(),
+            },
+            Arc::new(UnusedResources("close must not execute a model")),
+        )
+        .await
+        .unwrap();
+        let connection = host.connect().unwrap();
+        let caller = connection.caller();
+        let created = host
+            .create_agent_async(
+                &caller,
+                AgentCreate {
+                    operation_id: OperationId::new().unwrap(),
+                    name: "close fixture".into(),
+                    mode: StorageMode::Persistent,
+                    config: AgentConfig::default(),
+                    initial_message: None,
+                },
+            )
+            .await
+            .unwrap();
+        let owner = host.agent_for_test(&caller, &created.agent_id.unwrap());
+        let id = created.session_id.unwrap();
+        let close = || {
+            host.session_close(
+                &caller,
+                SessionCloseRequest {
+                    target: id.clone().into(),
+                    binding: BindingExpectation::Current {},
+                    operation_id: OperationId::new().unwrap(),
+                },
+            )
+            .unwrap()
+            .result
+            .lifecycle
+        };
+        assert_eq!(close(), SessionCloseLifecycle::Closing);
+        drained(&owner, &id).await;
+
+        // Re-closing an already persisted Session needs no disk I/O. Hold each
+        // worker at cleanup so a duplicate close must retain its registration.
+        for _ in 0..2 {
+            let (ready, wait) = mpsc::channel();
+            let (release, resume) = oneshot::channel();
+            NEXT_CLOSE.set(Some((
+                CleanupGate {
+                    ready,
+                    release: resume,
+                },
+                wait,
+            )));
+            assert_eq!(close(), SessionCloseLifecycle::Closed);
+            let task = owner.lock_state().close_tasks[&id].id();
+            assert_eq!(close(), SessionCloseLifecycle::Closed);
+            assert_eq!(owner.lock_state().close_tasks[&id].id(), task);
+            release.send(()).unwrap();
+            drained(&owner, &id).await;
+        }
     }
 }
