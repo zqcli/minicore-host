@@ -4,12 +4,16 @@ use minicore_host_runtime::model::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::borrow::Cow;
 
 use super::{
     replay::{self, Replay, ReplayItem},
     wire,
 };
-use crate::error;
+use crate::{error, history};
+
+#[cfg(test)]
+mod tests;
 
 #[derive(Serialize)]
 struct Request<'a> {
@@ -66,8 +70,13 @@ struct Message<'a> {
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Content<'a> {
-    InputText { text: &'a str },
-    OutputText { text: &'a str, annotations: [(); 0] },
+    InputText {
+        text: &'a str,
+    },
+    OutputText {
+        text: Cow<'a, str>,
+        annotations: [(); 0],
+    },
 }
 
 #[derive(Serialize)]
@@ -162,43 +171,30 @@ pub(super) fn encode(
                 parts,
                 provider_replay,
             } => {
-                if let Some(provider_replay) = provider_replay {
-                    if provider_replay.format() != replay::FORMAT {
-                        return Err(invalid(
-                            "incompatible provider replay format for Responses API",
-                        ));
-                    }
+                if let Some(provider_replay) = provider_replay
+                    && provider_replay.format() == replay::FORMAT
+                {
                     let replay = Replay::deserialize(provider_replay.payload())
                         .map_err(|_| invalid("corrupted Responses provider replay metadata"))?;
                     input.extend(project(model, parts, replay)?);
                     continue;
                 }
+                let start = input.len();
                 for part in parts {
                     match part {
-                        AssistantPart::Text(text) => input.push(Input::Message(Message {
-                            kind: "message",
-                            role: "assistant",
-                            status: Some("completed"),
-                            id: None,
-                            phase: None,
-                            content: vec![Content::OutputText {
-                                text,
-                                annotations: [],
-                            }],
-                        })),
+                        AssistantPart::Text(text) => input.push(output_text(Cow::Borrowed(text))),
                         AssistantPart::ToolCall(call) => {
                             input.push(Input::Call(call_input(call, None)?))
                         }
-                        // Native reasoning requires its actual item identity. Never
-                        // discard it or manufacture a reasoning ID from display text.
-                        AssistantPart::Reasoning(_) => {
-                            return Err(invalid(
-                                "Responses API cannot replay reasoning without native replay metadata",
-                            ));
+                        // A native reasoning item requires its original identity.
+                        AssistantPart::Reasoning(_) => {}
+                        AssistantPart::WebSearch(call) => {
+                            input.push(output_text(Cow::Owned(history::web_search(call)?)))
                         }
-                        // Provider-hosted web search items replay natively via `provider_replay`.
-                        AssistantPart::WebSearch(_) => {}
                     }
+                }
+                if !parts.is_empty() && input.len() == start {
+                    input.push(output_text(Cow::Borrowed(history::OMITTED_REASONING)));
                 }
             }
         }
@@ -254,6 +250,20 @@ pub(super) fn encode(
         tools,
     };
     serde_json::to_vec(&body).map_err(|_| invalid("failed to serialize Responses API request"))
+}
+
+fn output_text(text: Cow<'_, str>) -> Input<'_> {
+    Input::Message(Message {
+        kind: "message",
+        role: "assistant",
+        status: Some("completed"),
+        id: None,
+        phase: None,
+        content: vec![Content::OutputText {
+            text,
+            annotations: [],
+        }],
+    })
 }
 
 fn call_input(call: &ToolCall, id: Option<String>) -> Result<Call<'_>, ModelError> {

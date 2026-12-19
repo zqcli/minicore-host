@@ -100,23 +100,19 @@ fn chat_request_preserves_multipart_history_and_exact_optional_fields() {
 }
 
 #[test]
-fn unsupported_replay_and_opaque_reasoning_remain_invalid_requests() {
-    for (format, payload) in [
-        ("foreign.provider", json!({"finish_reason": "stop"})),
-        (
-            REPLAY_FORMAT,
-            json!({"finish_reason": "stop", "unknown": null}),
-        ),
-        (REPLAY_FORMAT, json!({"usage": {}})),
-        (REPLAY_FORMAT, json!({"finish_reason": 1})),
-        (REPLAY_FORMAT, json!({"finish_reason": "stop", "usage": []})),
+fn corrupted_chat_replay_remains_invalid() {
+    for payload in [
+        json!({"finish_reason": "stop", "unknown": null}),
+        json!({"usage": {}}),
+        json!({"finish_reason": 1}),
+        json!({"finish_reason": "stop", "usage": []}),
     ] {
         let request = ModelRequest::new(
             vec![
                 ModelMessage::user("input").unwrap(),
                 ModelMessage::assistant_with_provider_replay(
                     vec![AssistantPart::Text("prior".into())],
-                    Some(ProviderReplay::new(format, payload).unwrap()),
+                    Some(ProviderReplay::new(REPLAY_FORMAT, payload).unwrap()),
                 )
                 .unwrap(),
             ],
@@ -132,26 +128,36 @@ fn unsupported_replay_and_opaque_reasoning_remain_invalid_requests() {
             ModelErrorKind::InvalidRequest
         );
     }
-    for reasoning in [
-        ReasoningContent::new(None, Some("summary".into()), None, None).unwrap(),
-        ReasoningContent::new(None, None, Some("encrypted".into()), None).unwrap(),
-        ReasoningContent::new(Some("text".into()), None, None, Some("signature".into())).unwrap(),
-    ] {
-        let request = ModelRequest::new(
-            vec![
-                ModelMessage::user("input").unwrap(),
-                ModelMessage::assistant(vec![AssistantPart::Reasoning(reasoning)]).unwrap(),
-            ],
-            vec![],
-            ModelLimits::default(),
-            ReasoningPreference::Auto,
-        )
-        .unwrap();
-        assert_eq!(
-            encode("fixture-model", &descriptor(), &request, None)
-                .unwrap_err()
-                .kind(),
-            ModelErrorKind::InvalidRequest
-        );
-    }
+}
+
+#[test]
+fn foreign_reasoning_only_contributes_plain_text() {
+    let reasoning = ReasoningContent::new(
+        Some("plain".into()),
+        Some("summary".into()),
+        Some("encrypted".into()),
+        Some("signature".into()),
+    )
+    .unwrap();
+    let request = ModelRequest::new(
+        vec![
+            ModelMessage::user("input").unwrap(),
+            ModelMessage::assistant_with_provider_replay(
+                vec![AssistantPart::Reasoning(reasoning)],
+                Some(ProviderReplay::new("foreign.provider", json!({"opaque": true})).unwrap()),
+            )
+            .unwrap(),
+        ],
+        vec![],
+        ModelLimits::default(),
+        ReasoningPreference::Auto,
+    )
+    .unwrap();
+    let actual: Value =
+        serde_json::from_slice(&encode("fixture-model", &descriptor(), &request, None).unwrap())
+            .unwrap();
+    assert_eq!(
+        actual["messages"][1],
+        json!({"role":"assistant","content":null,"reasoning_content":"plain"})
+    );
 }

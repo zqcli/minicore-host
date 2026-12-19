@@ -1164,7 +1164,7 @@ async fn responses_cancellation_and_deadline_drop_real_stream_and_keep_partial()
 }
 
 #[tokio::test]
-async fn responses_cancelled_start_and_incompatible_replay_send_nothing() {
+async fn responses_cancelled_start_and_corrupted_native_replay_send_nothing() {
     let fixture = Fixture::start(vec![]).await;
     let model = provider(&fixture.endpoint);
     let cancellation = CancellationToken::new();
@@ -1183,13 +1183,8 @@ async fn responses_cancelled_start_and_incompatible_replay_send_nothing() {
         .err()
         .unwrap();
     assert_eq!(error.kind(), ModelErrorKind::Cancelled);
-    for format in [
-        "minicore-host.openai-chat.v1",
-        "minicore-host.openai-responses.v1",
-        "minicore-host.openai-responses.partial.v1",
-        "minicore-host.openai-responses.partial.v2",
-    ] {
-        let replay = ProviderReplay::new(format, json!({"finish_reason":"stop"})).unwrap();
+    for payload in [json!({"finish_reason":"stop"}), json!({"items":42})] {
+        let replay = ProviderReplay::new("minicore-host.openai-responses.v2", payload).unwrap();
         let message = ModelMessage::assistant_with_provider_replay(
             vec![AssistantPart::Text("saved".into())],
             Some(replay),

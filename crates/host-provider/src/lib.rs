@@ -9,6 +9,7 @@
 mod config;
 mod diagnostics;
 mod error;
+mod history;
 mod outbound;
 mod request;
 mod responses;
@@ -20,11 +21,12 @@ pub use config::{
     CustomHeaders, OpenAiChatConfig, OpenAiResponsesConfig, ProviderConfigError, SecretApiKey,
     validate_http_header_name, validate_http_header_value,
 };
+pub use history::OMITTED_REASONING;
 pub use outbound::{
     DEFAULT_CONNECT_TIMEOUT, OutboundConfig, OutboundTransport, load_rustls_root_store,
     validate_proxy_url,
 };
-pub use responses::OpenAiResponsesModel;
+pub use responses::{OpenAiResponsesModel, is_replay_format as is_responses_replay_format};
 
 use std::{fmt, sync::Arc};
 

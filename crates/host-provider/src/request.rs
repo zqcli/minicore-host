@@ -6,7 +6,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::borrow::Cow;
 
-use crate::{error, stream::REPLAY_FORMAT};
+use crate::{error, history, stream::REPLAY_FORMAT};
 
 #[cfg(test)]
 mod tests;
@@ -169,31 +169,32 @@ fn message(message: &ModelMessage) -> Result<Message<'_>, ModelError> {
             parts,
             provider_replay,
         } => {
-            // We can replay our own finish metadata via canonical parts. Do not
-            // silently drop another provider's encrypted/opaque history.
             if let Some(provider_replay) = provider_replay
-                && (provider_replay.format() != REPLAY_FORMAT
-                    || provider_replay.payload().as_object().is_none_or(|object| {
-                        object
-                            .keys()
-                            .any(|key| key != "finish_reason" && key != "usage")
-                            || object
-                                .get("finish_reason")
-                                .is_none_or(|reason| !reason.is_string())
-                            || object.get("usage").is_some_and(|usage| !usage.is_object())
-                    }))
+                && provider_replay.format() == REPLAY_FORMAT
+                && provider_replay.payload().as_object().is_none_or(|object| {
+                    object
+                        .keys()
+                        .any(|key| key != "finish_reason" && key != "usage")
+                        || object
+                            .get("finish_reason")
+                            .is_none_or(|reason| !reason.is_string())
+                        || object.get("usage").is_some_and(|usage| !usage.is_object())
+                })
             {
                 return Err(error::local_with_message(
                     ModelErrorKind::InvalidRequest,
-                    "incompatible provider replay format for Chat Completions",
+                    "corrupted Chat Completions provider replay metadata",
                 ));
             }
-            assistant(parts)
+            let from_responses = provider_replay
+                .as_ref()
+                .is_some_and(|replay| crate::responses::is_replay_format(replay.format()));
+            assistant(parts, from_responses)
         }
     }
 }
 
-fn assistant(parts: &[AssistantPart]) -> Result<Message<'_>, ModelError> {
+fn assistant(parts: &[AssistantPart], from_responses: bool) -> Result<Message<'_>, ModelError> {
     let mut text = Cow::Borrowed("");
     let mut reasoning = Cow::Borrowed("");
     let mut calls = Vec::new();
@@ -201,18 +202,7 @@ fn assistant(parts: &[AssistantPart]) -> Result<Message<'_>, ModelError> {
         match part {
             AssistantPart::Text(value) => append(&mut text, value),
             AssistantPart::Reasoning(value) => {
-                if value.encrypted().is_some()
-                    || value.signature().is_some()
-                    || value.summary().is_some()
-                {
-                    // Chat's reasoning_content cannot represent these without
-                    // changing their meaning. Require a compatible adapter.
-                    return Err(error::local_with_message(
-                        ModelErrorKind::InvalidRequest,
-                        "Chat Completions cannot replay encrypted, signed, or summarized reasoning",
-                    ));
-                }
-                if let Some(value) = value.text() {
+                if !from_responses && let Some(value) = value.text() {
                     append(&mut reasoning, value);
                 }
             }
@@ -229,9 +219,15 @@ fn assistant(parts: &[AssistantPart]) -> Result<Message<'_>, ModelError> {
                     })?,
                 },
             }),
-            // Chat Completions has no native hosted web search replay item.
-            AssistantPart::WebSearch(_) => {}
+            AssistantPart::WebSearch(call) => text.to_mut().push_str(&history::web_search(call)?),
         }
+    }
+    if (!parts.is_empty() || from_responses)
+        && text.is_empty()
+        && reasoning.is_empty()
+        && calls.is_empty()
+    {
+        text = Cow::Borrowed(history::OMITTED_REASONING);
     }
     Ok(Message::Assistant {
         content: (!text.is_empty()).then_some(text),

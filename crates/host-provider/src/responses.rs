@@ -21,6 +21,12 @@ mod websocket;
 mod wire;
 mod ws_transport;
 
+/// Identifies Responses replay, whose Runtime reasoning text may be a display
+/// summary and must not be forwarded as another provider's reasoning.
+pub fn is_replay_format(format: &str) -> bool {
+    format.starts_with("minicore-host.openai-responses.")
+}
+
 /// Immutable, shareable OpenAI Responses client using complete stateless input.
 pub struct OpenAiResponsesModel {
     connection: OpenAiConnection,

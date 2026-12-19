@@ -1314,9 +1314,9 @@ async fn unicode_text_above_the_former_event_limit_is_preserved() {
 }
 
 #[tokio::test]
-async fn unsupported_reasoning_history_is_rejected_before_network_io() {
+async fn opaque_reasoning_history_keeps_the_assistant_turn() {
     use minicore_host_runtime::model::ReasoningContent;
-    let fixture = Fixture::start(vec![Reply::sse(final_text("must not happen"))]).await;
+    let fixture = Fixture::start(vec![Reply::sse(final_text("continued"))]).await;
     let model = provider(&fixture.endpoint);
     let request = ModelRequest::new(
         vec![
@@ -1337,16 +1337,22 @@ async fn unsupported_reasoning_history_is_rejected_before_network_io() {
         ReasoningPreference::Auto,
     )
     .unwrap();
-    let error = match model
+    let mut stream = model
         .start(request, context(CancellationToken::new()))
         .await
-    {
-        Ok(_) => panic!("expected rejection"),
-        Err(error) => error,
-    };
-    assert_eq!(error.kind(), ModelErrorKind::InvalidRequest);
-    assert_eq!(error.delivery(), DeliveryState::NotStarted);
-    assert!(fixture.finish().await.is_empty());
+        .unwrap();
+    while let Some(event) = stream.next().await {
+        event.unwrap();
+    }
+    let requests = fixture.finish().await;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].body["messages"],
+        json!([
+            {"role":"assistant", "content":"[Prior assistant response contained provider-specific reasoning not portable to this model]"},
+            {"role":"user", "content":"next"}
+        ])
+    );
 }
 
 #[tokio::test]
