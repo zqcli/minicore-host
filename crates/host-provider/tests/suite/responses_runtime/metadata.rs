@@ -59,7 +59,7 @@ async fn metadata_at_multiple_positions_does_not_finish_or_duplicate_calls() {
 }
 
 #[tokio::test]
-async fn metadata_requires_matching_started_response() {
+async fn metadata_is_ignored_open_world_regardless_of_position_or_response_id() {
     for case in ["missing_id", "wrong_id", "before_created", "bad_id_type"] {
         let mut script = script();
         let mut event = metadata();
@@ -79,7 +79,7 @@ async fn metadata_requires_matching_started_response() {
             },
             event,
         );
-        rejected(script.body(), ModelErrorKind::InvalidProviderResponse).await;
+        successful(script).await;
     }
 }
 
@@ -193,22 +193,33 @@ async fn unknown_non_error_events_are_ignored_and_terminal_conflicts_still_fail(
 }
 
 #[tokio::test]
-async fn metadata_does_not_mask_top_level_error_or_duplicate_identity() {
+async fn metadata_does_not_mask_top_level_error_or_mark_started_before_created() {
     let mut with_error = script();
     let mut event = metadata();
     event["error"] = json!({"code":"invalid_request_error","message":"fixture"});
     with_error.events.insert(with_error.events.len() - 1, event);
     rejected(with_error.body(), ModelErrorKind::InvalidRequest).await;
 
-    let mut with_duplicate = script();
-    with_duplicate
-        .events
-        .insert(with_duplicate.events.len() - 1, metadata());
-    let raw = with_duplicate.body().replace(
-        "\"response_id\":\"resp_fixture\"",
-        "\"response_id\":\"resp_fixture\",\"response_id\":\"resp_fixture\"",
+    let raw = format!("data: {}\n\n", metadata());
+    let fixture = Fixture::start(vec![Reply::sse(raw)]).await;
+    let report = call(provider(&fixture.endpoint).as_ref(), request(true)).await;
+    let failure = report.outcome.unwrap_err();
+    assert_eq!(failure.error().kind(), ModelErrorKind::IncompleteResponse);
+    assert_eq!(failure.error().delivery(), DeliveryState::Unknown);
+    assert!(failure.partial.is_none());
+    assert_eq!(fixture.finish().await.len(), 1);
+
+    let overloaded = format!(
+        "data: {}\n\ndata: {}\n\n",
+        metadata(),
+        json!({"type":"error","code":"server_is_overloaded","message":"temporary overload"})
     );
-    rejected(raw, ModelErrorKind::InvalidProviderResponse).await;
+    let fixture = Fixture::start(vec![Reply::sse(overloaded)]).await;
+    let report = call(provider(&fixture.endpoint).as_ref(), request(true)).await;
+    let failure = report.outcome.unwrap_err();
+    assert_eq!(failure.error().delivery(), DeliveryState::NotStarted);
+    assert!(failure.partial.is_none());
+    assert_eq!(fixture.finish().await.len(), 1);
 }
 
 #[tokio::test]

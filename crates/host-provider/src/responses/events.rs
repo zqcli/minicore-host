@@ -261,7 +261,6 @@ fn is_consumed_event(kind: &str) -> bool {
         kind,
         "response.created"
             | "response.in_progress"
-            | "response.metadata"
             | "response.output_item.added"
             | "response.output_item.done"
             | "response.content_part.added"

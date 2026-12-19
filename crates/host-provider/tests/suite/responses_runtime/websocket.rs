@@ -300,6 +300,8 @@ async fn websocket_ignores_unsequenced_codex_telemetry_and_keepalive_frames() {
         for sideband in [
             json!({"type":"codex.rate_limits","plan_type":"team","rate_limits":{"allowed":true}}),
             json!({"type":"codex.response.metadata","headers":{"x-models-etag":"W/\"abc\""}}),
+            json!({"type":"response.metadata","response_id":"resp_prior","metadata":{"openai_chatgpt_moderation_metadata":{}}}),
+            json!({"type":"response.metadata","headers":{"x-route":"gateway"}}),
             json!({"type":"keepalive"}),
         ] {
             ws.send(Message::Text(sideband.to_string().into()))
@@ -348,6 +350,13 @@ async fn websocket_sideband_before_retriable_error_preserves_not_started_retry()
         assert!(matches!(ws.next().await, Some(Ok(Message::Text(_)))));
         ws.send(Message::Text(
             json!({"type":"codex.rate_limits","plan_type":"team"})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        ws.send(Message::Text(
+            json!({"type":"response.metadata","response_id":"resp_prior","metadata":{}})
                 .to_string()
                 .into(),
         ))

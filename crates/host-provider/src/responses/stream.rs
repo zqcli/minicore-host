@@ -114,15 +114,6 @@ impl State {
         };
         let kind = event.kind.clone();
         let result = match kind.as_str() {
-            "response.metadata" => {
-                if self.response_id.is_some()
-                    && event.response_id.as_deref() == self.response_id.as_deref()
-                {
-                    Ok(())
-                } else {
-                    Err(())
-                }
-            }
             "response.completed" => self.complete(event.response.ok_or(())),
             "response.done" => {
                 let response = event

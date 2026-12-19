@@ -12,7 +12,6 @@ pub(super) struct Event {
     #[serde(rename = "sequence_number")]
     pub _sequence_number: Option<IgnoredAny>,
     pub response: Option<Response>,
-    pub response_id: Option<String>,
     pub output_index: Option<usize>,
     pub item_id: Option<String>,
     pub content_index: Option<usize>,

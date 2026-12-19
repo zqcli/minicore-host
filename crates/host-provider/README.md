@@ -214,11 +214,10 @@ rejecting turns on upstream `total_tokens` arithmetic discrepancies.
 
 Matching the OpenAI SDK and `pi`, `sequence_number` is not enforced for ordering
 or presence over ordered TCP streams, and unrecognized non-error events (such as
-keepalive/heartbeat frames, `codex.*`/`responsesapi.*` telemetry, or future
-extension events) are ignored without marking delivery `Started`, completing a
-response, or authorizing a tool. `response.metadata` is still checked against
-the active `response_id` when emitted, and error envelopes are always classified
-as upstream failures.
+keepalive/heartbeat frames, `response.metadata`, `codex.*`/`responsesapi.*`
+telemetry, or future extension events) are ignored without marking delivery
+`Started`, completing a response, or authorizing a tool. Error envelopes are
+always classified as upstream failures.
 
 Distinct nonempty reasoning parts/items are separated by one LF when neither
 side already supplies CR or LF. Same-part chunks concatenate; empty parts and
