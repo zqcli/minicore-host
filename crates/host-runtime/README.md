@@ -1,7 +1,7 @@
 # Internal Host execution
 
 > - **Purpose**: Internal model/tool execution boundaries and structured `diagnostics` pipeline (`diagnostic_events!`, zero Host owner deps).
-> - **Baseline**: `0.24.0` · **Updated**: `2026-12-18`
+> - **Baseline**: `0.25.0` · **Updated**: `2026-12-19`
 > - **Update when**: Execution outcomes, model facts, diagnostics pipeline, or owner handoff contracts change.
 
 This workspace library is derived from minicore-runtime 0.10.0 at
@@ -45,9 +45,10 @@ An absent execution deadline does not create an artificial Turn deadline.
 
 `run_tool_batch` awaits the validated response's tools in order under the same
 frozen execution snapshot. `ToolPolicy` evaluates synchronously (`ToolDecision`
-with `ApprovalRisk` / `ApprovalDecision`); the Session registers and settles
-approval interactions through
-`ToolBatchHost`. `ToolBatchContext.output_emitter` binds a per-call
+with `ApprovalRisk` / `ApprovalDecision`); `PendingInteraction` lives in
+`tools/policy.rs` (`approval: ApprovalRequest`) and `ToolBatchHost::request_interaction`
+receives `oneshot::Sender<ApprovalDecision>` directly (the separate `interaction.rs`
+wrapper module is removed). `ToolBatchContext.output_emitter` binds a per-call
 `BoundToolOutputSink` exposed to tools via `ToolContext::emit_output()` with no
 Host owner dependency. The batch returns ordered results and any stop reason; the
 concrete tool owners still confirm actual cleanup before the Session finishes.

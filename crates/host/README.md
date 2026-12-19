@@ -1,7 +1,7 @@
 # MiniCore Host executable and transports
 
 > - **Purpose**: Standalone Host startup, built-ins and transport ownership.
-> - **Baseline**: `0.24.0` · **Updated**: `2026-12-18`
+> - **Baseline**: `0.25.0` · **Updated**: `2026-12-19`
 > - **Update when**: Changing the executable, built-ins or transport behavior.
 
 `minicore-host` assembles the existing Host owners, canonical persistent storage,
@@ -13,6 +13,11 @@ The SDK re-exports `protocol`, `Host` and `HostResourceBuilder` from
 `minicore_host`. `default_host_builder()` supplies the CLI's native resources
 without registering any extension packages. Embedders can call `with_extension()`
 before `prepare()`. The CLI supports [process plugins](../../docs/guide.md#extension-features).
+
+For a fresh builder replacing an embedded Host's resources, call
+`builder.with_environment_exclusions(host.tool_environment_exclusions())`
+before `prepare()`: candidate preparation can already start child processes.
+`Host::tool_environment_exclusions()` returns a live SDK handle unavailable through RPC or WebSocket.
 
 ## Start a Host
 
@@ -204,14 +209,16 @@ application; network access is disabled until configured on the Host.
 The public entry points remain reexported from the crate root. The implementation
 is grouped by the boundary each module adapts:
 
-- [`src/client/connection.rs`](src/client/connection.rs) owns connection setup,
-  `HostService`, and the typed local `Operation::execute` call path.
-- [`src/client/host.rs`](src/client/host.rs) and
-  [`src/client/session.rs`](src/client/session.rs) provide Host/Agent methods and
-  the address-only Session context. [`src/client/subscription.rs`](src/client/subscription.rs)
+- [`src/client/connection.rs`](src/client/connection.rs) owns connection setup
+  and the typed local `Operation::execute` call path.
+- [`src/client.rs`](src/client.rs), [`src/operations.rs`](src/operations.rs), and
+  [`src/client/session.rs`](src/client/session.rs) provide `HostClient` methods
+  (including `host_extensions(CallOptions)` and `extension_call(request, CallOptions)`)
+  and the address-only `SessionClient` context. [`src/client/subscription.rs`](src/client/subscription.rs)
   keeps observation setup and the public stream lifetime together.
-- [`src/rpc/framing.rs`](src/rpc/framing.rs) handles complete frames;
-  [`src/rpc/wire.rs`](src/rpc/wire.rs) defines request and notification envelopes;
+- [Runtime framing](../host-runtime/src/framing.rs) handles complete frames;
+  [protocol envelopes](../host-protocol/src/rpc.rs) carry JSON-RPC messages;
+  [`src/rpc.rs`](src/rpc.rs) handles Host request and observation details;
   [`src/rpc/server.rs`](src/rpc/server.rs) initializes connections and dispatches
   requests to their existing owners.
 - [`src/rpc/client.rs`](src/rpc/client.rs) keeps pending calls, setup buffering,
@@ -230,8 +237,6 @@ binaries remain separate so each can install its own process-global subscriber.
 
 ## Typed entry points
 
-- `HostService` implements the protocol `MessageService<CallerContext>` directly.
-  The context comes from an actual core `ConnectionHandle`.
 - `HostClient::in_process(host)` registers one trusted embedding connection.
   Every business call uses the original Rust DTO and actual Host method. There is
   no JSON encoding/decoding on this path.
@@ -334,7 +339,7 @@ directly in the receipt's `result`.
 `SUPPORTED_METHODS` contains all 57 SPEC §8 resource routes:
 
 - Host: `host.info`, `host.config.get`, `host.reload`, `host.shutdown`, `host.extensions`.
-- Extensions: `extension.call` requires operation right and follows the command's `host` or `session` scope. It returns business `data` and optional `revision_token` and `next_cursor`.
+- Extensions: `extension.call` requires operation right and follows the command's `host` or `session` scope. Command-specific pagination or versioning belongs in `args` and returned `data`.
 - Resources & Network: `provider.list`, `model.list`, `network.list`, `network.select`, `tool.list`.
 - Usage: `usage.query`.
 - Host directory selection: `workspace.roots`, `workspace.list`, `workspace.mkdir`.
@@ -400,7 +405,7 @@ These queries are available to read-only connections. Results preserve complete
 model references and original Runtime `ToolSpec` declarations in lexical order,
 without new resource IDs, per-item kind tags, executors, or credential values.
 `host.config.get` returns the sanitized, secret-free `HostConfigDescription`
-view (config revision, `default_model`, `compaction_model`, `selected_network`,
+view (config revision, `default_model`, `selected_network`,
 providers, models, networks, `workspace_roots`, logging, and optional remote
 listener summary without key bytes). It is not a copy of the `host.json`
 [provider declarations](../../docs/guide.md#providers--models). It can include
@@ -408,6 +413,12 @@ environment variable names, not key bytes. An empty enabled set is distinct
 from a missing target or a selected tool removed by a successful configuration
 reload; those missing cases retain the owner's Fault. Known references can be
 used directly without first calling either list method.
+
+`network.select` targets one HTTP provider or all HTTP providers when `provider`
+is omitted. External drivers and extension models reject `network` and
+`request_timeout_ms`; their descriptions omit both network names. For HTTP,
+use `active_network` when present, otherwise `default_network`. An explicit
+selection matching the default remains visible until cleared with `network: null`.
 
 ### Session catalog previews
 
@@ -428,8 +439,8 @@ query. Catalog clients need not scan history to get a label.
 `operation_id` and `expected_revision`. The request contains neither a candidate
 nor a directory. Host rereads its startup-bound configuration directory using
 the application preparer from `HostResourceBuilder` or an explicit embedding.
-A Host without a bound directory rejects this entry; the adapter cannot choose
-one. Operation rights, lifecycle and revision/reservation checks stay at the
+`host.info.capabilities.configuration_reload` and reload admission both require
+a bound directory and preparer. Operation rights, lifecycle and revision/reservation checks stay at the
 actual Host acceptance boundary. There is no `host.reload_config` alias.
 
 `host.reload` awaits completion and returns terminal `HostReloadResult`

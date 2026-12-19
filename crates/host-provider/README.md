@@ -1,7 +1,7 @@
 # minicore-host-provider
 
 > - **Purpose**: OpenAI-compatible provider transport, streaming and history projection contracts.
-> - **Baseline**: `0.22.1` · **Updated**: `2026-12-16`
+> - **Baseline**: `0.25.0` · **Updated**: `2026-12-19`
 > - **Update when**: Provider wire behavior, replay formats or model request boundaries change.
 
 A `minicore_host_runtime::model::Model` adapter for OpenAI-compatible
@@ -60,7 +60,8 @@ The supplied endpoint is exact. HTTPS certificate validation remains enabled,
 trusting OS system root certificates merged with bundled `webpki-roots` plus any
 explicit `OutboundConfig::ca_pem` bundle (also exposed via
 `load_rustls_root_store` and `validate_proxy_url` for shared Host TLS/proxy
-setup). Only numeric loopback IP addresses can use HTTP for local fixtures.
+setup; `validate_http_header_name` and `validate_http_header_value` expose
+shared header validation). Only numeric loopback IP addresses can use HTTP for local fixtures.
 Redirects are refused, preventing bearer forwarding. Ambient process proxy
 variables are ignored; outbound `http://`, `https://`, `socks5://` and
 `socks5h://` proxies, `no_proxy` bypass rules, and validated `CustomHeaders`

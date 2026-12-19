@@ -1,14 +1,31 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.24.0` · **Updated**: `2026-12-18`
+> - **Baseline**: `0.25.0` · **Updated**: `2026-12-19`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
 
-## Unreleased
+## [Unreleased]
+
+## [0.25.0] - 2026-12-19
 
 - **Breaking: Host no longer bundles the Antigravity driver.** `minicore-ext-acp` and `minicore-ext-agy` moved to the independent `minicore-extension` repository. Remove the `ext-acp` and `ext-agy` Cargo features. Embedders using AGY must register `AgyPackage` explicitly with `default_host_builder()?.with_extension(...)`.
+- **Breaking: network selection is HTTP-only.** Remove `network` and `request_timeout_ms` from external driver and extension model providers. Provider descriptions omit both network names for these providers. For HTTP, `active_network` represents an explicit override, even when equal to `default_network`. Reload replays the latest eligible overrides atomically.
+- **Breaking: extension commands carry business data only.** Move command-specific pagination and version tokens into `args` and `data`. Read the Agent ID from the Session reference. Host and Session revision checks still apply. Built-ins reject nonempty `settings`; the single-pass declaration reader rejects duplicate keys, positional substitutes for objects and null grants.
+- **Breaking: Rust extension and runtime contracts.** Driver capabilities belong to `ExternalAgentDriver`. `ExternalDriverResolveRequest.tool_specs: Vec<ToolSpec>` replaces `mcp_specs_builder` and removes `build_mcp_agent_context_note`; external agents inject collaboration context solely through `systemPrompt.append`. Turn sinks start a model step without a peer index and request approval without a call ID (invalid external tool names fail with `TurnModelRequestFailed` instead of substituting a placeholder); process callbacks still require a valid call ID. External compaction carries a prepared binding across the persistence boundary.
+- **Breaking: removed implicit fallbacks and redundant shapes.**
+  - Startup and `host.reload` no longer migrate open Sessions whose configured model was removed from the catalog (`reconcile_missing_model_owned`, `resolve_fallback_model`, and diagnostic `session.model_migrated` removed). Existing Sessions retain their model setting and report `SessionResourceMissing` at the next Turn binding.
+  - Removed `HistoryEntry::Summary` and `HistoryItemData::Summary`; compaction summaries persist only as `HistoryEntry::Compaction` / `HistoryItemData::Compaction`.
+  - Directory configuration accepts `approval` strictly under `session_defaults.execution.approval` and rejects top-level `session_defaults.approval`.
+  - Protocol tagged unit variants now use Rust empty-struct variant syntax (`{}`) with `deny_unknown_fields`: `MessageSource::User {}`, `CreateStep::{Pending, Running, Succeeded, NotAttempted} {}`, `CompactionOutcome::{Unchanged, Cancelled} {}`, and `CompactionState::{Preparing, Summarizing, Merging} {}`. Wire JSON keeps its tagged object encoding (for example `{"kind":"user"}`, `{"status":"pending"}`, `{"outcome":"unchanged"}`).
+  - `ModelRetryProgress` is now an enum (`Waiting { .. }` / `Requesting { .. }`) tagged by `phase`, replacing `ModelRetryPhase`.
+  - Removed `host-runtime::interaction` wrappers (`InteractionKind`, `InteractionAnswer`); `PendingInteraction` carries `approval: ApprovalRequest` directly and `ToolBatchHost::request_interaction` replies with `ApprovalDecision`.
+  - Removed `host-core::tools` compatibility facade (`ScopeManager`), `local_tools/environment.rs` (`HostCommandEnvironment`), and `SessionUsageLabels.{default_model, created_at_ms}`; use `host-core::team::TeamManager` and `ToolEnvironmentExclusions` directly.
+  - Unified compaction entry points into `compaction::{estimate_context, prepare, prepare_automatic}` with trailing `anchor: Option<UsageAnchor>` and `history_indices: Option<&[usize]>`.
+  - Consolidated `host-protocol` (`host_control.rs`, `collaboration.rs`, `resources.rs`), `host-core` output pagination (`turn_output_read` / `toolcall_output_read` now resolve identity and text range under one lock), `host-provider` stream controls/header validators, and `host` client/RPC modules (`HostService`, `client/host.rs`, `rpc/wire.rs`, `rpc/framing.rs`, `deadline.rs`, `app/signals.rs`, `app/transport.rs`). `HostClient::host_extensions` and `extension_call` take `CallOptions` explicitly.
+- **Security and isolation.** Public proxy URLs omit credentials. Fresh embedded builders can inherit the Host's live credential exclusions. Unscoped drivers reject saved scoped sessions; process drivers require an exact resume domain. A saturated Session-close queue warns without terminating unrelated Turns.
+- Shared JSON-RPC envelopes and frame I/O keep control and plugin routing separate. Extension tools use a single binding index and each generation drains its own leases. `host.info` now advertises directory reload only when both the directory and preparer are bound.
 
 ## [0.24.0] - 2026-12-18
 

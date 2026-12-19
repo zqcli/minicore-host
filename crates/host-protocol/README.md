@@ -1,7 +1,7 @@
 # MiniCore Host protocol foundation
 
 > - **Purpose**: Shared wire DTOs, IDs, Fault registry (`src/fault.rs`), and canonical 57-method RPC catalog (`src/catalog.rs`).
-> - **Baseline**: `0.24.0` · **Updated**: `2026-12-18`
+> - **Baseline**: `0.25.0` · **Updated**: `2026-12-19`
 > - **Update when**: Public wire DTOs, ID grammars, Fault kinds, or RPC catalog entries change.
 
 Shared value contracts for the design in [SPEC.md](../../SPEC.md).
@@ -14,12 +14,14 @@ not a claim that its handler is implemented.
 Public value types remain available from the crate root. Functional families
 keep their requests, facts, and receipts together:
 
-- [`connection.rs`](src/connection.rs) contains caller wait options and actual
-  connection/control facts, separate from business controls.
-- [`host_control.rs`](src/host_control.rs),
-  [`agent_control.rs`](src/agent_control.rs), and
+- [`rpc.rs`](src/rpc.rs) provides shared generic JSON-RPC 2.0 request,
+  notification, response and error envelopes.
+- [`connection.rs`](src/connection.rs) contains caller wait options, actual
+  connection/control facts, and Host shutdown contracts.
+- [`agent_control.rs`](src/agent_control.rs) and
   [`session_control.rs`](src/session_control.rs) contain the respective owner
-  controls. Agent start and stop share one module.
+  controls (including `ApprovalDecision`, `ApprovalRisk`, and
+  `InteractionAnswerRequest`). Agent start and stop share one module.
 - [`metadata.rs`](src/metadata.rs) contains Agent/Session metadata updates and
   their shared save/commit result; [`input.rs`](src/input.rs) contains the two
   input queues (`QueuedInputRecord` including optional `delegations`, omitted
@@ -44,15 +46,17 @@ keep their requests, facts, and receipts together:
   `ExtensionCallResult` for command data, revision tokens and pagination.
   Only `session` scope accepts a Session reference (required) and an optional
   `expected_session_revision`; `host` scope rejects both.
-- [`collaboration.rs`](src/collaboration.rs) contains `DelegationAssociation`
+- [`ownership.rs`](src/ownership.rs) contains `DelegationAssociation`
   and team delegation metadata shared across queues, history, and observations.
+- [`observation.rs`](src/observation.rs) defines scopes, source identities,
+  UTF-8 range contracts, and `ModelRetryProgress` (`Waiting` / `Requesting`).
 - [`usage.rs`](src/usage.rs) contains `UsageQueryRequest`/`UsageQueryResult` DTOs.
 - [`reload.rs`](src/reload.rs) contains `HostReloadRequest` and terminal
   `HostReloadResult` (`applied`, `partially_applied`, `restart_required`,
   `failed`).
 - [`receipt.rs`](src/receipt.rs) contains creation receipt contracts; concrete
   control receipts omit redundant `.kind` wrapper tags via `control_receipt!`.
-- [`resources.rs`](src/resources.rs) contains `ToolListRequest` and
+- [`descriptions.rs`](src/descriptions.rs) also contains `ToolListRequest` and
   `ToolListTarget`. The `minicore-host` crate reexports these same types.
 - [`catalog.rs`](src/catalog.rs) remains the sole method-name catalog. Transport
   operation definitions refer to its `Method` variants.
@@ -141,8 +145,8 @@ that dependency, not new Host admission controls.
 
 ## Calls and staging
 
-`MessageService<Caller>` places the trusted owner-created context outside the
-request. `MessageClient` takes caller-side `CallOptions`, with a positive integer
+In-process `Host` methods place the trusted owner-created `CallerContext` outside the
+request. `HostClient` / `SessionClient` take caller-side `CallOptions`, with a positive integer
 millisecond deadline defaulting to 30000. The client times the entire wait once
 using its monotonic clock. These value contracts do not cancel work, retry writes,
 rebind old connections, or claim that a stopped waiter stops accepted execution.
@@ -154,6 +158,13 @@ own code separately from the JSON-RPC code. Timeout/connection errors remain loc
 Owners construct registered Fault leaves. Deserialization also preserves newer
 unrecognized peer leaves and opaque details; `kind()` then returns `None`.
 Registered type/code/details combinations remain strictly validated.
+
+Tagged unit variants use Rust empty-struct variant syntax (`{}`) with `#[serde(deny_unknown_fields)]`:
+`MessageSource::User {}`, `CreateStep::{Pending, Running, Succeeded, NotAttempted} {}`,
+`CompactionOutcome::{Unchanged, Cancelled} {}`, and
+`CompactionState::{Preparing, Summarizing, Merging} {}`.
+Wire JSON retains the discriminator tag object (for example `{"kind":"user"}`,
+`{"status":"pending"}`, `{"outcome":"unchanged"}`) and rejects unexpected fields.
 
 `PUBLIC_METHODS` and `METHOD_CATALOG` are the exact 57 resource methods in SPEC §8
 (including `host.extensions` and `extension.call`).

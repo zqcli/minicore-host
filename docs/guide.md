@@ -1,7 +1,7 @@
 # Host Configuration & Tool Approval Guide
 
 > - **Purpose**: Operator and user reference for the Host JSON configuration directory, `default_model` fallback, instruction layers, explicit reload, and built-in tool approval.
-> - **Baseline**: `0.24.0` · **Updated**: `2026-12-18`
+> - **Baseline**: `0.25.0` · **Updated**: `2026-12-19`
 > - **Update when**: Changing `host.json`/`extensions.json`/`agents/*.json`/`roles/*.json` schemas, CLI startup flags, fallback rules, or tool approval policies. Keep protocol semantics in `SPEC.md`.
 
 ## Table of Contents
@@ -89,7 +89,7 @@ packages. The ACP framework and Antigravity adapter live in `minicore-extension`
 To use an existing `agy` configuration, run an embedder that registers
 `AgyPackage`. An `extensions.json` entry alone cannot install a Rust package.
 
-Call `host.extensions` with `{}` (Rust: `HostClient::host_extensions()`). Inspect
+Call `host.extensions` with `{}` (Rust: `HostClient::host_extensions(CallOptions::default())`; extension commands use `HostClient::extension_call(request, CallOptions::default())`). Inspect
 `packages` for kind, enabled state, health, tools, hook points, commands, `model_provider` and
 optional driver capabilities. Match `packages[].external_agent.id` to the desired
 source and check the driver's `supports_compaction`. The snapshot identifies
@@ -132,6 +132,9 @@ and, when enabled, the `model_provider` grant. An entry matching a built-in must
 or another explicit built-in configuration. Other entries without `backend`
 register no Host capabilities. Use unique IDs and named objects, never positional
 arrays. `enabled` defaults to `true`; `backend.kind` defaults to `builtin`.
+Host decodes the file in one pass. Duplicate top-level keys, duplicate package
+IDs and `grants: null` are invalid. Use `backend.settings` for process packages;
+built-ins accept only an omitted or empty settings object.
 
 `depends_on` lists distinct IDs of declared extensions or registered built-ins.
 Missing dependencies, self-references and cycles are invalid. An enabled entry
@@ -188,9 +191,10 @@ Use an operator connection to send `extension.call` with a fresh `operation_id`,
 `extension_id: "panel"`, `command: "show"` and optionally `expected_revision`
 from discovery. A `host` command rejects `session` and `expected_session_revision`;
 Host omits the `session` key on the process call. A `session` command requires a
-`session` reference and can check `expected_session_revision`. Read business
-`data`; pass back `revision_token` and `next_cursor` as `revision_token` and
-`cursor` when the command supports them. Host checks the handshake version
+`session` reference and can check `expected_session_revision`. In `command.call`,
+read the Agent ID from `params.session.session.agent_id`. Return `{"data": ...}`;
+put command-specific pagination or version information inside business `args`
+and `data`. Host checks the handshake version
 before decoding the plugin's declarations.
 Any language can implement the [v3 stdio protocol](../SPEC.md#本机进程协议与权限).
 Set `backend.process.logging` to `{"kind":"none"}` (default), `{"kind":"own"}`
@@ -203,13 +207,20 @@ known credential environment variables and blocks their reintroduction via
 `env`. Other environment variables can be inherited. Plugins run with the
 launching account's OS permissions; grants do not sandbox them.
 
+When replacing resources with a fresh embedded builder, call
+`builder.with_environment_exclusions(host.tool_environment_exclusions())`
+before `prepare()`. Each launch then filters both candidate credential names
+and names accumulated during this Host's lifetime. `Host::tool_environment_exclusions()`
+is a local SDK method, unavailable over RPC and WebSocket.
+
 ## Providers & models
 
 For a native Agent using an extension model, enable `backend.grants.model_provider`
 on the package (a process replies with `"model_provider": {}`), then set
 `providers.<key>.api` to `{"kind":"extension","extension_id":"local-models"}`
 using the actual package ID. Reference the provider key in `models[].provider`.
-Omit HTTP credentials, base URL, headers and stream overrides. Process models
+For both extension models and external drivers, omit HTTP credentials, base URL,
+headers, stream overrides, `network` and `request_timeout_ms`. Process models
 do not support hosted search or opaque provider replay. A bare driver ID
 selects an external Agent even if that package also provides models.
 
@@ -272,8 +283,8 @@ one provider while keeping unique MiniCore selection `name` aliases:
 | `providers.<key>.api_key` | Literal key or `$ENV_VAR` (preferred). `${VAR}` and shell interpolation are not supported. |
 | `providers.<key>.stream` | Default transport for Responses models on this provider: `sse` (default) or `wss`. |
 | `model_retries` | Host-wide ordinary model retry count after the initial attempt (0–3, defaults to 1). Compaction never retries. |
-| `providers.<key>.request_timeout_ms` | Optional positive timeout in ms shared by models on this provider. |
-| `providers.<key>.network` | Optional outbound network name (`"direct"` or a key in `network`); overrides `default_network` for all models of this provider. |
+| `providers.<key>.request_timeout_ms` | HTTP only. Optional positive timeout in ms shared by models on this provider. |
+| `providers.<key>.network` | HTTP only. Optional outbound network name (`"direct"` or a key in `network`); overrides `default_network` for all models of this provider. |
 | `providers.<key>.headers` | Optional provider-level custom HTTP/WSS headers (object map or string list; supports `$ENV_VAR`). |
 | `models[].name` / `provider` / `model` | Unique MiniCore alias, provider key, and upstream model ID. |
 | `models[].stream` | Responses only: `sse` or `wss` overrides `providers.<key>.stream`. Omit or set to `null` to inherit the provider setting, then `sse` if neither is set. Retries use the same transport. Chat Completions and external drivers reject explicit values. |
@@ -293,7 +304,10 @@ Set the Agent's `source` and the provider's `api` to the same external driver
 ID. Use `external_agent` for driver-specific settings. Host retains Session
 ownership, history and controls; the driver manages the backend conversation.
 If the driver is missing, saved history remains readable, but new Sessions,
-message submission and manual compaction require the driver.
+message submission and manual compaction require the driver. A process driver
+must declare a matching nonblank `resume_domain` to reuse a saved remote
+conversation. A Rust driver using the default unscoped policy can reuse only
+references saved without a domain.
 
 In `persistent` mode Host saves metadata and observed content in `session.json`
 and `history.jsonl`, including the external conversation reference needed for
@@ -371,7 +385,10 @@ independent outbound networks simultaneously):
   accepts `http://`, `https://`, `socks5://` (local DNS) and `socks5h://` (proxy
   DNS), with optional `user:pass@host:port` credentials. `proxy`, `no_proxy` and
   `ca_cert_file` accept literal strings or `$ENV_VAR` (`$$` escapes a leading
-  literal `$`).
+  literal `$`). The directory loader keeps authenticated proxy URLs private and
+  strips user information from public configuration and network queries. When
+  constructing a `HostConfig` directly, use `$ENV_VAR` for an authenticated proxy;
+  literal URLs containing credentials fail validation.
 - **Provider-level `headers`**: `providers.<key>.headers` accepts either
   `{ "Key": "Value" }` (both key and value may use `$ENV_VAR`) or
   `[ "Key: Value", "$RAW_LINE_ENV" ]` (where `$RAW_LINE_ENV` resolves to
@@ -385,10 +402,15 @@ independent outbound networks simultaneously):
   model provider's active network and headers.
 - **Live reload & runtime switch**: Updating `network`, `default_network`,
   `providers.<key>.network` or `headers` applies via `host.reload` (`/reload`)
-  without restarting Host; operators may also switch one provider or all
-  providers (`provider: null`) between `"direct"` and declared `network`
+  without restarting Host; operators may also switch one HTTP provider or all
+  HTTP providers (`provider: null`) between `"direct"` and declared `network`
   profiles at runtime via `network.select` (precedence: provider runtime
   override > `providers.<key>.network` > `default_network` > `"direct"`).
+  Selecting a non-HTTP provider returns `HostConfigInvalid`. Set `network: null`
+  to clear the override. In `provider.list` and `host.config.get`, HTTP providers
+  have a `default_network`; `active_network` appears only for an explicit override,
+  even if it matches the default. Non-HTTP providers omit both fields. Reload
+  retains the latest eligible overrides, including changes made during preparation.
 
 ### Migrating from a flat model list (pre-0.12.18)
 
@@ -485,16 +507,21 @@ builds that reject unknown fields cannot read records saved with `prompt_inherit
 
 ## Explicit reload
 
+Check `capabilities.configuration_reload` in `host.info`. It requires both a
+bound configuration directory and the application's configuration preparer.
+
 `host.reload` accepts only `operation_id` and `expected_revision`, rereads
 the startup-bound directory, awaits completion, and returns terminal
 `HostReloadResult` directly (`applied`, `partially_applied`, `restart_required`,
 or `failed`). Restart-only changes (logging, network listener) return
 `restart_required` without partial writes. Otherwise Host publishes its
-configuration, then applies Agent and Session changes. A Session fallback
-failure after publication returns `partially_applied` with the applied
-revision, Agent results, and `session_error`; it does not roll back the
-Host configuration. Accepted reload work survives caller disconnect and
-participates in the Host shutdown barrier.
+configuration and applies declared Agent updates. Existing Sessions retain
+their configured model when a model is removed from the catalog; subsequent
+Turn binding returns `SessionResourceMissing` until the Session or catalog is
+updated. Individual Agent failures return `partially_applied` with the applied
+revision and per-Agent results (`session_error` remains `None` during reload)
+without rolling back the Host configuration. Accepted reload work survives
+caller disconnect and participates in the Host shutdown barrier.
 
 ## Persistent storage format (v3)
 

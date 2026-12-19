@@ -1,7 +1,7 @@
 # Architecture
 
 > - **Purpose**: Workspace module overview, direct ownership hierarchy, crate layering, concurrency boundaries, and core execution invariants.
-> - **Baseline**: `0.24.0` · **Updated**: `2026-12-18`
+> - **Baseline**: `0.25.0` · **Updated**: `2026-12-19`
 > - **Update when**: Adding/splitting crates or major modules, changing lock/ownership boundaries, storage schema, or execution/compaction/usage architecture.
 
 ## Table of Contents
@@ -22,11 +22,11 @@ High-level map of the workspace crates, key internal modules, and tooling script
 
 | Area / Crate | Key modules & files | Role |
 |---|---|---|
-| [`crates/host-protocol`](../crates/host-protocol/README.md) | `id.rs`, `rpc.rs`, `ownership.rs`, `message.rs`, `input.rs`, `collaboration.rs`, `descriptions.rs`, `extension_call.rs`, `usage.rs`, `reload.rs`, `receipt.rs`, `session_tree.rs`, `interaction.rs`, `compaction.rs`, `config/`, `catalog.rs`, `fault.rs` | Canonical IDs, snapshots, sanitized `HostConfigDescription`, package discovery & `ExtensionCall*` DTOs, `UsageQuery*` DTOs, embedded-`target` RPC request/receipt contracts, paged tree/fork, and `Fault`/`CallError` (75 registered `FaultKind` leaves; [error codes](error-codes.md)) |
-| [`crates/host-runtime`](../crates/host-runtime/README.md) | `execution.rs`, `framing.rs`, `model/`, `tools/`, `history.rs`, `prompt.rs`, `interaction.rs`, `diagnostics/` | Stateless model/tool execution primitives, cancellable bounded line framing (`framing.rs`), and structured `diagnostics` pipeline (`diagnostic_events!`, zero Host owner deps) |
-| [`crates/host-provider`](../crates/host-provider/README.md) | `startup.rs`, `request/`, `responses/`, `outbound.rs`, `sse.rs`, `stream.rs`, `config.rs`, `error.rs`, `diagnostics.rs` | OpenAI-compatible Chat Completions & Responses (SSE/WSS) adapters, shared startup/timeout helper (`startup.rs`), coarse HTTP-status error classification, and shared rustls root-store / proxy validators |
+| [`crates/host-protocol`](../crates/host-protocol/README.md) | `id.rs`, `rpc.rs`, `ownership.rs`, `connection.rs`, `agent_control.rs`, `session_control.rs`, `message.rs`, `input.rs`, `descriptions.rs`, `extension_call.rs`, `usage.rs`, `reload.rs`, `receipt.rs`, `session_tree.rs`, `compaction.rs`, `config/`, `catalog.rs`, `fault.rs` | Shared JSON-RPC envelopes (`rpc.rs`), canonical IDs, snapshots, sanitized `HostConfigDescription`, package discovery & `ExtensionCall*` DTOs, `UsageQuery*` DTOs, embedded-`target` RPC request/receipt contracts, paged tree/fork, and `Fault`/`CallError` (75 registered `FaultKind` leaves; [error codes](error-codes.md)) |
+| [`crates/host-runtime`](../crates/host-runtime/README.md) | `execution.rs`, `framing.rs`, `model/`, `tools/`, `history.rs`, `prompt.rs`, `diagnostics/` | Stateless model/tool execution primitives (including `PendingInteraction` in `tools/policy.rs`), cancellable bounded line framing (`framing.rs`), and structured `diagnostics` pipeline (`diagnostic_events!`, zero Host owner deps) |
+| [`crates/host-provider`](../crates/host-provider/README.md) | `startup.rs`, `request/`, `responses/`, `outbound.rs`, `sse.rs`, `stream/`, `config.rs`, `error.rs`, `diagnostics.rs` | OpenAI-compatible Chat Completions & Responses (SSE/WSS) adapters, shared startup/timeout helper (`startup.rs`), shared stream controls, coarse HTTP-status error classification, and shared rustls root-store / proxy / header validators |
 | [`crates/host-core`](../crates/host-core/README.md) | `host/`, `agent/`, `session/` (`transcript/`, `runner/`, `live_output/`, `compactor/`, `query/`, `diagnostics/`), `control/`, `config/`, `storage/`, `backend.rs`, `compaction/`, `workspace/`, `local_tools/`, `team/`, `hooks/`, `extensions/`, `runtime_resources/`, `usage/` | Direct owners (`Host -> AgentOwner -> SessionController`), `SessionState` 9 sub-states, schema v3 atomic JSON/JSONL storage & `HistoryBackend` (`JournalHistory` with tail rollback / `MemoryHistory` with true `session.unload` RAM release), compaction, workspace/Git queries, built-in `read`/`write`/`edit`/`apply_patch`/`bash` tools, single-track `team/` `agent` delegation tool, extension contracts, `OwnerResources` assembly, and single-ledger event-push `usage/index.json` (schema v6) |
-| [`crates/host`](../crates/host/README.md) | `client/`, `rpc/`, `wss.rs`, `operations.rs`, `deadline.rs`, `output.rs`, `main.rs`, `app/` | Typed in-process `HostClient`/`SessionClient`, stdio JSON-RPC, authenticated `serve_wss`/`serve_ws` (`MAX_PREAUTH_WIRE_BYTES = 64 KiB`), and standalone `minicore-host` CLI executable |
+| [`crates/host`](../crates/host/README.md) | `client/`, `client.rs`, `rpc/`, `rpc.rs`, `wss.rs`, `operations.rs`, `output.rs`, `main.rs`, `app/` | Typed in-process `HostClient`/`SessionClient`, stdio JSON-RPC, authenticated `serve_wss`/`serve_ws` (`MAX_PREAUTH_WIRE_BYTES = 64 KiB`), and standalone `minicore-host` CLI executable |
 | `scripts/` | `check.sh`, `check-whitespace.sh`, `package-release.py`, `windows-user-tests.ps1`, perf scripts | Local quality gates, release archive packaging and benchmark helpers |
 
 ## Ownership hierarchy
@@ -77,7 +77,8 @@ host → host-core → host-provider → host-runtime → host-protocol
    `load_rustls_root_store` / `validate_proxy_url`).
 3. **Owners and extension contracts**: `host-core` has no `ext-*` dependencies.
    `ExtensionRegistry` stores built-in and process contributions in one `packages`
-   table. `ProcessToolProvider` indexes tool specs by name for binding. Hooks
+   table. A single `ToolBindings` index maps each name to its ID, `ToolSpec`
+   and `ToolBinder`; process tools bind directly from that spec. Hooks
    prepare prompt fragments, gate tool calls and observe lifecycle events.
    `ExternalAgentDriver` owns configuration normalization, Turn resolution,
    compaction and cleanup. `ToolProvider` declares tools and binds executors
@@ -90,6 +91,16 @@ host → host-core → host-provider → host-runtime → host-protocol
    extension registry. Embedders can register packages from `minicore-extension`
    or other sources with `with_extension()` before resource preparation.
 
+### Transport boundaries
+
+[Protocol envelopes](../crates/host-protocol/src/rpc.rs) parameterize request IDs,
+methods, payloads and errors. [Runtime framing](../crates/host-runtime/src/framing.rs)
+provides complete-message readers and writers, bounded line I/O and JSON
+encoding with size limits. Each transport sets its own limits. Host stdio and WebSocket adapters
+own connection admission, operation rights and subscriptions. Process plugins
+use separate stdio connections, numeric Host request IDs, callback routes and
+grants. Sharing the envelope and byte handling grants no control-plane access.
+
 ### Extension lifecycle
 
 `PackageRegistrar` collects each package in isolation. The builder derives a
@@ -101,14 +112,22 @@ Discovery reads one configuration snapshot. Disabled packages retain an entry
 but expose no active contributions. A rejected candidate cannot replace the
 active registry.
 
-`ExtensionSupervisor` tracks generations and shared instances. A Turn pins its
-resources, gates and observers together. Commands and external
-compaction also hold leases. Reload closes old admission; instances retire
-after their last generation drains. Force shutdown signals cancellation before
-waiting on leases. Driver Turns have a separate concurrency pool so a callback
+`ExtensionRuntimeSupervisor` reserves one slot per generation, with its own
+admission state, leases, process instances and retirement task. A Turn pins its
+resources, gates and observers together. Commands and external compaction also
+hold leases. Reload closes old admission; each retiring generation waits for its
+own leases before shutting down its instances. Force shutdown signals cancellation
+before waiting on leases. Driver Turns have a separate concurrency pool so a callback
 can invoke a tool or gate on the same process. Host owns callback routing,
-remote Session persistence and completion. Commands carry business data and optional
-revision and pagination tokens. Only `session` scope passes Session context.
+remote Session persistence and completion. Commands carry business `args` and
+`data`. Only `session` scope passes the Session reference, configuration revision
+and optional workspace root.
+
+Candidate preparation computes dependency levels and credential names once.
+Every child launch combines the candidate names with the live exclusion history.
+Successful publication extends that history. `Host::tool_environment_exclusions()`
+returns a shared handle to local embedders only; it has no WebSocket or RPC
+endpoint. Bind it to a fresh builder before preparing a replacement candidate.
 
 The [v3 protocol](../SPEC.md#本机进程协议与权限) negotiates drivers and model
 providers independently. The single stdout reader routes callbacks by Turn
@@ -219,7 +238,7 @@ delegation-tree aggregation via single-ledger event-push tracking:
   RPC, written to `session.json` / `history.jsonl` / `usage/index.json`, or
   emitted in diagnostics. Key breakdowns expose only `provider · api_key_env`
   profile labels.
-- Tool approval (`ask` / `read_only` / `auto`) controls Host-trusted built-in
+- Tool approval (`ask` / `auto`) controls Host-trusted built-in
   and statically registered tools; it is not an OS sandbox.
 - Public faults (`1xxx–4xxx`), `CallError` client provenance, and zero-body
   `host.log` metadata correlation (`diagnostic_id`) are documented in

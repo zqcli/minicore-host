@@ -1,5 +1,5 @@
 > - **Purpose**: Normative backend, object-ownership, execution, and protocol specification (single source of truth for Host semantics).
-> - **Baseline**: `0.24.0` (design `v4.11.22`) · **Updated**: `2026-12-18`
+> - **Baseline**: `0.25.0` (design `v4.11.22`) · **Updated**: `2026-12-19`
 > - **Update when**: Changing any protocol schema, ownership boundary, Turn/delegation/tree rule, persistence semantics, or acceptance invariant. Keep operational config details in `docs/guide.md`.
 
 **设计基线：v4.11.22｜2026-12-03。** Host 管理自身与直属对象，其他 Host 的连接与调用归工具。对象按直接归属标识，会话内操作复用已有 Session 调用上下文；普通消息正文仅为 text。异步委派采用 DSH 模式：启动工具返回受理事实后结束，子 Session 独立执行，最终结果作为新消息通知原直接父方。主会话与委派子会话遵循统一的权威运行生命周期状态 `SessionStatus`（`idle`／`running`／`waiting_input`／`paused`／`compacting`／`blocked`／`closing`／`closed`）与正交的 `last_outcome`（`completed`／`failed`／`cancelled`）：每轮 Turn 结束后会话回到 `idle` 并保留完整上下文，随时可接受后续消息；仅显式关闭（`closed`）或内存 LRU 回收（`released`）后不可再投递。SessionController 通过可复用的 `InputLanes` 抽象分别持有独立的 User 队列（`next_step` / `next_turn`）与 Agent 队列（`agent_next_step` / `agent_next_turn`），由既有任务唯一驱动完整 Turn，并保持人工优先消费顺序；同 workspace 的内部 Runtime 提供模型调用和工具执行原语。`MessageSource::Agent` 由 Host 权威补齐 `member`、`agent_name`、`role`、`relation` 与 `message_kind`，Agent 来源的 `Input context` 额外附带 `mode` 与 `received_at`。`AgentSummary` 与 `SessionSummary` 暴露 `role`、`status`、`last_outcome` 与双通道排队计数。模型响应结束、Turn 结束和子执行结束分别表达。核心流程保留明确的状态、交接与竞争边界；辅助接口首版提供实际对接所需的基本功能。回执、事件、状态、读取、持久记录、执行交接、配置、错误与交互共用已有身份和类型定义，各自表达对应事实。
@@ -65,7 +65,7 @@ Host 管 Agent，Agent 管自己的 Session，Agent 内部的 SessionController 
 
 13. **不设业务资源配额，仅保留防泄漏回收与安全护栏。** 不设执行名额、模型或工具调用额度、速率限流及消息／历史／正文／连接的字节或保留时长预算，不做容量预留或容量准入以阻断正常执行。仅允许对**已结束的瞬态内存残留**做有界防泄漏回收（如已完成 `memory` 子会话的全局 64 条 LRU 淘汰，绝不影响运行中任务），以及防失控安全护栏（如每个委派范围共用的活跃成员上限，仅在启动新委派时预留）。
 
-14. **配置按确定边界生效，运行期覆盖不写盘。** Agent 的 SessionDefaults 只影响新建 Session（支持缺失模型回退与切换模型时应用目标 `default_reasoning`），已有 Session 的提示词在压缩后按字段刷新，当前 Turn 保持配置与资源绑定；配置保持最小合理默认值，部分更新、显式清空与数组整体替换经整次校验和配置版本确认后提交，Host 实际变更含需重启项时整次不应用，密钥按成功发布边界生效。运行期动态覆盖（如 `remote` 监听地址覆盖、按 Provider 粒度的 `network.select`）不改写磁盘配置，对后续新绑定资源的 Turn 即时生效，已绑定的活动 Turn 继续沿用原绑定传输，不中途切换。
+14. **配置按确定边界生效，运行期覆盖不写盘。** Agent 的 SessionDefaults 只影响新建 Session（切换模型时可应用目标 `default_reasoning`）；已有 Session 保留自身模型配置，重载移除模型时由后续 Turn 资源解析显式报错。已有 Session 的提示词在压缩后按字段刷新，当前 Turn 保持配置与资源绑定；配置保持最小合理默认值，部分更新、显式清空与数组整体替换经整次校验和配置版本确认后提交，Host 实际变更含需重启项时整次不应用，密钥按成功发布边界生效。运行期动态覆盖（如 `remote` 监听地址覆盖、按 Provider 粒度的 `network.select`）不改写磁盘配置，对后续新绑定资源的 Turn 即时生效，已绑定的活动 Turn 继续沿用原绑定传输，不中途切换。
 
 15. **操作权绑定当前连接。** 可信本机入口建立连接上下文，网络入口先验证 Host 密钥；没有操作连接时，第一条完成认证或可信初始化的连接取得本 Host 全部业务操作权，保持到断线、认证失效或接入句柄关闭，其他有效连接只读查看。重连一律按新连接处理，不识别原客户端实例，不设置客户端粘滞、重连凭据或主动抢占；已接受的内部工作继续由原所有者收尾。
 
@@ -153,9 +153,9 @@ Role 不承载模型、工具、工作目录、Host 地址、运行历史或权�
 
 外部 Agent 的 `source` 与模型提供方的 `api` 必须使用相同的 `ExternalAgentId`（如 `agy`）。标识开放，匹配 `[a-z0-9_-]{1,64}`，拒绝保留名 `native`、`chat_completions`、`responses`。合法标识可独立于驱动注册解析；缺失驱动时仍可读取已保存的 Session 历史，但创建、派生 Session、消息入队和手动压缩均在受理前以 `SessionResourceMissing` 拒绝。
 
-Agent 和 Session 的可选 `external_agent` 配置仅适用于外部源；更新时可整体替换或用 `null` 清空。`OrderedJsonObject` 保留外层键的编码顺序、拒绝外层重名键，语义相等比较忽略键序。应用候选配置前由对应驱动的 `normalize_config` 纯校验并按规范顺序编码，不解析环境变量或访问文件。持久化外部会话引用使用 `{external_agent, session_id}`，其中 `external_agent` 为源标识。旧键 `harness` 不再接受。
+Agent 和 Session 的可选 `external_agent` 配置仅适用于外部源；更新时可整体替换或用 `null` 清空。`OrderedJsonObject` 保留外层键的编码顺序、拒绝外层重名键，语义相等比较忽略键序。应用候选配置前由对应驱动的 `normalize_config` 纯校验并按规范顺序编码，不解析环境变量或访问文件。持久化外部会话引用使用 `{external_agent, session_id, resume_domain?}`，其中 `external_agent` 为源标识。进程驱动的绑定携带 `resume_domain`；默认 `Unscoped` 驱动只接受无域引用，匹配规则见第 7 章。旧键 `harness` 不再接受。
 
-AGY 独立通过 ACP 传递工作目录；支持 `systemPrompt.append` 时追加非空的 Host、Role、Agent 指令及适用的协作上下文，不拼入原生 `<workspace_context>`。不支持时，仅通过 MCP `agent` 工具描述补充会话上下文。
+AGY 独立通过 ACP 传递工作目录；支持 `systemPrompt.append` 时追加非空的 Host、Role、Agent 指令及适用的协作上下文，不拼入原生 `<workspace_context>`。Host 直接向外部驱动传递工具声明 `tool_specs`，不再把会话上下文拼入 MCP `agent` 工具描述。
 
 mode 只规定数据是否持久化，不等同于“Turn 结束即销毁”。SessionRecord.parent 和 delegation_root 在首条委派消息实际受理时记录历史关联，供用量等历史查询使用；不改变 Session 归属，不承担恢复执行的作用。活动委派关联由工具适配层的根协作范围持有，包含原直接父 Session、实际子执行、任务消息和发起调用的引用；启动 ToolCall 返回后该关联可以继续存在，重启不从 parent 或历史重建它。
 
@@ -165,7 +165,11 @@ Agent 的可变业务配置包括 Role、instructions，以及 SessionDefaults �
 
 ### 模型协议与基础显示元数据
 
-每个有效模型保留 `chat_completions` 或 `responses` 协议、MiniCore 选择名、上游模型 ID、准确 endpoint、凭证来源和能力声明。文件声明由引用的渠道提供连接配置。资源装配不猜测、不探测或切换 API 协议；Responses 的流传输按第 5 章选择。普通 Turn 与压缩调用复用同一模型能力；变化遵守既有完整候选校验、热更与本轮绑定规则。
+每个有效模型保留 MiniCore 选择名、上游模型 ID 和能力声明。HTTP 提供商按 `chat_completions` 或 `responses` 协议绑定准确 endpoint 和凭证来源，扩展模型及外部驱动按第 7 章绑定。文件声明由引用的渠道提供连接配置。资源装配不猜测、不探测或切换 API 协议；Responses 的流传输按第 5 章选择。普通 Turn 与压缩调用复用同一模型能力；变化遵守既有完整候选校验、热更与本轮绑定规则。
+
+`ProviderApi::uses_http()` 决定提供商是否使用 Host 的 HTTP 传输。非 HTTP 提供商拒绝配置 `network` 或 `request_timeout_ms`。`provider.list` 与 `host.config.get` 共用 `ProviderDescription`：`default_network` 和 `active_network` 均为 `Option<String>`，`request_timeout_ms` 为 `Option<u64>`。HTTP 提供商的默认网络依次取提供商配置、Host 默认、`direct`；只有显式运行期覆盖才有 `active_network`，即使与默认同名也保留。非 HTTP 提供商的三项均为 `None`。缺省项在 JSON 中省略。
+
+目录加载器将含认证信息的 `proxy` 原值保存在私有凭据区，仅供准备出站传输。公开配置和网络描述中的字面 URL 必须去掉用户名和密码，环境变量引用仅保留引用名。程序化构造的公开网络配置若仍含代理凭据，校验失败。
 
 Session 所有者在创建时记录 `created_at`，并维护 `last_activity_at`：它是实际接受输入或完整历史、终态、压缩等业务事实时所捕获时间的最大值；查询、订阅、token 回调与 UI 选择不推进该值。会话详情及列表提供这些真实时间与界面需要的工作区、模型、reasoning 等基本摘要，不以随机 ID、查询时间或文件修改时间代替业务活动。排序由调用方根据这些事实完成，不新增通用排序或统计接口。
 
@@ -235,15 +239,17 @@ Agent owner 的运行查询以可空 `configuration_source: {key}` 表达文件�
 
 目录启动先取得数据根目录独占权，在接受客户端业务前完整读取、解析并验证候选以及已有文件 Agent 的来源完整性；Host 与文件声明 Agent 的完整配置只从本次目录解析。准备失败不改写已有身份或配置记录；合法启动沿用 HostId、AgentId、Session 与历史，日志、网络和 provider 以本次有效 HostConfig 初始化。Host 记录的文件/独立来源必须与目录/非目录构造方式匹配，不静默转换或用另一种方式恢复缺失文件。现有非目录程序化能力仍可供嵌入与测试使用，不是旧配置文件的兼容或启动回退路径。
 
-外部 `host.reload` 请求为 `{operation_id, expected_revision}`，重读已绑定目录，不携带 candidate 或任意文件路径；无绑定目录时明确拒绝。文件读取、候选准备在锁外完成；配置操作权、版本核对、已接受工作和退出屏障沿用现有规则。先完整校验文件、引用及资源，再比较 Host 需重启项；任一需重启项变化时，本次 Host 与 Agent 变更都不应用。
+外部 `host.reload` 请求为 `{operation_id, expected_revision}`，重读已绑定目录，不携带 candidate 或任意文件路径；`host.info` 的 `capabilities.configuration_reload` 与 `Host::reload` 共用判定：必须同时绑定配置目录和应用配置准备器，缺任一项返回 `HostMethodUnavailable`。文件读取、候选准备在锁外完成；配置操作权、版本核对、已接受工作和退出屏障沿用现有规则。先完整校验文件、引用及资源，再比较 Host 需重启项；任一需重启项变化时，本次 Host 与 Agent 变更都不应用。
 
-可热更时，Host 自身配置字段按原规则整份提交，然后逐层更新声明 Agent。不引入跨所有 Agent 的原子事务或补偿回滚：运行期保存失败必须保留已完成事实，`host.reload` 等待全部更新完成并直接返回终态 `HostReloadResult`（`applied`、`partially_applied`、`restart_required`、`failed`），报告各 key 的创建、更新、未变化或失败，不再有解绑结果或滞留轮询回执；新建 Agent 复用原 AgentCreateReceipt 的分阶段结果。密钥发布导致调用连接断开时，已接受的后续 owner 工作仍继续。发布后，仍打开且原模型已移除的 Session 统一迁到 Host 默认模型（未声明则选配置中的首个模型），不按 Agent 默认模型选择。Session 元数据写入失败保留待确认候选与原错误；重载返回 `partially_applied`，携带已生效的 Host 修订、Agent 结果及可选的首个 Session 迁移错误 `session_error`，不假称回滚。
+重载时，网络覆盖只保留仍存在的 HTTP 提供商和仍可用的网络。保存前通过 `validate_network_overrides` 只读校验，失败时保留旧配置与覆盖，复用同一解析器也不得提前修改其状态。发布时在配置锁内重读并发完成的 `network.select`；若覆盖已变化且候选不接受新值，使用保存前已通过校验的整份覆盖。候选代激活后以不可失败的 `apply_network_overrides` 提交，并同步更新配置快照和查询所见的覆盖。
+
+可热更时，Host 自身配置字段按原规则整份提交，然后逐层更新声明 Agent。不引入跨所有 Agent 的原子事务或补偿回滚：运行期保存失败必须保留已完成事实，`host.reload` 等待全部更新完成并直接返回终态 `HostReloadResult`（`applied`、`partially_applied`、`restart_required`、`failed`），报告各 key 的创建、更新、未变化或失败，不再有解绑结果或滞留轮询回执；新建 Agent 复用原 AgentCreateReceipt 的分阶段结果。密钥发布导致调用连接断开时，已接受的后续 owner 工作仍继续。发布后，已有 Session 保留自身原有模型设置，重载不会改写或自动迁移缺失模型的 Session；后续 Turn 绑定资源时如模型仍缺失，由所属 Session 明确返回 `SessionResourceMissing`。`HostReloadResult::PartiallyApplied` 线格式保留 `session_error: Option<Fault>` 字段，当前重载流程返回 `None`。
 
 `host.reload` 成功应用或 Host 重启后，新 Session 使用最新提示词。重载保留已有 Session 已绑定的静态前缀，跨 Turn 复用；下一次自动或手动压缩成功后，按最新 Host 指令、所属 Agent 的 Role 与 instructions 及协作目录重建前缀。会话显式覆盖的 Role 和 instructions 分别保留，重启后再压缩也不覆盖。Role/Agent 的 `instructions` 省略使用空串，显式空串清空，`null` 拒绝；Session patch 省略保持已有值。历史和新输入按请求组装。初始化后的文件不自动监控，业务重载与 UI 设置保存相互独立。
 
 ## 资源装配与 Host 重载
 
-ModelRef、ToolBinding、WorkspaceRef 是当前 Host 能解析的选择或绑定，不是模型客户端、工具进程或进程全局工作目录。Host 装配实际能力，Agent 与 Session 决定自己的选择；资源未配置、工具不存在、参数不支持或目录绑定无效时明确失败；仅在启动／重载时按已定规则迁移引用已移除模型的打开会话。校验不额外运行模型请求或业务工具来证明外部服务持续可用，执行故障仍走既定错误出口。
+ModelRef、ToolBinding、WorkspaceRef 是当前 Host 能解析的选择或绑定，不是模型客户端、工具进程或进程全局工作目录。Host 装配实际能力，Agent 与 Session 决定自己的选择；资源未配置、工具不存在、参数不支持或目录绑定无效时明确失败；启动和重载保留已有 Session 的模型设置，不做隐式迁移。校验不额外运行模型请求或业务工具来证明外部服务持续可用，执行故障仍走既定错误出口。
 
 新 Turn 绑定前，由 SessionController 通过执行适配解析本轮所需资源。引用的模型或工具已被移除时，明确报告缺失项，不启动本轮；已经接受的输入保持 queued，启动错误按接收回执与后续状态的时间边界报告。会话原配置与历史保留，修正配置后再继续处理原输入，无需重新发送。配置引用失效不等于历史损坏；Turn 绑定时不自动改选模型或删减工具。
 
@@ -251,7 +257,7 @@ ModelRef、ToolBinding、WorkspaceRef 是当前 Host 能解析的选择或绑定
 
 host.reload 比较实际变更后分类：Host 自身配置全部可热更，且候选准备、完整校验与配置版本核对成功，才整份发布；有任一实际变更需要重启，则本次 Host 与声明 Agent 全部不应用，并指出对应项目。目录组合操作的逐对象结果遵守前节的部分结果规则。未变化的重启项不阻止其他合法重载。日志后端等只初始化一次的设施不因 reload 重新安装。密钥更新的认证失效行为在客户端章节集中定义。
 
-对支持热更的模型和工具定义，允许从 Host 的可用资源列表移除，即使已有 Agent 或 Session 仍引用它。Host 校验自身候选配置，不以所有存量会话都已改用其他资源作为发布条件，发布后按前节规则经 Session 所有者迁移缺失模型的会话，不替换缺失工具。已经开始的 Turn 继续持有原绑定，旧资源在实际使用结束后释放；后续使用由所属 Session 按前述资源检查处理。需要重启的配置仍遵守整次不应用的规则。
+对支持热更的模型和工具定义，允许从 Host 的可用资源列表移除，即使已有 Agent 或 Session 仍引用它。Host 校验自身候选配置，不以所有存量会话都已改用其他资源作为发布条件，发布后保留已有 Session 的模型与工具引用，不做自动迁移或替换。已经开始的 Turn 继续持有原绑定，旧资源在实际使用结束后释放；后续使用由所属 Session 按前述资源检查处理。需要重启的配置仍遵守整次不应用的规则。
 
 persistent 只保存配置值、版本和资源引用；重启重新解析资源，不恢复旧客户端句柄、工具进程或 Turn 绑定。首版不引入配置深度合并、多层继承、SchedulingConfig 或模型、工具及 Session 并发额度。
 
@@ -1148,15 +1154,15 @@ Host 运行环境的装配代码登记可用工具模块，复用同一声明供
 
 ### 配置与代际切换
 
-`<config-dir>/extensions.json` 仅含顶层 `extensions` 对象，以包 ID 为键；缺文件等同于 `{"extensions":{}}`。`host.json` 拒绝旧扩展字段。包 ID 不得重复，声明及后端配置对象不得用位置数组替代。每项可含 `enabled`、`depends_on`、`backend` 与 `ui`；Host 跳过 `ui`，不计入配置指纹。无 `backend` 时不登记后端；与已登记内置包同名时明确报歧义错误，使用 `backend: {}` 选取内置默认值。
+`<config-dir>/extensions.json` 仅含顶层 `extensions` 对象，以包 ID 为键；缺文件等同于 `{"extensions":{}}`。`host.json` 拒绝旧扩展字段。Host 单轮解码，拒绝重复顶层键、重复包 ID 及以位置数组替代声明或后端配置对象。每项可含 `enabled`、`depends_on`、`backend` 与 `ui`；Host 跳过 `ui`，不计入配置指纹。无 `backend` 时不登记后端；与已登记内置包同名时明确报歧义错误，使用 `backend: {}` 选取内置默认值。
 
 `depends_on` 为依赖包 ID 数组，可引用已声明项或未列出的已登记内置包。拒绝重复依赖、自依赖、缺失依赖和环；启用项不得依赖禁用项。进程按拓扑层级启动，同层按 ID 排序。
 
-`enabled` 默认 true，未列出的已登记内置包默认启用；贡献模型提供商的内置包必须显式列出，启用时须授予 `model_provider`。`backend` 下的 `kind` 默认 `builtin`，只能引用已登记包；`process` 不得与内置包同名。启用进程包必须配置 `backend.process.command`，可指定 `args`、`cwd`、`env`、启动／调用／退出超时和并发上限；`backend.settings` 为交给插件的对象。内置包不接受 `process`。配置示例见[接入指南](docs/guide.md#configure-packages)。
+`enabled` 默认 true，未列出的已登记内置包默认启用；贡献模型提供商的内置包必须显式列出，启用时须授予 `model_provider`。`backend` 下的 `kind` 默认 `builtin`，只能引用已登记包；`process` 不得与内置包同名。启用进程包必须配置 `backend.process.command`，可指定 `args`、`cwd`、`env`、启动／调用／退出超时和并发上限；`backend.settings` 为交给进程插件的对象。内置包不接受 `process` 或非空 `settings`，文件解码与程序化配置校验均拒绝非空内置设置。配置示例见[接入指南](docs/guide.md#configure-packages)。
 
-`backend.grants` 指定能力上限。省略整个对象时内置包默认允许 `tools`、`commands`、`hooks_before_prompt`、`hooks_before_toolcall`、`hooks_observe`、`driver`，进程包默认全拒绝。`hooks_observe_payload`、`driver_approval`、`model_provider` 均须独立显式授权；显式对象只允许值为 true 的项。`backend.required` 指定必须实际登记的工具名、命令名、各类 Hook ID 数组及驱动布尔要求，观察负载仅作授权。禁用包不得保留非空要求。超权、缺项、握手失败均使候选配置整体失败，保留原发布结果。
+`backend.grants` 指定能力上限，显式 `null` 无效。省略整个对象时内置包默认允许 `tools`、`commands`、`hooks_before_prompt`、`hooks_before_toolcall`、`hooks_observe`、`driver`，进程包默认全拒绝。`hooks_observe_payload`、`driver_approval`、`model_provider` 均须独立显式授权；显式对象只允许值为 true 的项。`backend.required` 指定必须实际登记的工具名、命令名、各类 Hook ID 数组及驱动布尔要求，观察负载仅作授权。禁用包不得保留非空要求。超权、缺项、握手失败均使候选配置整体失败，保留原发布结果。
 
-`host.reload` 可切换已静态登记包的启用状态、装配进程包，并将资源和 Hook 一起发布。Turn 固定使用接纳时取得的一代资源，命令与外部压缩也持有代际租约。旧代停止接纳后等待在途工作结束，共用实例在最后一代释放后退出；强制关闭先发取消再等待回收。禁用包仍可发现，贡献不再供新工作使用。目录中禁用来源的 Agent 可保留，不能启动该驱动执行。已知的停用工具可保留选择但不参与执行；进程工具名称只在本次 Host 运行中记忆，禁用后冷启动须同步清理 `tools` 引用。未知工具仍报错。包市场、安装更新与客户端代码分发不属于 Host 职责。
+`host.reload` 可切换已静态登记包的启用状态、装配进程包，并将资源和 Hook 一起发布。Turn 固定使用接纳时取得的一代资源，命令与外部压缩也持有代际租约。旧代停止接纳后等待在途工作结束，各代在自身租约排空后回收该代进程实例；强制关闭先发取消再等待回收。禁用包仍可发现，贡献不再供新工作使用。目录中禁用来源的 Agent 可保留，不能启动该驱动执行。已知的停用工具可保留选择但不参与执行；进程工具名称只在本次 Host 运行中记忆，禁用后冷启动须同步清理 `tools` 引用。未知工具仍报错。包市场、安装更新与客户端代码分发不属于 Host 职责。
 
 ### 本机进程协议与权限
 
@@ -1168,18 +1174,19 @@ Host 运行环境的装配代码登记可用工具模块，复用同一声明供
 
 - `tools.call` 接收 `call_id`、`name`、`arguments`、`workspace` 和只读 `context`（`host_id`、`agent_id`、`session_id`、`turn_id`），返回 `status`（`completed` 或 `failed`）与 `output`。身份投影不授予调用权。`tool.output` 通知以本次 RPC 请求 ID 作为 `invocation_id`，附 `stream` 和 `chunk`；跨 Turn 可重复的模型 `call_id` 不能用于路由。
 - `hook.before_prompt`、`hook.before_toolcall` 和 `hook.observe` 按声明的 `scope` 匹配：`"all"`（默认）、`{"agent":"..."}` 或 `{"session":"..."}`。不得以局部作用域满足 `backend.required` 中全局要求的 Hook ID。`turn.finished` 观察包含 `outcome`；观察负载另行授权。
-- `command.call` 只接收获准命令的上下文，无通用 Host 调用权限。`scope` 为 `host` 时省略 `session` 键；为 `session` 时提供会话引用、Agent ID、会话配置版本与可选工作区根目录。业务结果见第 8 章。
+- `command.call` 只接收获准命令的上下文，无通用 Host 调用权限。`scope` 为 `host` 时省略 `session` 键；为 `session` 时仅投影 `session`（`SessionRef`）、`session_config_revision` 与 `workspace_root`（无工作区时为 `null`）。Agent ID 仅在会话引用中提供。命令结果对象只接受 `data`；业务结果见第 8 章。
 
 #### 扩展模型提供商
 
-原生 Agent 可通过 `ProviderApi::Extension(ExtensionId)` 选择扩展模型，`providers.<key>.api` 必须使用 `{"kind":"extension","extension_id":"..."}`。除内置 HTTP API 名外，裸字符串仍仅表示 `External` 驱动 ID，两种语法互斥。`ProviderDescription` 保持不变。扩展模型不使用 Host HTTP 端点、密钥、请求头或传输选择。`ModelProvider` SPI 为候选资源中的每个配置模型绑定 Runtime `Model`，工具执行、重试与用量归属沿用原生 Turn 路径。
+原生 Agent 可通过 `ProviderApi::Extension(ExtensionId)` 选择扩展模型，`providers.<key>.api` 必须使用 `{"kind":"extension","extension_id":"..."}`。除内置 HTTP API 名外，裸字符串仍仅表示 `External` 驱动 ID，两种语法互斥。扩展模型不使用 Host HTTP 端点、密钥、请求头或传输选择。`ModelProvider` SPI 为候选资源中的每个配置模型绑定 Runtime `Model`，工具执行、重试与用量归属沿用原生 Turn 路径。
 
 进程 `model.request.start` 传递 `provider`、`model`、`request` 和 `stream_token`（当前连接内请求 ID 的规范十进制字符串）。按接收顺序处理 `model.event` 通知中的同令牌 `event`，支持文本、推理、工具开始／参数片段／结束及至多一次用量。终态回复封闭队列，已接纳事件先交付；成功结果严格为 `{"finish_reason":...}`。首个接纳事件即确定交付已开始，后续错误不得降级为未开始。仅首事件前明确 `delivery_state: "not_started"` 的可重试瞬时错误可进入 Runtime 重试策略；等待提示超过 30 秒则停止重试。超过 4 MiB 的请求本地拒绝，不发送；P1 进程模型不支持 opaque replay 或托管 `web_search`。
 
 #### 外部 Agent 进程驱动
 
 - `driver.turn.start` 使用当前 Turn 专属 `callback_token`，并发额度与工具及 Hook 分开；伪造或过期令牌无效。驱动声明动态片段能力后可接收 `prompt_fragments`。整个 Turn 共用一份模型超时预算，等待审批期间暂停，回调不重置预算。取消后须等终态回复或进程回收才可跨代复用该会话。
-- `turn.remote_session` 绑定由 Host 持久化。进程驱动声明的 `resume_domain` 不得为空白、含控制字符或超过 128 字节；绑定须有域，恢复和压缩须与有效来源及域匹配。关闭使用 `driver.session.close`。
+- `turn.remote_session` 绑定由 Host 持久化。进程驱动声明的 `resume_domain` 不得为空白、含控制字符或超过 128 字节；绑定须有域，恢复和压缩须与有效来源及域匹配。`ExternalAgentDriver::resume_domain_policy()` 在驱动代内保持稳定。默认 `ExternalResumeDomain::Unscoped` 只接受未保存域的引用（`saved.is_none()`）；`Required(Some(domain))` 要求非空白且完全匹配，`Required(None)` 禁止恢复。进程驱动使用 `Required` 策略。
+- `driver.session.close` 是仅携带 `session_id` 的通知，使用独立的 64 项有界队列。写端先检查停止信号，再按取消通知、回调回复、会话关闭、普通请求、过期回调拒绝回复的顺序选择就绪帧。取出普通请求后、标记发送前再次检查关闭队列。队列满时记录告警并放弃本次入队，不终止共享进程或其他会话的工作。
 - `turn.delta` 投递增量，`turn.wave_finish` 结清本波；`turn.context_usage`、`turn.title`、`turn.external_compaction` 分别报告上下文用量、标题和外部压缩。Producer 侧单槽合并 steering 唤醒，`driver.turn.steer_available` 只提示有引导，正文由 `turn.claim_steering` 领取。`turn.try_complete` 由 Host 检查待处理引导并裁定完成；尚有活动观察工具时不得领取或完成。
 - 三段式观察取代旧一步式 `turn.observed_tool`：`turn.observed_tool_start` 登记 Turn 内唯一 `call_id`，仅活动调用可发送零到多次 `turn.observed_tool_output` 和一次 `turn.observed_tool_finish`。观察不授权执行。独立 `turn.request_approval` 要求 `driver`、`driver_approval` 授权及 `driver.approval` 声明，返回 `approved`；`turn.execute_host_tool` 仍由 Host 绑定身份并执行门控与审批。
 - `driver.session.compact` 回复的 `outcome` 四态互斥：`compacted` 必须携带有效 `compaction`，`unchanged`、`cancelled`、`failed` 不得携带压缩结果。`context` 与 `usage` 独立报告；取消期间仍保留已确认的检查点和实际用量。
@@ -1353,13 +1360,13 @@ agent({ action: "wait", members: ["review"], timeout_ms: 120000 })
 | host.info | Q | Host 身份、当前运行、服务状态、能力与资源、control 字段复用客户端操作权状态，以及轻量日志健康信息 |
 | host.config.get | Q | 返回脱敏、不含凭证明文的 `HostConfigDescription` 只读配置与资源视图 |
 | host.extensions | Q | 参数 `{}`；`HostExtensionsSnapshot` 返回 `host_incarnation`、`config_revision` 和 `packages`。包描述含 `id`、`kind`、`enabled`、`health`、`tools`、`hook_points`、`commands`、布尔值 `model_provider` 和可选 `external_agent`。命令描述含 `name`、`description` 与 `scope`；`external_agent` 含 `id` 和 `supports_compaction`。不探测实时对端，不返回启动配置或私有设置。 |
-| extension.call | C | 需操作权，以 `operation_id`、`extension_id`、`command` 调用已启用命令。可提供 `args`、`revision_token`、`cursor`、`expected_revision`。`scope` 为 `host` 时拒绝 `session` 和 `expected_session_revision`；为 `session` 时必须提供 `session`，可指定 `expected_session_revision`。校验指定的 Host 和 Session 配置版本；会话上下文不扩大权限。 |
+| extension.call | C | 需操作权，以 `operation_id`、`extension_id`、`command` 调用已启用命令。可提供 `args` 和 `expected_revision`。`scope` 为 `host` 时拒绝 `session` 和 `expected_session_revision`；为 `session` 时必须提供 `session`，可指定 `expected_session_revision`。校验指定的 Host 和 Session 配置版本；会话上下文不扩大权限。 |
 | host.reload | C | 重读启动时绑定的配置目录，等待全部应用完成并直接返回终态 `HostReloadResult`；需重启或准备失败时整次不应用；请求只含 `operation_id` 与 `expected_revision` |
 | host.shutdown | C | graceful 完成剩余工作，force 立即停止业务并完成必要保存与清理；接手后返回实际策略与退出状态，后续由 Host 持有；允许升级 force，不降级 |
 
 `host.info` 同时承担轻量健康读取，不另设同义 `ping`／`health`／`describe`。日志健康不增加 Host 生命周期。
 
-`extension.call` 返回 `host_incarnation`、`config_revision`、`operation_id`、`extension_id`、`command` 和业务 `data`，可附 `revision_token`、`next_cursor`。后续请求按命令约定传回 `revision_token`，以 `cursor` 传递下一页游标。Host 不定义展示或交互动作，界面由前端负责。
+`extension.call` 返回 `host_incarnation`、`config_revision`、`operation_id`、`extension_id`、`command` 和业务 `data`。命令如需分页或业务版本校验，由插件在 `args` 与 `data` 内定义；请求和结果均拒绝额外的顶层字段。Host 不定义展示或交互动作，界面由前端负责。
 
 ## Agent 管理 8 项
 
@@ -1425,10 +1432,10 @@ load／unload 管驻留，resume 管允许的后续消费；关闭后的两种 m
 
 | 接口 | 类型 | 职责 |
 | --- | --- | --- |
-| provider.list | Q | 查询用户已配置的提供商只读描述（协议、流模式、超时、默认/当前出口网络与脱敏自定义 Header 数量） |
+| provider.list | Q | 查询用户已配置的提供商只读描述（协议、流模式、超时、默认出口网络、显式覆盖与自定义 Header 数量） |
 | model.list | Q | 查询用户已配置、当前 Host 可提供的模型选项与必要描述 |
 | network.list | Q | 查询内置 `direct` 与用户已配置的命名出口网络配置及当前可用性（脱敏，不含凭据或宿主机绝对路径） |
-| network.select | C | 切换运行时提供商出口网络覆盖（指定单个提供商或省略 `provider` 批量覆盖全部提供商，传 `null` 恢复配置默认），不写入 Session 配置；对后续新绑定资源的 Turn 即时生效，不切换已绑定活动 Turn |
+| network.select | C | 指定单个 HTTP 提供商或省略 `provider` 批量选择全部 HTTP 提供商；指定非 HTTP 提供商返回 `HostConfigInvalid`。`network: null` 清除覆盖。只影响后续资源绑定，不写入 Session 配置或切换活动 Turn |
 | tool.list | Q | 查询现有已注册工具，必要时按 Agent／Session 的配置查看启用集合 |
 | usage.query | Q | 查询跨会话及按根会话/单会话（`root_session`/`session`）筛选的 Token、消息、按工具统计、速率、模型、Key 环境变量配置与按天/按小时活跃用量统计（基于单账本事件推送的 `usage/index.json` schema v6 紧凑按小时聚合索引；`session.delete`、`agent.delete` 或临时 `memory` 子方回收后累计用量原地保留在 `usage/index.json` 并抹除标题/成员名等标签，不再单独维护 `usage/ephemeral.jsonl`，只记录实际绑定的非敏感凭证来源） |
 | session.history.read | Q | 按范围读取活动或已保存历史 |
