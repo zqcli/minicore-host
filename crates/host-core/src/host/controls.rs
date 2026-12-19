@@ -6,8 +6,6 @@ type CReq = SessionControlRequest;
 type CRcpt = SessionControlReceipt;
 type AUpd = AgentUpdateRequest;
 type AUpdR = AgentUpdateReceipt;
-type ADef = AgentSetDefaultSessionRequest;
-type ADefR = AgentSetDefaultSessionReceipt;
 type IRem = InputRemoveRequest;
 type IRemR = InputRemoveReceipt;
 type CCanc = CompactCancelRequest;
@@ -49,7 +47,7 @@ macro_rules! fwd {
             };
             match self
                 .session(c, &r.target)?
-                .cancel(c, tid, r.keep_inbox, Some(op))?
+                .cancel(c, tid, r.keep_inbox, Some(op), r.binding)?
             {
                 (_, Some(SessionCancelReceiptKind::$v(x))) => Ok(x),
                 _ => unreachable!(),
@@ -66,6 +64,11 @@ macro_rules! fwd {
 }
 
 impl Host {
+    #[cfg(test)]
+    pub(crate) fn agent_for_test(&self, caller: &CallerContext, id: &AgentId) -> Arc<AgentOwner> {
+        self.agent(caller, id).expect("registered fixture Agent")
+    }
+
     pub(super) fn operation_id() -> Result<OperationId, Fault> {
         OperationId::new().map_err(|e| Fault::new(FaultKind::HostInternalUnexpected, e.to_string()))
     }
@@ -80,7 +83,6 @@ impl Host {
     fwd!(act session_load, Load);
     fwd!(act session_unload, Unload);
     fwd!(ameta agent_update, AUpd, AUpdR, update_control);
-    fwd!(ameta agent_set_default_session, ADef, ADefR, set_default_control);
 
     /// Update Session title/configuration through the public control contract.
     /// Metadata persistence commits atomically before returning.
@@ -110,23 +112,22 @@ impl Host {
         }
         Ok(res)
     }
-    fn cascade_parent_pause(&self, ancestor: &SessionRef, paused: bool) {
-        let agents: Vec<_> = self.lock_state().agents.values().cloned().collect();
-        let map: std::collections::HashMap<_, _> = agents
+    fn cascade_parent_pause(&self, ancestor: &SessionTarget, paused: bool) {
+        let map: std::collections::HashMap<_, _> = self
+            .all_sessions()
             .into_iter()
-            .flat_map(|a| a.session_handles())
             .map(|s| {
                 let l = s.delegation_pause_link();
                 (l.0, (s, l.1, l.2))
             })
             .collect();
         for (sref, (ctrl, parent, _)) in &map {
-            if sref == ancestor {
+            if sref.session_id == ancestor.session_id {
                 continue;
             }
             let (mut cur, mut blocked, mut steps) = (parent.as_ref(), false, 0usize);
             while let Some(c) = cur {
-                if c == ancestor {
+                if c.session_id == ancestor.session_id {
                     if paused || !blocked {
                         ctrl.set_parent_paused(paused);
                     }
@@ -147,7 +148,7 @@ impl Host {
         req: SessionCloseRequest,
     ) -> Result<SessionCloseReceipt, Fault> {
         let (agent, sid) = (
-            self.agent(c, &req.target.agent_id)?,
+            self.agent(c, &self.session(c, &req.target)?.agent_id())?,
             req.target.session_id.clone(),
         );
         let receipt = agent.close_session(c, &sid, req)?;

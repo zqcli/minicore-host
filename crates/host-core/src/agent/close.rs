@@ -1,4 +1,4 @@
-//! Agent-owned Session close orchestration and default-metadata barrier.
+//! Agent-owned Session close orchestration.
 use super::*;
 
 impl AgentOwner {
@@ -6,15 +6,7 @@ impl AgentOwner {
         self: &Arc<Self>,
         child: &Arc<SessionController>,
         operation: &OperationId,
-        report_default_err: bool,
     ) -> Result<(), (Fault, bool)> {
-        if self.store().is_some() {
-            self.clear_default_before_close(&child.id, operation)
-                .await
-                .map_err(|fault| (fault, report_default_err))?;
-        } else {
-            self.clear_default_if(&child.id);
-        }
         child
             .finish_close_owned(Some(operation))
             .await
@@ -67,18 +59,10 @@ impl AgentOwner {
                         "Session deletion already owns its cleanup",
                     ));
                 }
-                if let Some(fault) = state.load_failures.get(id) {
-                    return Err(fault.clone());
-                }
-                let child = state.sessions.get(id).cloned().ok_or_else(|| {
-                    Fault::new(
-                        FaultKind::AgentSessionNotFound,
-                        "Session does not belong to this Agent",
-                    )
-                })?;
+                let child = self.session(id)?;
                 (child, state.close_running.insert(id.clone()))
             };
-            let receipt = match child.begin_close_owned(request.operation_id) {
+            let receipt = match child.begin_close_owned(request.operation_id, request.binding) {
                 Ok((receipt, records)) => {
                     diagnostics.extend(records);
                     receipt
@@ -104,9 +88,8 @@ impl AgentOwner {
             let (owner, id, task_id) = (Arc::clone(self), id.clone(), id.clone());
             let task = runtime.spawn(
                 async move {
-                    if let Err((fault, logged)) = owner
-                        .finish_close_and_retire(&child, &operation, true)
-                        .await
+                    if let Err((fault, logged)) =
+                        owner.finish_close_and_retire(&child, &operation).await
                     {
                         if !logged {
                             owner
@@ -133,7 +116,6 @@ impl AgentOwner {
             self.lock_state().close_tasks.insert(task_id, task);
             return Ok(receipt);
         }
-        self.clear_default_if(id);
         if child.release_closed_immediately_owned() == Ok(true) {
             if let Ok(host) = self.access.host_owned() {
                 host.record_ephemeral_usage_in_memory(&child);

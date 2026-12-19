@@ -42,20 +42,12 @@ impl AgentOwner {
                         "Session cleanup already has a direct owner",
                     ));
                 }
-                if let Some(f) = s.load_failures.get(id) {
-                    return Err(f.clone());
-                }
-                let child = s.sessions.get(id).cloned().ok_or_else(|| {
-                    err(
-                        FaultKind::AgentSessionNotFound,
-                        "Session does not belong to Agent",
-                    )
-                })?;
+                let child = self.session(id)?;
                 s.deleting_sessions.insert(id.clone());
                 child
             };
             let (accepted, mut diags) = child
-                .claim_delete_owned(req.close, &req.operation_id)
+                .claim_delete_owned(req.close, &req.operation_id, req.binding)
                 .inspect_err(|_| {
                     self.lock_state().deleting_sessions.remove(id);
                 })?;
@@ -129,23 +121,13 @@ impl AgentOwner {
         if close {
             child.begin_delete_close_owned();
         }
-        let res = async {
-            if self.store().is_some() {
-                self.clear_default_before_close(&child.id, op)
-                    .await
-                    .map_err(|f| (f, true))?;
-            } else {
-                self.clear_default_if(&child.id);
-            }
-            child.delete_data_owned(Some(op)).await.map_err(|f| {
-                (
-                    f.clone(),
-                    child.storage_mode() == StorageMode::Persistent
-                        && f.kind() == Some(FaultKind::HostStorageUnavailable),
-                )
-            })
-        }
-        .await;
+        let res = child.delete_data_owned(Some(op)).await.map_err(|f| {
+            (
+                f.clone(),
+                child.storage_mode() == StorageMode::Persistent
+                    && f.kind() == Some(FaultKind::HostStorageUnavailable),
+            )
+        });
         res.unwrap_or_else(|(error, logged)| {
             if !logged {
                 self.session_delete_failed_record(&child.id, child.storage_mode(), op, &error)
@@ -180,7 +162,8 @@ impl AgentOwner {
                 "Agent still owns active work",
             ));
         }
-        if !s.load_failures.is_empty() {
+        let children = self.session_handles();
+        if !self.access.host_owned()?.failures_for(&self.id).is_empty() {
             return Err(err(
                 FaultKind::AgentDeleteInvalid,
                 "unavailable retained Sessions block deletion",
@@ -188,7 +171,7 @@ impl AgentOwner {
         }
         match scope {
             AgentDeleteScope::Empty {}
-                if s.info.lifecycle != AgentLifecycle::Stopped || !s.sessions.is_empty() =>
+                if s.info.lifecycle != AgentLifecycle::Stopped || !children.is_empty() =>
             {
                 return Err(err(
                     FaultKind::AgentDeleteInvalid,
@@ -197,7 +180,7 @@ impl AgentOwner {
             }
             AgentDeleteScope::Sessions { session_ids, close } => {
                 if session_ids.iter().collect::<BTreeSet<_>>()
-                    != s.sessions.keys().collect::<BTreeSet<_>>()
+                    != children.iter().map(|c| &c.id).collect::<BTreeSet<_>>()
                 {
                     return Err(err(
                         FaultKind::AgentDeleteInvalid,
@@ -236,7 +219,7 @@ impl AgentOwner {
             sessions: Vec::new(),
             data: DataDeletion::Pending {},
         });
-        let children: Vec<_> = s.sessions.values().cloned().collect();
+
         drop(s);
         if matches!(scope, AgentDeleteScope::Sessions { close: true, .. }) {
             for c in &children {
@@ -311,7 +294,13 @@ impl AgentOwner {
             if close {
                 c.begin_delete_close_owned();
             } else {
-                c.set_agent_enabled(false, Some(op));
+                c.on_agent_enabled_changed(
+                    &self.id,
+                    c.binding_revision(),
+                    self.lifecycle_epoch(),
+                    false,
+                    Some(op),
+                );
             }
         }
         self.lock_state()
@@ -375,7 +364,8 @@ impl AgentOwner {
         }
         let tasks = {
             let mut s = self.lock_state();
-            if !s.sessions.is_empty() || s.creating != 0 || !s.close_running.is_empty() {
+            if !self.session_handles().is_empty() || s.creating != 0 || !s.close_running.is_empty()
+            {
                 drop(s);
                 let f = err(
                     FaultKind::AgentDeleteFailed,
@@ -412,11 +402,7 @@ impl AgentOwner {
         };
         self.release_owner_handles();
         let mut s = self.lock_state();
-        (
-            s.resources_released,
-            s.info.lifecycle,
-            s.info.default_session_id,
-        ) = (true, AgentLifecycle::Retired, None);
+        (s.resources_released, s.info.lifecycle) = (true, AgentLifecycle::Retired);
         s.info.deletion.as_mut().expect("accepted deletion").data = data;
         s.creations.clear();
         Ok(())

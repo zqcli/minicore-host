@@ -15,7 +15,6 @@ impl AgentOwner {
                 mode: info.mode,
                 lifecycle: info.lifecycle,
                 config_revision: info.config_revision,
-                default_session_id: info.default_session_id.clone(),
                 deletion: info.deletion.as_ref().map(|deletion| deletion.data.clone()),
                 sessions: Vec::new(),
             })
@@ -32,27 +31,20 @@ impl AgentOwner {
         request: &SessionListRequest,
     ) -> Result<SessionListPage, Fault> {
         crate::discovery::validate_list_limit(request.limit)?;
-        // Snapshot direct children, then query each only after releasing the
-        // Agent lock. Selection is from summaries, never cloned full configs.
-        use std::ops::Bound::{Excluded, Unbounded};
-        let children: Vec<_> = self.access.read(caller, || {
-            let start = request.cursor.as_ref().map_or(Unbounded, Excluded);
-            Ok(self
-                .state
-                .lock()
-                .expect("Agent mutex poisoned")
-                .sessions
-                .range((start, Unbounded))
-                .map(|(_, child)| child.clone())
-                .collect())
-        })?;
+        let children = self.list_sessions(caller)?.into_iter().filter(|child| {
+            request
+                .cursor
+                .as_ref()
+                .is_none_or(|cursor| &child.id > cursor)
+        });
         let mut items = Vec::new();
         let mut next_cursor = None;
         for child in children {
             let Some(summary) = child.summary(caller)? else {
                 continue;
             };
-            if request.mode.is_some_and(|mode| summary.mode != mode)
+            if summary.agent_id != self.id
+                || request.mode.is_some_and(|mode| summary.mode != mode)
                 || request
                     .lifecycle
                     .is_some_and(|lifecycle| summary.lifecycle != lifecycle)

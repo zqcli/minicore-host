@@ -46,7 +46,7 @@ impl AgentOwner {
                     s.info.lifecycle = AgentLifecycle::Stopping;
                 }
             }
-            let children: Vec<_> = s.sessions.values().cloned().collect();
+            let children: Vec<_> = self.session_handles();
             let diag = self.lifecycle_record(
                 "agent.host_shutdown_started",
                 if force { "stopping" } else { "draining" },
@@ -78,11 +78,7 @@ impl AgentOwner {
                 && s.close_running.is_empty()
                 && !s.deleting
                 && s.deleting_sessions.is_empty();
-            (
-                s.sessions.values().cloned().collect::<Vec<_>>(),
-                settled,
-                fault,
-            )
+            (self.session_handles(), settled, fault)
         };
         let mut res = AgentShutdownStatus {
             drained: settled,
@@ -117,10 +113,7 @@ impl AgentOwner {
             if s.resources_released {
                 return Ok(());
             }
-            (
-                s.sessions.values().cloned().collect::<Vec<_>>(),
-                s.info.mode,
-            )
+            (self.session_handles(), s.info.mode)
         };
         for c in children {
             c.release_host_resources_owned().await?;
@@ -144,7 +137,6 @@ impl AgentOwner {
         s.resources_released = true;
         if s.info.mode == StorageMode::Memory {
             s.creations.clear();
-            s.info.default_session_id = None;
             s.info.lifecycle = AgentLifecycle::Retired;
         } else if !matches!(
             s.info.lifecycle,

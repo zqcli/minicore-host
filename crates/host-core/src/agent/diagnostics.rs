@@ -157,7 +157,7 @@ impl AgentOwner {
             d,
         )
     }
-    pub(super) fn recovery_item_failed_record(&self, id: &SessionId, f: &Fault) -> Record {
+    pub(crate) fn recovery_item_failed_record(&self, id: &SessionId, f: &Fault) -> Record {
         rec!(RECOVERY_ITEM_FAILED, self.d(Some(id), None).fault(f), "item_kind" => "session")
     }
     pub(super) fn session_close_failed_record(

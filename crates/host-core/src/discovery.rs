@@ -75,7 +75,6 @@ pub struct AgentSummary {
     pub mode: StorageMode,
     pub lifecycle: AgentLifecycle,
     pub config_revision: ConfigRevision,
-    pub default_session_id: Option<SessionId>,
     pub deletion: Option<DataDeletion>,
     pub sessions: Vec<SessionSummary>,
 }
@@ -99,6 +98,7 @@ pub struct SessionListPage {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionSummary {
+    pub binding_revision: BindingRevision,
     pub created_at: Timestamp,
     pub last_activity_at: Timestamp,
     pub workspace: Option<WorkspaceRef>,

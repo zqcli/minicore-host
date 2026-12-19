@@ -23,7 +23,7 @@ impl Host {
             Ok(Arc::clone(&self.configuration.snapshot().directories))
         })?;
         let ws = match req.workspace_session.as_ref() {
-            Some(t) if req.include_files => self.session_info(c, t)?.config.workspace,
+            Some(t) if req.include_files => self.session_info(c, &t.into())?.config.workspace,
             _ => None,
         };
         let res = tokio::task::spawn_blocking(move || match ws {

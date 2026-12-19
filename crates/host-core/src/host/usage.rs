@@ -24,8 +24,8 @@ impl SessionUsageSink for Host {
         }
     }
 
-    fn ingested_position(&self, agent_id: &AgentId, session_id: &SessionId) -> Option<u64> {
-        self.ledger().ingested_position(agent_id, session_id)
+    fn ingested_position(&self, session_id: &SessionId) -> Option<u64> {
+        self.ledger().ingested_position(session_id)
     }
 }
 
@@ -76,11 +76,11 @@ impl Host {
         if self.ledger().is_ready() {
             return Ok(false);
         }
-        let _io = self.usage_io_lock.lock().await;
+        let mut io = Arc::clone(&self.usage_io_lock).lock_owned().await;
         if self.ledger().is_ready() {
             return Ok(false);
         }
-        let Some(root) = self.data_root_path() else {
+        let Some(store) = self.store() else {
             self.ledger()
                 .load_if_needed(None)
                 .map_err(usage_storage_fault)?;
@@ -88,23 +88,36 @@ impl Host {
         };
         let needs_read = self.ledger().load_state == crate::usage::LedgerLoadState::Unloaded;
         if needs_read {
-            let path = root.clone();
-            let loaded = tokio::task::spawn_blocking(move || read_index_file(&path))
-                .await
-                .map_err(|_| {
-                    Fault::new(
-                        FaultKind::HostStorageUnavailable,
-                        "usage storage worker did not return a confirmed result",
-                    )
-                })?
-                .map_err(usage_storage_fault)?;
+            let (guard, loaded) =
+                tokio::task::spawn_blocking(move || (io, read_index_file(store.canonical_path())))
+                    .await
+                    .map_err(|_| {
+                        Fault::new(
+                            FaultKind::HostStorageUnavailable,
+                            "usage storage worker did not return a confirmed result",
+                        )
+                    })?;
+            io = guard;
+            let loaded = loaded.map_err(usage_storage_fault)?;
+            // Restore each binding's label clock before replaying pending facts
+            // or collecting current labels from the recovered controllers.
+            if let Some(index) = &loaded {
+                for session in self.all_sessions() {
+                    if let Some(entry) = index.get(session.id.as_str())
+                        && !entry.deleted
+                        && entry.binding_revision == session.published_binding_revision()
+                    {
+                        session.seed_metadata_revision(entry.metadata_revision);
+                    }
+                }
+            }
             if self.ledger().apply_loaded_index(loaded) {
                 return Ok(false);
             }
         }
-        let agents: Vec<_> = self.lock_state().agents.values().cloned().collect();
-        self.catch_up_cold_usage(&agents).await;
+        self.catch_up_cold_usage().await;
         self.ledger().finish_bootstrap();
+        drop(io);
         Ok(true)
     }
 
@@ -132,32 +145,29 @@ impl Host {
             return;
         };
         if !bootstrapped {
-            let agents: Vec<_> = self.lock_state().agents.values().cloned().collect();
-            self.catch_up_cold_usage(&agents).await;
+            self.catch_up_cold_usage().await;
         }
         if self.ledger().dirty {
             let _ = self.flush_usage_barrier().await;
         }
     }
 
-    async fn catch_up_cold_usage(&self, agents: &[Arc<AgentOwner>]) {
-        for agent in agents {
-            let name = agent.name_owned();
-            for s in agent.session_handles() {
-                if s.storage_mode() != StorageMode::Persistent {
-                    continue;
-                }
-                let Some(labels) = s.usage_retention_labels(Some(name.clone())) else {
-                    continue;
-                };
-                // Activity labels may reach disk before the corresponding history.
-                // Reconcile after the ledger's confirmed position, not the activity timestamp.
-                let ingested = self.ingested_position(&s.agent_id, &s.id).unwrap_or(0);
-                match s.usage_cold_records(ingested).await {
-                    Ok(Some(recs)) => self.ledger().record_facts(&labels, recs),
-                    Ok(None) => {}
-                    Err(fault) => s.usage_recovery_failed(fault),
-                }
+    async fn catch_up_cold_usage(&self) {
+        for s in self.all_sessions() {
+            if s.storage_mode() != StorageMode::Persistent {
+                continue;
+            }
+            let Some(mut labels) = s.usage_retention_labels(None) else {
+                continue;
+            };
+            labels.agent_name = self.agent_name_owned(&labels.agent_id);
+            // Activity labels may reach disk before the corresponding history.
+            // Reconcile after the ledger's confirmed position, not the activity timestamp.
+            let ingested = self.ingested_position(&s.id).unwrap_or(0);
+            match s.usage_cold_records(ingested).await {
+                Ok(Some(recs)) => self.ledger().record_facts(&labels, recs),
+                Ok(None) => self.ledger().sync_labels(&labels),
+                Err(fault) => s.usage_recovery_failed(fault),
             }
         }
     }
@@ -213,8 +223,7 @@ impl Host {
             self.usage_retention_failed_record(session, &fault).emit();
             return;
         }
-        self.ledger()
-            .retire_ephemeral(&session.agent_id, &session.id);
+        self.ledger().retire_ephemeral(&session.id);
         if let Err(err) = self.flush_usage_barrier().await {
             self.usage_retention_failed_record(session, &usage_storage_fault(err))
                 .emit();
@@ -222,15 +231,14 @@ impl Host {
     }
 
     pub(crate) fn record_ephemeral_usage_in_memory(&self, session: &SessionController) {
-        self.ledger()
-            .retire_ephemeral(&session.agent_id, &session.id);
+        self.ledger().retire_ephemeral(&session.id);
     }
 
     pub(crate) async fn retain_deleted_session_usage(
         &self,
         session: &SessionController,
     ) -> Result<(), Fault> {
-        let key = UsageLedger::session_key(&session.agent_id, &session.id);
+        let key = UsageLedger::session_key(&session.id);
         self.ensure_usage_ready_owned().await.map_err(|e| {
             Fault::new(
                 FaultKind::SessionDeleteFailed,
@@ -240,7 +248,7 @@ impl Host {
         if session.storage_mode() == StorageMode::Persistent
             && let Some(records) = session.usage_cold_records(0).await?
             && let Some(labels) =
-                session.usage_retention_labels(self.agent_name_owned(&session.agent_id))
+                session.usage_retention_labels(self.agent_name_owned(&session.agent_id()))
         {
             self.ledger().record_facts(&labels, records);
         }
@@ -250,7 +258,7 @@ impl Host {
                 .sessions
                 .get(&key)
                 .is_some_and(|e| e.has_usage_records());
-            ledger.anonymize_deleted(&session.agent_id, &session.id);
+            ledger.anonymize_deleted(&session.id);
             had_usage
         };
         if let Err(err) = self.flush_usage_barrier().await {
@@ -266,11 +274,14 @@ impl Host {
         Ok(())
     }
 
-    pub(super) async fn anonymize_deleted_agent_usage(&self, agent_id: &AgentId) {
+    pub(super) async fn anonymize_deleted_agent_usage(
+        &self,
+        deleted: &std::collections::BTreeSet<SessionId>,
+    ) {
         if self.data_root_path().is_some() && self.ensure_usage_ready_owned().await.is_err() {
             return;
         }
-        self.ledger().anonymize_deleted_agent(agent_id);
+        self.ledger().anonymize_deleted_agent(deleted);
         let _ = self.flush_usage_barrier().await;
     }
 
@@ -279,21 +290,21 @@ impl Host {
         caller: &CallerContext,
         req: UsageQueryRequest,
     ) -> Result<UsageQueryResult, Fault> {
-        let agents: Vec<_> = self.access.read(caller, || {
-            Ok(self.lock_state().agents.values().cloned().collect())
-        })?;
+        self.access.read(caller, || Ok(()))?;
         let was_ready = self.ledger().is_ready();
         self.ensure_usage_ready_owned().await?;
         if !was_ready && self.ledger().dirty {
             self.schedule_usage_flush();
         }
         let mut extra = Vec::new();
-        for a in agents {
-            let name = a.name_owned();
-            for s in a.session_handles() {
-                if let Some(labels) = s.usage_query_labels(&req, &name)? {
-                    extra.push(labels);
+        for session in self.all_sessions() {
+            let agent = session.published_agent_id();
+            let name = self.agent_name_owned(&agent).unwrap_or_default();
+            if let Some(mut labels) = session.usage_query_labels(&req, &name)? {
+                if labels.agent_id != agent || name.is_empty() {
+                    labels.agent_name = self.agent_name_owned(&labels.agent_id);
                 }
+                extra.push(labels);
             }
         }
         Ok(self.ledger().query(&req, now_unix_ms(), &extra))

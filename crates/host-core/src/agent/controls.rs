@@ -93,8 +93,6 @@ impl AgentOwner {
         let Some(next) = next else {
             return Ok(orig);
         };
-        let pdef = self.persisted_default(&orig.default_session_id)?;
-        self.commit_change(expected, next, pdef, Some(op), None)
-            .await
+        self.commit_change(expected, next, Some(op)).await
     }
 }

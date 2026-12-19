@@ -123,7 +123,10 @@ impl Host {
         c: &CallerContext,
         t: &SessionRef,
     ) -> Result<Option<SessionSummary>, Fault> {
-        self.session(c, t)?.summary(c)
+        Ok(self
+            .session(c, &t.into())?
+            .summary(c)?
+            .filter(|s| s.agent_id == t.agent_id))
     }
     pub fn list_sessions(
         &self,

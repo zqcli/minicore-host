@@ -3,7 +3,7 @@ use crate::configuration::OwnerResources;
 use crate::control::{CallerContext, ConnectionRegistry};
 use crate::session::SessionController;
 use crate::storage::{AgentRecord, AgentStore, PromptInheritance};
-use crate::types::{AgentInfo, SessionLoadFailure};
+use crate::types::AgentInfo;
 
 mod close;
 mod collaboration;
@@ -23,7 +23,7 @@ pub(crate) mod shutdown;
 use minicore_host_protocol::*;
 use std::collections::BTreeMap;
 use std::sync::{
-    Arc, Mutex, Weak,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
 use tracing::{Instrument, instrument::WithSubscriber};
@@ -45,14 +45,11 @@ pub(crate) struct AgentOwner {
     store: Mutex<Option<AgentStore>>,
     changed: Arc<tokio::sync::Notify>,
     root_lease: Mutex<Option<Arc<dyn Send + Sync>>>,
-    usage_sink: Mutex<Option<Weak<dyn crate::usage::SessionUsageSink>>>,
     metadata_io: tokio::sync::Mutex<()>,
 }
 pub(super) struct AgentState {
     info: AgentInfo,
-    sessions: BTreeMap<SessionId, Arc<SessionController>>,
-    reclaimed_sessions: std::collections::BTreeSet<SessionId>,
-    load_failures: BTreeMap<SessionId, Fault>,
+    lifecycle_epoch: u64,
     creations: BTreeMap<SessionId, SessionCreateReceipt>,
     create_tasks: BTreeMap<SessionId, tokio::task::JoinHandle<()>>,
     creating: usize,
@@ -66,7 +63,6 @@ pub(super) struct AgentState {
     metadata_task: Option<tokio::task::JoinHandle<()>>,
     #[cfg(test)]
     metadata_save_gate: Option<Arc<metadata::AgentMetadataSaveGate>>,
-    record_base: Option<AgentRecord>,
     closing: std::collections::BTreeSet<SessionId>,
     close_tasks: BTreeMap<SessionId, tokio::task::JoinHandle<()>>,
     close_running: std::collections::BTreeSet<SessionId>,
@@ -105,21 +101,10 @@ impl AgentOwner {
             lifecycle: AgentLifecycle::Active,
             config_revision: 0,
             config,
-            default_session_id: None,
         };
-        Self::build_owner(
-            info,
-            incarnation,
-            access,
-            resources,
-            None,
-            None,
-            None,
-            false,
-        )
+        Self::build_owner(info, incarnation, access, resources, None, None, false)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn build_owner(
         info: AgentInfo,
         incarnation: HostIncarnation,
@@ -127,7 +112,6 @@ impl AgentOwner {
         resources: impl Into<OwnerResources>,
         store: Option<AgentStore>,
         root_lease: Option<Arc<dyn Send + Sync>>,
-        record_base: Option<AgentRecord>,
         creation_committed: bool,
     ) -> Arc<Self> {
         let prompts = (info.config.role.clone(), info.config.instructions.clone());
@@ -141,14 +125,11 @@ impl AgentOwner {
             agent_prompts: Arc::new(Mutex::new(prompts)),
             store: Mutex::new(store),
             root_lease: Mutex::new(root_lease),
-            usage_sink: Mutex::new(None),
             metadata_io: tokio::sync::Mutex::new(()),
             changed: Arc::new(tokio::sync::Notify::new()),
             state: Mutex::new(AgentState {
                 info,
-                sessions: BTreeMap::new(),
-                reclaimed_sessions: Default::default(),
-                load_failures: BTreeMap::new(),
+                lifecycle_epoch: 0,
                 creations: BTreeMap::new(),
                 create_tasks: BTreeMap::new(),
                 creating: 0,
@@ -162,7 +143,6 @@ impl AgentOwner {
                 metadata_task: None,
                 #[cfg(test)]
                 metadata_save_gate: None,
-                record_base,
                 closing: Default::default(),
                 close_tasks: BTreeMap::new(),
                 close_running: Default::default(),
@@ -200,21 +180,6 @@ impl AgentOwner {
         *self.root_lease.lock().expect("Agent lease mutex poisoned") = lease;
         self
     }
-    pub(crate) fn attach_usage_sink(&self, sink: Weak<dyn crate::usage::SessionUsageSink>) {
-        *self
-            .usage_sink
-            .lock()
-            .expect("Agent usage sink mutex poisoned") = Some(sink.clone());
-        for session in self.session_handles() {
-            session.attach_usage_sink(sink.clone());
-        }
-    }
-    pub(super) fn usage_sink(&self) -> Option<Weak<dyn crate::usage::SessionUsageSink>> {
-        self.usage_sink
-            .lock()
-            .expect("Agent usage sink mutex poisoned")
-            .clone()
-    }
     pub(crate) fn with_change_signal(
         mut self: Arc<Self>,
         changed: Arc<tokio::sync::Notify>,
@@ -233,59 +198,33 @@ impl AgentOwner {
         })
     }
     pub(crate) fn session(&self, id: &SessionId) -> Result<Arc<SessionController>, Fault> {
-        let state = self.state.lock().expect("Agent mutex poisoned");
-        if let Some(fault) = state.load_failures.get(id) {
-            return Err(fault.clone());
-        }
-        if state.reclaimed_sessions.contains(id) {
+        let session = self.access.host_owned()?.lookup_session(id)?;
+        if session.published_agent_id() != self.id {
             return Err(Fault::new(
                 FaultKind::AgentSessionNotFound,
-                "memory Session has been reclaimed",
+                "Session is bound to another Agent",
             ));
         }
-        state.sessions.get(id).cloned().ok_or_else(|| {
-            Fault::new(
-                FaultKind::AgentSessionNotFound,
-                "Session does not belong to this Agent",
-            )
-        })
-    }
-
-    pub(crate) fn default_session(&self) -> Result<Arc<SessionController>, Fault> {
-        let state = self.state.lock().expect("Agent mutex poisoned");
-        let id = state.info.default_session_id.as_ref().ok_or_else(|| {
-            Fault::new(
-                FaultKind::AgentDefaultSessionUnavailable,
-                "Agent has no default Session",
-            )
-        })?;
-        state.sessions.get(id).cloned().ok_or_else(|| {
-            Fault::new(
-                FaultKind::AgentDefaultSessionUnavailable,
-                "Agent default Session is unavailable",
-            )
-        })
+        Ok(session)
     }
     pub(crate) fn list_sessions(
         &self,
         caller: &CallerContext,
     ) -> Result<Vec<Arc<SessionController>>, Fault> {
-        self.access.read(caller, || {
-            Ok(self
-                .state
-                .lock()
-                .expect("Agent mutex poisoned")
-                .sessions
-                .values()
-                .cloned()
-                .collect())
-        })
+        self.access.read(caller, || Ok(self.session_handles()))
     }
-    pub(crate) fn clear_default_if(&self, id: &SessionId) {
-        let mut state = self.state.lock().expect("Agent mutex poisoned");
-        if state.info.default_session_id.as_ref() == Some(id) {
-            state.info.default_session_id = None;
+    pub(crate) fn lifecycle_epoch(&self) -> u64 {
+        self.lock_state().lifecycle_epoch
+    }
+    pub(crate) fn binding_info(&self) -> Result<AgentInfo, Fault> {
+        let s = self.lock_state();
+        if s.metadata_saving != 0 || s.deleting || s.retirement_joining || s.resources_released {
+            return Err(Fault::new(
+                FaultKind::AgentLifecycleUnavailable,
+                "Agent is changing",
+            ));
         }
+        Ok(s.info.clone())
     }
     pub(crate) fn set_enabled(
         self: &Arc<Self>,
@@ -295,6 +234,9 @@ impl AgentOwner {
     ) -> Result<Option<AgentEnabledReceipt>, Fault> {
         let span = self.diagnostic_context().span();
         let (children, receipt, diagnostic) = self.access.accept(caller, || {
+            let host = self.access.host_owned()?;
+            let gate = host.coordinate();
+            gate.ensure_unpinned(&self.id)?;
             if enabled {
                 self.access.ensure_execution_owned()?;
             }
@@ -331,13 +273,19 @@ impl AgentOwner {
                 let receipt = self.enabled_receipt(&state, operation.clone(), enabled);
                 return Ok((None, receipt, None));
             }
+            state.lifecycle_epoch = state.lifecycle_epoch.checked_add(1).ok_or_else(|| {
+                Fault::new(
+                    FaultKind::AgentInternalUnexpected,
+                    "lifecycle epoch exhausted",
+                )
+            })?;
             self.enabled.store(enabled, Ordering::SeqCst);
             state.info.lifecycle = if enabled {
                 AgentLifecycle::Active
             } else {
                 AgentLifecycle::Stopping
             };
-            let children = state.sessions.values().cloned().collect::<Vec<_>>();
+            let epoch = state.lifecycle_epoch;
             let diagnostic = self.lifecycle_record(
                 if enabled {
                     "agent.started"
@@ -349,14 +297,24 @@ impl AgentOwner {
                 operation.clone(),
             );
             let receipt = self.enabled_receipt(&state, operation.clone(), enabled);
-            Ok((Some(children), receipt, Some(diagnostic)))
+            drop(state);
+            drop(gate);
+            let children = self
+                .session_handles()
+                .into_iter()
+                .map(|c| {
+                    let revision = c.published_binding_revision();
+                    (c, revision)
+                })
+                .collect::<Vec<_>>();
+            Ok((Some((epoch, children)), receipt, Some(diagnostic)))
         })?;
         crate::diagnostics::emit(diagnostic);
-        let Some(children) = children else {
+        let Some((epoch, children)) = children else {
             return Ok(receipt);
         };
-        for child in &children {
-            child.set_agent_enabled(enabled, operation.as_ref());
+        for (child, revision) in &children {
+            child.on_agent_enabled_changed(&self.id, *revision, epoch, enabled, operation.as_ref());
         }
         if enabled {
             return Ok(receipt);
@@ -367,7 +325,7 @@ impl AgentOwner {
             .expect("Agent mutex poisoned")
             .executor
             .clone()
-            .or_else(|| children.iter().find_map(|child| child.executor()));
+            .or_else(|| children.iter().find_map(|(child, _)| child.executor()));
         if self.stop_settled(operation.clone()) {
             return Ok(receipt);
         }
@@ -383,14 +341,7 @@ impl AgentOwner {
                     let notified = owner.changed.notified();
                     tokio::pin!(notified);
                     notified.as_mut().enable();
-                    let children = owner
-                        .state
-                        .lock()
-                        .expect("Agent mutex poisoned")
-                        .sessions
-                        .values()
-                        .cloned()
-                        .collect::<Vec<_>>();
+                    let children = owner.session_handles();
                     for child in children {
                         child.wait_quiescent_owned().await;
                     }
@@ -416,7 +367,8 @@ impl AgentOwner {
             {
                 return false;
             }
-            state.sessions.values().cloned().collect::<Vec<_>>()
+            drop(state);
+            self.session_handles()
         };
         if !children.iter().all(|child| child.is_quiescent_owned()) {
             return false;
@@ -473,12 +425,9 @@ impl AgentOwner {
         );
     }
     pub(crate) fn session_handles(&self) -> Vec<Arc<SessionController>> {
-        self.state
-            .lock()
-            .expect("Agent mutex poisoned")
-            .sessions
-            .values()
-            .cloned()
-            .collect()
+        self.access
+            .host_owned()
+            .map(|h| h.bound_sessions(&self.id))
+            .unwrap_or_default()
     }
 }

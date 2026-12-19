@@ -65,7 +65,7 @@ impl AgentOwner {
                     }
                 }
             } else {
-                match child.begin_close_owned(operation.clone()) {
+                match child.begin_close_owned(operation.clone(), BindingExpectation::Current {}) {
                     Ok((_, records)) => records,
                     Err(error) => {
                         if first {
@@ -84,9 +84,8 @@ impl AgentOwner {
                 let task = runtime.spawn(
                     async move {
                         target.handoff_delegation_owned();
-                        if let Err((fault, _)) = owner
-                            .finish_close_and_retire(&target, &operation, false)
-                            .await
+                        if let Err((fault, _)) =
+                            owner.finish_close_and_retire(&target, &operation).await
                         {
                             target.set_close_fault(fault);
                         }

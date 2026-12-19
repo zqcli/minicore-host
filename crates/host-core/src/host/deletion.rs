@@ -11,7 +11,10 @@ impl Host {
         c: &CallerContext,
         req: SessionDeleteRequest,
     ) -> Result<SessionDeleteReceipt, Fault> {
-        let (aid, sid) = (req.target.agent_id.clone(), req.target.session_id.clone());
+        let (aid, sid) = (
+            self.session(c, &req.target)?.agent_id(),
+            req.target.session_id.clone(),
+        );
         let receipt = self.agent(c, &aid)?.delete_session(c, &sid, req)?;
         self.ensure_retirement_watch();
         Ok(receipt)
@@ -33,6 +36,8 @@ impl Host {
         })?;
         let aid = req.target.agent_id.clone();
         let (receipt, diags) = self.access.accept_execution(c, || {
+            let gate = self.coordinate();
+            gate.ensure_removable(&aid)?;
             let agent = {
                 let s = self.lock_state();
                 if !matches!(
@@ -72,9 +77,10 @@ impl Host {
             s.deleting += 1;
             let task = rt.spawn(
                 async move {
+                    let deleted = children.iter().map(|s| s.id.clone()).collect();
                     agent.delete_agent_owned(req.scope, children, op).await;
                     if agent.retired_mode_owned().is_some() {
-                        owner.anonymize_deleted_agent_usage(&task_id).await;
+                        owner.anonymize_deleted_agent_usage(&deleted).await;
                     }
                     owner.remove_retired_agents_owned();
                     {

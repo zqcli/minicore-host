@@ -1,0 +1,129 @@
+use super::*;
+use std::collections::{HashMap, HashSet};
+
+#[derive(Default)]
+pub(super) struct SessionRegistry {
+    sessions: HashMap<SessionId, Arc<SessionController>>,
+    session_load_failures: BTreeMap<SessionId, (AgentId, Fault)>,
+    reclaimed_sessions: HashSet<SessionId>,
+}
+
+#[derive(Clone)]
+pub(super) struct PendingReconcile {
+    pub session_id: SessionId,
+    pub from_agent_id: AgentId,
+    pub to_agent_id: AgentId,
+    pub operation_id: OperationId,
+}
+
+#[derive(Default)]
+pub(crate) struct HostCoordinationLock {
+    pub(super) next_barrier: u64,
+    pub(super) rebind_reservations: HashSet<SessionId>,
+    pub(super) pinned_agents: HashSet<AgentId>,
+    pub(super) pending_reconciles: HashMap<SessionId, PendingReconcile>,
+}
+impl HostCoordinationLock {
+    pub(crate) fn ensure_unpinned(&self, id: &AgentId) -> Result<(), Fault> {
+        if self.pinned_agents.contains(id) {
+            return Err(Fault::new(
+                FaultKind::SessionBusy,
+                "Agent is reserved for Session rebinding",
+            ));
+        }
+        Ok(())
+    }
+    pub(crate) fn ensure_removable(&self, id: &AgentId) -> Result<(), Fault> {
+        self.ensure_unpinned(id)?;
+        if self
+            .pending_reconciles
+            .values()
+            .any(|p| &p.from_agent_id == id || &p.to_agent_id == id)
+        {
+            return Err(Fault::new(
+                FaultKind::SessionReconcileRequired,
+                "Agent participates in an unresolved Session binding",
+            ));
+        }
+        Ok(())
+    }
+}
+impl Host {
+    pub(crate) fn coordinate(&self) -> std::sync::MutexGuard<'_, HostCoordinationLock> {
+        self.coordination
+            .lock()
+            .expect("Host coordination poisoned")
+    }
+    fn registry(&self) -> std::sync::MutexGuard<'_, SessionRegistry> {
+        self.sessions.lock().expect("Session registry poisoned")
+    }
+    pub(crate) fn lookup_session(&self, id: &SessionId) -> Result<Arc<SessionController>, Fault> {
+        let r = self.registry();
+        if let Some((_, f)) = r.session_load_failures.get(id) {
+            return Err(f.clone());
+        }
+        r.sessions.get(id).cloned().ok_or_else(|| {
+            Fault::new(
+                FaultKind::AgentSessionNotFound,
+                if r.reclaimed_sessions.contains(id) {
+                    "Session was reclaimed"
+                } else {
+                    "Session is not retained"
+                },
+            )
+        })
+    }
+    pub(super) fn recovery_counts(&self) -> (u64, u64) {
+        let r = self.registry();
+        (
+            r.sessions.len() as u64,
+            r.session_load_failures.len() as u64,
+        )
+    }
+    pub(super) fn all_sessions(&self) -> Vec<Arc<SessionController>> {
+        let mut v: Vec<_> = self.registry().sessions.values().cloned().collect();
+        v.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        v
+    }
+    pub(crate) fn bound_sessions(&self, agent: &AgentId) -> Vec<Arc<SessionController>> {
+        let mut sessions: Vec<_> = self
+            .registry()
+            .sessions
+            .values()
+            .filter(|s| &s.published_agent_id() == agent)
+            .cloned()
+            .collect();
+        sessions.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        sessions
+    }
+    pub(crate) fn register_session(&self, s: Arc<SessionController>) {
+        self.registry().sessions.insert(s.id.clone(), s);
+    }
+    pub(crate) fn remove_session(&self, s: &Arc<SessionController>) -> bool {
+        let mut r = self.registry();
+        if !r
+            .sessions
+            .get(&s.id)
+            .is_some_and(|current| Arc::ptr_eq(current, s))
+        {
+            return false;
+        }
+        r.reclaimed_sessions.insert(s.id.clone());
+        r.sessions.remove(&s.id);
+        true
+    }
+    pub(crate) fn register_failure(&self, id: SessionId, agent: AgentId, f: Fault) {
+        self.registry().session_load_failures.insert(id, (agent, f));
+    }
+    pub(crate) fn failures_for(&self, agent: &AgentId) -> Vec<SessionLoadFailure> {
+        self.registry()
+            .session_load_failures
+            .iter()
+            .filter(|(_, (owner, _))| owner == agent)
+            .map(|(id, (_, fault))| SessionLoadFailure {
+                session_id: id.clone(),
+                fault: fault.clone(),
+            })
+            .collect()
+    }
+}

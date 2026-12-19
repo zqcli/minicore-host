@@ -2,12 +2,12 @@ use super::*;
 use futures_util::FutureExt;
 
 impl AgentOwner {
-    fn empty_retire_ready(s: &AgentState) -> bool {
+    fn empty_retire_ready(&self, s: &AgentState) -> bool {
         !s.deleting
             && s.deleting_sessions.is_empty()
             && s.info.mode == StorageMode::Memory
             && s.creation_committed
-            && s.sessions.is_empty()
+            && self.session_handles().is_empty()
             && s.creating == 0
             && s.metadata_saving == 0
             && s.close_running.is_empty()
@@ -22,8 +22,7 @@ impl AgentOwner {
             s.closing
                 .iter()
                 .filter(|id| !s.close_running.contains(*id) && !s.deleting_sessions.contains(*id))
-                .filter_map(|id| s.sessions.get(id))
-                .cloned()
+                .filter_map(|id| self.session(id).ok())
                 .collect()
         };
         for child in children {
@@ -69,8 +68,15 @@ impl AgentOwner {
     }
     async fn join_empty_owner_tasks(&self) {
         let tasks = {
+            let Ok(host) = self.access.host_owned() else {
+                return;
+            };
+            let gate = host.coordinate();
+            if gate.ensure_removable(&self.id).is_err() {
+                return;
+            }
             let mut s = self.lock_state();
-            if !Self::empty_retire_ready(&s) {
+            if !self.empty_retire_ready(&s) {
                 return;
             }
             let tasks = AgentOwner::take_background_tasks(&mut s);
@@ -103,32 +109,33 @@ impl AgentOwner {
         child: &Arc<SessionController>,
         op: Option<&OperationId>,
     ) {
-        let removed = {
+        {
             let mut s = self.lock_state();
-            if !s
-                .sessions
-                .get(&child.id)
-                .is_some_and(|c| Arc::ptr_eq(c, child))
+            if !self
+                .access
+                .host_owned()
+                .is_ok_and(|h| h.remove_session(child))
             {
                 return;
             }
-            if s.info.default_session_id.as_ref() == Some(&child.id) {
-                s.info.default_session_id = None;
-            }
             s.closing.remove(&child.id);
             s.creations.remove(&child.id);
-            s.reclaimed_sessions.insert(child.id.clone());
-            s.sessions.remove(&child.id)
-        };
-        drop(removed);
+        }
         self.changed.notify_waiters();
         self.session_removed_record(&child.id, child.storage_mode(), op)
             .emit();
     }
     pub(crate) fn try_retire_empty_owned(&self, op: Option<&OperationId>) {
         let tasks = {
+            let Ok(host) = self.access.host_owned() else {
+                return;
+            };
+            let gate = host.coordinate();
+            if gate.ensure_removable(&self.id).is_err() {
+                return;
+            }
             let mut s = self.lock_state();
-            if !Self::empty_retire_ready(&s)
+            if !self.empty_retire_ready(&s)
                 || s.stop_task.as_ref().is_some_and(|t| !t.is_finished())
                 || s.create_tasks.values().any(|t| !t.is_finished())
                 || s.close_tasks.values().any(|t| !t.is_finished())
@@ -171,7 +178,6 @@ impl AgentOwner {
         {
             let mut s = self.lock_state();
             s.creations.clear();
-            s.info.default_session_id = None;
             s.resources_released = true;
             s.info.lifecycle = AgentLifecycle::Retired;
         }
@@ -185,12 +191,11 @@ impl AgentOwner {
             let children: Vec<_> = s
                 .closing
                 .iter()
-                .filter_map(|id| s.sessions.get(id))
-                .cloned()
+                .filter_map(|id| self.session(id).ok())
                 .collect();
             let empty = s.info.mode == StorageMode::Memory
                 && s.creation_committed
-                && s.sessions.is_empty()
+                && self.session_handles().is_empty()
                 && (s.creating != 0
                     || s.retirement_joining
                     || s.info.lifecycle == AgentLifecycle::Stopping);

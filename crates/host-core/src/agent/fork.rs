@@ -26,7 +26,36 @@ impl AgentOwner {
         self.resources_owned()?
             .current()?
             .ensure_driver(&info.config.source)?;
-        let records = session.export_for_fork(caller, req.turn_id.clone()).await?;
+        // Freeze the accepted source; export materializes proven legacy origins
+        // before branch selection renumbers physical record positions.
+        if info.agent_id != self.id
+            || matches!(req.binding,BindingExpectation::Revision{binding_revision} if binding_revision!=info.binding_revision)
+        {
+            return Err(Fault::new(
+                FaultKind::SessionBindingConflict,
+                "Session binding changed",
+            ));
+        }
+        let mut records = session
+            .export_for_fork(
+                caller,
+                req.turn_id.clone(),
+                BindingExpectation::Revision {
+                    binding_revision: info.binding_revision,
+                },
+            )
+            .await?;
+        // With no prior binding or inherited branch, all historical records
+        // without explicit provenance predate the first ownership change.
+        if info.binding_revision == 0 && info.forked_from.is_none() {
+            for row in &mut records {
+                row.execution.get_or_insert_with(|| HistoryExecutionOrigin {
+                    agent_id: info.agent_id.clone(),
+                    source: info.config.source.clone(),
+                    usage_scope: UsageScope::for_source(&info.config.source),
+                });
+            }
+        }
         let (op, placement, turn_id, len) = (
             req.operation_id.clone(),
             req.placement,
@@ -92,16 +121,16 @@ impl AgentOwner {
     ) -> Result<Arc<SessionController>, Fault> {
         if mode == StorageMode::Persistent {
             let store = self
+                .access
+                .host_owned()?
                 .store()
-                .as_ref()
                 .ok_or_else(|| {
                     Fault::new(
                         FaultKind::HostStorageUnavailable,
-                        "Agent has no persistent storage",
+                        "persistent Host is unavailable",
                     )
                 })?
-                .session(id.clone(), mode)
-                .map_err(|e| Fault::new(FaultKind::SessionHistoryWriteFailed, e.to_string()))?;
+                .session(id.clone(), mode);
             let now = Timestamp::now();
             let f = fork.as_ref();
             let data = SessionData {
@@ -120,7 +149,9 @@ impl AgentOwner {
                 prompt_inheritance,
                 parent: None,
                 delegation_root: None,
-                external_session: None,
+                binding_revision: 0,
+                legacy_origin: None,
+                external_continuity: ExternalContinuity::None {},
                 external_context: None,
                 closed: None,
             };
@@ -142,6 +173,7 @@ impl AgentOwner {
                 Arc::clone(&self.access),
                 self.resources_owned()?,
                 Arc::clone(&self.enabled),
+                self.lifecycle_epoch(),
                 false,
             ))
         } else {
@@ -155,7 +187,10 @@ impl AgentOwner {
                 self.resources_owned()?,
                 Arc::new(MemoryHistory::default()),
                 Vec::new(),
+                0,
                 Arc::clone(&self.enabled),
+                self.lifecycle_epoch(),
+                None,
             );
             match fork {
                 Some(f) => s

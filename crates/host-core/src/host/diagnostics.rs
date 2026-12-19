@@ -117,17 +117,11 @@ impl Host {
     pub(super) fn host_ready_record(&self, m: StorageMode) -> Record {
         let (agents, af) = {
             let s = self.lock_state();
-            (
-                s.agents.values().cloned().collect::<Vec<_>>(),
-                s.load_failures.len() as u64,
-            )
+            (s.agents.len(), s.load_failures.len() as u64)
         };
-        let (sl, sf) = agents.iter().fold((0u64, 0u64), |(l, f), a| {
-            let (al, af) = a.recovery_counts_owned();
-            (l + al as u64, f + af as u64)
-        });
+        let (sl, sf) = self.recovery_counts();
         let snap = self.configuration.snapshot();
-        rec!(HOST_READY, self.d(None, None), "mode" => mn(m), "agents_loaded" => agents.len() as u64, "agents_failed" => af, "sessions_loaded" => sl, "sessions_failed" => sf, "models_count" => snap.config.models.len() as u64, "tools_count" => snap.tools.len() as u64)
+        rec!(HOST_READY, self.d(None, None), "mode" => mn(m), "agents_loaded" => agents as u64, "agents_failed" => af, "sessions_loaded" => sl, "sessions_failed" => sf, "models_count" => snap.config.models.len() as u64, "tools_count" => snap.tools.len() as u64)
     }
     pub(super) fn recovery_item_failed_record(&self, aid: &AgentId, f: &Fault) -> Record {
         rec!(RECOVERY_ITEM_FAILED, self.d(None, Some(aid)).fault(f), "item_kind" => "agent")
@@ -244,7 +238,7 @@ impl Host {
     }
     pub(super) fn usage_retention_failed_record(&self, s: &SessionController, f: &Fault) -> Record {
         let mut ctx = self.diagnostic_context();
-        (ctx.agent_id, ctx.session_id) = (Some(s.agent_id.clone()), Some(s.id.clone()));
+        (ctx.agent_id, ctx.session_id) = (Some(s.agent_id()), Some(s.id.clone()));
         rec!(
             USAGE_RETENTION_FAILED,
             EventData::default().context(ctx).fault(f)

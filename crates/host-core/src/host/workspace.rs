@@ -21,7 +21,17 @@ macro_rules! ws_op {
             .map_err(workspace_fault)?;
         $ctx.check().map_err(workspace_fault)?;
         let data = $call.await.map_err(workspace_fault)?;
-        $self.workspace_result($c, $t, Some(info.config_revision), data)
+        $self.workspace_result(
+            $c,
+            SessionIdentity {
+                host_id: $self.id.clone(),
+                host_incarnation: $self.incarnation.clone(),
+                agent_id: info.agent_id,
+                session_id: info.id,
+            },
+            Some(info.config_revision),
+            data,
+        )
     }};
 }
 
@@ -29,13 +39,13 @@ impl Host {
     fn workspace_result<T>(
         &self,
         c: &CallerContext,
-        t: &SessionRef,
+        source: SessionIdentity,
         rev: Option<ConfigRevision>,
         data: T,
     ) -> std::result::Result<WorkspaceSnapshot<T>, Fault> {
         self.access.read(c, || {
             Ok(WorkspaceSnapshot {
-                source: self.session_identity(t),
+                source,
                 config_revision: rev,
                 data,
             })
@@ -44,7 +54,7 @@ impl Host {
     pub async fn workspace_files(
         &self,
         c: &CallerContext,
-        t: &SessionRef,
+        t: &SessionTarget,
         req: FilesRequest,
         ctx: QueryContext,
     ) -> std::result::Result<WorkspaceSnapshot<FilesResult>, Fault> {
@@ -53,7 +63,7 @@ impl Host {
     pub async fn workspace_status(
         &self,
         c: &CallerContext,
-        t: &SessionRef,
+        t: &SessionTarget,
         ctx: QueryContext,
     ) -> std::result::Result<WorkspaceSnapshot<StatusResult>, Fault> {
         ws_op!(self, c, t, ctx, ws => ws.status(ctx))
@@ -61,7 +71,7 @@ impl Host {
     pub async fn changes_list(
         &self,
         c: &CallerContext,
-        t: &SessionRef,
+        t: &SessionTarget,
         req: ChangesListRequest,
         ctx: QueryContext,
     ) -> std::result::Result<WorkspaceSnapshot<ChangesListResult>, Fault> {
@@ -70,13 +80,18 @@ impl Host {
         } else {
             let data = self.session_changes(c, t, req)?;
             ctx.check().map_err(workspace_fault)?;
-            self.workspace_result(c, t, None, data)
+            self.workspace_result(
+                c,
+                self.session_identity(self.session(c, t)?.as_ref()),
+                None,
+                data,
+            )
         }
     }
     pub async fn changes_diff(
         &self,
         c: &CallerContext,
-        t: &SessionRef,
+        t: &SessionTarget,
         req: DiffRequest,
         ctx: QueryContext,
     ) -> std::result::Result<WorkspaceSnapshot<DiffResult>, Fault> {
@@ -86,7 +101,7 @@ impl Host {
                 let rec = self.session_change_record(c, t, &req.change_ref)?;
                 self.workspace_result(
                     c,
-                    t,
+                    self.session_identity(self.session(c, t)?.as_ref()),
                     None,
                     diff_edit(rec, req, ctx).await.map_err(workspace_fault)?,
                 )
@@ -96,7 +111,7 @@ impl Host {
     pub fn session_changes(
         &self,
         c: &CallerContext,
-        t: &SessionRef,
+        t: &SessionTarget,
         req: ChangesListRequest,
     ) -> std::result::Result<ChangesListResult, Fault> {
         self.session(c, t)?.changes_list(c, req)
@@ -104,7 +119,7 @@ impl Host {
     pub fn session_change_record(
         &self,
         c: &CallerContext,
-        t: &SessionRef,
+        t: &SessionTarget,
         r: &ChangeRef,
     ) -> std::result::Result<Arc<EditRecord>, Fault> {
         self.session(c, t)?.change_record(c, r)

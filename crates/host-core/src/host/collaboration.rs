@@ -7,12 +7,26 @@ fn err(kind: FaultKind, msg: &str) -> Fault {
 }
 
 impl Host {
+    fn collaboration_session(
+        &self,
+        caller: &CallerContext,
+        target: &SessionRef,
+    ) -> Result<Arc<SessionController>, Fault> {
+        let session = self.session(caller, &target.into())?;
+        if session.published_agent_id() != target.agent_id {
+            return Err(err(
+                FaultKind::SessionBindingConflict,
+                "Delegation references an old Session binding",
+            ));
+        }
+        Ok(session)
+    }
     pub(crate) fn seal_root_scope_owned(
         &self,
         c: &CallerContext,
         root: &SessionRef,
     ) -> Result<(), Fault> {
-        let s = self.session(c, root)?;
+        let s = self.collaboration_session(c, root)?;
         self.access
             .accept_internal_owned(|| s.seal_root_scope_local())
     }
@@ -40,9 +54,9 @@ impl Host {
             }
             let caller = turn.caller()?;
             let (root, parent, child) = (
-                self.session(&caller, &spec.root)?,
-                self.session(&caller, &spec.parent)?,
-                self.session(&caller, &spec.child)?,
+                self.collaboration_session(&caller, &spec.root)?,
+                self.collaboration_session(&caller, &spec.parent)?,
+                self.collaboration_session(&caller, &spec.child)?,
             );
             child.ensure_input_driver()?;
             let msg = self.enrich_agent_source_with(
@@ -115,9 +129,9 @@ impl Host {
         let caller = capability.caller()?;
         let to_child = src.session == spec.parent;
         let target = if to_child { &spec.child } else { &spec.parent };
-        let recipient = self.session(&caller, target)?;
+        let recipient = self.collaboration_session(&caller, target)?;
         let sender_child = (!to_child)
-            .then(|| self.session(&caller, &spec.child))
+            .then(|| self.collaboration_session(&caller, &spec.child))
             .transpose()?;
         let source = self.enrich_agent_source(&src.session, target, AgentMessageKind::Message);
         let (accepted, record) = self.access.accept_execution(&caller, || {

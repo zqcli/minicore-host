@@ -154,7 +154,8 @@ impl Host {
                 self.configuration.supervisor.begin_force_shutdown();
             }
             let (cfg_saving, cfg_fault) = self.configuration.status();
-            let idle = creating == 0 && !cfg_saving;
+            let idle =
+                creating == 0 && !cfg_saving && self.coordinate().rebind_reservations.is_empty();
             let (mut drained, mut quiescent, mut fault) = (idle, idle, c_fault.or(cfg_fault));
             for c in &children {
                 c.begin_host_shutdown_owned(stopping, Some(&op));

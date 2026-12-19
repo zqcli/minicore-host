@@ -98,7 +98,7 @@ impl Host {
     pub fn tool_list_for_session(
         &self,
         c: &CallerContext,
-        t: &SessionRef,
+        t: &SessionTarget,
     ) -> Result<Vec<ToolSpec>, Fault> {
         self.selected_tools(c, &self.session_info(c, t)?.config.tools)
     }
@@ -318,6 +318,13 @@ impl Host {
                 return Err(cfg_err(
                     FaultKind::HostLifecycleUnavailable,
                     "Host config cannot change during shutdown",
+                ));
+            }
+            let gate = self.coordinate();
+            if !gate.rebind_reservations.is_empty() {
+                return Err(cfg_err(
+                    FaultKind::HostConfigConflict,
+                    "Session rebinding in progress",
                 ));
             }
             let mut st = self.config_state();

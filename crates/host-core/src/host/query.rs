@@ -8,16 +8,17 @@ use crate::{
 
 macro_rules! fwd {
     ($f:ident, $r:ty, $m:ident) => {
-        pub fn $f(&self, c: &CallerContext, t: &SessionRef) -> Result<$r, Fault> { self.session(c, t)?.$m(c) }
+        pub fn $f(&self, c: &CallerContext, t: &SessionTarget) -> Result<$r, Fault> { self.session(c, t)?.$m(c) }
     };
     (async $v:vis $f:ident($($a:ident: $t:ty),*) -> $r:ty => $m:ident) => {
-        $v async fn $f(&self, c: &CallerContext, t: &SessionRef $(, $a: $t)*) -> Result<$r, Fault> {
+        $v async fn $f(&self, c: &CallerContext, t: &SessionTarget $(, $a: $t)*) -> Result<$r, Fault> {
             self.session(c, t)?.$m(c $(, $a)*).await
         }
     };
     (snap $f:ident, $q:ty, $r:ident, $m:ident) => {
-        pub async fn $f(&self, c: &CallerContext, t: &SessionRef, r: $q) -> Result<$r, Fault> {
-            Ok($r { source: self.session_identity(t), data: self.session(c, t)?.$m(c, r).await? })
+        pub async fn $f(&self, c: &CallerContext, t: &SessionTarget, r: $q) -> Result<$r, Fault> {
+            let session = self.session(c,t)?;
+            Ok($r { source: self.session_identity(&session), data: session.$m(c, r).await? })
         }
     };
 }
@@ -61,31 +62,31 @@ impl Host {
     pub async fn session_fork(
         &self,
         c: &CallerContext,
-        t: &SessionRef,
+        t: &SessionTarget,
         r: SessionForkRequest,
     ) -> Result<ForkSnap, Fault> {
-        Ok(ForkSnap {
-            source: self.session_identity(t),
-            data: self
-                .agent(c, &t.agent_id)?
-                .fork_session(c, &t.session_id, r)
-                .await?,
-        })
+        let session = self.session(c, t)?;
+        let source = self.session_identity(&session);
+        let data = self
+            .agent(c, &source.agent_id)?
+            .fork_session(c, &t.session_id, r)
+            .await?;
+        Ok(ForkSnap { source, data })
     }
 
-    pub(super) fn session_identity(&self, t: &SessionRef) -> SessionIdentity {
+    pub(super) fn session_identity(&self, session: &SessionController) -> SessionIdentity {
         SessionIdentity {
             host_id: self.id.clone(),
             host_incarnation: self.incarnation.clone(),
-            agent_id: t.agent_id.clone(),
-            session_id: t.session_id.clone(),
+            agent_id: session.published_agent_id(),
+            session_id: session.id.clone(),
         }
     }
 
     pub fn turn_output_read(
         &self,
         c: &CallerContext,
-        t: &SessionRef,
+        t: &SessionTarget,
         tid: &TurnId,
         idx: u64,
         req: &TextReadRequest,
@@ -103,7 +104,7 @@ impl Host {
     pub fn toolcall_output_read(
         &self,
         c: &CallerContext,
-        t: &SessionRef,
+        t: &SessionTarget,
         tool: &ToolCallRef,
         req: &TextReadRequest,
     ) -> Result<ToolTextSnapshot, Fault> {
@@ -116,7 +117,7 @@ impl Host {
     pub fn toolcall_get(
         &self,
         c: &CallerContext,
-        t: &SessionRef,
+        t: &SessionTarget,
         tool: &ToolCallRef,
     ) -> Result<ToolCallSnapshot, Fault> {
         let (source, data) = self

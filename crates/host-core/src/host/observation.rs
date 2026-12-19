@@ -36,13 +36,6 @@ impl Host {
         let mut sub = self
             .access
             .read(c, || self.access.observation.register(c, &self.access, req))?;
-        let agents_vec = || {
-            self.lock_state()
-                .agents
-                .values()
-                .cloned()
-                .collect::<Vec<_>>()
-        };
         let sessions = match &scope {
             SubscriptionScope::Host { host_id } => {
                 self.check_host(host_id)?;
@@ -57,44 +50,15 @@ impl Host {
                             control: i.control,
                         }));
                 }
-                let mut sessions = Vec::new();
-                for a in agents_vec() {
-                    sessions.extend(a.list_sessions(c)?);
-                }
-                sessions
+                self.all_sessions()
             }
             SubscriptionScope::Agent { host_id, agent_id } => {
                 self.check_host(host_id)?;
                 self.agent(c, agent_id)?.list_sessions(c)?
             }
-            SubscriptionScope::Session {
-                agent_id,
-                session_id,
-            } => vec![self.session(
-                c,
-                &SessionRef {
-                    agent_id: agent_id.clone(),
-                    session_id: session_id.clone(),
-                },
-            )?],
-            SubscriptionScope::Turn { session_id, .. } => {
-                let mut found = None;
-                for a in agents_vec() {
-                    match a.session(session_id) {
-                        Ok(s) => {
-                            found = Some(s);
-                            break;
-                        }
-                        Err(f) if f.kind() == Some(FaultKind::AgentSessionNotFound) => {}
-                        Err(f) => return Err(f),
-                    }
-                }
-                vec![found.ok_or_else(|| {
-                    Fault::new(
-                        FaultKind::AgentSessionNotFound,
-                        "Turn's Session is not retained",
-                    )
-                })?]
+            SubscriptionScope::Session { session_id }
+            | SubscriptionScope::Turn { session_id, .. } => {
+                vec![self.session(c, &session_id.into())?]
             }
         };
         let turn = match &scope {
@@ -126,7 +90,7 @@ impl Host {
     pub fn session_states(
         &self,
         c: &CallerContext,
-        target: &SessionRef,
+        target: &SessionTarget,
     ) -> Result<SessionSubscription, Fault> {
         self.session(c, target)?.subscribe_state(c)
     }
@@ -177,14 +141,12 @@ mod baseline_race_tests {
                     name: "baseline fixture".into(),
                     mode: StorageMode::Memory,
                     config: AgentConfig::default(),
-                    default_session: None,
                     initial_message: None,
                 },
             )
             .await
             .unwrap();
-        let target = SessionRef {
-            agent_id: receipt.agent_id.unwrap(),
+        let target = SessionTarget {
             session_id: receipt.session_id.unwrap(),
         };
         let enumerated = host.session(&caller, &target).unwrap();
@@ -192,6 +154,7 @@ mod baseline_race_tests {
         host.session_close(
             &caller,
             SessionCloseRequest {
+                binding: BindingExpectation::Current {},
                 target: target.clone(),
                 operation_id: OperationId::new().unwrap(),
             },
@@ -219,7 +182,6 @@ mod baseline_race_tests {
                 &caller,
                 SubscribeRequest {
                     scope: SubscriptionScope::Session {
-                        agent_id: target.agent_id,
                         session_id: target.session_id
                     },
                     categories: [EventCategory::State].into_iter().collect(),

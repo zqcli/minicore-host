@@ -1,7 +1,7 @@
 //! Direct owners and the in-process Host entry point.
 //!
 //! A connection supplies authority, not an entity selector. Every operation
-//! resolves through Host -> Agent -> SessionController; Runtime is bound to
+//! uses the Host Session registry; Runtime is bound to
 //! one Turn and never owns public scheduling.
 
 mod agent;
@@ -64,14 +64,19 @@ pub use backend::{
 mod resources;
 pub use control::{CallerContext, ConnectionHandle, NetworkStatus};
 pub use host::{Host, HostProcessControl, HostProcessSnapshot, WorkspaceSnapshot};
-pub use minicore_host_protocol::{ApprovalDecision, ApprovalRisk};
+pub use minicore_host_protocol::{
+    ApprovalDecision, ApprovalRisk, SessionRebindPreview, SessionRebindReceipt,
+    SessionRebindResult, SessionReconcileReceipt, SessionReconcileResult, TeamRetireScopeReceipt,
+    TeamRetireScopeResult,
+};
 pub use resources::{
     BoundCompactionResources, BoundExternalAgentResources, BoundResources,
     CompactionResourceFuture, ExternalAgentCapabilities, ExternalAgentCompactionFuture,
     ExternalAgentCompactionRequest, ExternalAgentCompactionResult, ExternalAgentResourceFuture,
     ExternalAgentRunner, ExternalAgentTurnRequest, ExternalAgentTurnSink,
-    ExternalCompactionPreparation, PreparedExternalCompaction, PromptRefreshFuture, ResourceFuture,
-    ResourceResolver,
+    ExternalCompactionPreparation, ExternalPrepareOutcome, ExternalTurnHistoryMode,
+    ExternalTurnSettlement, PreparedExternalCompaction, PromptRefreshFuture,
+    RemoteContinuityEvidence, ResourceFuture, ResourceResolver,
 };
 pub use session::{SessionSubscription, ToolOutputLease, TurnToolCleanup};
 pub use types::*;

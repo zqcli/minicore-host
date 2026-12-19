@@ -62,7 +62,7 @@ impl AgentOwner {
         )
         .await
     }
-    pub(crate) async fn create_default_session_owned(
+    pub(crate) async fn create_initial_session_owned(
         self: &Arc<Self>,
         op: OperationId,
         opts: SessionOptions,
@@ -146,7 +146,7 @@ impl AgentOwner {
         ctx: Context,
         span: &mut Option<tracing::Span>,
     ) -> Result<oneshot::Receiver<SessionCreateReceipt>, Fault> {
-        let make_default = !matches!(origin, CreationOrigin::SessionRequest);
+        let initial = !matches!(origin, CreationOrigin::SessionRequest);
         let cfg_creation = matches!(origin, CreationOrigin::ConfigurationCreation);
         if !cfg_creation {
             self.access.ensure_execution_owned()?;
@@ -172,7 +172,7 @@ impl AgentOwner {
             ));
         }
         if s.info.lifecycle != AgentLifecycle::Active
-            && !(make_default && s.info.lifecycle == AgentLifecycle::Creating)
+            && !(initial && s.info.lifecycle == AgentLifecycle::Creating)
             && !(cfg_creation
                 && s.info.lifecycle == AgentLifecycle::Stopping
                 && s.host_shutdown_strategy == Some(HostShutdownStrategy::Force))
@@ -235,24 +235,18 @@ impl AgentOwner {
         let ((tx, rx), owner, tid) = (oneshot::channel(), Arc::clone(self), id.clone());
         let task = rt.spawn(
             async move {
-                let res = AssertUnwindSafe(owner.create_session_work(
-                    &tid,
-                    prep,
-                    msg,
-                    make_default,
-                    &ctx,
-                ))
-                .catch_unwind()
-                .await
-                .unwrap_or_else(|_| {
-                    Err((
-                        "resources",
-                        err(
-                            FaultKind::AgentInternalUnexpected,
-                            "accepted Session creation panicked",
-                        ),
-                    ))
-                });
+                let res = AssertUnwindSafe(owner.create_session_work(&tid, prep, msg, &ctx))
+                    .catch_unwind()
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err((
+                            "resources",
+                            err(
+                                FaultKind::AgentInternalUnexpected,
+                                "accepted Session creation panicked",
+                            ),
+                        ))
+                    });
                 owner.finish_session_creation(&tid, mode, ctx, res, tx);
             }
             .instrument(span.take().expect("span"))
@@ -263,7 +257,7 @@ impl AgentOwner {
     }
 
     fn finish_session_creation(
-        self: &Arc<Self>,
+        self: Arc<Self>,
         tid: &SessionId,
         mode: StorageMode,
         ctx: Context,
@@ -309,6 +303,9 @@ impl AgentOwner {
             (r, diag)
         };
         self.try_retire_empty_owned(Some(&receipt.operation_id));
+        // Sending wakes the caller on another worker. Release this task's
+        // Agent (and its data-root lease) before the caller can reopen it.
+        drop(self);
         crate::diagnostics::emit(diag);
         let _ = tx.send(receipt);
     }
@@ -318,7 +315,6 @@ impl AgentOwner {
         work_id: &SessionId,
         mut prep: PreparedSession,
         msg: Option<MessageInput>,
-        make_default: bool,
         ctx: &Context,
     ) -> Result<(), (&'static str, Fault)> {
         if !prep.cfg_creation {
@@ -326,6 +322,7 @@ impl AgentOwner {
                 .ensure_execution_owned()
                 .map_err(|f| ("resources", f))?;
         }
+        let host = self.access.host_owned().map_err(|f| ("resources", f))?;
         let res = self.resources_owned().map_err(|f| ("resources", f))?;
         prep.config =
             tokio::task::spawn_blocking(move || res.current()?.prepare_session_config(prep.config))
@@ -377,25 +374,16 @@ impl AgentOwner {
             .notify_parent_on_change(Arc::clone(&self.changed));
         session.set_source_revision(prep.agent_revision);
         session.attach_agent_prompts(Arc::clone(&self.agent_prompts), prep.prompt_inheritance);
-        if let Some(sink) = self.usage_sink() {
-            session.attach_usage_sink(sink);
-        }
+        session.attach_usage_sink(
+            Arc::downgrade(&host) as std::sync::Weak<dyn crate::usage::SessionUsageSink>
+        );
         if !self.access.execution_allowed_owned() {
             session.begin_host_shutdown_owned(true);
         }
-        if make_default && self.store().is_some() {
-            self.save_default_on_create(
-                (mode == StorageMode::Persistent).then(|| session.id.clone()),
-            )
-            .await
-            .map_err(|f| ("default_metadata_save", f))?;
-        }
+        session.set_initial_delivery_pending(msg.is_some());
         let strategy = {
             let mut s = self.lock_state();
-            s.sessions.insert(session.id.clone(), Arc::clone(&session));
-            if make_default {
-                s.info.default_session_id = Some(session.id.clone());
-            }
+            host.register_session(Arc::clone(&session));
             let r = s.creations.get_mut(work_id).expect("registered creation");
             r.session_id = Some(session.id.clone());
             r.result.steps.session = CreateStep::Succeeded {};
@@ -420,6 +408,7 @@ impl AgentOwner {
         session.publish_created(reason);
         if let Some(m) = msg {
             let delivered = session.send_owned(m);
+            session.set_initial_delivery_pending(false);
             let mut s = self.lock_state();
             let r = s.creations.get_mut(work_id).expect("registered creation");
             r.result = match delivered {

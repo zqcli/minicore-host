@@ -13,7 +13,10 @@ pub(super) struct StoredAgent {
 
 pub(super) async fn read_agents(store: HostStore) -> Result<Vec<StoredAgent>, Fault> {
     disk(FaultKind::HostStorageUnavailable, move || {
-        let mut sessions = store.discover_sessions()?;
+        let mut sessions = BTreeMap::<AgentId, Vec<SessionId>>::new();
+        for (sid, aid) in store.discover_all_sessions()? {
+            sessions.entry(aid).or_default().push(sid);
+        }
         Ok(store
             .list_agents()?
             .into_iter()
@@ -158,12 +161,7 @@ impl Host {
                         .store()
                         .expect("persistent Host")
                         .agent(id.clone(), StorageMode::Persistent);
-                    let sink = Arc::downgrade(self) as Weak<dyn crate::usage::SessionUsageSink>;
-                    let data = PersistentAgent {
-                        record,
-                        definition,
-                        sessions: saved.sessions,
-                    };
+                    let data = PersistentAgent { record, definition };
                     AgentOwner::load_persistent(
                         store,
                         data,
@@ -171,26 +169,73 @@ impl Host {
                         Arc::clone(&self.access),
                         self.resources_owned()?,
                         Arc::clone(&self.changed),
-                        sink,
                     )
                     .await
                 }
             };
-            let failed = {
-                let mut s = self.lock_state();
-                match res {
-                    Ok(a) => {
-                        s.agents.insert(id, a);
-                        None
-                    }
-                    Err(f) => {
-                        let rec = self.recovery_item_failed_record(&id, &f);
-                        s.load_failures.insert(id, f);
-                        Some(rec)
-                    }
+            match res {
+                Ok(agent) => {
+                    self.lock_state().agents.insert(id, agent.clone());
+                    self.load_bound_sessions(&agent, saved.sessions).await?;
                 }
-            };
-            crate::diagnostics::emit(failed);
+                Err(fault) => {
+                    for sid in saved.sessions {
+                        self.register_failure(sid, id.clone(), fault.clone());
+                    }
+                    self.recovery_item_failed_record(&id, &fault).emit();
+                    self.lock_state().load_failures.insert(id, fault);
+                }
+            }
+        }
+        Ok(())
+    }
+    async fn load_bound_sessions(
+        self: &Arc<Self>,
+        agent: &AgentOwner,
+        ids: Vec<SessionId>,
+    ) -> Result<(), Fault> {
+        let store = self.store().expect("persistent Host");
+        for id in ids {
+            let child_store = store.session(id.clone(), StorageMode::Persistent);
+            let source = child_store.clone();
+            let loaded = disk(FaultKind::SessionHistoryLoadFailed, move || source.load())
+                .await
+                .and_then(|record| {
+                    if record.agent_id != agent.id {
+                        return Err(Fault::new(
+                            FaultKind::SessionOwnershipMismatch,
+                            "Session binding changed during discovery",
+                        ));
+                    }
+                    Ok(record)
+                });
+            match loaded {
+                Ok(record) => {
+                    let inheritance = record.data.prompt_inheritance;
+                    let session = SessionController::from_record(
+                        record,
+                        child_store,
+                        self.id.clone(),
+                        self.incarnation.clone(),
+                        self.access.clone(),
+                        self.resources_owned()?,
+                        agent.enabled.clone(),
+                        agent.lifecycle_epoch(),
+                        true,
+                    )
+                    .notify_parent_on_change(self.changed.clone());
+                    session.attach_agent_prompts(agent.agent_prompts.clone(), inheritance);
+                    session.attach_usage_sink(
+                        Arc::downgrade(self) as Weak<dyn crate::usage::SessionUsageSink>
+                    );
+                    self.register_session(session.clone());
+                    session.publish_initial();
+                }
+                Err(fault) => {
+                    agent.recovery_item_failed_record(&id, &fault).emit();
+                    self.register_failure(id, agent.id.clone(), fault);
+                }
+            }
         }
         Ok(())
     }
@@ -214,6 +259,7 @@ impl Host {
         t: &AgentRef,
     ) -> Result<Vec<SessionLoadFailure>, Fault> {
         self.check_host(&t.host_id)?;
-        self.agent(c, &t.agent_id)?.load_failures(c)
+        self.agent(c, &t.agent_id)?;
+        Ok(self.failures_for(&t.agent_id))
     }
 }

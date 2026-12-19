@@ -53,15 +53,21 @@ impl Host {
                 None
             }
             ExtensionCommandScope::Session => {
-                let session = req.session.ok_or_else(|| {
+                let target = req.session.ok_or_else(|| {
                     Fault::new(
                         FaultKind::SessionResourceMissing,
                         "extension call requires a Session",
                     )
                 })?;
-                let context = self
-                    .session(caller, &session)?
-                    .command_context(caller, session)?;
+                // Only Session commands resolve the target. Pin Current at admission,
+                // then capture the immutable command context at that revision.
+                let (session, binding_revision) = self.access.accept_business(caller, || {
+                    let session = self.lookup_session(&target.session_id)?;
+                    let revision = session.check_binding_owned(target.binding)?;
+                    Ok((session, revision))
+                })?;
+                let context = session
+                    .command_context(caller, BindingExpectation::Revision { binding_revision })?;
                 if req
                     .expected_session_revision
                     .is_some_and(|r| r != context.session_config_revision)

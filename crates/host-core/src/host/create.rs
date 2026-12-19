@@ -32,7 +32,6 @@ impl Host {
             name: def.name,
             mode: StorageMode::Persistent,
             config: def.config,
-            default_session: None,
             initial_message: None,
         };
         self.accept_agent_creation(None, req, Some(AgentConfigurationSource { key: def.key }))
@@ -185,7 +184,7 @@ impl Host {
                     mode,
                     phase,
                     &error,
-                    phase == "default_session",
+                    phase == "initial_session",
                 );
                 let mut s = r.result.steps.clone();
                 if !s.agent.succeeded() {
@@ -258,7 +257,6 @@ impl Host {
                     configuration: cfg,
                     mode,
                     config_revision: 0,
-                    default_session_id: None,
                 },
             );
             let (s, r) = (store.clone(), rec.clone());
@@ -291,7 +289,6 @@ impl Host {
                     .as_ref()
                     .map(|s| Arc::new(s.clone()) as Arc<dyn Send + Sync>),
             );
-        agent.attach_usage_sink(Arc::downgrade(self) as Weak<dyn crate::usage::SessionUsageSink>);
         agent.begin_initial_creation();
         {
             let mut st = self.lock_state();
@@ -315,16 +312,16 @@ impl Host {
             agent.begin_host_shutdown_owned(true, None);
         }
         let s = agent
-            .create_default_session_owned(
+            .create_initial_session_owned(
                 op.clone(),
-                req.default_session.unwrap_or_default(),
+                SessionOptions::default(),
                 req.initial_message,
                 cfg_creation,
             )
             .await;
         agent.finish_initial_creation();
         agent.try_retire_empty_owned(Some(&op));
-        let s = s.map_err(|f| ("default_session", f))?;
+        let s = s.map_err(|f| ("initial_session", f))?;
         let mut r = self
             .lock_state()
             .creations

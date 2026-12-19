@@ -178,6 +178,7 @@ fn items_cannot_wrap_partials_or_terminals() {
             },
             HistoryItemData::TurnFinished {
                 terminal: terminal().terminal,
+                remote_delivery: None,
             },
         ] {
             let mut invalid = value.clone();

@@ -21,6 +21,10 @@ mod network;
 mod observation;
 mod persistent;
 mod query;
+mod rebind;
+mod registry;
+use registry::HostCoordinationLock;
+mod retire_scope;
 mod retirement;
 mod shutdown;
 mod usage;
@@ -44,6 +48,8 @@ pub struct Host {
     access: Arc<ConnectionRegistry>,
     resources_released: AtomicBool,
     state: Mutex<HostState>,
+    sessions: Mutex<registry::SessionRegistry>,
+    coordination: Mutex<HostCoordinationLock>,
     store: Mutex<Option<HostStore>>,
     changed: Arc<tokio::sync::Notify>,
     process_changed: tokio::sync::Notify,
@@ -157,6 +163,8 @@ impl Host {
             directory_gate: Mutex::new(None),
             #[cfg(test)]
             usage_write_gate: Mutex::new(None),
+            sessions: Mutex::default(),
+            coordination: Mutex::default(),
             state: Mutex::new(HostState {
                 lifecycle,
                 shutdown_strategy: None,
@@ -188,7 +196,7 @@ impl Host {
         }
         Ok(Arc::clone(&self.configuration))
     }
-    fn store(&self) -> Option<HostStore> {
+    pub(crate) fn store(&self) -> Option<HostStore> {
         self.store
             .lock()
             .expect("Host store mutex poisoned")
@@ -219,11 +227,10 @@ impl Host {
     pub(crate) fn session(
         &self,
         caller: &CallerContext,
-        target: &SessionRef,
+        target: &SessionTarget,
     ) -> Result<Arc<SessionController>, Fault> {
-        // Deliberately no Host Session index or direct Session fast path.
-        self.agent(caller, &target.agent_id)?
-            .session(&target.session_id)
+        self.access
+            .read(caller, || self.lookup_session(&target.session_id))
     }
     fn check_host(&self, id: &HostId) -> Result<(), Fault> {
         if id == &self.id {
@@ -244,11 +251,9 @@ impl Host {
         (!name.is_empty()).then_some(name)
     }
     pub(crate) fn session_owned(&self, target: &SessionRef) -> Option<Arc<SessionController>> {
-        let agent = {
-            let state = self.state.lock().expect("Host mutex poisoned");
-            state.agents.get(&target.agent_id).cloned()
-        }?;
-        agent.session(&target.session_id).ok()
+        self.lookup_session(&target.session_id)
+            .ok()
+            .filter(|s| s.agent_id() == target.agent_id)
     }
     pub(crate) fn enrich_agent_source(
         &self,
@@ -308,29 +313,27 @@ impl Host {
         caller: &CallerContext,
         request: SendMessage,
     ) -> Result<MessageAccepted, Fault> {
-        let session = match &request.target {
-            MessageTarget::AgentDefault { host_id, agent_id } => {
-                self.check_host(host_id)?;
-                self.agent(caller, agent_id)?.default_session()?
-            }
-            MessageTarget::Session {
-                agent_id,
-                session_id,
-            } => self.agent(caller, agent_id)?.session(session_id)?,
-        };
+        let session = self.session(caller, &request.target)?;
         let source = match caller.source() {
             MessageSource::Agent {
                 source: sender_ref, ..
             } => {
                 let target_ref = SessionRef {
-                    agent_id: session.agent_id.clone(),
+                    agent_id: session.agent_id(),
                     session_id: session.id.clone(),
                 };
                 self.enrich_agent_source(&sender_ref, &target_ref, AgentMessageKind::Message)
             }
             other => other,
         };
-        session.send_with_source(caller, request.input(), source)
+        session.send_with_source(
+            caller,
+            request.input(),
+            source,
+            request.binding,
+            request.history_scope,
+            request.bootstrap_fit,
+        )
     }
 }
 

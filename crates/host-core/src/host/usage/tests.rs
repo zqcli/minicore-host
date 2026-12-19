@@ -89,17 +89,14 @@ async fn fixture() -> (
                 name: "usage fixture".into(),
                 mode: StorageMode::Persistent,
                 config,
-                default_session: None,
                 initial_message: None,
             },
         )
         .await
         .unwrap();
-    let session = host
-        .agent(&connection.caller(), &created.agent_id.unwrap())
-        .unwrap()
-        .session(&created.session_id.unwrap())
-        .unwrap();
+    let target = SessionTarget::from(created.session_id.unwrap());
+    let session = host.session(&connection.caller(), &target).unwrap();
+    assert_eq!(session.agent_id(), created.agent_id.unwrap());
     host.ensure_usage_ready_owned().await.unwrap();
     host.flush_usage_barrier().await.unwrap();
     let labels = session
@@ -111,7 +108,8 @@ async fn fixture() -> (
 fn stored_title(root: &std::path::Path, labels: &SessionUsageLabels) -> String {
     let index: serde_json::Value =
         serde_json::from_slice(&std::fs::read(root.join("usage/index.json")).unwrap()).unwrap();
-    index["sessions"][UsageLedger::session_key(&labels.agent_id, &labels.session_id)]["title"]
+    assert_eq!(index["schema_version"], 7);
+    index["sessions"][UsageLedger::session_key(&labels.session_id)]["title"]
         .as_str()
         .unwrap()
         .to_owned()
@@ -136,6 +134,7 @@ async fn unchanged_startup_catchup_does_not_submit_an_index_write() {
 #[tokio::test]
 async fn cancelled_flush_waiter_keeps_writer_serialized_and_queries_read_memory() {
     let (root, host, connection, mut labels) = fixture().await;
+    labels.metadata_revision += 1;
     labels.title = Some("accepted before cancellation".into());
     let record = HistoryRecord::at(
         labels.session_id.clone(),
@@ -191,6 +190,7 @@ async fn cancelled_flush_waiter_keeps_writer_serialized_and_queries_read_memory(
 #[tokio::test]
 async fn flush_barrier_returns_after_accepted_snapshot_and_leaves_new_mutations_dirty() {
     let (root, host, _connection, mut labels) = fixture().await;
+    labels.metadata_revision += 1;
     labels.title = Some("first snapshot".into());
     host.ledger().sync_labels(&labels);
     let gate = UsageWriteGate::new();
@@ -201,6 +201,7 @@ async fn flush_barrier_returns_after_accepted_snapshot_and_leaves_new_mutations_
         tokio::spawn(async move { host.flush_usage_barrier().await })
     };
     gate.entered().await;
+    labels.metadata_revision += 1;
     labels.title = Some("later mutation".into());
     host.ledger().sync_labels(&labels);
     gate.open();
