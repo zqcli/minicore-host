@@ -210,6 +210,15 @@ impl Registry {
         self.members
             .retain(|_, ws| ws.upgrade().is_some_and(|s| !Arc::ptr_eq(&s, scope)));
     }
+    pub(crate) fn remove_root_if_same(&mut self, scope: &Arc<TeamScope>) {
+        if self
+            .roots
+            .get(&scope.root)
+            .is_some_and(|c| Arc::ptr_eq(c, scope))
+        {
+            self.roots.remove(&scope.root);
+        }
+    }
     pub(crate) fn prune_retired_lru(&mut self) {
         self.retained_lru.retain(|(ws, s)| {
             ws.upgrade().is_some_and(|sc| {
@@ -354,14 +363,7 @@ impl TeamManager {
         self.registry().roots.contains_key(caller)
     }
     pub(crate) fn remove_root(&self, scope: &Arc<TeamScope>) {
-        let mut reg = self.registry();
-        if reg
-            .roots
-            .get(&scope.root)
-            .is_some_and(|c| Arc::ptr_eq(c, scope))
-        {
-            reg.roots.remove(&scope.root);
-        }
+        self.registry().remove_root_if_same(scope);
     }
 }
 

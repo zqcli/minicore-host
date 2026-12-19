@@ -98,13 +98,7 @@ impl TeamManager {
         scope.closing.cancel();
         {
             let mut reg = self.registry();
-            if reg
-                .roots
-                .get(&scope.root)
-                .is_some_and(|c| Arc::ptr_eq(c, scope))
-            {
-                reg.roots.remove(&scope.root);
-            }
+            reg.remove_root_if_same(scope);
             reg.retained_lru
                 .retain(|(ws, _)| !ws.upgrade().is_some_and(|s| Arc::ptr_eq(&s, scope)));
             reg.remove_scope_members(scope);

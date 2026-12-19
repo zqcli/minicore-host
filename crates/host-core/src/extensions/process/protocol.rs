@@ -1,4 +1,5 @@
 use crate::config::ProcessLogMode;
+pub(super) use minicore_host_protocol::RpcRawError as RpcError;
 use minicore_host_protocol::{ApprovalRisk, ExtensionCommandDescription};
 use minicore_host_runtime::tools::ToolSpec;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -71,29 +72,11 @@ pub struct ProcessHookDecl {
     #[serde(default)]
     pub scope: crate::HookScope,
     pub hook_id: String,
-    pub point: ProcessHookPoint,
+    pub point: crate::HookPoint,
     #[serde(default)]
     pub priority: i32,
     #[serde(default)]
     pub required: bool,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
-pub enum ProcessHookPoint {
-    #[serde(rename = "prompt.before")]
-    BeforePrompt,
-    #[serde(rename = "toolcall.before")]
-    BeforeToolcall,
-    #[serde(rename = "session.created")]
-    SessionCreated,
-    #[serde(rename = "toolcall.decided")]
-    ToolcallDecided,
-    #[serde(rename = "toolcall.finished")]
-    ToolcallFinished,
-    #[serde(rename = "turn.finished")]
-    TurnFinished,
-    #[serde(rename = "session.closed")]
-    SessionClosed,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -147,21 +130,6 @@ pub(super) struct PromptResult {
     pub fragment: Option<String>,
 }
 
-#[derive(Serialize)]
-pub(super) struct Request<'a, P> {
-    pub jsonrpc: &'static str,
-    pub id: u64,
-    pub method: &'static str,
-    pub params: &'a P,
-}
-
-#[derive(Serialize)]
-pub(super) struct Notification<P> {
-    pub jsonrpc: &'static str,
-    pub method: &'static str,
-    pub params: P,
-}
-
 // Preserve explicit null results and duplicate-field errors (notably gate decisions).
 pub(super) fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     d: D,
@@ -183,14 +151,6 @@ struct Envelope {
     result: Option<Box<RawValue>>,
     #[serde(default, deserialize_with = "present")]
     error: Option<RpcError>,
-}
-
-// Neither peer-supplied message nor data may escape to diagnostics.
-#[derive(Deserialize)]
-pub(super) struct RpcError {
-    pub code: i64,
-    pub message: String,
-    pub data: Option<Value>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

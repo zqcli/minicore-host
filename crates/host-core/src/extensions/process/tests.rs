@@ -1,8 +1,15 @@
-use super::*;
-use crate::{config::ProcessLogMode, extensions::*, hooks::*};
+use super::{
+    protocol::{EXT_PROTOCOL_VERSION, InitializeParams, InitializeResult, MAX_FRAME_BYTES},
+    transport::CloseOutcome,
+    *,
+};
+use crate::{
+    config::{ProcessExtensionDeclaration, ProcessLogMode},
+    extensions::{package::PackageContributions, *},
+    hooks::*,
+};
 use minicore_host_protocol::{
-    AgentId, AgentSource, ExtensionHealthState, ExtensionId, Fault, HostId, SessionId, ToolCallId,
-    TurnId,
+    AgentId, AgentSource, ExtensionHealthState, Fault, HostId, SessionId, ToolCallId, TurnId,
 };
 use minicore_host_runtime::tools::{
     Tool, ToolContext, ToolError, ToolExecutionOutcome, ToolInvocation, ToolOutput,
@@ -45,10 +52,31 @@ if mode in ['legacy1','legacy2']:
     sys.exit(0)
 reply(init, ext_protocol_version=3, tools=tools,
       hooks=[dict(hook_id='policy',point='toolcall.before'),dict(hook_id='prefix',point='prompt.before')])
+closes = 0
 while True:
     req = read()
     if mode == 'raw' and 'error' in req: continue
     method = req['method']
+    if method == 'driver.session.close':
+        assert 'id' not in req and req['params']['session_id']
+        closes += 1
+        continue
+    if method == 'driver.turn.start':
+        reply(req, closes=closes)
+        continue
+    if method == 'boundary':
+        limit = 4 * 1024 * 1024
+        msg = json.dumps(dict(jsonrpc='2.0', id='cb', method='turn.delta', params=req['params']))
+        print(msg.ljust(limit))
+        line = sys.stdin.readline()
+        assert len(line) == limit + 1 and line.endswith('\n')
+        response = json.loads(line)
+        assert response['id'] == 'cb' and response['jsonrpc'] == '2.0' and response['result']
+        send(id=2**64-1, method='turn.delta', params=dict(callback_token='stale'))
+        assert read() == dict(jsonrpc='2.0', id=2**64-1,
+                              error=dict(code=-32602, message='Turn callback rejected'))
+        reply(req, ok=True)
+        continue
     if method == 'burst':
         token = req['params']['callback_token']
         kind = req['params']['kind']
@@ -122,16 +150,17 @@ while True:
     reply(req,status=req['params']['arguments']['status'],output='body')
 "#;
 
-fn config(mode: &str) -> ProcessLaunchConfig {
-    ProcessLaunchConfig {
+fn config(mode: &str) -> ProcessExtensionDeclaration {
+    ProcessExtensionDeclaration {
         command: "python3".into(),
+        logging: Default::default(),
         args: vec!["-u".into(), "-c".into(), FIXTURE.into(), mode.into()],
         cwd: None,
         env: [("FIXTURE_PUBLIC".into(), "ok".into())].into(),
-        startup_timeout: Duration::from_secs(10),
-        call_timeout: Duration::from_secs(20),
+        startup_timeout_ms: 10_000,
+        call_timeout_ms: 20_000,
         max_concurrency: if mode == "crash" { 2 } else { 1 },
-        shutdown_timeout: Duration::from_secs(2),
+        shutdown_timeout_ms: 2_000,
     }
 }
 
@@ -151,12 +180,21 @@ fn init_params() -> InitializeParams {
     }
 }
 
-async fn launch(config: ProcessLaunchConfig) -> Result<ProcessExtensionInstance, Fault> {
+async fn launch(
+    config: ProcessExtensionDeclaration,
+) -> Result<(ProcessExtensionInstance, PackageContributions), Fault> {
     ProcessExtensionInstance::launch(
         ExtensionInstanceId(42),
-        config,
+        &"fixture".parse().unwrap(),
+        &config,
         &["HOME".into()],
-        init_params(),
+        json!({}),
+        &crate::config::ExtensionGrants {
+            tools: true,
+            hooks_before_prompt: true,
+            hooks_before_toolcall: true,
+            ..Default::default()
+        },
     )
     .await
 }
@@ -176,31 +214,12 @@ async fn transport(logging: ProcessLogMode) -> ProcessTransport {
     transport
 }
 
-struct FixturePackage<'a>(&'a ProcessExtensionInstance);
-impl ExtensionPackage for FixturePackage<'_> {
-    fn id(&self) -> ExtensionId {
-        self.0.extension_id().clone()
-    }
-    fn register(&self, registrar: &mut PackageRegistrar) -> Result<(), Fault> {
-        self.0.register_with(registrar, false)
-    }
-}
-
-fn hooks(instance: &ProcessExtensionInstance) -> HookRegistry {
-    let package = FixturePackage(instance);
-    PackageRegistrar::collect(&package, package.id())
-        .unwrap()
-        .hooks
-}
-
-fn tool(instance: &ProcessExtensionInstance) -> Arc<dyn Tool> {
-    instance
-        .tool_provider()
+fn tool(package: &PackageContributions) -> Arc<dyn Tool> {
+    let (id, spec, provider) = &package.tools["echo_test"];
+    provider
         .bind(
-            &ToolId {
-                extension_id: "fixture".into(),
-                name: "echo_test".parse().unwrap(),
-            },
+            id,
+            spec,
             ToolBindContext {
                 workspace: None,
                 cancel: Default::default(),
@@ -246,8 +265,8 @@ async fn handshake_stream_business_results_hooks_and_graceful_reap() {
     let marker = tmp.path().join("closed");
     let mut cfg = config("normal");
     cfg.args.push(marker.to_str().unwrap().into());
-    let instance = launch(cfg).await.unwrap();
-    let tool = tool(&instance);
+    let (instance, package) = launch(cfg).await.unwrap();
+    let tool = tool(&package);
     let (tx, mut rx) = mpsc::unbounded_channel();
     for status in ["completed", "failed"] {
         let tx = tx.clone();
@@ -266,7 +285,7 @@ async fn handshake_stream_business_results_hooks_and_graceful_reap() {
             }
         );
     }
-    let hooks = hooks(&instance);
+    let hooks = package.hooks;
     let ctx = gate();
     assert_eq!(
         hooks.run_before_toolcall(&ctx).await,
@@ -297,8 +316,8 @@ async fn handshake_stream_business_results_hooks_and_graceful_reap() {
 async fn overlapping_calls_with_same_model_id_route_output_by_request() {
     let mut cfg = config("overlap");
     cfg.max_concurrency = 2;
-    let instance = launch(cfg).await.unwrap();
-    let tool = tool(&instance);
+    let (instance, package) = launch(cfg).await.unwrap();
+    let tool = tool(&package);
     let run = |label: &'static str| {
         let tool = tool.clone();
         async move {
@@ -323,9 +342,9 @@ async fn force_interrupts_graceful_wait_after_child_receives_shutdown() {
     let tmp = tempfile::tempdir().unwrap();
     let marker = tmp.path().join("waiting");
     let mut cfg = config("ignore_shutdown");
-    cfg.shutdown_timeout = Duration::from_secs(60);
+    cfg.shutdown_timeout_ms = 60_000;
     cfg.args.push(marker.to_str().unwrap().into());
-    let instance = launch(cfg).await.unwrap();
+    let (instance, _) = launch(cfg).await.unwrap();
     timeout(Duration::from_secs(5), async {
         let force = async {
             while !marker.try_exists().unwrap() {
@@ -344,8 +363,8 @@ async fn force_interrupts_graceful_wait_after_child_receives_shutdown() {
 #[tokio::test]
 async fn unresponsive_shutdown_is_killed_and_reaped() {
     let mut cfg = config("ignore_shutdown");
-    cfg.shutdown_timeout = Duration::from_millis(100);
-    let instance = launch(cfg).await.unwrap();
+    cfg.shutdown_timeout_ms = 100;
+    let (instance, _) = launch(cfg).await.unwrap();
     timeout(Duration::from_secs(5), instance.shutdown())
         .await
         .unwrap()
@@ -359,6 +378,7 @@ async fn excludes_inherited_names_and_rejects_reinjection() {
     launch(config("normal"))
         .await
         .unwrap()
+        .0
         .shutdown()
         .await
         .unwrap();
@@ -387,11 +407,68 @@ async fn rejects_reserved_invalid_and_duplicate_tools_at_startup() {
 }
 
 #[tokio::test]
+async fn callback_budget_and_reply_limit_exclude_lf() {
+    let transport = transport(ProcessLogMode::None).await;
+    let mut route = transport.turn_route().unwrap();
+    let params = json!({"callback_token":route.token});
+    let (tx, written) = tokio::sync::oneshot::channel();
+    let call = transport.driver_request::<_, Value>(
+        "boundary",
+        &params,
+        CancellationToken::new(),
+        Some((route.token.clone(), tx)),
+        None,
+    );
+    let respond = async {
+        written.await.unwrap();
+        let callback = route.rx.recv().await.unwrap();
+        let id = callback.id.as_ref().unwrap();
+        let overhead = r#"{"jsonrpc":"2.0","id":"cb","result":""}"#.len();
+        let size = MAX_FRAME_BYTES - overhead;
+        assert!(matches!(
+            transport.reply(id, Some(Value::String("x".repeat(size + 1)))),
+            Err(transport::Failure::Oversized)
+        ));
+        transport
+            .reply(id, Some(Value::String("x".repeat(size))))
+            .unwrap();
+    };
+    let (result, ()) = timeout(Duration::from_secs(20), async {
+        tokio::join!(call, respond)
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.unwrap()["ok"], true);
+    assert!(!route.overloaded.is_cancelled());
+    drop(route);
+    transport.shutdown().await.unwrap();
+}
+
+#[test]
+fn process_envelopes_preserve_null_results_and_reject_ambiguous_fields() {
+    use protocol::{Incoming, decode};
+    let valid = br#"{"jsonrpc":"2.0","id":18446744073709551615,"result":null}"#;
+    assert!(matches!(
+        decode(valid),
+        Some(Incoming::Response { id: u64::MAX, result: Ok(raw) }) if raw.get() == "null"
+    ));
+    for wire in [
+        r#"{"jsonrpc":"2.0","id":1}"#,
+        r#"{"jsonrpc":"2.0","id":1,"result":null,"result":{}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"result":null,"extra":1}"#,
+        r#"{"jsonrpc":"2.0","id":1,"error":{"code":1,"code":2,"message":"invalid"}}"#,
+        r#"{"jsonrpc":"2.0","id":null,"method":"turn.delta","params":{}}"#,
+    ] {
+        assert!(decode(wire.as_bytes()).is_none());
+    }
+}
+
+#[tokio::test]
 async fn oversized_unterminated_frame_fails_closed_before_eof() {
-    let instance = launch(config("oversize")).await.unwrap();
+    let (instance, package) = launch(config("oversize")).await.unwrap();
     let error = timeout(
         Duration::from_secs(5),
-        tool(&instance).execute(call("a", "completed"), context()),
+        tool(&package).execute(call("a", "completed"), context()),
     )
     .await
     .unwrap()
@@ -403,8 +480,8 @@ async fn oversized_unterminated_frame_fails_closed_before_eof() {
 
 #[tokio::test]
 async fn crash_wakes_all_requests_and_denies_subsequent_gates() {
-    let instance = launch(config("crash")).await.unwrap();
-    let tool = tool(&instance);
+    let (instance, package) = launch(config("crash")).await.unwrap();
+    let tool = tool(&package);
     let (a, b) = timeout(Duration::from_secs(5), async {
         tokio::join!(
             tool.execute(call("a", "completed"), context()),
@@ -416,7 +493,7 @@ async fn crash_wakes_all_requests_and_denies_subsequent_gates() {
     assert!(matches!(a, Err(ToolError::Internal(_))));
     assert!(matches!(b, Err(ToolError::Internal(_))));
     assert!(matches!(
-        hooks(&instance).run_before_toolcall(&gate()).await,
+        package.hooks.run_before_toolcall(&gate()).await,
         ToolcallGateDecision::Deny { .. }
     ));
     instance.shutdown().await.unwrap();
@@ -426,10 +503,10 @@ async fn crash_wakes_all_requests_and_denies_subsequent_gates() {
 async fn malformed_and_timed_out_gates_deny_without_peer_text() {
     for mode in ["malformed", "stall"] {
         let mut cfg = config(mode);
-        cfg.call_timeout = Duration::from_secs(1);
-        let instance = launch(cfg).await.unwrap();
+        cfg.call_timeout_ms = 1_000;
+        let (instance, package) = launch(cfg).await.unwrap();
         let ToolcallGateDecision::Deny { reason } =
-            hooks(&instance).run_before_toolcall(&gate()).await
+            package.hooks.run_before_toolcall(&gate()).await
         else {
             panic!("gate did not deny")
         };
@@ -440,8 +517,8 @@ async fn malformed_and_timed_out_gates_deny_without_peer_text() {
 
 #[tokio::test]
 async fn ignored_cancel_holds_only_slot_until_supervisor_kills_peer() {
-    let instance = launch(config("ignore_cancel")).await.unwrap();
-    let tool = tool(&instance);
+    let (instance, package) = launch(config("ignore_cancel")).await.unwrap();
+    let tool = tool(&package);
     let ctx = context();
     let token = ctx.cancellation.clone();
     let ctx = ctx.with_output_sink(Arc::new(move |_, _| {
@@ -459,8 +536,8 @@ async fn ignored_cancel_holds_only_slot_until_supervisor_kills_peer() {
             Err(ToolError::Internal(_))
         ));
         assert_eq!(
-            instance.health().detail.as_deref(),
-            Some("extension request did not stop after cancellation")
+            instance.transport.failure().unwrap().to_string(),
+            "extension request did not stop after cancellation"
         );
         instance.shutdown().await.unwrap();
     })
@@ -471,8 +548,8 @@ async fn ignored_cancel_holds_only_slot_until_supervisor_kills_peer() {
 
 #[tokio::test]
 async fn cancellation_bypasses_the_only_business_slot() {
-    let instance = launch(config("cancel")).await.unwrap();
-    let tool = tool(&instance);
+    let (instance, package) = launch(config("cancel")).await.unwrap();
+    let tool = tool(&package);
     let ctx = context();
     let token = ctx.cancellation.clone();
     let ctx = ctx.with_output_sink(Arc::new(move |_, _| {
@@ -490,7 +567,7 @@ async fn cancellation_bypasses_the_only_business_slot() {
     assert_eq!(
         timeout(
             Duration::from_secs(5),
-            hooks(&instance).run_before_toolcall(&gate())
+            package.hooks.run_before_toolcall(&gate())
         )
         .await
         .unwrap(),
@@ -510,13 +587,26 @@ fn driver_approval_and_model_provider_require_independent_grants() {
         driver_approval: true,
         model_provider: true,
         ..Default::default()
-    }
-    .names();
-    assert_eq!(grants, ["driver", "driver.approval", "model.provider"]);
+    };
+    assert_eq!(
+        grants.names(),
+        ["driver", "driver.approval", "model.provider"]
+    );
     adapters::validate(&decl, &grants).unwrap();
-    for i in 0..grants.len() {
-        let mut missing = grants.clone();
-        missing.remove(i);
+    for missing in [
+        crate::config::ExtensionGrants {
+            driver: false,
+            ..grants.clone()
+        },
+        crate::config::ExtensionGrants {
+            driver_approval: false,
+            ..grants.clone()
+        },
+        crate::config::ExtensionGrants {
+            model_provider: false,
+            ..grants.clone()
+        },
+    ] {
         assert!(adapters::validate(&decl, &missing).is_err());
     }
     for domain in [" ".into(), "bad\0domain".into(), "a".repeat(129)] {
@@ -524,7 +614,14 @@ fn driver_approval_and_model_provider_require_independent_grants() {
         assert!(adapters::validate(&decl, &grants).is_err());
     }
     decl.driver = None;
-    adapters::validate(&decl, &["model.provider".into()]).unwrap();
+    adapters::validate(
+        &decl,
+        &crate::config::ExtensionGrants {
+            model_provider: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
 }
 
 #[tokio::test]
@@ -573,6 +670,40 @@ async fn remote_faults_are_scoped_without_failing_other_requests() {
     transport.shutdown().await.unwrap();
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn saturated_close_queue_preserves_other_turns_and_shutdown() {
+    let transport = transport(ProcessLogMode::None).await;
+    let session = SessionId::new().unwrap();
+    let params = json!({"session_id":SessionId::new().unwrap()});
+    let turn = transport.driver_request::<_, Value>(
+        "driver.turn.start",
+        &params,
+        CancellationToken::new(),
+        None,
+        None,
+    );
+    tokio::pin!(turn);
+    // Poll without yielding to the writer: the Turn is pending and both queues
+    // will be ready on its first poll.
+    assert!(futures_util::poll!(&mut turn).is_pending());
+    for _ in 0..64 {
+        assert_eq!(transport.close_session(&session), CloseOutcome::Enqueued);
+    }
+    assert_eq!(transport.close_session(&session), CloseOutcome::Saturated);
+    let response = timeout(Duration::from_secs(5), turn)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response["closes"], 64);
+    assert_eq!(transport.health().state, ExtensionHealthState::Ready);
+    assert_eq!(transport.close_session(&session), CloseOutcome::Enqueued);
+    timeout(Duration::from_secs(5), transport.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(transport.close_session(&session), CloseOutcome::Stopped);
+}
+
 #[tokio::test]
 async fn registered_turn_rejects_callbacks_until_start() {
     let transport = transport(ProcessLogMode::None).await;
@@ -600,6 +731,7 @@ async fn overloaded_turn_does_not_block_or_kill_other_calls() {
                 &params,
                 CancellationToken::new(),
                 Some((route.token.clone(), tx)),
+                None,
             )
             .await
             .unwrap();
@@ -665,8 +797,8 @@ async fn shorter_cancellation_interrupts_an_already_armed_long_deadline() {
     );
     assert!(at.elapsed() >= SHORT_CANCEL_GRACE);
     assert_eq!(
-        transport.health().detail.as_deref(),
-        Some("extension request did not stop after cancellation")
+        transport.failure().unwrap().to_string(),
+        "extension request did not stop after cancellation"
     );
     tokio::time::resume();
     transport.wait_reaped().await.unwrap();
@@ -744,4 +876,122 @@ async fn host_logging_accepts_only_scalar_codes_and_limits_bursts() {
             json!({"extension_id":"fixture","instance_id":42,"event_code":-2,"detail_code":4})
         );
     }
+}
+
+#[tokio::test]
+async fn on_dispatch_is_skipped_for_oversized_and_presend_cancelled_turns() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let transport = transport(ProcessLogMode::None).await;
+
+    let oversized_commits = Arc::new(AtomicUsize::new(0));
+    let counter = oversized_commits.clone();
+    let route = transport.turn_route().unwrap();
+    let huge = json!({
+        "callback_token": route.token,
+        "padding": "x".repeat(MAX_FRAME_BYTES + 1),
+    });
+    let err = transport
+        .driver_request::<_, Value>(
+            "driver.turn.start",
+            &huge,
+            CancellationToken::new(),
+            Some((route.token.clone(), tokio::sync::oneshot::channel().0)),
+            Some(Box::new(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok([None, None])
+            })),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, transport::Failure::Oversized));
+    assert_eq!(oversized_commits.load(Ordering::SeqCst), 0);
+    drop(route);
+
+    let cancelled_commits = Arc::new(AtomicUsize::new(0));
+    let counter = cancelled_commits.clone();
+    let route = transport.turn_route().unwrap();
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let err = transport
+        .driver_request::<_, Value>(
+            "driver.turn.start",
+            &json!({"callback_token": route.token}),
+            cancel,
+            Some((route.token.clone(), tokio::sync::oneshot::channel().0)),
+            Some(Box::new(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok([None, None])
+            })),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, transport::Failure::CancelledBeforeSend));
+    assert_eq!(cancelled_commits.load(Ordering::SeqCst), 0);
+    drop(route);
+
+    transport.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn on_dispatch_runs_without_route_and_skips_saturated_slot_cancellations() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let transport = transport(ProcessLogMode::None).await;
+
+    for (is_turn, method, with_route) in [
+        (true, "driver.turn.start", true),
+        (false, "driver.session.compact", false),
+    ] {
+        let permits = transport.take_all_slots(is_turn);
+        let commits = Arc::new(AtomicUsize::new(0));
+        let counter = commits.clone();
+        let route = with_route.then(|| transport.turn_route().unwrap());
+        let params = match &route {
+            Some(route) => json!({"callback_token": route.token}),
+            None => json!({}),
+        };
+        let activate = route
+            .as_ref()
+            .map(|r| (r.token.clone(), tokio::sync::oneshot::channel().0));
+        let cancel = CancellationToken::new();
+        let mut call = Box::pin(transport.driver_request::<_, Value>(
+            method,
+            &params,
+            cancel.clone(),
+            activate,
+            Some(Box::new(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok([None, None])
+            })),
+        ));
+        assert!(futures_util::poll!(&mut call).is_pending());
+        cancel.cancel();
+        assert!(matches!(
+            call.await,
+            Err(transport::Failure::CancelledBeforeSend)
+        ));
+        assert_eq!(commits.load(Ordering::SeqCst), 0);
+        drop(route);
+        drop(permits);
+    }
+
+    // Verify on_dispatch executes on the writer send boundary even with no activate_route.
+    let commits = Arc::new(AtomicUsize::new(0));
+    let counter = commits.clone();
+    let response: Value = transport
+        .driver_request(
+            "driver.turn.start",
+            &json!({}),
+            CancellationToken::new(),
+            None,
+            Some(Box::new(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok([None, None])
+            })),
+        )
+        .await
+        .unwrap();
+    assert!(response.get("closes").is_some());
+    assert_eq!(commits.load(Ordering::SeqCst), 1);
+
+    transport.shutdown().await.unwrap();
 }

@@ -76,7 +76,7 @@ impl<'a> Turn<'a> {
         *self
             .wave
             .index
-            .get_or_insert_with(|| self.sink.begin_model_step(0))
+            .get_or_insert_with(|| self.sink.begin_model_step())
     }
 
     fn steering(&self, steering: Option<String>) -> Value {
@@ -220,7 +220,7 @@ impl<'a> Turn<'a> {
                     return Err(Invalid);
                 }
                 let approved = sink
-                    .request_approval(&a.call_id, a.tool_name.as_str(), a.prompt, a.risk, cancel)
+                    .request_approval(a.tool_name.as_str(), a.prompt, a.risk, cancel)
                     .await?;
                 return Ok(json!({"approved":approved}));
             }

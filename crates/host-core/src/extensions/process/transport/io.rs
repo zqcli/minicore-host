@@ -1,92 +1,236 @@
-use super::{Failure, Shared, fault};
+use super::{Failure, ProcessTransport, Shared, fault};
+use crate::config::ProcessExtensionDeclaration;
 use crate::extensions::process::{logging::ProcessLogger, protocol::*};
-use minicore_host_protocol::Fault;
-use minicore_host_runtime::framing::{LineRead, read_bounded_line};
+use minicore_host_protocol::{Fault, JsonRpcVersion, RpcNotification, SessionId};
+use minicore_host_runtime::framing::{
+    FrameReadError, FrameReader, FrameWriteError, FrameWriter, LineReader, LineWriter,
+    encode_bounded_json,
+};
 use serde::Serialize;
 use serde_json::json;
-use std::time::Duration;
+use std::{
+    process::Stdio,
+    sync::{Arc, Mutex, atomic::AtomicU64},
+    time::Duration,
+};
 use tokio::{
-    io::{AsyncWriteExt, BufReader},
-    process::{Child, ChildStdin, ChildStdout},
-    sync::mpsc,
+    io::BufReader,
+    process::{Child, Command},
+    sync::{Notify, Semaphore, mpsc, watch},
     time::{Instant, timeout},
 };
 
-pub(super) fn encode(value: &impl Serialize) -> Result<Vec<u8>, Failure> {
-    let mut bytes = serde_json::to_vec(value).map_err(|_| Failure::Protocol)?;
-    if bytes.len() > MAX_FRAME_BYTES {
-        return Err(Failure::Oversized);
+use tokio_util::sync::CancellationToken;
+
+impl ProcessTransport {
+    pub(in crate::extensions::process) fn spawn(
+        config: &ProcessExtensionDeclaration,
+        excluded_env_names: &[String],
+        params: &InitializeParams,
+    ) -> Result<Self, Fault> {
+        if !(1..=Semaphore::MAX_PERMITS).contains(&config.max_concurrency) {
+            return Err(crate::extensions::invalid("invalid extension concurrency"));
+        }
+        let mut cmd = Command::new(&config.command);
+        cmd.args(&config.args)
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        if let Some(path) = &config.cwd {
+            cmd.current_dir(path);
+        }
+        for name in excluded_env_names {
+            cmd.env_remove(name);
+        }
+        for (name, value) in &config.env {
+            if name.is_empty()
+                || name.contains(['=', '\0'])
+                || excluded_env_names
+                    .iter()
+                    .any(|key| key.eq_ignore_ascii_case(name))
+            {
+                return Err(crate::extensions::invalid(
+                    "invalid or excluded extension environment key",
+                ));
+            }
+            cmd.env(name, value);
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|_| fault("extension process spawn failed"))?;
+        let stdin = child.stdin.take().expect("piped stdin");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let (closes, notifications) = mpsc::channel(64);
+        let (replies, responses) = mpsc::channel(32);
+        let (rejections, stale) = mpsc::channel(4);
+        let logger = ProcessLogger::new(params);
+        let shared = Arc::new(Shared {
+            rejections,
+            replies,
+            state: Mutex::default(),
+            slots: Arc::new(Semaphore::new(config.max_concurrency)),
+            turn_slots: Arc::new(Semaphore::new(config.max_concurrency)),
+            cancellation: Notify::new(),
+            shutdown: CancellationToken::new(),
+            failed: CancellationToken::new(),
+        });
+        let (requests, rx) = mpsc::channel(config.max_concurrency);
+        // Both pools can cancel all outstanding requests at once.
+        let (cancel, controls) = mpsc::channel(
+            config
+                .max_concurrency
+                .saturating_mul(2)
+                .min(Semaphore::MAX_PERMITS),
+        );
+        let (finished, reaped) = watch::channel(None);
+        let grace = Duration::from_millis(config.shutdown_timeout_ms);
+        let owner = shared.clone();
+        tokio::spawn(async move {
+            let stdout = LineReader::bounded(BufReader::new(stdout), MAX_FRAME_BYTES);
+            let stdin = LineWriter::bounded(stdin, MAX_FRAME_BYTES);
+            let result = supervise(
+                &owner,
+                child,
+                stdout,
+                writer(&owner, stdin, rx, controls, responses, notifications, stale),
+                logger,
+                grace,
+            )
+            .await;
+            finished.send_replace(Some(result));
+        });
+        Ok(Self {
+            shared,
+            requests,
+            closes,
+            cancel,
+            next: AtomicU64::new(1),
+            call_timeout: Duration::from_millis(config.call_timeout_ms),
+            reaped,
+        })
     }
-    bytes.push(b'\n');
-    Ok(bytes)
 }
 
-pub(super) async fn writer(
+pub(super) fn encode(value: &impl Serialize) -> Result<Vec<u8>, Failure> {
+    encode_bounded_json(value, MAX_FRAME_BYTES).map_err(|error| match error {
+        FrameWriteError::Oversized => Failure::Oversized,
+        FrameWriteError::Io(_) => Failure::Protocol,
+    })
+}
+
+fn write_failure(error: FrameWriteError) -> Failure {
+    match error {
+        FrameWriteError::Oversized => Failure::Oversized,
+        FrameWriteError::Io(_) => Failure::Io,
+    }
+}
+
+async fn writer(
     shared: &Shared,
-    mut stdin: ChildStdin,
+    mut stdin: impl FrameWriter,
     mut requests: mpsc::Receiver<(u64, Vec<u8>)>,
     mut controls: mpsc::Receiver<u64>,
     mut replies: mpsc::Receiver<Vec<u8>>,
+    mut closes: mpsc::Receiver<SessionId>,
     mut stale: mpsc::Receiver<Vec<u8>>,
 ) -> Result<(), Failure> {
+    let mut deferred = None;
     loop {
         let mut started = None;
+        let mut dropped_after_lock = None;
         let bytes = tokio::select! {
             biased;
             _ = shared.shutdown.cancelled() => break,
-            Some(id) = controls.recv() => encode(&Notification { jsonrpc: "2.0", method: "$/cancelRequest", params: json!({"id":id}) })?,
+            Some(id) = controls.recv() => encode(&RpcNotification {
+                jsonrpc: JsonRpcVersion::V2,
+                method: "$/cancelRequest",
+                params: json!({"id":id}),
+            })?,
             Some(frame) = replies.recv() => frame,
-            Some((id, frame)) = requests.recv() => {
+            Some(session_id) = closes.recv() => encode(&RpcNotification {
+                jsonrpc: JsonRpcVersion::V2,
+                method: "driver.session.close",
+                params: json!({"session_id":session_id}),
+            })?,
+            Some((id, frame)) = async {
+                match deferred.take() {
+                    Some(request) => Some(request),
+                    None => requests.recv().await,
+                }
+            } => {
+                // A producer can enqueue both frames between the two polls.
+                // Recheck after receiving the request before marking it sent.
+                if !closes.is_empty() {
+                    deferred = Some((id, frame));
+                    tokio::task::yield_now().await;
+                    continue;
+                }
                 let mut state = shared.state.lock().unwrap();
                 let super::State { pending, callbacks, .. } = &mut *state;
                 let Some(entry) = pending.get_mut(&id) else { continue; };
-                if let Some((token, tx)) = entry.activate_route.take() {
-                    let Some(window) = callbacks.get_mut(&token) else {
+                let route = if let Some((token, tx)) = entry.activate_route.take() {
+                    if !callbacks.contains_key(&token) {
                         // A revoked Turn is being cancelled. Leave it unsent
                         // for begin_cancel to remove under this same lock.
                         continue;
-                    };
+                    }
+                    Some((token, tx))
+                } else {
+                    None
+                };
+                let on_dispatch = entry.on_dispatch.take();
+                if let Some(on_dispatch) = on_dispatch {
+                    match on_dispatch() {
+                        Ok(replaced) => {
+                            dropped_after_lock = Some(replaced);
+                        }
+                        Err(fault) => {
+                            let entry = pending.remove(&id).expect("checked pending entry");
+                            drop(state);
+                            let _ = entry.reply.send(Err(Failure::Conflict(fault)));
+                            continue;
+                        }
+                    }
+                }
+                if let Some((token, tx)) = route {
+                    let window = callbacks.get_mut(&token).expect("checked callback window");
                     window.active = true;
                     started = Some(tx);
                 }
-                entry.started = true;
+                pending.get_mut(&id).expect("checked pending entry").started = true;
                 frame
             }
             Some(frame) = stale.recv() => frame,
         };
-        stdin.write_all(&bytes).await.map_err(|_| Failure::Io)?;
+        drop(dropped_after_lock);
+        stdin.write(bytes).await.map_err(write_failure)?;
         if let Some(tx) = started {
             let _ = tx.send(());
         }
     }
-    let bytes = encode(&Notification {
-        jsonrpc: "2.0",
+    let bytes = encode(&RpcNotification {
+        jsonrpc: JsonRpcVersion::V2,
         method: "ext.shutdown",
         params: json!({}),
     })?;
-    stdin.write_all(&bytes).await.map_err(|_| Failure::Io)
+    stdin.write(bytes).await.map_err(write_failure)?;
+    stdin.close().await.map_err(write_failure)
 }
 
 async fn reader(
     shared: &Shared,
-    stdout: ChildStdout,
+    mut stdout: impl FrameReader,
     mut logger: Option<ProcessLogger>,
 ) -> Result<(), Failure> {
-    let mut input = BufReader::new(stdout);
-    let mut bytes = Vec::new();
     loop {
-        bytes.clear();
-        match read_bounded_line(&mut input, &mut bytes, MAX_FRAME_BYTES)
-            .await
-            .map_err(|_| Failure::Io)?
-        {
-            LineRead::Eof => return Err(Failure::Stopped),
-            LineRead::Oversized => return Err(Failure::Oversized),
-            LineRead::Line => {}
-        }
-        if bytes.pop() != Some(b'\n') {
-            return Err(Failure::Protocol);
-        }
+        let bytes = match stdout.read().await {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return Err(Failure::Stopped),
+            Err(FrameReadError::Oversized) => return Err(Failure::Oversized),
+            Err(FrameReadError::Unterminated) => return Err(Failure::Protocol),
+            Err(FrameReadError::Io(_)) => return Err(Failure::Io),
+        };
         shared.dispatch(decode(&bytes).ok_or(Failure::Protocol)?, logger.as_mut())?;
     }
 }
@@ -94,7 +238,7 @@ async fn reader(
 pub(super) async fn supervise(
     shared: &Shared,
     mut child: Child,
-    stdout: ChildStdout,
+    stdout: impl FrameReader,
     write: impl Future<Output = Result<(), Failure>>,
     logger: Option<ProcessLogger>,
     grace: Duration,

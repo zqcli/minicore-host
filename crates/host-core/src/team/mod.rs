@@ -27,5 +27,3 @@ pub use registry::{
 };
 pub use schema::agent_tool_spec;
 pub use tool::AgentTool;
-
-pub type ScopeManager = TeamManager;

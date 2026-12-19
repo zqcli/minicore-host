@@ -1,9 +1,9 @@
 //! One root admission per Turn. Clones share its lifetime, including during drain.
-use super::{ExtensionInstance, ExtensionInstanceId};
+use super::ExtensionInstance;
 use futures_util::FutureExt;
 use minicore_host_protocol::{Fault, FaultKind};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, Mutex, Weak},
 };
@@ -89,18 +89,12 @@ impl Drop for RootLease {
 struct GenerationSlot {
     admission: Arc<GenerationAdmission>,
     resources: Option<Weak<dyn crate::ResourceResolver>>,
+    instances: Vec<Arc<dyn ExtensionInstance>>,
     reaper_started: bool,
-}
-struct InstanceSlot {
-    instance: Arc<dyn ExtensionInstance>,
-    settings_key: Option<String>,
-    used_by_generations: BTreeSet<GenerationId>,
 }
 #[derive(Default)]
 struct State {
     generations: BTreeMap<GenerationId, GenerationSlot>,
-    instances: BTreeMap<ExtensionInstanceId, InstanceSlot>,
-    closed: BTreeMap<ExtensionInstanceId, Weak<dyn ExtensionInstance>>,
     stopping: bool,
     forced: bool,
     signalling: bool,
@@ -126,69 +120,19 @@ fn panicked() -> Fault {
 }
 
 impl ExtensionRuntimeSupervisor {
-    /// Instance IDs name physical instances. Changed settings require a fresh instance.
-    pub fn prepare(
-        &self,
-        id: GenerationId,
-        instances: &[(Arc<dyn ExtensionInstance>, Option<String>)],
-    ) -> Result<Arc<GenerationAdmission>, Fault> {
-        self.reserve(id, instances, None)
-    }
-
     // Host reloads accepted before force still own save/publication, but
     // inherit cancellation and never open root admission.
     pub(crate) fn reserve(
         &self,
         id: GenerationId,
-        instances: &[(Arc<dyn ExtensionInstance>, Option<String>)],
+        instances: &[Arc<dyn ExtensionInstance>],
         resources: Option<Weak<dyn crate::ResourceResolver>>,
     ) -> Result<Arc<GenerationAdmission>, Fault> {
-        let mut unique = BTreeMap::new();
-        for (instance, key) in instances {
-            if unique
-                .insert(instance.instance_id(), (instance, key))
-                .is_some()
-            {
-                return Err(crate::configuration::invalid(
-                    "duplicate extension instance",
-                ));
-            }
-        }
         let mut state = self.state.lock().unwrap();
         if (state.stopping && resources.is_none()) || state.generations.contains_key(&id) {
             return Err(unavailable());
         }
         let forced = state.forced;
-        let mut notify = Vec::new();
-        state.closed.retain(|_, weak| weak.strong_count() != 0);
-        for (&instance_id, &(instance, key)) in &unique {
-            if state.closed.contains_key(&instance_id)
-                || state.instances.get(&instance_id).is_some_and(|slot| {
-                    slot.used_by_generations.is_empty()
-                        || !Arc::ptr_eq(&slot.instance, instance)
-                        || &slot.settings_key != key
-                })
-            {
-                return Err(crate::configuration::invalid(
-                    "incompatible or retired extension instance",
-                ));
-            }
-        }
-        for (instance_id, (instance, key)) in unique {
-            if forced && !state.instances.contains_key(&instance_id) {
-                notify.push(instance.clone());
-            }
-            state
-                .instances
-                .entry(instance_id)
-                .or_insert_with(|| InstanceSlot {
-                    instance: instance.clone(),
-                    settings_key: key.clone(),
-                    used_by_generations: BTreeSet::new(),
-                })
-                .used_by_generations
-                .insert(id);
-        }
         let admission = Arc::new(GenerationAdmission {
             id,
             status: Mutex::new((GenerationState::Preparing, 0)),
@@ -200,13 +144,17 @@ impl ExtensionRuntimeSupervisor {
             GenerationSlot {
                 admission: admission.clone(),
                 resources: resources.clone(),
+                instances: instances.to_vec(),
                 reaper_started: false,
             },
         );
         drop(state);
         if forced {
             admission.cancel.cancel();
-            self.signal(notify, resources.and_then(|r| r.upgrade()).into_iter());
+            self.signal(
+                instances.to_vec(),
+                resources.and_then(|r| r.upgrade()).into_iter(),
+            );
         }
         Ok(admission)
     }
@@ -250,34 +198,33 @@ impl ExtensionRuntimeSupervisor {
         tokio::spawn(async move { owner.reap(admission).await });
     }
 
+    /// A rejected candidate releases its revision for the next reload only
+    /// after the owned reaper has removed that generation's slot.
+    pub(crate) async fn wait_retired(&self, id: GenerationId) {
+        loop {
+            let changed = self.changed.notified();
+            if !self.state.lock().unwrap().generations.contains_key(&id) {
+                return;
+            }
+            changed.await;
+        }
+    }
+
     async fn reap(&self, admission: Arc<GenerationAdmission>) {
         admission.drain().await;
         admission.status.lock().unwrap().0 = GenerationState::Reaping;
-        let closing = {
-            let mut state = self.state.lock().unwrap();
-            state
-                .instances
-                .iter_mut()
-                .filter_map(|(&key, slot)| {
-                    (slot.used_by_generations.remove(&admission.id)
-                        && slot.used_by_generations.is_empty())
-                    .then(|| (key, slot.instance.clone()))
-                })
-                .collect::<Vec<_>>()
-        };
+        let closing = self.state.lock().unwrap().generations[&admission.id]
+            .instances
+            .clone();
         let mut failed = false;
-        for (id, instance) in closing {
+        for instance in closing {
             let result = AssertUnwindSafe(async { instance.shutdown().await })
                 .catch_unwind()
                 .await
                 .unwrap_or_else(|_| Err(panicked()));
-            let mut state = self.state.lock().unwrap();
             if let Err(fault) = result {
                 failed = true;
-                state.fault.get_or_insert(fault);
-            } else {
-                state.instances.remove(&id);
-                state.closed.insert(id, Arc::downgrade(&instance));
+                self.state.lock().unwrap().fault.get_or_insert(fault);
             }
         }
         let mut state = self.state.lock().unwrap();
@@ -323,9 +270,9 @@ impl ExtensionRuntimeSupervisor {
             (
                 tokens,
                 state
-                    .instances
+                    .generations
                     .values()
-                    .map(|slot| slot.instance.clone())
+                    .flat_map(|slot| slot.instances.iter().cloned())
                     .collect::<Vec<_>>(),
                 resources,
             )
@@ -392,9 +339,9 @@ impl ExtensionRuntimeSupervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::extensions::ExtensionHealth;
+    use crate::extensions::{ExtensionHealth, ExtensionInstanceId};
     use futures_util::future::BoxFuture;
-    use minicore_host_protocol::{ExtensionHealthState, ExtensionId, ExtensionKind};
+    use minicore_host_protocol::{ExtensionHealthState, ExtensionId};
     use std::{
         sync::atomic::{AtomicUsize, Ordering},
         time::Duration,
@@ -423,13 +370,9 @@ mod tests {
         fn extension_id(&self) -> &ExtensionId {
             &self.id
         }
-        fn kind(&self) -> ExtensionKind {
-            ExtensionKind::Builtin
-        }
         fn health(&self) -> ExtensionHealth {
             ExtensionHealth {
                 state: ExtensionHealthState::Ready,
-                detail: None,
             }
         }
         fn begin_force_shutdown(&self) {
@@ -447,8 +390,9 @@ mod tests {
         id: u64,
         probe: &Arc<Probe>,
     ) -> Arc<GenerationAdmission> {
+        let instance: Arc<dyn ExtensionInstance> = probe.clone();
         let admission = supervisor
-            .prepare(GenerationId(id), &[(probe.clone(), None)])
+            .reserve(GenerationId(id), std::slice::from_ref(&instance), None)
             .unwrap();
         assert!(admission.acquire().is_err());
         supervisor.activate(&admission).unwrap();
@@ -456,17 +400,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shared_instance_closes_once_after_last_lease() {
+    async fn independent_instances_drain_after_their_own_last_lease() {
         let supervisor = Arc::new(ExtensionRuntimeSupervisor::default());
         let probe = Probe::new(None);
         let first = activate(&supervisor, 1, &probe);
         let root = first.acquire().unwrap();
-        assert!(
-            supervisor
-                .prepare(GenerationId(2), &[(probe.clone(), Some("changed".into()))])
-                .is_err()
-        );
-        let second = activate(&supervisor, 2, &probe);
+        let next = Probe::new(None);
+        let second = activate(&supervisor, 2, &next);
         supervisor.retire(first.id());
         assert!(first.acquire().is_err());
         let child = root.clone();
@@ -487,10 +427,37 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(probe.stops.load(Ordering::SeqCst), 0);
+        assert_eq!(next.stops.load(Ordering::SeqCst), 1);
         drop(child);
         supervisor.shutdown().await.unwrap();
         supervisor.shutdown().await.unwrap();
         assert_eq!(first.state(), GenerationState::Closed);
+        assert_eq!(probe.stops.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn accepted_reload_inherits_force_before_activation() {
+        let supervisor = Arc::new(ExtensionRuntimeSupervisor::default());
+        let candidate = crate::runtime_resources::HostResourceBuilder::builtins()
+            .unwrap()
+            .prepare(crate::HostConfig::default())
+            .await
+            .unwrap();
+        let probe = Probe::new(None);
+        let instance: Arc<dyn ExtensionInstance> = probe.clone();
+        supervisor.begin_force_shutdown();
+        let generation = supervisor
+            .reserve(
+                GenerationId(1),
+                std::slice::from_ref(&instance),
+                Some(Arc::downgrade(&candidate.resources)),
+            )
+            .unwrap();
+        assert!(probe.abort.is_cancelled());
+        supervisor.activate(&generation).unwrap();
+        assert_eq!(generation.state(), GenerationState::Draining);
+        assert!(generation.acquire().is_err());
+        supervisor.shutdown().await.unwrap();
         assert_eq!(probe.stops.load(Ordering::SeqCst), 1);
     }
 
@@ -532,7 +499,7 @@ mod tests {
             .prepare(crate::HostConfig::default())
             .await
             .unwrap()
-            .with_extension_instance(probe.clone(), None);
+            .with_extension_instance(probe.clone());
         let host = crate::Host::memory_configured(candidate).unwrap();
         let (_, lease) = host.configuration.acquire_generation().unwrap();
         let control = host.process_control();

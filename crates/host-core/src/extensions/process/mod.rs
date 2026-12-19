@@ -19,9 +19,10 @@ mod model;
 mod protocol;
 mod transport;
 
-pub use adapters::*;
-pub use protocol::*;
-pub use transport::{ProcessLaunchConfig, ProcessTransport};
+pub(crate) use adapters::{ProcessExtensionInstance, ProcessToolProvider};
+pub(crate) use driver::ProcessExternalAgentDriver;
+pub(super) use protocol::host_capabilities;
+use transport::ProcessTransport;
 
 #[cfg(test)]
 mod tests;

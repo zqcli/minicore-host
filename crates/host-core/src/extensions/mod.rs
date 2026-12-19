@@ -1,14 +1,12 @@
 //! In-process extension contracts. A tool binding conveys no team authority.
 mod command;
 mod driver;
-mod model_provider;
 mod package;
-pub mod process;
+pub(crate) mod process;
 mod registry;
 mod supervisor;
 pub use command::*;
 pub use driver::*;
-pub use model_provider::*;
 pub use package::*;
 pub use registry::*;
 pub use supervisor::*;
@@ -22,6 +20,7 @@ use crate::ToolId;
 use minicore_host_protocol::{Fault, HostIncarnation, SessionId};
 use minicore_host_runtime::{
     diagnostics::Context,
+    model::{Model, ModelDescriptor, ModelUsageSource},
     tools::{Tool, ToolSpec},
 };
 use std::{path::PathBuf, sync::Arc};
@@ -51,4 +50,16 @@ pub trait ToolProvider: Send + Sync + 'static {
     /// Static declarations; registration never creates an executor.
     fn specs(&self) -> Vec<ToolSpec>;
     fn bind(&self, id: &ToolId, ctx: ToolBindContext) -> Result<Arc<dyn Tool>, Fault>;
+}
+
+/// Bound once per configured model in a resource candidate. Runtime owns
+/// individual attempts, tool execution and retries; the caller owns the lease.
+pub trait ModelProvider: Send + Sync + 'static {
+    fn extension_id(&self) -> &str;
+    fn bind(
+        &self,
+        provider_model: &str,
+        descriptor: ModelDescriptor,
+        source: ModelUsageSource,
+    ) -> Result<Arc<dyn Model>, Fault>;
 }

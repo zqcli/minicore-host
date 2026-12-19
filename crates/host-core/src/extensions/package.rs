@@ -2,7 +2,7 @@ use super::{CommandBinding, CommandProvider, ExternalAgentDriver, ToolProvider};
 use crate::{BeforePromptHook, BeforeToolcallHook, HookRegistry, ObserveHook, ToolId};
 use futures_util::future::BoxFuture;
 use minicore_host_protocol::{
-    ExtensionHealthState, ExtensionId, ExtensionKind, ExternalAgentId, Fault, FaultKind,
+    ExtensionHealthState, ExtensionId, ExternalAgentId, Fault, FaultKind,
 };
 use minicore_host_runtime::tools::ToolSpec;
 use std::{collections::BTreeMap, sync::Arc};
@@ -13,13 +13,11 @@ pub struct ExtensionInstanceId(pub u64);
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExtensionHealth {
     pub state: ExtensionHealthState,
-    pub detail: Option<String>,
 }
 
 pub trait ExtensionInstance: Send + Sync + 'static {
     fn instance_id(&self) -> ExtensionInstanceId;
     fn extension_id(&self) -> &ExtensionId;
-    fn kind(&self) -> ExtensionKind;
     fn health(&self) -> ExtensionHealth;
     /// Signal cancellation without blocking; shutdown confirms cleanup separately.
     fn begin_force_shutdown(&self) {}
@@ -32,16 +30,36 @@ pub trait ExtensionPackage {
 }
 
 pub type ExtensionRegistrar = PackageRegistrar;
-pub(super) type ToolBindings = BTreeMap<String, (ToolId, ToolSpec, Arc<dyn ToolProvider>)>;
+pub(super) type ToolBindings = BTreeMap<String, (ToolId, ToolSpec, ToolBinder)>;
+
+#[derive(Clone)]
+pub(crate) enum ToolBinder {
+    Builtin(Arc<dyn ToolProvider>),
+    Process(Arc<super::process::ProcessToolProvider>),
+}
+
+impl ToolBinder {
+    pub(crate) fn bind(
+        &self,
+        id: &ToolId,
+        spec: &ToolSpec,
+        ctx: super::ToolBindContext,
+    ) -> Result<Arc<dyn minicore_host_runtime::tools::Tool>, Fault> {
+        match self {
+            Self::Builtin(provider) => provider.bind(id, ctx),
+            Self::Process(provider) => provider.bind(spec, ctx),
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct PackageContributions {
     pub model_provider: Option<Arc<dyn super::ModelProvider>>,
     pub driver: Option<(ExternalAgentId, Arc<dyn ExternalAgentDriver>)>,
+    pub process_driver: Option<Arc<super::process::ProcessExternalAgentDriver>>,
     pub tools: ToolBindings,
     pub commands: BTreeMap<String, CommandBinding>,
     pub hooks: HookRegistry,
-    pub hook_ids: crate::config::ExtensionRequirements,
 }
 
 /// A package can only stage its own declarations. Any rejected declaration
@@ -53,14 +71,14 @@ pub struct PackageRegistrar {
 
 impl PackageRegistrar {
     pub(super) fn collect(
-        package: &dyn ExtensionPackage,
         id: ExtensionId,
+        register: impl FnOnce(&mut Self) -> Result<(), Fault>,
     ) -> Result<PackageContributions, Fault> {
         let mut registrar = Self {
             extension_id: id,
             pending: Ok(PackageContributions::default()),
         };
-        package.register(&mut registrar)?;
+        register(&mut registrar)?;
         registrar.pending
     }
 
@@ -91,6 +109,24 @@ impl PackageRegistrar {
                 return Err(invalid("duplicate external agent driver"));
             }
             pending.driver = Some((id.clone(), driver.clone()));
+            Ok(())
+        })
+    }
+
+    pub(super) fn register_process_driver(
+        &mut self,
+        driver: Arc<super::process::ProcessExternalAgentDriver>,
+    ) -> Result<(), Fault> {
+        use super::ExternalAgentDriver as _;
+        let id = driver.id().clone();
+        let owner = id.to_string();
+        let erased: Arc<dyn ExternalAgentDriver> = driver.clone();
+        self.stage(&owner, |pending| {
+            if pending.driver.is_some() {
+                return Err(invalid("duplicate external agent driver"));
+            }
+            pending.driver = Some((id, erased));
+            pending.process_driver = Some(driver);
             Ok(())
         })
     }
@@ -136,9 +172,21 @@ impl PackageRegistrar {
     }
 
     pub fn register_tool_provider(&mut self, provider: Arc<dyn ToolProvider>) -> Result<(), Fault> {
-        let owner = provider.extension_id();
+        self.register_tools(
+            provider.extension_id(),
+            || provider.specs(),
+            ToolBinder::Builtin(provider.clone()),
+        )
+    }
+
+    pub(super) fn register_tools(
+        &mut self,
+        owner: &str,
+        specs: impl FnOnce() -> Vec<ToolSpec>,
+        provider: ToolBinder,
+    ) -> Result<(), Fault> {
         self.stage(owner, |pending| {
-            for spec in provider.specs() {
+            for spec in specs() {
                 // ToolSpec only accepts a validated runtime ToolName.
                 let id = ToolId {
                     extension_id: owner.into(),
@@ -160,12 +208,7 @@ impl PackageRegistrar {
 
     pub fn register_before_prompt(&mut self, hook: Arc<dyn BeforePromptHook>) -> Result<(), Fault> {
         self.stage(hook.meta().extension_id, |pending| {
-            pending.hooks.register_before_prompt(hook.clone())?;
-            pending
-                .hook_ids
-                .hooks_before_prompt
-                .push(hook.meta().hook_id.into());
-            Ok(())
+            pending.hooks.register_before_prompt(hook.clone())
         })
     }
     pub fn register_before_toolcall(
@@ -173,22 +216,12 @@ impl PackageRegistrar {
         hook: Arc<dyn BeforeToolcallHook>,
     ) -> Result<(), Fault> {
         self.stage(hook.meta().extension_id, |pending| {
-            pending.hooks.register_before_toolcall(hook.clone())?;
-            pending
-                .hook_ids
-                .hooks_before_toolcall
-                .push(hook.meta().hook_id.into());
-            Ok(())
+            pending.hooks.register_before_toolcall(hook.clone())
         })
     }
     pub fn register_observe(&mut self, hook: Arc<dyn ObserveHook>) -> Result<(), Fault> {
         self.stage(hook.meta().extension_id, |pending| {
-            pending.hooks.register_observe(hook.clone())?;
-            pending
-                .hook_ids
-                .hooks_observe
-                .push(hook.meta().hook_id.into());
-            Ok(())
+            pending.hooks.register_observe(hook.clone())
         })
     }
 }

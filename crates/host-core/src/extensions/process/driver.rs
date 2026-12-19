@@ -1,6 +1,7 @@
 //! A process reports facts and requests Host execution; the Host owns history and IDs.
 mod callbacks;
 
+use super::transport::OnDispatch;
 use super::{
     fault::{compaction_fault, driver_turn_fault},
     protocol::{DriverCaps, present},
@@ -11,7 +12,7 @@ use crate::{
     ExternalAgentTurnRequest,
     extensions::{
         ExternalAgentCapabilities, ExternalAgentDriver, ExternalConfigChangeEffect,
-        ExternalDriverResolveRequest, ExternalSessionKey, invalid,
+        ExternalDriverResolveRequest, ExternalResumeDomain, ExternalSessionKey, invalid,
     },
 };
 use callbacks::{CallbackError, Turn};
@@ -32,7 +33,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-pub(super) struct ProcessExternalAgentDriver {
+pub(crate) struct ProcessExternalAgentDriver {
     id: ExternalAgentId,
     caps: DriverCaps,
     transport: Arc<ProcessTransport>,
@@ -51,6 +52,134 @@ impl ProcessExternalAgentDriver {
                 .map_err(|_| invalid("invalid process driver ID"))?,
             caps: caps.clone(),
             transport,
+        })
+    }
+
+    pub(crate) fn resolve_turn_with_commit(
+        &self,
+        req: ExternalDriverResolveRequest,
+        on_dispatch: OnDispatch,
+    ) -> BoxFuture<'_, Result<Arc<dyn ExternalAgentRunner>, Fault>> {
+        self.resolve_turn_inner(req, Some(on_dispatch))
+    }
+
+    pub(crate) fn compact_session_with_commit(
+        &self,
+        req: ExternalAgentCompactionRequest,
+        cwd: PathBuf,
+        provider: String,
+        provider_model: String,
+        on_dispatch: Option<OnDispatch>,
+    ) -> BoxFuture<'_, Result<ExternalAgentCompactionResult, Fault>> {
+        Box::pin(async move {
+            let error = |failure| compaction_fault(self.id.as_str(), failure);
+            if !self.caps.compaction {
+                return Err(Fault::new(
+                    FaultKind::SessionCompactionFailed,
+                    "process driver does not support compaction",
+                ));
+            }
+            let params = json!({
+                "session_id":req.session_id,"remote_session_id":req.external_session.session_id,
+                "workspace":cwd.to_str().ok_or_else(|| error(Failure::Protocol))?,
+                "model":provider_model,"external_agent":req.config.external_agent,
+            });
+            let cancel = req.cancellation.child_token();
+            let reap_failed = || {
+                req.record_unconfirmed_cleanup(
+                    Fault::new(
+                        FaultKind::HostLifecycleUnavailable,
+                        Failure::ReapFailed.to_string(),
+                    )
+                    .ensure_diagnostic_id(),
+                );
+                error(Failure::ReapFailed)
+            };
+            let request = self.transport.driver_request::<_, CompactReply>(
+                "driver.session.compact",
+                &params,
+                cancel.clone(),
+                None,
+                on_dispatch,
+            );
+            tokio::pin!(request);
+            let reply = match timeout(self.transport.call_timeout, &mut request).await {
+                Ok(Err(Failure::CancelledBeforeSend)) => {
+                    return Ok(ExternalAgentCompactionResult {
+                        outcome: CompactionOutcome::Cancelled {},
+                        context: None,
+                        usage: None,
+                        usage_source: None,
+                    });
+                }
+                Ok(Err(Failure::ReapFailed)) => return Err(reap_failed()),
+                Ok(result) => result.map_err(error)?,
+                Err(_) => {
+                    cancel.cancel();
+                    // A late confirmed checkpoint or token charge is still real.
+                    match request.await {
+                        Ok(reply) => reply,
+                        Err(Failure::ReapFailed) => return Err(reap_failed()),
+                        Err(_) => return Err(error(Failure::Timeout)),
+                    }
+                }
+            };
+            let outcome = match (reply.outcome.as_str(), reply.compaction) {
+                ("compacted", Some(compaction)) if compaction.validate().is_ok() => {
+                    CompactionOutcome::ExternalCompacted { compaction }
+                }
+                ("unchanged", None) => CompactionOutcome::Unchanged {},
+                ("cancelled", None) => CompactionOutcome::Cancelled {},
+                ("failed", None) => CompactionOutcome::Failed {
+                    fault: Fault::new(
+                        FaultKind::SessionCompactionFailed,
+                        format!("[ext:{}] external compaction failed", self.id),
+                    ),
+                },
+                _ => {
+                    let reason = self.transport.invalid_response();
+                    self.transport
+                        .wait_reaped()
+                        .await
+                        .map_err(|_| reap_failed())?;
+                    return Err(error(reason));
+                }
+            };
+            Ok(ExternalAgentCompactionResult {
+                outcome,
+                context: reply.context.map(|context| ExternalContextSnapshot {
+                    model: req.config.model,
+                    external_session_id: req.external_session.session_id,
+                    used_tokens: context.used_tokens,
+                    window_tokens: context.window_tokens,
+                }),
+                usage: reply.usage,
+                usage_source: Some(source(provider)),
+            })
+        })
+    }
+
+    fn resolve_turn_inner(
+        &self,
+        req: ExternalDriverResolveRequest,
+        on_dispatch: Option<OnDispatch>,
+    ) -> BoxFuture<'_, Result<Arc<dyn ExternalAgentRunner>, Fault>> {
+        Box::pin(async move {
+            if req.key.driver_id != self.id
+                || self.transport.health().state != ExtensionHealthState::Ready
+            {
+                return Err(fault("process driver unavailable"));
+            }
+            Ok(Arc::new(ProcessExternalAgentRunner {
+                transport: self.transport.clone(),
+                capabilities: self.capabilities(),
+                // Adapters reject ungranted driver.approval before registration.
+                approval: self.caps.approval,
+                resume_domain: self.caps.resume_domain.clone(),
+                usage: source(req.provider.clone()),
+                ctx: req,
+                on_dispatch: std::sync::Mutex::new(on_dispatch),
+            }) as Arc<dyn ExternalAgentRunner>)
         })
     }
 }
@@ -88,11 +217,8 @@ impl ExternalAgentDriver for ProcessExternalAgentDriver {
             compaction: self.caps.compaction,
         }
     }
-    fn requires_resume_domain(&self) -> bool {
-        true
-    }
-    fn resume_domain(&self) -> Option<&str> {
-        self.caps.resume_domain.as_deref()
+    fn resume_domain_policy(&self) -> ExternalResumeDomain {
+        ExternalResumeDomain::Required(self.caps.resume_domain.clone())
     }
     fn normalize_config(
         &self,
@@ -115,22 +241,7 @@ impl ExternalAgentDriver for ProcessExternalAgentDriver {
         &self,
         req: ExternalDriverResolveRequest,
     ) -> BoxFuture<'_, Result<Arc<dyn ExternalAgentRunner>, Fault>> {
-        Box::pin(async move {
-            if req.key.driver_id != self.id
-                || self.transport.health().state != ExtensionHealthState::Ready
-            {
-                return Err(fault("process driver unavailable"));
-            }
-            Ok(Arc::new(ProcessExternalAgentRunner {
-                transport: self.transport.clone(),
-                capabilities: self.capabilities(),
-                // Adapters reject ungranted driver.approval before registration.
-                approval: self.caps.approval,
-                resume_domain: self.resume_domain().map(str::to_owned),
-                usage: source(req.provider.clone()),
-                ctx: req,
-            }) as Arc<dyn ExternalAgentRunner>)
-        })
+        self.resolve_turn_inner(req, None)
     }
     fn compact_session(
         &self,
@@ -139,91 +250,7 @@ impl ExternalAgentDriver for ProcessExternalAgentDriver {
         provider: String,
         provider_model: String,
     ) -> BoxFuture<'_, Result<ExternalAgentCompactionResult, Fault>> {
-        Box::pin(async move {
-            let error = |failure| compaction_fault(self.id.as_str(), failure);
-            if !self.caps.compaction {
-                return Err(Fault::new(
-                    FaultKind::SessionCompactionFailed,
-                    "process driver does not support compaction",
-                ));
-            }
-            let params = json!({
-                "session_id":req.session_id,"remote_session_id":req.external_session.session_id,
-                "workspace":cwd.to_str().ok_or_else(|| error(Failure::Protocol))?,
-                "model":provider_model,"external_agent":req.config.external_agent,
-            });
-            let cancel = req.cancellation.child_token();
-            let reap_failed = || {
-                req.record_unconfirmed_cleanup(
-                    Fault::new(
-                        FaultKind::HostLifecycleUnavailable,
-                        Failure::ReapFailed.to_string(),
-                    )
-                    .ensure_diagnostic_id(),
-                );
-                error(Failure::ReapFailed)
-            };
-            let request = self.transport.driver_request::<_, CompactReply>(
-                "driver.session.compact",
-                &params,
-                cancel.clone(),
-                None,
-            );
-            tokio::pin!(request);
-            let reply = match timeout(self.transport.call_timeout, &mut request).await {
-                Ok(Err(Failure::CancelledBeforeSend)) => {
-                    return Ok(ExternalAgentCompactionResult {
-                        outcome: CompactionOutcome::Cancelled,
-                        context: None,
-                        usage: None,
-                        usage_source: None,
-                    });
-                }
-                Ok(Err(Failure::ReapFailed)) => return Err(reap_failed()),
-                Ok(result) => result.map_err(error)?,
-                Err(_) => {
-                    cancel.cancel();
-                    // A late confirmed checkpoint or token charge is still real.
-                    match request.await {
-                        Ok(reply) => reply,
-                        Err(Failure::ReapFailed) => return Err(reap_failed()),
-                        Err(_) => return Err(error(Failure::Timeout)),
-                    }
-                }
-            };
-            let outcome = match (reply.outcome.as_str(), reply.compaction) {
-                ("compacted", Some(compaction)) if compaction.validate().is_ok() => {
-                    CompactionOutcome::ExternalCompacted { compaction }
-                }
-                ("unchanged", None) => CompactionOutcome::Unchanged,
-                ("cancelled", None) => CompactionOutcome::Cancelled,
-                ("failed", None) => CompactionOutcome::Failed {
-                    fault: Fault::new(
-                        FaultKind::SessionCompactionFailed,
-                        format!("[ext:{}] external compaction failed", self.id),
-                    ),
-                },
-                _ => {
-                    let reason = self.transport.invalid_response();
-                    self.transport
-                        .wait_reaped()
-                        .await
-                        .map_err(|_| reap_failed())?;
-                    return Err(error(reason));
-                }
-            };
-            Ok(ExternalAgentCompactionResult {
-                outcome,
-                context: reply.context.map(|context| ExternalContextSnapshot {
-                    model: req.config.model,
-                    external_session_id: req.external_session.session_id,
-                    used_tokens: context.used_tokens,
-                    window_tokens: context.window_tokens,
-                }),
-                usage: reply.usage,
-                usage_source: Some(source(provider)),
-            })
-        })
+        self.compact_session_with_commit(req, cwd, provider, provider_model, None)
     }
     fn close_session(&self, key: &ExternalSessionKey) {
         self.transport.close_session(&key.session_id);
@@ -241,12 +268,10 @@ struct ProcessExternalAgentRunner {
     resume_domain: Option<String>,
     ctx: ExternalDriverResolveRequest,
     usage: ModelUsageSource,
+    on_dispatch: std::sync::Mutex<Option<OnDispatch>>,
 }
 
 impl ExternalAgentRunner for ProcessExternalAgentRunner {
-    fn capabilities(&self) -> ExternalAgentCapabilities {
-        self.capabilities
-    }
     fn descriptor(&self) -> &ModelDescriptor {
         &self.ctx.descriptor
     }
@@ -304,7 +329,7 @@ impl ProcessExternalAgentRunner {
             "workspace":self.ctx.workspace_cwd.to_str().ok_or_else(rejected)?, "external_agent":self.ctx.external_agent,
             "input_messages":[{"role":"user","content":req.prompt_text}],
             "resume_remote_session_id":req.resume_session_id,
-            "host_tool_specs":(self.ctx.mcp_specs_builder)(!append),
+            "host_tool_specs":&self.ctx.tool_specs,
             "system_prompt_append":append.then(|| (self.ctx.system_prompt_append_builder)()),
             "prompt_fragments":req.prompt_fragments, "approval_mode":self.ctx.approval,
         });
@@ -314,11 +339,13 @@ impl ProcessExternalAgentRunner {
         let error = |failure| driver_turn_fault(self.ctx.key.driver_id.as_str(), failure);
         let cancel = CancellationToken::new();
         let (started_tx, mut started_rx) = oneshot::channel();
+        let on_dispatch = self.on_dispatch.lock().unwrap().take();
         let request = self.transport.driver_request::<_, Value>(
             "driver.turn.start",
             &params,
             cancel.clone(),
             Some((route.token.clone(), started_tx)),
+            on_dispatch,
         );
         let start = async {
             let result = request.await;

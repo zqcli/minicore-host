@@ -16,7 +16,6 @@ pub mod local_tools;
 pub mod runtime_resources;
 pub mod storage;
 pub mod team;
-pub mod tools;
 mod turn_binding;
 #[cfg(windows)]
 pub mod windows_pty;
@@ -70,8 +69,9 @@ pub use resources::{
     BoundCompactionResources, BoundExternalAgentResources, BoundResources,
     CompactionResourceFuture, ExternalAgentCapabilities, ExternalAgentCompactionFuture,
     ExternalAgentCompactionRequest, ExternalAgentCompactionResult, ExternalAgentResourceFuture,
-    ExternalAgentRunner, ExternalAgentTurnRequest, ExternalAgentTurnSink, PromptRefreshFuture,
-    ResourceFuture, ResourceResolver,
+    ExternalAgentRunner, ExternalAgentTurnRequest, ExternalAgentTurnSink,
+    ExternalCompactionPreparation, PreparedExternalCompaction, PromptRefreshFuture, ResourceFuture,
+    ResourceResolver,
 };
 pub use session::{SessionSubscription, ToolOutputLease, TurnToolCleanup};
 pub use types::*;

@@ -1,6 +1,5 @@
 use super::{
-    CancelOnDrop, Failure, LONG_CANCEL_GRACE, MAX_FRAME_BYTES, Pending, ProcessTransport, Request,
-    Shared, encode,
+    Failure, LONG_CANCEL_GRACE, MAX_FRAME_BYTES, ProcessTransport, RequestContext, Shared,
 };
 use crate::extensions::process::model;
 use futures_util::stream;
@@ -15,7 +14,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Default)]
@@ -90,13 +89,6 @@ impl ProcessTransport {
         extension: ExtensionId,
         cancel: CancellationToken,
     ) -> Result<ModelStream, Failure> {
-        let permit = self
-            .shared
-            .slots
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| Failure::Stopped)?;
         #[derive(Serialize)]
         struct Start<'a> {
             stream_token: String,
@@ -104,51 +96,30 @@ impl ProcessTransport {
             model: &'a str,
             request: &'a ModelRequest,
         }
-        let id = self.next.fetch_add(1, Ordering::Relaxed);
-        let frame = encode(&Request {
-            jsonrpc: "2.0",
-            method: "model.request.start",
-            id,
-            params: &Start {
+        let (tx, events) = mpsc::channel(128);
+        let facts = Arc::new(Facts::default());
+        let (guard, terminal) = Self::enqueue_request(
+            self.clone(),
+            "model.request.start",
+            |id| Start {
                 stream_token: id.to_string(),
                 provider,
                 model,
                 request,
             },
-        })?;
-        let (reply, terminal) = oneshot::channel();
-        let (tx, events) = mpsc::channel(128);
-        let facts = Arc::new(Facts::default());
-        let pending = Pending {
-            activate_route: None,
-            reply,
-            _permit: permit,
-            output: None,
-            started: false,
-            cancel_deadline: None,
-            model: Some(Window {
-                tx,
-                facts: facts.clone(),
-                bytes: Arc::new(Semaphore::new(MAX_FRAME_BYTES)),
-                usage: false,
-            }),
-        };
-        {
-            let mut state = self.shared.state.lock().unwrap();
-            if state.failure.is_some() {
-                return Err(Failure::Stopped);
-            }
-            state.pending.insert(id, pending);
-        }
-        let guard = CancelOnDrop {
-            transport: self.clone(),
-            grace: LONG_CANCEL_GRACE,
-            id,
-        };
-        self.requests
-            .send((id, frame))
-            .await
-            .map_err(|_| Failure::Stopped)?;
+            RequestContext {
+                model: Some(Window {
+                    tx,
+                    facts: facts.clone(),
+                    bytes: Arc::new(Semaphore::new(MAX_FRAME_BYTES)),
+                    usage: false,
+                }),
+                ..Default::default()
+            },
+            LONG_CANCEL_GRACE,
+            None,
+        )
+        .await?;
         // The independent reply cannot overtake any accepted notification.
         // No spawned pump: dropping even a never-polled stream drops the guard.
         let state = (events, terminal, guard, facts, extension, cancel);

@@ -1,8 +1,9 @@
 use super::{Failure, ProcessTransport, Shared, encode, fault};
 use crate::extensions::process::protocol::{Callback, RpcId};
-use minicore_host_protocol::{Fault, OperationId};
+use minicore_host_protocol::{
+    Fault, JsonRpcVersion, OperationId, RpcFailure, RpcRawError, RpcSuccess,
+};
 use serde::Deserialize;
-use serde_json::json;
 use std::{ops::Deref, sync::Arc};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -101,8 +102,15 @@ impl Shared {
 }
 
 fn rejection(id: &RpcId) -> Result<Vec<u8>, Failure> {
-    encode(&json!({"jsonrpc":"2.0","id":id,
-        "error":{"code":-32602,"message":"Turn callback rejected"}}))
+    encode(&RpcFailure {
+        jsonrpc: JsonRpcVersion::V2,
+        id: Some(id),
+        error: RpcRawError {
+            code: -32602,
+            message: "Turn callback rejected".into(),
+            data: None,
+        },
+    })
 }
 
 pub(in crate::extensions::process) struct TurnRoute<'a> {
@@ -167,7 +175,11 @@ impl ProcessTransport {
         result: Option<serde_json::Value>,
     ) -> Result<(), Failure> {
         let frame = match result {
-            Some(result) => encode(&json!({"jsonrpc":"2.0","id":id,"result":result}))?,
+            Some(result) => encode(&RpcSuccess {
+                jsonrpc: JsonRpcVersion::V2,
+                id,
+                result,
+            })?,
             None => rejection(id)?,
         };
         self.shared.replies.try_send(frame).map_err(|_| Failure::Io)

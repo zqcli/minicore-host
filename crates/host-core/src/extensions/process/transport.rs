@@ -4,15 +4,15 @@ mod route;
 
 use super::{fault::RemoteError, logging::ProcessLogger, protocol::*};
 use crate::extensions::ExtensionHealth;
-use io::{encode, supervise, writer};
-use minicore_host_protocol::{ExtensionHealthState, Fault, FaultKind};
+use io::encode;
+use minicore_host_protocol::{
+    ExtensionHealthState, Fault, FaultKind, JsonRpcVersion, RpcNotification, RpcRequest, SessionId,
+};
 use minicore_host_runtime::tools::ToolContext;
 use serde::{Serialize, de::DeserializeOwned};
-use serde_json::{json, value::RawValue};
+use serde_json::value::RawValue;
 use std::{
     collections::BTreeMap,
-    path::PathBuf,
-    process::Stdio,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -20,7 +20,6 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    process::Command,
     sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
     time::{Instant, sleep_until, timeout},
 };
@@ -29,16 +28,11 @@ use tokio_util::sync::CancellationToken;
 pub(super) const LONG_CANCEL_GRACE: Duration = Duration::from_millis(2000);
 pub(super) const SHORT_CANCEL_GRACE: Duration = Duration::from_millis(500);
 
-#[derive(Clone)]
-pub struct ProcessLaunchConfig {
-    pub command: String,
-    pub args: Vec<String>,
-    pub cwd: Option<PathBuf>,
-    pub env: BTreeMap<String, String>,
-    pub startup_timeout: Duration,
-    pub call_timeout: Duration,
-    pub max_concurrency: usize,
-    pub shutdown_timeout: Duration,
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum CloseOutcome {
+    Enqueued,
+    Stopped,
+    Saturated,
 }
 
 #[derive(Clone, Debug, thiserror::Error)]
@@ -55,6 +49,8 @@ pub(super) enum Failure {
     Timeout,
     #[error("extension request cancelled before send")]
     CancelledBeforeSend,
+    #[error("{}", .0.message())]
+    Conflict(Fault),
     #[error("extension returned an RPC error")]
     Remote(Box<RemoteError>),
     #[error("extension request did not stop after cancellation")]
@@ -67,9 +63,23 @@ pub(super) fn fault(reason: impl ToString) -> Fault {
     Fault::new(FaultKind::HostLifecycleUnavailable, reason.to_string())
 }
 
+pub(crate) type OnDispatch = Box<
+    dyn FnOnce() -> Result<[Option<Arc<dyn crate::extensions::ExternalAgentDriver>>; 2], Fault>
+        + Send,
+>;
+
 type Reply = Result<Box<RawValue>, Failure>;
+#[derive(Default)]
+struct RequestContext {
+    output: Option<ToolContext>,
+    activate_route: Option<(String, oneshot::Sender<()>)>,
+    on_dispatch: Option<OnDispatch>,
+    model: Option<model::Window>,
+}
+
 struct Pending {
     activate_route: Option<(String, oneshot::Sender<()>)>,
+    on_dispatch: Option<OnDispatch>,
     model: Option<model::Window>,
     reply: oneshot::Sender<Reply>,
     _permit: OwnedSemaphorePermit,
@@ -140,6 +150,7 @@ impl Shared {
     }
 
     fn fail(&self, reason: Failure) {
+        tracing::warn!(%reason, "extension process failed");
         self.stop(reason);
         self.failed.cancel();
     }
@@ -212,6 +223,7 @@ impl<T: std::ops::Deref<Target = ProcessTransport>> Drop for CancelOnDrop<T> {
 pub struct ProcessTransport {
     shared: Arc<Shared>,
     requests: mpsc::Sender<(u64, Vec<u8>)>,
+    closes: mpsc::Sender<SessionId>,
     cancel: mpsc::Sender<u64>,
     next: AtomicU64,
     pub(super) call_timeout: Duration,
@@ -225,126 +237,62 @@ impl Drop for ProcessTransport {
 }
 
 impl ProcessTransport {
-    pub(super) fn spawn(
-        config: &ProcessLaunchConfig,
-        excluded_env_names: &[String],
-        params: &InitializeParams,
-    ) -> Result<Self, Fault> {
-        if !(1..=Semaphore::MAX_PERMITS).contains(&config.max_concurrency) {
-            return Err(crate::extensions::invalid("invalid extension concurrency"));
-        }
-        let mut cmd = Command::new(&config.command);
-        cmd.args(&config.args)
-            .kill_on_drop(true)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        if let Some(path) = &config.cwd {
-            cmd.current_dir(path);
-        }
-        for name in excluded_env_names {
-            cmd.env_remove(name);
-        }
-        for (name, value) in &config.env {
-            if name.is_empty()
-                || name.contains(['=', '\0'])
-                || excluded_env_names
-                    .iter()
-                    .any(|key| key.eq_ignore_ascii_case(name))
-            {
-                return Err(crate::extensions::invalid(
-                    "invalid or excluded extension environment key",
-                ));
-            }
-            cmd.env(name, value);
-        }
-        let mut child = cmd
-            .spawn()
-            .map_err(|_| fault("extension process spawn failed"))?;
-        let stdin = child.stdin.take().expect("piped stdin");
-        let stdout = child.stdout.take().expect("piped stdout");
-        let (replies, responses) = mpsc::channel(32);
-        let (rejections, stale) = mpsc::channel(4);
-        let logger = ProcessLogger::new(params);
-        let shared = Arc::new(Shared {
-            rejections,
-            replies,
-            state: Mutex::default(),
-            slots: Arc::new(Semaphore::new(config.max_concurrency)),
-            turn_slots: Arc::new(Semaphore::new(config.max_concurrency)),
-            cancellation: Notify::new(),
-            shutdown: CancellationToken::new(),
-            failed: CancellationToken::new(),
-        });
-        let (requests, rx) = mpsc::channel(config.max_concurrency);
-        // Both pools can cancel all outstanding requests at once.
-        let (cancel, controls) = mpsc::channel(
-            config
-                .max_concurrency
-                .saturating_mul(2)
-                .min(Semaphore::MAX_PERMITS),
-        );
-        let (finished, reaped) = watch::channel(None);
-        let grace = config.shutdown_timeout;
-        let owner = shared.clone();
-        tokio::spawn(async move {
-            let result = supervise(
-                &owner,
-                child,
-                stdout,
-                writer(&owner, stdin, rx, controls, responses, stale),
-                logger,
-                grace,
-            )
-            .await;
-            finished.send_replace(Some(result));
-        });
-        Ok(Self {
-            shared,
-            requests,
-            cancel,
-            next: AtomicU64::new(1),
-            call_timeout: config.call_timeout,
-            reaped,
-        })
-    }
-
     pub(super) fn send_turn_notification(
         &self,
         method: &'static str,
         params: impl Serialize,
     ) -> Result<(), Failure> {
-        let frame = encode(&Notification {
-            jsonrpc: "2.0",
+        let frame = encode(&RpcNotification {
+            jsonrpc: JsonRpcVersion::V2,
             method,
             params,
         })?;
         self.shared.replies.try_send(frame).map_err(|_| Failure::Io)
     }
 
-    pub(super) fn close_session(&self, session_id: &minicore_host_protocol::SessionId) {
-        let _ =
-            self.send_turn_notification("driver.session.close", json!({"session_id":session_id}));
+    pub(super) fn close_session(&self, session_id: &SessionId) -> CloseOutcome {
+        if self.shared.shutdown.is_cancelled() || self.shared.failed.is_cancelled() {
+            return CloseOutcome::Stopped;
+        }
+        match self.closes.try_send(session_id.clone()) {
+            Ok(()) => CloseOutcome::Enqueued,
+            Err(mpsc::error::TrySendError::Closed(_)) => CloseOutcome::Stopped,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                tracing::warn!(%session_id, method = "driver.session.close", "extension close queue saturated");
+                CloseOutcome::Saturated
+            }
+        }
     }
 
     pub fn health(&self) -> ExtensionHealth {
-        let failure = self.shared.state.lock().unwrap().failure.clone();
-        let (state, detail) = match self.reaped.borrow().as_ref() {
-            Some(Err(_)) => (
-                ExtensionHealthState::Degraded,
-                Some("extension process reap failed".into()),
-            ),
-            Some(Ok(())) => (
-                ExtensionHealthState::Stopped,
-                failure.map(|e| e.to_string()),
-            ),
-            None if failure.is_some() => (
-                ExtensionHealthState::Degraded,
-                failure.map(|e| e.to_string()),
-            ),
-            None => (ExtensionHealthState::Ready, None),
+        let state = match self.reaped.borrow().as_ref() {
+            Some(Err(_)) => ExtensionHealthState::Degraded,
+            Some(Ok(())) => ExtensionHealthState::Stopped,
+            None if self.shared.state.lock().unwrap().failure.is_some() => {
+                ExtensionHealthState::Degraded
+            }
+            None => ExtensionHealthState::Ready,
         };
-        ExtensionHealth { state, detail }
+        ExtensionHealth { state }
+    }
+
+    #[cfg(test)]
+    pub(super) fn failure(&self) -> Option<Failure> {
+        self.shared.state.lock().unwrap().failure.clone()
+    }
+
+    #[cfg(test)]
+    pub(super) fn take_all_slots(&self, is_turn: bool) -> Vec<OwnedSemaphorePermit> {
+        let slots = if is_turn {
+            &self.shared.turn_slots
+        } else {
+            &self.shared.slots
+        };
+        let mut permits = Vec::new();
+        while let Ok(permit) = slots.clone().try_acquire_owned() {
+            permits.push(permit);
+        }
+        permits
     }
 
     pub(super) fn force_stop(&self) {
@@ -421,14 +369,19 @@ impl ProcessTransport {
         params: &P,
         cancel: CancellationToken,
         activate_route: Option<(String, oneshot::Sender<()>)>,
+        on_dispatch: Option<OnDispatch>,
     ) -> Result<R, Failure> {
         self.send_call(
             method,
             params,
-            None,
+            RequestContext {
+                output: None,
+                activate_route,
+                on_dispatch,
+                model: None,
+            },
             LONG_CANCEL_GRACE,
             Some(&cancel),
-            activate_route,
         )
         .await
     }
@@ -441,7 +394,18 @@ impl ProcessTransport {
         budget: Option<Duration>,
         cancel_grace: Duration,
     ) -> Result<R, Failure> {
-        let call = self.send_call(method, params, output, cancel_grace, None, None);
+        let call = self.send_call(
+            method,
+            params,
+            RequestContext {
+                output,
+                activate_route: None,
+                on_dispatch: None,
+                model: None,
+            },
+            cancel_grace,
+            None,
+        );
         match budget {
             Some(limit) => timeout(limit, call).await.map_err(|_| Failure::Timeout)?,
             None => call.await,
@@ -452,89 +416,19 @@ impl ProcessTransport {
         &self,
         method: &'static str,
         params: &P,
-        output: Option<ToolContext>,
+        context: RequestContext,
         cancel_grace: Duration,
         cancel: Option<&CancellationToken>,
-        activate_route: Option<(String, oneshot::Sender<()>)>,
     ) -> Result<R, Failure> {
         let reap_on_failure = cancel.is_some();
-        // A Turn can await a tool and its gate on this very connection.
-        let slots = if method == "driver.turn.start" {
-            &self.shared.turn_slots
-        } else {
-            &self.shared.slots
-        };
-        let permit = match cancel {
-            Some(token) => tokio::select! {
-                biased;
-                _ = token.cancelled() => return Err(Failure::CancelledBeforeSend),
-                permit = slots.clone().acquire_owned() => permit.map_err(|_| Failure::Stopped)?,
-            },
-            None => slots
-                .clone()
-                .acquire_owned()
-                .await
-                .map_err(|_| Failure::Stopped)?,
-        };
-        let id = self.next.fetch_add(1, Ordering::Relaxed);
-        let frame = encode(&Request {
-            jsonrpc: "2.0",
-            method,
-            id,
-            params,
-        })?;
-        let (reply, mut rx) = oneshot::channel();
-        let failed = {
-            let mut state = self.shared.state.lock().unwrap();
-            if let Some(reason) = state.failure.clone() {
-                Some(reason)
-            } else {
-                state.pending.insert(
-                    id,
-                    Pending {
-                        activate_route,
-                        model: None,
-                        reply,
-                        _permit: permit,
-                        output,
-                        started: false,
-                        cancel_deadline: None,
-                    },
-                );
-                None
-            }
-        };
-        if let Some(reason) = failed {
-            if reap_on_failure && self.wait_reaped().await.is_err() {
-                return Err(Failure::ReapFailed);
-            }
-            return Err(reason);
-        }
-        let _cancel = CancelOnDrop {
-            transport: self,
-            grace: cancel_grace,
-            id,
-        };
-        let sent = match cancel {
-            Some(token) => tokio::select! {
-                biased;
-                _ = token.cancelled() => return Err(Failure::CancelledBeforeSend),
-                sent = self.requests.send((id, frame)) => sent,
-            },
-            None => self.requests.send((id, frame)).await,
-        };
-        if sent.is_err() {
-            if reap_on_failure && self.wait_reaped().await.is_err() {
-                return Err(Failure::ReapFailed);
-            }
-            return Err(Failure::Stopped);
-        }
+        let (guard, mut rx) =
+            Self::enqueue_request(self, method, |_| params, context, cancel_grace, cancel).await?;
         let raw = match cancel {
             Some(token) => tokio::select! {
                 biased;
                 res = &mut rx => res,
                 _ = token.cancelled() => {
-                    if self.begin_cancel(id, cancel_grace) {
+                    if self.begin_cancel(guard.id, cancel_grace) {
                         rx.await
                     } else {
                         return Err(Failure::CancelledBeforeSend);
@@ -549,6 +443,7 @@ impl ProcessTransport {
                 Err(_) => self.invalid_response(),
             },
             Ok(Err(Failure::Remote(err))) => return Err(Failure::Remote(err)),
+            Ok(Err(Failure::Conflict(fault))) => return Err(Failure::Conflict(fault)),
             Ok(Err(reason)) => reason,
             Err(_) => Failure::Stopped,
         };
@@ -556,5 +451,89 @@ impl ProcessTransport {
             return Err(Failure::ReapFailed);
         }
         Err(reason)
+    }
+
+    async fn enqueue_request<T: std::ops::Deref<Target = Self>, P: Serialize>(
+        transport: T,
+        method: &'static str,
+        params: impl FnOnce(u64) -> P,
+        context: RequestContext,
+        cancel_grace: Duration,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<(CancelOnDrop<T>, oneshot::Receiver<Reply>), Failure> {
+        let reap_on_failure = cancel.is_some();
+        // A Turn can await a tool and its gate on this very connection.
+        let slots = if method == "driver.turn.start" {
+            &transport.shared.turn_slots
+        } else {
+            &transport.shared.slots
+        };
+        let permit = match cancel {
+            Some(token) => tokio::select! {
+                biased;
+                _ = token.cancelled() => return Err(Failure::CancelledBeforeSend),
+                permit = slots.clone().acquire_owned() => permit.map_err(|_| Failure::Stopped)?,
+            },
+            None => slots
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| Failure::Stopped)?,
+        };
+        let id = transport.next.fetch_add(1, Ordering::Relaxed);
+        let frame = encode(&RpcRequest {
+            jsonrpc: JsonRpcVersion::V2,
+            method,
+            id,
+            params: params(id),
+        })?;
+        let (reply, rx) = oneshot::channel();
+        let failed = {
+            let mut state = transport.shared.state.lock().unwrap();
+            if let Some(reason) = state.failure.clone() {
+                Some(reason)
+            } else {
+                state.pending.insert(
+                    id,
+                    Pending {
+                        activate_route: context.activate_route,
+                        on_dispatch: context.on_dispatch,
+                        model: context.model,
+                        reply,
+                        _permit: permit,
+                        output: context.output,
+                        started: false,
+                        cancel_deadline: None,
+                    },
+                );
+                None
+            }
+        };
+        if let Some(reason) = failed {
+            if reap_on_failure && transport.wait_reaped().await.is_err() {
+                return Err(Failure::ReapFailed);
+            }
+            return Err(reason);
+        }
+        let guard = CancelOnDrop {
+            transport,
+            grace: cancel_grace,
+            id,
+        };
+        let sent = match cancel {
+            Some(token) => tokio::select! {
+                biased;
+                _ = token.cancelled() => return Err(Failure::CancelledBeforeSend),
+                sent = guard.transport.requests.send((id, frame)) => sent,
+            },
+            None => guard.transport.requests.send((id, frame)).await,
+        };
+        if sent.is_err() {
+            if reap_on_failure && guard.transport.wait_reaped().await.is_err() {
+                return Err(Failure::ReapFailed);
+            }
+            return Err(Failure::Stopped);
+        }
+        Ok((guard, rx))
     }
 }

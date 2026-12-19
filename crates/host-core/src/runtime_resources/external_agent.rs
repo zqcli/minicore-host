@@ -1,140 +1,62 @@
-//! Prepared model variants and Turn prompt/external agent binding helpers for
-//! `ProductionResources`.
-
-use crate::extensions::ExternalDriverResolveRequest;
+//! External agent turn and compaction bindings.
+use super::model::PreparedModel;
+use crate::extensions::{
+    ExtensionRegistry, ExternalAgentDriver, ExternalDriverResolveRequest, ExternalSessionKey,
+};
 use crate::runtime_resources::{
-    prompt::{
-        AgentPromptContext, BoundPrompt, PrefixConfigKey, build_external_agent_context,
-        build_external_agent_prompt, build_mcp_agent_context_note,
-    },
+    prompt::{PrefixConfigKey, build_external_agent_context, build_external_agent_prompt},
     resolver::{ProductionResources, session_invalid},
 };
-use crate::workspace::Workspace;
-use crate::{BoundExternalAgentResources, PreparedTurnBinding, ResourceResolver};
-use minicore_host_protocol::{AgentSource, Fault, SessionConfig, SessionId};
-use minicore_host_provider::{OpenAiChatModel, OpenAiResponsesModel, OutboundTransport};
+use crate::{
+    BoundExternalAgentResources, ExternalAgentRunner, ExternalAgentTurnRequest,
+    PreparedTurnBinding, ResourceResolver,
+};
+use futures_util::future::BoxFuture;
+use minicore_host_protocol::{AgentSource, Fault, SessionConfig};
 use minicore_host_runtime::{
     ExecutionOptions,
-    model::{
-        Model, ModelCallContext, ModelDescriptor, ModelMessage, ModelRequest, ModelStartFuture,
-        ModelUsageSource,
-    },
-    tools::ToolSpec,
+    model::{ModelDescriptor, ModelUsageSource},
 };
 use std::{sync::Arc, time::Duration};
 
-struct BoundExtensionModel {
-    model: Arc<dyn Model>,
-    source: ModelUsageSource,
+/// Preparation can be discarded by revision, resume-domain or prompt checks.
+/// Only a dispatched Turn may replace the physical close route.
+struct BindingExternalAgentRunner {
+    registry: Arc<ExtensionRegistry>,
+    driver: Arc<dyn ExternalAgentDriver>,
+    key: ExternalSessionKey,
+    close_routes: Option<Arc<crate::configuration::ExternalCloseRoutes>>,
+    inner: Arc<dyn ExternalAgentRunner>,
 }
 
-impl Model for BoundExtensionModel {
+impl ExternalAgentRunner for BindingExternalAgentRunner {
     fn descriptor(&self) -> &ModelDescriptor {
-        self.model.descriptor()
+        self.inner.descriptor()
     }
-
     fn usage_source(&self) -> Option<&ModelUsageSource> {
-        Some(&self.source)
+        self.inner.usage_source()
     }
-
-    fn start<'a>(
-        &'a self,
-        request: ModelRequest,
-        context: ModelCallContext,
-    ) -> ModelStartFuture<'a> {
-        self.model.start(request, context)
-    }
-}
-
-pub(super) enum PreparedModel {
-    Extension(Arc<dyn Model>),
-    Chat(Arc<OpenAiChatModel>),
-    Responses(Arc<OpenAiResponsesModel>),
-    External {
-        source: AgentSource,
-        descriptor: ModelDescriptor,
-        provider: String,
-        provider_model: String,
-    },
-}
-
-impl PreparedModel {
-    pub(super) fn bind_extension(
-        factory: &dyn crate::extensions::ModelProvider,
-        provider_model: &str,
-        descriptor: ModelDescriptor,
-        source: ModelUsageSource,
-    ) -> Result<Self, Fault> {
-        let model = factory.bind(provider_model, descriptor.clone(), source.clone())?;
-        if model.descriptor() != &descriptor {
-            return Err(crate::config::invalid(
-                "extension returned a mismatched model descriptor",
-            ));
-        }
-        Ok(Self::Extension(Arc::new(BoundExtensionModel {
-            model,
-            source,
-        })))
-    }
-
-    pub(super) fn required_agent_source(&self) -> Option<&AgentSource> {
-        match self {
-            Self::Chat(_) | Self::Responses(_) | Self::Extension(_) => None,
-            Self::External { source, .. } => Some(source),
-        }
-    }
-
-    pub(super) fn as_model(&self) -> Result<Arc<dyn Model>, Fault> {
-        match self {
-            Self::Chat(model) => Ok(Arc::clone(model) as Arc<dyn Model>),
-            Self::Extension(model) => Ok(model.clone()),
-            Self::Responses(model) => Ok(Arc::clone(model) as Arc<dyn Model>),
-            Self::External {
-                source,
-                descriptor,
-                provider,
-                ..
-            } => Err(session_invalid(format!(
-                "model {} uses external agent provider {:?} and requires an agent with source {:?}",
-                descriptor.model_ref,
-                provider,
-                source.as_str()
-            ))),
-        }
-    }
-
-    pub(super) fn descriptor(&self) -> &ModelDescriptor {
-        match self {
-            Self::Chat(model) => model.descriptor(),
-            Self::Extension(model) => model.descriptor(),
-            Self::Responses(model) => model.descriptor(),
-            Self::External { descriptor, .. } => descriptor,
-        }
-    }
-
-    pub(super) fn with_outbound(
-        &self,
-        outbound: OutboundTransport,
-    ) -> Result<Arc<dyn Model>, Fault> {
-        match self {
-            Self::Chat(model) => model
-                .with_outbound(outbound)
-                .map(|client| Arc::new(client) as Arc<dyn Model>)
-                .map_err(|err| session_invalid(format!("network override failed: {err}"))),
-            Self::Responses(model) => model
-                .with_outbound(outbound)
-                .map(|client| Arc::new(client) as Arc<dyn Model>)
-                .map_err(|err| session_invalid(format!("network override failed: {err}"))),
-            Self::External { .. } | Self::Extension(_) => self.as_model(),
-        }
+    fn run_turn(
+        self: Arc<Self>,
+        request: ExternalAgentTurnRequest,
+    ) -> BoxFuture<'static, Result<(), Fault>> {
+        Box::pin(async move {
+            let replaced = self.registry.commit_session_binding_with(
+                &self.driver,
+                self.key.clone(),
+                self.close_routes.as_deref(),
+            )?;
+            drop(replaced);
+            self.inner.clone().run_turn(request).await
+        })
     }
 }
 
 impl ProductionResources {
-    pub(super) async fn validate_external_agent_compaction(
+    pub(super) async fn prepare_external_agent_compaction(
         &self,
-        request: &crate::ExternalAgentCompactionRequest,
-    ) -> Result<(std::path::PathBuf, String, String), Fault> {
+        request: crate::ExternalAgentCompactionRequest,
+    ) -> Result<crate::PreparedExternalCompaction, Fault> {
         self.validate(&request.config)?;
         let Some(PreparedModel::External {
             source: AgentSource::External(_),
@@ -147,12 +69,7 @@ impl ProductionResources {
                 "external compaction requires an external model",
             ));
         };
-        let cwd = match &request.config.workspace {
-            Some(selection) => self.workspaces.bind(selection).await?.root().to_path_buf(),
-            None => std::env::current_dir().map_err(|error| {
-                session_invalid(format!("failed to determine working directory: {error}"))
-            })?,
-        };
+        let cwd = self.compaction_cwd(&request.config).await?;
         let driver = self.extensions.require(&request.config.source)?;
         if request.external_session.external_agent != request.config.source
             || !driver.capabilities().compaction
@@ -161,108 +78,77 @@ impl ProductionResources {
                 "external session does not support this compaction request",
             ));
         }
-        Ok((cwd, provider.clone(), provider_model.clone()))
+        Ok(crate::PreparedExternalCompaction {
+            request,
+            binding: Some((cwd, provider.clone(), provider_model.clone())),
+            close_routes: None,
+        })
     }
 
-    pub(super) async fn prepare_external_agent_compaction(
+    async fn compaction_cwd(&self, config: &SessionConfig) -> Result<std::path::PathBuf, Fault> {
+        Ok(match &config.workspace {
+            Some(selection) => self.workspaces.bind(selection).await?.root().to_path_buf(),
+            None => std::env::current_dir().map_err(|error| {
+                session_invalid(format!("failed to determine working directory: {error}"))
+            })?,
+        })
+    }
+
+    pub(super) async fn dispatch_external_compaction(
         &self,
-        request: crate::ExternalAgentCompactionRequest,
+        prepared: crate::PreparedExternalCompaction,
     ) -> Result<crate::ExternalAgentCompactionResult, Fault> {
-        let (cwd, provider, provider_model) =
-            self.validate_external_agent_compaction(&request).await?;
-        let driver = self.extensions.require(&request.config.source)?;
-        self.extensions
-            .bind_session(driver, &request.host_incarnation, &request.session_id)?;
-        driver
-            .compact_session(request, cwd, provider, provider_model)
-            .await
-    }
-
-    pub(super) fn build_native_prompt(
-        &self,
-        config: &SessionConfig,
-        binding: Option<&PreparedTurnBinding>,
-        workspace: Option<Arc<Workspace>>,
-        use_cache: bool,
-    ) -> (
-        BoundPrompt,
-        Option<(SessionId, PrefixConfigKey, Vec<ModelMessage>)>,
-    ) {
-        let agent_binding = binding.and_then(|binding| {
-            config
-                .tools
-                .iter()
-                .any(|tool| tool.name == "agent")
-                .then(|| {
-                    (
-                        binding.source().clone(),
-                        binding.capability(),
-                        Arc::clone(&self.scopes),
-                    )
-                })
-        });
-        let pin_target = binding.map(|b| {
-            (
-                b.source().session.session_id.clone(),
-                PrefixConfigKey::from_config(config),
-            )
-        });
-        let pinned = pin_target.as_ref().and_then(|(session_id, key)| {
-            if !use_cache {
-                self.session_prefixes.invalidate(session_id);
-                return None;
-            }
-            self.session_prefixes.get_native_prefix(session_id, key)
-        });
-        let (mut prompt, pending_pin) = if let Some(prefix) = pinned {
-            (BoundPrompt::from_prefix(prefix, workspace), None)
-        } else {
-            let built = BoundPrompt::new(
-                &self.prompts.host,
-                &config.role.instructions,
-                &config.instructions,
-                workspace,
-            );
-            let pin = pin_target
-                .as_ref()
-                .map(|(id, key)| (id.clone(), key.clone(), built.prefix().to_vec()));
-            (built, pin)
-        };
-        if let Some((source, capability, scopes)) = agent_binding {
-            let tail_session = source.session.clone();
-            let tail_scopes = Arc::clone(&scopes);
-            let tail_capability = capability.clone();
-            if let Some(context) = pin_target.as_ref().and_then(|(session_id, key)| {
-                self.session_prefixes
-                    .get_native_agent_context(session_id, key)
-            }) {
-                prompt = prompt.with_pinned_agent_context(context);
-            } else {
-                let models = self
-                    .models
-                    .keys()
-                    .map(|model| model.as_str().to_owned())
-                    .collect();
-                let mut context = AgentPromptContext::new(
-                    source,
-                    models,
-                    capability,
-                    scopes,
-                    Arc::from(self.prompts.effective_subagent()),
-                );
-                if let Some((session_id, key)) = pin_target {
-                    context =
-                        context.with_prefix_pin(self.session_prefixes.clone(), session_id, key);
-                }
-                prompt = prompt.with_agent_context(context);
-            }
-            let session_id = tail_session.session_id.clone();
-            let snapshot: Arc<dyn Fn() -> Option<String> + Send + Sync> = Arc::new(move || {
-                tail_scopes.render_current_team_block(&tail_session, &tail_capability)
-            });
-            prompt = prompt.with_team_tail(session_id, self.team_tails.clone(), snapshot);
+        let request = prepared.request;
+        let (cwd, provider, provider_model) = prepared
+            .binding
+            .ok_or_else(|| session_invalid("external compaction binding missing"))?;
+        if cwd != self.compaction_cwd(&request.config).await? {
+            return Err(session_invalid("external compaction directory changed"));
         }
-        (prompt, pending_pin)
+        if request.cancellation.is_cancelled() {
+            return Err(Fault::new(
+                minicore_host_protocol::FaultKind::SessionCompactionFailed,
+                "external compaction cancelled",
+            ));
+        }
+        let driver = self.extensions.require(&request.config.source)?;
+        let key = self.extensions.prepare_session_key(
+            driver,
+            &request.host_incarnation,
+            &request.session_id,
+        )?;
+        if let Some(process_driver) = self.extensions.process_driver(&request.config.source) {
+            let registry = self.extensions.clone();
+            let commit_driver = driver.clone();
+            let commit_key = key;
+            let commit_routes = prepared.close_routes;
+            let on_dispatch = Box::new(move || {
+                registry.commit_session_binding_with(
+                    &commit_driver,
+                    commit_key,
+                    commit_routes.as_deref(),
+                )
+            });
+            process_driver
+                .compact_session_with_commit(
+                    request,
+                    cwd,
+                    provider,
+                    provider_model,
+                    Some(on_dispatch),
+                )
+                .await
+        } else {
+            let replaced = self.extensions.commit_session_binding_with(
+                driver,
+                key,
+                prepared.close_routes.as_deref(),
+            )?;
+            drop(replaced);
+            driver
+                .compact_session(request, cwd, provider, provider_model)
+                .await
+        }
     }
 
     pub(super) async fn prepare_external_agent_turn(
@@ -301,7 +187,7 @@ impl ProductionResources {
         };
 
         let driver = self.extensions.require(&config.source)?;
-        let key = self.extensions.bind_session(
+        let key = self.extensions.prepare_session_key(
             driver,
             &binding.source().host_incarnation,
             &binding.source().session.session_id,
@@ -313,11 +199,9 @@ impl ProductionResources {
                 .iter()
                 .any(|tool| tool.name == "agent")
                 .then(|| {
-                    let models: Vec<String> =
-                        self.models.keys().map(|m| m.as_str().to_owned()).collect();
                     (
                         binding.source().clone(),
-                        models,
+                        self.models.clone(),
                         binding.capability(),
                         Arc::clone(&self.scopes),
                     )
@@ -335,54 +219,16 @@ impl ProductionResources {
                     }) as Arc<dyn Fn() -> Option<String> + Send + Sync>
                 });
 
+        let environment_exclusions = binding.tool_environment_exclusions()?;
+        let close_routes = binding.close_routes.clone();
         let selected = self.bind_tools(&config.tools, binding, workspace.as_ref())?;
-
-        // Build MCP tool declarations lazily once the Turn capability is active.
-        // When the external agent supports `systemPrompt.append`, collaboration context
-        // lives in the system prompt instead of duplicating 2 KB inside `agent`'s
-        // MCP description; external agents without `systemPrompt.append` fall back to
-        // appending the context note onto the MCP `agent` tool description.
-        let base_specs: Vec<ToolSpec> = selected.specs().to_vec();
-        let mcp_context_params = agent_context_params.clone();
-        let mcp_specs_builder: Arc<dyn Fn(bool) -> Vec<ToolSpec> + Send + Sync> =
-            Arc::new(move |include_agent_context| {
-                let note = if include_agent_context {
-                    mcp_context_params
-                        .as_ref()
-                        .map(|(source, models, capability, scopes)| {
-                            build_mcp_agent_context_note(source, models, capability, scopes)
-                        })
-                } else {
-                    None
-                };
-                base_specs
-                    .iter()
-                    .map(|spec| {
-                        if spec.name().as_str() == "agent"
-                            && let Some(note) = &note
-                        {
-                            let combined = format!("{}{}", spec.description().as_str(), note);
-                            ToolSpec::new(
-                                spec.name().clone(),
-                                combined,
-                                spec.input_schema().clone(),
-                            )
-                            .unwrap_or_else(|_| spec.clone())
-                        } else {
-                            spec.clone()
-                        }
-                    })
-                    .collect()
-            });
+        let tool_specs = selected.specs().to_vec();
 
         // Non-native prompt assembly evaluated lazily once Turn capability is active:
         // `host` + non-empty `role` + non-empty `instructions` + live `available_agents`
         // (and child `delegation` + `subagent` protocol only when delegated).
         // Existing Sessions reuse their pinned prefix across reloads until compaction.
-        let host_prompt = self.prompts.host.clone();
-        let role_prompt = config.role.instructions.clone();
-        let agent_instructions = config.instructions.clone();
-        let subagent_prompt = self.prompts.effective_subagent().to_owned();
+        let prompts = self.prompts.clone();
         let session_prefixes = self.session_prefixes.clone();
         let prefix_key = PrefixConfigKey::from_config(config);
         let system_prompt_append_builder: Arc<dyn Fn() -> String + Send + Sync> =
@@ -398,16 +244,16 @@ impl ProductionResources {
                         .map(|(source, models, capability, scopes)| {
                             build_external_agent_context(
                                 source,
-                                models,
+                                models.names(),
                                 capability,
                                 scopes,
-                                &subagent_prompt,
+                                prompts.effective_subagent(),
                             )
                         });
                 let built = build_external_agent_prompt(
-                    &host_prompt,
-                    &role_prompt,
-                    &agent_instructions,
+                    &prompts.host,
+                    &prefix_key.role.instructions,
+                    &prefix_key.instructions,
                     agent_ctx.as_deref(),
                 );
                 session_prefixes.set_external(
@@ -430,24 +276,50 @@ impl ProductionResources {
             .validate()
             .map_err(|error| session_invalid(error.to_string()))?;
 
-        let runner = driver
-            .resolve_turn(ExternalDriverResolveRequest {
+        let resolve_req = ExternalDriverResolveRequest {
+            environment_exclusions,
+            key: key.clone(),
+            provider,
+            descriptor,
+            provider_model,
+            reasoning: config.reasoning,
+            approval: config.execution.approval,
+            external_agent: config.external_agent.as_deref().cloned(),
+            workspace_cwd,
+            system_prompt_append_builder,
+            team_snapshot_provider: external_agent_team_snapshot,
+            tool_specs,
+            model_timeout: options.model_timeout,
+        };
+        // Process drivers defer Session close-route binding until stdin write
+        // of driver.turn.start so pre-send cancellations keep the old route.
+        let runner = if let Some(process_driver) = self.extensions.process_driver(&config.source) {
+            let registry = self.extensions.clone();
+            let commit_driver = driver.clone();
+            let commit_key = key.clone();
+            let commit_routes = close_routes.clone();
+            let on_dispatch = Box::new(move || {
+                registry.commit_session_binding_with(
+                    &commit_driver,
+                    commit_key,
+                    commit_routes.as_deref(),
+                )
+            });
+            process_driver
+                .resolve_turn_with_commit(resolve_req, on_dispatch)
+                .await?
+        } else {
+            let inner = driver.resolve_turn(resolve_req).await?;
+            Arc::new(BindingExternalAgentRunner {
+                registry: self.extensions.clone(),
+                driver: driver.clone(),
                 key,
-                provider,
-                descriptor,
-                provider_model,
-                reasoning: config.reasoning,
-                approval: config.execution.approval,
-                external_agent: config.external_agent.as_deref().cloned(),
-                workspace_cwd,
-                system_prompt_append_builder,
-                team_snapshot_provider: external_agent_team_snapshot,
-                mcp_specs_builder,
-                model_timeout: options.model_timeout,
-            })
-            .await?;
+                close_routes,
+                inner,
+            }) as Arc<dyn ExternalAgentRunner>
+        };
         Ok(Some(BoundExternalAgentResources {
-            resume_domain: crate::extensions::ExternalResumeDomain::bind(driver),
+            resume_domain: crate::extensions::ExternalResumeDomain::bind(driver.as_ref()),
             dynamic_prompt_fragments: driver.capabilities().dynamic_prompt_fragments,
             runner,
             tools: Some((

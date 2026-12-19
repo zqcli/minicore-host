@@ -96,6 +96,9 @@ fn model_fault(id: &str, failure: Failure, kind: FaultKind) -> Fault {
 }
 
 pub(super) fn driver_turn_fault(id: &str, failure: Failure) -> Fault {
+    if let Failure::Conflict(fault) = failure {
+        return fault;
+    }
     let kind = match &failure {
         Failure::Remote(remote) => remote.fault_kind,
         _ => None,
@@ -106,6 +109,9 @@ pub(super) fn driver_turn_fault(id: &str, failure: Failure) -> Fault {
 }
 
 pub(super) fn compaction_fault(id: &str, failure: Failure) -> Fault {
+    if let Failure::Conflict(fault) = failure {
+        return fault;
+    }
     model_fault(id, failure, FaultKind::SessionCompactionFailed)
 }
 

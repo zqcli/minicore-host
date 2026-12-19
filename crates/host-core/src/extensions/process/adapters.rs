@@ -1,56 +1,53 @@
 use super::{
     fault::{command_fault, hook_fault, tool_error},
     protocol::*,
-    transport::{ProcessLaunchConfig, ProcessTransport, SHORT_CANCEL_GRACE, fault},
+    transport::{ProcessTransport, SHORT_CANCEL_GRACE, fault},
 };
 use crate::{
+    config::{ExtensionGrants, ProcessExtensionDeclaration},
     extensions::{
         CommandContext, CommandOutput, CommandProvider, ExtensionHealth, ExtensionInstance,
-        ExtensionInstanceId, PackageRegistrar, ToolBindContext, ToolProvider, invalid,
+        ExtensionInstanceId, PackageRegistrar, ToolBindContext, ToolBinder, invalid,
+        package::PackageContributions,
     },
     hooks::*,
 };
 use futures_util::future::BoxFuture;
-use minicore_host_protocol::{ExtensionId, ExtensionKind, Fault};
+use minicore_host_protocol::{ExtensionId, Fault};
 use minicore_host_runtime::tools::{
-    Tool, ToolContext, ToolError, ToolExecutionOutcome, ToolFuture, ToolInvocation, ToolName,
-    ToolOutput, ToolSpec,
+    Tool, ToolContext, ToolError, ToolExecutionOutcome, ToolFuture, ToolInvocation, ToolOutput,
+    ToolSpec,
 };
 use serde_json::{Value, json, value::RawValue};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 pub struct ProcessExtensionInstance {
     id: ExtensionInstanceId,
     extension: ExtensionId,
-    transport: Arc<ProcessTransport>,
-    declarations: InitializeResult,
-    observe_payload_granted: bool,
+    pub(super) transport: Arc<ProcessTransport>,
 }
 
 impl ProcessExtensionInstance {
-    pub async fn launch(
+    pub(in crate::extensions) async fn launch(
         id: ExtensionInstanceId,
-        config: ProcessLaunchConfig,
+        extension: &ExtensionId,
+        config: &ProcessExtensionDeclaration,
         excluded_env_names: &[String],
-        params: InitializeParams,
-    ) -> Result<Self, Fault> {
-        let extension = params
-            .extension_id
-            .parse()
-            .map_err(|_| invalid("invalid process extension ID"))?;
-        if params.ext_protocol_version != EXT_PROTOCOL_VERSION {
-            return Err(invalid("unsupported extension protocol version"));
-        }
-        if params.instance_id != id.0 {
-            return Err(invalid("mismatched process extension instance ID"));
-        }
+        settings: Value,
+        grants: &ExtensionGrants,
+    ) -> Result<(Self, PackageContributions), Fault> {
+        let params = InitializeParams {
+            ext_protocol_version: EXT_PROTOCOL_VERSION,
+            extension_id: extension.to_string(),
+            instance_id: id.0,
+            logging: config.logging.kind,
+            host_capabilities: super::host_capabilities(),
+            settings,
+            grants: grants.names(),
+        };
         let transport = Arc::new(ProcessTransport::spawn(
-            &config,
+            config,
             excluded_env_names,
             &params,
         )?);
@@ -59,7 +56,7 @@ impl ProcessExtensionInstance {
                 "ext.initialize",
                 &params,
                 None,
-                Some(config.startup_timeout),
+                Some(Duration::from_millis(config.startup_timeout_ms)),
                 SHORT_CANCEL_GRACE,
             )
             .await
@@ -80,74 +77,75 @@ impl ProcessExtensionInstance {
                 }
                 let result = serde_json::from_str(raw.get())
                     .map_err(|_| fault(transport.invalid_response()))?;
-                validate(&result, &params.grants)?;
+                validate(&result, grants)?;
                 Ok(result)
             });
-        let declarations = match handshake {
-            Ok(result) => result,
-            Err(error) => {
-                transport.shutdown().await?;
-                return Err(error);
-            }
-        };
-        Ok(Self {
+        let instance = Self {
             id,
-            extension,
+            extension: extension.clone(),
             transport,
-            declarations,
-            observe_payload_granted: params.grants.iter().any(|g| g == "hooks.observe.payload"),
-        })
+        };
+        let pending = handshake.and_then(|declarations| {
+            PackageRegistrar::collect(instance.extension.clone(), |registrar| {
+                instance.register(registrar, declarations, grants)
+            })
+        });
+        match pending {
+            Ok(pending) => Ok((instance, pending)),
+            Err(error) => {
+                instance.shutdown().await?;
+                Err(error)
+            }
+        }
     }
 
-    pub fn declarations(&self) -> &InitializeResult {
-        &self.declarations
-    }
-
-    pub fn tool_provider(&self) -> Arc<ProcessToolProvider> {
-        Arc::new(ProcessToolProvider {
-            extension: self.extension.clone(),
-            specs: self
-                .declarations
-                .tools
-                .iter()
-                .map(|spec| (spec.name().clone(), spec.clone()))
-                .collect(),
-            transport: self.transport.clone(),
-        })
-    }
-
-    pub fn register_with(
+    fn register(
         &self,
         registrar: &mut PackageRegistrar,
-        allow_observe_payload: bool,
+        declarations: InitializeResult,
+        grants: &ExtensionGrants,
     ) -> Result<(), Fault> {
-        if let Some(driver) = &self.declarations.driver {
-            registrar.register_driver(Arc::new(super::driver::ProcessExternalAgentDriver::new(
-                &self.extension,
-                self.transport.clone(),
-                driver,
-            )?))?;
+        if let Some(driver) = &declarations.driver {
+            registrar.register_process_driver(Arc::new(
+                super::driver::ProcessExternalAgentDriver::new(
+                    &self.extension,
+                    self.transport.clone(),
+                    driver,
+                )?,
+            ))?;
         }
-        if self.declarations.model_provider.is_some() {
+        if declarations.model_provider.is_some() {
             registrar.register_model_provider(Arc::new(super::model::ProcessModelProvider {
                 extension: self.extension.clone(),
                 transport: self.transport.clone(),
             }))?;
         }
-        if !self.declarations.tools.is_empty() {
-            registrar.register_tool_provider(self.tool_provider())?;
+        if !declarations.tools.is_empty() {
+            registrar.register_tools(
+                self.extension.as_str(),
+                || declarations.tools,
+                ToolBinder::Process(Arc::new(ProcessToolProvider {
+                    extension: self.extension.clone(),
+                    transport: self.transport.clone(),
+                })),
+            )?;
         }
-        if !self.declarations.commands.is_empty() {
+        if !declarations.commands.is_empty() {
             registrar.register_command_provider(Arc::new(ProcessCommandProvider {
                 extension: self.extension.clone(),
-                commands: self.declarations.commands.clone(),
+                commands: declarations.commands,
                 transport: self.transport.clone(),
             }))?;
         }
-        for decl in &self.declarations.hooks {
-            let hook = self.hook(decl);
-            use ProcessHookPoint::*;
-            match decl.point {
+        let allow_payload = grants.hooks_observe_payload;
+        for decl in declarations.hooks {
+            let hook = Hook {
+                extension: self.extension.clone(),
+                decl,
+                transport: self.transport.clone(),
+            };
+            use HookPoint::*;
+            match hook.decl.point {
                 BeforePrompt => {
                     registrar.register_before_prompt(Arc::new(ProcessBeforePromptHook(hook)))?
                 }
@@ -156,29 +154,20 @@ impl ProcessExtensionInstance {
                 }
                 _ => registrar.register_observe(Arc::new(ProcessObserveHook {
                     hook,
-                    allow_payload: allow_observe_payload && self.observe_payload_granted,
+                    allow_payload,
                 }))?,
             }
         }
         Ok(())
     }
-
-    fn hook(&self, decl: &ProcessHookDecl) -> Hook {
-        Hook {
-            extension: self.extension.clone(),
-            decl: decl.clone(),
-            transport: self.transport.clone(),
-        }
-    }
 }
 
-pub(super) fn validate(result: &InitializeResult, grants: &[String]) -> Result<(), Fault> {
-    let granted = |key: &str| grants.iter().any(|g| g == key);
-    if (!result.tools.is_empty() && !granted("tools"))
-        || (!result.commands.is_empty() && !granted("commands"))
-        || (result.driver.is_some() && !granted("driver"))
-        || (result.driver.as_ref().is_some_and(|d| d.approval) && !granted("driver.approval"))
-        || (result.model_provider.is_some() && !granted("model.provider"))
+pub(super) fn validate(result: &InitializeResult, grants: &ExtensionGrants) -> Result<(), Fault> {
+    if (!result.tools.is_empty() && !grants.tools)
+        || (!result.commands.is_empty() && !grants.commands)
+        || (result.driver.is_some() && !grants.driver)
+        || (result.driver.as_ref().is_some_and(|d| d.approval) && !grants.driver_approval)
+        || (result.model_provider.is_some() && !grants.model_provider)
     {
         return Err(invalid("ungranted extension capability"));
     }
@@ -190,27 +179,14 @@ pub(super) fn validate(result: &InitializeResult, grants: &[String]) -> Result<(
     {
         return Err(invalid("invalid process driver resume domain"));
     }
-    let mut names = BTreeSet::new();
-    for tool in &result.tools {
-        if CORE_TOOL_NAMES.contains(&tool.name().as_str()) || !names.insert(tool.name()) {
-            return Err(invalid("reserved or duplicate process extension tool"));
-        }
-    }
-    let mut hooks = BTreeSet::new();
     for hook in &result.hooks {
-        let grant = match hook.point {
-            ProcessHookPoint::BeforePrompt => "hooks.before_prompt",
-            ProcessHookPoint::BeforeToolcall => "hooks.before_toolcall",
-            _ => "hooks.observe",
+        let granted = match hook.point {
+            HookPoint::BeforePrompt => grants.hooks_before_prompt,
+            HookPoint::BeforeToolcall => grants.hooks_before_toolcall,
+            _ => grants.hooks_observe,
         };
-        if !granted(grant)
-            || hook.hook_id.trim().is_empty()
-            || hook.hook_id.contains(char::is_control)
-            || !hooks.insert((hook.point, &hook.hook_id))
-        {
-            return Err(invalid(
-                "ungranted, invalid or duplicate process extension hook",
-            ));
+        if !granted || hook.hook_id.trim().is_empty() || hook.hook_id.contains(char::is_control) {
+            return Err(invalid("ungranted or invalid process extension hook"));
         }
     }
     Ok(())
@@ -222,9 +198,6 @@ impl ExtensionInstance for ProcessExtensionInstance {
     }
     fn extension_id(&self) -> &ExtensionId {
         &self.extension
-    }
-    fn kind(&self) -> ExtensionKind {
-        ExtensionKind::Process
     }
     fn health(&self) -> ExtensionHealth {
         self.transport.health()
@@ -265,23 +238,15 @@ impl CommandProvider for ProcessCommandProvider {
 
 pub struct ProcessToolProvider {
     extension: ExtensionId,
-    specs: BTreeMap<ToolName, ToolSpec>,
     transport: Arc<ProcessTransport>,
 }
 
-impl ToolProvider for ProcessToolProvider {
-    fn extension_id(&self) -> &str {
-        self.extension.as_str()
-    }
-    fn specs(&self) -> Vec<ToolSpec> {
-        self.specs.values().cloned().collect()
-    }
-    fn bind(&self, id: &ToolId, ctx: ToolBindContext) -> Result<Arc<dyn Tool>, Fault> {
-        let spec = self
-            .specs
-            .get(&id.name)
-            .filter(|_| id.extension_id == self.extension_id())
-            .ok_or_else(|| invalid("unknown process extension tool"))?;
+impl ProcessToolProvider {
+    pub(crate) fn bind(
+        &self,
+        spec: &ToolSpec,
+        ctx: ToolBindContext,
+    ) -> Result<Arc<dyn Tool>, Fault> {
         let workspace = ctx
             .workspace
             .map(|path| {
@@ -481,7 +446,7 @@ impl ObserveHook for ProcessObserveHook {
         self.hook.meta()
     }
     fn points(&self) -> &'static [HookPoint] {
-        use ProcessHookPoint::*;
+        use HookPoint::*;
         match self.hook.decl.point {
             SessionCreated => &[HookPoint::SessionCreated],
             ToolcallDecided => &[HookPoint::ToolcallDecided],

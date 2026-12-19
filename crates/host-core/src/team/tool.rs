@@ -118,7 +118,7 @@ impl AgentTool {
                 .start_member(&self.capability, dispatch, child, input, start)
             {
                 Ok(acc) => {
-                    steps.message = Some(CreateStep::Succeeded);
+                    steps.message = Some(CreateStep::Succeeded {});
                     receipt.result =
                         SessionCreateResult::accepted(steps, acc.result).map_err(internal)?;
                 }
@@ -130,7 +130,7 @@ impl AgentTool {
                 }
             }
         } else {
-            steps.message = Some(CreateStep::NotAttempted);
+            steps.message = Some(CreateStep::NotAttempted {});
             receipt.result = SessionCreateResult::without_delivery(steps);
         }
         let mut val = encoded(receipt)?;

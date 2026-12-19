@@ -68,23 +68,24 @@ fn register<H: ?Sized>(
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum HookPoint {
+    #[serde(rename = "session.created")]
     SessionCreated,
+    #[serde(rename = "prompt.before")]
     BeforePrompt,
+    #[serde(rename = "toolcall.before")]
     BeforeToolcall,
+    #[serde(rename = "toolcall.decided")]
     ToolcallDecided,
+    #[serde(rename = "toolcall.finished")]
     ToolcallFinished,
+    #[serde(rename = "turn.finished")]
     TurnFinished,
+    #[serde(rename = "session.closed")]
     SessionClosed,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SourceSupport {
-    AllSources,
-    HostExecutedTools,
-    CapabilityGated,
-    NativeOnly,
 }
 
 impl HookPoint {
@@ -97,13 +98,6 @@ impl HookPoint {
             Self::ToolcallFinished => "toolcall.finished",
             Self::TurnFinished => "turn.finished",
             Self::SessionClosed => "session.closed",
-        }
-    }
-    pub const fn source_support(self) -> SourceSupport {
-        match self {
-            Self::BeforePrompt => SourceSupport::CapabilityGated,
-            Self::BeforeToolcall | Self::ToolcallDecided => SourceSupport::HostExecutedTools,
-            _ => SourceSupport::AllSources,
         }
     }
 }
@@ -205,6 +199,15 @@ impl HookRegistry {
         }
         *self = merged;
         Ok(())
+    }
+    pub(crate) fn prompt_ids(&self) -> impl Clone + Iterator<Item = &str> {
+        self.prompts.iter().map(|h| h.meta().hook_id)
+    }
+    pub(crate) fn gate_ids(&self) -> impl Clone + Iterator<Item = &str> {
+        self.gates.iter().map(|h| h.meta().hook_id)
+    }
+    pub(crate) fn observer_ids(&self) -> impl Clone + Iterator<Item = &str> {
+        self.observers.iter().map(|h| h.meta().hook_id)
     }
     pub(crate) fn narrows_required(&self, r: &crate::config::ExtensionRequirements) -> bool {
         let scoped = |ids: &[String], meta: HookMeta<'_>, scope: HookScope| {

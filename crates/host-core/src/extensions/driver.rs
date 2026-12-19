@@ -10,6 +10,8 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 /// Host tools and execution authority stay with the Session. The driver receives
 /// only declarations and lazy prompt builders, activated at Turn execution.
 pub struct ExternalDriverResolveRequest {
+    /// Read the live exclusions at child launch, including explicit env overrides.
+    pub environment_exclusions: crate::ToolEnvironmentExclusions,
     pub key: ExternalSessionKey,
     pub descriptor: ModelDescriptor,
     pub provider: String,
@@ -20,30 +22,28 @@ pub struct ExternalDriverResolveRequest {
     pub workspace_cwd: PathBuf,
     pub system_prompt_append_builder: Arc<dyn Fn() -> String + Send + Sync>,
     pub team_snapshot_provider: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
-    pub mcp_specs_builder: Arc<dyn Fn(bool) -> Vec<ToolSpec> + Send + Sync>,
+    pub tool_specs: Vec<ToolSpec>,
     pub model_timeout: Duration,
 }
 
 /// Identity policy pinned to the driver generation that prepared the Turn.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub enum ExternalResumeDomain {
+    /// Accept only saved sessions that have no domain.
     #[default]
     Unscoped,
+    /// Require an exact nonblank domain match. `None` disables resume entirely.
     Required(Option<String>),
 }
 
 impl ExternalResumeDomain {
     pub(crate) fn bind(driver: &dyn ExternalAgentDriver) -> Self {
-        if driver.requires_resume_domain() {
-            Self::Required(driver.resume_domain().map(str::to_owned))
-        } else {
-            Self::Unscoped
-        }
+        driver.resume_domain_policy()
     }
 
     pub(crate) fn accepts(&self, saved: Option<&str>) -> bool {
         match self {
-            Self::Unscoped => true,
+            Self::Unscoped => saved.is_none(),
             Self::Required(current) => current
                 .as_deref()
                 .is_some_and(|domain| !domain.trim().is_empty() && saved == Some(domain)),
@@ -55,11 +55,8 @@ pub trait ExternalAgentDriver: Send + Sync + 'static {
     fn id(&self) -> &ExternalAgentId;
     fn capabilities(&self) -> ExternalAgentCapabilities;
     /// Pure, stable identity within this driver generation.
-    fn resume_domain(&self) -> Option<&str> {
-        None
-    }
-    fn requires_resume_domain(&self) -> bool {
-        false
+    fn resume_domain_policy(&self) -> ExternalResumeDomain {
+        ExternalResumeDomain::Unscoped
     }
     /// Pure validation and canonical encoding. Never resolve environment or files here.
     fn normalize_config(
@@ -90,7 +87,9 @@ pub trait ExternalAgentDriver: Send + Sync + 'static {
 fn required_resume_domain_needs_a_nonblank_exact_match() {
     use ExternalResumeDomain::{Required, Unscoped};
     assert!(Unscoped.accepts(None));
+    assert!(!Unscoped.accepts(Some("old-domain")));
     assert!(!Required(None).accepts(None));
+    assert!(!Required(None).accepts(Some("old-domain")));
     assert!(!Required(Some(" ".into())).accepts(Some(" ")));
     let bound = Required(Some("current".into()));
     assert!(!bound.accepts(None));

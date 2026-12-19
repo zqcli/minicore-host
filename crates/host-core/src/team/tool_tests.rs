@@ -11,8 +11,11 @@ fn history_page(text: &str) -> HistoryPageData<crate::HistoryRecordData> {
                 turn_id: None,
                 response_index: None,
                 delegations: Vec::new(),
-                item: crate::HistoryItemData::Summary {
+                item: crate::HistoryItemData::Compaction {
                     text: text.to_owned(),
+                    source_position: position,
+                    covered_items: 1,
+                    context_tokens: None,
                 },
             })
             .collect(),

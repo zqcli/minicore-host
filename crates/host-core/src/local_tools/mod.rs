@@ -1,19 +1,33 @@
 //! Workspace-bound local filesystem and process tools for MiniCore Host.
 
 mod command;
-mod environment;
 mod files;
 mod records;
 mod schema;
 mod scope;
 
-pub use environment::{CommandEnvironment, InheritCommandEnvironment};
 pub(crate) use files::{PatchInput, parse_patch};
 pub use files::{ResolvedPolicyPath, resolve_policy_path};
 pub use records::*;
 pub use schema::local_tool_specs;
 pub(crate) use schema::{is_local_tool_name, local_tool_spec};
 pub use scope::LocalToolCompletion;
+
+/// Snapshot names to remove from a command's inherited environment. Called
+/// immediately before launch, outside owner locks. The implementation must be
+/// short and synchronous, with no I/O or credential-value reads.
+pub trait CommandEnvironment: Send + Sync + 'static {
+    fn excluded_names(&self) -> Vec<String>;
+}
+
+/// Explicit standalone choice: inherit the environment without exclusions.
+/// This does not provide the production Host's configured-credential policy.
+pub struct InheritCommandEnvironment;
+impl CommandEnvironment for InheritCommandEnvironment {
+    fn excluded_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
 
 use std::{
     collections::BTreeMap,
@@ -108,9 +122,7 @@ impl BoundLocalTools {
         binding: PreparedTurnBinding,
         workspace: Workspace,
     ) -> Result<Self, Fault> {
-        let environment = Arc::new(HostCommandEnvironment(
-            binding.tool_environment_exclusions()?,
-        ));
+        let environment = Arc::new(binding.tool_environment_exclusions()?);
         let sink: Arc<dyn LocalToolInvocationSink> = Arc::new(SessionLocalToolSink::default());
         let tools = Arc::new(LocalTools::new(
             workspace,
@@ -134,10 +146,9 @@ impl BoundLocalTools {
     }
 }
 
-struct HostCommandEnvironment(ToolEnvironmentExclusions);
-impl CommandEnvironment for HostCommandEnvironment {
+impl CommandEnvironment for ToolEnvironmentExclusions {
     fn excluded_names(&self) -> Vec<String> {
-        self.0.names()
+        self.names()
     }
 }
 

@@ -1,7 +1,7 @@
 use futures_util::future::BoxFuture;
 use minicore_host_protocol::{
-    AgentId, ConfigRevision, ExtensionCommandDescription, Fault, HostId, HostIncarnation,
-    OperationId, SessionRef,
+    ConfigRevision, ExtensionCommandDescription, Fault, HostId, HostIncarnation, OperationId,
+    SessionRef,
 };
 use serde_json::Value;
 use std::{path::PathBuf, sync::Arc};
@@ -11,7 +11,6 @@ use tokio_util::sync::CancellationToken;
 #[derive(Clone, serde::Serialize)]
 pub struct CommandSessionContext {
     pub session: SessionRef,
-    pub agent_id: AgentId,
     pub session_config_revision: ConfigRevision,
     pub workspace_root: Option<PathBuf>,
 }
@@ -25,10 +24,6 @@ pub struct CommandContext {
     pub command: String,
     pub args: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub revision_token: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cursor: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<CommandSessionContext>,
     #[serde(skip)]
     pub cancel: CancellationToken,
@@ -38,8 +33,6 @@ pub struct CommandContext {
 #[serde(deny_unknown_fields)]
 pub struct CommandOutput {
     pub data: Value,
-    pub revision_token: Option<String>,
-    pub next_cursor: Option<String>,
 }
 
 #[derive(Clone)]
@@ -52,4 +45,14 @@ pub trait CommandProvider: Send + Sync + 'static {
     fn extension_id(&self) -> &str;
     fn commands(&self) -> Vec<ExtensionCommandDescription>;
     fn call(&self, ctx: CommandContext) -> BoxFuture<'_, Result<CommandOutput, Fault>>;
+}
+
+#[cfg(test)]
+#[test]
+fn command_output_rejects_pagination_metadata() {
+    for key in ["revision_token", "next_cursor", "cursor"] {
+        let mut output = serde_json::json!({"data": null});
+        output[key] = Value::String("obsolete".into());
+        assert!(serde_json::from_value::<CommandOutput>(output).is_err());
+    }
 }
