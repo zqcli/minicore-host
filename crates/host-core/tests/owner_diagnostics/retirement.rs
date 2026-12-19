@@ -33,7 +33,8 @@ fn synchronous_memory_retirement_has_one_actual_close_chain_without_an_executor(
         host.session_close(
             &caller,
             SessionCloseRequest {
-                target: session.clone(),
+                binding: BindingExpectation::Current {},
+                target: session.session_id.clone().into(),
                 operation_id: operation.clone(),
             },
         )
@@ -46,7 +47,8 @@ fn synchronous_memory_retirement_has_one_actual_close_chain_without_an_executor(
             host.session_close(
                 &caller,
                 SessionCloseRequest {
-                    target: session.clone(),
+                    binding: BindingExpectation::Current {},
+                    target: session.session_id.clone().into(),
                     operation_id: OperationId::new().unwrap()
                 }
             )
@@ -123,6 +125,7 @@ impl ResourceResolver for PendingResourcesFixture {
                 .unwrap(),
             });
             Ok(BoundResources {
+                replay_origin: None,
                 execution: ExecutionConfig::new(
                     model,
                     ReasoningPreference::Auto,
@@ -156,7 +159,7 @@ async fn runtime_close_reaper_emits_actual_removed_owners_with_no_borrowed_opera
             session_id: created.session_id.unwrap(),
         };
         until(|| {
-            host.session_state(&caller, &session)
+            host.session_state(&caller, &SessionTarget::from(&session))
                 .unwrap()
                 .data
                 .active_turn_id
@@ -167,7 +170,8 @@ async fn runtime_close_reaper_emits_actual_removed_owners_with_no_borrowed_opera
         host.session_close(
             &caller,
             SessionCloseRequest {
-                target: session.clone(),
+                binding: BindingExpectation::Current {},
+                target: session.session_id.clone().into(),
                 operation_id: OperationId::new().unwrap(),
             },
         )
@@ -230,8 +234,7 @@ async fn shutdown_distinguishes_memory_retirement_from_persistent_resource_relea
         assert_eq!(
             host.session_state(
                 &caller,
-                &SessionRef {
-                    agent_id: persistent.agent_id.clone().unwrap(),
+                &SessionTarget {
                     session_id: persistent.session_id.clone().unwrap()
                 }
             )
@@ -419,8 +422,8 @@ async fn closed_or_uninstalled_logging_does_not_retain_memory_owners() {
             host.session_close(
                 &caller,
                 SessionCloseRequest {
-                    target: SessionRef {
-                        agent_id: agent.agent_id.clone(),
+                    binding: BindingExpectation::Current {},
+                    target: SessionTarget {
                         session_id: created.session_id.unwrap(),
                     },
                     operation_id: OperationId::new().unwrap(),

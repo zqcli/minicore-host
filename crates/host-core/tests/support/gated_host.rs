@@ -111,6 +111,9 @@ pub(crate) struct Resources {
     pub(crate) scopes: Arc<TeamManager>,
 }
 impl ResourceResolver for Resources {
+    fn team_manager(&self) -> Option<Arc<TeamManager>> {
+        Some(Arc::clone(&self.scopes))
+    }
     fn validate(&self, _: &SessionConfig) -> Result<(), Fault> {
         Ok(())
     }
@@ -152,6 +155,7 @@ impl ResourceResolver for Resources {
                 .build()
                 .map_err(|error| Fault::new(FaultKind::SessionConfigInvalid, error.to_string()))?;
             Ok(BoundResources {
+                replay_origin: None,
                 execution: ExecutionConfig::new(
                     model,
                     ReasoningPreference::Auto,

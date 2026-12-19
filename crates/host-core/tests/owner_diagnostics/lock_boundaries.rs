@@ -214,16 +214,6 @@ async fn memory_metadata_commits_emit_after_registry_and_agent_unlock() {
         )
         .await
         .unwrap();
-        host.agent_set_default_session(
-            &caller,
-            AgentSetDefaultSessionRequest {
-                target: agent.clone(),
-                operation_id: OperationId::new().unwrap(),
-                session_id: None,
-            },
-        )
-        .await
-        .unwrap();
     }
     .with_subscriber(dispatch)
     .await;
@@ -305,8 +295,8 @@ async fn memory_retirement_and_persistent_shutdown_callbacks_leave_all_owner_gua
                 host.session_close(
                     &caller,
                     SessionCloseRequest {
-                        target: SessionRef {
-                            agent_id: agent.agent_id,
+                        binding: BindingExpectation::Current {},
+                        target: SessionTarget {
                             session_id: created.session_id.unwrap(),
                         },
                         operation_id: OperationId::new().unwrap(),

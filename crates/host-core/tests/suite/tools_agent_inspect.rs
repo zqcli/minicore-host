@@ -54,7 +54,6 @@ async fn inspect_team_includes_available_agents_and_available_models_and_session
                 name: "coordinator".into(),
                 mode: StorageMode::Memory,
                 config: agent_config,
-                default_session: None,
                 initial_message: None,
             },
         )
@@ -69,7 +68,6 @@ async fn inspect_team_includes_available_agents_and_available_models_and_session
                 name: "reviewer".into(),
                 mode: StorageMode::Memory,
                 config: peer_config,
-                default_session: None,
                 initial_message: None,
             },
         )

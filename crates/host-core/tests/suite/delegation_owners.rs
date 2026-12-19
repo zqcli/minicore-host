@@ -87,6 +87,7 @@ impl ResourceResolver for Resources {
                 ));
             }
             Ok(BoundResources {
+                replay_origin: None,
                 execution: ExecutionConfig::new(
                     Arc::clone(&self.model) as Arc<dyn Model>,
                     ReasoningPreference::Auto,
@@ -156,7 +157,6 @@ async fn agent(f: &Fixture) -> SessionRef {
                 name: "delegation fixture".into(),
                 mode: StorageMode::Memory,
                 config: AgentConfig::default(),
-                default_session: None,
                 initial_message: None,
             },
         )
@@ -208,7 +208,8 @@ fn pause(host: &Host, caller: &CallerContext, target: &SessionRef) {
     host.session_pause(
         caller,
         SessionControlRequest {
-            target: target.clone(),
+            binding: BindingExpectation::Current {},
+            target: target.session_id.clone().into(),
             operation_id: OperationId::new().unwrap(),
         },
     )
@@ -218,7 +219,8 @@ fn resume(host: &Host, caller: &CallerContext, target: &SessionRef) {
     host.session_resume(
         caller,
         SessionControlRequest {
-            target: target.clone(),
+            binding: BindingExpectation::Current {},
+            target: target.session_id.clone().into(),
             operation_id: OperationId::new().unwrap(),
         },
     )
@@ -228,7 +230,8 @@ fn cancel_session(host: &Host, caller: &CallerContext, target: &SessionRef, keep
     host.session_cancel(
         caller,
         SessionCancelRequest {
-            target: target.clone(),
+            binding: BindingExpectation::Current {},
+            target: target.session_id.clone().into(),
             operation_id: OperationId::new().unwrap(),
             keep_inbox,
         },
@@ -252,7 +255,7 @@ async fn candidate_failure_never_publishes_turn_or_consumes_queued_input() {
     );
     assert!(
         f.host
-            .input_list(&f.connection.caller(), &target)
+            .input_list(&f.connection.caller(), &SessionTarget::from(&target))
             .unwrap()
             .next_turn
             .iter()
@@ -260,7 +263,7 @@ async fn candidate_failure_never_publishes_turn_or_consumes_queued_input() {
     );
     let mut states = f
         .host
-        .session_states(&f.connection.caller(), &target)
+        .session_states(&f.connection.caller(), &SessionTarget::from(&target))
         .unwrap();
     gate.add_permits(1);
     while states.snapshot().unwrap().data.block_reason.is_none() {
@@ -292,7 +295,7 @@ async fn active_capability_outlives_external_connection_but_not_original_turn() 
     let replacement = f.host.connect().unwrap();
     assert!(
         f.host
-            .input_list(&replacement.caller(), &target)
+            .input_list(&replacement.caller(), &SessionTarget::from(&target))
             .unwrap()
             .agent_next_turn
             .iter()
@@ -335,7 +338,7 @@ async fn wait_ignores_next_turn_and_paused_next_step_without_consuming() {
     waiting.await.unwrap();
     assert!(
         f.host
-            .input_list(&f.connection.caller(), &parent)
+            .input_list(&f.connection.caller(), &SessionTarget::from(&parent))
             .unwrap()
             .next_step
             .iter()
@@ -359,10 +362,12 @@ async fn metadata_and_config_use_one_snapshot_revision_and_conflicts_do_not_over
         .session_update(
             &caller,
             SessionUpdateRequest {
-                target: parent.clone(),
+                binding: BindingExpectation::Current {},
+                target: parent.session_id.clone().into(),
                 operation_id: OperationId::new().unwrap(),
                 expected_config_revision: snapshot.config_revision,
                 changes: SessionUpdateChanges {
+                    reset_remote: false,
                     title: NullablePatch::Set("new title".into()),
                     config: SessionConfigPatch {
                         role: Some(config.role.clone()),
@@ -382,10 +387,12 @@ async fn metadata_and_config_use_one_snapshot_revision_and_conflicts_do_not_over
             .session_update(
                 &caller,
                 SessionUpdateRequest {
-                    target: parent.clone(),
+                    binding: BindingExpectation::Current {},
+                    target: parent.session_id.clone().into(),
                     operation_id: OperationId::new().unwrap(),
                     expected_config_revision: snapshot.config_revision,
                     changes: SessionUpdateChanges {
+                        reset_remote: false,
                         title: NullablePatch::Set("stale title".into()),
                         config: Default::default(),
                     },
@@ -482,7 +489,6 @@ async fn persisted_title_and_name_are_confirmed_with_the_same_config_candidate()
                 name: "before".into(),
                 mode: StorageMode::Persistent,
                 config: AgentConfig::default(),
-                default_session: None,
                 initial_message: None,
             },
         )
@@ -503,10 +509,12 @@ async fn persisted_title_and_name_are_confirmed_with_the_same_config_candidate()
         .session_update(
             &caller,
             SessionUpdateRequest {
-                target: parent.clone(),
+                binding: BindingExpectation::Current {},
+                target: parent.session_id.clone().into(),
                 operation_id: OperationId::new().unwrap(),
                 expected_config_revision: session.config_revision,
                 changes: SessionUpdateChanges {
+                    reset_remote: false,
                     title: NullablePatch::Set("persisted title".into()),
                     config: SessionConfigPatch {
                         role: Some(config.role.clone()),
@@ -603,7 +611,7 @@ async fn persisted_title_and_name_are_confirmed_with_the_same_config_candidate()
     let connection = reopened.connect().unwrap();
     assert_eq!(
         reopened
-            .session_info(&connection.caller(), &parent)
+            .session_info(&connection.caller(), &SessionTarget::from(&parent))
             .unwrap()
             .title
             .as_deref(),
@@ -635,7 +643,6 @@ async fn parent_pause_cascades_to_delegated_children_and_resume_preserves_explic
                 name: "pause cascade".into(),
                 mode: StorageMode::Memory,
                 config,
-                default_session: None,
                 initial_message: None,
             },
         )
@@ -675,7 +682,8 @@ async fn parent_pause_cascades_to_delegated_children_and_resume_preserves_explic
         .session_pause(
             &caller,
             SessionControlRequest {
-                target: child_b.clone(),
+                binding: BindingExpectation::Current {},
+                target: child_b.session_id.clone().into(),
                 operation_id: OperationId::new().unwrap(),
             },
         )
@@ -688,18 +696,25 @@ async fn parent_pause_cascades_to_delegated_children_and_resume_preserves_explic
         .session_pause(
             &caller,
             SessionControlRequest {
-                target: parent.clone(),
+                binding: BindingExpectation::Current {},
+                target: parent.session_id.clone().into(),
                 operation_id: OperationId::new().unwrap(),
             },
         )
         .unwrap();
     assert_eq!(parent_paused.result.pause_reasons, [PauseReason::Explicit]);
 
-    let state_a = f.host.session_state(&caller, &child_a).unwrap();
+    let state_a = f
+        .host
+        .session_state(&caller, &SessionTarget::from(&child_a))
+        .unwrap();
     assert_eq!(state_a.data.scheduling, Scheduling::Paused);
     assert_eq!(state_a.data.pause_reasons, [PauseReason::ParentPaused]);
 
-    let state_b = f.host.session_state(&caller, &child_b).unwrap();
+    let state_b = f
+        .host
+        .session_state(&caller, &SessionTarget::from(&child_b))
+        .unwrap();
     assert_eq!(state_b.data.scheduling, Scheduling::Paused);
     assert_eq!(
         state_b.data.pause_reasons,
@@ -723,18 +738,25 @@ async fn parent_pause_cascades_to_delegated_children_and_resume_preserves_explic
         .session_resume(
             &caller,
             SessionControlRequest {
-                target: parent.clone(),
+                binding: BindingExpectation::Current {},
+                target: parent.session_id.clone().into(),
                 operation_id: OperationId::new().unwrap(),
             },
         )
         .unwrap();
     assert_eq!(parent_resumed.result.scheduling, Scheduling::Auto);
 
-    let state_a_after = f.host.session_state(&caller, &child_a).unwrap();
+    let state_a_after = f
+        .host
+        .session_state(&caller, &SessionTarget::from(&child_a))
+        .unwrap();
     assert_eq!(state_a_after.data.scheduling, Scheduling::Auto);
     assert!(state_a_after.data.pause_reasons.is_empty());
 
-    let state_b_after = f.host.session_state(&caller, &child_b).unwrap();
+    let state_b_after = f
+        .host
+        .session_state(&caller, &SessionTarget::from(&child_b))
+        .unwrap();
     assert_eq!(state_b_after.data.scheduling, Scheduling::Paused);
     assert_eq!(state_b_after.data.pause_reasons, [PauseReason::Explicit]);
 
@@ -745,14 +767,15 @@ async fn parent_pause_cascades_to_delegated_children_and_resume_preserves_explic
         .session_pause(
             &caller,
             SessionControlRequest {
-                target: parent.clone(),
+                binding: BindingExpectation::Current {},
+                target: parent.session_id.clone().into(),
                 operation_id: OperationId::new().unwrap(),
             },
         )
         .unwrap();
     assert_eq!(
         f.host
-            .session_state(&caller, &child_a)
+            .session_state(&caller, &SessionTarget::from(&child_a))
             .unwrap()
             .data
             .pause_reasons,
@@ -763,7 +786,8 @@ async fn parent_pause_cascades_to_delegated_children_and_resume_preserves_explic
         .session_resume(
             &caller,
             SessionControlRequest {
-                target: child_a.clone(),
+                binding: BindingExpectation::Current {},
+                target: child_a.session_id.clone().into(),
                 operation_id: OperationId::new().unwrap(),
             },
         )

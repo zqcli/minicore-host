@@ -54,6 +54,7 @@ impl ResourceResolver for Resources {
         Box::pin(async move {
             self.validate(config)?;
             Ok(BoundResources {
+                replay_origin: None,
                 execution: ExecutionConfig::new(
                     Arc::clone(&self.model),
                     RuntimeReasoning::Auto,

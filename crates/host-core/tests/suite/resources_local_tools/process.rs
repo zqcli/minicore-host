@@ -60,7 +60,10 @@ async fn live_process_output_preserves_split_utf8_ranges_source_identity_and_nat
     let info = host.info(&caller).unwrap();
     assert_eq!(source.turn.session.host_id, info.host_id);
     assert_eq!(source.turn.session.host_incarnation, info.host_incarnation);
-    let state = host.session_state(&caller, &target).unwrap().data;
+    let state = host
+        .session_state(&caller, &SessionTarget::from(&target))
+        .unwrap()
+        .data;
     assert_eq!(source.turn.load_id, state.load_id);
     assert_eq!(state.active_turn_id.as_ref(), Some(&invocation.turn_id));
     assert_eq!(state.status, SessionStatus::Running);
@@ -189,7 +192,7 @@ async fn live_process_output_preserves_split_utf8_ranges_source_identity_and_nat
         "a中🙂z"
     );
     let later_result = host
-        .turn_result_snapshot(&caller, &target, &later.id)
+        .turn_result_snapshot(&caller, &SessionTarget::from(&target), &later.id)
         .await
         .unwrap();
     let later_tool: Value = serde_json::from_str(
@@ -394,7 +397,8 @@ async fn stopped_process(deadline: bool) {
         host.turn_cancel(
             &caller,
             TurnCancelRequest {
-                target: target.clone(),
+                target: target.session_id.clone().into(),
+                binding: BindingExpectation::Current {},
                 operation_id: OperationId::new().unwrap(),
                 turn_id: source.turn.turn_id.clone(),
                 keep_inbox: false,
@@ -445,7 +449,9 @@ async fn stopped_process(deadline: bool) {
             ToolResultOutcome::Cancelled
         }
     );
-    let tool = host.toolcall_get(&caller, &target, &invocation).unwrap();
+    let tool = host
+        .toolcall_get(&caller, &SessionTarget::from(&target), &invocation)
+        .unwrap();
     assert_eq!(tool.data.state.state, ToolCallState::Finished);
     assert_eq!(tool.data.result.unwrap().output, native.output);
     // Neither an observation nor a caller waiting for the result owns the child.
@@ -488,12 +494,14 @@ async fn retained_subscriptions_do_not_keep_closed_memory_session_output_or_edit
     .await;
     // Intentionally leave all streamed bodies queued throughout execution/close.
     let events = subscribe(&host, &caller, &target);
-    let mut states = host.session_states(&caller, &target).unwrap();
+    let mut states = host
+        .session_states(&caller, &SessionTarget::from(&target))
+        .unwrap();
     send(&host, &caller, &target, "finish then close");
     let turn = settled(&host, &caller, &target, 1).await.remove(0);
     let record = changes(&host, &caller, &target, ChangeScope::Session).remove(0);
     let retained_copy = host
-        .session_change_record(&caller, &target, &record.change_ref)
+        .session_change_record(&caller, &SessionTarget::from(&target), &record.change_ref)
         .unwrap();
     assert_eq!(
         read_output(
@@ -513,7 +521,8 @@ async fn retained_subscriptions_do_not_keep_closed_memory_session_output_or_edit
     host.session_close(
         &caller,
         SessionCloseRequest {
-            target: target.clone(),
+            target: target.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
         },
     )
@@ -528,11 +537,13 @@ async fn retained_subscriptions_do_not_keep_closed_memory_session_output_or_edit
     .await
     .expect("actual source reclamation with live observer handles");
     assert!(matches!(
-        host.session_info(&caller, &target).unwrap_err().kind(),
+        host.session_info(&caller, &SessionTarget::from(&target))
+            .unwrap_err()
+            .kind(),
         Some(FaultKind::AgentSessionNotFound | FaultKind::HostAgentNotFound)
     ));
     assert!(
-        host.session_change_record(&caller, &target, &record.change_ref)
+        host.session_change_record(&caller, &SessionTarget::from(&target), &record.change_ref)
             .is_err()
     );
     assert!(
@@ -626,11 +637,14 @@ async fn persistent_reopen_keeps_native_history_but_not_old_edit_or_process_obse
         .await
         .unwrap();
     let native = native_result(&history, "durable-bash").output.clone();
-    let mut states = host.session_states(&caller, &target).unwrap();
+    let mut states = host
+        .session_states(&caller, &SessionTarget::from(&target))
+        .unwrap();
     host.session_unload(
         &caller,
         SessionControlRequest {
-            target: target.clone(),
+            target: target.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
         },
     )
@@ -643,7 +657,7 @@ async fn persistent_reopen_keeps_native_history_but_not_old_edit_or_process_obse
     .await
     .unwrap();
     assert_eq!(
-        host.session_change_record(&caller, &target, &reference)
+        host.session_change_record(&caller, &SessionTarget::from(&target), &reference)
             .unwrap()
             .after,
         FileSnapshot::Content(b"durable artifact".to_vec())
@@ -697,7 +711,7 @@ async fn persistent_reopen_keeps_native_history_but_not_old_edit_or_process_obse
     let saved = reopened
         .history_read(
             &caller,
-            &target,
+            &SessionTarget::from(&target),
             &HistoryReadRequest {
                 direction: minicore_host_protocol::HistoryDirection::Forward,
                 cursor: None,
@@ -715,7 +729,7 @@ async fn persistent_reopen_keeps_native_history_but_not_old_edit_or_process_obse
         reopened
             .session_changes(
                 &caller,
-                &target,
+                &SessionTarget::from(&target),
                 ChangesListRequest {
                     scope: ChangeScope::Session,
                     cursor: None,
@@ -728,7 +742,7 @@ async fn persistent_reopen_keeps_native_history_but_not_old_edit_or_process_obse
     );
     assert_eq!(
         reopened
-            .session_change_record(&caller, &target, &reference)
+            .session_change_record(&caller, &SessionTarget::from(&target), &reference)
             .unwrap_err()
             .kind(),
         Some(FaultKind::SessionChangeNotFound)
@@ -763,7 +777,11 @@ async fn persistent_reopen_keeps_native_history_but_not_old_edit_or_process_obse
     );
     assert_eq!(records.len(), 1);
     let record = reopened
-        .session_change_record(&caller, &target, &records[0].change_ref)
+        .session_change_record(
+            &caller,
+            &SessionTarget::from(&target),
+            &records[0].change_ref,
+        )
         .unwrap();
     assert_eq!(record.tool_call, call(&current.id, "new-write"));
     assert_eq!(
@@ -776,7 +794,7 @@ async fn persistent_reopen_keeps_native_history_but_not_old_edit_or_process_obse
     );
     assert!(
         reopened
-            .session_change_record(&caller, &target, &reference)
+            .session_change_record(&caller, &SessionTarget::from(&target), &reference)
             .is_err(),
         "a reused journal index cannot revive an old Turn reference"
     );

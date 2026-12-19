@@ -42,14 +42,26 @@ fn response(id: &str, text: &str) -> String {
         .collect()
 }
 
-fn tool_calls_response(id: &str, calls: &[(&str, &str, Value)]) -> String {
+fn tool_calls_response(id: &str, calls: &[(&str, &str, Value)], summary: Option<&str>) -> String {
     let response_id = format!("resp_{id}");
     let mut frames = vec![json!({
         "type":"response.created",
         "response":{"id":response_id,"status":"in_progress","output":[]}
     })];
     let mut outputs = Vec::new();
-    for (index, (call_id, name, args)) in calls.iter().enumerate() {
+    if let Some(summary) = summary {
+        let reasoning = json!({
+            "type":"reasoning", "id":"rs_fixture", "status":"completed",
+            "summary":[{"type":"summary_text","text":summary}],
+            "encrypted_content":"fixture-ciphertext"
+        });
+        frames.push(json!({"type":"response.output_item.added", "output_index":0, "item":{"type":"reasoning","id":"rs_fixture","summary":[]}}));
+        frames
+            .push(json!({"type":"response.output_item.done", "output_index":0, "item":reasoning}));
+        outputs.push(reasoning);
+    }
+    for (call_id, name, args) in calls {
+        let index = outputs.len();
         let item_id = format!("fc_{id}_{index}");
         let args_str = args.to_string();
         let in_progress = json!({
@@ -195,6 +207,59 @@ async fn manual_compaction_with_default_tool_order_completes_and_continues() {
     manual_compaction_with_tools(&["read", "write", "edit", "bash"]).await;
 }
 
+async fn manual_compact(
+    host: &Host,
+    caller: &CallerContext,
+    target: &SessionRef,
+) -> CompactionActivity {
+    host.session_compact(
+        caller,
+        CompactRequest {
+            target: target.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
+            operation_id: OperationId::new().unwrap(),
+        },
+    )
+    .unwrap();
+    let mut states = host
+        .session_states(caller, &SessionTarget::from(target))
+        .unwrap();
+    let activity = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let state = states.snapshot().unwrap().data;
+            let ongoing = state
+                .owned_work
+                .compaction
+                .as_ref()
+                .is_some_and(|work| !work.state.finished());
+            if !ongoing
+                && let Some(activity) = host
+                    .session_context(caller, &SessionTarget::from(target))
+                    .await
+                    .unwrap()
+                    .data
+                    .compaction
+                && activity.state.finished()
+            {
+                break activity;
+            }
+            states.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            activity.state,
+            CompactionState::Finished {
+                result: CompactionOutcome::Compacted { .. }
+            }
+        ),
+        "{activity:?}"
+    );
+    activity
+}
+
 async fn manual_compaction_with_tools(names: &[&str]) {
     let directory = tempfile::tempdir().unwrap();
     let mut server = Server::start(vec![
@@ -261,48 +326,7 @@ async fn manual_compaction_with_tools(names: &[&str]) {
     let original = crate::support::all_history(&host, &caller, &target)
         .await
         .unwrap();
-    host.session_compact(
-        &caller,
-        CompactRequest {
-            target: target.clone(),
-            operation_id: OperationId::new().unwrap(),
-        },
-    )
-    .unwrap();
-    let mut states = host.session_states(&caller, &target).unwrap();
-    let activity = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let state = states.snapshot().unwrap().data;
-            let ongoing = state
-                .owned_work
-                .compaction
-                .as_ref()
-                .is_some_and(|work| !work.state.finished());
-            if !ongoing
-                && let Some(activity) = host
-                    .session_context(&caller, &target)
-                    .await
-                    .unwrap()
-                    .data
-                    .compaction
-                && activity.state.finished()
-            {
-                break activity;
-            }
-            states.changed().await.unwrap();
-        }
-    })
-    .await
-    .unwrap();
-    assert!(
-        matches!(
-            activity.state,
-            CompactionState::Finished {
-                result: CompactionOutcome::Compacted { .. }
-            }
-        ),
-        "{activity:?}"
-    );
+    let activity = manual_compact(&host, &caller, &target).await;
     let utility = server.request().await;
     assert_responses_request(&utility);
     assert!(utility.get("tools").is_none());
@@ -388,6 +412,203 @@ async fn reload_selects_responses_for_new_bindings_and_keeps_an_accepted_chat_tu
     );
 }
 
+fn with_chat_model(mut host_config: HostConfig, endpoint: &str) -> HostConfig {
+    host_config.providers.insert(
+        "chat-fixture".into(),
+        ProviderSettings {
+            baseurl: baseurl(endpoint),
+            api: ProviderApi::ChatCompletions,
+            api_key_env: "TASK042_CHAT_KEY".into(),
+            stream: None,
+            request_timeout_ms: None,
+            network: None,
+            headers: Vec::new(),
+        },
+    );
+    let mut chat_model = host_config.models[0].clone();
+    chat_model.model = "chat-model".parse().unwrap();
+    chat_model.provider = "chat-fixture".into();
+    chat_model.web_search = None;
+    host_config.models.push(chat_model);
+    host_config
+}
+
+#[tokio::test]
+async fn switching_responses_to_chat_preserves_tools_and_text_but_not_display_reasoning() {
+    responses_history(ReplayCase::Ordinary).await;
+}
+
+#[tokio::test]
+async fn responses_to_chat_manual_compaction_omits_private_reasoning() {
+    responses_history(ReplayCase::Manual).await;
+}
+
+#[tokio::test]
+async fn responses_to_chat_automatic_compaction_omits_private_reasoning() {
+    responses_history(ReplayCase::Automatic).await;
+}
+
+#[tokio::test]
+async fn same_origin_manual_compaction_keeps_display_reasoning_without_ciphertext() {
+    responses_history(ReplayCase::SameOrigin).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReplayCase {
+    Ordinary,
+    Manual,
+    Automatic,
+    SameOrigin,
+}
+
+async fn responses_history(case: ReplayCase) {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("file"), "portable tool result").unwrap();
+    let summary = "Responses-only display summary";
+    // Provide enough reported usage for a same-model usage anchor to keep
+    // the latest answer in the tail and put the tool exchange in the summary.
+    let answer_text = if case == ReplayCase::SameOrigin {
+        "portable answer ".repeat(150)
+    } else {
+        "portable answer".into()
+    };
+    let mut responses = Server::start(vec![
+        (
+            tool_calls_response(
+                "inspect",
+                &[("call_read", "read", json!({"path":"file"}))],
+                Some(summary),
+            ),
+            None,
+        ),
+        (response("read", &answer_text), None),
+        (response("compact", "condensed answer"), None),
+    ])
+    .await;
+    let mut chat = Server::start(vec![(answer("continued"), None), (answer("done"), None)]).await;
+    let builder = HostResourceBuilder::builtins().unwrap();
+    let mut config = with_chat_model(responses_config(&responses.endpoint), &chat.endpoint);
+    config.models[1].context_window = 8192;
+    if case == ReplayCase::SameOrigin {
+        config.models[0].context_window = 8192;
+    }
+    config.tools = selection(&["read"]);
+    let host = Host::memory_configured(prepare(&builder, config).await).unwrap();
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+    let mut creation = request(selection(&["read"]), workspace(directory.path()));
+    creation.config.session_defaults.execution.compaction = CompactionSettings {
+        enabled: case == ReplayCase::Automatic,
+        trigger_percent: 10,
+        target_percent: 1,
+    };
+    let receipt = host.create_agent_async(&caller, creation).await.unwrap();
+    let target = SessionRef {
+        agent_id: receipt.agent_id.unwrap(),
+        session_id: receipt.session_id.unwrap(),
+    };
+    send(&host, &caller, &target, &"inspect file ".repeat(400));
+    assert_responses_request(&responses.request().await);
+    let continuation = responses.request().await;
+    assert_responses_request(&continuation);
+    assert!(continuation["input"].to_string().contains(summary));
+    assert_eq!(
+        settled(&host, &caller, &target, 1).await[0].outcome,
+        Some(TurnOutcome::Completed)
+    );
+    let history = crate::support::all_history(&host, &caller, &target)
+        .await
+        .unwrap();
+    assert!(history.iter().any(|row| {
+        let HistoryItemData::Assistant { response } = &row.item else {
+            return false;
+        };
+        response.content.iter().any(|part| matches!(part,
+            minicore_host_runtime::model::AssistantPart::Reasoning(value) if value.text() == Some(summary)))
+    }));
+
+    if case == ReplayCase::SameOrigin {
+        manual_compact(&host, &caller, &target).await;
+        let wire = responses.request().await.to_string();
+        assert!(wire.contains("historical_exchanges"));
+        assert!(wire.contains(summary));
+        assert!(!wire.contains("fixture-ciphertext"));
+        return;
+    }
+    host.session_update(
+        &caller,
+        SessionUpdateRequest {
+            target: (&target).into(),
+            binding: BindingExpectation::Current {},
+            operation_id: OperationId::new().unwrap(),
+            expected_config_revision: 0,
+            changes: SessionUpdateChanges {
+                config: SessionConfigPatch {
+                    model: Some("chat-model".parse().unwrap()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        },
+    )
+    .await
+    .unwrap();
+    if case == ReplayCase::Manual {
+        manual_compact(&host, &caller, &target).await;
+    } else {
+        send(&host, &caller, &target, "continue on chat");
+    }
+    let body = chat.request().await;
+    let wire = body.to_string();
+    for forbidden in ["reasoning_content", summary, "fixture-ciphertext"] {
+        assert!(
+            !wire.contains(forbidden),
+            "unexpected {forbidden} in Chat request"
+        );
+    }
+    if case != ReplayCase::Ordinary {
+        assert!(wire.contains("historical_exchanges"));
+        assert!(wire.contains("call_read") && wire.contains("portable tool result"));
+        if case == ReplayCase::Automatic {
+            let rebuilt = chat.request().await.to_string();
+            assert!(rebuilt.contains("continued"));
+            assert!(!rebuilt.contains(summary) && !rebuilt.contains("fixture-ciphertext"));
+            assert!(
+                settled(&host, &caller, &target, 2)
+                    .await
+                    .iter()
+                    .all(|turn| turn.outcome == Some(TurnOutcome::Completed))
+            );
+        }
+        return;
+    }
+    let messages = body["messages"].as_array().unwrap();
+    assert!(
+        messages
+            .iter()
+            .any(|m| m["role"] == "assistant" && m["content"] == "portable answer")
+    );
+    let call = messages
+        .iter()
+        .find(|m| m["tool_calls"][0]["id"] == "call_read")
+        .unwrap();
+    assert_eq!(call["tool_calls"][0]["function"]["name"], "read");
+    assert!(messages.iter().any(|m| {
+        m["role"] == "tool"
+            && m["tool_call_id"] == "call_read"
+            && m["content"]
+                .as_str()
+                .unwrap()
+                .contains("portable tool result")
+    }));
+    assert!(
+        settled(&host, &caller, &target, 2)
+            .await
+            .iter()
+            .all(|turn| turn.outcome == Some(TurnOutcome::Completed))
+    );
+}
+
 #[tokio::test]
 async fn subagent_inherits_web_search_on_responses_overrides_and_omits_on_chat() {
     let mut responses_server = Server::start(vec![
@@ -415,6 +636,7 @@ async fn subagent_inherits_web_search_on_responses_overrides_and_omits_on_chat()
                         }),
                     ),
                 ],
+                None,
             ),
             None,
         ),
@@ -427,24 +649,10 @@ async fn subagent_inherits_web_search_on_responses_overrides_and_omits_on_chat()
     let mut chat_server = Server::start(vec![(answer("chat child completed"), None)]).await;
 
     let builder = HostResourceBuilder::builtins().unwrap();
-    let mut host_config = responses_config(&responses_server.endpoint);
-    host_config.providers.insert(
-        "chat-fixture".into(),
-        ProviderSettings {
-            baseurl: baseurl(&chat_server.endpoint),
-            api: ProviderApi::ChatCompletions,
-            api_key_env: "TASK042_CHAT_KEY".into(),
-            stream: None,
-            request_timeout_ms: None,
-            network: None,
-            headers: Vec::new(),
-        },
+    let mut host_config = with_chat_model(
+        responses_config(&responses_server.endpoint),
+        &chat_server.endpoint,
     );
-    let mut chat_model = host_config.models[0].clone();
-    chat_model.model = "chat-model".parse().unwrap();
-    chat_model.provider = "chat-fixture".into();
-    chat_model.web_search = None;
-    host_config.models.push(chat_model);
     host_config.tools = selection(&["agent"]);
 
     let host = Host::memory_configured(prepare(&builder, host_config).await).unwrap();

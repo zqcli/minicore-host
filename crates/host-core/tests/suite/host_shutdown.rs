@@ -29,7 +29,8 @@ fn pause_session(host: &Host, caller: &CallerContext, target: &SessionRef) -> Re
     host.session_pause(
         caller,
         SessionControlRequest {
-            target: target.clone(),
+            binding: BindingExpectation::Current {},
+            target: target.session_id.clone().into(),
             operation_id: OperationId::new().unwrap(),
         },
     )
@@ -39,7 +40,8 @@ fn resume_session(host: &Host, caller: &CallerContext, target: &SessionRef) -> R
     host.session_resume(
         caller,
         SessionControlRequest {
-            target: target.clone(),
+            binding: BindingExpectation::Current {},
+            target: target.session_id.clone().into(),
             operation_id: OperationId::new().unwrap(),
         },
     )
@@ -49,7 +51,8 @@ fn load_session(host: &Host, caller: &CallerContext, target: &SessionRef) -> Res
     host.session_load(
         caller,
         SessionControlRequest {
-            target: target.clone(),
+            binding: BindingExpectation::Current {},
+            target: target.session_id.clone().into(),
             operation_id: OperationId::new().unwrap(),
         },
     )
@@ -59,7 +62,8 @@ fn close_session(host: &Host, caller: &CallerContext, target: &SessionRef) -> Re
     host.session_close(
         caller,
         SessionCloseRequest {
-            target: target.clone(),
+            binding: BindingExpectation::Current {},
+            target: target.session_id.clone().into(),
             operation_id: OperationId::new().unwrap(),
         },
     )
@@ -98,7 +102,9 @@ async fn shutdown_graceful_pause_force_upgrade_release_and_no_persistent_close()
     let connection = host.connect().unwrap();
     let caller = connection.caller();
     let target = create(&host, &caller, StorageMode::Persistent).await;
-    let observer = host.session_states(&caller, &target).unwrap();
+    let observer = host
+        .session_states(&caller, &SessionTarget::from(&target))
+        .unwrap();
     pause_session(&host, &caller, &target).unwrap();
     let queued = input("accepted but never consumed");
     host.send(&caller, SendMessage::new(queued.clone(), target.clone()))
@@ -113,7 +119,9 @@ async fn shutdown_graceful_pause_force_upgrade_release_and_no_persistent_close()
         host.info(&caller).unwrap().lifecycle,
         HostLifecycle::Draining
     );
-    let state = host.session_state(&caller, &target).unwrap();
+    let state = host
+        .session_state(&caller, &SessionTarget::from(&target))
+        .unwrap();
     assert_eq!(state.data.scheduling, Scheduling::Paused);
     assert_eq!(state.data.next_turn.len(), 1);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
@@ -143,7 +151,7 @@ async fn shutdown_graceful_pause_force_upgrade_release_and_no_persistent_close()
     let new_caller = new_connection.caller();
     assert_eq!(
         reopened
-            .session_state(&new_caller, &target)
+            .session_state(&new_caller, &SessionTarget::from(&target))
             .unwrap()
             .data
             .lifecycle,
@@ -151,7 +159,7 @@ async fn shutdown_graceful_pause_force_upgrade_release_and_no_persistent_close()
     );
     assert!(
         reopened
-            .session_state(&new_caller, &target)
+            .session_state(&new_caller, &SessionTarget::from(&target))
             .unwrap()
             .data
             .next_turn
@@ -210,7 +218,7 @@ async fn shutdown_force_cancels_runtime_and_does_not_stop_another_host() {
     entered_a.acquire().await.unwrap().forget();
     entered_b.acquire().await.unwrap().forget();
     let turn_a = host_a
-        .session_state(&caller_a, &target_a)
+        .session_state(&caller_a, &SessionTarget::from(&target_a))
         .unwrap()
         .data
         .active_turn_id
@@ -383,9 +391,8 @@ async fn stopped_after_creation(host: &Host, caller: &CallerContext) {
     assert!(info.shutdown_fault.is_none());
 }
 
-fn shutdown_at_default_save(strategy: HostShutdownStrategy, before_publication: bool) {
-    // Agent admission validates first; its accepted default Session validates
-    // second. A memory default has no Session save before the Agent default save.
+fn shutdown_at_session_save(strategy: HostShutdownStrategy, before_publication: bool) {
+    // Agent admission validates first; the initial Session validates second.
     let (runtime, resources, release, calls) = creation_save_gate(2);
     runtime.block_on(async {
         let dir = tempfile::tempdir().unwrap();
@@ -395,12 +402,8 @@ fn shutdown_at_default_save(strategy: HostShutdownStrategy, before_publication: 
         let connection = host.connect().unwrap();
         let caller = connection.caller();
         let mut request = request(StorageMode::Persistent);
-        request.default_session = Some(SessionOptions {
-            mode: Some(StorageMode::Memory),
-            overrides: None,
-        });
         if before_publication && strategy == HostShutdownStrategy::Force {
-            request.initial_message = Some(input("must not start after default save"));
+            request.initial_message = Some(input("must not start after Session save"));
         }
         let creating = tokio::spawn({
             let host = host.clone();
@@ -442,23 +445,23 @@ fn shutdown_at_default_save(strategy: HostShutdownStrategy, before_publication: 
 }
 
 #[test]
-fn force_during_default_save_reaches_stopped_without_initial_execution() {
-    shutdown_at_default_save(HostShutdownStrategy::Force, true);
+fn force_during_session_save_reaches_stopped_without_initial_execution() {
+    shutdown_at_session_save(HostShutdownStrategy::Force, true);
 }
 
 #[test]
-fn force_after_default_publication_reaches_stopped() {
-    shutdown_at_default_save(HostShutdownStrategy::Force, false);
+fn force_after_session_publication_reaches_stopped() {
+    shutdown_at_session_save(HostShutdownStrategy::Force, false);
 }
 
 #[test]
-fn graceful_during_default_save_reaches_stopped() {
-    shutdown_at_default_save(HostShutdownStrategy::Graceful, true);
+fn graceful_during_session_save_reaches_stopped() {
+    shutdown_at_session_save(HostShutdownStrategy::Graceful, true);
 }
 
 #[test]
 fn force_during_existing_agent_session_save_reaches_stopped() {
-    // The first two validations create the Agent and its default Session.
+    // The first two validations create the Agent and its initial Session.
     let (runtime, resources, release, calls) = creation_save_gate(3);
     runtime.block_on(async {
         let dir = tempfile::tempdir().unwrap();
@@ -523,7 +526,9 @@ async fn shutdown_force_saves_real_partial_and_releases_root_with_abandoned_wait
     let connection = host.connect().unwrap();
     let caller = connection.caller();
     let target = create(&host, &caller, StorageMode::Persistent).await;
-    let observer = host.session_states(&caller, &target).unwrap();
+    let observer = host
+        .session_states(&caller, &SessionTarget::from(&target))
+        .unwrap();
     host.send(
         &caller,
         SendMessage::new(input("retain actual partial"), target.clone()),
@@ -533,7 +538,7 @@ async fn shutdown_force_saves_real_partial_and_releases_root_with_abandoned_wait
     // so Runtime has already incorporated the actual partial before shutdown.
     entered.acquire().await.unwrap().forget();
     let turn = host
-        .session_state(&caller, &target)
+        .session_state(&caller, &SessionTarget::from(&target))
         .unwrap()
         .data
         .active_turn_id
@@ -742,7 +747,6 @@ fn force_keeps_owned_save_and_directory_after_callers_and_host_handle_drop() {
                 &caller,
                 SubscribeRequest {
                     scope: SubscriptionScope::Session {
-                        agent_id: target.agent_id.clone(),
                         session_id: target.session_id.clone(),
                     },
                     categories: BTreeSet::from([EventCategory::Completion]),
@@ -882,6 +886,7 @@ impl ResourceResolver for ToolResources {
     fn resolve<'a>(&'a self, _: &'a SessionConfig) -> ResourceFuture<'a> {
         Box::pin(async move {
             Ok(BoundResources {
+                replay_origin: None,
                 execution: ExecutionConfig::new(
                     self.model.clone(),
                     ReasoningPreference::Auto,

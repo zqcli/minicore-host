@@ -11,10 +11,14 @@ use std::{
 use tokio::sync::{Notify, mpsc};
 
 async fn pending(host: &Host, caller: &CallerContext, target: &SessionRef) -> SessionSnapshot {
-    let mut changes = host.session_states(caller, target).unwrap();
+    let mut changes = host
+        .session_states(caller, &SessionTarget::from(target))
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let snapshot = host.session_state(caller, target).unwrap();
+            let snapshot = host
+                .session_state(caller, &SessionTarget::from(target))
+                .unwrap();
             if !snapshot.data.pending_interactions.is_empty() {
                 return snapshot;
             }
@@ -282,7 +286,8 @@ async fn auto_cannot_override_merged_approval_and_observers_receive_the_same_lif
     host.answer_interaction(
         &caller,
         InteractionAnswerRequest {
-            target: target.clone(),
+            binding: BindingExpectation::Current {},
+            target: target.session_id.clone().into(),
             operation_id: OperationId::new().unwrap(),
             interaction_id: waiting.interaction_id.clone(),
             decision: ApprovalDecision::AllowOnce,
@@ -298,7 +303,8 @@ async fn auto_cannot_override_merged_approval_and_observers_receive_the_same_lif
     host.session_close(
         &caller,
         SessionCloseRequest {
-            target,
+            binding: BindingExpectation::Current {},
+            target: target.into(),
             operation_id: OperationId::new().unwrap(),
         },
     )
@@ -519,7 +525,7 @@ async fn native_prompt_cancellation_is_not_a_cleanup_failure() {
         .await
         .unwrap();
     let turn_id = host
-        .session_state(&caller, &target)
+        .session_state(&caller, &SessionTarget::from(&target))
         .unwrap()
         .data
         .active_turn_id
@@ -527,7 +533,8 @@ async fn native_prompt_cancellation_is_not_a_cleanup_failure() {
     host.turn_cancel(
         &caller,
         TurnCancelRequest {
-            target: target.clone(),
+            binding: BindingExpectation::Current {},
+            target: target.session_id.clone().into(),
             turn_id,
             operation_id: OperationId::new().unwrap(),
             keep_inbox: false,
@@ -690,8 +697,9 @@ async fn session_creation_observer_distinguishes_forks() {
     let fork = host
         .session_fork(
             &caller,
-            &target,
+            &SessionTarget::from(&target),
             SessionForkRequest {
+                binding: BindingExpectation::Current {},
                 operation_id: OperationId::new().unwrap(),
                 turn_id: None,
                 placement: SessionForkPlacement::Child,

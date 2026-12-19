@@ -80,13 +80,10 @@ impl Fixture {
                     },
                     mode: StorageMode::Persistent,
                     config_revision: 1,
-                    default_session_id: None,
                 },
             ))
             .unwrap();
-        let session = agent
-            .session(SessionId::new().unwrap(), StorageMode::Persistent)
-            .unwrap();
+        let session = host.session(SessionId::new().unwrap(), StorageMode::Persistent);
         session
             .create(&SessionRecord::new(
                 session.id().clone(),
@@ -108,7 +105,9 @@ impl Fixture {
                     parent: None,
                     delegation_root: None,
                     closed: None,
-                    external_session: None,
+                    binding_revision: 0,
+                    external_continuity: minicore_host_protocol::ExternalContinuity::None {},
+                    legacy_origin: None,
                     external_context: None,
                 },
             ))
@@ -323,17 +322,17 @@ fn memory_records_create_no_files_and_cannot_open_a_journal() {
                 },
                 mode: StorageMode::Memory,
                 config_revision: 1,
-                default_session_id: None,
             },
         ))
         .unwrap();
-    assert!(matches!(
-        agent.session(SessionId::new().unwrap(), StorageMode::Persistent),
-        Err(StorageError::InvalidStorageMode)
-    ));
-    let session = agent
-        .session(SessionId::new().unwrap(), StorageMode::Memory)
-        .unwrap();
+    assert!(
+        StorageMode::Memory
+            .session_mode(Some(StorageMode::Persistent))
+            .is_err()
+    );
+    let session = f
+        .host
+        .session(SessionId::new().unwrap(), StorageMode::Memory);
     session
         .create(&SessionRecord::new(
             session.id().clone(),
@@ -355,7 +354,9 @@ fn memory_records_create_no_files_and_cannot_open_a_journal() {
                 parent: None,
                 delegation_root: None,
                 closed: None,
-                external_session: None,
+                binding_revision: 0,
+                external_continuity: minicore_host_protocol::ExternalContinuity::None {},
+                legacy_origin: None,
                 external_context: None,
             },
         ))
@@ -372,9 +373,8 @@ fn memory_records_create_no_files_and_cannot_open_a_journal() {
             .exists()
     );
     let memory_child = f
-        .agent
-        .session(SessionId::new().unwrap(), StorageMode::Memory)
-        .unwrap();
+        .host
+        .session(SessionId::new().unwrap(), StorageMode::Memory);
     assert!(matches!(
         memory_child.open_journal(),
         Err(StorageError::InvalidStorageMode)
@@ -401,6 +401,7 @@ fn writes_confirm_exact_boundaries_and_reopen_native_content() {
         }
     );
     let end = HistoryEntry::TurnFinished {
+        remote_delivery: None,
         finished_at: minicore_host_protocol::Timestamp::now(),
         requests: 1,
         tool_rounds: 0,
@@ -759,6 +760,7 @@ fn partial_model_fragments_are_distinct_and_never_projected_as_complete_assistan
             input(turn.clone(), loop_id),
             partial.clone(),
             HistoryEntry::TurnFinished {
+                remote_delivery: None,
                 finished_at: minicore_host_protocol::Timestamp::now(),
                 requests: 1,
                 tool_rounds: 0,
@@ -922,12 +924,10 @@ fn journal_write_failure_probe() {
         host.list_agents().unwrap().remove(0),
         StorageMode::Persistent,
     );
-    let session = agent
-        .session(
-            agent.list_sessions().unwrap().remove(0),
-            StorageMode::Persistent,
-        )
-        .unwrap();
+    let session = host.session(
+        agent.list_sessions().unwrap().remove(0),
+        StorageMode::Persistent,
+    );
     let mut journal = session.open_journal().unwrap();
     assert!(matches!(
         journal.append_entries(vec![HistoryEntry::ExternalCompaction {
@@ -987,12 +987,10 @@ fn real_os_partial_history_write_rolls_back_partial_tail() {
         host.list_agents().unwrap().remove(0),
         StorageMode::Persistent,
     );
-    let session = agent
-        .session(
-            agent.list_sessions().unwrap().remove(0),
-            StorageMode::Persistent,
-        )
-        .unwrap();
+    let session = host.session(
+        agent.list_sessions().unwrap().remove(0),
+        StorageMode::Persistent,
+    );
     assert!(session.read_history().unwrap().records.is_empty());
 }
 
@@ -1090,67 +1088,32 @@ fn literal_numeric_transport_marker_keys_remain_ordinary_typed_object_fields() {
     assert_eq!(fs::read(path).unwrap(), bytes);
 }
 #[test]
-fn broken_default_session_does_not_block_agent_record_or_healthy_sibling_initialization() {
+fn broken_session_does_not_block_agent_record_or_healthy_sibling_initialization() {
     let f = Fixture::new();
-    let healthy = f
-        .agent
-        .session(SessionId::new().unwrap(), StorageMode::Persistent)
-        .unwrap();
-    healthy
-        .create(&SessionRecord::new(
-            healthy.id().clone(),
-            f.agent.id().clone(),
-            SessionData {
-                tree_parent: None,
-                forked_from: None,
-                inherited_history_len: 0,
-                created_at: minicore_host_protocol::Timestamp::now(),
-                last_activity_at: minicore_host_protocol::Timestamp::now(),
-                title: None,
-                first_user_preview: None,
-                last_outcome: None,
-                mode: StorageMode::Persistent,
-                agent_config_revision: 1,
-                config_revision: 1,
-                effective_config: SessionConfig::default(),
-                prompt_inheritance: Default::default(),
-                parent: None,
-                delegation_root: None,
-                closed: None,
-                external_session: None,
-                external_context: None,
-            },
-        ))
-        .unwrap();
-    let mut agent = f.agent.load_record().unwrap();
-    agent.data.default_session_id = Some(f.session.id().clone());
-    f.agent.save(&agent).unwrap();
+    let healthy = create_sibling_session(&f.host, &f.agent);
+    let agent = f.agent.load_record().unwrap();
     let metadata = f.session.canonical_path().join("session.json");
     let original = fs::read(&metadata).unwrap();
     let mut broken: serde_json::Value = serde_json::from_slice(&original).unwrap();
     broken["data"]["effective_config"] = serde_json::json!({});
     let broken = serde_json::to_vec(&broken).unwrap();
     fs::write(&metadata, &broken).unwrap();
-    assert_eq!(f.agent.load_record().unwrap(), agent);
-    assert!(f.agent.load().is_err());
+    assert_eq!(f.agent.load().unwrap(), agent);
     assert!(f.agent.list_sessions().unwrap().contains(healthy.id()));
     assert!(healthy.load().is_ok());
     assert!(f.session.load().is_err());
-    // No replacement/default selection or original-file repair took place.
     assert_eq!(fs::read(&metadata).unwrap(), broken);
     fs::write(&metadata, &original).unwrap();
     fs::remove_file(f.history_path()).unwrap();
-    assert_eq!(f.agent.load_record().unwrap(), agent);
-    assert!(f.agent.load().is_err());
+    assert_eq!(f.agent.load().unwrap(), agent);
+    assert!(f.session.load().is_err());
     assert!(f.agent.list_sessions().unwrap().contains(healthy.id()));
     assert!(healthy.load().is_ok());
     assert!(!f.history_path().exists());
 }
 
-fn create_sibling_session(agent: &AgentStore) -> SessionStore {
-    let session = agent
-        .session(SessionId::new().unwrap(), StorageMode::Persistent)
-        .unwrap();
+fn create_sibling_session(host: &HostStore, agent: &AgentStore) -> SessionStore {
+    let session = host.session(SessionId::new().unwrap(), StorageMode::Persistent);
     session
         .create(&SessionRecord::new(
             session.id().clone(),
@@ -1172,7 +1135,9 @@ fn create_sibling_session(agent: &AgentStore) -> SessionStore {
                 parent: None,
                 delegation_root: None,
                 closed: None,
-                external_session: None,
+                binding_revision: 0,
+                external_continuity: minicore_host_protocol::ExternalContinuity::None {},
+                legacy_origin: None,
                 external_context: None,
             },
         ))
@@ -1228,7 +1193,7 @@ fn unsafe_session_owner_discovery_fails_without_following_links_or_modifying_sib
         UnsafeChildEntry::Symlink,
     ] {
         let f = Fixture::new();
-        let healthy = create_sibling_session(&f.agent);
+        let healthy = create_sibling_session(&f.host, &f.agent);
         let record = f.session.load().unwrap();
         let path = f.session.canonical_path();
         let original = fs::read(path.join("session.json")).unwrap();
@@ -1293,11 +1258,10 @@ fn unsafe_child_agent_entries_are_isolated_without_following_links() {
                     },
                     mode: StorageMode::Persistent,
                     config_revision: 1,
-                    default_session_id: None,
                 },
             ))
             .unwrap();
-        let session = create_sibling_session(&healthy);
+        let session = create_sibling_session(&f.host, &healthy);
         let record = f.agent.load_record().unwrap();
         let path = f
             .root
@@ -1381,8 +1345,6 @@ fn unsafe_shared_collection_directories_still_fail_at_their_owner_boundary() {
 fn concurrent_parent_child_metadata_saves_preserve_confirmed_records() {
     let f = Fixture::new();
     let mut agent_record = f.agent.load_record().unwrap();
-    agent_record.data.default_session_id = Some(f.session.id().clone());
-    f.agent.save(&agent_record).unwrap();
     let mut session_record = f.session.load().unwrap();
     let start = std::sync::Barrier::new(3);
     let rounds = 512;
@@ -1426,8 +1388,9 @@ fn concurrent_parent_child_metadata_saves_preserve_confirmed_records() {
     drop(f.host);
     drop(f.root);
     let root = DataRoot::acquire(&path).unwrap();
-    let agent = root.host(host_id).agent(agent_id, StorageMode::Persistent);
-    let session = agent.session(session_id, StorageMode::Persistent).unwrap();
+    let host = root.host(host_id);
+    let agent = host.agent(agent_id, StorageMode::Persistent);
+    let session = host.session(session_id, StorageMode::Persistent);
     assert_eq!(agent.load().unwrap(), agent_record);
     assert_eq!(session.load().unwrap(), session_record);
 }
@@ -1443,6 +1406,7 @@ fn timestamped_history_requires_original_metadata_and_terminal_counters() {
     let entries = [
         input(turn.clone(), loop_id),
         HistoryEntry::TurnFinished {
+            remote_delivery: None,
             finished_at: minicore_host_protocol::Timestamp::now(),
             requests: 0,
             tool_rounds: 0,
@@ -1568,23 +1532,18 @@ fn flat_session_admission_never_overwrites_another_agents_record_or_an_empty_res
                 },
                 mode: StorageMode::Persistent,
                 config_revision: 0,
-                default_session_id: None,
             },
         ))
         .unwrap();
-    let foreign = other
-        .session(f.session.id().clone(), StorageMode::Persistent)
-        .unwrap();
+    let existing = f
+        .host
+        .session(f.session.id().clone(), StorageMode::Persistent);
     let before = fs::read(f.session.canonical_path().join("session.json")).unwrap();
     let mut candidate = f.session.load().unwrap();
     candidate.agent_id = other.id().clone();
-    assert!(foreign.create(&candidate).is_err());
-    assert!(matches!(
-        foreign.load(),
-        Err(StorageError::OwnershipMismatch)
-    ));
-    assert!(foreign.open_journal().is_err());
-    assert!(foreign.delete_closed().is_err());
+    assert!(existing.create(&candidate).is_err());
+    assert_eq!(existing.load().unwrap().agent_id, *f.agent.id());
+    assert!(existing.delete_closed().is_err());
     assert_eq!(
         fs::read(f.session.canonical_path().join("session.json")).unwrap(),
         before
@@ -1605,9 +1564,9 @@ fn flat_session_admission_never_overwrites_another_agents_record_or_an_empty_res
             .join(other.id().as_str())
             .exists()
     );
-    let empty = other
-        .session(SessionId::new().unwrap(), StorageMode::Persistent)
-        .unwrap();
+    let empty = f
+        .host
+        .session(SessionId::new().unwrap(), StorageMode::Persistent);
     fs::create_dir(empty.canonical_path()).unwrap();
     candidate.id = empty.id().clone();
     assert!(empty.create(&candidate).is_err());
@@ -1715,10 +1674,7 @@ fn configuration_records_require_one_source_and_fingerprints_do_not_store_bodies
 fn inherited_history_is_committed_before_copied_session_metadata() {
     let fixture = Fixture::new();
     let id = SessionId::new().unwrap();
-    let target = fixture
-        .agent
-        .session(id.clone(), StorageMode::Persistent)
-        .unwrap();
+    let target = fixture.host.session(id.clone(), StorageMode::Persistent);
     let mut record = fixture.session.load().unwrap();
     assert!(
         serde_json::to_value(&record).unwrap()["data"]
@@ -1733,6 +1689,7 @@ fn inherited_history_is_committed_before_copied_session_metadata() {
         fixture.session.id().clone(),
         0,
         HistoryEntry::TurnFinished {
+            remote_delivery: None,
             finished_at: minicore_host_protocol::Timestamp::now(),
             requests: 0,
             tool_rounds: 0,

@@ -42,7 +42,6 @@ fn request(mode: StorageMode) -> AgentCreate {
         name: "discovery Agent".into(),
         mode,
         config,
-        default_session: None,
         initial_message: None,
     }
 }
@@ -165,7 +164,9 @@ async fn actual_host_facilities_and_query_values_do_not_retain_resources() {
     let held_list = host
         .list_agents(&caller, &AgentListRequest::default())
         .unwrap();
-    let held_state = host.session_state(&caller, &target).unwrap();
+    let held_state = host
+        .session_state(&caller, &SessionTarget::from(&target))
+        .unwrap();
     check_no_config(&held_list);
     check_no_config(&held_state);
     assert!(held_state.data.end_reason.is_none());
@@ -314,17 +315,22 @@ async fn session_filters_precede_pagination_and_close_reason_survives_reopen() {
     host.session_close(
         &caller,
         SessionCloseRequest {
-            target: closed.clone(),
+            binding: BindingExpectation::Current {},
+            target: closed.session_id.clone().into(),
             operation_id: OperationId::new().unwrap(),
         },
     )
     .unwrap();
     until("Session to close", || {
-        host.session_state(&caller, &closed).unwrap().data.lifecycle == SessionLifecycle::Closed
+        host.session_state(&caller, &SessionTarget::from(&closed))
+            .unwrap()
+            .data
+            .lifecycle
+            == SessionLifecycle::Closed
     })
     .await;
     assert_eq!(
-        host.session_state(&caller, &closed)
+        host.session_state(&caller, &SessionTarget::from(&closed))
             .unwrap()
             .data
             .end_reason
@@ -401,11 +407,17 @@ async fn session_filters_precede_pagination_and_close_reason_survives_reopen() {
     .unwrap();
     let connection = reopened.connect().unwrap();
     let caller = connection.caller();
-    let state = reopened.session_state(&caller, &closed).unwrap();
+    let state = reopened
+        .session_state(&caller, &SessionTarget::from(&closed))
+        .unwrap();
     assert_eq!(state.data.end_reason.as_deref(), Some("explicit close"));
     assert_eq!(state.data.lifecycle, SessionLifecycle::Closed);
     assert!(state.data.active_turn_id.is_none());
-    assert!(reopened.session_state(&caller, &target).is_ok());
+    assert!(
+        reopened
+            .session_state(&caller, &SessionTarget::from(&target))
+            .is_ok()
+    );
     shutdown(&reopened, &caller).await;
 }
 
@@ -492,6 +504,7 @@ impl ResourceResolver for RuntimeResources {
     fn resolve<'a>(&'a self, _: &'a SessionConfig) -> ResourceFuture<'a> {
         Box::pin(async {
             Ok(BoundResources {
+                replay_origin: None,
                 execution: ExecutionConfig::new(
                     self.model.clone(),
                     RuntimeReasoning::Auto,
@@ -572,7 +585,9 @@ async fn model_tool_and_cleanup_work_follow_real_runtime_and_published_state() {
     let connection = host.connect().unwrap();
     let caller = connection.caller();
     let target = create(&host, &caller, StorageMode::Memory).await;
-    let mut states = host.session_states(&caller, &target).unwrap();
+    let mut states = host
+        .session_states(&caller, &SessionTarget::from(&target))
+        .unwrap();
     host.send(
         &caller,
         SendMessage::new(
@@ -611,7 +626,9 @@ async fn model_tool_and_cleanup_work_follow_real_runtime_and_published_state() {
     })
     .await
     .unwrap();
-    let state = host.session_state(&caller, &target).unwrap();
+    let state = host
+        .session_state(&caller, &SessionTarget::from(&target))
+        .unwrap();
     assert_eq!(
         state.data.owned_work.tools[0].tool_call_id,
         ToolCallId::new("call-071").unwrap()
@@ -621,7 +638,9 @@ async fn model_tool_and_cleanup_work_follow_real_runtime_and_published_state() {
     model_gate.reached().await;
     model_gate.release.add_permits(1);
     cleanup.reached().await;
-    let state = host.session_state(&caller, &target).unwrap();
+    let state = host
+        .session_state(&caller, &SessionTarget::from(&target))
+        .unwrap();
     assert!(state.data.owned_work.tool_cleanup);
     let _turn = state.data.active_turn_id.clone().unwrap();
     assert_eq!(
@@ -635,14 +654,16 @@ async fn model_tool_and_cleanup_work_follow_real_runtime_and_published_state() {
     );
     cleanup.release.add_permits(1);
     until("Turn cleanup to settle", || {
-        host.session_state(&caller, &target)
+        host.session_state(&caller, &SessionTarget::from(&target))
             .unwrap()
             .data
             .active_turn_id
             .is_none()
     })
     .await;
-    let state = host.session_state(&caller, &target).unwrap();
+    let state = host
+        .session_state(&caller, &SessionTarget::from(&target))
+        .unwrap();
     assert!(!state.data.owned_work.tool_cleanup);
     assert!(state.data.owned_work.tools.is_empty());
     assert_eq!(state.data.lifecycle, SessionLifecycle::Open);

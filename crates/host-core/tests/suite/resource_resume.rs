@@ -139,7 +139,6 @@ fn request(tools: Vec<ToolBinding>, workspace: Option<WorkspaceRef>) -> AgentCre
         name: "Resource test".into(),
         mode: StorageMode::Memory,
         config,
-        default_session: None,
         initial_message: None,
     }
 }
@@ -192,7 +191,9 @@ async fn settled(
     turns
 }
 async fn blocked(host: &Host, caller: &CallerContext, target: &SessionRef) -> SessionSnapshot {
-    let mut states = host.session_states(caller, target).unwrap();
+    let mut states = host
+        .session_states(caller, &SessionTarget::from(target))
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let state = states.snapshot().unwrap();
@@ -289,7 +290,8 @@ async fn old_turn_resources_after_reload(network_operator: bool) {
     host.session_update(
         &caller,
         SessionUpdateRequest {
-            target: target.clone(),
+            target: target.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
             expected_config_revision: 0,
             changes: SessionUpdateChanges {
@@ -464,7 +466,10 @@ async fn removed_referenced_model_keeps_original_input_queued_and_can_be_restore
     );
     assert!(state.data.last_result.is_none());
     assert_eq!(
-        host.session_info(&caller, &target).unwrap().config.model,
+        host.session_info(&caller, &SessionTarget::from(&target))
+            .unwrap()
+            .config
+            .model,
         original.models[0].model
     );
     host.reload_configuration(&caller, 1, prepare(&builder, original, "old-key").await)
@@ -474,7 +479,8 @@ async fn removed_referenced_model_keeps_original_input_queued_and_can_be_restore
     host.session_update(
         &caller,
         SessionUpdateRequest {
-            target: target.clone(),
+            target: target.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
             expected_config_revision: 0,
             changes: SessionUpdateChanges {
@@ -752,7 +758,8 @@ async fn model_references_and_tool_queries_use_real_available_and_owner_selected
         ["edit", "read"]
     );
     assert_eq!(
-        host.tool_list_for_session(&caller, &target).unwrap(),
+        host.tool_list_for_session(&caller, &SessionTarget::from(&target))
+            .unwrap(),
         vec![all[1].clone()]
     );
     let agent = AgentRef {
@@ -766,7 +773,8 @@ async fn model_references_and_tool_queries_use_real_available_and_owner_selected
     host.session_update(
         &caller,
         SessionUpdateRequest {
-            target: target.clone(),
+            target: target.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
             expected_config_revision: 0,
             changes: SessionUpdateChanges {
@@ -781,7 +789,7 @@ async fn model_references_and_tool_queries_use_real_available_and_owner_selected
     .await
     .unwrap();
     assert!(
-        host.tool_list_for_session(&caller, &target)
+        host.tool_list_for_session(&caller, &SessionTarget::from(&target))
             .unwrap()
             .is_empty()
     );

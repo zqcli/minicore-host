@@ -75,6 +75,7 @@ impl ResourceResolver for Resources {
     fn resolve<'a>(&'a self, _: &'a SessionConfig) -> ResourceFuture<'a> {
         Box::pin(async move {
             Ok(BoundResources {
+                replay_origin: None,
                 execution: ExecutionConfig::new(
                     self.model.clone(),
                     ReasoningPreference::Auto,
@@ -135,7 +136,6 @@ pub fn request(mode: StorageMode) -> AgentCreate {
         name: "audit Agent".into(),
         mode,
         config,
-        default_session: None,
         initial_message: None,
     }
 }

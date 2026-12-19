@@ -62,6 +62,7 @@ impl ResourceResolver for ResourcesFixture {
         Box::pin(async move {
             self.validate(config)?;
             Ok(BoundResources {
+                replay_origin: None,
                 execution: ExecutionConfig::new(
                     self.model.clone(),
                     ReasoningPreference::Auto,
@@ -97,7 +98,6 @@ pub fn request(mode: StorageMode) -> AgentCreate {
         name: "private Agent name".into(),
         mode,
         config,
-        default_session: None,
         initial_message: None,
     }
 }

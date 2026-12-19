@@ -174,7 +174,7 @@ async fn publication_scenario() {
         expected(false)
     );
     let old_turn_id = host
-        .session_state(&caller, &target)
+        .session_state(&caller, &SessionTarget::from(&target))
         .unwrap()
         .data
         .active_turn_id
@@ -312,7 +312,7 @@ async fn publication_scenario() {
     let saved = reopened
         .history_read(
             &connection.caller(),
-            &target,
+            &SessionTarget::from(&target),
             &HistoryReadRequest {
                 direction: minicore_host_protocol::HistoryDirection::Forward,
                 cursor: None,

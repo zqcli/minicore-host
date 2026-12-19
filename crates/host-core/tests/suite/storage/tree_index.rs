@@ -54,9 +54,8 @@ fn cold_tree_window_reads_only_requested_pages_and_includes_selected_anchor() {
     let cache = fixture.session.canonical_path().join("tree-index");
     fs::write(cache.join("page-0.json"), "not JSON").unwrap();
     let reopened = fixture
-        .agent
-        .session(fixture.session.id().clone(), StorageMode::Persistent)
-        .unwrap();
+        .host
+        .session(fixture.session.id().clone(), StorageMode::Persistent);
     assert_eq!(
         reopened
             .read_tree_page(Some(520), 20)

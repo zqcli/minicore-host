@@ -92,6 +92,7 @@ impl ResourceResolver for Resources {
             }
             let prompt = Text::new(format!("framework\n{}", config.role.instructions));
             Ok(BoundResources {
+                replay_origin: None,
                 execution: ExecutionConfig::new(
                     Arc::clone(&self.model),
                     RuntimeReasoning::Auto,
@@ -144,7 +145,6 @@ async fn setup(
                 name: "test Agent".into(),
                 mode: StorageMode::Memory,
                 config,
-                default_session: None,
                 initial_message: None,
             },
         )
@@ -230,7 +230,8 @@ fn pause_session(
     host.session_pause(
         caller,
         SessionControlRequest {
-            target: target.clone(),
+            target: target.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
         },
     )
@@ -243,7 +244,8 @@ fn resume_session(
     host.session_resume(
         caller,
         SessionControlRequest {
-            target: target.clone(),
+            target: target.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
         },
     )
@@ -256,7 +258,8 @@ fn unload_session(
     host.session_unload(
         caller,
         SessionControlRequest {
-            target: target.clone(),
+            target: target.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
         },
     )
@@ -269,7 +272,8 @@ fn close_session(
     host.session_close(
         caller,
         SessionCloseRequest {
-            target: target.clone(),
+            target: target.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
         },
     )
@@ -310,31 +314,18 @@ fn cancel_turn(
     host.turn_cancel(
         caller,
         TurnCancelRequest {
-            target: target.clone(),
+            target: target.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
             turn_id: turn_id.clone(),
             keep_inbox,
         },
     )
 }
-async fn set_default_session(
-    host: &Host,
-    caller: &CallerContext,
-    target: &AgentRef,
-    session_id: Option<SessionId>,
-) -> Result<AgentSetDefaultSessionReceipt, Fault> {
-    host.agent_set_default_session(
-        caller,
-        AgentSetDefaultSessionRequest {
-            target: target.clone(),
-            operation_id: OperationId::new().unwrap(),
-            session_id,
-        },
-    )
-    .await
-}
 fn is_queued(host: &Host, caller: &CallerContext, target: &SessionRef, id: &MessageId) -> bool {
-    let list = host.input_list(caller, target).unwrap();
+    let list = host
+        .input_list(caller, &SessionTarget::from(target))
+        .unwrap();
     list.next_step
         .iter()
         .chain(&list.next_turn)
@@ -350,7 +341,7 @@ async fn turn_has_message(
     id: &MessageId,
 ) -> bool {
     let snap = host
-        .turn_result_snapshot(caller, target, turn_id)
+        .turn_result_snapshot(caller, &SessionTarget::from(target), turn_id)
         .await
         .unwrap();
     snap.history().iter().any(|row| {
@@ -367,7 +358,9 @@ async fn wait_state(
     target: &SessionRef,
     ready: impl Fn(&minicore_host_core::SessionStateData) -> bool,
 ) -> minicore_host_core::SessionStateData {
-    let mut states = host.session_states(caller, target).unwrap();
+    let mut states = host
+        .session_states(caller, &SessionTarget::from(target))
+        .unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         loop {
             let state = states.snapshot().unwrap().data;
@@ -384,7 +377,7 @@ async fn wait_state(
 async fn wait_reclaimed(host: &Host, caller: &CallerContext, target: &SessionRef) {
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         loop {
-            match host.session_state(caller, target) {
+            match host.session_state(caller, &SessionTarget::from(target)) {
                 Ok(snapshot) => {
                     if snapshot.data.lifecycle == SessionLifecycle::Closed {
                         assert!(
@@ -419,7 +412,7 @@ async fn initial_batch_uses_two_independent_queues_once() {
     let s2 = send(&host, &caller, &target, MessageMode::Steer, "S2");
     let f2 = send(&host, &caller, &target, MessageMode::FollowUp, "F2");
     assert!(
-        host.session_state(&caller, &target)
+        host.session_state(&caller, &SessionTarget::from(&target))
             .unwrap()
             .data
             .active_turn_id
@@ -463,7 +456,7 @@ async fn steer_before_final_claim_continues_same_turn_but_follow_up_does_not() {
     send(&host, &caller, &target, MessageMode::FollowUp, "root");
     next_request(&mut seen).await;
     let before = host
-        .session_state(&caller, &target)
+        .session_state(&caller, &SessionTarget::from(&target))
         .unwrap()
         .data
         .active_turn_id
@@ -511,7 +504,7 @@ async fn steer_after_final_claim_creates_new_turn_without_lost_wake() {
         ["first", "after final"]
     );
     let active = host
-        .session_state(&caller, &target)
+        .session_state(&caller, &SessionTarget::from(&target))
         .unwrap()
         .data
         .active_turn_id
@@ -551,7 +544,7 @@ async fn cancellation_keeps_later_messages_and_does_not_pause() {
     // does not require partial to exist, only that any actual prefix is retained.
     tokio::task::yield_now().await;
     let id = host
-        .session_state(&caller, &target)
+        .session_state(&caller, &SessionTarget::from(&target))
         .unwrap()
         .data
         .active_turn_id
@@ -580,7 +573,7 @@ async fn cancellation_keeps_later_messages_and_does_not_pause() {
     assert_eq!(turns[0].outcome, Some(TurnOutcome::Cancelled));
     assert_eq!(turns[1].outcome, Some(TurnOutcome::Completed));
     assert_eq!(
-        host.session_state(&caller, &target)
+        host.session_state(&caller, &SessionTarget::from(&target))
             .unwrap()
             .data
             .scheduling,
@@ -668,7 +661,8 @@ async fn configuration_stays_bound_across_internal_loops() {
     host.session_update(
         &caller,
         SessionUpdateRequest {
-            target: target.clone(),
+            target: target.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
             expected_config_revision: 0,
             changes: SessionUpdateChanges {
@@ -745,7 +739,7 @@ async fn slow_session_does_not_block_another_session_or_receipts() {
         Some(TurnOutcome::Completed)
     );
     assert!(
-        host.session_state(&caller, &first)
+        host.session_state(&caller, &SessionTarget::from(&first))
             .unwrap()
             .data
             .active_turn_id
@@ -756,7 +750,7 @@ async fn slow_session_does_not_block_another_session_or_receipts() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn close_clears_default_and_unload_preserves_memory_history() {
+async fn close_preserves_sibling_and_unload_preserves_memory_history() {
     let (host, connection, target, mut seen) =
         setup(vec![final_round("one"), final_round("two")]).await;
     let caller = connection.caller();
@@ -771,8 +765,6 @@ async fn close_clears_default_and_unload_preserves_memory_history() {
         host_id: host.info(&caller).unwrap().host_id,
         agent_id: target.agent_id.clone(),
     };
-    // Keep another child open so the default check does not depend on retaining
-    // an otherwise empty memory Agent. Closing never selects this child instead.
     let remaining = host
         .create_session_async(
             &caller,
@@ -788,21 +780,6 @@ async fn close_clears_default_and_unload_preserves_memory_history() {
         .unwrap();
     close_session(&host, &caller, &target).unwrap();
     wait_reclaimed(&host, &caller, &target).await;
-    assert!(
-        host.agent_info(&caller, &agent_ref)
-            .unwrap()
-            .default_session_id
-            .is_none()
-    );
-    assert_eq!(
-        host.send(
-            &caller,
-            SendMessage::new(input(MessageMode::FollowUp, "no"), agent_ref)
-        )
-        .unwrap_err()
-        .kind(),
-        Some(FaultKind::AgentDefaultSessionUnavailable)
-    );
     assert_eq!(
         resume_session(&host, &caller, &target).unwrap_err().kind(),
         Some(FaultKind::AgentSessionNotFound)
@@ -810,9 +787,8 @@ async fn close_clears_default_and_unload_preserves_memory_history() {
     assert_eq!(
         host.session_state(
             &caller,
-            &SessionRef {
-                agent_id: target.agent_id,
-                session_id: remaining.session_id.unwrap(),
+            &SessionTarget {
+                session_id: remaining.session_id.unwrap()
             }
         )
         .unwrap()
@@ -881,7 +857,6 @@ async fn review_close_during_preparation_must_finish_after_resolution() {
                 name: "test Agent".into(),
                 mode: StorageMode::Memory,
                 config,
-                default_session: None,
                 initial_message: None,
             },
         )
@@ -900,14 +875,17 @@ async fn review_close_during_preparation_must_finish_after_resolution() {
     );
     started_rx.recv().await.unwrap();
     assert!(
-        host.session_state(&caller, &target)
+        host.session_state(&caller, &SessionTarget::from(&target))
             .unwrap()
             .data
             .owned_work
             .preparing
     );
     close_session(&host, &caller, &target).unwrap();
-    let closing = host.session_state(&caller, &target).unwrap().data;
+    let closing = host
+        .session_state(&caller, &SessionTarget::from(&target))
+        .unwrap()
+        .data;
     assert_eq!(closing.lifecycle, SessionLifecycle::Closing);
     assert!(closing.owned_work.preparing);
     gate.add_permits(1);
@@ -919,7 +897,9 @@ async fn review_close_during_preparation_must_finish_after_resolution() {
 async fn review_closed_connection_must_not_keep_receiving_session_updates() {
     let (host, operator, target, _seen) = setup(Vec::new()).await;
     let observer = host.connect().unwrap();
-    let mut subscription = host.session_states(&observer.caller(), &target).unwrap();
+    let mut subscription = host
+        .session_states(&observer.caller(), &SessionTarget::from(&target))
+        .unwrap();
     subscription.snapshot().unwrap();
     observer.close();
     pause_session(&host, &operator.caller(), &target).unwrap();
@@ -952,12 +932,15 @@ async fn review_idle_agent_stop_must_reach_stopped() {
 async fn review_session_update_must_reject_missing_resource_before_commit() {
     let (host, connection, target, _seen) = setup(Vec::new()).await;
     let caller = connection.caller();
-    let old = host.session_info(&caller, &target).unwrap();
+    let old = host
+        .session_info(&caller, &SessionTarget::from(&target))
+        .unwrap();
     let result = host
         .session_update(
             &caller,
             SessionUpdateRequest {
-                target: target.clone(),
+                target: target.session_id.clone().into(),
+                binding: BindingExpectation::Current {},
                 operation_id: OperationId::new().unwrap(),
                 expected_config_revision: 0,
                 changes: SessionUpdateChanges {
@@ -976,7 +959,9 @@ async fn review_session_update_must_reject_missing_resource_before_commit() {
         result
     );
     assert_eq!(
-        host.session_info(&caller, &target).unwrap().config,
+        host.session_info(&caller, &SessionTarget::from(&target))
+            .unwrap()
+            .config,
         old.config
     );
 }
@@ -1023,7 +1008,6 @@ async fn setup_with_resources(
                 name: "test Agent".into(),
                 mode: StorageMode::Memory,
                 config,
-                default_session: None,
                 initial_message: None,
             },
         )
@@ -1094,11 +1078,14 @@ async fn failed_turn_advances_queued_follow_up_without_replaying_failed_input() 
     assert!(turn_has_message(&host, &caller, &target, &turns[0].id, &first.message_id).await);
     assert!(turn_has_message(&host, &caller, &target, &turns[1].id, &second.message_id).await);
     assert_eq!(
-        host.session_state(&caller, &target).unwrap().data.lifecycle,
+        host.session_state(&caller, &SessionTarget::from(&target))
+            .unwrap()
+            .data
+            .lifecycle,
         SessionLifecycle::Open
     );
     assert!(
-        host.input_list(&caller, &target)
+        host.input_list(&caller, &SessionTarget::from(&target))
             .unwrap()
             .next_turn
             .is_empty()
@@ -1180,7 +1167,10 @@ async fn failed_turn_respects_pause_before_advancing_queued_follow_up() {
     settled(&host, &caller, &target, 1).await;
     assert_eq!(model.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert_eq!(
-        host.input_list(&caller, &target).unwrap().next_turn.len(),
+        host.input_list(&caller, &SessionTarget::from(&target))
+            .unwrap()
+            .next_turn
+            .len(),
         1
     );
     // Explicit resume advances only the queued second message.
@@ -1188,7 +1178,7 @@ async fn failed_turn_respects_pause_before_advancing_queued_follow_up() {
     settled(&host, &caller, &target, 2).await;
     assert_eq!(model.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     assert!(
-        host.input_list(&caller, &target)
+        host.input_list(&caller, &SessionTarget::from(&target))
             .unwrap()
             .next_turn
             .is_empty()
@@ -1254,263 +1244,16 @@ fn review_send_outside_tokio_must_not_panic_after_acceptance() {
         "send panicked after accepting input instead of returning a typed result"
     );
     assert!(
-        host.session_state(&caller, &target).is_ok(),
+        host.session_state(&caller, &SessionTarget::from(&target))
+            .is_ok(),
         "session state mutex became poisoned"
-    );
-}
-
-#[test]
-fn review_memory_default_close_orders_remain_authoritative() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    assert!(tokio::runtime::Handle::try_current().is_err());
-    let (host, connection, first, _) = runtime.block_on(setup(Vec::new()));
-    let caller = connection.caller();
-    let agent = AgentRef {
-        host_id: host.info(&caller).unwrap().host_id,
-        agent_id: first.agent_id.clone(),
-    };
-    let make_child = || {
-        let receipt = runtime
-            .block_on(host.create_session_async(
-                &caller,
-                SessionCreate {
-                    operation_id: OperationId::new().unwrap(),
-                    target: agent.clone(),
-                    mode: None,
-                    overrides: None,
-                    initial_message: None,
-                },
-            ))
-            .unwrap();
-        SessionRef {
-            agent_id: first.agent_id.clone(),
-            session_id: receipt.session_id.unwrap(),
-        }
-    };
-    let set_first = make_child();
-    runtime
-        .block_on(set_default_session(
-            &host,
-            &caller,
-            &agent,
-            Some(set_first.session_id.clone()),
-        ))
-        .unwrap();
-    close_session(&host, &caller, &set_first).unwrap();
-    assert!(
-        host.agent_info(&caller, &agent)
-            .unwrap()
-            .default_session_id
-            .is_none()
-    );
-    assert_eq!(
-        runtime
-            .block_on(set_default_session(
-                &host,
-                &caller,
-                &agent,
-                Some(set_first.session_id)
-            ))
-            .unwrap_err()
-            .kind(),
-        Some(FaultKind::AgentSessionNotFound)
-    );
-
-    runtime
-        .block_on(set_default_session(
-            &host,
-            &caller,
-            &agent,
-            Some(first.session_id.clone()),
-        ))
-        .unwrap();
-    let close_first = make_child();
-    close_session(&host, &caller, &close_first).unwrap();
-    assert_eq!(
-        runtime
-            .block_on(set_default_session(
-                &host,
-                &caller,
-                &agent,
-                Some(close_first.session_id)
-            ))
-            .unwrap_err()
-            .kind(),
-        Some(FaultKind::AgentSessionNotFound)
-    );
-    assert_eq!(
-        host.agent_info(&caller, &agent).unwrap().default_session_id,
-        Some(first.session_id)
-    );
-}
-
-#[test]
-fn review_memory_default_close_race_preserves_actual_acceptance_order() {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap();
-    assert!(tokio::runtime::Handle::try_current().is_err());
-    for _ in 0..128 {
-        let (host, connection, first, _) = runtime.block_on(setup(Vec::new()));
-        let caller = connection.caller();
-        let agent = AgentRef {
-            host_id: host.info(&caller).unwrap().host_id,
-            agent_id: first.agent_id.clone(),
-        };
-        let created = runtime
-            .block_on(host.create_session_async(
-                &caller,
-                SessionCreate {
-                    operation_id: OperationId::new().unwrap(),
-                    target: agent.clone(),
-                    mode: None,
-                    overrides: None,
-                    initial_message: None,
-                },
-            ))
-            .unwrap();
-        let target = SessionRef {
-            agent_id: first.agent_id,
-            session_id: created.session_id.unwrap(),
-        };
-        let start = std::sync::Barrier::new(3);
-        let set_result = std::thread::scope(|scope| {
-            let set = scope.spawn(|| {
-                start.wait();
-                runtime.block_on(set_default_session(
-                    &host,
-                    &caller,
-                    &agent,
-                    Some(target.session_id.clone()),
-                ))
-            });
-            let close = scope.spawn(|| {
-                start.wait();
-                close_session(&host, &caller, &target)
-            });
-            start.wait();
-            let result = set.join().unwrap();
-            close.join().unwrap().unwrap();
-            result
-        });
-        let expected = if let Err(error) = set_result {
-            assert!(matches!(
-                error.kind(),
-                Some(FaultKind::AgentDefaultSessionUnavailable | FaultKind::AgentSessionNotFound)
-            ));
-            Some(first.session_id)
-        } else {
-            None
-        };
-        assert_eq!(
-            host.agent_info(&caller, &agent).unwrap().default_session_id,
-            expected
-        );
-        assert_eq!(
-            host.session_state(&caller, &target).unwrap_err().kind(),
-            Some(FaultKind::AgentSessionNotFound)
-        );
-    }
-}
-
-#[test]
-fn review_memory_default_revocation_does_not_revoke_accepted_facts() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    assert!(tokio::runtime::Handle::try_current().is_err());
-    let (host, operator, first, _) = runtime.block_on(setup(Vec::new()));
-    let caller = operator.caller();
-    let agent = AgentRef {
-        host_id: host.info(&caller).unwrap().host_id,
-        agent_id: first.agent_id.clone(),
-    };
-    let observer = host.connect().unwrap();
-    let created = runtime
-        .block_on(host.create_session_async(
-            &caller,
-            SessionCreate {
-                operation_id: OperationId::new().unwrap(),
-                target: agent.clone(),
-                mode: None,
-                overrides: None,
-                initial_message: None,
-            },
-        ))
-        .unwrap();
-    let selected = created.session_id.unwrap();
-    assert_eq!(
-        runtime
-            .block_on(set_default_session(
-                &host,
-                &observer.caller(),
-                &agent,
-                Some(selected.clone())
-            ))
-            .unwrap_err()
-            .kind(),
-        Some(FaultKind::HostAccessReadOnly)
-    );
-    runtime
-        .block_on(set_default_session(
-            &host,
-            &caller,
-            &agent,
-            Some(selected.clone()),
-        ))
-        .unwrap();
-    operator.close();
-    assert_eq!(
-        runtime
-            .block_on(set_default_session(
-                &host,
-                &caller,
-                &agent,
-                Some(first.session_id)
-            ))
-            .unwrap_err()
-            .kind(),
-        Some(FaultKind::HostAccessInvalid)
-    );
-    assert_eq!(
-        runtime
-            .block_on(set_default_session(&host, &observer.caller(), &agent, None))
-            .unwrap_err()
-            .kind(),
-        Some(FaultKind::HostAccessReadOnly)
-    );
-    assert_eq!(
-        host.agent_info(&observer.caller(), &agent)
-            .unwrap()
-            .default_session_id,
-        Some(selected)
-    );
-    let replacement = host.connect().unwrap();
-    runtime
-        .block_on(set_default_session(
-            &host,
-            &replacement.caller(),
-            &agent,
-            None,
-        ))
-        .unwrap();
-    assert!(
-        host.agent_info(&replacement.caller(), &agent)
-            .unwrap()
-            .default_session_id
-            .is_none()
     );
 }
 
 fn control_request(target: &SessionRef) -> SessionControlRequest {
     SessionControlRequest {
-        target: target.clone(),
+        target: target.session_id.clone().into(),
+        binding: BindingExpectation::Current {},
         operation_id: OperationId::new().unwrap(),
     }
 }
@@ -1559,7 +1302,10 @@ async fn canonical_session_controls_freeze_actual_acceptance_facts() {
         unloaded.result.pause_reasons,
         [PauseReason::Explicit, PauseReason::UnloadedWithInput]
     );
-    let state = host.session_state(&caller, &target).unwrap().data;
+    let state = host
+        .session_state(&caller, &SessionTarget::from(&target))
+        .unwrap()
+        .data;
     assert_eq!(state.pause_reasons, unloaded.result.pause_reasons);
     assert_eq!(
         state.controller_revision,
@@ -1587,7 +1333,7 @@ async fn canonical_turn_cancellation_never_retargets_or_clears_later_input() {
     send(&host, &caller, &target, MessageMode::FollowUp, "first");
     next_request(&mut seen).await;
     let first_id = host
-        .session_state(&caller, &target)
+        .session_state(&caller, &SessionTarget::from(&target))
         .unwrap()
         .data
         .active_turn_id
@@ -1603,7 +1349,8 @@ async fn canonical_turn_cancellation_never_retargets_or_clears_later_input() {
         .turn_cancel(
             &caller,
             TurnCancelRequest {
-                target: target.clone(),
+                target: target.session_id.clone().into(),
+                binding: BindingExpectation::Current {},
                 operation_id: OperationId::new().unwrap(),
                 turn_id: first_id.clone(),
                 keep_inbox: false,
@@ -1624,7 +1371,8 @@ async fn canonical_turn_cancellation_never_retargets_or_clears_later_input() {
         .turn_cancel(
             &caller,
             TurnCancelRequest {
-                target: target.clone(),
+                target: target.session_id.clone().into(),
+                binding: BindingExpectation::Current {},
                 operation_id: OperationId::new().unwrap(),
                 turn_id: first_id.clone(),
                 keep_inbox: false,
@@ -1636,7 +1384,7 @@ async fn canonical_turn_cancellation_never_retargets_or_clears_later_input() {
     assert!(is_queued(&host, &caller, &target, &later.message_id));
     next_request(&mut seen).await;
     let second_id = host
-        .session_state(&caller, &target)
+        .session_state(&caller, &SessionTarget::from(&target))
         .unwrap()
         .data
         .active_turn_id
@@ -1653,7 +1401,8 @@ async fn canonical_turn_cancellation_never_retargets_or_clears_later_input() {
         .turn_cancel(
             &caller,
             TurnCancelRequest {
-                target: target.clone(),
+                target: target.session_id.clone().into(),
+                binding: BindingExpectation::Current {},
                 operation_id: OperationId::new().unwrap(),
                 turn_id: first_id,
                 keep_inbox: false,
@@ -1663,7 +1412,7 @@ async fn canonical_turn_cancellation_never_retargets_or_clears_later_input() {
     assert_eq!(stale.result.turn_state, TurnState::Finished);
     assert!(!stale.result.cancel_claimed);
     assert_eq!(
-        host.session_state(&caller, &target)
+        host.session_state(&caller, &SessionTarget::from(&target))
             .unwrap()
             .data
             .active_turn_id,
@@ -1674,7 +1423,8 @@ async fn canonical_turn_cancellation_never_retargets_or_clears_later_input() {
         .turn_cancel(
             &caller,
             TurnCancelRequest {
-                target: target.clone(),
+                target: target.session_id.clone().into(),
+                binding: BindingExpectation::Current {},
                 operation_id: OperationId::new().unwrap(),
                 turn_id: TurnId::new().unwrap(),
                 keep_inbox: false,
@@ -1685,7 +1435,8 @@ async fn canonical_turn_cancellation_never_retargets_or_clears_later_input() {
     host.session_cancel(
         &caller,
         SessionCancelRequest {
-            target: target.clone(),
+            target: target.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
             keep_inbox: false,
         },
@@ -1715,7 +1466,8 @@ async fn canonical_session_cancel_reports_idle_and_exact_current_turn() {
         .session_cancel(
             &caller,
             SessionCancelRequest {
-                target: target.clone(),
+                target: target.session_id.clone().into(),
+                binding: BindingExpectation::Current {},
                 operation_id: OperationId::new().unwrap(),
                 keep_inbox: true,
             },
@@ -1729,7 +1481,8 @@ async fn canonical_session_cancel_reports_idle_and_exact_current_turn() {
         .session_cancel(
             &caller,
             SessionCancelRequest {
-                target: target.clone(),
+                target: target.session_id.clone().into(),
+                binding: BindingExpectation::Current {},
                 operation_id: OperationId::new().unwrap(),
                 keep_inbox: false,
             },
@@ -1741,7 +1494,7 @@ async fn canonical_session_cancel_reports_idle_and_exact_current_turn() {
     resume_session(&host, &caller, &target).unwrap();
     next_request(&mut seen).await;
     let current = host
-        .session_state(&caller, &target)
+        .session_state(&caller, &SessionTarget::from(&target))
         .unwrap()
         .data
         .active_turn_id
@@ -1750,7 +1503,8 @@ async fn canonical_session_cancel_reports_idle_and_exact_current_turn() {
         .session_cancel(
             &caller,
             SessionCancelRequest {
-                target: target.clone(),
+                target: target.session_id.clone().into(),
+                binding: BindingExpectation::Current {},
                 operation_id: OperationId::new().unwrap(),
                 keep_inbox: false,
             },
@@ -1760,7 +1514,7 @@ async fn canonical_session_cancel_reports_idle_and_exact_current_turn() {
     assert!(cancelled.result.cancel_claimed);
     assert_eq!(cancelled.result.turn_state, Some(TurnState::Cancelling));
     assert_eq!(
-        host.session_state(&caller, &target)
+        host.session_state(&caller, &SessionTarget::from(&target))
             .unwrap()
             .data
             .scheduling,
@@ -1776,7 +1530,10 @@ async fn canonical_close_returns_accepted_facts_even_when_memory_is_reclaimed() 
     let receipt = close_session(&host, &caller, &target).unwrap();
     assert_eq!(receipt.result.lifecycle, SessionCloseLifecycle::Closed);
     assert_eq!(receipt.session_id, target.session_id);
-    assert!(host.session_info(&caller, &target).is_err());
+    assert!(
+        host.session_info(&caller, &SessionTarget::from(&target))
+            .is_err()
+    );
     assert!(host.agents(&caller).unwrap().is_empty());
 }
 

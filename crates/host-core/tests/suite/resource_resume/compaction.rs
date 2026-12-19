@@ -5,7 +5,9 @@ async fn finished_compaction(
     caller: &CallerContext,
     target: &SessionRef,
 ) -> CompactionActivity {
-    let mut states = host.session_states(caller, target).unwrap();
+    let mut states = host
+        .session_states(caller, &SessionTarget::from(target))
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let state = states.snapshot().unwrap().data;
@@ -16,7 +18,7 @@ async fn finished_compaction(
                 .is_some_and(|work| !work.state.finished());
             if !ongoing
                 && let Some(activity) = host
-                    .session_context(caller, target)
+                    .session_context(caller, &SessionTarget::from(target))
                     .await
                     .unwrap()
                     .data
@@ -99,7 +101,8 @@ async fn http_manual_compaction_uses_real_model_prompt_specs_without_a_turn_or_t
     host.session_pause(
         &caller,
         SessionControlRequest {
-            target: target.clone(),
+            target: target.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
         },
     )
@@ -109,7 +112,8 @@ async fn http_manual_compaction_uses_real_model_prompt_specs_without_a_turn_or_t
         .session_compact(
             &caller,
             CompactRequest {
-                target: target.clone(),
+                target: target.session_id.clone().into(),
+                binding: BindingExpectation::Current {},
                 operation_id: operation.clone(),
             },
         )
@@ -162,7 +166,8 @@ async fn http_manual_compaction_uses_real_model_prompt_specs_without_a_turn_or_t
         .session_compact_cancel(
             &caller,
             CompactCancelRequest {
-                target: target.clone(),
+                target: target.session_id.clone().into(),
+                binding: BindingExpectation::Current {},
                 operation_id: OperationId::new().unwrap(),
                 target_operation_id: operation.clone(),
             },
@@ -175,7 +180,8 @@ async fn http_manual_compaction_uses_real_model_prompt_specs_without_a_turn_or_t
     host.session_resume(
         &caller,
         SessionControlRequest {
-            target: target.clone(),
+            target: target.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
         },
     )

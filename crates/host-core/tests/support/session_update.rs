@@ -12,7 +12,8 @@ pub async fn commit_session_config(
     host.session_update(
         caller,
         SessionUpdateRequest {
-            target: target.clone(),
+            binding: BindingExpectation::Current {},
+            target: target.session_id.clone().into(),
             operation_id: OperationId::new().unwrap(),
             expected_config_revision: expected_revision,
             changes: SessionUpdateChanges {
@@ -22,5 +23,5 @@ pub async fn commit_session_config(
         },
     )
     .await?;
-    host.session_info(caller, target)
+    host.session_info(caller, &SessionTarget::from(target))
 }

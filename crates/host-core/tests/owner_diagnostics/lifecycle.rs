@@ -4,10 +4,6 @@ use super::support::*;
 use minicore_host_core::*;
 use minicore_host_protocol::*;
 use serde_json::Value;
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
-#[cfg(windows)]
-use std::os::windows::fs::OpenOptionsExt;
 use tracing::instrument::WithSubscriber;
 
 #[tokio::test]
@@ -216,7 +212,11 @@ async fn actual_creation_filesystem_failures_have_one_owner_error_and_no_unpubli
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn accepted_partial_creation_survives_dropped_wait_and_reports_actual_default_save_failure() {
+async fn accepted_partial_creation_survives_dropped_wait_and_reports_actual_session_save_failure() {
+    // Parallel tests also hit these callsites on threads with no subscriber.
+    // Register both dispatchers so tracing checks interest per dispatch even
+    // when an uninstrumented thread registers the first creation event.
+    let _unscoped = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let (file, dispatch, guard) = logging();
     let directory = tempfile::tempdir().unwrap();
     let (operation, agent_id, message) = async {
@@ -242,57 +242,19 @@ async fn accepted_partial_creation_survives_dropped_wait_and_reports_actual_defa
             host_id: host.info(&caller).unwrap().host_id,
             agent_id: published.id.clone(),
         };
-        let path = directory.path().join("agents");
-        #[cfg(windows)]
-        let record = path.join(format!("{}.json", published.id));
-        // Real Session writes remain allowed, but Agent default publication is refused.
-        std::fs::create_dir(directory.path().join("sessions")).unwrap();
-        #[cfg(unix)]
-        {
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o500)).unwrap();
-            assert_eq!(
-                std::fs::write(path.join("write-probe"), b"probe")
-                    .unwrap_err()
-                    .kind(),
-                std::io::ErrorKind::PermissionDenied
-            );
-        }
-        #[cfg(windows)]
-        let publication_guard = {
-            // Keep ordinary metadata reads and Session creation available, but
-            // deny the actual atomic replacement of the Agent's existing file.
-            let held = std::fs::OpenOptions::new()
-                .read(true)
-                .share_mode(1 | 2) // FILE_SHARE_READ | FILE_SHARE_WRITE, without DELETE.
-                .open(&record)
-                .unwrap();
-            let error =
-                std::fs::rename(&record, directory.path().join("agent.json.blocked")).unwrap_err();
-            assert_eq!(error.raw_os_error(), Some(32));
-            held
-        };
+        let path = directory.path().join("sessions");
+        std::fs::write(&path, "private filesystem blocker").unwrap();
+        assert!(std::fs::create_dir(path.join("probe")).is_err());
         waiting.abort();
+        let cancelled = waiting.await;
         gate.release();
+        assert!(cancelled.unwrap_err().is_cancelled());
         until(|| {
             (host.agent_info(&caller, &agent).unwrap().lifecycle == AgentLifecycle::Active)
                 .then_some(())
         })
         .await;
-        assert!(
-            host.agent_info(&caller, &agent)
-                .unwrap()
-                .default_session_id
-                .is_none()
-        );
-        #[cfg(unix)]
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        #[cfg(windows)]
-        drop(publication_guard);
-        assert!(
-            std::fs::read_dir(directory.path().join("sessions"))
-                .unwrap()
-                .any(|entry| entry.unwrap().path().join("session.json").is_file())
-        );
+        assert!(host.sessions(&caller, &agent).unwrap().is_empty());
         (operation, published.id, message)
     }
     .with_subscriber(dispatch)
@@ -304,7 +266,8 @@ async fn accepted_partial_creation_survives_dropped_wait_and_reports_actual_defa
         .collect();
     assert_eq!(primary.len(), 1, "{rows:?}");
     assert_eq!(primary[0]["scope"], "AGENT");
-    assert_eq!(primary[0]["attributes"]["phase"], "default_metadata_save");
+    assert_eq!(primary[0]["attributes"]["phase"], "session_metadata_save");
+    assert_eq!(primary[0]["fault_type"], "SESSION_HISTORY_WRITE_FAILED");
     assert_eq!(primary[0]["agent_id"], agent_id.as_str());
     assert_eq!(primary[0]["message_id"], message.message_id.as_str());
     assert_eq!(
@@ -332,13 +295,29 @@ async fn resource_refusal_preserves_fault_without_infrastructure_error() {
                 .kind(),
             Some(FaultKind::SessionResourceMissing)
         );
-        let mut request = request(StorageMode::Memory);
-        request.default_session = Some(
-            serde_json::from_value(serde_json::json!({"overrides":{"model":"private/missing"}}))
-                .unwrap(),
-        );
-        let partial = host.create_agent_async(&caller, request).await.unwrap();
-        assert!(partial.result.steps.agent.succeeded());
+        let created = host
+            .create_agent_async(&caller, request(StorageMode::Memory))
+            .await
+            .unwrap();
+        let partial = host
+            .create_session_async(
+                &caller,
+                SessionCreate {
+                    operation_id: OperationId::new().unwrap(),
+                    target: AgentRef {
+                        host_id: created.host_id,
+                        agent_id: created.agent_id.unwrap(),
+                    },
+                    mode: None,
+                    overrides: Some(
+                        serde_json::from_value(serde_json::json!({"model":"private/missing"}))
+                            .unwrap(),
+                    ),
+                    initial_message: None,
+                },
+            )
+            .await
+            .unwrap();
         assert!(matches!(
             partial.result.steps.session,
             CreateStep::Failed { .. }

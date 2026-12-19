@@ -143,7 +143,6 @@ pub(crate) fn request(tools: Vec<ToolBinding>, workspace: Option<WorkspaceRef>) 
         name: "Production tools".into(),
         mode: StorageMode::Memory,
         config,
-        default_session: None,
         initial_message: None,
     }
 }

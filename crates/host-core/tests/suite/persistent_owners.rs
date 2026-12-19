@@ -42,16 +42,13 @@ fn seed(path: &Path) -> (HostId, AgentId, Vec<SessionId>) {
                 },
                 mode: StorageMode::Persistent,
                 config_revision: 7,
-                default_session_id: None,
             },
         ))
         .unwrap();
     let mut ids = Vec::new();
     for _ in 0..2 {
         let id = SessionId::new().unwrap();
-        agent
-            .session(id.clone(), StorageMode::Persistent)
-            .unwrap()
+        host.session(id.clone(), StorageMode::Persistent)
             .create(&SessionRecord::new(
                 id.clone(),
                 agent_id.clone(),
@@ -76,20 +73,21 @@ fn seed(path: &Path) -> (HostId, AgentId, Vec<SessionId>) {
                     parent: None,
                     delegation_root: None,
                     closed: None,
-                    external_session: None,
+                    binding_revision: 0,
+                    external_continuity: minicore_host_protocol::ExternalContinuity::None {},
+                    legacy_origin: None,
                     external_context: None,
                 },
             ))
             .unwrap();
         ids.push(id);
     }
-    let mut record = agent.load().unwrap();
-    record.data.default_session_id = Some(ids[0].clone());
-    agent.save(&record).unwrap();
     (host_id, agent_id, ids)
 }
 async fn completed(host: &Host, caller: &CallerContext, target: &SessionRef) -> TurnResult {
-    let mut states = host.session_states(caller, target).unwrap();
+    let mut states = host
+        .session_states(caller, &SessionTarget::from(target))
+        .unwrap();
     let turn_id = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             let state = states.snapshot().unwrap().data;
@@ -106,7 +104,7 @@ async fn completed(host: &Host, caller: &CallerContext, target: &SessionRef) -> 
     .await
     .unwrap();
     let snap = host
-        .turn_result_snapshot(caller, target, &turn_id)
+        .turn_result_snapshot(caller, &SessionTarget::from(target), &turn_id)
         .await
         .unwrap();
     let state = snap.info().cloned().unwrap();
@@ -163,7 +161,8 @@ fn pause_session(
     host.session_pause(
         caller,
         SessionControlRequest {
-            target: target.clone(),
+            target: target.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
         },
     )
@@ -176,7 +175,8 @@ fn resume_session(
     host.session_resume(
         caller,
         SessionControlRequest {
-            target: target.clone(),
+            target: target.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
         },
     )
@@ -189,7 +189,8 @@ fn load_session(
     host.session_load(
         caller,
         SessionControlRequest {
-            target: target.clone(),
+            target: target.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
         },
     )
@@ -202,7 +203,8 @@ fn unload_session(
     host.session_unload(
         caller,
         SessionControlRequest {
-            target: target.clone(),
+            target: target.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
         },
     )
@@ -215,7 +217,8 @@ fn close_session(
     host.session_close(
         caller,
         SessionCloseRequest {
-            target: target.clone(),
+            target: target.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
         },
     )
@@ -245,22 +248,6 @@ fn start_agent(
             operation_id: OperationId::new().unwrap(),
         },
     )
-}
-async fn set_default_session(
-    host: &Host,
-    caller: &CallerContext,
-    target: &AgentRef,
-    session_id: Option<SessionId>,
-) -> Result<AgentSetDefaultSessionReceipt, Fault> {
-    host.agent_set_default_session(
-        caller,
-        AgentSetDefaultSessionRequest {
-            target: target.clone(),
-            operation_id: OperationId::new().unwrap(),
-            session_id,
-        },
-    )
-    .await
 }
 #[tokio::test]
 async fn stable_identity_exclusive_root_and_no_implicit_object_creation() {
@@ -305,11 +292,16 @@ async fn discovers_metadata_lazily_and_runs_persistent_history_through_runtime()
         session_id: ids[0].clone(),
     };
     assert_eq!(
-        host.session_info(&caller, &target).unwrap().config_revision,
+        host.session_info(&caller, &SessionTarget::from(&target))
+            .unwrap()
+            .config_revision,
         4
     );
     assert_eq!(
-        host.session_state(&caller, &target).unwrap().data.residency,
+        host.session_state(&caller, &SessionTarget::from(&target))
+            .unwrap()
+            .data
+            .residency,
         Residency::Unloaded
     );
     assert!(seen.lock().unwrap().is_empty());
@@ -372,7 +364,7 @@ async fn corrupt_history_blocks_only_that_session_and_preserves_the_file() {
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             if host
-                .session_state(&caller, &broken)
+                .session_state(&caller, &SessionTarget::from(&broken))
                 .unwrap()
                 .data
                 .block_reason
@@ -385,7 +377,10 @@ async fn corrupt_history_blocks_only_that_session_and_preserves_the_file() {
     })
     .await
     .unwrap();
-    let state = host.session_state(&caller, &broken).unwrap().data;
+    let state = host
+        .session_state(&caller, &SessionTarget::from(&broken))
+        .unwrap()
+        .data;
     assert_eq!(
         state.block_reason.unwrap().fault.unwrap().kind(),
         Some(FaultKind::SessionHistoryLoadFailed)
@@ -396,7 +391,7 @@ async fn corrupt_history_blocks_only_that_session_and_preserves_the_file() {
     assert_eq!(seen.lock().unwrap().len(), 1);
 }
 #[tokio::test]
-async fn damaged_default_metadata_does_not_hide_healthy_sibling() {
+async fn damaged_session_metadata_does_not_hide_healthy_sibling() {
     let directory = tempfile::tempdir().unwrap();
     let (host_id, agent_id, ids) = seed(directory.path());
     let bad = directory
@@ -420,55 +415,12 @@ async fn damaged_default_metadata_does_not_hide_healthy_sibling() {
         agent_id: agent_id.clone(),
     };
     assert!(host.agent_load_failures(&caller).unwrap().is_empty());
-    assert_eq!(
-        host.agent_info(&caller, &agent)
-            .unwrap()
-            .default_session_id
-            .as_ref(),
-        Some(&ids[0])
-    );
     let failures = host.session_load_failures(&caller, &agent).unwrap();
     assert_eq!(failures.len(), 1);
     assert_eq!(failures[0].session_id, ids[0]);
-    assert_eq!(
-        commit_agent_config(
-            &host,
-            &caller,
-            &agent,
-            7,
-            &AgentConfigPatch {
-                role: Some(Role {
-                    name: "blocked update".into(),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }
-        )
-        .await
-        .unwrap_err()
-        .kind(),
-        Some(FaultKind::AgentDefaultSessionUnavailable)
-    );
-    assert_eq!(
-        read_agent(&agent_path(directory.path(), &agent_id))
-            .data
-            .default_session_id,
-        Some(ids[0].clone())
-    );
-    assert_eq!(
-        host.send(
-            &caller,
-            SendMessage::new(
-                input("no redirect"),
-                MessageTarget::AgentDefault {
-                    host_id: agent.host_id,
-                    agent_id: agent_id.clone()
-                }
-            )
-        )
-        .unwrap_err()
-        .kind(),
-        Some(FaultKind::AgentDefaultSessionUnavailable)
+    assert!(
+        host.send(&caller, SendMessage::new(input("no redirect"), &ids[0]))
+            .is_err()
     );
     let good = SessionRef {
         agent_id,
@@ -506,7 +458,6 @@ fn create_request(mode: StorageMode) -> AgentCreate {
         name: "created Agent".into(),
         mode,
         config: config(),
-        default_session: None,
         initial_message: None,
     }
 }
@@ -606,17 +557,12 @@ async fn persistent_creation_modes_reopen_and_real_partial_input_failure() {
     let connection = reopened.connect().unwrap();
     let caller = connection.caller();
     assert_eq!(reopened.agents(&caller).unwrap().len(), 1);
-    assert_eq!(reopened.sessions(&caller, &target).unwrap().len(), 1);
-    assert_eq!(
-        reopened
-            .agent_info(&caller, &target)
-            .unwrap()
-            .default_session_id,
-        Some(persistent.session_id.clone())
-    );
+    let sessions = reopened.sessions(&caller, &target).unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].id, persistent.session_id);
     assert!(
         reopened
-            .session_state(&caller, &persistent)
+            .session_state(&caller, &SessionTarget::from(&persistent))
             .unwrap()
             .data
             .active_turn_id
@@ -733,7 +679,7 @@ async fn accepted_creation_survives_waiter_abort_and_connection_revocation() {
     );
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn default_session_real_file_failure_keeps_published_agent_receipt() {
+async fn initial_session_real_file_failure_keeps_published_agent_receipt() {
     let directory = tempfile::tempdir().unwrap();
     let (inner, _) = resources();
     let gate = Arc::new(GatedValidationFixture {
@@ -812,7 +758,9 @@ async fn review_resume_validates_history_without_new_input() {
     pause_session(&host, &caller, &target).unwrap();
     let result = resume_session(&host, &caller, &target);
     wait_state(&host, &caller, &target, |state| !state.owned_work.preparing).await;
-    let state = host.session_state(&caller, &target).unwrap();
+    let state = host
+        .session_state(&caller, &SessionTarget::from(&target))
+        .unwrap();
     assert!(seen.lock().unwrap().is_empty());
 
     assert!(
@@ -880,7 +828,6 @@ async fn review_root_guard_outlives_active_memory_session() {
                 name: "memory".into(),
                 mode: StorageMode::Memory,
                 config: config(),
-                default_session: None,
                 initial_message: Some(input("keep working")),
             },
         )
@@ -918,7 +865,9 @@ async fn wait_state(
     target: &SessionRef,
     predicate: impl Fn(&SessionStateData) -> bool,
 ) -> SessionStateData {
-    let mut changes = host.session_states(caller, target).unwrap();
+    let mut changes = host
+        .session_states(caller, &SessionTarget::from(target))
+        .unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             let state = changes.snapshot().unwrap().data;
@@ -994,7 +943,10 @@ async fn durable_config_versions_defaults_and_reload_preserve_real_history() {
         role
     );
     assert_ne!(
-        host.session_info(&caller, &target).unwrap().config.role,
+        host.session_info(&caller, &SessionTarget::from(&target))
+            .unwrap()
+            .config
+            .role,
         role
     );
     let created = host
@@ -1014,7 +966,9 @@ async fn durable_config_versions_defaults_and_reload_preserve_real_history() {
         agent_id: agent_id.clone(),
         session_id: created.session_id.unwrap(),
     };
-    let info = host.session_info(&caller, &new_target).unwrap();
+    let info = host
+        .session_info(&caller, &SessionTarget::from(&new_target))
+        .unwrap();
     assert_eq!(info.config.role, role);
     assert_eq!(info.agent_config_revision, 8);
     let updated = commit_session_config(
@@ -1096,14 +1050,14 @@ async fn durable_config_versions_defaults_and_reload_preserve_real_history() {
     );
     assert_eq!(
         reopened
-            .session_info(&caller, &target)
+            .session_info(&caller, &SessionTarget::from(&target))
             .unwrap()
             .config_revision,
         5
     );
     assert!(
         reopened
-            .session_state(&caller, &target)
+            .session_state(&caller, &SessionTarget::from(&target))
             .unwrap()
             .data
             .active_turn_id
@@ -1125,7 +1079,9 @@ async fn metadata_write_failure_retains_old_config_and_surfaces_fault() {
         session_id: ids[0].clone(),
     };
     let path = session_path(directory.path(), &target);
-    let original = host.session_info(&caller, &target).unwrap();
+    let original = host
+        .session_info(&caller, &SessionTarget::from(&target))
+        .unwrap();
     std::fs::rename(
         path.join("session.json"),
         path.parent()
@@ -1156,11 +1112,15 @@ async fn metadata_write_failure_retains_old_config_and_surfaces_fault() {
         .is_err()
     );
     assert_eq!(
-        host.session_info(&caller, &target).unwrap().config,
+        host.session_info(&caller, &SessionTarget::from(&target))
+            .unwrap()
+            .config,
         original.config
     );
     assert_eq!(
-        host.session_info(&caller, &target).unwrap().config_revision,
+        host.session_info(&caller, &SessionTarget::from(&target))
+            .unwrap()
+            .config_revision,
         4
     );
     assert!(
@@ -1188,7 +1148,9 @@ async fn metadata_write_failure_retains_old_config_and_surfaces_fault() {
     )
     .unwrap();
     assert_eq!(
-        host.session_info(&caller, &target).unwrap().config_revision,
+        host.session_info(&caller, &SessionTarget::from(&target))
+            .unwrap()
+            .config_revision,
         4
     );
     let updated = commit_session_config(
@@ -1206,9 +1168,9 @@ async fn metadata_write_failure_retains_old_config_and_surfaces_fault() {
     assert_eq!(updated.config_revision, 5);
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn close_persists_default_clear_before_closed_and_survives_restart() {
+async fn close_persists_closed_session_and_survives_restart() {
     let directory = tempfile::tempdir().unwrap();
-    let (host_id, agent_id, ids) = seed(directory.path());
+    let (_, agent_id, ids) = seed(directory.path());
     let (resources, _) = resources();
     let host = Host::open_persistent(
         directory.path(),
@@ -1219,12 +1181,8 @@ async fn close_persists_default_clear_before_closed_and_survives_restart() {
     .unwrap();
     let connection = host.connect().unwrap();
     let caller = connection.caller();
-    let agent = AgentRef {
-        host_id,
-        agent_id: agent_id.clone(),
-    };
     let target = SessionRef {
-        agent_id: agent_id.clone(),
+        agent_id,
         session_id: ids[0].clone(),
     };
     close_session(&host, &caller, &target).unwrap();
@@ -1236,12 +1194,6 @@ async fn close_persists_default_clear_before_closed_and_survives_restart() {
         state.lifecycle == SessionLifecycle::Closed
     })
     .await;
-    assert_eq!(
-        read_agent(&agent_path(directory.path(), &agent_id))
-            .data
-            .default_session_id,
-        None
-    );
     assert!(
         read_session(&session_path(directory.path(), &target))
             .data
@@ -1252,11 +1204,6 @@ async fn close_persists_default_clear_before_closed_and_survives_restart() {
         session_path(directory.path(), &target)
             .join("history.jsonl")
             .exists()
-    );
-    assert!(
-        set_default_session(&host, &caller, &agent, Some(target.session_id.clone()))
-            .await
-            .is_err()
     );
     drop(connection);
     drop(host);
@@ -1279,18 +1226,11 @@ async fn close_persists_default_clear_before_closed_and_survives_restart() {
     let caller = connection.caller();
     assert_eq!(
         reopened
-            .session_state(&caller, &target)
+            .session_state(&caller, &SessionTarget::from(&target))
             .unwrap()
             .data
             .lifecycle,
         SessionLifecycle::Closed
-    );
-    assert_eq!(
-        reopened
-            .agent_info(&caller, &agent)
-            .unwrap()
-            .default_session_id,
-        None
     );
     assert_eq!(
         resume_session(&reopened, &caller, &target)
@@ -1299,120 +1239,6 @@ async fn close_persists_default_clear_before_closed_and_survives_restart() {
         Some(FaultKind::SessionLifecycleClosed)
     );
 }
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn failed_default_clear_keeps_session_closing_and_preserves_unclosed_record() {
-    let directory = tempfile::tempdir().unwrap();
-    let (host_id, agent_id, ids) = seed(directory.path());
-    let (resources, _) = resources();
-    let host = Host::open_persistent(directory.path(), settings("ignored"), resources)
-        .await
-        .unwrap();
-    let connection = host.connect().unwrap();
-    let caller = connection.caller();
-    let agent = AgentRef {
-        host_id,
-        agent_id: agent_id.clone(),
-    };
-    let target = SessionRef {
-        agent_id: agent_id.clone(),
-        session_id: ids[0].clone(),
-    };
-    let path = agent_path(directory.path(), &agent_id);
-    std::fs::rename(
-        &path,
-        path.parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join("original.json"),
-    )
-    .unwrap();
-    std::fs::create_dir(&path).unwrap();
-    close_session(&host, &caller, &target).unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            match host.session_delete(
-                &caller,
-                SessionDeleteRequest {
-                    target: target.clone(),
-                    operation_id: OperationId::new().unwrap(),
-                    close: true,
-                },
-            ) {
-                Ok(_) => break,
-                Err(fault) if fault.kind() == Some(FaultKind::SessionBusy) => {
-                    tokio::task::yield_now().await;
-                }
-                Err(fault) => panic!("unexpected session_delete failure: {fault:?}"),
-            }
-        }
-    })
-    .await
-    .unwrap();
-    let state = wait_state(&host, &caller, &target, |state| {
-        state
-            .deletion
-            .as_ref()
-            .is_some_and(|d| matches!(d.data, DataDeletion::Failed { .. }))
-    })
-    .await;
-    assert_eq!(state.lifecycle, SessionLifecycle::Closing);
-    assert!(
-        read_session(&session_path(directory.path(), &target))
-            .data
-            .closed
-            .is_none()
-    );
-    assert_eq!(
-        host.agent_info(&caller, &agent).unwrap().default_session_id,
-        Some(ids[0].clone())
-    );
-}
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn memory_default_is_runtime_only_and_never_recreated_after_restart() {
-    let directory = tempfile::tempdir().unwrap();
-    let (resources, _) = resources();
-    let host = Host::open_persistent(directory.path(), settings("test"), Arc::clone(&resources))
-        .await
-        .unwrap();
-    let connection = host.connect().unwrap();
-    let caller = connection.caller();
-    let mut request = create_request(StorageMode::Persistent);
-    request.default_session = Some(SessionOptions {
-        mode: Some(StorageMode::Memory),
-        overrides: None,
-    });
-    let receipt = host.create_agent_async(&caller, request).await.unwrap();
-    receipt.validate_call_return().unwrap();
-    let agent_id = receipt.agent_id.unwrap();
-    assert_eq!(
-        read_agent(&agent_path(directory.path(), &agent_id))
-            .data
-            .default_session_id,
-        None
-    );
-    assert!(!directory.path().join("sessions").exists());
-    drop(connection);
-    drop(host);
-    let reopened = Host::open_persistent(directory.path(), settings("ignored"), resources)
-        .await
-        .unwrap();
-    let connection = reopened.connect().unwrap();
-    let caller = connection.caller();
-    let agent = AgentRef {
-        host_id: receipt.host_id,
-        agent_id,
-    };
-    assert!(reopened.sessions(&caller, &agent).unwrap().is_empty());
-    assert_eq!(
-        reopened
-            .agent_info(&caller, &agent)
-            .unwrap()
-            .default_session_id,
-        None
-    );
-}
-
 #[tokio::test]
 async fn review_check_closed_session_cannot_reopen_or_write() {
     let directory = tempfile::tempdir().unwrap();
@@ -1421,9 +1247,7 @@ async fn review_check_closed_session_cannot_reopen_or_write() {
         let root = DataRoot::acquire(directory.path()).unwrap();
         let store = root
             .host(host_id)
-            .agent(agent_id.clone(), StorageMode::Persistent)
-            .session(ids[0].clone(), StorageMode::Persistent)
-            .unwrap();
+            .session(ids[0].clone(), StorageMode::Persistent);
         let mut record = store.load().unwrap();
         record.data.closed = Some(SessionClosure {
             reason: "finished ownership".into(),
@@ -1447,7 +1271,10 @@ async fn review_check_closed_session_cannot_reopen_or_write() {
         session_id: ids[0].clone(),
     };
     assert_eq!(
-        host.session_state(&caller, &target).unwrap().data.lifecycle,
+        host.session_state(&caller, &SessionTarget::from(&target))
+            .unwrap()
+            .data
+            .lifecycle,
         SessionLifecycle::Closed
     );
     assert_eq!(
@@ -1558,7 +1385,7 @@ async fn review_check_real_save_failure_preserves_completed_outcome() {
         .await
         .unwrap();
     let turn_id = host
-        .session_state(&caller, &target)
+        .session_state(&caller, &SessionTarget::from(&target))
         .unwrap()
         .data
         .active_turn_id
@@ -1580,7 +1407,7 @@ async fn review_check_real_save_failure_preserves_completed_outcome() {
         Some(FaultKind::SessionHistoryWriteFailed)
     );
     let snap = host
-        .turn_result_snapshot(&caller, &target, &turn_id)
+        .turn_result_snapshot(&caller, &SessionTarget::from(&target), &turn_id)
         .await
         .unwrap();
     let info = snap.info().cloned().unwrap();
@@ -1646,7 +1473,7 @@ async fn review_check_restart_uses_saved_context_with_fresh_turn_and_load() {
         old_host.host_incarnation
     );
     assert!(
-        host.session_state(&caller, &target)
+        host.session_state(&caller, &SessionTarget::from(&target))
             .unwrap()
             .data
             .active_turn_id
@@ -1800,7 +1627,8 @@ async fn review_create_reused_operation_does_not_mix_owner_or_message() {
         session_id: first_receipt.session_id.unwrap(),
     };
     assert!(
-        host.session_info(&caller, &target).is_ok(),
+        host.session_info(&caller, &SessionTarget::from(&target))
+            .is_ok(),
         "receipt must contain a valid direct-owner pair"
     );
 }
@@ -1928,7 +1756,7 @@ async fn review_create_check_stop_waits_for_accepted_creation() {
         session_id: receipt.session_id.unwrap(),
     };
     assert!(
-        host.session_state(&caller, &created)
+        host.session_state(&caller, &SessionTarget::from(&created))
             .unwrap()
             .data
             .next_turn
@@ -2000,7 +1828,9 @@ async fn review_create_check_selected_config_version_is_not_reread() {
         agent_id: target.agent_id.clone(),
         session_id: receipt.session_id.unwrap(),
     };
-    let first_info = host.session_info(&caller, &first).unwrap();
+    let first_info = host
+        .session_info(&caller, &SessionTarget::from(&first))
+        .unwrap();
     assert_eq!(first_info.config.role, selected.config.role);
     assert_eq!(first_info.agent_config_revision, 7);
     let new = host
@@ -2021,7 +1851,7 @@ async fn review_create_check_selected_config_version_is_not_reread() {
         session_id: new.session_id.unwrap(),
     };
     assert_eq!(
-        host.session_info(&caller, &second)
+        host.session_info(&caller, &SessionTarget::from(&second))
             .unwrap()
             .config
             .role
@@ -2029,7 +1859,7 @@ async fn review_create_check_selected_config_version_is_not_reread() {
         "future version eight"
     );
     assert_eq!(
-        host.session_info(&caller, &second)
+        host.session_info(&caller, &SessionTarget::from(&second))
             .unwrap()
             .agent_config_revision,
         8
@@ -2076,7 +1906,9 @@ async fn review_create_check_distinct_invocations_keep_actual_ownership() {
         };
         assert!(agents.insert(target.agent_id.clone()));
         assert_eq!(
-            host.session_info(&caller, &target).unwrap().agent_id,
+            host.session_info(&caller, &SessionTarget::from(&target))
+                .unwrap()
+                .agent_id,
             target.agent_id
         );
         assert_eq!(
@@ -2155,6 +1987,40 @@ async fn review_create_reused_session_operation_keeps_actual_message() {
     );
 }
 
+async fn create_child(
+    host: &Arc<Host>,
+    caller: &CallerContext,
+    agent_mode: StorageMode,
+    session_mode: StorageMode,
+    initial_message: Option<MessageInput>,
+) -> SessionCreateReceipt {
+    let agent = host
+        .create_agent_async(caller, create_request(agent_mode))
+        .await
+        .unwrap();
+    agent.validate_call_return().unwrap();
+    assert!(agent.result.steps.session.succeeded());
+    let receipt = host
+        .create_session_async(
+            caller,
+            SessionCreate {
+                operation_id: OperationId::new().unwrap(),
+                target: AgentRef {
+                    host_id: agent.host_id,
+                    agent_id: agent.agent_id.unwrap(),
+                },
+                mode: Some(session_mode),
+                overrides: None,
+                initial_message,
+            },
+        )
+        .await
+        .unwrap();
+    receipt.validate_call_return().unwrap();
+    assert!(receipt.result.steps.session.succeeded());
+    receipt
+}
+
 #[tokio::test]
 async fn review_fix_check_async_memory_children_keep_and_release_root() {
     for mode in [StorageMode::Memory, StorageMode::Persistent] {
@@ -2164,15 +2030,14 @@ async fn review_fix_check_async_memory_children_keep_and_release_root() {
             .await
             .unwrap();
         let connection = host.connect().unwrap();
-        let mut request = create_request(mode);
-        request.default_session = Some(SessionOptions {
-            mode: Some(StorageMode::Memory),
-            overrides: None,
-        });
-        request.initial_message = Some(input("active memory work"));
-        host.create_agent_async(&connection.caller(), request)
-            .await
-            .unwrap();
+        create_child(
+            &host,
+            &connection.caller(),
+            mode,
+            StorageMode::Memory,
+            Some(input("active memory work")),
+        )
+        .await;
         tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
             .await
             .unwrap();
@@ -2214,17 +2079,8 @@ async fn awaited_creation_retires_its_owner_before_immediate_root_reopen() {
                     .await
                     .unwrap();
             let connection = host.connect().unwrap();
-            let mut request = create_request(agent_mode);
-            request.default_session = Some(SessionOptions {
-                mode: Some(session_mode),
-                overrides: None,
-            });
-            let receipt = host
-                .create_agent_async(&connection.caller(), request)
-                .await
-                .unwrap();
-            receipt.validate_call_return().unwrap();
-            assert!(receipt.result.steps.session.succeeded());
+            let receipt =
+                create_child(&host, &connection.caller(), agent_mode, session_mode, None).await;
             drop(connection);
             drop(host);
             // No retry, sleep, or scheduling yield hides task retirement. No
@@ -2297,7 +2153,7 @@ async fn committed_metadata_survives_restart_after_owner_retirement() {
         );
         assert_eq!(
             reopened
-                .session_info(&connection.caller(), &target)
+                .session_info(&connection.caller(), &SessionTarget::from(&target))
                 .unwrap()
                 .config_revision,
             5
@@ -2430,7 +2286,10 @@ fn review_meta_check_pending_load_close_owns_root_until_closed() {
         wait_state(&host, &caller, &target, |state| state.owned_work.preparing).await;
         close_session(&host, &caller, &target).unwrap();
         assert_eq!(
-            host.session_state(&caller, &target).unwrap().data.lifecycle,
+            host.session_state(&caller, &SessionTarget::from(&target))
+                .unwrap()
+                .data
+                .lifecycle,
             SessionLifecycle::Closing
         );
         drop(connection);
@@ -2455,12 +2314,6 @@ fn review_meta_check_pending_load_close_owns_root_until_closed() {
                 .closed
                 .is_some()
         );
-        assert!(
-            read_agent(&agent_path(directory.path(), &target.agent_id))
-                .data
-                .default_session_id
-                .is_none()
-        );
         assert!(seen.lock().unwrap().is_empty());
         let reopened = Host::open_persistent(directory.path(), settings("reopen"), resources)
             .await
@@ -2468,7 +2321,7 @@ fn review_meta_check_pending_load_close_owns_root_until_closed() {
         let connection = reopened.connect().unwrap();
         assert_eq!(
             reopened
-                .session_state(&connection.caller(), &target)
+                .session_state(&connection.caller(), &SessionTarget::from(&target))
                 .unwrap()
                 .data
                 .lifecycle,
@@ -2496,7 +2349,6 @@ async fn review_meta_check_confirmed_update_does_not_rebind_active_turn() {
             &caller,
             SubscribeRequest {
                 scope: SubscriptionScope::Session {
-                    agent_id: target.agent_id.clone(),
                     session_id: target.session_id.clone(),
                 },
                 categories: std::collections::BTreeSet::from([EventCategory::State]),
@@ -2512,7 +2364,7 @@ async fn review_meta_check_confirmed_update_does_not_rebind_active_turn() {
         .await
         .unwrap();
     let first_id = host
-        .session_state(&caller, &target)
+        .session_state(&caller, &SessionTarget::from(&target))
         .unwrap()
         .data
         .active_turn_id
@@ -2568,7 +2420,7 @@ async fn review_meta_check_confirmed_update_does_not_rebind_active_turn() {
         Some(TurnOutcome::Completed)
     );
     let second_id = host
-        .session_state(&caller, &target)
+        .session_state(&caller, &SessionTarget::from(&target))
         .unwrap()
         .data
         .active_turn_id
@@ -2614,21 +2466,18 @@ async fn review_lifecycle_check_child_notify_leaves_no_owner_cycle() {
                 },
             )
         } else {
-            let mut request = create_request(if case == 0 {
+            let agent_mode = if case == 0 {
                 StorageMode::Memory
             } else {
                 StorageMode::Persistent
-            });
-            request.default_session = Some(SessionOptions {
-                mode: Some(if case == 2 {
-                    StorageMode::Persistent
-                } else {
-                    StorageMode::Memory
-                }),
-                overrides: None,
-            });
-            let receipt = host.create_agent_async(&caller, request).await.unwrap();
-            let agent_id = receipt.agent_id.unwrap();
+            };
+            let session_mode = if case == 2 {
+                StorageMode::Persistent
+            } else {
+                StorageMode::Memory
+            };
+            let receipt = create_child(&host, &caller, agent_mode, session_mode, None).await;
+            let agent_id = receipt.agent_id;
             (
                 AgentRef {
                     host_id: receipt.host_id,
@@ -2661,7 +2510,10 @@ async fn review_lifecycle_check_child_notify_leaves_no_owner_cycle() {
         .await
         .expect("the child completion must settle the direct Agent's stop");
         assert_eq!(
-            host.session_state(&caller, &target).unwrap().data.lifecycle,
+            host.session_state(&caller, &SessionTarget::from(&target))
+                .unwrap()
+                .data
+                .lifecycle,
             SessionLifecycle::Open
         );
         drop(connection);
@@ -2725,7 +2577,7 @@ async fn concurrent_parent_child_metadata_updates_keep_confirmed_records() {
         );
         assert_eq!(
             reopened
-                .session_info(&connection.caller(), &target)
+                .session_info(&connection.caller(), &SessionTarget::from(&target))
                 .unwrap()
                 .config_revision,
             5
@@ -2881,7 +2733,7 @@ async fn main_session_unified_status_and_last_outcome_persist_across_reopen() {
     let caller = operator.caller();
 
     let initial = host
-        .session_states(&caller, &target)
+        .session_states(&caller, &SessionTarget::from(&target))
         .unwrap()
         .snapshot()
         .unwrap()
@@ -2965,7 +2817,7 @@ async fn main_session_unified_status_and_last_outcome_persist_across_reopen() {
     assert_eq!(catalog.last_outcome, Some(TurnOutcome::Completed));
 
     let reopened = host2
-        .session_states(&caller2, &target)
+        .session_states(&caller2, &SessionTarget::from(&target))
         .unwrap()
         .snapshot()
         .unwrap()

@@ -27,6 +27,7 @@ fn complete_turn() -> Vec<HistoryEntry> {
         input(turn.clone(), loop_id),
         response(turn.clone(), loop_id),
         HistoryEntry::TurnFinished {
+            remote_delivery: None,
             finished_at: minicore_host_protocol::Timestamp::now(),
             requests: 1,
             tool_rounds: 0,
@@ -55,6 +56,7 @@ fn partial_turn() -> Vec<HistoryEntry> {
             },
         },
         HistoryEntry::TurnFinished {
+            remote_delivery: None,
             finished_at: minicore_host_protocol::Timestamp::now(),
             requests: 1,
             tool_rounds: 0,
@@ -302,6 +304,7 @@ fn historical_missing_and_mixed_results_remain_raw_without_fabricated_outcomes()
         assistant,
         tool_result(turn.clone(), loop_id),
         HistoryEntry::TurnFinished {
+            remote_delivery: None,
             finished_at: minicore_host_protocol::Timestamp::now(),
             requests: 1,
             tool_rounds: 1,

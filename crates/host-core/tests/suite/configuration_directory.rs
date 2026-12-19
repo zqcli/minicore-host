@@ -63,6 +63,7 @@ impl ResourceResolver for FixtureResources {
         Box::pin(async move {
             self.validate(config)?;
             Ok(BoundResources {
+                replay_origin: None,
                 execution: ExecutionConfig::new(
                     self.model.clone(),
                     RuntimeReasoning::Auto,
@@ -202,14 +203,11 @@ fn target(host: &Host, caller: &CallerContext, key: &str) -> AgentRef {
         })
         .unwrap()
 }
-fn default_session(host: &Host, caller: &CallerContext, target: &AgentRef) -> SessionRef {
+fn only_session(host: &Host, caller: &CallerContext, target: &AgentRef) -> SessionRef {
+    let [session]: [SessionSummary; 1] = host.sessions(caller, target).unwrap().try_into().unwrap();
     SessionRef {
-        agent_id: target.agent_id.clone(),
-        session_id: host
-            .agent_info(caller, target)
-            .unwrap()
-            .default_session_id
-            .unwrap(),
+        agent_id: session.agent_id,
+        session_id: session.id,
     }
 }
 async fn reload(host: &Arc<Host>, caller: &CallerContext) -> HostReloadResult {
@@ -266,7 +264,7 @@ async fn directory_restart_preserves_identity_history_and_session_instructions()
     let caller = connection.caller();
     let old_host = host.info(&caller).unwrap();
     let agent = target(&host, &caller, "first");
-    let session = default_session(&host, &caller, &agent);
+    let session = only_session(&host, &caller, &agent);
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
     assert_eq!(host.agents(&caller).unwrap().len(), 2);
     host.send(
@@ -326,7 +324,7 @@ async fn directory_restart_preserves_identity_history_and_session_instructions()
         LogLevel::Debug
     );
     assert_eq!(target(&host, &caller, "first"), agent);
-    assert_eq!(default_session(&host, &caller, &agent), session);
+    assert_eq!(only_session(&host, &caller, &agent), session);
     assert_eq!(
         host.agent_info(&caller, &agent)
             .unwrap()
@@ -335,7 +333,7 @@ async fn directory_restart_preserves_identity_history_and_session_instructions()
         "new instructions"
     );
     assert_eq!(
-        host.session_info(&caller, &session)
+        host.session_info(&caller, &SessionTarget::from(&session))
             .unwrap()
             .config
             .instructions,
@@ -359,7 +357,7 @@ async fn directory_restart_preserves_identity_history_and_session_instructions()
         session_id: created.session_id.unwrap(),
     };
     assert_eq!(
-        host.session_info(&caller, &new_session)
+        host.session_info(&caller, &SessionTarget::from(&new_session))
             .unwrap()
             .config
             .instructions,
@@ -380,7 +378,7 @@ async fn file_sources_are_required_and_explicit_deletion_preserves_dynamic_agent
     let connection = host.connect().unwrap();
     let caller = connection.caller();
     let agent = target(&host, &caller, "writer");
-    let session = default_session(&host, &caller, &agent);
+    let session = only_session(&host, &caller, &agent);
     assert_eq!(
         host.agent_update(
             &caller,
@@ -435,7 +433,6 @@ async fn file_sources_are_required_and_explicit_deletion_preserves_dynamic_agent
                 name: "dynamic copy".into(),
                 mode: StorageMode::Persistent,
                 config: host.agent_info(&caller, &agent).unwrap().config,
-                default_session: None,
                 initial_message: None,
             },
         )
@@ -504,9 +501,9 @@ async fn file_sources_are_required_and_explicit_deletion_preserves_dynamic_agent
     let connection = host.connect().unwrap();
     let caller = connection.caller();
     assert_eq!(target(&host, &caller, "writer"), agent);
-    assert_eq!(default_session(&host, &caller, &agent), session);
+    assert_eq!(only_session(&host, &caller, &agent), session);
     assert_eq!(
-        host.session_info(&caller, &session)
+        host.session_info(&caller, &SessionTarget::from(&session))
             .unwrap()
             .config
             .instructions,
@@ -669,7 +666,7 @@ async fn reload_preserves_session_model_when_removed_from_catalog() {
     let host = fixture.open().await;
     let connection = host.connect().unwrap();
     let caller = connection.caller();
-    let session = default_session(&host, &caller, &target(&host, &caller, "main"));
+    let session = only_session(&host, &caller, &target(&host, &caller, "main"));
     let path = fixture.config.join("host.json");
     let mut config: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -706,7 +703,7 @@ async fn reload_preserves_session_model_when_removed_from_catalog() {
         config_revision
     );
     assert_eq!(
-        host.session_info(&caller, &session)
+        host.session_info(&caller, &SessionTarget::from(&session))
             .unwrap()
             .config
             .model
@@ -820,7 +817,6 @@ async fn accepted_directory_work_finishes_existing_and_new_agents_during_shutdow
                     name: "too late".into(),
                     mode: StorageMode::Memory,
                     config: host.agent_info(&caller, &existing).unwrap().config,
-                    default_session: None,
                     initial_message: None,
                 },
             )
@@ -860,7 +856,7 @@ async fn accepted_directory_work_finishes_existing_and_new_agents_during_shutdow
             "After"
         );
         let created = target(&reopened, &caller, "new");
-        default_session(&reopened, &caller, &created);
+        only_session(&reopened, &caller, &created);
         assert_eq!(reopened.agents(&caller).unwrap().len(), 2);
         stop(&reopened, &caller).await;
     }
@@ -879,7 +875,7 @@ async fn reference_only_restart_ignores_json_formatting_and_role_changes_only_ne
     let connection = host.connect().unwrap();
     let caller = connection.caller();
     let agent = target(&host, &caller, "first");
-    let session = default_session(&host, &caller, &agent);
+    let session = only_session(&host, &caller, &agent);
     let initial_host = host.config_get(&caller).unwrap();
     let initial_agent = host.agent_info(&caller, &agent).unwrap();
     let host_path = fixture.data.join("host.json");
@@ -954,7 +950,7 @@ async fn reference_only_restart_ignores_json_formatting_and_role_changes_only_ne
         initial_agent.config_revision + 1
     );
     assert_eq!(
-        host.session_info(&caller, &session)
+        host.session_info(&caller, &SessionTarget::from(&session))
             .unwrap()
             .config
             .role
@@ -979,7 +975,7 @@ async fn reference_only_restart_ignores_json_formatting_and_role_changes_only_ne
         session_id: created.session_id.unwrap(),
     };
     assert_eq!(
-        host.session_info(&caller, &next)
+        host.session_info(&caller, &SessionTarget::from(&next))
             .unwrap()
             .config
             .role
@@ -1050,6 +1046,7 @@ async fn stale_session_model_is_preserved_on_reopen_alongside_valid_and_closed_s
             Box::pin(async move {
                 self.validate(config)?;
                 Ok(BoundResources {
+                    replay_origin: None,
                     execution: ExecutionConfig::new(
                         self.model.clone(),
                         RuntimeReasoning::Auto,
@@ -1179,14 +1176,7 @@ async fn stale_session_model_is_preserved_on_reopen_alongside_valid_and_closed_s
     let conn = host.connect().unwrap();
     let caller = conn.caller();
     let agent = target(&host, &caller, "main");
-    let stale_open = SessionRef {
-        agent_id: agent.agent_id.clone(),
-        session_id: host
-            .agent_info(&caller, &agent)
-            .unwrap()
-            .default_session_id
-            .unwrap(),
-    };
+    let stale_open = only_session(&host, &caller, &agent);
     commit_session_config(
         &host,
         &caller,
@@ -1242,7 +1232,8 @@ async fn stale_session_model_is_preserved_on_reopen_alongside_valid_and_closed_s
     host.session_close(
         &caller,
         SessionCloseRequest {
-            target: closed_stale.clone(),
+            binding: BindingExpectation::Current {},
+            target: closed_stale.session_id.clone().into(),
             operation_id: operation(),
         },
     )
@@ -1266,17 +1257,23 @@ async fn stale_session_model_is_preserved_on_reopen_alongside_valid_and_closed_s
 
     // Stale open session keeps its original model, reasoning, and web_search
     // settings on reopen without implicit migration.
-    let stale_info = host.session_info(&caller, &stale_open).unwrap();
+    let stale_info = host
+        .session_info(&caller, &SessionTarget::from(&stale_open))
+        .unwrap();
     assert_eq!(stale_info.config.model.as_str(), "resp/old-model");
     assert_eq!(stale_info.config.reasoning, ReasoningPreference::Ultra);
     assert_eq!(stale_info.config.web_search, Some(WebSearchMode::Live));
 
     // Valid open session kept its original model untouched.
-    let kept_info = host.session_info(&caller, &kept_open).unwrap();
+    let kept_info = host
+        .session_info(&caller, &SessionTarget::from(&kept_open))
+        .unwrap();
     assert_eq!(kept_info.config.model.as_str(), "resp/kept-model");
 
     // Closed historical session was NOT rewritten.
-    let closed_info = host.session_info(&caller, &closed_stale).unwrap();
+    let closed_info = host
+        .session_info(&caller, &SessionTarget::from(&closed_stale))
+        .unwrap();
     assert_eq!(closed_info.config.model.as_str(), "resp/old-model");
 
     stop(&host, &caller).await;

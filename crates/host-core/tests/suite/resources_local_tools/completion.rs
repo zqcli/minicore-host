@@ -59,7 +59,6 @@ async fn cancel_tail(deadline: bool) {
             &caller,
             SubscribeRequest {
                 scope: SubscriptionScope::Session {
-                    agent_id: target.agent_id.clone(),
                     session_id: target.session_id.clone(),
                 },
                 categories: [
@@ -102,7 +101,8 @@ async fn cancel_tail(deadline: bool) {
         host.turn_cancel(
             &caller,
             TurnCancelRequest {
-                target: target.clone(),
+                target: target.session_id.clone().into(),
+                binding: BindingExpectation::Current {},
                 operation_id: OperationId::new().unwrap(),
                 turn_id: source.turn.turn_id.clone(),
                 keep_inbox: false,
@@ -182,7 +182,7 @@ async fn cancel_tail(deadline: bool) {
         let actual = host
             .toolcall_output_read(
                 &caller,
-                &target,
+                &SessionTarget::from(&target),
                 &invocation,
                 &TextReadRequest {
                     channel: channel.into(),
@@ -305,7 +305,7 @@ async fn completes_before_model(
         stdout_end
     );
     assert!(
-        host.session_state(&caller, &target)
+        host.session_state(&caller, &SessionTarget::from(&target))
             .unwrap()
             .data
             .active_turn_id
@@ -313,7 +313,11 @@ async fn completes_before_model(
             == Some(&source.turn.turn_id)
     );
     let tool = host
-        .toolcall_get(&caller, &target, &call(&source.turn.turn_id, "normal-call"))
+        .toolcall_get(
+            &caller,
+            &SessionTarget::from(&target),
+            &call(&source.turn.turn_id, "normal-call"),
+        )
         .unwrap();
     assert_eq!(tool.data.state.state, ToolCallState::Finished);
     assert_eq!(tool.data.state.outcome, Some(outcome));

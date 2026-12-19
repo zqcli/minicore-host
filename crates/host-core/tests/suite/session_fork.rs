@@ -57,6 +57,7 @@ impl ResourceResolver for Resources {
     fn resolve<'a>(&'a self, _: &'a SessionConfig) -> ResourceFuture<'a> {
         Box::pin(async move {
             Ok(BoundResources {
+                replay_origin: None,
                 execution: ExecutionConfig::new(
                     self.model.clone(),
                     RuntimeReasoning::Auto,
@@ -119,7 +120,6 @@ async fn create(host: &Arc<Host>, caller: &CallerContext, mode: StorageMode) -> 
                 name: "fork fixture".into(),
                 mode,
                 config,
-                default_session: None,
                 initial_message: None,
             },
         )
@@ -148,7 +148,7 @@ async fn send(host: &Host, caller: &CallerContext, target: &SessionRef, text: &s
         if let HistoryItemData::TurnFinished { .. } = row.item
             && let Some(turn_id) = row.turn_id
             && host
-                .turn_result_snapshot(caller, target, &turn_id)
+                .turn_result_snapshot(caller, &SessionTarget::from(target), &turn_id)
                 .await
                 .is_ok_and(|snap| snap.info().is_some())
         {
@@ -173,7 +173,10 @@ async fn send(host: &Host, caller: &CallerContext, target: &SessionRef, text: &s
     let id = info.id.clone();
     assert_eq!(info.outcome, Some(TurnOutcome::Completed));
     until(|| {
-        let state = host.session_state(caller, target).unwrap().data;
+        let state = host
+            .session_state(caller, &SessionTarget::from(target))
+            .unwrap()
+            .data;
         state.active_turn_id.is_none()
     })
     .await;
@@ -188,8 +191,9 @@ async fn copy(
 ) -> SessionRef {
     host.session_fork(
         caller,
-        target,
+        &SessionTarget::from(target),
         SessionForkRequest {
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
             turn_id,
             placement,
@@ -206,7 +210,7 @@ async fn history(
 ) -> Vec<HistoryRecordData> {
     host.history_read(
         caller,
-        target,
+        &SessionTarget::from(target),
         &HistoryReadRequest {
             cursor: None,
             limit: 1000,
@@ -266,8 +270,9 @@ async fn memory_copy_keeps_selected_native_context_but_starts_fresh_execution_an
     let denied = host
         .session_fork(
             &observer.caller(),
-            &source,
+            &SessionTarget::from(&source),
             SessionForkRequest {
+                binding: BindingExpectation::Current {},
                 operation_id: OperationId::new().unwrap(),
                 turn_id: Some(TurnId::new().unwrap()),
                 placement: SessionForkPlacement::Child,
@@ -288,7 +293,9 @@ async fn memory_copy_keeps_selected_native_context_but_starts_fresh_execution_an
         SessionForkPlacement::Child,
     )
     .await;
-    let info = host.session_info(&caller, &child).unwrap();
+    let info = host
+        .session_info(&caller, &SessionTarget::from(&child))
+        .unwrap();
     assert_eq!(info.tree_parent.as_ref(), Some(&source));
     assert_eq!(
         info.forked_from.unwrap(),
@@ -301,15 +308,20 @@ async fn memory_copy_keeps_selected_native_context_but_starts_fresh_execution_an
     assert!(info.delegated_by.is_none() && info.delegation_root.is_none());
     assert_eq!(
         info.config,
-        host.session_info(&caller, &source).unwrap().config
+        host.session_info(&caller, &SessionTarget::from(&source))
+            .unwrap()
+            .config
     );
-    let state = host.session_state(&caller, &child).unwrap().data;
+    let state = host
+        .session_state(&caller, &SessionTarget::from(&child))
+        .unwrap()
+        .data;
     assert!(
         state.active_turn_id.is_none() && state.next_step.is_empty() && state.next_turn.is_empty()
     );
     assert!(state.delegation.is_none() && state.pending_interactions.is_empty());
     assert!(
-        host.turn_result_snapshot(&caller, &child, &first)
+        host.turn_result_snapshot(&caller, &SessionTarget::from(&child), &first)
             .await
             .unwrap()
             .info()
@@ -330,12 +342,14 @@ async fn memory_copy_keeps_selected_native_context_but_starts_fresh_execution_an
         SessionForkPlacement::Sibling,
     )
     .await;
-    let info = host.session_info(&caller, &sibling).unwrap();
+    let info = host
+        .session_info(&caller, &SessionTarget::from(&sibling))
+        .unwrap();
     assert_eq!(info.tree_parent.as_ref(), Some(&source));
     assert_eq!(info.forked_from.unwrap().session, child);
     let empty = copy(&host, &caller, &source, None, SessionForkPlacement::Sibling).await;
     assert!(
-        host.session_info(&caller, &empty)
+        host.session_info(&caller, &SessionTarget::from(&empty))
             .unwrap()
             .tree_parent
             .is_none()
@@ -393,19 +407,26 @@ async fn persistent_copy_survives_restart_and_source_deletion_without_recounting
     let caller = connection.caller();
     assert_eq!(usage(&host, &caller).await, 32);
     assert_eq!(
-        host.session_info(&caller, &child).unwrap().tree_parent,
+        host.session_info(&caller, &SessionTarget::from(&child))
+            .unwrap()
+            .tree_parent,
         Some(source.clone())
     );
     host.session_delete(
         &caller,
         SessionDeleteRequest {
-            target: source.clone(),
+            target: source.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
             close: true,
         },
     )
     .unwrap();
-    until(|| host.session_info(&caller, &source).is_err()).await;
+    until(|| {
+        host.session_info(&caller, &SessionTarget::from(&source))
+            .is_err()
+    })
+    .await;
     let totals = host
         .usage_query(&caller, UsageQueryRequest::default())
         .await
@@ -419,7 +440,7 @@ async fn persistent_copy_survives_restart_and_source_deletion_without_recounting
         .usage_query(
             &caller,
             UsageQueryRequest {
-                session: Some(source.clone()),
+                session: Some(source.session_id.clone()),
                 ..UsageQueryRequest::default()
             },
         )
@@ -429,7 +450,7 @@ async fn persistent_copy_survives_restart_and_source_deletion_without_recounting
     assert!(scoped.top_sessions.is_empty());
     let retained = std::fs::read_to_string(directory.path().join("usage/index.json")).unwrap();
     let index: serde_json::Value = serde_json::from_str(&retained).unwrap();
-    let source_key = format!("{}/{}", source.agent_id, source.session_id);
+    let source_key = source.session_id.to_string();
     assert!(!retained.contains("excluded later"));
     assert_eq!(index["sessions"][&source_key]["deleted"], true);
     assert!(index["sessions"][&source_key]["first_user_preview"].is_null());
@@ -476,13 +497,18 @@ async fn deletion_retains_usage_without_a_previous_usage_query() {
         host.session_delete(
             &caller,
             SessionDeleteRequest {
-                target: target.clone(),
+                target: target.session_id.clone().into(),
+                binding: BindingExpectation::Current {},
                 operation_id: OperationId::new().unwrap(),
                 close: true,
             },
         )
         .unwrap();
-        until(|| host.session_info(&caller, &target).is_err()).await;
+        until(|| {
+            host.session_info(&caller, &SessionTarget::from(&target))
+                .is_err()
+        })
+        .await;
     }
     let totals = host
         .usage_query(&caller, UsageQueryRequest::default())
@@ -500,7 +526,7 @@ async fn deletion_retains_usage_without_a_previous_usage_query() {
 }
 
 #[tokio::test]
-async fn deletion_retains_usage_after_an_interrupted_ledger_append() {
+async fn deletion_retains_usage_after_an_interrupted_ledger_replacement() {
     for partial_tail in [
         b"{\"agent_id\":\"partial".as_slice(),
         b"{\"agent_id\":\"\xe4\xb8",
@@ -516,16 +542,25 @@ async fn deletion_retains_usage_after_an_interrupted_ledger_append() {
             host.session_delete(
                 &caller,
                 SessionDeleteRequest {
-                    target: target.clone(),
+                    target: target.session_id.clone().into(),
+                    binding: BindingExpectation::Current {},
                     operation_id: OperationId::new().unwrap(),
                     close: true,
                 },
             )
             .unwrap();
-            until(|| host.session_info(&caller, &target).is_err()).await;
+            until(|| {
+                host.session_info(&caller, &SessionTarget::from(&target))
+                    .is_err()
+            })
+            .await;
             if i == 0 {
-                std::fs::write(directory.path().join("usage/index.json.tmp"), partial_tail)
-                    .unwrap();
+                use std::io::Write;
+                let mut tmp =
+                    tempfile::NamedTempFile::new_in(directory.path().join("usage")).unwrap();
+                tmp.write_all(partial_tail).unwrap();
+                // Simulate a crash before persist: the incomplete file remains beside the ledger.
+                drop(tmp.keep().unwrap());
             }
         }
         stop(&host, &caller).await;
@@ -576,14 +611,18 @@ async fn compact(host: &Host, caller: &CallerContext, target: &SessionRef) {
     host.session_compact(
         caller,
         CompactRequest {
-            target: target.clone(),
+            target: target.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
         },
     )
     .unwrap();
     let activity = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let context = host.session_context(caller, target).await.unwrap();
+            let context = host
+                .session_context(caller, &SessionTarget::from(target))
+                .await
+                .unwrap();
             if context
                 .data
                 .compaction
@@ -650,8 +689,10 @@ async fn copied_compaction_belongs_to_the_selected_route_and_keeps_its_native_co
 
     host.session_tree_select(
         &caller,
-        &source,
+        &SessionTarget::from(&source),
         SessionTreeSelectRequest {
+            binding: BindingExpectation::Current {},
+            reset_remote: false,
             turn_id: Some(first),
             edit_prompt: false,
         },
@@ -784,10 +825,12 @@ async fn retired_memory_usage_survives_without_an_earlier_query() {
         host.session_update(
             &caller,
             SessionUpdateRequest {
-                target: temporary.clone(),
+                target: temporary.session_id.clone().into(),
+                binding: BindingExpectation::Current {},
                 operation_id: OperationId::new().unwrap(),
                 expected_config_revision: 0,
                 changes: SessionUpdateChanges {
+                    reset_remote: false,
                     title: NullablePatch::Set("private runtime-only title".into()),
                     config: Default::default(),
                 },
@@ -796,7 +839,7 @@ async fn retired_memory_usage_survives_without_an_earlier_query() {
         .await
         .unwrap();
         assert_eq!(
-            host.session_info(&caller, &temporary)
+            host.session_info(&caller, &SessionTarget::from(&temporary))
                 .unwrap()
                 .title
                 .as_deref(),
@@ -813,12 +856,17 @@ async fn retired_memory_usage_survives_without_an_earlier_query() {
             host.session_close(
                 &caller,
                 SessionCloseRequest {
-                    target: temporary.clone(),
+                    target: temporary.session_id.clone().into(),
+                    binding: BindingExpectation::Current {},
                     operation_id: OperationId::new().unwrap(),
                 },
             )
             .unwrap();
-            until(|| host.session_info(&caller, &temporary).is_err()).await;
+            until(|| {
+                host.session_info(&caller, &SessionTarget::from(&temporary))
+                    .is_err()
+            })
+            .await;
             until(|| host.agent_info(&caller, &memory_agent).is_err()).await;
             stop(&host, &caller).await;
         }
@@ -826,7 +874,7 @@ async fn retired_memory_usage_survives_without_an_earlier_query() {
         drop(host);
         let ledger = std::fs::read_to_string(usage_dir.join("index.json")).unwrap();
         let index: serde_json::Value = serde_json::from_str(&ledger).unwrap();
-        assert_eq!(index["schema_version"], 6);
+        assert_eq!(index["schema_version"], 7);
         assert!(!ledger.contains("private first") && !ledger.contains("private second"));
         assert!(!ledger.contains("private runtime-only title"));
         let reopened = open(directory.path(), resources).await;
@@ -837,7 +885,7 @@ async fn retired_memory_usage_survives_without_an_earlier_query() {
             .usage_query(
                 &caller,
                 UsageQueryRequest {
-                    session: Some(temporary.clone()),
+                    session: Some(temporary.session_id.clone()),
                     ..UsageQueryRequest::default()
                 },
             )
@@ -883,12 +931,14 @@ async fn retention_write_failure_logs_child() {
         let (resources, _) =
             resources_with_usage(Usage::new(3000, 0, 0).with_provider_total_tokens(Some(3000)));
         let host = open(directory.path(), resources).await;
-        // Install the disk fault before accepting events, so no background
-        // writer can race creation of the blocking temporary path.
-        let usage_dir = directory.path().join("usage");
-        std::fs::create_dir_all(usage_dir.join("index.json.tmp")).unwrap();
         let connection = host.connect().unwrap();
         let caller = connection.caller();
+        // Initialize the empty ledger before blocking atomic replacement of its destination.
+        host.usage_query(&caller, UsageQueryRequest::default())
+            .await
+            .unwrap();
+        let usage_dir = directory.path().join("usage");
+        std::fs::create_dir_all(usage_dir.join("index.json")).unwrap();
         let primary = create(&host, &caller, StorageMode::Persistent).await;
         let temporary = create(&host, &caller, StorageMode::Memory).await;
         send(&host, &caller, &primary, "3k stays queryable").await;
@@ -899,18 +949,23 @@ async fn retention_write_failure_logs_child() {
         host.session_close(
             &caller,
             SessionCloseRequest {
-                target: temporary.clone(),
+                target: temporary.session_id.clone().into(),
+                binding: BindingExpectation::Current {},
                 operation_id: OperationId::new().unwrap(),
             },
         )
         .unwrap();
-        until(|| host.session_info(&caller, &temporary).is_err()).await;
+        until(|| {
+            host.session_info(&caller, &SessionTarget::from(&temporary))
+                .is_err()
+        })
+        .await;
         assert_eq!(usage(&host, &caller).await, 12000);
         let primary_usage = host
             .usage_query(
                 &caller,
                 UsageQueryRequest {
-                    session: Some(primary),
+                    session: Some(primary.session_id),
                     ..UsageQueryRequest::default()
                 },
             )
@@ -1015,7 +1070,7 @@ async fn usage_recovery_isolates_bad_history_and_catches_up_later_sessions() {
         let caller = host.connect().unwrap();
         let c = caller.caller();
         let scoped = |target: &SessionRef| UsageQueryRequest {
-            session: Some(target.clone()),
+            session: Some(target.session_id.clone()),
             ..Default::default()
         };
         let fault = host
@@ -1041,6 +1096,71 @@ async fn usage_recovery_isolates_bad_history_and_catches_up_later_sessions() {
         assert_eq!(usage(&host, &c).await, 64);
         stop(&host, &c).await;
     }
+}
+
+#[tokio::test]
+async fn first_title_update_after_reopen_advances_the_persisted_usage_clock() {
+    let directory = tempfile::tempdir().unwrap();
+    let index = directory.path().join("usage/index.json");
+    let (resources, _) = resources();
+    let host = open(directory.path(), resources.clone()).await;
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+    let target = create(&host, &caller, StorageMode::Persistent).await;
+    send(&host, &caller, &target, "indexed response").await;
+    stop(&host, &caller).await;
+    drop(connection);
+    drop(host);
+    let read =
+        || serde_json::from_slice::<serde_json::Value>(&std::fs::read(&index).unwrap()).unwrap();
+    let mut saved = read();
+    let key = target.session_id.to_string();
+    assert_eq!(saved["schema_version"], 7);
+    saved["sessions"][&key]["metadata_revision"] = 90_000.into();
+    std::fs::write(&index, serde_json::to_vec(&saved).unwrap()).unwrap();
+
+    let host = open(directory.path(), resources).await;
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+    let session = SessionTarget::from(&target);
+    host.session_update(
+        &caller,
+        SessionUpdateRequest {
+            expected_config_revision: host
+                .session_info(&caller, &session)
+                .unwrap()
+                .config_revision,
+            target: session,
+            binding: BindingExpectation::Current {},
+            operation_id: OperationId::new().unwrap(),
+            changes: SessionUpdateChanges {
+                title: NullablePatch::Set("updated on reopen".into()),
+                config: SessionConfigPatch::default(),
+                reset_remote: false,
+            },
+        },
+    )
+    .await
+    .unwrap();
+    let totals = host
+        .usage_query(&caller, UsageQueryRequest::default())
+        .await
+        .unwrap();
+    let row = totals
+        .top_sessions
+        .iter()
+        .find(|row| row.session_id == target.session_id)
+        .unwrap();
+    assert_eq!(row.title.as_deref(), Some("updated on reopen"));
+    stop(&host, &caller).await;
+    let saved = read();
+    assert_eq!(saved["sessions"][&key]["title"], "updated on reopen");
+    assert!(
+        saved["sessions"][&key]["metadata_revision"]
+            .as_u64()
+            .unwrap()
+            > 90_000
+    );
 }
 
 #[tokio::test]
@@ -1074,7 +1194,7 @@ async fn restart_and_deletion_reconcile_usage_when_activity_timestamp_already_ma
     drop(host);
     let current: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&index_path).unwrap()).unwrap();
-    let key = format!("{}/{}", target.agent_id, target.session_id);
+    let key = target.session_id.to_string();
     assert!(
         stale["sessions"][&key]["ingested_records"]
             .as_u64()
@@ -1093,7 +1213,10 @@ async fn restart_and_deletion_reconcile_usage_when_activity_timestamp_already_ma
     let connection = host.connect().unwrap();
     let caller = connection.caller();
     assert_eq!(
-        host.session_state(&caller, &target).unwrap().data.residency,
+        host.session_state(&caller, &SessionTarget::from(&target))
+            .unwrap()
+            .data
+            .residency,
         Residency::Unloaded,
         "usage recovery must not load a Runner"
     );
@@ -1112,13 +1235,18 @@ async fn restart_and_deletion_reconcile_usage_when_activity_timestamp_already_ma
     host.session_delete(
         &caller,
         SessionDeleteRequest {
-            target: target.clone(),
+            target: target.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
             close: true,
         },
     )
     .unwrap();
-    until(|| host.session_info(&caller, &target).is_err()).await;
+    until(|| {
+        host.session_info(&caller, &SessionTarget::from(&target))
+            .is_err()
+    })
+    .await;
     assert_eq!(usage(&host, &caller).await, 32);
     stop(&host, &caller).await;
 }

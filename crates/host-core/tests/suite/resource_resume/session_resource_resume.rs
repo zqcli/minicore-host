@@ -4,7 +4,8 @@ use super::*;
 
 fn control(target: &SessionRef) -> SessionControlRequest {
     SessionControlRequest {
-        target: target.clone(),
+        target: target.session_id.clone().into(),
+        binding: BindingExpectation::Current {},
         operation_id: OperationId::new().unwrap(),
     }
 }
@@ -63,7 +64,7 @@ async fn restored_model_resumes(mode: StorageMode) {
         .unwrap();
     // Host publication itself does not mutate or restart this Session.
     assert!(
-        host.session_state(&caller, &target)
+        host.session_state(&caller, &SessionTarget::from(&target))
             .unwrap()
             .data
             .block_reason
@@ -78,7 +79,9 @@ async fn restored_model_resumes(mode: StorageMode) {
     let request = server.request().await;
     settled(&host, &caller, &target, 1).await;
     assert_eq!(
-        host.session_info(&caller, &target).unwrap().config_revision,
+        host.session_info(&caller, &SessionTarget::from(&target))
+            .unwrap()
+            .config_revision,
         0
     );
     assert_single_input(&request, &id, "accepted once");
@@ -129,7 +132,8 @@ async fn corrected_workspace_continues(mode: StorageMode) {
     host.session_update(
         &caller,
         SessionUpdateRequest {
-            target: target.clone(),
+            target: target.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
             expected_config_revision: 0,
             changes: SessionUpdateChanges {

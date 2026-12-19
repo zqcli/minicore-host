@@ -29,7 +29,7 @@ fn changes(
     let result = host
         .session_changes(
             caller,
-            target,
+            &SessionTarget::from(target),
             ChangesListRequest {
                 scope,
                 cursor: None,
@@ -104,7 +104,7 @@ fn read_output(
 ) -> Result<ToolTextSnapshot, Fault> {
     host.toolcall_output_read(
         caller,
-        target,
+        &SessionTarget::from(target),
         call,
         &TextReadRequest {
             channel: channel.into(),
@@ -119,7 +119,6 @@ fn subscribe(host: &Host, caller: &CallerContext, target: &SessionRef) -> EventS
         caller,
         SubscribeRequest {
             scope: SubscriptionScope::Session {
-                agent_id: target.agent_id.clone(),
                 session_id: target.session_id.clone(),
             },
             categories: [EventCategory::Output, EventCategory::Completion]
@@ -219,7 +218,7 @@ async fn ordinary_tools_execute_and_retain_actual_results_edits_and_output_witho
     let snapshots: Vec<_> = records
         .iter()
         .map(|record| {
-            host.session_change_record(&caller, &target, &record.change_ref)
+            host.session_change_record(&caller, &SessionTarget::from(&target), &record.change_ref)
                 .unwrap()
         })
         .collect();
@@ -245,7 +244,9 @@ async fn ordinary_tools_execute_and_retain_actual_results_edits_and_output_witho
         assert_eq!(record.tool_call, call(&turn.id, id));
         assert_eq!(record.path, resolved.to_str().unwrap());
     }
-    let declarations = host.tool_list_for_session(&caller, &target).unwrap();
+    let declarations = host
+        .tool_list_for_session(&caller, &SessionTarget::from(&target))
+        .unwrap();
     let mut declared: Vec<_> = declarations
         .iter()
         .map(|spec| spec.name().as_str())
@@ -289,7 +290,11 @@ async fn ordinary_tools_execute_and_retain_actual_results_edits_and_output_witho
     }
     let native = native_result(&history, "bash-original");
     let snapshot = host
-        .toolcall_get(&caller, &target, &call(&turn.id, "bash-original"))
+        .toolcall_get(
+            &caller,
+            &SessionTarget::from(&target),
+            &call(&turn.id, "bash-original"),
+        )
         .unwrap();
     assert_eq!(snapshot.data.result.unwrap().output, native.output);
 }
@@ -379,10 +384,18 @@ async fn repeated_provider_call_ids_keep_distinct_turn_results_and_edit_records(
     let records = changes(&host, &caller, &target, ChangeScope::Session);
     assert_eq!(records.len(), 2);
     let a = host
-        .session_change_record(&caller, &target, &records[0].change_ref)
+        .session_change_record(
+            &caller,
+            &SessionTarget::from(&target),
+            &records[0].change_ref,
+        )
         .unwrap();
     let b = host
-        .session_change_record(&caller, &target, &records[1].change_ref)
+        .session_change_record(
+            &caller,
+            &SessionTarget::from(&target),
+            &records[1].change_ref,
+        )
         .unwrap();
     assert_eq!(a.tool_call, call(&first.id, "same-id"));
     assert_eq!(b.tool_call, call(&second.id, "same-id"));
@@ -392,12 +405,16 @@ async fn repeated_provider_call_ids_keep_distinct_turn_results_and_edit_records(
     assert_eq!(b.after, FileSnapshot::Content(b"second".to_vec()));
     for turn in [first, second] {
         let result = host
-            .turn_result_snapshot(&caller, &target, &turn.id)
+            .turn_result_snapshot(&caller, &SessionTarget::from(&target), &turn.id)
             .await
             .unwrap();
         let native = turn_native_result(&result.history(), "same-id");
         let record = host
-            .toolcall_get(&caller, &target, &call(&turn.id, "same-id"))
+            .toolcall_get(
+                &caller,
+                &SessionTarget::from(&target),
+                &call(&turn.id, "same-id"),
+            )
             .unwrap();
         assert_eq!(record.data.result.unwrap().output, native.output);
         let scoped = changes(
@@ -471,7 +488,8 @@ async fn current_local_tool_workspace_and_selection_stay_frozen_across_reload_an
     host.session_update(
         &caller,
         SessionUpdateRequest {
-            target: target.clone(),
+            target: target.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
             expected_config_revision: 0,
             changes: SessionUpdateChanges {

@@ -184,6 +184,7 @@ impl ResourceResolver for Resources {
     fn resolve<'a>(&'a self, _: &'a SessionConfig) -> ResourceFuture<'a> {
         Box::pin(async move {
             Ok(BoundResources {
+                replay_origin: None,
                 execution: ExecutionConfig::new(
                     self.model.clone(),
                     RuntimeReasoning::Auto,
@@ -308,7 +309,6 @@ async fn run_host_delegation(delete_persistent: bool, delete_root: bool) {
                     StorageMode::Memory
                 },
                 config,
-                default_session: None,
                 initial_message: None,
             },
         )
@@ -347,7 +347,11 @@ async fn run_host_delegation(delete_persistent: bool, delete_root: bool) {
     .unwrap();
     let turns = settled(&host, &connection.caller(), &root, 1).await;
     let parent = host
-        .turn_result_snapshot(&connection.caller(), &root, &turns[0].id)
+        .turn_result_snapshot(
+            &connection.caller(),
+            &SessionTarget::from(&root),
+            &turns[0].id,
+        )
         .await
         .unwrap();
     let tool = parent
@@ -396,7 +400,7 @@ async fn run_host_delegation(delete_persistent: bool, delete_root: bool) {
     };
     assert_ne!(root, child);
     assert!(
-        host.session_state(&connection.caller(), &child)
+        host.session_state(&connection.caller(), &SessionTarget::from(&child))
             .unwrap()
             .data
             .active_turn_id
@@ -429,14 +433,18 @@ async fn run_host_delegation(delete_persistent: bool, delete_root: bool) {
         host.session_delete(
             &connection.caller(),
             SessionDeleteRequest {
-                target: root.clone(),
+                target: root.session_id.clone().into(),
+                binding: BindingExpectation::Current {},
                 operation_id: OperationId::new().unwrap(),
                 close: true,
             },
         )
         .unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
-            while host.session_info(&connection.caller(), &root).is_ok() {
+            while host
+                .session_info(&connection.caller(), &SessionTarget::from(&root))
+                .is_ok()
+            {
                 tokio::task::yield_now().await;
             }
         })
@@ -444,7 +452,9 @@ async fn run_host_delegation(delete_persistent: bool, delete_root: bool) {
         .unwrap();
         let child_state = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                let state = host.session_state(&connection.caller(), &child).unwrap();
+                let state = host
+                    .session_state(&connection.caller(), &SessionTarget::from(&child))
+                    .unwrap();
                 if state.data.lifecycle == SessionLifecycle::Closed {
                     return state;
                 }
@@ -481,7 +491,11 @@ async fn run_host_delegation(delete_persistent: bool, delete_root: bool) {
     gate.add_permits(1);
     let turns = settled(&host, &replacement.caller(), &root, 2).await;
     let continued = host
-        .turn_result_snapshot(&replacement.caller(), &root, &turns[1].id)
+        .turn_result_snapshot(
+            &replacement.caller(),
+            &SessionTarget::from(&root),
+            &turns[1].id,
+        )
         .await
         .unwrap();
     let notification = continued
@@ -507,7 +521,11 @@ async fn run_host_delegation(delete_persistent: bool, delete_root: bool) {
         "expected raw unescaped body: {notification}"
     );
     let original = host
-        .turn_result_snapshot(&replacement.caller(), &root, &turns[0].id)
+        .turn_result_snapshot(
+            &replacement.caller(),
+            &SessionTarget::from(&root),
+            &turns[0].id,
+        )
         .await
         .unwrap();
     let original_tool = original
@@ -522,7 +540,7 @@ async fn run_host_delegation(delete_persistent: bool, delete_root: bool) {
     let rows = host
         .history_read(
             &replacement.caller(),
-            &root,
+            &SessionTarget::from(&root),
             &HistoryReadRequest {
                 cursor: None,
                 limit: 100,
@@ -545,7 +563,11 @@ async fn run_host_delegation(delete_persistent: bool, delete_root: bool) {
     assert_eq!(terminal.outcome, Some(TurnOutcome::Completed));
     assert!(terminal.terminal_turn_id.is_some());
     let projection = host
-        .toolcall_get(&replacement.caller(), &root, &terminal.origin)
+        .toolcall_get(
+            &replacement.caller(),
+            &SessionTarget::from(&root),
+            &terminal.origin,
+        )
         .unwrap();
     assert_eq!(
         projection.data.state.delegations.as_slice(),
@@ -562,7 +584,8 @@ async fn run_host_delegation(delete_persistent: bool, delete_root: bool) {
         host.session_delete(
             &replacement.caller(),
             SessionDeleteRequest {
-                target: child.clone(),
+                target: child.session_id.clone().into(),
+                binding: BindingExpectation::Current {},
                 operation_id: OperationId::new().unwrap(),
                 close: true,
             },
@@ -570,7 +593,10 @@ async fn run_host_delegation(delete_persistent: bool, delete_root: bool) {
         .unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                if host.session_info(&replacement.caller(), &child).is_err() {
+                if host
+                    .session_info(&replacement.caller(), &SessionTarget::from(&child))
+                    .is_err()
+                {
                     break;
                 }
                 tokio::task::yield_now().await;
@@ -581,12 +607,14 @@ async fn run_host_delegation(delete_persistent: bool, delete_root: bool) {
     } else {
         // Memory delegated children stay open and inspectable in Host memory
         // after completion until Host exits.
-        let child_info = host.session_info(&replacement.caller(), &child).unwrap();
+        let child_info = host
+            .session_info(&replacement.caller(), &SessionTarget::from(&child))
+            .unwrap();
         assert_eq!(child_info.mode, StorageMode::Memory);
         let child_history = host
             .history_read(
                 &replacement.caller(),
-                &child,
+                &SessionTarget::from(&child),
                 &HistoryReadRequest {
                     cursor: None,
                     limit: 60,
@@ -611,7 +639,10 @@ async fn run_host_delegation(delete_persistent: bool, delete_root: bool) {
         })
         .await
         .unwrap();
-        assert!(host.session_info(&replacement.caller(), &child).is_err());
+        assert!(
+            host.session_info(&replacement.caller(), &SessionTarget::from(&child))
+                .is_err()
+        );
     }
     if delete_persistent {
         let retained = crate::support::all_history(&host, &replacement.caller(), &root)
@@ -658,7 +689,7 @@ async fn run_host_delegation(delete_persistent: bool, delete_root: bool) {
         let cold = reopened
             .history_read(
                 &reader.caller(),
-                &root,
+                &SessionTarget::from(&root),
                 &HistoryReadRequest {
                     cursor: None,
                     limit: 100,
@@ -696,14 +727,16 @@ async fn run_host_delegation(delete_persistent: bool, delete_root: bool) {
         assert_eq!(cold_val, rows_val);
         assert!(
             reopened
-                .session_state(&reader.caller(), &root)
+                .session_state(&reader.caller(), &SessionTarget::from(&root))
                 .unwrap()
                 .data
                 .delegation
                 .is_none()
         );
         assert!(
-            reopened.session_info(&reader.caller(), &child).is_err(),
+            reopened
+                .session_info(&reader.caller(), &SessionTarget::from(&child))
+                .is_err(),
             "recorded anchors never restore removed child history"
         );
         drop(reader);
@@ -753,7 +786,6 @@ async fn all_five_actions_execute_through_real_owners_and_one_runtime_turn() {
                 name: "root".into(),
                 mode: StorageMode::Memory,
                 config,
-                default_session: None,
                 initial_message: None,
             },
         )
@@ -789,7 +821,11 @@ async fn all_five_actions_execute_through_real_owners_and_one_runtime_turn() {
     gate.add_permits(1);
     let turns = settled(&host, &connection.caller(), &root, 1).await;
     let result = host
-        .turn_result_snapshot(&connection.caller(), &root, &turns[0].id)
+        .turn_result_snapshot(
+            &connection.caller(),
+            &SessionTarget::from(&root),
+            &turns[0].id,
+        )
         .await
         .unwrap();
     let outputs = result
@@ -831,7 +867,10 @@ async fn all_five_actions_execute_through_real_owners_and_one_runtime_turn() {
     let child = model.child.lock().unwrap().clone().unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if host.session_info(&connection.caller(), &child).is_err() {
+            if host
+                .session_info(&connection.caller(), &SessionTarget::from(&child))
+                .is_err()
+            {
                 break;
             }
             tokio::task::yield_now().await;
@@ -840,7 +879,7 @@ async fn all_five_actions_execute_through_real_owners_and_one_runtime_turn() {
     .await
     .unwrap();
     assert!(
-        host.session_info(&connection.caller(), &root)
+        host.session_info(&connection.caller(), &SessionTarget::from(&root))
             .unwrap()
             .title
             .is_none()
@@ -886,7 +925,6 @@ async fn actual_factory_binding_failure_keeps_input_queued_without_a_turn() {
                 name: "binding failure".into(),
                 mode: StorageMode::Memory,
                 config,
-                default_session: None,
                 initial_message: None,
             },
         )
@@ -907,7 +945,9 @@ async fn actual_factory_binding_failure_keeps_input_queued_without_a_turn() {
         SendMessage::new(input, target.clone()),
     )
     .unwrap();
-    let mut states = host.session_states(&connection.caller(), &target).unwrap();
+    let mut states = host
+        .session_states(&connection.caller(), &SessionTarget::from(&target))
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if states.snapshot().unwrap().data.block_reason.is_some() {
@@ -928,7 +968,9 @@ async fn actual_factory_binding_failure_keeps_input_queued_without_a_turn() {
         requests.try_recv(),
         Err(mpsc::error::TryRecvError::Empty)
     ));
-    let state = host.session_state(&connection.caller(), &target).unwrap();
+    let state = host
+        .session_state(&connection.caller(), &SessionTarget::from(&target))
+        .unwrap();
     assert_eq!(state.data.next_turn.len(), 1);
     assert!(state.data.active_turn_id.is_none());
 }
@@ -972,7 +1014,6 @@ async fn real_close_scope_does_not_join_its_own_runtime_tool() {
                 name: "root".into(),
                 mode: StorageMode::Memory,
                 config,
-                default_session: None,
                 initial_message: None,
             },
         )
@@ -1013,7 +1054,7 @@ async fn real_close_scope_does_not_join_its_own_runtime_tool() {
         panic!(
             "close scope timed out: {error}; agents={:?}; root={:?}; sessions={:?}",
             host.agents(&connection.caller()),
-            host.session_state(&connection.caller(), &root),
+            host.session_state(&connection.caller(), &SessionTarget::from(&root)),
             host.sessions(
                 &connection.caller(),
                 model.agent.lock().unwrap().as_ref().unwrap()
@@ -1022,15 +1063,17 @@ async fn real_close_scope_does_not_join_its_own_runtime_tool() {
                 .into_iter()
                 .map(|info| host.session_state(
                     &connection.caller(),
-                    &SessionRef {
-                        agent_id: info.agent_id,
+                    &SessionTarget {
                         session_id: info.id
                     }
                 ))
                 .collect::<Vec<_>>())
         );
     }
-    assert!(host.session_info(&connection.caller(), &root).is_err());
+    assert!(
+        host.session_info(&connection.caller(), &SessionTarget::from(&root))
+            .is_err()
+    );
     assert_eq!(model.child_gate.available_permits(), 0);
     // The child never needed a model finish to permit actual close/cancel/join.
     // The root may reach a request boundary after the control acceptance and
@@ -1198,6 +1241,7 @@ async fn immediate_followup_on_handoff_reinstalls_hook_and_auto_reports_second_r
                 let mut builder = ToolSet::builder();
                 builder.register(AgentTool::new(binding.capability(), scopes));
                 Ok(BoundResources {
+                    replay_origin: None,
                     execution: ExecutionConfig::new(
                         model,
                         RuntimeReasoning::Auto,
@@ -1245,7 +1289,6 @@ async fn immediate_followup_on_handoff_reinstalls_hook_and_auto_reports_second_r
                 name: "root".into(),
                 mode: StorageMode::Memory,
                 config: cfg,
-                default_session: None,
                 initial_message: None,
             },
         )
@@ -1457,6 +1500,7 @@ async fn lru_eviction_skips_retained_member_actively_running_peer_message() {
                 let mut builder = ToolSet::builder();
                 builder.register(AgentTool::new(binding.capability(), scopes));
                 Ok(BoundResources {
+                    replay_origin: None,
                     execution: ExecutionConfig::new(
                         model,
                         RuntimeReasoning::Auto,
@@ -1506,7 +1550,6 @@ async fn lru_eviction_skips_retained_member_actively_running_peer_message() {
                 name: "root".into(),
                 mode: StorageMode::Memory,
                 config: cfg,
-                default_session: None,
                 initial_message: None,
             },
         )
@@ -1543,7 +1586,7 @@ async fn lru_eviction_skips_retained_member_actively_running_peer_message() {
             let page = host
                 .history_read(
                     &caller,
-                    &root,
+                    &SessionTarget::from(&root),
                     &HistoryReadRequest {
                         direction: HistoryDirection::Backward,
                         cursor: None,
@@ -1591,14 +1634,20 @@ async fn lru_eviction_skips_retained_member_actively_running_peer_message() {
     .await
     .expect("LRU must retry after handoff becomes idle");
     assert_eq!(
-        host.session_state(&caller, &a).unwrap().data.active_turn_id,
+        host.session_state(&caller, &SessionTarget::from(&a))
+            .unwrap()
+            .data
+            .active_turn_id,
         Some(peer_turn.clone())
     );
 
     a_peer_release.add_permits(1);
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let state = host.session_state(&caller, &a).unwrap().data;
+            let state = host
+                .session_state(&caller, &SessionTarget::from(&a))
+                .unwrap()
+                .data;
             if state.active_turn_id.is_none()
                 && state
                     .last_result

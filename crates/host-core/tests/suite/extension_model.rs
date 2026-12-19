@@ -140,16 +140,19 @@ async fn builtin_model_requires_grant_and_runs_native_retry_tool_loop_and_compac
     host.session_compact(
         &caller,
         CompactRequest {
-            target: target.clone(),
+            binding: BindingExpectation::Current {},
+            target: target.session_id.clone().into(),
             operation_id: OperationId::new().unwrap(),
         },
     )
     .unwrap();
-    let mut states = host.session_states(&caller, &target).unwrap();
+    let mut states = host
+        .session_states(&caller, &SessionTarget::from(&target))
+        .unwrap();
     let result = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if let Some(work) = host
-                .session_context(&caller, &target)
+                .session_context(&caller, &SessionTarget::from(&target))
                 .await
                 .unwrap()
                 .data
@@ -192,7 +195,7 @@ for line in sys.stdin:
     p = req['params']
     if req['method'] == 'ext.initialize':
         assert 'model.provider' in p['grants']
-        result = dict(ext_protocol_version=3, model_provider={})
+        result = dict(ext_protocol_version=4, model_provider={})
     else:
         assert req['method'] == 'model.request.start'
         assert p['provider'] == 'fixture' and p['model'] == 'provider-A' and p['request']['messages']

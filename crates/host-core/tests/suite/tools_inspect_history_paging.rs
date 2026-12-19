@@ -18,7 +18,6 @@ async fn agent(f: &Fixture) -> SessionRef {
                 name: "history paging".into(),
                 mode: StorageMode::Memory,
                 config,
-                default_session: None,
                 initial_message: None,
             },
         )
@@ -57,7 +56,7 @@ async fn inspect_budget_continuations_return_every_record_in_requested_order() {
         .host
         .history_read(
             &f.connection.caller(),
-            &target,
+            &SessionTarget::from(&target),
             &HistoryReadRequest {
                 direction: HistoryDirection::Backward,
                 cursor: None,

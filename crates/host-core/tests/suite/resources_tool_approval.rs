@@ -12,10 +12,14 @@ use std::time::Duration;
 use support::*;
 
 async fn pending(host: &Host, caller: &CallerContext, target: &SessionRef) -> SessionSnapshot {
-    let mut changes = host.session_states(caller, target).unwrap();
+    let mut changes = host
+        .session_states(caller, &SessionTarget::from(target))
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let snapshot = host.session_state(caller, target).unwrap();
+            let snapshot = host
+                .session_state(caller, &SessionTarget::from(target))
+                .unwrap();
             if !snapshot.data.pending_interactions.is_empty() {
                 return snapshot;
             }
@@ -66,7 +70,8 @@ async fn bash_approval_scenario(mode: ApprovalMode, decision: ApprovalDecision) 
             InteractionRequestData::Approval { .. }
         ));
         let request = InteractionAnswerRequest {
-            target: target.clone(),
+            target: target.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
             interaction_id: waiting.interaction_id.clone(),
             decision,
@@ -131,7 +136,7 @@ async fn bash_approval_scenario(mode: ApprovalMode, decision: ApprovalDecision) 
         }
     );
     assert!(
-        host.session_state(&caller, &target)
+        host.session_state(&caller, &SessionTarget::from(&target))
             .unwrap()
             .data
             .pending_interactions
@@ -196,7 +201,7 @@ async fn outside_workspace_writes_are_recorded_only_after_ask_approval() {
         let changes = || {
             host.session_changes(
                 &caller,
-                &target,
+                &SessionTarget::from(&target),
                 ChangesListRequest {
                     scope: ChangeScope::Session,
                     limit: 10,
@@ -218,7 +223,8 @@ async fn outside_workspace_writes_are_recorded_only_after_ask_approval() {
         host.answer_interaction(
             &caller,
             InteractionAnswerRequest {
-                target: target.clone(),
+                target: target.session_id.clone().into(),
+                binding: BindingExpectation::Current {},
                 operation_id: OperationId::new().unwrap(),
                 interaction_id: waiting.interaction_id.clone(),
                 decision,
@@ -244,7 +250,11 @@ async fn outside_workspace_writes_are_recorded_only_after_ask_approval() {
                 std::fs::canonicalize(&file).unwrap().to_str().unwrap()
             );
             let retained = host
-                .session_change_record(&caller, &target, &records[0].change_ref)
+                .session_change_record(
+                    &caller,
+                    &SessionTarget::from(&target),
+                    &records[0].change_ref,
+                )
                 .unwrap();
             assert_eq!(retained.before, FileSnapshot::Content(b"before\n".to_vec()));
             assert_eq!(retained.after, FileSnapshot::Content(b"after\n".to_vec()));
@@ -341,7 +351,7 @@ async fn malformed_builtin_agent_arguments_return_failed_details_without_approva
             .unwrap();
         assert_eq!(result.outcome, ToolResultOutcome::Failed);
         assert!(
-            host.session_state(&caller, &target)
+            host.session_state(&caller, &SessionTarget::from(&target))
                 .unwrap()
                 .data
                 .pending_interactions

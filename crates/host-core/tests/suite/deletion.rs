@@ -30,7 +30,6 @@ async fn create(
                 name: "owned deletion fixture".into(),
                 mode,
                 config: config(),
-                default_session: None,
                 initial_message: None,
             },
         )
@@ -60,7 +59,8 @@ fn path(dir: &std::path::Path, target: &SessionRef) -> std::path::PathBuf {
 }
 fn delete(target: &SessionRef, close: bool) -> SessionDeleteRequest {
     SessionDeleteRequest {
-        target: target.clone(),
+        binding: BindingExpectation::Current {},
+        target: target.session_id.clone().into(),
         operation_id: OperationId::new().unwrap(),
         close,
     }
@@ -76,19 +76,24 @@ fn cascade(target: &AgentRef, ids: Vec<SessionId>, close: bool) -> AgentDeleteRe
     }
 }
 async fn deleted(host: &Host, caller: &CallerContext, target: &SessionRef) {
-    until(|| matches!(host.session_info(caller,target),Err(error) if error.kind()==Some(FaultKind::AgentSessionNotFound))).await;
+    until(|| matches!(host.session_info(caller,&SessionTarget::from(target)),Err(error) if error.kind()==Some(FaultKind::AgentSessionNotFound))).await;
 }
 async fn closed(host: &Host, caller: &CallerContext, target: &SessionRef) {
     host.session_close(
         caller,
         SessionCloseRequest {
-            target: target.clone(),
+            binding: BindingExpectation::Current {},
+            target: target.session_id.clone().into(),
             operation_id: OperationId::new().unwrap(),
         },
     )
     .unwrap();
     until(|| {
-        host.session_state(caller, target).unwrap().data.lifecycle == SessionLifecycle::Closed
+        host.session_state(caller, &SessionTarget::from(target))
+            .unwrap()
+            .data
+            .lifecycle
+            == SessionLifecycle::Closed
     })
     .await;
     // The Session can publish closed before its real Agent close worker exits.
@@ -141,7 +146,7 @@ async fn defaults_reject_open_sessions_active_agents_and_retained_children() {
     );
 }
 #[tokio::test]
-async fn default_closed_deletion_preserves_another_session() {
+async fn closed_session_deletion_preserves_another_session() {
     let (dir, host, connection) = fixture().await;
     let caller = connection.caller();
     let (agent, session, _) = create(&host, &caller, StorageMode::Persistent).await;
@@ -163,12 +168,13 @@ async fn default_closed_deletion_preserves_another_session() {
         session_id: next.session_id.unwrap(),
     };
     let old_close = SessionCloseRequest {
-        target: session.clone(),
+        binding: BindingExpectation::Current {},
+        target: session.session_id.clone().into(),
         operation_id: OperationId::new().unwrap(),
     };
     host.session_close(&caller, old_close).unwrap();
     until(|| {
-        host.session_state(&caller, &session)
+        host.session_state(&caller, &SessionTarget::from(&session))
             .unwrap()
             .data
             .lifecycle
@@ -186,7 +192,10 @@ async fn default_closed_deletion_preserves_another_session() {
     };
     assert_eq!(receipt.result.lifecycle, SessionCloseLifecycle::Closed);
     deleted(&host, &caller, &session).await;
-    assert!(host.session_info(&caller, &other).is_ok());
+    assert!(
+        host.session_info(&caller, &SessionTarget::from(&other))
+            .is_ok()
+    );
     assert!(!path(dir.path(), &session).exists());
     assert!(path(dir.path(), &other).exists());
     let record: AgentRecord = serde_json::from_slice(
@@ -198,11 +207,10 @@ async fn default_closed_deletion_preserves_another_session() {
         .unwrap(),
     )
     .unwrap();
-    assert_eq!(record.data.default_session_id, None);
-    assert_eq!(
-        host.agent_info(&caller, &agent).unwrap().default_session_id,
-        None
-    );
+    assert_eq!(record.id, agent.agent_id);
+    let sessions = host.sessions(&caller, &agent).unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].id, other.session_id);
 }
 #[tokio::test]
 async fn explicit_cascade_matches_direct_owner_and_never_deletes_independent_artifacts() {
@@ -224,7 +232,7 @@ async fn explicit_cascade_matches_direct_owner_and_never_deletes_independent_art
         );
     }
     assert_eq!(
-        host.session_state(&caller, &session)
+        host.session_state(&caller, &SessionTarget::from(&session))
             .unwrap()
             .data
             .lifecycle,
@@ -290,7 +298,10 @@ async fn unknown_nested_artifact_blocks_removal_and_reports_real_partial_cascade
     ));
     assert!(!path(dir.path(), &sessions[0]).exists());
     assert_eq!(std::fs::read(&artifact).unwrap(), b"untouched");
-    assert!(host.session_info(&caller, &sessions[1]).is_ok());
+    assert!(
+        host.session_info(&caller, &SessionTarget::from(&sessions[1]))
+            .is_ok()
+    );
     assert_eq!(
         host.agent_start(
             &caller,
@@ -312,11 +323,11 @@ async fn reused_operation_is_correlation_and_missing_objects_are_not_success() {
     let (_, second, _) = create(&host, &caller, StorageMode::Persistent).await;
     let mut request = delete(&first, true);
     host.session_delete(&caller, request.clone()).unwrap();
-    request.target = second.clone();
+    request.target = (&second).into();
     host.session_delete(&caller, request.clone()).unwrap();
     deleted(&host, &caller, &first).await;
     deleted(&host, &caller, &second).await;
-    request.target = first.clone();
+    request.target = first.into();
     assert_eq!(
         host.session_delete(&caller, request).unwrap_err().kind(),
         Some(FaultKind::AgentSessionNotFound)
@@ -399,7 +410,7 @@ async fn failed_delete_retains_real_error_and_releases_locator_at_controlled_shu
     std::fs::write(&artifact, b"keep").unwrap();
     host.session_delete(&caller, delete(&target, true)).unwrap();
     until(|| {
-        host.session_state(&caller, &target)
+        host.session_state(&caller, &SessionTarget::from(&target))
             .unwrap()
             .data
             .deletion
@@ -407,7 +418,10 @@ async fn failed_delete_retains_real_error_and_releases_locator_at_controlled_shu
     })
     .await;
     assert_eq!(
-        host.session_state(&caller, &target).unwrap().data.lifecycle,
+        host.session_state(&caller, &SessionTarget::from(&target))
+            .unwrap()
+            .data
+            .lifecycle,
         SessionLifecycle::Closed
     );
     host.shutdown(
@@ -431,7 +445,7 @@ async fn failed_delete_retains_real_error_and_releases_locator_at_controlled_shu
     let next = reopened.connect().unwrap();
     assert_eq!(
         reopened
-            .session_state(&next.caller(), &target)
+            .session_state(&next.caller(), &SessionTarget::from(&target))
             .unwrap()
             .data
             .lifecycle,
@@ -482,7 +496,7 @@ async fn deletion_cancels_unfinished_preparation_without_starting_runtime_or_reo
     .unwrap();
     resources.entered.acquire().await.unwrap().forget();
     assert!(
-        host.session_state(&caller, &target)
+        host.session_state(&caller, &SessionTarget::from(&target))
             .unwrap()
             .data
             .owned_work
@@ -525,10 +539,12 @@ async fn committed_metadata_updates_persist_when_subsequent_delete_fails() {
         .session_update(
             &caller,
             SessionUpdateRequest {
-                target: target.clone(),
+                binding: BindingExpectation::Current {},
+                target: target.session_id.clone().into(),
                 operation_id: OperationId::new().unwrap(),
                 expected_config_revision: 0,
                 changes: SessionUpdateChanges {
+                    reset_remote: false,
                     title: NullablePatch::Set("accepted before close".into()),
                     config: Default::default(),
                 },
@@ -542,7 +558,7 @@ async fn committed_metadata_updates_persist_when_subsequent_delete_fails() {
     );
     host.session_delete(&caller, delete(&target, true)).unwrap();
     until(|| {
-        host.session_state(&caller, &target)
+        host.session_state(&caller, &SessionTarget::from(&target))
             .unwrap()
             .data
             .deletion

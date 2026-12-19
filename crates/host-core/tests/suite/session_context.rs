@@ -140,6 +140,7 @@ impl ResourceResolver for Resources {
         Box::pin(async move {
             self.resolves.fetch_add(1, Ordering::SeqCst);
             Ok(BoundResources {
+                replay_origin: None,
                 execution: ExecutionConfig::new(
                     self.model.clone(),
                     RuntimeReasoning::Auto,
@@ -188,7 +189,6 @@ async fn memory(resources: Arc<Resources>) -> (Arc<Host>, ConnectionHandle, Sess
                 name: "context fixture".into(),
                 mode: StorageMode::Memory,
                 config: config(false),
-                default_session: None,
                 initial_message: None,
             },
         )
@@ -214,14 +214,18 @@ async fn loaded(host: &Host, caller: &CallerContext, target: &SessionRef) {
     host.session_load(
         caller,
         SessionControlRequest {
-            target: target.clone(),
+            target: target.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
         },
     )
     .unwrap();
     let result = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let context = host.session_context(caller, target).await.unwrap();
+            let context = host
+                .session_context(caller, &SessionTarget::from(target))
+                .await
+                .unwrap();
             assert!(context.data.block_reason.is_none(), "{context:?}");
             if context.data.history_loaded {
                 break;
@@ -233,7 +237,8 @@ async fn loaded(host: &Host, caller: &CallerContext, target: &SessionRef) {
     assert!(
         result.is_ok(),
         "load did not finish: {:?}",
-        host.session_context(caller, target).await
+        host.session_context(caller, &SessionTarget::from(target))
+            .await
     );
 }
 async fn compacted(
@@ -243,7 +248,10 @@ async fn compacted(
 ) -> SessionContextSnapshot {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let context = host.session_context(caller, target).await.unwrap();
+            let context = host
+                .session_context(caller, &SessionTarget::from(target))
+                .await
+                .unwrap();
             if context
                 .data
                 .compaction
@@ -270,7 +278,8 @@ async fn empty_and_queued_context_is_meaningful_read_only_and_does_not_prepare_r
     host.session_pause(
         &caller,
         SessionControlRequest {
-            target: target.clone(),
+            target: target.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
         },
     )
@@ -282,9 +291,13 @@ async fn empty_and_queued_context_is_meaningful_read_only_and_does_not_prepare_r
         )
         .unwrap();
     }
-    let before = serde_json::to_value(host.session_state(&caller, &target).unwrap()).unwrap();
+    let before = serde_json::to_value(
+        host.session_state(&caller, &SessionTarget::from(&target))
+            .unwrap(),
+    )
+    .unwrap();
     let context = host
-        .session_context(&observer.caller(), &target)
+        .session_context(&observer.caller(), &SessionTarget::from(&target))
         .await
         .unwrap();
     assert_eq!(context.source.session_id, target.session_id);
@@ -311,7 +324,11 @@ async fn empty_and_queued_context_is_meaningful_read_only_and_does_not_prepare_r
         2
     );
     assert_eq!(
-        serde_json::to_value(host.session_state(&caller, &target).unwrap()).unwrap(),
+        serde_json::to_value(
+            host.session_state(&caller, &SessionTarget::from(&target))
+                .unwrap()
+        )
+        .unwrap(),
         before
     );
     assert_eq!(resources.resolves.load(Ordering::SeqCst), 0);
@@ -325,7 +342,7 @@ async fn empty_and_queued_context_is_meaningful_read_only_and_does_not_prepare_r
     let _: SessionContextSnapshot = serde_json::from_value(wire).unwrap();
     observer.close();
     assert_eq!(
-        host.session_context(&observer.caller(), &target)
+        host.session_context(&observer.caller(), &SessionTarget::from(&target))
             .await
             .unwrap_err()
             .kind(),
@@ -357,7 +374,10 @@ async fn usage_is_latest_complete_history_response_and_preserves_unknown_fields_
         )
         .unwrap();
         turn_finished(&host, &caller, &target, index + 1).await;
-        let context = host.session_context(&caller, &target).await.unwrap();
+        let context = host
+            .session_context(&caller, &SessionTarget::from(&target))
+            .await
+            .unwrap();
         assert_eq!(
             context.data.history.as_ref().unwrap().raw_items,
             2 * (index as u64 + 1)
@@ -411,7 +431,10 @@ async fn gated_active_and_continuation_bindings_remain_frozen_across_config_and_
     )
     .unwrap();
     entered(&old_model.entered).await;
-    let before = host.session_context(&caller, &target).await.unwrap();
+    let before = host
+        .session_context(&caller, &SessionTarget::from(&target))
+        .await
+        .unwrap();
     let original = before.data.active_turn.as_ref().unwrap();
     let turn_id = original.turn_id.clone();
     assert_eq!(
@@ -426,7 +449,8 @@ async fn gated_active_and_continuation_bindings_remain_frozen_across_config_and_
     host.session_update(
         &caller,
         SessionUpdateRequest {
-            target: target.clone(),
+            target: target.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
             expected_config_revision: 0,
             changes: SessionUpdateChanges {
@@ -473,7 +497,7 @@ async fn gated_active_and_continuation_bindings_remain_frozen_across_config_and_
     for _ in 0..10 {
         let context = tokio::time::timeout(
             Duration::from_secs(1),
-            host.session_context(&caller, &target),
+            host.session_context(&caller, &SessionTarget::from(&target)),
         )
         .await
         .unwrap()
@@ -490,7 +514,10 @@ async fn gated_active_and_continuation_bindings_remain_frozen_across_config_and_
     assert_eq!(new_resources.resolves.load(Ordering::SeqCst), 0);
     first.add_permits(1);
     entered(&old_model.entered).await;
-    let continuation = host.session_context(&caller, &target).await.unwrap();
+    let continuation = host
+        .session_context(&caller, &SessionTarget::from(&target))
+        .await
+        .unwrap();
     assert_eq!(continuation.data.history.as_ref().unwrap().raw_items, 3);
     assert_eq!(continuation.data.active_turn.unwrap().turn_id, turn_id);
     second.add_permits(1);
@@ -501,7 +528,10 @@ async fn gated_active_and_continuation_bindings_remain_frozen_across_config_and_
     )
     .unwrap();
     entered(&new_model.entered).await;
-    let context = host.session_context(&caller, &target).await.unwrap();
+    let context = host
+        .session_context(&caller, &SessionTarget::from(&target))
+        .await
+        .unwrap();
     let binding = context.data.active_turn.unwrap();
     assert_ne!(binding.turn_id, turn_id);
     assert_eq!(binding.config_revision, 1);
@@ -533,13 +563,10 @@ fn seed(path: &Path, pairs: usize, automatic: bool) -> (SessionRef, PathBuf) {
                 },
                 mode: StorageMode::Persistent,
                 config_revision: 3,
-                default_session_id: None,
             },
         ))
         .unwrap();
-    let store = agent
-        .session(session_id.clone(), StorageMode::Persistent)
-        .unwrap();
+    let store = host.session(session_id.clone(), StorageMode::Persistent);
     store
         .create(&SessionRecord::new(
             session_id.clone(),
@@ -565,7 +592,9 @@ fn seed(path: &Path, pairs: usize, automatic: bool) -> (SessionRef, PathBuf) {
                 parent: None,
                 delegation_root: None,
                 closed: None,
-                external_session: None,
+                binding_revision: 0,
+                external_continuity: minicore_host_protocol::ExternalContinuity::None {},
+                legacy_origin: None,
                 external_context: None,
             },
         ))
@@ -613,6 +642,7 @@ fn seed(path: &Path, pairs: usize, automatic: bool) -> (SessionRef, PathBuf) {
             }),
         });
         entries.push(HistoryEntry::TurnFinished {
+            remote_delivery: None,
             finished_at: minicore_host_protocol::Timestamp::now(),
             requests: 1,
             tool_rounds: 0,
@@ -673,8 +703,15 @@ async fn cold_history_is_unknown_until_explicit_load_and_retained_across_unload(
     let (host, connection) = persistent(dir.path(), resources.clone()).await;
     let caller = connection.caller();
     let bytes = read_history_bytes(&path).unwrap();
-    let state = serde_json::to_value(host.session_state(&caller, &target).unwrap()).unwrap();
-    let cold = host.session_context(&caller, &target).await.unwrap();
+    let state = serde_json::to_value(
+        host.session_state(&caller, &SessionTarget::from(&target))
+            .unwrap(),
+    )
+    .unwrap();
+    let cold = host
+        .session_context(&caller, &SessionTarget::from(&target))
+        .await
+        .unwrap();
     assert!(cold.data.history.is_none());
     assert!(!cold.data.history_loaded);
     assert!(cold.data.load_id.is_none());
@@ -685,13 +722,20 @@ async fn cold_history_is_unknown_until_explicit_load_and_retained_across_unload(
         serde_json::Value::Null
     );
     assert_eq!(
-        serde_json::to_value(host.session_state(&caller, &target).unwrap()).unwrap(),
+        serde_json::to_value(
+            host.session_state(&caller, &SessionTarget::from(&target))
+                .unwrap()
+        )
+        .unwrap(),
         state
     );
     assert_eq!(resources.resolves.load(Ordering::SeqCst), 0);
     // Query repeatedly while the real load runs. No competing file lock is taken.
     loaded(&host, &caller, &target).await;
-    let warm = host.session_context(&caller, &target).await.unwrap();
+    let warm = host
+        .session_context(&caller, &SessionTarget::from(&target))
+        .await
+        .unwrap();
     assert!(warm.data.history_loaded);
     let history = warm.data.history.as_ref().unwrap();
     assert_eq!(history.raw_items, 4);
@@ -709,22 +753,29 @@ async fn cold_history_is_unknown_until_explicit_load_and_retained_across_unload(
     host.session_unload(
         &caller,
         SessionControlRequest {
-            target: target.clone(),
+            target: target.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
         },
     )
     .unwrap();
-    let unloaded = host.session_context(&caller, &target).await.unwrap();
+    let unloaded = host
+        .session_context(&caller, &SessionTarget::from(&target))
+        .await
+        .unwrap();
     assert!(!unloaded.data.history_loaded);
     assert!(unloaded.data.load_id.is_none());
     assert!(unloaded.data.history.is_none());
     loaded(&host, &caller, &target).await;
-    let reloaded = host.session_context(&caller, &target).await.unwrap();
+    let reloaded = host
+        .session_context(&caller, &SessionTarget::from(&target))
+        .await
+        .unwrap();
     assert_eq!(reloaded.data.history.as_ref().unwrap().raw_items, 4);
     assert_ne!(reloaded.data.load_id.unwrap(), old_load);
     assert_eq!(read_history_bytes(path).unwrap(), bytes);
     assert!(
-        host.session_state(&caller, &target)
+        host.session_state(&caller, &SessionTarget::from(&target))
             .unwrap()
             .data
             .active_turn_id
@@ -742,7 +793,7 @@ async fn empty_persistent_context_is_unknown_before_load_and_known_empty_afterwa
     let (host, connection) = persistent(dir.path(), resources.clone()).await;
     let caller = connection.caller();
     assert!(
-        host.session_context(&caller, &target)
+        host.session_context(&caller, &SessionTarget::from(&target))
             .await
             .unwrap()
             .data
@@ -750,7 +801,10 @@ async fn empty_persistent_context_is_unknown_before_load_and_known_empty_afterwa
             .is_none()
     );
     loaded(&host, &caller, &target).await;
-    let loaded = host.session_context(&caller, &target).await.unwrap();
+    let loaded = host
+        .session_context(&caller, &SessionTarget::from(&target))
+        .await
+        .unwrap();
     let history = loaded.data.history.as_ref().unwrap();
     assert_eq!(history.raw_items, 0);
     assert_eq!(history.effective_items, 0);
@@ -768,28 +822,43 @@ async fn cold_corruption_remains_uninspected_until_load_and_then_returns_actual_
     let (host, connection) = persistent(dir.path(), resources.clone()).await;
     let caller = connection.caller();
     std::fs::write(&path, b"{corrupt partial record").unwrap();
-    let state = serde_json::to_value(host.session_state(&caller, &target).unwrap()).unwrap();
-    let cold = host.session_context(&caller, &target).await.unwrap();
+    let state = serde_json::to_value(
+        host.session_state(&caller, &SessionTarget::from(&target))
+            .unwrap(),
+    )
+    .unwrap();
+    let cold = host
+        .session_context(&caller, &SessionTarget::from(&target))
+        .await
+        .unwrap();
     assert!(
         cold.data.history.is_none(),
         "unknown file is not validated or treated as empty"
     );
     assert!(cold.data.block_reason.is_none());
     assert_eq!(
-        serde_json::to_value(host.session_state(&caller, &target).unwrap()).unwrap(),
+        serde_json::to_value(
+            host.session_state(&caller, &SessionTarget::from(&target))
+                .unwrap()
+        )
+        .unwrap(),
         state
     );
     host.session_load(
         &caller,
         SessionControlRequest {
-            target: target.clone(),
+            target: target.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
         },
     )
     .unwrap();
     let failed = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let context = host.session_context(&caller, &target).await.unwrap();
+            let context = host
+                .session_context(&caller, &SessionTarget::from(&target))
+                .await
+                .unwrap();
             if context.data.block_reason.is_some() {
                 break context;
             }
@@ -820,7 +889,8 @@ async fn failed_reload_retains_old_context_but_never_claims_it_is_valid_for_exec
     host.session_unload(
         &caller,
         SessionControlRequest {
-            target: target.clone(),
+            target: target.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
         },
     )
@@ -832,14 +902,18 @@ async fn failed_reload_retains_old_context_but_never_claims_it_is_valid_for_exec
     host.session_load(
         &caller,
         SessionControlRequest {
-            target: target.clone(),
+            target: target.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
         },
     )
     .unwrap();
     let failed = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let context = host.session_context(&caller, &target).await.unwrap();
+            let context = host
+                .session_context(&caller, &SessionTarget::from(&target))
+                .await
+                .unwrap();
             if context.data.block_reason.is_some() {
                 break context;
             }
@@ -873,7 +947,8 @@ async fn manual_compaction_queries_keep_original_history_until_commit_and_do_not
     host.session_pause(
         &caller,
         SessionControlRequest {
-            target: target.clone(),
+            target: target.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
         },
     )
@@ -882,7 +957,8 @@ async fn manual_compaction_queries_keep_original_history_until_commit_and_do_not
     host.session_compact(
         &caller,
         CompactRequest {
-            target: target.clone(),
+            target: target.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: operation_id.clone(),
         },
     )
@@ -892,7 +968,7 @@ async fn manual_compaction_queries_keep_original_history_until_commit_and_do_not
     for _ in 0..10 {
         let during = tokio::time::timeout(
             Duration::from_secs(1),
-            host.session_context(&caller, &target),
+            host.session_context(&caller, &SessionTarget::from(&target)),
         )
         .await
         .unwrap()
@@ -908,7 +984,7 @@ async fn manual_compaction_queries_keep_original_history_until_commit_and_do_not
     host.send(&caller, SendMessage::new(queued.clone(), target.clone()))
         .unwrap();
     assert_eq!(
-        host.session_context(&caller, &target)
+        host.session_context(&caller, &SessionTarget::from(&target))
             .await
             .unwrap()
             .data
@@ -970,13 +1046,14 @@ async fn manual_compaction_queries_keep_original_history_until_commit_and_do_not
     host.session_unload(
         &caller,
         SessionControlRequest {
-            target: target.clone(),
+            target: target.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
         },
     )
     .unwrap();
     assert!(
-        host.session_context(&caller, &target)
+        host.session_context(&caller, &SessionTarget::from(&target))
             .await
             .unwrap()
             .data
@@ -984,7 +1061,10 @@ async fn manual_compaction_queries_keep_original_history_until_commit_and_do_not
             .is_none()
     );
     loaded(&host, &caller, &target).await;
-    let reloaded = host.session_context(&caller, &target).await.unwrap();
+    let reloaded = host
+        .session_context(&caller, &SessionTarget::from(&target))
+        .await
+        .unwrap();
     let reloaded_projection = reloaded
         .data
         .history
@@ -998,7 +1078,8 @@ async fn manual_compaction_queries_keep_original_history_until_commit_and_do_not
     host.input_remove(
         &caller,
         InputRemoveRequest {
-            target: target.clone(),
+            target: target.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
             message_id: queued.message_id.clone(),
             expected_controller_revision: None,
@@ -1010,13 +1091,13 @@ async fn manual_compaction_queries_keep_original_history_until_commit_and_do_not
     drop(host);
     let (reopened, connection) = persistent(dir.path(), resources.clone()).await;
     let cold = reopened
-        .session_context(&connection.caller(), &target)
+        .session_context(&connection.caller(), &SessionTarget::from(&target))
         .await
         .unwrap();
     assert!(cold.data.history.is_none());
     loaded(&reopened, &connection.caller(), &target).await;
     let restored = reopened
-        .session_context(&connection.caller(), &target)
+        .session_context(&connection.caller(), &SessionTarget::from(&target))
         .await
         .unwrap();
     assert_eq!(
@@ -1056,7 +1137,8 @@ async fn automatic_compaction_context_is_owned_by_active_turn_and_query_never_la
     host.session_resume(
         &caller,
         SessionControlRequest {
-            target: target.clone(),
+            target: target.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
         },
     )
@@ -1070,13 +1152,19 @@ async fn automatic_compaction_context_is_owned_by_active_turn_and_query_never_la
     )
     .unwrap();
     entered(&model.utility_entered).await;
-    let initial = host.session_context(&caller, &target).await.unwrap();
+    let initial = host
+        .session_context(&caller, &SessionTarget::from(&target))
+        .await
+        .unwrap();
     let binding = initial.data.active_turn.as_ref().unwrap();
     assert!(
         matches!(&initial.data.compaction.as_ref().unwrap().source, CompactionSource::Automatic { turn_id, load_id, .. } if turn_id == &binding.turn_id && load_id == &binding.load_id)
     );
     for _ in 0..10 {
-        let snapshot = host.session_context(&caller, &target).await.unwrap();
+        let snapshot = host
+            .session_context(&caller, &SessionTarget::from(&target))
+            .await
+            .unwrap();
         assert_eq!(
             snapshot.data.history.as_ref().unwrap().raw_items,
             7,
@@ -1088,7 +1176,10 @@ async fn automatic_compaction_context_is_owned_by_active_turn_and_query_never_la
     assert_eq!(model.calls.load(Ordering::SeqCst), 0);
     gate.add_permits(100);
     turn_finished(&host, &caller, &target, 1).await;
-    let finished = host.session_context(&caller, &target).await.unwrap();
+    let finished = host
+        .session_context(&caller, &SessionTarget::from(&target))
+        .await
+        .unwrap();
     assert_eq!(finished.data.history.as_ref().unwrap().raw_items, 8);
     assert!(finished.data.history.as_ref().unwrap().projection.is_some());
     assert_eq!(
@@ -1124,7 +1215,8 @@ async fn automatic_compaction_on_continuation_uses_public_response_index_everywh
     host.session_update(
         &caller,
         SessionUpdateRequest {
-            target: target.clone(),
+            target: target.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
             expected_config_revision: 0,
             changes: SessionUpdateChanges {
@@ -1150,7 +1242,7 @@ async fn automatic_compaction_on_continuation_uses_public_response_index_everywh
     .unwrap();
     entered(&model.entered).await;
     let turn = host
-        .session_state(&caller, &target)
+        .session_state(&caller, &SessionTarget::from(&target))
         .unwrap()
         .data
         .active_turn_id
@@ -1166,8 +1258,13 @@ async fn automatic_compaction_on_continuation_uses_public_response_index_everywh
     .unwrap();
     first.add_permits(1);
     entered(&model.utility_entered).await;
-    let context = host.session_context(&caller, &target).await.unwrap();
-    let state = host.session_state(&caller, &target).unwrap();
+    let context = host
+        .session_context(&caller, &SessionTarget::from(&target))
+        .await
+        .unwrap();
+    let state = host
+        .session_state(&caller, &SessionTarget::from(&target))
+        .unwrap();
     let source = serde_json::to_value(&context.data.compaction.as_ref().unwrap().source).unwrap();
     assert_eq!(source["turn_id"], serde_json::json!(turn));
     assert_eq!(
@@ -1186,7 +1283,6 @@ async fn automatic_compaction_on_continuation_uses_public_response_index_everywh
             &caller,
             SubscribeRequest {
                 scope: SubscriptionScope::Session {
-                    agent_id: target.agent_id.clone(),
                     session_id: target.session_id.clone(),
                 },
                 categories: BTreeSet::from([EventCategory::State]),
@@ -1207,12 +1303,15 @@ async fn automatic_compaction_on_continuation_uses_public_response_index_everywh
     assert_eq!(serde_json::to_value(observed).unwrap(), source);
     utility.add_permits(100);
     turn_finished(&host, &caller, &target, 1).await;
-    let finished = host.session_context(&caller, &target).await.unwrap();
+    let finished = host
+        .session_context(&caller, &SessionTarget::from(&target))
+        .await
+        .unwrap();
     let work = finished.data.compaction.as_ref().unwrap();
     assert_eq!(serde_json::to_value(&work.source).unwrap(), source);
     assert_eq!(work.utility_usage.first().unwrap().request_index, 1);
     assert_eq!(
-        host.turn_result_snapshot(&caller, &target, &turn)
+        host.turn_result_snapshot(&caller, &SessionTarget::from(&target), &turn)
             .await
             .unwrap()
             .info()
@@ -1268,7 +1367,6 @@ async fn accepted_history_and_save_are_published_together(mode: StorageMode) {
             &caller,
             SubscribeRequest {
                 scope: SubscriptionScope::Session {
-                    agent_id: target.agent_id.clone(),
                     session_id: target.session_id.clone(),
                 },
                 categories: BTreeSet::from([EventCategory::State, EventCategory::Completion]),
@@ -1285,7 +1383,10 @@ async fn accepted_history_and_save_are_published_together(mode: StorageMode) {
     .unwrap();
     for response_index in 0..2 {
         entered(&model.entered).await;
-        let context = host.session_context(&caller, &target).await.unwrap();
+        let context = host
+            .session_context(&caller, &SessionTarget::from(&target))
+            .await
+            .unwrap();
         let history = context.data.history.as_ref().unwrap();
         assert_eq!(history.raw_items, response_index * 2 + 1);
         assert_eq!(history.position, response_index * 2 + 1);
@@ -1312,7 +1413,10 @@ async fn accepted_history_and_save_are_published_together(mode: StorageMode) {
         }
     }
     turn_finished(&host, &caller, &target, 1).await;
-    let context = host.session_context(&caller, &target).await.unwrap();
+    let context = host
+        .session_context(&caller, &SessionTarget::from(&target))
+        .await
+        .unwrap();
     let history = context.data.history.unwrap();
     assert_eq!(history.raw_items, 4);
     assert_eq!(history.position, 5);
@@ -1351,7 +1455,10 @@ async fn incomplete_model_output_is_not_complete_context_history_and_reclaimed_i
     )
     .unwrap();
     turn_finished(&host, &caller, &target, 1).await;
-    let context = host.session_context(&caller, &target).await.unwrap();
+    let context = host
+        .session_context(&caller, &SessionTarget::from(&target))
+        .await
+        .unwrap();
     assert_eq!(context.data.history.as_ref().unwrap().raw_items, 1);
     assert!(
         context
@@ -1365,7 +1472,7 @@ async fn incomplete_model_output_is_not_complete_context_history_and_reclaimed_i
     let history = host
         .history_read(
             &caller,
-            &target,
+            &SessionTarget::from(&target),
             &HistoryReadRequest {
                 direction: minicore_host_protocol::HistoryDirection::Forward,
                 cursor: None,
@@ -1384,14 +1491,18 @@ async fn incomplete_model_output_is_not_complete_context_history_and_reclaimed_i
     host.session_close(
         &caller,
         SessionCloseRequest {
-            target: target.clone(),
+            target: target.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
         },
     )
     .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            match host.session_context(&caller, &target).await {
+            match host
+                .session_context(&caller, &SessionTarget::from(&target))
+                .await
+            {
                 Err(fault) => {
                     assert!(matches!(
                         fault.kind(),

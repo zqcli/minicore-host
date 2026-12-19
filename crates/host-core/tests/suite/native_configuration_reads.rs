@@ -40,13 +40,10 @@ fn explicit_empty_and_omitted_native_instructions_remain_readable() {
                 },
                 mode: StorageMode::Persistent,
                 config_revision: 0,
-                default_session_id: None,
             },
         ))
         .unwrap();
-    let session = agent
-        .session(SessionId::new().unwrap(), StorageMode::Persistent)
-        .unwrap();
+    let session = host.session(SessionId::new().unwrap(), StorageMode::Persistent);
     let created = Timestamp::now();
     session
         .create(&SessionRecord::new(
@@ -69,7 +66,9 @@ fn explicit_empty_and_omitted_native_instructions_remain_readable() {
                 parent: None,
                 delegation_root: None,
                 closed: None,
-                external_session: None,
+                binding_revision: 0,
+                external_continuity: minicore_host_protocol::ExternalContinuity::None {},
+                legacy_origin: None,
                 external_context: None,
             },
         ))

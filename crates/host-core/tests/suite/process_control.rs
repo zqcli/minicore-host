@@ -30,7 +30,6 @@ fn creation() -> AgentCreate {
         name: "Process fixture".into(),
         mode: StorageMode::Persistent,
         config: AgentConfig::default(),
-        default_session: None,
         initial_message: None,
     }
 }
@@ -121,7 +120,8 @@ async fn cancelled_wait_and_repeated_graceful_preserve_paused_backlog_until_expl
     host.session_pause(
         &client.caller(),
         SessionControlRequest {
-            target: target.clone(),
+            target: target.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
         },
     )

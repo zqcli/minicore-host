@@ -184,7 +184,7 @@ async fn same_text_user_and_peer_keep_actual_source_reply_and_bytes_across_resta
     let readable_before = host
         .history_read(
             &caller,
-            &target,
+            &SessionTarget::from(&target),
             &HistoryReadRequest {
                 direction: minicore_host_protocol::HistoryDirection::Forward,
                 cursor: None,
@@ -246,7 +246,7 @@ async fn same_text_user_and_peer_keep_actual_source_reply_and_bytes_across_resta
     let cold = reopened
         .history_read(
             &caller,
-            &target,
+            &SessionTarget::from(&target),
             &HistoryReadRequest {
                 direction: minicore_host_protocol::HistoryDirection::Forward,
                 cursor: None,
@@ -274,7 +274,7 @@ async fn same_text_user_and_peer_keep_actual_source_reply_and_bytes_across_resta
     assert_eq!(cold_val, readable_val);
     assert!(
         !reopened
-            .session_context(&caller, &target)
+            .session_context(&caller, &SessionTarget::from(&target))
             .await
             .unwrap()
             .data
@@ -761,7 +761,7 @@ async fn stored_partial_is_not_fabricated_into_later_complete_model_context() {
     let first = settled(&host, &caller, &target, 1).await.remove(0);
     assert_eq!(first.outcome, Some(TurnOutcome::Failed));
     let result = host
-        .turn_result_snapshot(&caller, &target, &first.id)
+        .turn_result_snapshot(&caller, &SessionTarget::from(&target), &first.id)
         .await
         .unwrap();
     assert_eq!(result.partials().len(), 1);
@@ -776,7 +776,8 @@ async fn stored_partial_is_not_fabricated_into_later_complete_model_context() {
     host.session_resume(
         &caller,
         SessionControlRequest {
-            target: target.clone(),
+            target: target.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
         },
     )

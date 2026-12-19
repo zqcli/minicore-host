@@ -67,6 +67,7 @@ impl ResourceResolver for Resources {
                 tools.register_arc(Arc::clone(tool));
             }
             Ok(BoundResources {
+                replay_origin: None,
                 execution: ExecutionConfig::new(
                     Arc::clone(&self.model),
                     RuntimeReasoning::Auto,
@@ -138,7 +139,6 @@ async fn agent(host: &Arc<Host>, caller: &CallerContext) -> SessionRef {
                 name: "observation fixture".into(),
                 mode: StorageMode::Memory,
                 config: AgentConfig::default(),
-                default_session: None,
                 initial_message: None,
             },
         )
@@ -181,7 +181,6 @@ fn subscribe(
 }
 fn session_scope(target: &SessionRef) -> SubscriptionScope {
     SubscriptionScope::Session {
-        agent_id: target.agent_id.clone(),
         session_id: target.session_id.clone(),
     }
 }
@@ -274,7 +273,13 @@ async fn initial_watermark_and_fixed_utf8_reads_stitch_real_output() {
             .any(|p| p.channel == "text" && p.end == 8)
     );
     let first = host
-        .turn_output_read(&caller, &target, &source.turn.turn_id, 0, &read(0, 8, 1))
+        .turn_output_read(
+            &caller,
+            &SessionTarget::from(&target),
+            &source.turn.turn_id,
+            0,
+            &read(0, 8, 1),
+        )
         .unwrap();
     assert_eq!(first.data.text, "中");
     assert_eq!(first.data.end, 3);
@@ -282,15 +287,27 @@ async fn initial_watermark_and_fixed_utf8_reads_stitch_real_output() {
     events[0].send(ModelEvent::text_delta("尾")).unwrap();
     delta(&mut sub).await;
     let fixed = host
-        .turn_output_read(&caller, &target, &source.turn.turn_id, 0, &read(3, 8, 100))
+        .turn_output_read(
+            &caller,
+            &SessionTarget::from(&target),
+            &source.turn.turn_id,
+            0,
+            &read(3, 8, 100),
+        )
         .unwrap();
     assert_eq!(fixed.data.text, "🙂a");
     assert!(!fixed.data.has_more);
     assert_eq!(fixed.data.end, 8);
     assert_eq!(
-        host.turn_output_read(&caller, &target, &source.turn.turn_id, 0, &read(1, 8, 2))
-            .unwrap_err()
-            .kind(),
+        host.turn_output_read(
+            &caller,
+            &SessionTarget::from(&target),
+            &source.turn.turn_id,
+            0,
+            &read(1, 8, 2)
+        )
+        .unwrap_err()
+        .kind(),
         Some(FaultKind::SessionOutputRangeInvalid)
     );
     events[0]
@@ -301,11 +318,23 @@ async fn initial_watermark_and_fixed_utf8_reads_stitch_real_output() {
     let ended = finish(&mut sub).await;
     assert_eq!(ended.turn_id, source.turn.turn_id);
     let tail = host
-        .turn_output_read(&caller, &target, &source.turn.turn_id, 0, &read(8, 11, 1))
+        .turn_output_read(
+            &caller,
+            &SessionTarget::from(&target),
+            &source.turn.turn_id,
+            0,
+            &read(8, 11, 1),
+        )
         .unwrap();
     assert_eq!(tail.data.text, "尾");
     let empty = host
-        .turn_output_read(&caller, &target, &source.turn.turn_id, 0, &read(11, 11, 1))
+        .turn_output_read(
+            &caller,
+            &SessionTarget::from(&target),
+            &source.turn.turn_id,
+            0,
+            &read(11, 11, 1),
+        )
         .unwrap();
     assert_eq!(empty.data.text, "");
     assert!(!empty.data.has_more);
@@ -408,7 +437,9 @@ async fn subscription_cleanup_is_connection_bound_and_old_ids_do_not_end_new_sco
         Some(FaultKind::HostAccessInvalid)
     );
     complete(&events[0], " continues");
-    let mut states = host.session_states(&caller, &target).unwrap();
+    let mut states = host
+        .session_states(&caller, &SessionTarget::from(&target))
+        .unwrap();
     loop {
         if states.snapshot().unwrap().data.last_result.is_some() {
             break;
@@ -417,10 +448,16 @@ async fn subscription_cleanup_is_connection_bound_and_old_ids_do_not_end_new_sco
     }
     let turn_id = states.snapshot().unwrap().data.last_result.unwrap().turn_id;
     assert_eq!(
-        host.turn_output_read(&caller, &target, &turn_id, 0, &read(0, 14, 100))
-            .unwrap()
-            .data
-            .text,
+        host.turn_output_read(
+            &caller,
+            &SessionTarget::from(&target),
+            &turn_id,
+            0,
+            &read(0, 14, 100)
+        )
+        .unwrap()
+        .data
+        .text,
         "live continues"
     );
 }
@@ -448,17 +485,29 @@ async fn response_indices_continue_across_internal_loops_in_one_turn() {
     assert_eq!((first.response_index, second.response_index), (0, 1));
     finish(&mut sub).await;
     assert_eq!(
-        host.turn_output_read(&caller, &target, &first.turn.turn_id, 0, &read(0, 5, 100))
-            .unwrap()
-            .data
-            .text,
+        host.turn_output_read(
+            &caller,
+            &SessionTarget::from(&target),
+            &first.turn.turn_id,
+            0,
+            &read(0, 5, 100)
+        )
+        .unwrap()
+        .data
+        .text,
         "first"
     );
     assert_eq!(
-        host.turn_output_read(&caller, &target, &first.turn.turn_id, 1, &read(0, 6, 100))
-            .unwrap()
-            .data
-            .text,
+        host.turn_output_read(
+            &caller,
+            &SessionTarget::from(&target),
+            &first.turn.turn_id,
+            1,
+            &read(0, 6, 100)
+        )
+        .unwrap()
+        .data
+        .text,
         "second"
     );
 }
@@ -555,7 +604,7 @@ async fn real_tool_process_output_and_complete_results_have_separate_owners() {
         send(&host, &caller, &target, MessageMode::FollowUp);
         starts.recv().await.unwrap();
         let active = host
-            .session_state(&caller, &target)
+            .session_state(&caller, &SessionTarget::from(&target))
             .unwrap()
             .data
             .active_turn_id
@@ -598,13 +647,15 @@ async fn real_tool_process_output_and_complete_results_have_separate_owners() {
             turn_id: source.turn.turn_id.clone(),
             tool_call_id: source.tool_call_id.clone(),
         };
-        let current = host.toolcall_get(&caller, &target, &tool_ref).unwrap();
+        let current = host
+            .toolcall_get(&caller, &SessionTarget::from(&target), &tool_ref)
+            .unwrap();
         assert_eq!(current.data.arguments, serde_json::json!({"path":path}));
         assert!(current.data.result.is_none());
         let before = host
             .toolcall_output_read(
                 &caller,
-                &target,
+                &SessionTarget::from(&target),
                 &tool_ref,
                 &TextReadRequest {
                     channel: "stdout".into(),
@@ -649,7 +700,7 @@ async fn real_tool_process_output_and_complete_results_have_separate_owners() {
         assert_eq!(
             host.toolcall_output_read(
                 &caller,
-                &target,
+                &SessionTarget::from(&target),
                 &tool_ref,
                 &TextReadRequest {
                     channel: "stdout".into(),
@@ -696,7 +747,7 @@ async fn real_tool_process_output_and_complete_results_have_separate_owners() {
         );
     }
     assert!(
-        host.toolcall_get(&caller, &target, &turns[0])
+        host.toolcall_get(&caller, &SessionTarget::from(&target), &turns[0])
             .unwrap()
             .data
             .result
@@ -712,7 +763,9 @@ async fn retained_subscription_does_not_retain_reclaimed_source() {
     send(&host, &caller, &target, MessageMode::FollowUp);
     starts.recv().await.unwrap();
     complete(&events[0], "retained by owner");
-    let mut state = host.session_states(&caller, &target).unwrap();
+    let mut state = host
+        .session_states(&caller, &SessionTarget::from(&target))
+        .unwrap();
     loop {
         if state.snapshot().unwrap().data.last_result.is_some() {
             break;
@@ -734,16 +787,23 @@ async fn retained_subscription_does_not_retain_reclaimed_source() {
             .any(|p| p.end == 17)
     );
     assert_eq!(
-        host.turn_output_read(&caller, &target, &turn_id, 0, &read(0, 17, 100))
-            .unwrap()
-            .data
-            .text,
+        host.turn_output_read(
+            &caller,
+            &SessionTarget::from(&target),
+            &turn_id,
+            0,
+            &read(0, 17, 100)
+        )
+        .unwrap()
+        .data
+        .text,
         "retained by owner"
     );
     host.session_close(
         &caller,
         SessionCloseRequest {
-            target: target.clone(),
+            target: target.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
         },
     )
@@ -763,8 +823,14 @@ async fn retained_subscription_does_not_retain_reclaimed_source() {
     .await
     .unwrap();
     assert!(
-        host.turn_output_read(&caller, &target, &turn_id, 0, &read(0, 17, 100))
-            .is_err()
+        host.turn_output_read(
+            &caller,
+            &SessionTarget::from(&target),
+            &turn_id,
+            0,
+            &read(0, 17, 100)
+        )
+        .is_err()
     );
     drop(retained);
 }
@@ -784,7 +850,9 @@ async fn finished_snapshot_and_delayed_output_reader_keep_original_source_bytes(
     send(&host, &caller, &target, MessageMode::FollowUp);
     // A slow subscriber can read its queued deltas after the authoritative
     // Turn snapshot has finished. Delivery does not own completion.
-    let mut states = host.session_states(&caller, &target).unwrap();
+    let mut states = host
+        .session_states(&caller, &SessionTarget::from(&target))
+        .unwrap();
     while states.snapshot().unwrap().data.last_result.is_none() {
         states.changed().await.unwrap();
     }
@@ -804,7 +872,7 @@ async fn finished_snapshot_and_delayed_output_reader_keep_original_source_bytes(
     assert_eq!(
         host.turn_output_read(
             &caller,
-            &target,
+            &SessionTarget::from(&target),
             &tail.turn.turn_id,
             0,
             &read(0, delta.end, 100)
@@ -868,6 +936,7 @@ impl ResourceResolver for RetryResources {
                 ..ExecutionOptions::default()
             };
             Ok(BoundResources {
+                replay_origin: None,
                 execution: ExecutionConfig::new(
                     self.model.clone(),
                     RuntimeReasoning::Auto,
@@ -923,7 +992,7 @@ async fn retry_state(
                 .as_ref()
                 .is_some_and(|retry| retry.is_requesting() == requesting)
         {
-            return (source, data);
+            return (source, *data);
         }
     }
 }
@@ -971,7 +1040,8 @@ async fn retry_wait_cancel_clears_authoritative_state_without_starting_attempt_t
     host.turn_cancel(
         &caller,
         TurnCancelRequest {
-            target: target.clone(),
+            target: target.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
             turn_id: source.turn_id.clone(),
             keep_inbox: false,
@@ -1018,10 +1088,16 @@ async fn retry_requesting_and_clear_use_original_response_and_actual_attempts() 
         }
     }
     assert_eq!(
-        host.turn_output_read(&caller, &target, &source.turn_id, 0, &read(0, 9, 100))
-            .unwrap()
-            .data
-            .text,
+        host.turn_output_read(
+            &caller,
+            &SessionTarget::from(&target),
+            &source.turn_id,
+            0,
+            &read(0, 9, 100)
+        )
+        .unwrap()
+        .data
+        .text,
         "recovered"
     );
 }
@@ -1096,7 +1172,9 @@ async fn interaction_observation_uses_actual_request_and_cancel_settlement() {
     };
     assert_eq!(id.as_str().len(), 20);
     assert!(!id.as_str().starts_with("int_"));
-    let mut states = host.session_states(&caller, &target).unwrap();
+    let mut states = host
+        .session_states(&caller, &SessionTarget::from(&target))
+        .unwrap();
     while states
         .snapshot()
         .unwrap()
@@ -1116,7 +1194,8 @@ async fn interaction_observation_uses_actual_request_and_cancel_settlement() {
     host.turn_cancel(
         &caller,
         TurnCancelRequest {
-            target: target.clone(),
+            target: target.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
             turn_id: source.turn.turn_id.clone(),
             keep_inbox: false,
@@ -1138,7 +1217,7 @@ async fn interaction_observation_uses_actual_request_and_cancel_settlement() {
     }
     finish(&mut sub).await;
     assert!(
-        host.session_state(&caller, &target)
+        host.session_state(&caller, &SessionTarget::from(&target))
             .unwrap()
             .data
             .pending_interactions
@@ -1186,7 +1265,6 @@ async fn history_pages_read_real_saved_content_without_recreating_old_execution(
                 name: "saved".into(),
                 mode: StorageMode::Persistent,
                 config: AgentConfig::default(),
-                default_session: None,
                 initial_message: None,
             },
         )
@@ -1208,7 +1286,7 @@ async fn history_pages_read_real_saved_content_without_recreating_old_execution(
     let first = host
         .history_read(
             &caller,
-            &target,
+            &SessionTarget::from(&target),
             &HistoryReadRequest {
                 direction: minicore_host_protocol::HistoryDirection::Forward,
                 cursor: None,
@@ -1224,7 +1302,7 @@ async fn history_pages_read_real_saved_content_without_recreating_old_execution(
     let second = host
         .history_read(
             &caller,
-            &target,
+            &SessionTarget::from(&target),
             &HistoryReadRequest {
                 direction: minicore_host_protocol::HistoryDirection::Forward,
                 cursor: Some(old_cursor.clone()),
@@ -1239,7 +1317,7 @@ async fn history_pages_read_real_saved_content_without_recreating_old_execution(
     let terminal = host
         .history_read(
             &caller,
-            &target,
+            &SessionTarget::from(&target),
             &HistoryReadRequest {
                 direction: HistoryDirection::Forward,
                 cursor: second.data.next_cursor,
@@ -1249,7 +1327,7 @@ async fn history_pages_read_real_saved_content_without_recreating_old_execution(
         .await
         .unwrap();
     assert!(
-        matches!(&terminal.data.items[0].item, HistoryItemData::TurnFinished { terminal } if terminal.requests == 1)
+        matches!(&terminal.data.items[0].item, HistoryItemData::TurnFinished { terminal, .. } if terminal.requests == 1)
     );
     assert_eq!(terminal.data.upper_bound, 3);
     assert!(terminal.data.next_cursor.is_none());
@@ -1294,7 +1372,7 @@ async fn history_pages_read_real_saved_content_without_recreating_old_execution(
     let caller = reader.caller();
     assert_eq!(
         reopened
-            .session_state(&caller, &target)
+            .session_state(&caller, &SessionTarget::from(&target))
             .unwrap()
             .data
             .residency,
@@ -1304,7 +1382,7 @@ async fn history_pages_read_real_saved_content_without_recreating_old_execution(
         reopened
             .history_read(
                 &caller,
-                &target,
+                &SessionTarget::from(&target),
                 &HistoryReadRequest {
                     direction: minicore_host_protocol::HistoryDirection::Forward,
                     cursor: Some(old_cursor),
@@ -1319,7 +1397,7 @@ async fn history_pages_read_real_saved_content_without_recreating_old_execution(
     let page = reopened
         .history_read(
             &caller,
-            &target,
+            &SessionTarget::from(&target),
             &HistoryReadRequest {
                 direction: minicore_host_protocol::HistoryDirection::Forward,
                 cursor: None,
@@ -1332,7 +1410,7 @@ async fn history_pages_read_real_saved_content_without_recreating_old_execution(
     assert!(page.data.next_cursor.is_none());
     assert_eq!(
         reopened
-            .session_state(&caller, &target)
+            .session_state(&caller, &SessionTarget::from(&target))
             .unwrap()
             .data
             .residency,
@@ -1340,7 +1418,7 @@ async fn history_pages_read_real_saved_content_without_recreating_old_execution(
     );
     assert!(
         reopened
-            .session_state(&caller, &target)
+            .session_state(&caller, &SessionTarget::from(&target))
             .unwrap()
             .data
             .active_turn_id
@@ -1348,7 +1426,13 @@ async fn history_pages_read_real_saved_content_without_recreating_old_execution(
     );
     assert_eq!(
         reopened
-            .turn_output_read(&caller, &target, &original.turn_id, 0, &read(0, 4, 4))
+            .turn_output_read(
+                &caller,
+                &SessionTarget::from(&target),
+                &original.turn_id,
+                0,
+                &read(0, 4, 4)
+            )
             .unwrap_err()
             .kind(),
         Some(FaultKind::SessionTurnNotFound)
@@ -1475,7 +1559,8 @@ async fn session_pause_halts_active_turn_between_tool_and_next_model_step_and_re
         .session_pause(
             &caller,
             SessionControlRequest {
-                target: target.clone(),
+                target: target.session_id.clone().into(),
+                binding: BindingExpectation::Current {},
                 operation_id: OperationId::new().unwrap(),
             },
         )
@@ -1513,7 +1598,8 @@ async fn session_pause_halts_active_turn_between_tool_and_next_model_step_and_re
         .session_resume(
             &caller,
             SessionControlRequest {
-                target: target.clone(),
+                target: target.session_id.clone().into(),
+                binding: BindingExpectation::Current {},
                 operation_id: OperationId::new().unwrap(),
             },
         )
@@ -1526,7 +1612,7 @@ async fn session_pause_halts_active_turn_between_tool_and_next_model_step_and_re
     complete(&events[1], "resumed and done");
     let finished = finish(&mut sub).await;
     let snapshot = host
-        .turn_result_snapshot(&caller, &target, &finished.turn_id)
+        .turn_result_snapshot(&caller, &SessionTarget::from(&target), &finished.turn_id)
         .await
         .unwrap();
     let turn = snapshot.info().unwrap();
@@ -1574,7 +1660,8 @@ async fn session_pause_during_model_halts_before_tool_batch_and_cancel_cleans_up
     host.session_pause(
         &caller,
         SessionControlRequest {
-            target: target.clone(),
+            target: target.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
         },
     )
@@ -1608,7 +1695,8 @@ async fn session_pause_during_model_halts_before_tool_batch_and_cancel_cleans_up
         .session_cancel(
             &caller,
             SessionCancelRequest {
-                target: target.clone(),
+                target: target.session_id.clone().into(),
+                binding: BindingExpectation::Current {},
                 operation_id: OperationId::new().unwrap(),
                 keep_inbox: false,
             },
@@ -1617,7 +1705,7 @@ async fn session_pause_during_model_halts_before_tool_batch_and_cancel_cleans_up
     assert!(cancel.result.cancel_claimed);
     let finished = finish(&mut sub).await;
     let snapshot = host
-        .turn_result_snapshot(&caller, &target, &finished.turn_id)
+        .turn_result_snapshot(&caller, &SessionTarget::from(&target), &finished.turn_id)
         .await
         .unwrap();
     let turn = snapshot.info().unwrap();

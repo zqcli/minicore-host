@@ -48,7 +48,6 @@ impl Fixture {
                     name: "persistent inspect fixture".into(),
                     mode: StorageMode::Persistent,
                     config,
-                    default_session: None,
                     initial_message: None,
                 },
             )
@@ -96,7 +95,12 @@ fn input_row(message: &MessageInput, source: MessageSource) -> Value {
     row
 }
 
-fn with_history_identity(mut expected: Value, actual: &Value) -> Value {
+fn with_history_identity(mut expected: Value, actual: &Value, executor: &AgentId) -> Value {
+    expected["execution"] = json!(HistoryExecutionOrigin {
+        agent_id: executor.clone(),
+        source: AgentSource::Native,
+        usage_scope: UsageScope::SingleRequest,
+    });
     expected["position"] = actual["position"].clone();
     expected["recorded_at"] = actual["recorded_at"].clone();
     expected["received_at"] = actual["received_at"].clone();
@@ -107,6 +111,7 @@ fn with_history_identity(mut expected: Value, actual: &Value) -> Value {
 fn with_result_identity(mut expected: Value) -> Value {
     if let Some(map) = expected.as_object_mut() {
         map.remove("turn_id");
+        map.remove("execution");
     }
     expected
 }
@@ -126,7 +131,7 @@ async fn history_rows(f: &Fixture, target: &SessionRef) -> Vec<Value> {
         .host
         .history_read(
             &f.connection.caller(),
-            target,
+            &SessionTarget::from(target),
             &HistoryReadRequest {
                 direction: HistoryDirection::Forward,
                 cursor: None,
@@ -144,7 +149,7 @@ async fn result_rows(f: &Fixture, source: &TurnSource) -> Vec<Value> {
         .host
         .turn_result_snapshot(
             &f.connection.caller(),
-            &source.session,
+            &SessionTarget::from(&source.session),
             &source.turn.turn_id,
         )
         .await
@@ -245,11 +250,13 @@ async fn actual_child_input_and_completion_notification_keep_sources_after_resta
     let child_expected = with_history_identity(
         input_row(&child_input, child_task_source),
         &child_history[0],
+        &child.agent_id,
     );
     let parent_history = history_rows(&f, &parent).await;
     let mut notification_expected = with_history_identity(
         input_row(&notification_input, notification_source),
         parent_history.last().unwrap(),
+        &parent.agent_id,
     );
     notification_expected["delegations"] = json!([DelegationAssociation {
         root: Some(parent.clone()),

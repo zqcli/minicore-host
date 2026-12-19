@@ -144,6 +144,7 @@ impl ResourceResolver for Resources {
                 }
             }
             Ok(BoundResources {
+                replay_origin: None,
                 execution: ExecutionConfig::new(
                     model,
                     ReasoningPreference::Auto,
@@ -214,7 +215,6 @@ impl Fixture {
                     name: "fence fixture".into(),
                     mode,
                     config,
-                    default_session: None,
                     initial_message: None,
                 },
             )
@@ -298,7 +298,8 @@ async fn session_delete_acceptance_expires_bound_capability_synchronously() {
         .session_delete(
             &f.connection.caller(),
             SessionDeleteRequest {
-                target: source.clone(),
+                binding: BindingExpectation::Current {},
+                target: source.session_id.clone().into(),
                 operation_id: OperationId::new().unwrap(),
                 close: true,
             },
@@ -315,7 +316,7 @@ async fn session_delete_acceptance_expires_bound_capability_synchronously() {
     );
     assert!(
         f.host
-            .input_list(&f.connection.caller(), &target)
+            .input_list(&f.connection.caller(), &SessionTarget::from(&target))
             .unwrap()
             .next_turn
             .is_empty()
@@ -352,11 +353,13 @@ async fn root_delete_seals_descendant_scope(delete_agent: bool) {
         host_id: cap.source().host_id.clone(),
         agent_id: lead.agent_id.clone(),
     };
-    let before_sessions = f
+    let before_sessions: std::collections::BTreeSet<_> = f
         .host
         .sessions(&f.connection.caller(), &lead_agent)
         .unwrap()
-        .len();
+        .into_iter()
+        .map(|s| s.id)
+        .collect();
     if delete_agent {
         f.host
             .agent_delete(
@@ -379,7 +382,8 @@ async fn root_delete_seals_descendant_scope(delete_agent: bool) {
             .session_delete(
                 &f.connection.caller(),
                 SessionDeleteRequest {
-                    target: root.clone(),
+                    binding: BindingExpectation::Current {},
+                    target: root.session_id.clone().into(),
                     operation_id: OperationId::new().unwrap(),
                     close: true,
                 },
@@ -416,12 +420,16 @@ async fn root_delete_seals_descendant_scope(delete_agent: bool) {
         payload["error"].is_object(),
         "post-delete descendant delegation must be rejected: {payload}"
     );
-    assert_eq!(
-        f.host
-            .sessions(&f.connection.caller(), &lead_agent)
-            .unwrap()
-            .len(),
-        before_sessions
+    let after_sessions: std::collections::BTreeSet<_> = f
+        .host
+        .sessions(&f.connection.caller(), &lead_agent)
+        .unwrap()
+        .into_iter()
+        .map(|s| s.id)
+        .collect();
+    assert!(
+        after_sessions.is_subset(&before_sessions) && after_sessions.contains(&lead.session_id),
+        "sealed scope must not create a grandchild session: before={before_sessions:?} after={after_sessions:?}"
     );
     // Background root-close cleanup may also cancel `lead`'s model stream.
     let _ = lead_model
@@ -504,7 +512,7 @@ async fn agent_delete_acceptance_expires_every_owned_turn_capability_synchronous
     }
     assert!(
         f.host
-            .input_list(&f.connection.caller(), &target)
+            .input_list(&f.connection.caller(), &SessionTarget::from(&target))
             .unwrap()
             .next_turn
             .is_empty()
@@ -558,7 +566,8 @@ async fn unbound_memory_deletion_disposes_input(delete_agent: bool) {
             .session_delete(
                 &f.connection.caller(),
                 SessionDeleteRequest {
-                    target: child.clone(),
+                    binding: BindingExpectation::Current {},
+                    target: child.session_id.clone().into(),
                     operation_id: OperationId::new().unwrap(),
                     close: true,
                 },
@@ -566,7 +575,11 @@ async fn unbound_memory_deletion_disposes_input(delete_agent: bool) {
             .unwrap();
     }
     tokio::time::timeout(Duration::from_secs(5), async {
-        while f.host.session_info(&f.connection.caller(), &child).is_ok() {
+        while f
+            .host
+            .session_info(&f.connection.caller(), &SessionTarget::from(&child))
+            .is_ok()
+        {
             tokio::task::yield_now().await;
         }
     })

@@ -133,6 +133,7 @@ impl ResourceResolver for HttpResources {
     fn resolve<'a>(&'a self, _: &'a SessionConfig) -> BoxFuture<'a, Result<BoundResources, Fault>> {
         Box::pin(async {
             Ok(BoundResources {
+                replay_origin: None,
                 execution: ExecutionConfig::new(
                     Arc::new(
                         OpenAiChatModel::new(
@@ -190,7 +191,6 @@ async fn http_host(endpoint: &str, role: &str) -> (Arc<Host>, ConnectionHandle, 
                 name: "http host".into(),
                 mode: StorageMode::Memory,
                 config,
-                default_session: None,
                 initial_message: None,
             },
         )
@@ -239,7 +239,7 @@ async fn send_turn(
         .unwrap();
     assert_eq!(receipt.result.delivery, Delivery::Accepted);
     let turns = crate::support::settled_turn_infos(host, caller, target, index + 1).await;
-    host.turn_result_snapshot(caller, target, &turns[index].id)
+    host.turn_result_snapshot(caller, &SessionTarget::from(target), &turns[index].id)
         .await
         .unwrap()
 }

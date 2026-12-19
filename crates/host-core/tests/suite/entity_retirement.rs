@@ -11,7 +11,8 @@ fn pause_session(host: &Host, caller: &CallerContext, target: &SessionRef) -> Re
     host.session_pause(
         caller,
         SessionControlRequest {
-            target: target.clone(),
+            binding: BindingExpectation::Current {},
+            target: target.session_id.clone().into(),
             operation_id: OperationId::new().unwrap(),
         },
     )
@@ -21,7 +22,8 @@ fn close_session(host: &Host, caller: &CallerContext, target: &SessionRef) -> Re
     host.session_close(
         caller,
         SessionCloseRequest {
-            target: target.clone(),
+            binding: BindingExpectation::Current {},
+            target: target.session_id.clone().into(),
             operation_id: OperationId::new().unwrap(),
         },
     )
@@ -35,7 +37,9 @@ async fn closed_memory_sources_disappear_without_observer_retention() {
     let connection = host.connect().unwrap();
     let caller = connection.caller();
     let target = create(&host, &caller, StorageMode::Memory).await;
-    let observer = host.session_states(&caller, &target).unwrap();
+    let observer = host
+        .session_states(&caller, &SessionTarget::from(&target))
+        .unwrap();
     let message = input("memory body must not become a tombstone");
     host.send(&caller, SendMessage::new(message.clone(), target.clone()))
         .unwrap();
@@ -47,23 +51,33 @@ async fn closed_memory_sources_disappear_without_observer_retention() {
         .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert!(
-        host.turn_result_snapshot(&caller, &target, &turn.id)
+        host.turn_result_snapshot(&caller, &SessionTarget::from(&target), &turn.id)
             .await
             .is_ok()
     );
     assert_eq!(
-        host.session_state(&caller, &target).unwrap().data.lifecycle,
+        host.session_state(&caller, &SessionTarget::from(&target))
+            .unwrap()
+            .data
+            .lifecycle,
         SessionLifecycle::Open
     );
     close_session(&host, &caller, &target).unwrap();
     // Observer presence cannot keep closed memory registered or its bodies readable.
-    until(|| host.session_state(&caller, &target).err()).await;
+    until(|| {
+        host.session_state(&caller, &SessionTarget::from(&target))
+            .err()
+    })
+    .await;
     assert!(
-        host.turn_result_snapshot(&caller, &target, &turn.id)
+        host.turn_result_snapshot(&caller, &SessionTarget::from(&target), &turn.id)
             .await
             .is_err()
     );
-    assert!(host.input_list(&caller, &target).is_err());
+    assert!(
+        host.input_list(&caller, &SessionTarget::from(&target))
+            .is_err()
+    );
     assert!(
         crate::support::all_history(&host, &caller, &target)
             .await
@@ -89,7 +103,10 @@ async fn ordinary_memory_keeps_multiple_turns_and_cancelled_paused_backlog_until
     release.add_permits(1);
     crate::support::settled_turn_infos(&host, &caller, &target, 1).await;
     assert_eq!(
-        host.session_state(&caller, &target).unwrap().data.lifecycle,
+        host.session_state(&caller, &SessionTarget::from(&target))
+            .unwrap()
+            .data
+            .lifecycle,
         SessionLifecycle::Open
     );
     host.send(
@@ -106,7 +123,8 @@ async fn ordinary_memory_keeps_multiple_turns_and_cancelled_paused_backlog_until
         host.session_cancel(
             &caller,
             SessionCancelRequest {
-                target: target.clone(),
+                binding: BindingExpectation::Current {},
+                target: target.session_id.clone().into(),
                 operation_id: OperationId::new().unwrap(),
                 keep_inbox: true,
             }
@@ -119,25 +137,33 @@ async fn ordinary_memory_keeps_multiple_turns_and_cancelled_paused_backlog_until
     let cancelled = turns.into_iter().last().unwrap();
     assert_eq!(cancelled.outcome, Some(TurnOutcome::Cancelled));
     assert!(
-        host.turn_result_snapshot(&caller, &target, &cancelled.id)
+        host.turn_result_snapshot(&caller, &SessionTarget::from(&target), &cancelled.id)
             .await
             .is_ok()
     );
-    let state = host.session_state(&caller, &target).unwrap();
+    let state = host
+        .session_state(&caller, &SessionTarget::from(&target))
+        .unwrap();
     assert_eq!(state.data.scheduling, Scheduling::Paused);
     assert_eq!(state.data.next_turn.len(), 1);
     assert_eq!(state.data.lifecycle, SessionLifecycle::Open);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
-    let observer = host.session_states(&caller, &target).unwrap();
+    let observer = host
+        .session_states(&caller, &SessionTarget::from(&target))
+        .unwrap();
     close_session(&host, &caller, &target).unwrap();
-    until(|| host.session_state(&caller, &target).err()).await;
+    until(|| {
+        host.session_state(&caller, &SessionTarget::from(&target))
+            .err()
+    })
+    .await;
     assert!(observer.snapshot().is_err());
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert!(host.agents(&caller).unwrap().is_empty());
 }
 
 #[tokio::test]
-async fn closing_memory_default_preserves_persistent_agent_without_replacement() {
+async fn closing_memory_session_preserves_persistent_agent_and_sibling() {
     let directory = tempfile::tempdir().unwrap();
     let (resources, _, _, _) = resources();
     let host = Host::open_persistent(directory.path(), settings(), resources)
@@ -145,31 +171,45 @@ async fn closing_memory_default_preserves_persistent_agent_without_replacement()
         .unwrap();
     let connection = host.connect().unwrap();
     let caller = connection.caller();
-    let mut create = request(StorageMode::Persistent);
-    create.default_session = Some(SessionOptions {
-        mode: Some(StorageMode::Memory),
-        overrides: None,
-    });
-    let result = host.create_agent_async(&caller, create).await.unwrap();
-    let target = SessionRef {
-        agent_id: result.agent_id.unwrap(),
-        session_id: result.session_id.unwrap(),
-    };
+    let result = host
+        .create_agent_async(&caller, request(StorageMode::Persistent))
+        .await
+        .unwrap();
     let agent = AgentRef {
-        host_id: host.info(&caller).unwrap().host_id,
-        agent_id: target.agent_id.clone(),
+        host_id: result.host_id,
+        agent_id: result.agent_id.unwrap(),
     };
-    let observer = host.session_states(&caller, &target).unwrap();
+    let sibling = result.session_id.unwrap();
+    let created = host
+        .create_session_async(
+            &caller,
+            SessionCreate {
+                target: agent.clone(),
+                operation_id: OperationId::new().unwrap(),
+                mode: Some(StorageMode::Memory),
+                overrides: None,
+                initial_message: None,
+            },
+        )
+        .await
+        .unwrap();
+    let target = SessionRef {
+        agent_id: agent.agent_id.clone(),
+        session_id: created.session_id.unwrap(),
+    };
+    let observer = host
+        .session_states(&caller, &SessionTarget::from(&target))
+        .unwrap();
     close_session(&host, &caller, &target).unwrap();
-    until(|| host.session_state(&caller, &target).err()).await;
+    until(|| {
+        host.session_state(&caller, &SessionTarget::from(&target))
+            .err()
+    })
+    .await;
     assert!(observer.snapshot().is_err());
-    assert!(host.sessions(&caller, &agent).unwrap().is_empty());
-    assert!(
-        host.agent_info(&caller, &agent)
-            .unwrap()
-            .default_session_id
-            .is_none()
-    );
+    let sessions = host.sessions(&caller, &agent).unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].id, sibling);
     assert_eq!(
         host.agent_info(&caller, &agent).unwrap().lifecycle,
         AgentLifecycle::Active
@@ -184,7 +224,7 @@ async fn closing_memory_default_preserves_persistent_agent_without_replacement()
         .unwrap(),
     )
     .unwrap();
-    assert!(saved.data.default_session_id.is_none());
+    assert_eq!(saved.id, agent.agent_id);
     assert!(
         !directory
             .path()
@@ -236,7 +276,10 @@ async fn last_close_races_new_session_admission_at_the_agent_boundary() {
                     agent_id: agent.agent_id.clone(),
                     session_id: receipt.session_id.unwrap(),
                 };
-                assert!(host.session_state(&caller, &current).is_ok());
+                assert!(
+                    host.session_state(&caller, &SessionTarget::from(&current))
+                        .is_ok()
+                );
                 assert_eq!(
                     host.agent_info(&caller, &agent).unwrap().lifecycle,
                     AgentLifecycle::Active
@@ -325,7 +368,10 @@ async fn accepted_creation_prevents_empty_memory_agent_retirement() {
         agent_id: agent.agent_id,
         session_id: accepted.session_id.unwrap(),
     };
-    assert!(host.session_state(&caller, &target).is_ok());
+    assert!(
+        host.session_state(&caller, &SessionTarget::from(&target))
+            .is_ok()
+    );
     close_session(&host, &caller, &target).unwrap();
     until(|| host.agents(&caller).unwrap().is_empty().then_some(())).await;
 }
@@ -349,9 +395,14 @@ fn idle_memory_close_reclaims_without_a_tokio_executor() {
     };
     drop(runtime);
     assert!(tokio::runtime::Handle::try_current().is_err());
-    let observer = host.session_states(&caller, &target).unwrap();
+    let observer = host
+        .session_states(&caller, &SessionTarget::from(&target))
+        .unwrap();
     close_session(&host, &caller, &target).unwrap();
-    assert!(host.session_state(&caller, &target).is_err());
+    assert!(
+        host.session_state(&caller, &SessionTarget::from(&target))
+            .is_err()
+    );
     assert!(observer.snapshot().is_err());
     assert!(host.agents(&caller).unwrap().is_empty());
 }
@@ -367,7 +418,9 @@ async fn host_end_reclaims_memory_bodies_without_closing_persistent_sessions() {
     let caller = connection.caller();
     let persistent = create(&host, &caller, StorageMode::Persistent).await;
     let memory = create(&host, &caller, StorageMode::Memory).await;
-    let observer = host.session_states(&caller, &memory).unwrap();
+    let observer = host
+        .session_states(&caller, &SessionTarget::from(&memory))
+        .unwrap();
     let message = input("ephemeral body belongs only to this run");
     host.send(&caller, SendMessage::new(message.clone(), memory.clone()))
         .unwrap();
@@ -392,14 +445,17 @@ async fn host_end_reclaims_memory_bodies_without_closing_persistent_sessions() {
             .await
             .is_err()
     );
-    assert!(host.input_list(&caller, &memory).is_err());
     assert!(
-        host.turn_result_snapshot(&caller, &memory, &turn.id)
+        host.input_list(&caller, &SessionTarget::from(&memory))
+            .is_err()
+    );
+    assert!(
+        host.turn_result_snapshot(&caller, &SessionTarget::from(&memory), &turn.id)
             .await
             .is_err()
     );
     assert_eq!(
-        host.session_state(&caller, &persistent)
+        host.session_state(&caller, &SessionTarget::from(&persistent))
             .unwrap()
             .data
             .lifecycle,
@@ -442,7 +498,10 @@ async fn concurrent_async_closes_do_not_lose_retirement_handoffs() {
             agent_id: agent.agent_id.clone(),
             session_id: receipt.session_id.unwrap(),
         };
-        observations.push(host.session_states(&caller, &target).unwrap());
+        observations.push(
+            host.session_states(&caller, &SessionTarget::from(&target))
+                .unwrap(),
+        );
         host.send(
             &caller,
             SendMessage::new(input("ordinary active memory work"), target.clone()),

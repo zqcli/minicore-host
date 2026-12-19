@@ -299,6 +299,7 @@ impl ExternalAgentDriver for MockDriver {
     fn capabilities(&self) -> ExternalAgentCapabilities {
         ExternalAgentCapabilities {
             compaction: self.views.is_some(),
+            resume_capability: ExternalResumeCapability::Durable,
             ..Default::default()
         }
     }
@@ -363,25 +364,33 @@ impl ExternalAgentRunner for MockRunner {
     fn usage_source(&self) -> Option<&ModelUsageSource> {
         None
     }
-    fn run_turn(
-        self: Arc<Self>,
-        req: ExternalAgentTurnRequest,
-    ) -> BoxFuture<'static, Result<(), Fault>> {
+    fn run_turn(&self, req: ExternalAgentTurnRequest) -> BoxFuture<'_, ExternalTurnSettlement> {
         Box::pin(async move {
-            if let Some(id) = &self.1 {
-                req.sink
-                    .record_external_session(ExternalSessionRef {
+            let continuity = match &self.1 {
+                Some(id) => RemoteContinuityEvidence::Confirmed {
+                    reference: ExternalSessionRef {
                         external_agent: AgentSource::External(id.clone()),
                         session_id: "mock-session".into(),
                         resume_domain: None,
-                    })
+                    },
+                    capability: ExternalResumeCapability::Durable,
+                },
+                None => RemoteContinuityEvidence::None,
+            };
+            req.sink.mark_business_input_dispatched();
+            let result = async {
+                req.sink
+                    .execute_host_tool(NAME, json!({}), req.cancellation)
                     .await?;
+                assert!(req.sink.try_complete_turn().await?.is_none());
+                Ok(())
             }
-            req.sink
-                .execute_host_tool(NAME, json!({}), req.cancellation)
-                .await?;
-            assert!(req.sink.try_complete_turn().await?.is_none());
-            Ok(())
+            .await;
+            ExternalTurnSettlement {
+                result,
+                delivery: RemoteDeliveryState::Delivered,
+                continuity,
+            }
         })
     }
 }
@@ -446,17 +455,22 @@ async fn exercise(
         assert_eq!(server.request().await["tools"][0]["function"]["name"], NAME);
     }
     if let Some(decision) = approval {
-        let mut changes = host.session_states(&caller, &target).unwrap();
+        let mut changes = host
+            .session_states(&caller, &SessionTarget::from(&target))
+            .unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                let snapshot = host.session_state(&caller, &target).unwrap();
+                let snapshot = host
+                    .session_state(&caller, &SessionTarget::from(&target))
+                    .unwrap();
                 if let Some(waiting) = snapshot.data.pending_interactions.first() {
                     assert_eq!(waiting.name, NAME);
                     assert_eq!(tool.executions.load(Ordering::SeqCst), 0);
                     host.answer_interaction(
                         &caller,
                         InteractionAnswerRequest {
-                            target: target.clone(),
+                            binding: BindingExpectation::Current {},
+                            target: target.session_id.clone().into(),
                             operation_id: OperationId::new().unwrap(),
                             interaction_id: waiting.interaction_id.clone(),
                             decision,
@@ -609,11 +623,12 @@ impl Directory {
         );
     }
 }
-fn default_target(host: &Host, caller: &CallerContext) -> SessionRef {
-    let [info]: [AgentInfo; 1] = host.agent_infos(caller).unwrap().try_into().unwrap();
+fn only_target(host: &Host, caller: &CallerContext) -> SessionRef {
+    let [agent]: [AgentSummary; 1] = host.agents(caller).unwrap().try_into().unwrap();
+    let [session]: [SessionSummary; 1] = agent.sessions.try_into().unwrap();
     SessionRef {
-        agent_id: info.id,
-        session_id: info.default_session_id.unwrap(),
+        agent_id: agent.id,
+        session_id: session.id,
     }
 }
 async fn stop_fixture(host: &Arc<Host>, caller: &CallerContext) {
@@ -668,7 +683,7 @@ async fn hot_toggle_removes_only_the_disabled_packages_tools_and_gates() {
     let host = dir.open(&builder).await;
     let connection = host.connect().unwrap();
     let caller = connection.caller();
-    let target = default_target(&host, &caller);
+    let target = only_target(&host, &caller);
     for (n, enabled) in [(1, true), (2, false), (3, true)] {
         if n > 1 {
             dir.extensions = json!({"alpha":{"enabled":enabled,"backend":{}}});
@@ -760,7 +775,7 @@ async fn external_turn_and_compaction_keep_live_host_exclusions() {
     let host = dir.open(&builder).await;
     let connection = host.connect().unwrap();
     let caller = connection.caller();
-    let target = default_target(&host, &caller);
+    let target = only_target(&host, &caller);
     send(&host, &caller, &target, "first");
     assert_eq!(
         settled(&host, &caller, &target, 1).await[0].outcome,
@@ -771,7 +786,8 @@ async fn external_turn_and_compaction_keep_live_host_exclusions() {
     host.session_compact(
         &caller,
         CompactRequest {
-            target,
+            binding: BindingExpectation::Current {},
+            target: target.into(),
             operation_id: OperationId::new().unwrap(),
         },
     )
@@ -804,7 +820,7 @@ async fn dormant_external_agent_preserves_history_and_recovers_on_reenable() {
     let host = dir.open(&builder).await;
     let connection = host.connect().unwrap();
     let caller = connection.caller();
-    let target = default_target(&host, &caller);
+    let target = only_target(&host, &caller);
     send(&host, &caller, &target, "first");
     assert_eq!(
         settled(&host, &caller, &target, 1).await[0].outcome,
@@ -934,8 +950,8 @@ async fn host_commands_reject_session_context_without_resolving_it() {
         .unwrap();
     assert_eq!(result.data, json!({"count":1}));
     let mut request = command_request("demo", "list");
-    request.session = Some(SessionRef {
-        agent_id: AgentId::new().unwrap(),
+    request.session = Some(ExtensionCallSession {
+        binding: BindingExpectation::Current {},
         session_id: SessionId::new().unwrap(),
     });
     let error = host
@@ -966,7 +982,7 @@ for line in sys.stdin:
     if method == 'ext.initialize':
         assert p['settings'] == {'mode':'fixture'}
         assert set(p['grants']) == {'tools','hooks.before_toolcall','hooks.observe','commands'}
-        result = dict(ext_protocol_version=3,
+        result = dict(ext_protocol_version=4,
             commands=[dict(name='show',description='Show session',scope='session')],
             tools=[dict(name='extension_echo',description='echo',input_schema={'type':'object'})],
             hooks=[dict(hook_id='policy',point='toolcall.before'),dict(hook_id='audit',point='toolcall.finished'),
@@ -1029,7 +1045,7 @@ async fn process_tool_gate_and_observer_follow_real_directory_reload() {
     let host = dir.open(&builder).await;
     let connection = host.connect().unwrap();
     let caller = connection.caller();
-    let target = default_target(&host, &caller);
+    let target = only_target(&host, &caller);
     let package = host.extensions(&caller).unwrap().packages.remove(0);
     assert_eq!(package.kind, ExtensionKind::Process);
     assert_eq!(package.tools, [NAME]);
@@ -1037,8 +1053,14 @@ async fn process_tool_gate_and_observer_follow_real_directory_reload() {
     let mut req = command_request("python", "show");
     let error = host.extension_call(&caller, req.clone()).await.unwrap_err();
     assert_eq!(error.kind(), Some(FaultKind::SessionResourceMissing));
-    let revision = host.session_info(&caller, &target).unwrap().config_revision;
-    req.session = Some(target.clone());
+    let revision = host
+        .session_info(&caller, &SessionTarget::from(&target))
+        .unwrap()
+        .config_revision;
+    req.session = Some(ExtensionCallSession {
+        session_id: target.session_id.clone(),
+        binding: BindingExpectation::Current {},
+    });
     req.expected_session_revision = Some(revision + 1);
     let error = host.extension_call(&caller, req.clone()).await.unwrap_err();
     assert_eq!(error.kind(), Some(FaultKind::SessionConfigConflict));
@@ -1106,7 +1128,7 @@ async fn process_tool_gate_and_observer_follow_real_directory_reload() {
         .unwrap_err();
     assert_eq!(error.kind(), Some(FaultKind::HostMethodUnavailable));
     assert!(
-        host.tool_list_for_session(&caller, &target)
+        host.tool_list_for_session(&caller, &SessionTarget::from(&target))
             .unwrap()
             .is_empty()
     );
@@ -1164,6 +1186,8 @@ for line in sys.stdin:
     if method == 'ext.shutdown': break
     if mode == 'queued': assert method != 'driver.turn.steer_available'
     if mode == 'busy' and method == '$/cancelRequest': continue
+    if method in ('driver.session.close','driver.turn.start','driver.session.compact'):
+        assert isinstance(p['remote_generation'], int) and p['remote_generation'] >= 0
     if mode == 'close' and method in ('driver.session.close','driver.turn.start','driver.session.compact'):
         with open(sys.argv[2],'a') as f: print(method,p['session_id'],file=f)
     if method in ('driver.session.close','driver.turn.steer_available'): continue
@@ -1172,11 +1196,12 @@ for line in sys.stdin:
         if mode == 'ordered':
             with open(sys.argv[2], 'a') as log:
                 print(plugin, file=log)
-        assert p['ext_protocol_version'] == 3
-        result = dict(ext_protocol_version=3)
+        assert p['ext_protocol_version'] == 4
+        result = dict(ext_protocol_version=4)
         if plugin == 'mock':
             result['driver'] = dict(system_prompt_append=True,compaction=mode in ('compact','busy','close'),
                 approval=mode in ('approval','disconnect','steer','budget'),dynamic_prompt_fragments=mode=='prompt')
+            result['driver']['resume_capability'] = 'process_local' if mode == 'unscoped' else 'durable'
             if mode != 'unscoped':
                 result['driver']['resume_domain'] = 'other' if mode == 'other' else 'fixture'
             if mode == 'close' and len(sys.argv) > 3:
@@ -1226,6 +1251,8 @@ for line in sys.stdin:
     else:
         assert method == 'driver.turn.start' and plugin == 'mock'
         token = p['callback_token']
+        if mode in ('other','unscoped'):
+            assert p['resume_remote_session_id'] is None and 'first' in p['input_messages'][0]['content']
         assert token != previous and p['input_messages'][0]['content'] and p['session_id'] and p['turn_id']
         assert isinstance(p['system_prompt_append'],str) and p['host_tool_specs'][0]['name'] == 'extension_echo'
         assert p['approval_mode'] == ('ask' if mode == 'budget' else 'auto')
@@ -1244,7 +1271,7 @@ for line in sys.stdin:
                 else:
                     assert signal['method'] == '$/cancelRequest' and signal['params']['id'] == frame['id']
                     with open(sys.argv[2],'a') as f: print('cancelled',file=f)
-            write(id=frame['id'],result={})
+            write(id=frame['id'],result=dict(continuity_confirmed=False))
             continue
         if mode == 'queued':
             if previous is None:
@@ -1266,7 +1293,7 @@ for line in sys.stdin:
                 with open(sys.argv[2],'w') as f: print('busy',file=f)
                 assert read()['method'] == '$/cancelRequest'
                 write(id=request['id'],result=dict(status='failed',output='cancelled'))
-                write(id=frame['id'],result={})
+                write(id=frame['id'],result=dict(continuity_confirmed=False))
                 continue
         if mode == 'hang':
             callback('observed_tool_start',token,call_id='unfinished',name='peer',arguments={})
@@ -1314,18 +1341,18 @@ for line in sys.stdin:
                 # the first Session's close on this same connection.
                 with open(sys.argv[2],'a') as f: print('holding',file=f)
                 close = read()
-                assert close['method'] == 'driver.session.close'
+                assert close['method'] == 'driver.session.close' and isinstance(close['params']['remote_generation'],int)
                 with open(sys.argv[2],'a') as f: print('closed',close['params']['session_id'],file=f)
             elif 'occupy' in p['input_messages'][0]['content']:
                 with open(sys.argv[2],'a') as f: print('occupying',file=f)
                 cancel = read()
                 assert cancel['method'] == '$/cancelRequest'
-                write(id=frame['id'],result={})
+                write(id=frame['id'],result=dict(continuity_confirmed=False))
                 continue
             else:
                 callback('remote_session',token,remote_session_id='remote-1')
         elif mode not in ('queued','busy'):
-            if previous is None:
+            if previous is None or mode == 'compact':
                 assert p['resume_remote_session_id'] is None
                 callback('remote_session',token,remote_session_id='remote-1')
             else:
@@ -1362,7 +1389,7 @@ for line in sys.stdin:
         if mode == 'security':
             callback('remote_session',token,bad=True,remote_session_id='tampered')
         previous = token
-        result = {}
+        result = dict(continuity_confirmed=True, remote_session_id='remote-1')
     write(id=frame['id'],result=result)
 "#;
 
@@ -1484,7 +1511,7 @@ async fn single_slot_driver_calls_own_gate_and_tool_after_committing_delta() {
     let host = dir.open(&HostResourceBuilder::builtins().unwrap()).await;
     let connection = host.connect().unwrap();
     let caller = connection.caller();
-    let target = default_target(&host, &caller);
+    let target = only_target(&host, &caller);
     send(&host, &caller, &target, "nested");
     assert_driver_completed(&host, &caller, &target, 1).await;
     let history = crate::support::all_history(&host, &caller, &target)
@@ -1527,7 +1554,7 @@ async fn process_driver_streams_commits_and_resumes_saved_remote_session() {
     let host = dir.open(&HostResourceBuilder::builtins().unwrap()).await;
     let connection = host.connect().unwrap();
     let caller = connection.caller();
-    let target = default_target(&host, &caller);
+    let target = only_target(&host, &caller);
     let discovery = host.extensions(&caller).unwrap();
     assert_eq!(
         discovery.packages[1]
@@ -1541,7 +1568,6 @@ async fn process_driver_streams_commits_and_resumes_saved_remote_session() {
             &caller,
             SubscribeRequest {
                 scope: SubscriptionScope::Session {
-                    agent_id: target.agent_id.clone(),
                     session_id: target.session_id.clone(),
                 },
                 categories: [EventCategory::Output].into_iter().collect(),
@@ -1580,13 +1606,16 @@ async fn process_driver_streams_commits_and_resumes_saved_remote_session() {
         .join("session.json");
     let saved: serde_json::Value =
         serde_json::from_slice(&std::fs::read(metadata).unwrap()).unwrap();
-    assert_eq!(saved["data"]["external_session"]["session_id"], "remote-1");
     assert_eq!(
-        saved["data"]["external_session"]["resume_domain"],
+        saved["data"]["external_continuity"]["reference"]["session_id"],
+        "remote-1"
+    );
+    assert_eq!(
+        saved["data"]["external_continuity"]["reference"]["resume_domain"],
         "fixture"
     );
     assert_eq!(
-        host.session_info(&caller, &target)
+        host.session_info(&caller, &SessionTarget::from(&target))
             .unwrap()
             .title
             .as_deref(),
@@ -1643,7 +1672,7 @@ async fn process_driver_streams_commits_and_resumes_saved_remote_session() {
             panic!("missing final assistant and terminal records");
         };
         assert!(
-            matches!(&finished.item, HistoryItemData::TurnFinished { terminal }
+            matches!(&finished.item, HistoryItemData::TurnFinished { terminal, .. }
             if terminal.outcome == TurnOutcome::Completed)
         );
         let HistoryItemData::Assistant { response } = &assistant.item else {
@@ -1690,7 +1719,7 @@ async fn exercise_driver_close(reload: bool) {
     let host = dir.open(&HostResourceBuilder::builtins().unwrap()).await;
     let connection = host.connect().unwrap();
     let caller = connection.caller();
-    let target = default_target(&host, &caller);
+    let target = only_target(&host, &caller);
     send(&host, &caller, &target, "first");
     assert_driver_completed(&host, &caller, &target, 1).await;
     let pinned = if reload {
@@ -1707,7 +1736,9 @@ async fn exercise_driver_close(reload: bool) {
         &host,
         &caller,
         &target,
-        host.session_info(&caller, &target).unwrap().config_revision,
+        host.session_info(&caller, &SessionTarget::from(&target))
+            .unwrap()
+            .config_revision,
         &SessionConfigPatch {
             external_agent: NullablePatch::Set(
                 ExternalAgentConfig::from_json_value(json!({"profile":"changed"})).unwrap(),
@@ -1796,19 +1827,20 @@ async fn close_pinned_session_after_reload(fresh_builder: bool) {
         HostReloadResult::Applied { .. }
     ));
     if !fresh_builder {
-        send(&host, &caller, &target, "wrong domain");
-        let turns = settled(&host, &caller, &target, 2).await;
-        assert_eq!(turns[1].outcome, Some(TurnOutcome::Failed));
-        let fault = turns[1].fault.as_ref().unwrap();
+        let mut message =
+            SendMessage::new(crate::support::persistent::input("full history"), &target);
+        message.history_scope = Some(HistoryScope::FullRawRoute);
+        let fault = host.send(&caller, message).unwrap_err();
         assert_eq!(fault.kind(), Some(FaultKind::SessionConfigInvalid));
-        assert!(fault.message().contains("resume domain"));
+        assert!(fault.message().contains("reset_remote"));
     }
 
     let probe = sibling(&host, &caller, &target).await;
     host.session_close(
         &caller,
         SessionCloseRequest {
-            target: target.clone(),
+            binding: BindingExpectation::Current {},
+            target: target.session_id.clone().into(),
             operation_id: OperationId::new().unwrap(),
         },
     )
@@ -1826,7 +1858,7 @@ async fn close_pinned_session_after_reload(fresh_builder: bool) {
 }
 
 #[tokio::test]
-async fn rejected_resume_does_not_steal_the_previous_process_close_route() {
+async fn rejected_full_replay_does_not_steal_the_previous_process_close_route() {
     close_pinned_session_after_reload(false).await;
 }
 
@@ -1847,7 +1879,7 @@ async fn presend_cancelled_turn_does_not_steal_previous_process_close_route() {
     let host = dir.open(&HostResourceBuilder::builtins().unwrap()).await;
     let connection = host.connect().unwrap();
     let caller = connection.caller();
-    let target = default_target(&host, &caller);
+    let target = only_target(&host, &caller);
     send(&host, &caller, &target, "first");
     assert_driver_completed(&host, &caller, &target, 1).await;
 
@@ -1865,10 +1897,12 @@ async fn presend_cancelled_turn_does_not_steal_previous_process_close_route() {
 
     send(&host, &caller, &target, "blocked");
     let target_turn_id = tokio::time::timeout(Duration::from_secs(5), async {
-        let mut states = host.session_states(&caller, &target).unwrap();
+        let mut states = host
+            .session_states(&caller, &SessionTarget::from(&target))
+            .unwrap();
         loop {
             if let Some(active) = host
-                .session_context(&caller, &target)
+                .session_context(&caller, &SessionTarget::from(&target))
                 .await
                 .unwrap()
                 .data
@@ -1884,7 +1918,8 @@ async fn presend_cancelled_turn_does_not_steal_previous_process_close_route() {
     host.turn_cancel(
         &caller,
         TurnCancelRequest {
-            target: target.clone(),
+            binding: BindingExpectation::Current {},
+            target: target.session_id.clone().into(),
             operation_id: OperationId::new().unwrap(),
             turn_id: target_turn_id,
             keep_inbox: false,
@@ -1897,7 +1932,8 @@ async fn presend_cancelled_turn_does_not_steal_previous_process_close_route() {
     host.session_close(
         &caller,
         SessionCloseRequest {
-            target: target.clone(),
+            binding: BindingExpectation::Current {},
+            target: target.session_id.clone().into(),
             operation_id: OperationId::new().unwrap(),
         },
     )
@@ -1906,7 +1942,7 @@ async fn presend_cancelled_turn_does_not_steal_previous_process_close_route() {
     assert_driver_completed(&host, &caller, &pinned, 1).await;
 
     let blocker_turn_id = host
-        .session_context(&caller, &blocker)
+        .session_context(&caller, &SessionTarget::from(&blocker))
         .await
         .unwrap()
         .data
@@ -1916,7 +1952,8 @@ async fn presend_cancelled_turn_does_not_steal_previous_process_close_route() {
     host.turn_cancel(
         &caller,
         TurnCancelRequest {
-            target: blocker.clone(),
+            binding: BindingExpectation::Current {},
+            target: blocker.session_id.clone().into(),
             operation_id: OperationId::new().unwrap(),
             turn_id: blocker_turn_id,
             keep_inbox: false,
@@ -1952,7 +1989,7 @@ async fn presend_cancelled_compaction_does_not_steal_previous_process_close_rout
     let host = dir.open(&HostResourceBuilder::builtins().unwrap()).await;
     let connection = host.connect().unwrap();
     let caller = connection.caller();
-    let target = default_target(&host, &caller);
+    let target = only_target(&host, &caller);
     send(&host, &caller, &target, "first");
     assert_driver_completed(&host, &caller, &target, 1).await;
 
@@ -1971,7 +2008,8 @@ async fn presend_cancelled_compaction_does_not_steal_previous_process_close_rout
     host.session_compact(
         &caller,
         CompactRequest {
-            target: blocker.clone(),
+            binding: BindingExpectation::Current {},
+            target: blocker.session_id.clone().into(),
             operation_id: blocker_op.clone(),
         },
     )
@@ -1982,15 +2020,16 @@ async fn presend_cancelled_compaction_does_not_steal_previous_process_close_rout
     host.session_compact(
         &caller,
         CompactRequest {
-            target: target.clone(),
+            binding: BindingExpectation::Current {},
+            target: target.session_id.clone().into(),
             operation_id: target_op.clone(),
         },
     )
     .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
-        let mut states = host.session_states(&caller, &target).unwrap();
+        let mut states = host.session_states(&caller, &SessionTarget::from(&target)).unwrap();
         loop {
-            let context = host.session_context(&caller, &target).await.unwrap().data;
+            let context = host.session_context(&caller, &SessionTarget::from(&target)).await.unwrap().data;
             if let Some(work) = context.compaction
                 && matches!(work.source, CompactionSource::Manual { operation_id: id } if id == target_op)
                 && matches!(work.state, CompactionState::Summarizing {})
@@ -2005,16 +2044,17 @@ async fn presend_cancelled_compaction_does_not_steal_previous_process_close_rout
     host.session_compact_cancel(
         &caller,
         CompactCancelRequest {
-            target: target.clone(),
+            binding: BindingExpectation::Current {},
+            target: target.session_id.clone().into(),
             target_operation_id: target_op.clone(),
             operation_id: OperationId::new().unwrap(),
         },
     )
     .unwrap();
     let target_result = tokio::time::timeout(Duration::from_secs(5), async {
-        let mut states = host.session_states(&caller, &target).unwrap();
+        let mut states = host.session_states(&caller, &SessionTarget::from(&target)).unwrap();
         loop {
-            let context = host.session_context(&caller, &target).await.unwrap().data;
+            let context = host.session_context(&caller, &SessionTarget::from(&target)).await.unwrap().data;
             if let Some(work) = context.compaction
                 && matches!(work.source, CompactionSource::Manual { operation_id: id } if id == target_op)
                 && let CompactionState::Finished { result } = work.state
@@ -2031,7 +2071,8 @@ async fn presend_cancelled_compaction_does_not_steal_previous_process_close_rout
     host.session_close(
         &caller,
         SessionCloseRequest {
-            target: target.clone(),
+            binding: BindingExpectation::Current {},
+            target: target.session_id.clone().into(),
             operation_id: OperationId::new().unwrap(),
         },
     )
@@ -2042,16 +2083,17 @@ async fn presend_cancelled_compaction_does_not_steal_previous_process_close_rout
     host.session_compact_cancel(
         &caller,
         CompactCancelRequest {
-            target: blocker.clone(),
+            binding: BindingExpectation::Current {},
+            target: blocker.session_id.clone().into(),
             target_operation_id: blocker_op.clone(),
             operation_id: OperationId::new().unwrap(),
         },
     )
     .unwrap();
     let blocker_result = tokio::time::timeout(Duration::from_secs(5), async {
-        let mut states = host.session_states(&caller, &blocker).unwrap();
+        let mut states = host.session_states(&caller, &SessionTarget::from(&blocker)).unwrap();
         loop {
-            let context = host.session_context(&caller, &blocker).await.unwrap().data;
+            let context = host.session_context(&caller, &SessionTarget::from(&blocker)).await.unwrap().data;
             if let Some(work) = context.compaction
                 && matches!(work.source, CompactionSource::Manual { operation_id: id } if id == blocker_op)
                 && let CompactionState::Finished { result } = work.state
@@ -2092,7 +2134,7 @@ async fn exercise_independent_builder_close(run_second_turn_on_new_builder: bool
         closes: Arc<std::sync::Mutex<Vec<SessionId>>>,
         shutdowns: Arc<AtomicUsize>,
     }
-    struct DoneRunner(ModelDescriptor);
+    struct DoneRunner(ModelDescriptor, ExternalSessionKey);
     impl ExternalAgentRunner for DoneRunner {
         fn descriptor(&self) -> &ModelDescriptor {
             &self.0
@@ -2100,13 +2142,28 @@ async fn exercise_independent_builder_close(run_second_turn_on_new_builder: bool
         fn usage_source(&self) -> Option<&ModelUsageSource> {
             None
         }
-        fn run_turn(
-            self: Arc<Self>,
-            req: ExternalAgentTurnRequest,
-        ) -> BoxFuture<'static, Result<(), Fault>> {
+        fn run_turn(&self, req: ExternalAgentTurnRequest) -> BoxFuture<'_, ExternalTurnSettlement> {
             Box::pin(async move {
-                assert!(req.sink.try_complete_turn().await?.is_none());
-                Ok(())
+                assert_eq!(req.session_id, self.1.session_id);
+                assert_eq!(req.remote_generation, self.1.remote_generation);
+                req.sink.mark_business_input_dispatched();
+                let result = req
+                    .sink
+                    .try_complete_turn()
+                    .await
+                    .map(|next| assert!(next.is_none()));
+                ExternalTurnSettlement {
+                    result,
+                    delivery: RemoteDeliveryState::Delivered,
+                    continuity: RemoteContinuityEvidence::Confirmed {
+                        reference: ExternalSessionRef {
+                            external_agent: AgentSource::External(self.1.driver_id.clone()),
+                            session_id: "remote-builder".into(),
+                            resume_domain: None,
+                        },
+                        capability: ExternalResumeCapability::Durable,
+                    },
+                }
             })
         }
     }
@@ -2115,7 +2172,10 @@ async fn exercise_independent_builder_close(run_second_turn_on_new_builder: bool
             &self.id
         }
         fn capabilities(&self) -> ExternalAgentCapabilities {
-            ExternalAgentCapabilities::default()
+            ExternalAgentCapabilities {
+                resume_capability: ExternalResumeCapability::Durable,
+                ..Default::default()
+            }
         }
         fn normalize_config(
             &self,
@@ -2135,7 +2195,7 @@ async fn exercise_independent_builder_close(run_second_turn_on_new_builder: bool
             req: ExternalDriverResolveRequest,
         ) -> BoxFuture<'_, Result<Arc<dyn ExternalAgentRunner>, Fault>> {
             Box::pin(async move {
-                Ok(Arc::new(DoneRunner(req.descriptor)) as Arc<dyn ExternalAgentRunner>)
+                Ok(Arc::new(DoneRunner(req.descriptor, req.key)) as Arc<dyn ExternalAgentRunner>)
             })
         }
         fn compact_session(
@@ -2226,18 +2286,21 @@ async fn exercise_independent_builder_close(run_second_turn_on_new_builder: bool
         );
     }
 
-    let mut states = host.session_states(&caller, &target).unwrap();
+    let mut states = host
+        .session_states(&caller, &SessionTarget::from(&target))
+        .unwrap();
     host.session_close(
         &caller,
         SessionCloseRequest {
-            target: target.clone(),
+            binding: BindingExpectation::Current {},
+            target: target.session_id.clone().into(),
             operation_id: OperationId::new().unwrap(),
         },
     )
     .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            match host.session_state(&caller, &target) {
+            match host.session_state(&caller, &SessionTarget::from(&target)) {
                 Err(fault)
                     if matches!(
                         fault.kind(),
@@ -2296,15 +2359,21 @@ async fn queued_turn_keeps_steering_private_until_start_is_written() {
     let host = dir.open(&HostResourceBuilder::builtins().unwrap()).await;
     let connection = host.connect().unwrap();
     let caller = connection.caller();
-    let first = default_target(&host, &caller);
+    let first = only_target(&host, &caller);
     let second = sibling(&host, &caller, &first).await;
     send(&host, &caller, &first, "hold");
     wait_for_event(&dir.root.path().join("signal"), "holding").await;
-    let mut states = host.session_states(&caller, &second).unwrap();
+    let mut states = host
+        .session_states(&caller, &SessionTarget::from(&second))
+        .unwrap();
     send(&host, &caller, &second, "queued");
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let context = host.session_context(&caller, &second).await.unwrap().data;
+            let context = host
+                .session_context(&caller, &SessionTarget::from(&second))
+                .await
+                .unwrap()
+                .data;
             if context.active_turn.is_some() && context.history.is_some_and(|h| h.raw_items > 0) {
                 break;
             }
@@ -2330,18 +2399,21 @@ async fn cancelling_compaction_queued_behind_tool_is_confirmed_unsent() {
     let host = dir.open(&HostResourceBuilder::builtins().unwrap()).await;
     let connection = host.connect().unwrap();
     let caller = connection.caller();
-    let target = default_target(&host, &caller);
+    let target = only_target(&host, &caller);
     let other = sibling(&host, &caller, &target).await;
     send(&host, &caller, &target, "bind");
     assert_driver_completed(&host, &caller, &target, 1).await;
     send(&host, &caller, &other, "hold tool");
     wait_for_event(&dir.root.path().join("signal"), "busy").await;
     let id = OperationId::new().unwrap();
-    let mut states = host.session_states(&caller, &target).unwrap();
+    let mut states = host
+        .session_states(&caller, &SessionTarget::from(&target))
+        .unwrap();
     host.session_compact(
         &caller,
         CompactRequest {
-            target: target.clone(),
+            binding: BindingExpectation::Current {},
+            target: target.session_id.clone().into(),
             operation_id: id.clone(),
         },
     )
@@ -2349,14 +2421,19 @@ async fn cancelling_compaction_queued_behind_tool_is_confirmed_unsent() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let mut cancelled = false;
         loop {
-            let context = host.session_context(&caller, &target).await.unwrap().data;
+            let context = host
+                .session_context(&caller, &SessionTarget::from(&target))
+                .await
+                .unwrap()
+                .data;
             if let Some(work) = context.compaction {
                 match work.state {
                     CompactionState::Summarizing {} if !cancelled => {
                         host.session_compact_cancel(
                             &caller,
                             CompactCancelRequest {
-                                target: target.clone(),
+                                binding: BindingExpectation::Current {},
+                                target: target.session_id.clone().into(),
                                 target_operation_id: id.clone(),
                                 operation_id: OperationId::new().unwrap(),
                             },
@@ -2382,7 +2459,8 @@ async fn cancelling_compaction_queued_behind_tool_is_confirmed_unsent() {
     host.session_cancel(
         &caller,
         SessionCancelRequest {
-            target: other.clone(),
+            binding: BindingExpectation::Current {},
+            target: other.session_id.clone().into(),
             operation_id: OperationId::new().unwrap(),
             keep_inbox: false,
         },
@@ -2418,8 +2496,10 @@ async fn peer_and_host_tool_approval_both_pause_the_turn_budget() {
     let host = dir.open(&HostResourceBuilder::builtins().unwrap()).await;
     let connection = host.connect().unwrap();
     let caller = connection.caller();
-    let target = default_target(&host, &caller);
-    let mut states = host.session_states(&caller, &target).unwrap();
+    let target = only_target(&host, &caller);
+    let mut states = host
+        .session_states(&caller, &SessionTarget::from(&target))
+        .unwrap();
     send(&host, &caller, &target, "approve");
     for name in ["peer", NAME] {
         let interaction_id = tokio::time::timeout(Duration::from_secs(5), async {
@@ -2439,7 +2519,8 @@ async fn peer_and_host_tool_approval_both_pause_the_turn_budget() {
         host.answer_interaction(
             &caller,
             InteractionAnswerRequest {
-                target: target.clone(),
+                binding: BindingExpectation::Current {},
+                target: target.session_id.clone().into(),
                 operation_id: OperationId::new().unwrap(),
                 interaction_id,
                 decision: ApprovalDecision::AllowOnce,
@@ -2458,7 +2539,7 @@ async fn ordinary_deltas_do_not_restart_the_turn_budget() {
     let host = dir.open(&HostResourceBuilder::builtins().unwrap()).await;
     let connection = host.connect().unwrap();
     let caller = connection.caller();
-    let target = default_target(&host, &caller);
+    let target = only_target(&host, &caller);
     send(&host, &caller, &target, "go");
     wait_for_event(&signal, "first").await;
     advance_budget(150).await;
@@ -2493,8 +2574,10 @@ async fn process_external_approval_steering_and_disconnect() {
         let host = dir.open(&HostResourceBuilder::builtins().unwrap()).await;
         let connection = host.connect().unwrap();
         let caller = connection.caller();
-        let target = default_target(&host, &caller);
-        let mut states = host.session_states(&caller, &target).unwrap();
+        let target = only_target(&host, &caller);
+        let mut states = host
+            .session_states(&caller, &SessionTarget::from(&target))
+            .unwrap();
         send(&host, &caller, &target, "go");
         for decision in [ApprovalDecision::AllowOnce, ApprovalDecision::Deny] {
             let interaction_id = tokio::time::timeout(Duration::from_secs(5), async {
@@ -2521,7 +2604,8 @@ async fn process_external_approval_steering_and_disconnect() {
             host.answer_interaction(
                 &caller,
                 InteractionAnswerRequest {
-                    target: target.clone(),
+                    binding: BindingExpectation::Current {},
+                    target: target.session_id.clone().into(),
                     operation_id: OperationId::new().unwrap(),
                     interaction_id,
                     decision,
@@ -2558,7 +2642,7 @@ async fn cancelled_process_turn_blocks_next_generation_until_reaped() {
     let host = dir.open(&HostResourceBuilder::builtins().unwrap()).await;
     let connection = host.connect().unwrap();
     let caller = connection.caller();
-    let target = default_target(&host, &caller);
+    let target = only_target(&host, &caller);
     send(&host, &caller, &target, "first");
     wait_for_event(&signal, "ready").await;
     dir.extensions["mock"]["backend"]["process"]["args"][3] = json!("next");
@@ -2567,7 +2651,8 @@ async fn cancelled_process_turn_blocks_next_generation_until_reaped() {
     host.session_cancel(
         &caller,
         SessionCancelRequest {
-            target: target.clone(),
+            binding: BindingExpectation::Current {},
+            target: target.session_id.clone().into(),
             operation_id: OperationId::new().unwrap(),
             keep_inbox: true,
         },
@@ -2592,7 +2677,7 @@ async fn process_resume_domain_and_required_prompt_are_generation_bound() {
     let host = dir.open(&HostResourceBuilder::builtins().unwrap()).await;
     let connection = host.connect().unwrap();
     let caller = connection.caller();
-    let target = default_target(&host, &caller);
+    let target = only_target(&host, &caller);
     send(&host, &caller, &target, "first");
     assert_driver_completed(&host, &caller, &target, 1).await;
     for (index, mode) in ["required", "other", "unscoped"].into_iter().enumerate() {
@@ -2601,15 +2686,15 @@ async fn process_resume_domain_and_required_prompt_are_generation_bound() {
         send(&host, &caller, &target, mode);
         let turns = settled(&host, &caller, &target, index + 2).await;
         let turn = turns.last().unwrap();
-        assert_eq!(turn.outcome, Some(TurnOutcome::Failed));
-        let fault = turn.fault.as_ref().unwrap();
-        assert_eq!(fault.kind(), Some(FaultKind::SessionConfigInvalid));
-        let reason = if mode == "required" {
-            "prompt.before"
+        if mode == "required" {
+            assert_eq!(turn.outcome, Some(TurnOutcome::Failed));
+            let fault = turn.fault.as_ref().unwrap();
+            assert_eq!(fault.kind(), Some(FaultKind::SessionConfigInvalid));
+            assert!(fault.message().contains("prompt.before"), "{fault:?}");
         } else {
-            "resume domain"
-        };
-        assert!(fault.message().contains(reason), "{fault:?}");
+            // A different resume domain must receive history instead of the previous remote ID.
+            assert_eq!(turn.outcome, Some(TurnOutcome::Completed), "{turn:?}");
+        }
     }
     stop_fixture(&host, &caller).await;
 }
@@ -2620,15 +2705,29 @@ async fn process_compaction_validates_outcomes_and_waits_for_cancel_usage() {
     let host = dir.open(&HostResourceBuilder::builtins().unwrap()).await;
     let connection = host.connect().unwrap();
     let caller = connection.caller();
-    let target = default_target(&host, &caller);
+    let target = only_target(&host, &caller);
     send(&host, &caller, &target, "go");
     assert_driver_completed(&host, &caller, &target, 1).await;
     for case in ["compacted", "unchanged", "failed", "cancelled", "invalid"] {
+        // Failed and cancelled compactions discard the unconfirmed remote.
+        // Establish a fresh one before exercising the next driver outcome.
+        if matches!(case, "cancelled" | "invalid") {
+            assert!(matches!(
+                host.session_info(&caller, &SessionTarget::from(&target))
+                    .unwrap()
+                    .external_continuity,
+                ExternalContinuity::None {}
+            ));
+            send(&host, &caller, &target, "bootstrap");
+            let count = if case == "cancelled" { 2 } else { 3 };
+            assert_driver_completed(&host, &caller, &target, count).await;
+        }
         let operation_id = OperationId::new().unwrap();
         host.session_compact(
             &caller,
             CompactRequest {
-                target: target.clone(),
+                binding: BindingExpectation::Current {},
+                target: target.session_id.clone().into(),
                 operation_id: operation_id.clone(),
             },
         )
@@ -2638,7 +2737,8 @@ async fn process_compaction_validates_outcomes_and_waits_for_cancel_usage() {
             host.session_compact_cancel(
                 &caller,
                 CompactCancelRequest {
-                    target: target.clone(),
+                    binding: BindingExpectation::Current {},
+                    target: target.session_id.clone().into(),
                     target_operation_id: operation_id.clone(),
                     operation_id: OperationId::new().unwrap(),
                 },
@@ -2646,9 +2746,9 @@ async fn process_compaction_validates_outcomes_and_waits_for_cancel_usage() {
             .unwrap();
         }
         let (result, usage, occupancy) = tokio::time::timeout(Duration::from_secs(5), async {
-            let mut states = host.session_states(&caller, &target).unwrap();
+            let mut states = host.session_states(&caller, &SessionTarget::from(&target)).unwrap();
             loop {
-                let context = host.session_context(&caller, &target).await.unwrap().data;
+                let context = host.session_context(&caller, &SessionTarget::from(&target)).await.unwrap().data;
                 if let Some(work) = context.compaction
                     && matches!(work.source, CompactionSource::Manual { operation_id: id } if id == operation_id)
                     && let CompactionState::Finished { result } = work.state
@@ -2729,14 +2829,16 @@ async fn six_packages_share_driver_gates_approval_observations_and_command() {
     let host = dir.open(&builder).await;
     let connection = host.connect().unwrap();
     let caller = connection.caller();
-    let target = default_target(&host, &caller);
+    let target = only_target(&host, &caller);
     assert_eq!(host.extensions(&caller).unwrap().packages.len(), 6);
-    let mut changes = host.session_states(&caller, &target).unwrap();
+    let mut changes = host
+        .session_states(&caller, &SessionTarget::from(&target))
+        .unwrap();
     send(&host, &caller, &target, "go");
     let interaction_id = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if let Some(pending) = host
-                .session_state(&caller, &target)
+                .session_state(&caller, &SessionTarget::from(&target))
                 .unwrap()
                 .data
                 .pending_interactions
@@ -2771,7 +2873,8 @@ async fn six_packages_share_driver_gates_approval_observations_and_command() {
     host.answer_interaction(
         &caller,
         InteractionAnswerRequest {
-            target: target.clone(),
+            binding: BindingExpectation::Current {},
+            target: target.session_id.clone().into(),
             operation_id: OperationId::new().unwrap(),
             interaction_id,
             decision: ApprovalDecision::AllowOnce,
@@ -2797,7 +2900,7 @@ async fn process_driver_rejects_forged_and_revoked_callback_tokens() {
     let host = dir.open(&HostResourceBuilder::builtins().unwrap()).await;
     let connection = host.connect().unwrap();
     let caller = connection.caller();
-    let target = default_target(&host, &caller);
+    let target = only_target(&host, &caller);
     for count in 1..=2 {
         send(&host, &caller, &target, "attempt");
         assert_driver_completed(&host, &caller, &target, count).await;

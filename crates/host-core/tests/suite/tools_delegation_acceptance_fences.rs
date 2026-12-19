@@ -22,7 +22,6 @@ impl Fixture {
                     name: "fence fixture".into(),
                     mode: StorageMode::Memory,
                     config,
-                    default_session: None,
                     initial_message: None,
                 },
             )
@@ -56,7 +55,10 @@ async fn shorthand_create_and_inspect_use_the_calling_session_defaults() {
         accepted.last_tool_result()["result"]["accepted"]["delivery"],
         "accepted"
     );
-    let info = f.host.session_info(&f.connection.caller(), &child).unwrap();
+    let info = f
+        .host
+        .session_info(&f.connection.caller(), &SessionTarget::from(&child))
+        .unwrap();
     assert_eq!(info.mode, StorageMode::Memory);
     assert_eq!(info.title.as_deref(), Some("review"));
     assert!(child_call.request.messages().iter().any(|message| {
@@ -176,7 +178,10 @@ async fn retained_peer_send_keeps_the_exact_session_and_sender_without_new_deleg
     let notified = f.next(&root).await;
     notified.complete("first result received");
     f.finished(&notified.source).await;
-    let mut states = f.host.session_states(&caller, &b).unwrap();
+    let mut states = f
+        .host
+        .session_states(&caller, &SessionTarget::from(&b))
+        .unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while states.snapshot().unwrap().data.delegation.is_some() {
             states.changed().await.unwrap();
@@ -205,7 +210,10 @@ async fn retained_peer_send_keeps_the_exact_session_and_sender_without_new_deleg
     }));
     assert!(states.snapshot().unwrap().data.delegation.is_none());
     assert_eq!(
-        f.host.session_info(&caller, &b).unwrap().delegated_by,
+        f.host
+            .session_info(&caller, &SessionTarget::from(&b))
+            .unwrap()
+            .delegated_by,
         Some(root.clone())
     );
 
@@ -407,14 +415,19 @@ async fn rejected_continuation_can_be_retried_and_closed_while_paused() {
             },
         )
         .unwrap();
-    let state = f.host.session_state(&caller, &child).unwrap().data;
+    let state = f
+        .host
+        .session_state(&caller, &SessionTarget::from(&child))
+        .unwrap()
+        .data;
     assert!(state.delegation.is_none() && state.agent_next_step.is_empty());
 
     f.host
         .session_pause(
             &caller,
             SessionControlRequest {
-                target: child.clone(),
+                target: child.session_id.clone().into(),
+                binding: BindingExpectation::Current {},
                 operation_id: OperationId::new().unwrap(),
             },
         )
@@ -438,7 +451,8 @@ async fn rejected_continuation_can_be_retried_and_closed_while_paused() {
         host.session_close(
             &caller,
             SessionCloseRequest {
-                target: child,
+                target: child.session_id.clone().into(),
+                binding: BindingExpectation::Current {},
                 operation_id: OperationId::new().unwrap(),
             },
         )
@@ -609,7 +623,7 @@ async fn root_and_lead_share_the_live_team_limit_without_a_direct_child_limit() 
     worker_call.complete("one slot released");
     let mut states = f
         .host
-        .session_states(&f.connection.caller(), &worker)
+        .session_states(&f.connection.caller(), &SessionTarget::from(&worker))
         .unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while states.snapshot().unwrap().data.delegation.is_some() {
@@ -671,7 +685,7 @@ async fn nested_child_accepts_scope_followup_after_temporary_parent_is_reclaimed
     };
     let mut root_states = f
         .host
-        .session_states(&f.connection.caller(), &root)
+        .session_states(&f.connection.caller(), &SessionTarget::from(&root))
         .unwrap();
     intermediate_call.complete("intermediate finished before its child");
     // Memory child remains open and readable after completion until Host exits or explicit close.
@@ -691,7 +705,7 @@ async fn nested_child_accepts_scope_followup_after_temporary_parent_is_reclaimed
     assert!(root_states.snapshot().unwrap().data.next_step.is_empty());
     assert!(
         f.host
-            .session_info(&f.connection.caller(), &intermediate)
+            .session_info(&f.connection.caller(), &SessionTarget::from(&intermediate))
             .is_ok()
     );
     // Explicitly close and reclaim the intermediate memory parent to verify nested
@@ -700,7 +714,8 @@ async fn nested_child_accepts_scope_followup_after_temporary_parent_is_reclaimed
         .session_close(
             &f.connection.caller(),
             SessionCloseRequest {
-                target: intermediate.clone(),
+                target: intermediate.session_id.clone().into(),
+                binding: BindingExpectation::Current {},
                 operation_id: OperationId::new().unwrap(),
             },
         )
@@ -708,7 +723,7 @@ async fn nested_child_accepts_scope_followup_after_temporary_parent_is_reclaimed
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while f
             .host
-            .session_info(&f.connection.caller(), &intermediate)
+            .session_info(&f.connection.caller(), &SessionTarget::from(&intermediate))
             .is_ok()
         {
             tokio::task::yield_now().await;
@@ -718,7 +733,7 @@ async fn nested_child_accepts_scope_followup_after_temporary_parent_is_reclaimed
     .unwrap();
     let active = f
         .host
-        .session_state(&f.connection.caller(), &child)
+        .session_state(&f.connection.caller(), &SessionTarget::from(&child))
         .unwrap()
         .data
         .delegation
@@ -737,7 +752,7 @@ async fn nested_child_accepts_scope_followup_after_temporary_parent_is_reclaimed
     let supplemental: MessageId = serde_json::from_value(accepted["message_id"].clone()).unwrap();
     let current = f
         .host
-        .session_state(&f.connection.caller(), &child)
+        .session_state(&f.connection.caller(), &SessionTarget::from(&child))
         .unwrap()
         .data
         .delegation
@@ -778,7 +793,7 @@ async fn nested_child_accepts_scope_followup_after_temporary_parent_is_reclaimed
         .host
         .history_read(
             &f.connection.caller(),
-            &root,
+            &SessionTarget::from(&root),
             &HistoryReadRequest {
                 cursor: None,
                 limit: 100,
@@ -802,7 +817,7 @@ async fn nested_child_accepts_scope_followup_after_temporary_parent_is_reclaimed
     f.finished(&continued.source).await;
     let mut child_states = f
         .host
-        .session_states(&f.connection.caller(), &child)
+        .session_states(&f.connection.caller(), &SessionTarget::from(&child))
         .unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while child_states.snapshot().unwrap().data.delegation.is_some() {
@@ -813,7 +828,7 @@ async fn nested_child_accepts_scope_followup_after_temporary_parent_is_reclaimed
     .unwrap();
     assert!(
         f.host
-            .session_info(&f.connection.caller(), &intermediate)
+            .session_info(&f.connection.caller(), &SessionTarget::from(&intermediate))
             .is_err()
     );
     assert!(
@@ -824,7 +839,7 @@ async fn nested_child_accepts_scope_followup_after_temporary_parent_is_reclaimed
         f.host
             .turn_result_snapshot(
                 &f.connection.caller(),
-                &child,
+                &SessionTarget::from(&child),
                 &continued.source.turn.turn_id
             )
             .await
@@ -851,7 +866,7 @@ async fn rejected_agent_send_is_failed_tool_without_failing_parent_turn() {
         .host
         .toolcall_get(
             &f.connection.caller(),
-            &parent,
+            &SessionTarget::from(&parent),
             &ToolCallRef {
                 turn_id: root.source.turn.turn_id.clone(),
                 tool_call_id: ToolCallId::new("rejected-send").unwrap(),
@@ -868,7 +883,11 @@ async fn rejected_agent_send_is_failed_tool_without_failing_parent_turn() {
     f.finished(&root.source).await;
     assert_eq!(
         f.host
-            .turn_result_snapshot(&f.connection.caller(), &parent, &root.source.turn.turn_id)
+            .turn_result_snapshot(
+                &f.connection.caller(),
+                &SessionTarget::from(&parent),
+                &root.source.turn.turn_id
+            )
             .await
             .unwrap()
             .info()
@@ -964,7 +983,7 @@ async fn child_send_defaults_to_steer_while_explicit_follow_up_waits_for_next_tu
     // Wait until the child's completion notification has also been delivered to parent.
     let mut parent_states = f
         .host
-        .session_states(&f.connection.caller(), &parent)
+        .session_states(&f.connection.caller(), &SessionTarget::from(&parent))
         .unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while parent_states
@@ -1021,7 +1040,7 @@ async fn child_send_defaults_to_steer_while_explicit_follow_up_waits_for_next_tu
     f.finished(&parent_followup.source).await;
     assert!(
         f.host
-            .session_state(&f.connection.caller(), &parent)
+            .session_state(&f.connection.caller(), &SessionTarget::from(&parent))
             .unwrap()
             .data
             .agent_next_turn
@@ -1048,7 +1067,6 @@ async fn agent_inbox_separates_from_user_queue_and_batches_blocked_steers_before
                 name: "main-orch".into(),
                 mode: StorageMode::Memory,
                 config: parent_cfg,
-                default_session: None,
                 initial_message: None,
             },
         )
@@ -1072,7 +1090,6 @@ async fn agent_inbox_separates_from_user_queue_and_batches_blocked_steers_before
                 name: "auth-worker".into(),
                 mode: StorageMode::Memory,
                 config: child_cfg,
-                default_session: None,
                 initial_message: None,
             },
         )
@@ -1159,7 +1176,10 @@ async fn agent_inbox_separates_from_user_queue_and_batches_blocked_steers_before
         .unwrap();
 
     // Verify independent User vs Agent inbox lanes in both InputList and SessionStateData.
-    let list = f.host.input_list(&caller, &child).unwrap();
+    let list = f
+        .host
+        .input_list(&caller, &SessionTarget::from(&child))
+        .unwrap();
     assert_eq!(list.next_step.len(), 1);
     assert_eq!(list.next_turn.len(), 1);
     assert_eq!(list.agent_next_step.len(), 3);
@@ -1184,7 +1204,8 @@ async fn agent_inbox_separates_from_user_queue_and_batches_blocked_steers_before
         .input_remove(
             &caller,
             InputRemoveRequest {
-                target: child.clone(),
+                target: child.session_id.clone().into(),
+                binding: BindingExpectation::Current {},
                 operation_id: OperationId::new().unwrap(),
                 message_id: steer2_id,
                 expected_controller_revision: Some(list.controller_revision),
@@ -1194,7 +1215,11 @@ async fn agent_inbox_separates_from_user_queue_and_batches_blocked_steers_before
     assert_eq!(removed.result.channel, Some(InputChannel::Agent));
     assert_eq!(removed.result.queue, InputQueue::NextStep);
 
-    let snap = f.host.session_state(&caller, &child).unwrap().data;
+    let snap = f
+        .host
+        .session_state(&caller, &SessionTarget::from(&child))
+        .unwrap()
+        .data;
     assert_eq!(snap.next_step.len(), 1);
     assert_eq!(snap.next_turn.len(), 1);
     assert_eq!(snap.agent_next_step.len(), 2);
@@ -1286,7 +1311,7 @@ async fn agent_inbox_separates_from_user_queue_and_batches_blocked_steers_before
         .host
         .toolcall_get(
             &caller,
-            &parent,
+            &SessionTarget::from(&parent),
             &ToolCallRef {
                 turn_id: root.source.turn.turn_id.clone(),
                 tool_call_id: "delegate-child".parse().unwrap(),
@@ -1313,7 +1338,8 @@ async fn team_inspect_uses_live_session_roles_for_root_child_and_parent() {
         .session_update(
             &caller,
             SessionUpdateRequest {
-                target: root.clone(),
+                target: root.session_id.clone().into(),
+                binding: BindingExpectation::Current {},
                 operation_id: OperationId::new().unwrap(),
                 expected_config_revision: 0,
                 changes: SessionUpdateChanges {
@@ -1349,7 +1375,6 @@ async fn team_inspect_uses_live_session_roles_for_root_child_and_parent() {
                 name: "reviewer".into(),
                 mode: StorageMode::Memory,
                 config: reviewer_cfg,
-                default_session: None,
                 initial_message: None,
             },
         )
@@ -1395,11 +1420,12 @@ async fn team_inspect_uses_live_session_roles_for_root_child_and_parent() {
         .session_update(
             &caller,
             SessionUpdateRequest {
-                target: child_ref.clone(),
+                target: child_ref.session_id.clone().into(),
+                binding: BindingExpectation::Current {},
                 operation_id: OperationId::new().unwrap(),
                 expected_config_revision: f
                     .host
-                    .session_info(&caller, &child_ref)
+                    .session_info(&caller, &SessionTarget::from(&child_ref))
                     .unwrap()
                     .config_revision,
                 changes: SessionUpdateChanges {

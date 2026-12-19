@@ -223,7 +223,8 @@ async fn manual_utility_and_uncovered_inputs_keep_provenance_and_persistent_mark
     host.session_compact(
         &caller,
         CompactRequest {
-            target: target.clone(),
+            target: target.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
         },
     )
@@ -646,10 +647,12 @@ async fn manual_compaction_after_restart_refreshes_only_inherited_prompt_fields(
     host.session_update(
         &caller,
         SessionUpdateRequest {
-            target: custom_instructions.clone(),
+            target: custom_instructions.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
             expected_config_revision: 0,
             changes: SessionUpdateChanges {
+                reset_remote: false,
                 title: NullablePatch::Unchanged,
                 config: SessionConfigPatch {
                     instructions: Some("SESSION INSTRUCTIONS".into()),
@@ -744,7 +747,8 @@ async fn manual_compaction_after_restart_refreshes_only_inherited_prompt_fields(
         host.session_compact(
             &caller,
             CompactRequest {
-                target: session.clone(),
+                target: session.session_id.clone().into(),
+                binding: BindingExpectation::Current {},
                 operation_id: OperationId::new().unwrap(),
             },
         )
@@ -852,10 +856,12 @@ async fn pinned_session_prefix_survives_reload_and_refreshes_on_manual_and_autom
     host.session_update(
         &caller,
         SessionUpdateRequest {
-            target: override_sess.clone(),
+            target: override_sess.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
             expected_config_revision: 0,
             changes: SessionUpdateChanges {
+                reset_remote: false,
                 title: NullablePatch::Unchanged,
                 config: SessionConfigPatch {
                     instructions: Some("CUSTOM SESSION".into()),
@@ -988,7 +994,8 @@ async fn pinned_session_prefix_survives_reload_and_refreshes_on_manual_and_autom
     host.session_compact(
         &caller,
         CompactRequest {
-            target: manual_sess.clone(),
+            target: manual_sess.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
         },
     )
@@ -1043,13 +1050,17 @@ async fn pinned_session_prefix_survives_reload_and_refreshes_on_manual_and_autom
     host.session_compact(
         &caller,
         CompactRequest {
-            target: override_sess.clone(),
+            target: override_sess.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
         },
     )
     .unwrap();
     loop {
-        let context = host.session_context(&caller, &override_sess).await.unwrap();
+        let context = host
+            .session_context(&caller, &SessionTarget::from(&override_sess))
+            .await
+            .unwrap();
         if matches!(
             context.data.compaction.as_ref().map(|c| &c.state),
             Some(CompactionState::Finished {

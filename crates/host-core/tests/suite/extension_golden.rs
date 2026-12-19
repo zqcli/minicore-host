@@ -63,7 +63,6 @@ async fn cold_read_v3_external_history_without_driver() {
                     name: "writer".into(),
                     mode: StorageMode::Persistent,
                     config: persistent::config(),
-                    default_session: None,
                     initial_message: None,
                 },
             )
@@ -92,6 +91,11 @@ async fn cold_read_v3_external_history_without_driver() {
     let mut metadata: serde_json::Value =
         serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     assert_eq!(metadata["schema_version"], 3);
+    // A pre-binding v3 remote ID alone cannot prove continuity.
+    let fields = metadata["data"].as_object_mut().unwrap();
+    for key in ["binding_revision", "external_continuity", "legacy_origin"] {
+        fields.remove(key);
+    }
     metadata["data"]["external_session"] = json!({"external_agent":"agy","session_id":"remote-1"});
     fs::write(path, metadata.to_string()).unwrap();
     let record = json!({"schema_version":3,"session_id":id,"position":0,"recorded_at":Timestamp::now(),
@@ -101,17 +105,10 @@ async fn cold_read_v3_external_history_without_driver() {
     let root = DataRoot::acquire(data).unwrap();
     let session = root
         .host(created.host_id)
-        .agent(created.agent_id.unwrap(), StorageMode::Persistent)
-        .session(id, StorageMode::Persistent)
-        .unwrap();
-    assert_eq!(
-        session.load().unwrap().data.external_session,
-        Some(ExternalSessionRef {
-            resume_domain: None,
-            external_agent: AgentSource::External("agy".parse().unwrap()),
-            session_id: "remote-1".into()
-        })
-    );
+        .session(id, StorageMode::Persistent);
+    let saved = session.load().unwrap();
+    assert_eq!(saved.agent_id, created.agent_id.unwrap());
+    assert_eq!(saved.data.external_continuity, ExternalContinuity::None {});
     let history = session.read_history().unwrap();
     assert_eq!(history.records.len(), 1);
     assert_eq!(

@@ -66,6 +66,7 @@ impl ResourceResolver for Resources {
     fn resolve<'a>(&'a self, _: &'a SessionConfig) -> ResourceFuture<'a> {
         Box::pin(async move {
             Ok(BoundResources {
+                replay_origin: None,
                 execution: ExecutionConfig::new(
                     self.model.clone(),
                     ReasoningPreference::Auto,
@@ -115,7 +116,6 @@ fn request(mode: StorageMode) -> AgentCreate {
         name: "audit Agent".into(),
         mode,
         config,
-        default_session: None,
         initial_message: None,
     }
 }
@@ -160,7 +160,8 @@ fn resume_session(
     host.session_resume(
         caller,
         SessionControlRequest {
-            target: target.clone(),
+            binding: BindingExpectation::Current {},
+            target: target.session_id.clone().into(),
             operation_id: OperationId::new().unwrap(),
         },
     )
@@ -173,7 +174,8 @@ fn unload_session(
     host.session_unload(
         caller,
         SessionControlRequest {
-            target: target.clone(),
+            binding: BindingExpectation::Current {},
+            target: target.session_id.clone().into(),
             operation_id: OperationId::new().unwrap(),
         },
     )
@@ -206,14 +208,14 @@ async fn audit_explicit_resume_reloads_history_after_write_failure_without_rerun
     std::fs::rename(&path, &saved_path).unwrap();
     std::fs::write(&path, b"").unwrap();
     let failed_turn = host
-        .session_state(&caller, &target)
+        .session_state(&caller, &SessionTarget::from(&target))
         .unwrap()
         .data
         .active_turn_id
         .unwrap();
     release.add_permits(1);
     let blocked = until(|| {
-        host.session_state(&caller, &target)
+        host.session_state(&caller, &SessionTarget::from(&target))
             .ok()
             .filter(|s| s.data.active_turn_id.is_none())
             .and_then(|s| s.data.block_reason)
@@ -237,7 +239,10 @@ async fn audit_explicit_resume_reloads_history_after_write_failure_without_rerun
     resume_session(&host, &caller, &target)
         .expect("explicit resume must flush unsaved history after write failure");
     until(|| {
-        let state = host.session_state(&caller, &target).unwrap().data;
+        let state = host
+            .session_state(&caller, &SessionTarget::from(&target))
+            .unwrap()
+            .data;
         state.block_reason.is_none().then_some(())
     })
     .await;
@@ -269,14 +274,18 @@ async fn audit_explicit_resume_reloads_history_after_write_failure_without_rerun
     )
     .unwrap();
     entered.acquire().await.unwrap().forget();
-    let next_state = host.session_state(&caller, &target).unwrap().data;
+    let next_state = host
+        .session_state(&caller, &SessionTarget::from(&target))
+        .unwrap()
+        .data;
     let next_id = next_state.active_turn_id.unwrap();
     assert_ne!(next_id, failed_turn);
     assert_eq!(
         host.turn_cancel(
             &caller,
             TurnCancelRequest {
-                target: target.clone(),
+                binding: BindingExpectation::Current {},
+                target: target.session_id.clone().into(),
                 operation_id: OperationId::new().unwrap(),
                 turn_id: failed_turn,
                 keep_inbox: false,
@@ -288,7 +297,7 @@ async fn audit_explicit_resume_reloads_history_after_write_failure_without_rerun
     );
     resume_session(&host, &caller, &target).unwrap();
     assert_eq!(
-        host.session_state(&caller, &target)
+        host.session_state(&caller, &SessionTarget::from(&target))
             .unwrap()
             .data
             .active_turn_id,
@@ -338,7 +347,9 @@ async fn failed_metadata_write_preserves_old_config_and_subsequent_update_succee
     let caller = connection.caller();
     let target = create(&host, &caller, StorageMode::Persistent).await;
     let path = session_directory(dir.path(), &target).join("session.json");
-    let original = host.session_info(&caller, &target).unwrap();
+    let original = host
+        .session_info(&caller, &SessionTarget::from(&target))
+        .unwrap();
     std::fs::rename(&path, path.with_extension("original")).unwrap();
     std::fs::create_dir(&path).unwrap();
     let role = Role {
@@ -361,11 +372,15 @@ async fn failed_metadata_write_preserves_old_config_and_subsequent_update_succee
         .is_err()
     );
     assert_eq!(
-        host.session_info(&caller, &target).unwrap().config,
+        host.session_info(&caller, &SessionTarget::from(&target))
+            .unwrap()
+            .config,
         original.config
     );
     assert_eq!(
-        host.session_info(&caller, &target).unwrap().config_revision,
+        host.session_info(&caller, &SessionTarget::from(&target))
+            .unwrap()
+            .config_revision,
         original.config_revision
     );
     std::fs::remove_dir(&path).unwrap();

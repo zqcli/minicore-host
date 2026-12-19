@@ -23,12 +23,14 @@ pub async fn wait_turn(
     target: &SessionRef,
     turn_id: &TurnId,
 ) -> Result<TurnResultSnapshot, Fault> {
-    let mut states = host.session_states(caller, target)?;
+    let mut states = host.session_states(caller, &SessionTarget::from(target))?;
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let state = states.snapshot()?.data;
             if state.active_turn_id.as_ref() != Some(turn_id)
-                && let Ok(snapshot) = host.turn_result_snapshot(caller, target, turn_id).await
+                && let Ok(snapshot) = host
+                    .turn_result_snapshot(caller, &SessionTarget::from(target), turn_id)
+                    .await
             {
                 return Ok(snapshot);
             }
@@ -51,7 +53,7 @@ pub async fn all_history(
         let page = host
             .history_read(
                 caller,
-                target,
+                &SessionTarget::from(target),
                 &HistoryReadRequest {
                     cursor,
                     limit: 500,
@@ -76,7 +78,9 @@ pub async fn settled_turn_infos(
     target: &SessionRef,
     count: usize,
 ) -> Vec<TurnInfo> {
-    let mut states = host.session_states(caller, target).unwrap();
+    let mut states = host
+        .session_states(caller, &SessionTarget::from(target))
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let history = all_history(host, caller, target).await.unwrap();
@@ -92,7 +96,10 @@ pub async fn settled_turn_infos(
                 let mut infos = Vec::new();
                 let mut active_race = false;
                 for turn_id in finished_ids {
-                    let Ok(snap) = host.turn_result_snapshot(caller, target, &turn_id).await else {
+                    let Ok(snap) = host
+                        .turn_result_snapshot(caller, &SessionTarget::from(target), &turn_id)
+                        .await
+                    else {
                         // A just-published TurnFinished can precede state.completed insertion if
                         // turn finalization finishes concurrently; retry on the next tick.
                         active_race = true;

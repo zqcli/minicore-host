@@ -303,6 +303,7 @@ impl ResourceResolver for Resources {
             let mut tools = ToolSet::builder();
             tools.register_arc(bundle);
             Ok(BoundResources {
+                replay_origin: None,
                 execution: ExecutionConfig::new(
                     self.model.clone(),
                     ReasoningPreference::Auto,
@@ -347,7 +348,6 @@ fn request(mode: StorageMode) -> AgentCreate {
         name: "cleanup fixture".into(),
         mode,
         config,
-        default_session: None,
         initial_message: None,
     }
 }
@@ -426,7 +426,7 @@ async fn wait_turn_state(
             && &source.turn_id == turn
             && pred(data)
         {
-            return data.clone();
+            return (**data).clone();
         }
     }
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -437,7 +437,7 @@ async fn wait_turn_state(
                         && &source.turn_id == turn
                         && pred(&data)
                     {
-                        return data;
+                        return *data;
                     }
                 }
                 other => panic!("unexpected notification: {other:?}"),
@@ -452,7 +452,8 @@ fn cancel(host: &Host, caller: &CallerContext, target: &SessionRef, turn: &TurnI
         host.turn_cancel(
             caller,
             TurnCancelRequest {
-                target: target.clone(),
+                target: target.session_id.clone().into(),
+                binding: BindingExpectation::Current {},
                 operation_id: OperationId::new().unwrap(),
                 turn_id: turn.clone(),
                 keep_inbox: false
@@ -477,7 +478,6 @@ async fn cancelled_runtime_future_is_not_actual_tool_completion() {
             &caller,
             SubscribeRequest {
                 scope: SubscriptionScope::Session {
-                    agent_id: target.agent_id.clone(),
                     session_id: target.session_id.clone(),
                 },
                 categories: [EventCategory::State].into(),
@@ -498,7 +498,7 @@ async fn cancelled_runtime_future_is_not_actual_tool_completion() {
         (TurnState::Finalizing, Some(TurnOutcome::Cancelled))
     );
     assert!(
-        host.turn_result_snapshot(&caller, &target, &turn)
+        host.turn_result_snapshot(&caller, &SessionTarget::from(&target), &turn)
             .await
             .is_err()
     );
@@ -610,7 +610,7 @@ async fn failed_preparation_keeps_queued_input_and_never_runs_cleanup_or_tools()
     let receipt = send(&host, &caller, &target, MessageMode::FollowUp);
     let bundle = bundle(&resources, 0).await;
     until(|| {
-        host.session_state(&caller, &target)
+        host.session_state(&caller, &SessionTarget::from(&target))
             .unwrap()
             .data
             .block_reason
@@ -626,7 +626,7 @@ async fn failed_preparation_keeps_queued_input_and_never_runs_cleanup_or_tools()
             .is_empty()
     );
     assert!(
-        host.input_list(&caller, &target)
+        host.input_list(&caller, &SessionTarget::from(&target))
             .unwrap()
             .next_turn
             .iter()
@@ -718,7 +718,6 @@ async fn unconfirmed_cleanup_and_panics_remain_visible_without_false_finished_or
                 &caller,
                 SubscribeRequest {
                     scope: SubscriptionScope::Session {
-                        agent_id: target.agent_id.clone(),
                         session_id: target.session_id.clone(),
                     },
                     categories: [EventCategory::State].into(),
@@ -740,7 +739,7 @@ async fn unconfirmed_cleanup_and_panics_remain_visible_without_false_finished_or
         let observed = host
             .toolcall_get(
                 &caller,
-                &target,
+                &SessionTarget::from(&target),
                 &ToolCallRef {
                     turn_id: turn.clone(),
                     tool_call_id: ToolCallId::new("shared-call").unwrap(),
@@ -804,7 +803,7 @@ async fn failed_history_does_not_skip_child_cleanup_or_repeat_it_on_original_sav
     cancel(&host, &caller, &target, &turn);
     until(|| (bundle.finish_calls.load(Ordering::SeqCst) == 1).then_some(())).await;
     let blocked = until(|| {
-        host.session_state(&caller, &target)
+        host.session_state(&caller, &SessionTarget::from(&target))
             .ok()
             .and_then(|s| s.data.block_reason)
             .filter(|b| {
@@ -828,13 +827,14 @@ async fn failed_history_does_not_skip_child_cleanup_or_repeat_it_on_original_sav
     host.session_resume(
         &caller,
         SessionControlRequest {
-            target: target.clone(),
+            target: target.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
         },
     )
     .unwrap();
     until(|| {
-        host.session_state(&caller, &target)
+        host.session_state(&caller, &SessionTarget::from(&target))
             .ok()
             .filter(|s| s.data.block_reason.is_none())
     })
@@ -900,18 +900,21 @@ async fn memory_close_cannot_reclaim_while_actual_tool_worker_is_still_running()
     host.session_close(
         &caller,
         SessionCloseRequest {
-            target: target.clone(),
+            target: target.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
         },
     )
     .unwrap();
     until(|| (bundle.finish_calls.load(Ordering::SeqCst) == 1).then_some(())).await;
-    let state = host.session_state(&caller, &target).unwrap();
+    let state = host
+        .session_state(&caller, &SessionTarget::from(&target))
+        .unwrap();
     assert_eq!(state.data.lifecycle, SessionLifecycle::Closing);
     assert!(
         host.history_read(
             &caller,
-            &target,
+            &SessionTarget::from(&target),
             &HistoryReadRequest {
                 cursor: None,
                 limit: 20,
@@ -923,7 +926,11 @@ async fn memory_close_cannot_reclaim_while_actual_tool_worker_is_still_running()
     );
     assert_eq!(bundle.waited.load(Ordering::SeqCst), 0);
     bundle.release.add_permits(1);
-    until(|| host.session_info(&caller, &target).err()).await;
+    until(|| {
+        host.session_info(&caller, &SessionTarget::from(&target))
+            .err()
+    })
+    .await;
     assert_eq!(bundle.waited.load(Ordering::SeqCst), 1);
 }
 
@@ -948,7 +955,9 @@ async fn ordinary_output_stops_at_cancellation_while_cleanup_waits_for_worker() 
         turn_id: turn.clone(),
         tool_call_id: ToolCallId::new("shared-call").unwrap(),
     };
-    let observed = host.toolcall_get(&caller, &target, &call).unwrap();
+    let observed = host
+        .toolcall_get(&caller, &SessionTarget::from(&target), &call)
+        .unwrap();
     assert!(
         observed.data.result.is_some(),
         "native result handoff is not delayed by actual cleanup"
@@ -970,7 +979,7 @@ async fn ordinary_output_stops_at_cancellation_while_cleanup_waits_for_worker() 
         max_bytes: 1000,
     };
     assert_eq!(
-        host.toolcall_output_read(&caller, &target, &call, &range)
+        host.toolcall_output_read(&caller, &SessionTarget::from(&target), &call, &range)
             .unwrap()
             .data
             .text,
@@ -980,7 +989,7 @@ async fn ordinary_output_stops_at_cancellation_while_cleanup_waits_for_worker() 
     terminal(&host, &caller, &target, &turn).await;
     assert!(!regular.emit_output("stdout", "after cleanup"));
     assert_eq!(
-        host.toolcall_get(&caller, &target, &call)
+        host.toolcall_get(&caller, &SessionTarget::from(&target), &call)
             .unwrap()
             .data
             .state
@@ -988,7 +997,7 @@ async fn ordinary_output_stops_at_cancellation_while_cleanup_waits_for_worker() 
         ToolCallState::Finished
     );
     assert_eq!(
-        host.toolcall_output_read(&caller, &target, &call, &range)
+        host.toolcall_output_read(&caller, &SessionTarget::from(&target), &call, &range)
             .unwrap()
             .data
             .text,
@@ -1024,7 +1033,8 @@ async fn task051_delete_acceptance_and_disconnect_wait_for_actual_tool_cleanup()
         .session_delete(
             &caller,
             SessionDeleteRequest {
-                target: target.clone(),
+                target: target.session_id.clone().into(),
+                binding: BindingExpectation::Current {},
                 operation_id: OperationId::new().unwrap(),
                 close: true,
             },
@@ -1039,7 +1049,7 @@ async fn task051_delete_acceptance_and_disconnect_wait_for_actual_tool_cleanup()
     assert!(dir.join("history.jsonl").exists());
     assert_eq!(bundle.waited.load(Ordering::SeqCst), 0);
     assert_eq!(
-        host.session_state(&caller, &target)
+        host.session_state(&caller, &SessionTarget::from(&target))
             .unwrap()
             .data
             .deletion
@@ -1066,7 +1076,8 @@ async fn task051_delete_acceptance_and_disconnect_wait_for_actual_tool_cleanup()
         host.session_delete(
             &caller,
             SessionDeleteRequest {
-                target: target.clone(),
+                target: target.session_id.clone().into(),
+                binding: BindingExpectation::Current {},
                 operation_id: OperationId::new().unwrap(),
                 close: true
             }
@@ -1132,7 +1143,8 @@ async fn task051_failed_required_save_retains_source_and_does_not_skip_actual_wo
     host.session_delete(
         &caller,
         SessionDeleteRequest {
-            target: target.clone(),
+            target: target.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
             close: true,
         },
@@ -1144,7 +1156,7 @@ async fn task051_failed_required_save_retains_source_and_does_not_skip_actual_wo
     bundle.release.add_permits(1);
     until(|| (bundle.waited.load(Ordering::SeqCst) == 1).then_some(())).await;
     until(|| {
-        host.session_state(&caller, &target)
+        host.session_state(&caller, &SessionTarget::from(&target))
             .ok()
             .and_then(|s| s.data.deletion)
             .filter(|d| matches!(d.data, DataDeletion::Failed { .. }))
@@ -1154,7 +1166,7 @@ async fn task051_failed_required_save_retains_source_and_does_not_skip_actual_wo
     std::fs::remove_file(&path).unwrap();
     std::fs::rename(&original, &path).unwrap();
     until(|| {
-        host.session_state(&caller, &target)
+        host.session_state(&caller, &SessionTarget::from(&target))
             .ok()
             .filter(|s| s.data.active_turn_id.is_none())
     })

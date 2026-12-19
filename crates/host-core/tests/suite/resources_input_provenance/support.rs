@@ -316,7 +316,7 @@ pub(super) async fn compacted(
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             if let Some(activity) = host
-                .session_context(caller, target)
+                .session_context(caller, &SessionTarget::from(target))
                 .await
                 .unwrap()
                 .data

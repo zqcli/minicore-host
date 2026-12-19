@@ -77,6 +77,7 @@ impl ResourceResolver for ConfiguredResources {
                 calls: self.tools.clone(),
             });
             Ok(BoundResources {
+                replay_origin: None,
                 execution: ExecutionConfig::new(
                     self.model.clone(),
                     RuntimeReasoning::Auto,
@@ -169,7 +170,6 @@ impl Rig {
                     name: "saved result regression".into(),
                     mode: StorageMode::Persistent,
                     config,
-                    default_session: None,
                     initial_message: None,
                 },
             )
@@ -210,7 +210,7 @@ impl Rig {
     async fn send(&self, text: &str) -> TurnId {
         let mut states = self
             .host
-            .session_states(&self.caller(), &self.target)
+            .session_states(&self.caller(), &SessionTarget::from(&self.target))
             .unwrap();
         let previous = states
             .snapshot()
@@ -260,7 +260,7 @@ impl Rig {
         tokio::time::timeout(
             Duration::from_secs(5),
             self.host
-                .turn_result_snapshot(&self.caller(), &self.target, id),
+                .turn_result_snapshot(&self.caller(), &SessionTarget::from(&self.target), id),
         )
         .await
         .unwrap()
@@ -299,7 +299,8 @@ impl Rig {
             .session_load(
                 &self.caller(),
                 SessionControlRequest {
-                    target: self.target.clone(),
+                    target: self.target.session_id.clone().into(),
+                    binding: BindingExpectation::Current {},
                     operation_id: OperationId::new().unwrap(),
                 },
             )
@@ -307,7 +308,7 @@ impl Rig {
         tokio::time::timeout(Duration::from_secs(5), async {
             while self
                 .host
-                .session_state(&self.caller(), &self.target)
+                .session_state(&self.caller(), &SessionTarget::from(&self.target))
                 .unwrap()
                 .data
                 .residency
@@ -322,14 +323,14 @@ impl Rig {
     fn assert_no_execution(&self) {
         let state = self
             .host
-            .session_state(&self.caller(), &self.target)
+            .session_state(&self.caller(), &SessionTarget::from(&self.target))
             .unwrap()
             .data;
         assert!(state.active_turn_id.is_none());
         assert!(state.last_result.is_none());
         assert!(
             self.host
-                .input_list(&self.caller(), &self.target)
+                .input_list(&self.caller(), &SessionTarget::from(&self.target))
                 .unwrap()
                 .next_step
                 .is_empty()
@@ -403,14 +404,22 @@ async fn persisted_turn_result_remains_queryable_without_restoring_execution() {
     let before = rig.bytes();
     let reason = saved_reason(&before, &turn);
     rig.reopen().await;
-    let cold_state = value(&rig.host.session_state(&rig.caller(), &rig.target).unwrap());
+    let cold_state = value(
+        &rig.host
+            .session_state(&rig.caller(), &SessionTarget::from(&rig.target))
+            .unwrap(),
+    );
     rig.assert_no_execution();
     for _ in 0..3 {
         assert_saved(&rig.result(&turn).await.unwrap(), &original, &reason);
         assert_saved(&rig.wait(&turn).await, &original, &reason);
     }
     assert_eq!(
-        value(&rig.host.session_state(&rig.caller(), &rig.target).unwrap()),
+        value(
+            &rig.host
+                .session_state(&rig.caller(), &SessionTarget::from(&rig.target))
+                .unwrap()
+        ),
         cold_state
     );
     assert_eq!(rig.bytes(), before);
@@ -440,7 +449,7 @@ async fn persisted_turn_result_remains_queryable_without_restoring_execution() {
     assert_eq!(rig.counts(), (2, 3, 1));
     assert_eq!(
         rig.host
-            .session_state(&rig.caller(), &rig.target)
+            .session_state(&rig.caller(), &SessionTarget::from(&rig.target))
             .unwrap()
             .data
             .last_result
@@ -452,7 +461,8 @@ async fn persisted_turn_result_remains_queryable_without_restoring_execution() {
         .session_close(
             &rig.caller(),
             SessionCloseRequest {
-                target: rig.target.clone(),
+                target: rig.target.session_id.clone().into(),
+                binding: BindingExpectation::Current {},
                 operation_id: OperationId::new().unwrap(),
             },
         )
@@ -460,7 +470,7 @@ async fn persisted_turn_result_remains_queryable_without_restoring_execution() {
     tokio::time::timeout(Duration::from_secs(5), async {
         while rig
             .host
-            .session_state(&rig.caller(), &rig.target)
+            .session_state(&rig.caller(), &SessionTarget::from(&rig.target))
             .unwrap()
             .data
             .lifecycle
@@ -498,7 +508,7 @@ async fn partial_restart(cancel: bool) {
                     .host
                     .turn_output_read(
                         &rig.caller(),
-                        &rig.target,
+                        &SessionTarget::from(&rig.target),
                         &turn,
                         0,
                         &TextReadRequest {
@@ -521,7 +531,8 @@ async fn partial_restart(cancel: bool) {
             .turn_cancel(
                 &rig.caller(),
                 TurnCancelRequest {
-                    target: rig.target.clone(),
+                    target: rig.target.session_id.clone().into(),
+                    binding: BindingExpectation::Current {},
                     operation_id: OperationId::new().unwrap(),
                     turn_id: turn.clone(),
                     keep_inbox: false,

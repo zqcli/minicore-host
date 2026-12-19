@@ -233,7 +233,7 @@ async fn mixed_response_keeps_content_ids_results_and_only_reindexes_retained_ca
         assert_eq!(actual.call_index(), new_index);
     }
     assert!(
-        matches!(&projected.messages[1], ModelMessage::Assistant { provider_replay, .. } if provider_replay == &original.provider_replay)
+        matches!(&projected.messages[1], ModelMessage::Assistant { provider_replay, .. } if provider_replay.is_none())
     );
     let default = DefaultPromptProvider::new(None)
         .prepare(prompt_request(&history, &[], &model))
@@ -348,6 +348,7 @@ impl ResourceResolver for ResourcesFixture {
             let mut tools = ToolSet::builder();
             tools.register_arc(self.tool.clone());
             Ok(BoundResources {
+                replay_origin: None,
                 execution: ExecutionConfig::new(
                     self.model.clone(),
                     Reasoning::Auto,
@@ -415,13 +416,10 @@ fn seed(path: &Path, entries: Vec<HistoryEntry>) -> (SessionRef, PathBuf, Vec<Hi
                 },
                 mode: StorageMode::Persistent,
                 config_revision: 0,
-                default_session_id: None,
             },
         ))
         .unwrap();
-    let session = agent
-        .session(target.session_id.clone(), StorageMode::Persistent)
-        .unwrap();
+    let session = host.session(target.session_id.clone(), StorageMode::Persistent);
     session
         .create(&SessionRecord::new(
             target.session_id.clone(),
@@ -444,7 +442,9 @@ fn seed(path: &Path, entries: Vec<HistoryEntry>) -> (SessionRef, PathBuf, Vec<Hi
                 parent: None,
                 delegation_root: None,
                 closed: None,
-                external_session: None,
+                binding_revision: 0,
+                external_continuity: minicore_host_protocol::ExternalContinuity::None {},
+                legacy_origin: None,
                 external_context: None,
             },
         ))
@@ -512,6 +512,7 @@ fn partial_entries() -> Vec<HistoryEntry> {
             },
         },
         HistoryEntry::TurnFinished {
+            remote_delivery: None,
             finished_at: minicore_host_protocol::Timestamp::now(),
             requests: 1,
             tool_rounds: 0,
@@ -611,13 +612,19 @@ async fn persistent_case(missing: bool, complete: bool) {
     host.session_load(
         &caller,
         SessionControlRequest {
-            target: target.clone(),
+            target: target.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
         },
     )
     .unwrap();
     until(|| {
-        (host.session_state(&caller, &target).unwrap().data.residency == Residency::Loaded)
+        (host
+            .session_state(&caller, &SessionTarget::from(&target))
+            .unwrap()
+            .data
+            .residency
+            == Residency::Loaded)
             .then_some(())
     })
     .await;
@@ -749,14 +756,14 @@ async fn cancellation_after_old_history_projection_keeps_real_partial_and_origin
     // Wait for actual Runtime assembly, not merely server-side write completion.
     let turn_id = until(|| {
         let turn_id = host
-            .session_state(&caller, &target)
+            .session_state(&caller, &SessionTarget::from(&target))
             .unwrap()
             .data
             .active_turn_id?;
         let output = host
             .turn_output_read(
                 &caller,
-                &target,
+                &SessionTarget::from(&target),
                 &turn_id,
                 0,
                 &TextReadRequest {
@@ -773,7 +780,8 @@ async fn cancellation_after_old_history_projection_keeps_real_partial_and_origin
     host.turn_cancel(
         &caller,
         TurnCancelRequest {
-            target: target.clone(),
+            target: target.session_id.clone().into(),
+            binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
             turn_id: turn_id.clone(),
             keep_inbox: false,
@@ -814,9 +822,9 @@ async fn cancellation_after_old_history_projection_keeps_real_partial_and_origin
 }
 
 #[tokio::test]
-async fn unsupported_replay_and_signed_reasoning_are_rejected_before_http_not_flattened() {
+async fn rewritten_calls_drop_opaque_replay_and_never_flatten_signed_reasoning_on_http() {
     for opaque_replay in [true, false] {
-        let server = Fixture::start(vec![]).await;
+        let server = Fixture::start(vec![Reply::sse(answer("continued safely"))]).await;
         let directory = tempfile::tempdir().unwrap();
         let mut entries = saved_exchange(LoopId::new().unwrap(), vec![call("old-missing", 0)], &[]);
         let HistoryEntry::Runtime {
@@ -851,9 +859,14 @@ async fn unsupported_replay_and_signed_reasoning_are_rejected_before_http_not_fl
         let HistoryItem::Assistant(original) = &native[1] else {
             unreachable!()
         };
-        assert!(
-            matches!(&projected.messages[1], ModelMessage::Assistant { provider_replay, .. } if provider_replay == &original.provider_replay)
-        );
+        assert!(original.provider_replay.is_some());
+        assert!(matches!(
+            &projected.messages[1],
+            ModelMessage::Assistant {
+                provider_replay: None,
+                ..
+            }
+        ));
         let display: String = parts(&projected.messages[1])
             .iter()
             .filter_map(|part| match part {
@@ -881,8 +894,8 @@ async fn unsupported_replay_and_signed_reasoning_are_rejected_before_http_not_fl
             .await
             .pop()
             .unwrap();
-        assert_eq!(turn.outcome, Some(TurnOutcome::Failed));
-        assert!(turn.fault.is_some());
+        assert_eq!(turn.outcome, Some(TurnOutcome::Completed));
+        assert!(turn.fault.is_none());
         let after_history = crate::support::all_history(&host, &caller, &target)
             .await
             .unwrap();
@@ -892,9 +905,29 @@ async fn unsupported_replay_and_signed_reasoning_are_rejected_before_http_not_fl
         );
         assert_eq!(&read_history_bytes(&file).unwrap()[..before.len()], before);
         assert!(calls.lock().unwrap().is_empty());
+        let requests = server.finish().await;
+        assert_eq!(requests.len(), 1);
+        let body = &requests[0].body;
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages[1]["role"], "assistant");
+        let note = messages[1]["content"].as_str().unwrap();
+        assert!(note.contains("old-missing"));
+        assert!(note.contains("no corresponding result record"));
         assert!(
-            server.finish().await.is_empty(),
-            "incompatible opaque data must not be sent or flattened"
+            messages
+                .iter()
+                .all(|m| m.get("tool_calls").is_none() && m["role"] != "tool")
         );
+        let wire = body.to_string();
+        for forbidden in [
+            "foreign.provider.v1",
+            "opaque-not-displayable",
+            "opaque-encrypted-value",
+            "signed-original-response",
+            "signature",
+            "provider_replay",
+        ] {
+            assert!(!wire.contains(forbidden), "unexpected {forbidden} on wire");
+        }
     }
 }
