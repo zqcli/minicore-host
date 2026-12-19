@@ -308,7 +308,7 @@ async fn unknown_partial_create_fault_retains_committed_agent_and_failed_session
     assert_eq!(received.agent_id, partial.agent_id);
     assert!(received.agent_id.is_some());
     assert!(received.session_id.is_none());
-    assert_eq!(received.result.steps.agent, CreateStep::Succeeded);
+    assert_eq!(received.result.steps.agent, CreateStep::Succeeded {});
     let CreateStep::Failed { error } = received.result.steps.session else {
         panic!("partial failure was lost");
     };
@@ -376,22 +376,41 @@ async fn bounded_validation_wait(at: usize) {
     );
     assert_eq!(client.info(options(500)).await.unwrap().control.revision, 1);
     if at == 1 {
-        assert!(client.agents(options(500)).await.unwrap().is_empty());
+        assert!(
+            client
+                .list_agents(
+                    minicore_host_core::AgentListRequest::default(),
+                    options(500)
+                )
+                .await
+                .unwrap()
+                .items
+                .is_empty()
+        );
     } else {
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
-                let agents = client.agents(options(500)).await.unwrap();
+                let agents = client
+                    .list_agents(
+                        minicore_host_core::AgentListRequest::default(),
+                        options(500),
+                    )
+                    .await
+                    .unwrap()
+                    .items;
                 if let Some(agent) = agents.first() {
                     let sessions = client
-                        .sessions(
+                        .list_sessions(
                             AgentRef {
                                 host_id: client.initial_info().host_id.clone(),
                                 agent_id: agent.id.clone(),
                             },
+                            minicore_host_core::SessionListRequest::default(),
                             options(500),
                         )
                         .await
-                        .unwrap();
+                        .unwrap()
+                        .items;
                     if sessions.len() == 1 {
                         break;
                     }
@@ -401,7 +420,18 @@ async fn bounded_validation_wait(at: usize) {
         })
         .await
         .unwrap();
-        assert_eq!(client.agents(options(500)).await.unwrap().len(), 1);
+        assert_eq!(
+            client
+                .list_agents(
+                    minicore_host_core::AgentListRequest::default(),
+                    options(500)
+                )
+                .await
+                .unwrap()
+                .items
+                .len(),
+            1
+        );
     }
 }
 

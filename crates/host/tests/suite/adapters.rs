@@ -40,8 +40,6 @@ async fn extension_commands_have_direct_and_stdio_parity_without_a_session() {
             Box::pin(async move {
                 Ok(CommandOutput {
                     data: ctx.args.unwrap(),
-                    revision_token: ctx.revision_token,
-                    next_cursor: ctx.cursor,
                 })
             })
         }
@@ -55,7 +53,7 @@ async fn extension_commands_have_direct_and_stdio_parity_without_a_session() {
         .unwrap();
     let host = Host::memory_configured(prepared).unwrap();
     let direct = HostClient::in_process(host.clone()).unwrap();
-    let snapshot = direct.host_extensions().await.unwrap();
+    let snapshot = direct.host_extensions(options(2_000)).await.unwrap();
     assert_eq!(snapshot.packages[0].commands, Demo.commands());
     let request = || ExtensionCallRequest {
         operation_id: op_id(),
@@ -65,26 +63,29 @@ async fn extension_commands_have_direct_and_stdio_parity_without_a_session() {
         command: "details".into(),
         args: Some(json!({"greeting":"Hello"})),
         session: None,
-        revision_token: Some("r1".into()),
-        cursor: Some("page2".into()),
     };
-    let local = direct.extension_call(request()).await.unwrap();
+    let local = direct
+        .extension_call(request(), options(2_000))
+        .await
+        .unwrap();
     assert_eq!(local.data, json!({"greeting":"Hello"}));
-    assert_eq!(local.revision_token.as_deref(), Some("r1"));
-    assert_eq!(local.next_cursor.as_deref(), Some("page2"));
     let observer = HostClient::in_process(host.clone()).unwrap();
     assert!(
-        matches!(observer.extension_call(request()).await, Err(CallError::Business(f)) if f.kind()==Some(FaultKind::HostAccessReadOnly))
+        matches!(observer.extension_call(request(), options(2_000)).await, Err(CallError::Business(f)) if f.kind()==Some(FaultKind::HostAccessReadOnly))
     );
     direct.close();
     let (remote, server) = stdio(host).await;
-    assert_eq!(remote.host_extensions().await.unwrap(), snapshot);
+    assert_eq!(
+        remote.host_extensions(options(2_000)).await.unwrap(),
+        snapshot
+    );
     let req = request();
-    let result = remote.extension_call(req.clone()).await.unwrap();
+    let result = remote
+        .extension_call(req.clone(), options(2_000))
+        .await
+        .unwrap();
     assert_eq!(result.operation_id, req.operation_id);
     assert_eq!(result.data, local.data);
-    assert_eq!(result.revision_token, local.revision_token);
-    assert_eq!(result.next_cursor, local.next_cursor);
     remote.close();
     server.await.unwrap().unwrap();
 }
@@ -101,20 +102,18 @@ async fn typed_service_runtime_and_stdio_query_parity() {
         agent_id: receipt.agent_id.unwrap(),
         session_id: receipt.session_id.unwrap(),
     };
-    let service = HostService::new(host.clone());
-    let accepted = MessageService::send(
-        &service,
-        handle.caller(),
-        SendMessage::new(input("run through the actual Runtime"), target.clone()),
-    )
-    .await
-    .unwrap();
+    let accepted = host
+        .send(
+            &handle.caller(),
+            SendMessage::new(input("run through the actual Runtime"), target.clone()),
+        )
+        .unwrap();
     assert_eq!(accepted.receiver(), target);
     resources.model.started.acquire().await.unwrap().forget();
     let local = HostClient::in_process(host.clone()).unwrap();
     let (remote, server) = stdio(host.clone()).await;
     assert!(!remote.initial_info().can_operate);
-    let extensions = local.host_extensions().await.unwrap();
+    let extensions = local.host_extensions(options(2_000)).await.unwrap();
     assert_eq!(
         extensions.host_incarnation,
         local.initial_info().host_incarnation
@@ -130,7 +129,10 @@ async fn typed_service_runtime_and_stdio_query_parity() {
             .all(|p| p.external_agent.is_none())
     );
     assert!(extensions.packages.is_empty());
-    assert_eq!(remote.host_extensions().await.unwrap(), extensions);
+    assert_eq!(
+        remote.host_extensions(options(2_000)).await.unwrap(),
+        extensions
+    );
     let typed_session = local.session(target.clone());
     let rpc_session = remote.session(target);
     let turn = running(&typed_session).await;
@@ -383,12 +385,15 @@ async fn partial_create_and_accepted_start_error_remain_full_rpc_results() {
     let partial: AgentCreateReceipt = serde_json::from_value(response["result"].clone()).unwrap();
     assert!(partial.agent_id.is_some());
     assert!(partial.session_id.is_none());
-    assert_eq!(partial.result.steps.agent, CreateStep::Succeeded);
+    assert_eq!(partial.result.steps.agent, CreateStep::Succeeded {});
     assert!(matches!(
         partial.result.steps.session,
         CreateStep::Failed { .. }
     ));
-    assert_eq!(partial.result.steps.message, Some(CreateStep::NotAttempted));
+    assert_eq!(
+        partial.result.steps.message,
+        Some(CreateStep::NotAttempted {})
+    );
     let response = peer
         .request(json!(125), "agent.create", value(create_request()))
         .await;
@@ -489,7 +494,15 @@ async fn old_channel_request_cannot_borrow_replacement_authority_at_acceptance()
     assert!(replacement.initial_info().can_operate);
     gate.release();
     let replacement_session = create(&replacement).await;
-    assert_eq!(replacement.agents(options(500)).await.unwrap().len(), 1);
+    assert_eq!(
+        replacement
+            .list_agents(AgentListRequest::default(), options(500))
+            .await
+            .unwrap()
+            .items
+            .len(),
+        1
+    );
     assert!(
         replacement_session
             .pause(op_id(), options(500))
@@ -508,7 +521,15 @@ async fn remaining_query_and_canonical_control_routes_return_real_owner_facts() 
         host_id: client.initial_info().host_id.clone(),
         agent_id: first.target().agent_id.clone(),
     };
-    assert_eq!(client.agents(options(500)).await.unwrap().len(), 1);
+    assert_eq!(
+        client
+            .list_agents(AgentListRequest::default(), options(500))
+            .await
+            .unwrap()
+            .items
+            .len(),
+        1
+    );
     assert_eq!(
         client
             .agent(agent.clone(), options(500))
@@ -537,9 +558,10 @@ async fn remaining_query_and_canonical_control_routes_return_real_owner_facts() 
     });
     assert_eq!(
         client
-            .sessions(agent.clone(), options(500))
+            .list_sessions(agent.clone(), SessionListRequest::default(), options(500))
             .await
             .unwrap()
+            .items
             .len(),
         2
     );

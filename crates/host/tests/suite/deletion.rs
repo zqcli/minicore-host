@@ -162,9 +162,14 @@ async fn in_flight_creation_and_agent_deletion_share_the_direct_owner_admission(
     let second = creating.await.unwrap().unwrap();
     assert_eq!(
         client
-            .sessions(agent.clone(), options(2000))
+            .list_sessions(
+                agent.clone(),
+                minicore_host_core::SessionListRequest::default(),
+                options(2000),
+            )
             .await
             .unwrap()
+            .items
             .len(),
         2
     );

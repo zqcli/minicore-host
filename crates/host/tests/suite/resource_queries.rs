@@ -784,12 +784,15 @@ async fn provider_and_network_catalog_and_multi_provider_network_select() {
     let providers = observer.providers(options()).await.unwrap();
     assert_eq!(providers.len(), 2);
     assert_eq!(providers[0].name, "alpha");
-    assert_eq!(providers[0].default_network, "us_proxy");
-    assert_eq!(providers[0].active_network, "us_proxy");
+    assert_eq!(providers[0].default_network.as_deref(), Some("us_proxy"));
+    assert_eq!(providers[0].active_network, None);
     assert_eq!(providers[0].custom_header_count, 1);
     assert_eq!(providers[1].name, "beta");
-    assert_eq!(providers[1].default_network, DIRECT_NETWORK);
-    assert_eq!(providers[1].active_network, DIRECT_NETWORK);
+    assert_eq!(
+        providers[1].default_network.as_deref(),
+        Some(DIRECT_NETWORK)
+    );
+    assert_eq!(providers[1].active_network, None);
     assert_eq!(providers[1].custom_header_count, 0);
 
     let models = observer.models(options()).await.unwrap();
@@ -834,8 +837,8 @@ async fn provider_and_network_catalog_and_multi_provider_network_select() {
     assert_eq!(res.effective_network, DIRECT_NETWORK);
 
     let providers = observer.providers(options()).await.unwrap();
-    assert_eq!(providers[0].active_network, DIRECT_NETWORK);
-    assert_eq!(providers[1].active_network, DIRECT_NETWORK);
+    assert_eq!(providers[0].active_network.as_deref(), Some(DIRECT_NETWORK));
+    assert_eq!(providers[1].active_network, None);
 
     let res = operator
         .select_network(
@@ -851,8 +854,8 @@ async fn provider_and_network_catalog_and_multi_provider_network_select() {
     assert_eq!(res.active_network.as_deref(), Some("corp"));
     assert_eq!(res.effective_network, "corp");
     let providers = observer.providers(options()).await.unwrap();
-    assert_eq!(providers[0].active_network, "corp");
-    assert_eq!(providers[1].active_network, "corp");
+    assert_eq!(providers[0].active_network.as_deref(), Some("corp"));
+    assert_eq!(providers[1].active_network.as_deref(), Some("corp"));
 
     let err = operator
         .select_network(
@@ -881,6 +884,6 @@ async fn provider_and_network_catalog_and_multi_provider_network_select() {
     assert_eq!(res.active_network, None);
     assert_eq!(res.effective_network, "corp");
     let providers = observer.providers(options()).await.unwrap();
-    assert_eq!(providers[0].active_network, "us_proxy");
-    assert_eq!(providers[1].active_network, DIRECT_NETWORK);
+    assert_eq!(providers[0].active_network, None);
+    assert_eq!(providers[1].active_network, None);
 }

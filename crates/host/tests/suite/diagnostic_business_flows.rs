@@ -10,7 +10,7 @@ use minicore_host_core::runtime_resources::{HostCredentials, HostResourceBuilder
 use minicore_host_core::{
     ApprovalDecision, Host, HostConfig, HostConfigurationFuture, HostConfigurationPreparer,
     LogLevel, ModelSettings, NetworkProfile, ProviderApi, ProviderSettings, RemoteSettings,
-    UsageQueryRequest,
+    SessionListRequest, UsageQueryRequest,
 };
 use minicore_host_protocol::*;
 use minicore_host_provider::SecretApiKey;
@@ -544,15 +544,17 @@ async fn phase1_diagnostics_cover_core_business_flows_without_leaking_private_co
         tokio::time::timeout(WAIT, async {
             loop {
                 let sessions = client
-                    .sessions(
+                    .list_sessions(
                         AgentRef {
                             host_id: client.initial_info().host_id.clone(),
                             agent_id: main_ref.agent_id.clone(),
                         },
+                        SessionListRequest::default(),
                         options(),
                     )
                     .await
-                    .unwrap();
+                    .unwrap()
+                    .items;
                 if !sessions.iter().any(|s| s.id == forked_ref.session_id) {
                     break;
                 }
@@ -598,6 +600,16 @@ async fn phase1_diagnostics_cover_core_business_flows_without_leaking_private_co
             .await
             .unwrap();
         assert!(matches!(applied, HostReloadResult::Applied { .. }));
+        assert_eq!(
+            main_session
+                .info(options())
+                .await
+                .unwrap()
+                .config
+                .model
+                .as_str(),
+            MODEL
+        );
 
         let mut restart_cfg = migrated_cfg.clone();
         restart_cfg.logging.level = LogLevel::Debug;
@@ -875,13 +887,7 @@ async fn phase1_diagnostics_cover_core_business_flows_without_leaking_private_co
     assert_eq!(by_event("host.reload_applied").len(), 1);
     assert_eq!(by_event("host.reload_restart_required").len(), 1);
     assert_eq!(by_event("host.reload_failed").len(), 1);
-    let migrated = by_event("session.model_migrated");
-    assert!(migrated.iter().any(|r| {
-        r["level"] == "WARN"
-            && r["session_id"] == main_ref.session_id.as_str()
-            && r["attributes"]["from_model"] == MODEL
-            && r["attributes"]["to_model"] == "diagnostic/fallback"
-    }));
+    assert!(by_event("session.model_migrated").is_empty());
 
     for private in [
         KEY,

@@ -1,37 +1,15 @@
 //! Real connection lifetime, setup, and the typed in-process dispatch boundary.
-use super::HostClient;
+use super::{Deadline, HostClient};
 use crate::{
-    deadline::Deadline,
     diagnostics::{Call, Correlation},
     operations::Operation,
     rpc::RpcClient,
 };
-use minicore_host_core::{CallerContext, ConnectionHandle, Host};
+use minicore_host_core::{ConnectionHandle, Host};
 use minicore_host_protocol::*;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tracing::Instrument;
-
-/// The existing Host business entrance. Its context comes from an actual
-/// ConnectionHandle, never from serialized parameters or a claimed source.
-#[derive(Clone)]
-pub struct HostService {
-    host: Arc<Host>,
-}
-impl HostService {
-    pub fn new(host: Arc<Host>) -> Self {
-        Self { host }
-    }
-}
-impl MessageService<CallerContext> for HostService {
-    async fn send(
-        &self,
-        caller: CallerContext,
-        request: SendMessage,
-    ) -> Result<MessageAccepted, Fault> {
-        self.host.send(&caller, request)
-    }
-}
 
 pub(super) struct LocalConnection {
     pub(super) host: Arc<Host>,
@@ -40,7 +18,10 @@ pub(super) struct LocalConnection {
 #[derive(Clone)]
 pub(super) enum Connection {
     Local(Arc<LocalConnection>),
-    Rpc(Arc<RpcClient>),
+    Rpc {
+        client: Arc<RpcClient>,
+        initial: ConnectionInfo,
+    },
 }
 
 impl HostClient {
@@ -61,17 +42,20 @@ impl HostClient {
         W: AsyncWrite + Unpin + Send + 'static,
     {
         let deadline = Deadline::new(options)?;
-        let connection = RpcClient::start(reader, writer);
+        let client = RpcClient::start(reader, writer);
         let mut diagnostic = Call::client(None, "initialize", Correlation::default());
         let span = diagnostic.span();
-        let result = deadline
-            .wait(connection.initialize(&mut diagnostic))
-            .instrument(span)
-            .await;
+        let result = deadline.wait(client.initialize()).instrument(span).await;
+        if let Ok(initial) = &result {
+            diagnostic.connected(initial);
+        }
         diagnostic.client_finished(&result);
         let initial = result?;
         Ok(Self {
-            connection: Connection::Rpc(Arc::new(connection.initialized(initial))),
+            connection: Connection::Rpc {
+                client: Arc::new(client),
+                initial,
+            },
         })
     }
 
@@ -89,13 +73,19 @@ impl HostClient {
         let mut diagnostic = Call::client(None, "initialize", Correlation::default());
         let span = diagnostic.span();
         let result = deadline
-            .wait(crate::wss::connect(url, tls, access_key, &mut diagnostic))
+            .wait(crate::wss::connect(url, tls, access_key))
             .instrument(span)
             .await;
+        if let Ok((_, initial)) = &result {
+            diagnostic.connected(initial);
+        }
         diagnostic.client_finished(&result);
-        let client = result?;
+        let (client, initial) = result?;
         Ok(Self {
-            connection: Connection::Rpc(Arc::new(client)),
+            connection: Connection::Rpc {
+                client: Arc::new(client),
+                initial,
+            },
         })
     }
 
@@ -103,60 +93,52 @@ impl HostClient {
     pub fn initial_info(&self) -> &ConnectionInfo {
         match &self.connection {
             Connection::Local(local) => local.handle.initial_info(),
-            Connection::Rpc(rpc) => rpc.initial_info(),
+            Connection::Rpc { initial, .. } => initial,
         }
     }
     /// Return the embedded `Host` when this client is an in-process connection.
     pub fn host(&self) -> Option<Arc<Host>> {
         match &self.connection {
             Connection::Local(local) => Some(Arc::clone(&local.host)),
-            Connection::Rpc(_) => None,
+            Connection::Rpc { .. } => None,
+        }
+    }
+    fn local_connection(&self, action: &str) -> Result<&LocalConnection, CallError> {
+        match &self.connection {
+            Connection::Local(local) => Ok(local),
+            Connection::Rpc { .. } => Err(CallError::Business(Fault::new(
+                FaultKind::HostAccessInvalid,
+                format!("operator {action} is only available on an in-process connection"),
+            ))),
         }
     }
     /// Release operator control for an in-process local connection without
     /// closing the connection or its event subscriptions.
     pub fn release_operator(&self) -> Result<(), CallError> {
-        match &self.connection {
-            Connection::Local(local) => local
-                .host
-                .release_operator(&local.handle.caller())
-                .map_err(CallError::Business),
-            Connection::Rpc(_) => Err(CallError::Business(Fault::new(
-                FaultKind::HostAccessInvalid,
-                "operator release is only available on an in-process connection",
-            ))),
-        }
+        let local = self.local_connection("release")?;
+        local
+            .host
+            .release_operator(&local.handle.caller())
+            .map_err(CallError::Business)
     }
     /// Reclaim operator control for an in-process local connection when no
     /// other connection currently holds operator control.
     pub fn reclaim_operator(&self) -> Result<(), CallError> {
-        match &self.connection {
-            Connection::Local(local) => local
-                .host
-                .reclaim_operator(&local.handle.caller())
-                .map_err(CallError::Business),
-            Connection::Rpc(_) => Err(CallError::Business(Fault::new(
-                FaultKind::HostAccessInvalid,
-                "operator reclaim is only available on an in-process connection",
-            ))),
-        }
-    }
-    /// Live summary of authenticated network clients when connected in-process.
-    pub fn network_status(&self) -> minicore_host_core::NetworkStatus {
-        match &self.connection {
-            Connection::Local(local) => local.host.network_status(),
-            Connection::Rpc(_) => minicore_host_core::NetworkStatus::default(),
-        }
+        let local = self.local_connection("reclaim")?;
+        local
+            .host
+            .reclaim_operator(&local.handle.caller())
+            .map_err(CallError::Business)
     }
     /// End this actual connection, including its clones and pending observations.
     /// Already accepted business work remains with the Host and direct owners.
     pub fn close(&self) {
         match &self.connection {
             Connection::Local(local) => local.handle.close(),
-            Connection::Rpc(rpc) => rpc.close(),
+            Connection::Rpc { client: rpc, .. } => rpc.close(),
         }
     }
-    pub(super) async fn call<O: Operation>(
+    pub(crate) async fn call<O: Operation>(
         &self,
         request: O,
         options: CallOptions,
@@ -175,7 +157,7 @@ impl HostClient {
                         .execute(Arc::clone(&local.host), local.handle.caller())
                         .await
                         .map_err(CallError::Business),
-                    Connection::Rpc(rpc) => rpc.call(request, &mut diagnostic).await,
+                    Connection::Rpc { client: rpc, .. } => rpc.call(request).await,
                 }
             })
             .instrument(span)

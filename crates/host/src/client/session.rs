@@ -1,14 +1,8 @@
 //! Address-only Session calls; this context owns no Session or Runner state.
 use super::HostClient;
 use crate::operations::*;
-use minicore_host_core::workspace::{
-    ChangesListRequest, ChangesListResult, DiffRequest, DiffResult, FilesRequest, FilesResult,
-    StatusResult,
-};
 use minicore_host_core::{
-    ModelTextSnapshot, SessionContextSnapshot, SessionForkSnapshot, SessionHistorySnapshot,
-    SessionInfo, SessionSnapshot, SessionTreeSelectionSnapshot, SessionTreeSnapshot,
-    ToolCallSnapshot, ToolTextSnapshot, TurnResultSnapshot, WorkspaceSnapshot,
+    ModelTextSnapshot, ToolCallSnapshot, ToolTextSnapshot, TurnResultSnapshot,
 };
 use minicore_host_protocol::*;
 
@@ -16,40 +10,8 @@ use minicore_host_protocol::*;
 /// and issue concurrent calls without any server-side current-Session state.
 #[derive(Clone)]
 pub struct SessionClient {
-    pub(super) client: HostClient,
-    pub(super) target: SessionRef,
-}
-macro_rules! session_control {
-    ($($name:ident, $operation:ident;)+) => {$(
-        pub async fn $name(&self, operation_id: OperationId, options: CallOptions) -> Result<SessionControlReceipt, CallError> {
-            self.client.call(
-                $operation(SessionControlRequest { target: self.target.clone(), operation_id }),
-                options,
-            ).await
-        }
-    )+};
-}
-macro_rules! session_query {
-    ($(#[$meta:meta])* $name:ident, $operation:ident => $output:ty) => {
-        $(#[$meta])*
-        pub async fn $name(&self, options: CallOptions) -> Result<$output, CallError> {
-            self.client.call(
-                $operation(SessionTargetRequest { target: self.target.clone() }),
-                options,
-            ).await
-        }
-    };
-}
-macro_rules! session_read {
-    ($(#[$meta:meta])* $name:ident, $operation:ident, $request:ty => $output:ty) => {
-        $(#[$meta])*
-        pub async fn $name(&self, request: $request, options: CallOptions) -> Result<$output, CallError> {
-            self.client.call(
-                $operation(SessionScopedRequest { target: self.target.clone(), request }),
-                options,
-            ).await
-        }
-    };
+    pub(crate) client: HostClient,
+    pub(crate) target: SessionRef,
 }
 impl SessionClient {
     pub fn target(&self) -> &SessionRef {
@@ -64,7 +26,6 @@ impl SessionClient {
             .send(SendMessage::new(request, self.target.clone()), options)
             .await
     }
-    session_query!(info, GetSession => SessionInfo);
     /// Changes commit as one candidate. A running Turn keeps its old binding.
     pub async fn update(
         &self,
@@ -85,7 +46,6 @@ impl SessionClient {
             )
             .await
     }
-    session_query!(inputs, ListInputs => InputList);
     pub async fn remove_input(
         &self,
         operation_id: OperationId,
@@ -105,13 +65,6 @@ impl SessionClient {
             )
             .await
     }
-    session_query!(
-        /// Read only facts already held by the Session. Cold history stays unknown;
-        /// this call does not load, prepare resources, or invoke a model.
-        context, GetSessionContext => SessionContextSnapshot
-    );
-    session_query!(state, SessionState => SessionSnapshot);
-    session_control! { pause, PauseSession; resume, ResumeSession; load, LoadSession; unload, UnloadSession; }
     /// Start manual compaction at the Session owner without creating a Turn or
     /// queuing a command. The receipt records acceptance, not completion. Read
     /// later progress from Session state; abandoning this wait does not cancel it.
@@ -304,16 +257,4 @@ impl SessionClient {
             )
             .await
     }
-    session_read!(
-        /// Read only the explicitly addressed Session's committed workspace.
-        workspace_files, WorkspaceFiles, FilesRequest => WorkspaceSnapshot<FilesResult>
-    );
-    session_read!(changes_list, ChangesList, ChangesListRequest => WorkspaceSnapshot<ChangesListResult>);
-    session_read!(changes_diff, ChangesDiff, DiffRequest => WorkspaceSnapshot<DiffResult>);
-    session_query!(workspace_status, WorkspaceStatus => WorkspaceSnapshot<StatusResult>);
-
-    session_read!(tree, ReadSessionTree, SessionTreeRequest => SessionTreeSnapshot);
-    session_read!(tree_select, SelectSessionTree, SessionTreeSelectRequest => SessionTreeSelectionSnapshot);
-    session_read!(fork_session, ForkSession, SessionForkRequest => SessionForkSnapshot);
-    session_read!(history, ReadHistory, HistoryReadRequest => SessionHistorySnapshot);
 }

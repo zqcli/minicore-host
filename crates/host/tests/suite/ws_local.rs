@@ -94,7 +94,7 @@ async fn serve_ws_supports_ipv6_auth_handoff_and_revocation() {
     .await
     .unwrap();
     assert_eq!(
-        local.network_status(),
+        local.host().unwrap().network_status(),
         NetworkStatus {
             connections: 1,
             operator_is_network: true,
@@ -105,7 +105,7 @@ async fn serve_ws_supports_ipv6_auth_handoff_and_revocation() {
     host.set_network_access_override(None).unwrap();
     server.abort();
     assert_eq!(
-        local.network_status(),
+        local.host().unwrap().network_status(),
         NetworkStatus {
             connections: 0,
             operator_is_network: false,

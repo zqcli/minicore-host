@@ -1,10 +1,9 @@
 //! Observation setup and the lifetime of one stream on a shared connection.
 use super::{
-    HostClient,
+    Deadline, HostClient,
     connection::{Connection, LocalConnection},
 };
 use crate::{
-    deadline::Deadline,
     diagnostics::{Call, Correlation},
     operations::Unsubscribe,
 };
@@ -41,10 +40,8 @@ impl HostClient {
                             },
                         })
                     }
-                    Connection::Rpc(rpc) => Ok(ClientSubscription {
-                        inner: SubscriptionConnection::Rpc(
-                            rpc.subscribe(request, &mut diagnostic).await?,
-                        ),
+                    Connection::Rpc { client: rpc, .. } => Ok(ClientSubscription {
+                        inner: SubscriptionConnection::Rpc(rpc.subscribe(request).await?),
                     }),
                 }
             })
@@ -60,7 +57,7 @@ impl HostClient {
     ) -> Result<UnsubscribeResult, CallError> {
         let id = request.subscription_id.clone();
         let result = self.call(Unsubscribe(request), options).await?;
-        if let Connection::Rpc(rpc) = &self.connection {
+        if let Connection::Rpc { client: rpc, .. } = &self.connection {
             rpc.ended_subscription(&id);
         }
         Ok(result)

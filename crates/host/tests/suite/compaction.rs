@@ -216,7 +216,7 @@ async fn all_transports_cancel_exact_original_without_clearing_queues_or_later_w
         assert!(matches!(
             first_activity.state,
             CompactionState::Finished {
-                result: CompactionOutcome::Cancelled
+                result: CompactionOutcome::Cancelled {}
             }
         ));
         first_gate.add_permits(1);
@@ -240,7 +240,7 @@ async fn all_transports_cancel_exact_original_without_clearing_queues_or_later_w
         assert!(matches!(
             stale.result.target.state,
             CompactionState::Finished {
-                result: CompactionOutcome::Cancelled
+                result: CompactionOutcome::Cancelled {}
             }
         ));
         let state = session.state(options()).await.unwrap();
@@ -393,7 +393,7 @@ async fn all_transports_use_current_connection_rights_and_allow_new_operator_to_
         assert!(matches!(
             activity.state,
             CompactionState::Finished {
-                result: CompactionOutcome::Cancelled
+                result: CompactionOutcome::Cancelled {}
             }
         ));
         gate.add_permits(1);

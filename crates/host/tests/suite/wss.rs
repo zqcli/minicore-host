@@ -2,7 +2,7 @@ use crate::common::*;
 use crate::wss_common::{self, FIRST, SECOND, Server};
 use futures_util::{SinkExt, StreamExt};
 use minicore_host::*;
-use minicore_host_core::{ConnectionHandle, Host};
+use minicore_host_core::{AgentListRequest, ConnectionHandle, Host, SessionListRequest};
 use minicore_host_protocol::*;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
@@ -177,7 +177,15 @@ async fn old_network_request_blocked_before_acceptance_cannot_borrow_new_key_aut
     gate.release();
     let local = host.connect().unwrap();
     create(&replacement).await;
-    assert_eq!(replacement.agents(options(500)).await.unwrap().len(), 1);
+    assert_eq!(
+        replacement
+            .list_agents(AgentListRequest::default(), options(500))
+            .await
+            .unwrap()
+            .items
+            .len(),
+        1
+    );
     assert_eq!(host.agents(&local.caller()).unwrap().len(), 1);
 }
 
@@ -222,13 +230,21 @@ async fn accepted_creation_survives_timeout_disconnect_and_key_rotation() {
         gate.release();
         let target = tokio::time::timeout(Duration::from_secs(3), async {
             loop {
-                let agents = replacement.agents(options(500)).await.unwrap();
+                let agents = replacement
+                    .list_agents(AgentListRequest::default(), options(500))
+                    .await
+                    .unwrap()
+                    .items;
                 if let Some(agent) = agents.first() {
                     let agent_ref = AgentRef {
                         host_id: replacement.initial_info().host_id.clone(),
                         agent_id: agent.id.clone(),
                     };
-                    let sessions = replacement.sessions(agent_ref, options(500)).await.unwrap();
+                    let sessions = replacement
+                        .list_sessions(agent_ref, SessionListRequest::default(), options(500))
+                        .await
+                        .unwrap()
+                        .items;
                     if let Some(session) = sessions.first() {
                         break SessionRef {
                             agent_id: agent.id.clone(),
@@ -241,7 +257,15 @@ async fn accepted_creation_survives_timeout_disconnect_and_key_rotation() {
         })
         .await
         .unwrap();
-        assert_eq!(replacement.agents(options(500)).await.unwrap().len(), 1);
+        assert_eq!(
+            replacement
+                .list_agents(AgentListRequest::default(), options(500))
+                .await
+                .unwrap()
+                .items
+                .len(),
+            1
+        );
         let session = replacement.session(target);
         resources.model.started.acquire().await.unwrap().forget();
         let turn = running(&session).await;

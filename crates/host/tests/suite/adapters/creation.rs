@@ -115,13 +115,21 @@ async fn accepted_creation_wait(rpc: bool, session_creation: bool, abandon: bool
     let expected_sessions = if session_creation { 2 } else { 1 };
     let target = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            let agents = replacement.agents(options(500)).await.unwrap();
+            let agents = replacement
+                .list_agents(AgentListRequest::default(), options(500))
+                .await
+                .unwrap()
+                .items;
             if let Some(agent) = agents.first() {
                 let agent_ref = AgentRef {
                     host_id: replacement.initial_info().host_id.clone(),
                     agent_id: agent.id.clone(),
                 };
-                let sessions = replacement.sessions(agent_ref, options(500)).await.unwrap();
+                let sessions = replacement
+                    .list_sessions(agent_ref, SessionListRequest::default(), options(500))
+                    .await
+                    .unwrap()
+                    .items;
                 if sessions.len() == expected_sessions {
                     let created = sessions
                         .iter()
@@ -155,7 +163,15 @@ async fn accepted_creation_wait(rpc: bool, session_creation: bool, abandon: bool
             .outcome,
         Some(TurnOutcome::Completed)
     );
-    assert_eq!(replacement.agents(options(500)).await.unwrap().len(), 1);
+    assert_eq!(
+        replacement
+            .list_agents(AgentListRequest::default(), options(500))
+            .await
+            .unwrap()
+            .items
+            .len(),
+        1
+    );
     assert_eq!(resources.model.calls.load(Ordering::SeqCst), 1);
 }
 
@@ -189,5 +205,12 @@ async fn agent_creation_timeout_before_admission_leaves_no_agent() {
         }
     );
     assert_eq!(resources.validate_calls.load(Ordering::SeqCst), 1);
-    assert!(client.agents(options(500)).await.unwrap().is_empty());
+    assert!(
+        client
+            .list_agents(AgentListRequest::default(), options(500))
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
 }

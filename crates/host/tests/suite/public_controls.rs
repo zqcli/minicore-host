@@ -250,7 +250,7 @@ async fn exercise(client: HostClient, reader: HostClient) {
         list.next_step
             .iter()
             .chain(&list.next_turn)
-            .all(|entry| entry.source == MessageSource::User)
+            .all(|entry| entry.source == MessageSource::User {})
     );
     assert_eq!(
         reader

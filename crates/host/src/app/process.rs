@@ -1,17 +1,88 @@
 use crate::{
     cli::Options,
     diagnostics::{self, Diagnostics},
-    signals::Signals,
-    transport,
 };
-use minicore_host_core::{Host, HostProcessControl, HostProcessSnapshot};
+use minicore_host::{load_tls_server_config, tls};
+use minicore_host_core::{Host, HostProcessControl, HostProcessSnapshot, RemoteSettings};
 use minicore_host_protocol::{
     CallError, Fault, FaultKind, HostLifecycle, HostShutdownRequest, HostShutdownStrategy,
     OperationId,
 };
 use minicore_host_runtime::diagnostics::{Context, EventData};
-use std::sync::Arc;
-use tokio::task::JoinSet;
+use std::{io, sync::Arc};
+use tokio::{net::TcpListener, task::JoinSet};
+
+type Network = (TcpListener, Arc<tls::ServerConfig>);
+
+#[cfg(unix)]
+struct Signals {
+    interrupt: tokio::signal::unix::Signal,
+    terminate: tokio::signal::unix::Signal,
+}
+#[cfg(unix)]
+impl Signals {
+    fn new() -> io::Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
+        Ok(Self {
+            interrupt: signal(SignalKind::interrupt())?,
+            terminate: signal(SignalKind::terminate())?,
+        })
+    }
+    async fn recv(&mut self) {
+        tokio::select! {
+            _ = self.interrupt.recv() => {},
+            _ = self.terminate.recv() => {},
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct Signals;
+#[cfg(not(unix))]
+impl Signals {
+    fn new() -> io::Result<Self> {
+        Ok(Self)
+    }
+    async fn recv(&mut self) {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+async fn prepare_network(
+    options: &Options,
+    remote: &RemoteSettings,
+) -> Result<Option<Network>, Fault> {
+    let Some(address) = remote.listen else {
+        if options.tls.is_some() {
+            return Err(invalid("TLS files require a configured remote listener"));
+        }
+        if !options.stdio {
+            return Err(invalid("enable --stdio or configure a remote listener"));
+        }
+        return Ok(None);
+    };
+    let (cert, key) = options
+        .tls
+        .clone()
+        .ok_or_else(|| invalid("configured WSS listener requires --tls-cert and --tls-key"))?;
+    let tls = tokio::task::spawn_blocking(move || load_tls_server_config(&cert, &key))
+        .await
+        .map_err(|_| {
+            Fault::new(
+                FaultKind::HostInternalUnexpected,
+                "TLS preparation worker failed",
+            )
+        })?
+        .map_err(invalid)?;
+    let listener = TcpListener::bind(address)
+        .await
+        .map_err(|error| invalid(format!("cannot bind configured WSS listener: {error}")))?;
+    Ok(Some((listener, tls)))
+}
+
+fn invalid(message: impl Into<String>) -> Fault {
+    Fault::new(FaultKind::HostConfigInvalid, message)
+}
 
 pub async fn run(options: Options, diagnostics: &mut Option<Diagnostics>) -> Result<(), CallError> {
     let mut signals = Signals::new().map_err(|error| {
@@ -38,7 +109,7 @@ pub async fn run(options: Options, diagnostics: &mut Option<Diagnostics>) -> Res
                 })?
                 .map_err(|message| Fault::new(FaultKind::HostConfigInvalid, message))?,
             );
-            network = transport::prepare(&options, &config.remote).await?;
+            network = prepare_network(&options, &config.remote).await?;
             minicore_host::default_host_builder()?.prepare(config).await
         })
         .await

@@ -2,13 +2,13 @@
 //!
 //! The pending map, RAII waiter, and setup completion remain together so a late
 //! response can release only its original observation without cancelling work.
-use super::{
-    framing::{FrameReader, FrameWriter, LineReader, LineWriter, write_frames},
-    wire::{WireNotification, encode_request, protocol},
-};
-use crate::{diagnostics::Call, operations::Operation};
+use super::{WireNotification, encode_request, protocol};
+use crate::operations::Operation;
 use minicore_host_core::{ObservationNotification, StateEvent};
 use minicore_host_protocol::*;
+use minicore_host_runtime::framing::{
+    FrameReader, FrameWriter, LineReader, LineWriter, write_frames,
+};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::{
@@ -21,7 +21,6 @@ use tokio::{
     sync::{mpsc, oneshot, watch},
     task::AbortHandle,
 };
-use tracing::Instrument;
 
 fn notification_id(value: &ObservationNotification) -> &SubscriptionId {
     match value {
@@ -244,11 +243,9 @@ impl Drop for RpcSubscription {
     }
 }
 pub(crate) struct RpcClient {
-    outgoing: mpsc::UnboundedSender<Vec<u8>>,
     pending: Arc<Pending>,
     reader: AbortHandle,
     writer: AbortHandle,
-    initial: Option<ConnectionInfo>,
 }
 impl RpcClient {
     pub(crate) fn start<R, W>(reader: R, writer: W) -> Self
@@ -257,11 +254,8 @@ impl RpcClient {
         W: AsyncWrite + Unpin + Send + 'static,
     {
         Self::start_frames(
-            LineReader {
-                reader: BufReader::new(reader),
-                frame: Vec::new(),
-            },
-            LineWriter(writer),
+            LineReader::unbounded(BufReader::new(reader)),
+            LineWriter::unbounded(writer),
         )
     }
     pub(crate) fn start_frames(
@@ -280,7 +274,7 @@ impl RpcClient {
                 failure: None,
             }),
             closed,
-            outgoing: outgoing.clone(),
+            outgoing,
         });
         let read_pending = Arc::clone(&pending);
         let reader = tokio::spawn(async move {
@@ -299,46 +293,21 @@ impl RpcClient {
             }
         }).abort_handle();
         Self {
-            outgoing,
             pending,
             reader,
             writer,
-            initial: None,
         }
     }
-    pub(crate) async fn initialize(
-        &self,
-        diagnostic: &mut Call,
-    ) -> Result<ConnectionInfo, CallError> {
-        self.initialize_with(EmptyRequest {}, diagnostic).await
+    pub(crate) async fn initialize(&self) -> Result<ConnectionInfo, CallError> {
+        self.request("initialize", EmptyRequest {}, None).await
     }
-    pub(crate) async fn authenticate(
-        &self,
-        access_key: &str,
-        diagnostic: &mut Call,
-    ) -> Result<ConnectionInfo, CallError> {
-        self.initialize_with(serde_json::json!({ "access_key": access_key }), diagnostic)
-            .await
-    }
-    async fn initialize_with<P: Serialize>(
-        &self,
-        params: P,
-        diagnostic: &mut Call,
-    ) -> Result<ConnectionInfo, CallError> {
-        let result = self.request("initialize", params, None, diagnostic).await;
-        if let Ok(info) = &result {
-            diagnostic.connected(info);
-        }
-        // The caller's original deadline is outside this future. Only that
-        // boundary can distinguish its timeout from a genuinely dropped wait.
-        result
-    }
-    pub(crate) fn initialized(mut self, initial: ConnectionInfo) -> Self {
-        self.initial = Some(initial);
-        self
-    }
-    pub(crate) fn initial_info(&self) -> &ConnectionInfo {
-        self.initial.as_ref().expect("initialized client")
+    pub(crate) async fn authenticate(&self, access_key: &str) -> Result<ConnectionInfo, CallError> {
+        self.request(
+            "initialize",
+            serde_json::json!({ "access_key": access_key }),
+            None,
+        )
+        .await
     }
     pub(crate) fn ended_subscription(&self, id: &SubscriptionId) {
         self.pending
@@ -354,27 +323,16 @@ impl RpcClient {
         self.reader.abort();
         self.writer.abort();
     }
-    pub(crate) async fn call<O: Operation>(
-        &self,
-        request: O,
-        diagnostic: &mut Call,
-    ) -> Result<O::Output, CallError> {
-        self.request(O::METHOD.as_str(), request, None, diagnostic)
-            .await
+    pub(crate) async fn call<O: Operation>(&self, request: O) -> Result<O::Output, CallError> {
+        self.request(O::METHOD.as_str(), request, None).await
     }
     pub(crate) async fn subscribe(
         self: &Arc<Self>,
         request: SubscribeRequest,
-        diagnostic: &mut Call,
     ) -> Result<RpcSubscription, CallError> {
         let (sender, receiver) = mpsc::unbounded_channel();
         let result = self
-            .request(
-                Method::EventsSubscribe.as_str(),
-                request,
-                Some(sender),
-                diagnostic,
-            )
+            .request(Method::EventsSubscribe.as_str(), request, Some(sender))
             .await?;
         Ok(RpcSubscription {
             result,
@@ -387,7 +345,6 @@ impl RpcClient {
         method: &str,
         params: P,
         observation: Option<StreamSender>,
-        diagnostic: &mut Call,
     ) -> Result<O, CallError> {
         let (sender, receiver) = oneshot::channel();
         let id = {
@@ -415,22 +372,19 @@ impl RpcClient {
             sent: false,
         };
         let bytes = encode_request(id, method, params)?;
-        let span = diagnostic.span();
-        async {
-            self.outgoing
-                .send(bytes)
-                .map_err(|_| connection_error("JSON-RPC writer closed"))?;
-            waiter.sent = true;
-            let value = receiver
-                .await
-                .map_err(|_| connection_error("JSON-RPC response reader closed"))??;
-            let result = serde_json::from_value(value)
-                .map_err(|error| protocol(&format!("invalid method result: {error}")))?;
-            waiter.complete();
-            Ok(result)
-        }
-        .instrument(span)
-        .await
+        // The caller's original deadline and diagnostic span wrap this future.
+        self.pending
+            .outgoing
+            .send(bytes)
+            .map_err(|_| connection_error("JSON-RPC writer closed"))?;
+        waiter.sent = true;
+        let value = receiver
+            .await
+            .map_err(|_| connection_error("JSON-RPC response reader closed"))??;
+        let result = serde_json::from_value(value)
+            .map_err(|error| protocol(&format!("invalid method result: {error}")))?;
+        waiter.complete();
+        Ok(result)
     }
 }
 impl Drop for RpcClient {
@@ -454,6 +408,7 @@ async fn read_responses(mut reader: impl FrameReader, pending: Arc<Pending>) {
                 return;
             }
             Err(error) => {
+                let error = io::Error::from(error);
                 pending.fail(if error.kind() == io::ErrorKind::InvalidData {
                     protocol(&error.to_string())
                 } else {

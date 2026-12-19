@@ -1,14 +1,14 @@
 //! Initialization, concurrent request dispatch, and server-owned observation forwarding.
-use super::{
-    framing::{FrameReader, FrameWriter, LineReader, LineWriter, write_frames},
-    wire::{Request, WireNotification},
-};
+use super::{Request, WireNotification};
 use crate::{
     diagnostics::{self, Call},
     operations::{dispatch, protocol_error},
 };
 use minicore_host_core::{ConnectionHandle, Host};
 use minicore_host_protocol::*;
+use minicore_host_runtime::framing::{
+    FrameReader, FrameWriter, LineReader, LineWriter, write_frames,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -73,11 +73,8 @@ where
 {
     serve_frames(
         host,
-        LineReader {
-            reader: BufReader::new(input),
-            frame: Vec::new(),
-        },
-        LineWriter(output),
+        LineReader::unbounded(BufReader::new(input)),
+        LineWriter::unbounded(output),
         Initialization::TrustedLocal,
     )
     .await
@@ -103,7 +100,7 @@ pub(crate) async fn serve_frames(
         };
         tokio::select! {
             _ = revoked => return Ok(()),
-            result = &mut writer => return result,
+            result = &mut writer => return result.map_err(io::Error::from),
             read = input.read() => {
                 let Some(bytes) = read? else { return Ok(()); };
                 let request: Request = match serde_json::from_slice(&bytes) {

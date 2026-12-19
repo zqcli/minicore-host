@@ -1,11 +1,12 @@
 //! TLS/WebSocket framing only; RPC semantics and ownership stay shared.
-use crate::rpc::{FrameReader, FrameWriter, Initialization, RpcClient, serve_frames};
+use crate::rpc::{Initialization, RpcClient, serve_frames};
 use futures_util::{
     SinkExt, StreamExt,
     stream::{SplitSink, SplitStream},
 };
 use minicore_host_core::Host;
-use minicore_host_protocol::CallError;
+use minicore_host_protocol::{CallError, ConnectionInfo};
+use minicore_host_runtime::framing::{FrameReadError, FrameReader, FrameWriteError, FrameWriter};
 use std::{
     io,
     pin::Pin,
@@ -127,7 +128,7 @@ fn split<S: AsyncRead + AsyncWrite + Unpin>(
     (WebSocketReader(reader), WebSocketWriter(writer))
 }
 impl<S: AsyncRead + AsyncWrite + Unpin + Send> FrameReader for WebSocketReader<S> {
-    async fn read(&mut self) -> io::Result<Option<Vec<u8>>> {
+    async fn read(&mut self) -> Result<Option<Vec<u8>>, FrameReadError> {
         while let Some(message) = self.0.next().await {
             match message.map_err(websocket_error)? {
                 Message::Text(text) => return Ok(Some(text.as_bytes().to_vec())),
@@ -137,7 +138,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> FrameReader for WebSocketReader<S
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "JSON-RPC requires a WebSocket text message",
-                    ));
+                    )
+                    .into());
                 }
             }
         }
@@ -145,17 +147,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> FrameReader for WebSocketReader<S
     }
 }
 impl<S: AsyncRead + AsyncWrite + Unpin + Send> FrameWriter for WebSocketWriter<S> {
-    async fn write(&mut self, bytes: Vec<u8>) -> io::Result<()> {
+    async fn write(&mut self, bytes: Vec<u8>) -> Result<(), FrameWriteError> {
         let text = String::from_utf8(bytes).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidData, "JSON-RPC output is not UTF-8")
         })?;
         self.0
             .send(Message::Text(text.into()))
             .await
-            .map_err(websocket_error)
+            .map_err(websocket_error)?;
+        Ok(())
     }
-    async fn close(&mut self) -> io::Result<()> {
-        self.0.close().await.map_err(websocket_error)
+    async fn close(&mut self) -> Result<(), FrameWriteError> {
+        self.0.close().await.map_err(websocket_error)?;
+        Ok(())
     }
 }
 fn websocket_error(error: Error) -> io::Error {
@@ -294,8 +298,7 @@ pub(crate) async fn connect(
     url: &str,
     tls: Arc<ClientConfig>,
     access_key: &str,
-    diagnostic: &mut crate::diagnostics::Call,
-) -> Result<RpcClient, CallError> {
+) -> Result<(RpcClient, ConnectionInfo), CallError> {
     let request = url
         .into_client_request()
         .map_err(|_| protocol("invalid WSS address"))?;
@@ -330,8 +333,8 @@ pub(crate) async fn connect(
         .map_err(|error| connection_error(websocket_error(error)))?;
     let (reader, writer) = split(socket);
     let client = RpcClient::start_frames(reader, writer);
-    let initial = client.authenticate(access_key, diagnostic).await?;
-    Ok(client.initialized(initial))
+    let initial = client.authenticate(access_key).await?;
+    Ok((client, initial))
 }
 
 #[cfg(test)]

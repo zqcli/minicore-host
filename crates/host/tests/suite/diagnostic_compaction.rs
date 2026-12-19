@@ -413,7 +413,7 @@ async fn real_compaction_boundaries_preserve_original_saves_identities_and_lock_
         assert_eq!(
             finished(&session).await.state,
             CompactionState::Finished {
-                result: CompactionOutcome::Cancelled
+                result: CompactionOutcome::Cancelled {}
             }
         );
         let repeated = session

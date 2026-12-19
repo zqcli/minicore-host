@@ -7,10 +7,6 @@ mod cli;
 mod diagnostics;
 #[path = "app/process.rs"]
 mod process;
-#[path = "app/signals.rs"]
-mod signals;
-#[path = "app/transport.rs"]
-mod transport;
 
 use minicore_host_protocol::{CallError, Fault, FaultKind};
 use std::process::ExitCode;
