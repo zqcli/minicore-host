@@ -172,11 +172,16 @@ fn validate_output_range(
     Ok(())
 }
 validated_dto!(
-/// `end` is the fixed catch-up boundary; growth after it is not part of this read.
-/// `max_bytes` is a caller-selected page size, not a source retention quota.
-TextReadRequest, TextReadRequestWire {
-    channel: String, start: u64, end: u64, max_bytes: u64,
-});
+    /// `end` is the fixed catch-up boundary; growth after it is not part of this read.
+    /// `max_bytes` is a caller-selected page size, not a source retention quota.
+    TextReadRequest,
+    TextReadRequestWire {
+        channel: String,
+        start: u64,
+        end: u64,
+        max_bytes: u64,
+    }
+);
 impl TextReadRequest {
     pub fn validate(&self) -> Result<(), ValidationError> {
         if self.channel.is_empty() || self.start > self.end || self.max_bytes == 0 {

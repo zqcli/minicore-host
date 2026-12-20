@@ -238,7 +238,8 @@ fn default_model_retry_base_delay_ms() -> u64 {
 validated_dto!(
     /// Supported execution values only. No application capacities, counts,
     /// entity quotas, input-size caps, or mutable process-global directory.
-    ExecutionSettings, ExecutionSettingsWire {
+    ExecutionSettings,
+    ExecutionSettingsWire {
         #[serde(default)]
         approval: ApprovalMode,
         #[serde(default = "default_model_timeout_ms")]

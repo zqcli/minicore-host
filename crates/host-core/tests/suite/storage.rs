@@ -1,7 +1,7 @@
 use minicore_host_core::storage::*;
 use minicore_host_protocol::{
-    AgentConfig, AgentId, ExternalCompaction, HostId, MessageId, MessageMode, MessageSource,
-    SessionConfig, SessionId, StorageMode, TurnId, TurnOutcome,
+    AgentConfig, AgentId, HostId, MessageId, MessageMode, MessageSource, SessionConfig, SessionId,
+    StorageMode, TurnId, TurnOutcome,
 };
 use minicore_host_runtime::{
     LoopId, UserInput,
@@ -931,7 +931,7 @@ fn journal_write_failure_probe() {
     let mut journal = session.open_journal().unwrap();
     assert!(matches!(
         journal.append_entries(vec![HistoryEntry::ExternalCompaction {
-            compaction: ExternalCompaction {
+            compaction: minicore_host_protocol::ExternalCompaction {
                 compaction_id: "large-append".into(),
                 summary: Some("large append".repeat(3000)),
                 context_tokens: None,
