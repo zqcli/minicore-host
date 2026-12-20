@@ -969,7 +969,7 @@ async fn host_commands_reject_session_context_without_resolving_it() {
 const PROCESS_FIXTURE: &str = r#"
 import json, sys
 def log(event):
-    with open(sys.argv[1], 'a') as out:
+    with open(sys.argv[1], 'a', newline='\n') as out:
         print(event, file=out)
 for line in sys.stdin:
     request = json.loads(line)
@@ -1157,6 +1157,8 @@ if mode == 'environment':
 previous = None
 compactions = iter(['compacted','unchanged','failed','cancelled','invalid'])
 steer = False
+def log(*parts):
+    with open(sys.argv[2], 'a', newline='\n') as out: print(*parts, file=out)
 def write(**frame):
     print(json.dumps(dict(jsonrpc='2.0', **frame)))
 def read():
@@ -1189,13 +1191,12 @@ for line in sys.stdin:
     if method in ('driver.session.close','driver.turn.start','driver.session.compact'):
         assert isinstance(p['remote_generation'], int) and p['remote_generation'] >= 0
     if mode == 'close' and method in ('driver.session.close','driver.turn.start','driver.session.compact'):
-        with open(sys.argv[2],'a') as f: print(method,p['session_id'],file=f)
+        log(method,p['session_id'])
     if method in ('driver.session.close','driver.turn.steer_available'): continue
     if method == 'ext.initialize':
         plugin = p['extension_id']
         if mode == 'ordered':
-            with open(sys.argv[2], 'a') as log:
-                print(plugin, file=log)
+            log(plugin)
         assert p['ext_protocol_version'] == 4
         result = dict(ext_protocol_version=4)
         if plugin == 'mock':
@@ -1222,7 +1223,7 @@ for line in sys.stdin:
         assert mode != 'busy'
         assert p['remote_session_id'] == 'remote-1'
         if mode == 'close':
-            with open(sys.argv[2],'a') as f: print('compact_occupying',file=f)
+            log('compact_occupying')
             cancel = read()
             assert cancel['method'] == '$/cancelRequest' and cancel['params']['id'] == frame['id']
             result = dict(outcome='cancelled')
@@ -1263,14 +1264,14 @@ for line in sys.stdin:
         if mode == 'deltas':
             for step in ('first','second'):
                 callback('delta',token,channel='text',delta=step)
-                with open(sys.argv[2],'a') as f: print(step,file=f)
+                log(step)
                 signal = json.loads(sys.stdin.readline()) if step == 'first' else read()
                 if step == 'first':
                     assert signal['method'] == 'driver.turn.steer_available'
                     assert callback('claim_steering',token)['steering'] == 'continue'
                 else:
                     assert signal['method'] == '$/cancelRequest' and signal['params']['id'] == frame['id']
-                    with open(sys.argv[2],'a') as f: print('cancelled',file=f)
+                    log('cancelled')
             write(id=frame['id'],result=dict(continuity_confirmed=False))
             continue
         if mode == 'queued':
@@ -1295,19 +1296,20 @@ for line in sys.stdin:
                 write(id=request['id'],result=dict(status='failed',output='cancelled'))
                 write(id=frame['id'],result=dict(continuity_confirmed=False))
                 continue
+        if mode in ('hang','next'):
+            # The old process holds this lock until exit. Its successor must acquire
+            # it immediately, without a POSIX-only PID probe or waiting out a race.
+            import sqlite3
+            lifecycle_lock = sqlite3.connect(sys.argv[2] + '.db', timeout=0)
+            lifecycle_lock.execute('BEGIN EXCLUSIVE')
         if mode == 'hang':
             callback('observed_tool_start',token,call_id='unfinished',name='peer',arguments={})
-            with open(sys.argv[2],'w') as f: print(os.getpid(),'ready',sep='\n',file=f)
+            with open(sys.argv[2],'w') as f: print('ready',file=f)
             cancel = read()
             assert cancel['method'] == '$/cancelRequest' and cancel['params']['id'] == frame['id']
-            with open(sys.argv[2],'a') as f: print('cancelled',file=f)
+            log('cancelled')
             assert not sys.stdin.read()
             break
-        if mode == 'next':
-            with open(sys.argv[2]) as f: pid = int(f.readline())
-            try: os.kill(pid,0)
-            except ProcessLookupError: pass
-            else: raise AssertionError('previous generation still alive')
         if mode in ('approval','disconnect','steer'):
             args = dict(tool_name='observed',prompt='Confirm external tool',risk='medium')
             callback('request_approval',token,bad=True,call_id='hc_0',**args)
@@ -1339,12 +1341,12 @@ for line in sys.stdin:
             if 'hold' in p['input_messages'][0]['content']:
                 # This sibling pins the retiring generation until it receives
                 # the first Session's close on this same connection.
-                with open(sys.argv[2],'a') as f: print('holding',file=f)
+                log('holding')
                 close = read()
                 assert close['method'] == 'driver.session.close' and isinstance(close['params']['remote_generation'],int)
-                with open(sys.argv[2],'a') as f: print('closed',close['params']['session_id'],file=f)
+                log('closed',close['params']['session_id'])
             elif 'occupy' in p['input_messages'][0]['content']:
-                with open(sys.argv[2],'a') as f: print('occupying',file=f)
+                log('occupying')
                 cancel = read()
                 assert cancel['method'] == '$/cancelRequest'
                 write(id=frame['id'],result=dict(continuity_confirmed=False))
