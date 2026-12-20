@@ -781,12 +781,12 @@ async fn responses_mismatched_argument_snapshot_keeps_original_fragments() {
 }
 
 #[tokio::test]
-async fn responses_rejects_duplicate_fields_and_mismatched_event_identity() {
+async fn responses_tolerates_loose_fields_and_rejects_bad_done_status() {
     let mut script = Script::new();
     script.message("msg_identity", None, &["received"]);
     script.finish(None);
     let good = script.body();
-    let cases = [
+    let tolerated = [
         good.replace(
             "\"delta\":\"received\"",
             "\"delta\":\"received\",\"delta\":\"other\"",
@@ -795,18 +795,23 @@ async fn responses_rejects_duplicate_fields_and_mismatched_event_identity() {
         good.replacen("\"content_index\":0", "\"content_index\":1", 1),
         good.replacen("\"output_index\":0", "\"output_index\":2", 1),
         good.replacen("\"type\":\"output_text\"", "\"type\":\"output_image\"", 1),
-        good.replacen("\"status\":\"completed\"", "\"status\":\"in_progress\"", 1),
     ];
-    for text in cases {
+    for text in tolerated {
         assert_ne!(text, good);
         let fixture = Fixture::start(vec![Reply::sse(text)]).await;
         let report = call(provider(&fixture.endpoint).as_ref(), request(false)).await;
-        assert_eq!(
-            report.outcome.unwrap_err().error().kind(),
-            ModelErrorKind::InvalidProviderResponse
-        );
+        assert!(report.outcome.is_ok(), "{:?}", report.outcome);
         assert_eq!(fixture.finish().await.len(), 1);
     }
+
+    let bad_status = good.replacen("\"status\":\"completed\"", "\"status\":\"in_progress\"", 1);
+    let fixture = Fixture::start(vec![Reply::sse(bad_status)]).await;
+    let report = call(provider(&fixture.endpoint).as_ref(), request(false)).await;
+    assert_eq!(
+        report.outcome.unwrap_err().error().kind(),
+        ModelErrorKind::InvalidProviderResponse
+    );
+    assert_eq!(fixture.finish().await.len(), 1);
 }
 
 #[tokio::test]
@@ -1164,8 +1169,12 @@ async fn responses_cancellation_and_deadline_drop_real_stream_and_keep_partial()
 }
 
 #[tokio::test]
-async fn responses_cancelled_start_and_corrupted_native_replay_send_nothing() {
-    let fixture = Fixture::start(vec![]).await;
+async fn responses_cancelled_start_sends_nothing_and_corrupted_replay_degrades() {
+    let fixture = Fixture::start(vec![
+        Reply::sse(final_text("degraded-1")),
+        Reply::sse(final_text("degraded-2")),
+    ])
+    .await;
     let model = provider(&fixture.endpoint);
     let cancellation = CancellationToken::new();
     cancellation.cancel();
@@ -1183,6 +1192,7 @@ async fn responses_cancelled_start_and_corrupted_native_replay_send_nothing() {
         .err()
         .unwrap();
     assert_eq!(error.kind(), ModelErrorKind::Cancelled);
+    assert_eq!(fixture.request_count(), 0);
     for payload in [json!({"finish_reason":"stop"}), json!({"items":42})] {
         let replay = ProviderReplay::new("minicore-host.openai-responses.v2", payload).unwrap();
         let message = ModelMessage::assistant_with_provider_replay(
@@ -1197,18 +1207,14 @@ async fn responses_cancelled_start_and_corrupted_native_replay_send_nothing() {
             ReasoningPreference::Auto,
         )
         .unwrap();
-        assert_eq!(
-            call(model.as_ref(), request)
-                .await
-                .outcome
-                .unwrap_err()
-                .error()
-                .kind(),
-            ModelErrorKind::InvalidRequest
-        );
+        assert!(call(model.as_ref(), request).await.outcome.is_ok());
     }
-    assert_eq!(fixture.request_count(), 0);
-    assert!(fixture.finish().await.is_empty());
+    let requests = fixture.finish().await;
+    assert_eq!(requests.len(), 2);
+    for req in requests {
+        assert_eq!(req.body["input"][0]["content"][0]["text"], "saved");
+        assert!(req.body["input"][0].get("id").is_none());
+    }
 }
 
 #[tokio::test]
@@ -1462,7 +1468,7 @@ async fn responses_cross_model_replay_drops_reasoning_and_keeps_tool_pairs() {
 }
 
 #[tokio::test]
-async fn responses_replay_requires_complete_metadata_and_matching_tool_calls() {
+async fn responses_replay_tolerates_unknown_fields_and_safely_degrades_mismatches() {
     let mut script = Script::new();
     script.reasoning(true);
     script.message("msg_saved", Some("final_answer"), &["saved"]);
@@ -1470,7 +1476,11 @@ async fn responses_replay_requires_complete_metadata_and_matching_tool_calls() {
     script.arguments(index, "{}");
     script.end_call(index);
     script.finish(None);
-    let fixture = Fixture::start(vec![Reply::sse(script.body())]).await;
+    let mut replies = vec![Reply::sse(script.body())];
+    for _ in 0..12 {
+        replies.push(Reply::sse(final_text("ok")));
+    }
+    let fixture = Fixture::start(replies).await;
     let source = provider(&fixture.endpoint);
     let report = call(source.as_ref(), request(true)).await;
     let response = answer(&report);
@@ -1517,19 +1527,21 @@ async fn responses_replay_requires_complete_metadata_and_matching_tool_calls() {
                 ReasoningPreference::Auto,
             )
             .unwrap();
-            assert_eq!(
-                call(model.as_ref(), request)
-                    .await
-                    .outcome
-                    .unwrap_err()
-                    .error()
-                    .kind(),
-                ModelErrorKind::InvalidRequest,
+            assert!(
+                call(model.as_ref(), request).await.outcome.is_ok(),
                 "{target}: {problem}"
             );
         }
     }
-    assert_eq!(fixture.finish().await.len(), 1);
+    let requests = fixture.finish().await;
+    assert_eq!(requests.len(), 13);
+    // Same-model unknown top-level field keeps native reasoning replay (index 1..6; idx 6 is unknown_field).
+    assert_eq!(requests[6].body["input"][0]["type"], "reasoning");
+    // Mismatched same-model status (idx 1) degrades to portable projection without reasoning or fc id.
+    assert_eq!(requests[1].body["input"][0]["type"], "message");
+    assert!(requests[1].body["input"][0].get("id").is_none());
+    assert_eq!(requests[1].body["input"][1]["type"], "function_call");
+    assert!(requests[1].body["input"][1].get("id").is_none());
 }
 
 #[tokio::test]
@@ -1599,28 +1611,21 @@ async fn stream_arguments_done_fills_unstreamed_and_preserves_streamed_fragments
 
 #[tokio::test]
 async fn stream_fix_arguments_guards_and_json_validation() {
-    for problem in [
-        "identity",
-        "index",
-        "duplicate",
-        "late_delta",
-        "eof",
-        "json",
-    ] {
+    for problem in ["duplicate", "eof", "json"] {
         let mut script = Script::new();
         let index = script.add_call("fc_guard", "call_guard");
-        let prefix = "{";
+        // Use valid JSON `{}` for duplicate `output_item.done` so the test isolates
+        // the duplicate-done guard instead of failing on truncated JSON.
+        let prefix = if problem == "duplicate" { "{}" } else { "{" };
         script.arguments(index, prefix);
         let full = if problem == "json" { "{invalid" } else { "{}" };
         script.output[index]["arguments"] = json!(full);
         script.end_call(index);
-        let done = script.events.len() - 2;
-        match problem {
-            "identity" => script.events[done]["item_id"] = json!("wrong"),
-            "index" => script.events[done]["output_index"] = json!(1),
-            "duplicate" => script.events.insert(done + 1, script.events[done].clone()),
-            "late_delta" => script.events.insert(done + 1, json!({"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_guard","delta":" "})),
-            _ => {}
+        let item_done = script.events.len() - 1;
+        if problem == "duplicate" {
+            script
+                .events
+                .insert(item_done + 1, script.events[item_done].clone());
         }
         if problem != "eof" {
             script.finish(None);
@@ -1646,6 +1651,39 @@ async fn stream_fix_arguments_guards_and_json_validation() {
         );
         assert_eq!(
             partial.incomplete_tool_calls[0].arguments_text, prefix,
+            "{problem}"
+        );
+        assert_eq!(fixture.finish().await.len(), 1);
+    }
+
+    // Late deltas after output_item.done and mismatched item_id/unmatched output_index are ignored.
+    for problem in ["identity", "index", "late_delta", "duplicate_args_done"] {
+        let mut script = Script::new();
+        let index = script.add_call("fc_guard", "call_guard");
+        script.arguments(index, "{}");
+        script.end_call(index);
+        let done = script.events.len() - 2;
+        match problem {
+            "identity" => script.events[done]["item_id"] = json!("wrong"),
+            "index" => script.events[done]["output_index"] = json!(1),
+            "late_delta" => script.events.insert(
+                done + 2,
+                json!({"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_guard","delta":" trailing"}),
+            ),
+            "duplicate_args_done" => {
+                script.events.insert(done + 1, script.events[done].clone());
+            }
+            _ => unreachable!(),
+        }
+        script.finish(None);
+        let fixture = Fixture::start(vec![Reply::sse(script.body())]).await;
+        let report = call(provider(&fixture.endpoint).as_ref(), request(true)).await;
+        assert_eq!(
+            answer(&report).parts()[0]
+                .as_tool_call()
+                .unwrap()
+                .arguments(),
+            &json!({}),
             "{problem}"
         );
         assert_eq!(fixture.finish().await.len(), 1);
@@ -1701,7 +1739,25 @@ async fn stream_fix_terminal_reasoning_enrichment_replays() {
 
 #[tokio::test]
 async fn stream_fix_terminal_reasoning_enrichment_rejects_changes() {
-    for problem in ["empty", "identity", "status"] {
+    // Empty encrypted_content is normalized to absence rather than failing the stream.
+    let mut empty_script = Script::new();
+    empty_script.reasoning(true);
+    empty_script.events.last_mut().unwrap()["item"]
+        .as_object_mut()
+        .unwrap()
+        .remove("encrypted_content");
+    empty_script.output[0]["encrypted_content"] = json!("");
+    empty_script.finish(None);
+    let empty_fixture = Fixture::start(vec![Reply::sse(empty_script.body())]).await;
+    let empty_report = call(provider(&empty_fixture.endpoint).as_ref(), request(false)).await;
+    let empty_resp = answer(&empty_report);
+    assert_eq!(
+        empty_resp.provider_replay().unwrap().payload()["items"][0]["item"]["encrypted_content"],
+        Value::Null
+    );
+    assert_eq!(empty_fixture.finish().await.len(), 1);
+
+    for problem in ["identity", "status"] {
         let mut script = Script::new();
         script.reasoning(true);
         script.events.last_mut().unwrap()["item"]
@@ -1709,7 +1765,6 @@ async fn stream_fix_terminal_reasoning_enrichment_rejects_changes() {
             .unwrap()
             .remove("encrypted_content");
         match problem {
-            "empty" => script.output[0]["encrypted_content"] = json!(""),
             "identity" => script.output[0]["id"] = json!("other"),
             _ => script.output[0]["status"] = json!("in_progress"),
         }
@@ -1757,7 +1812,12 @@ async fn stream_fix_incomplete_items_keep_terminal_facts() {
             script.events.last_mut().unwrap()["item"]["status"] = json!("incomplete");
             script.output[0]["status"] = json!("incomplete");
             let usage = json!({"input_tokens":3,"output_tokens":1,"total_tokens":4});
-            script.events.push(json!({"type":"response.incomplete","response":{"id":"resp_fixture","status":"incomplete","output":script.output,"usage":usage,"incomplete_details":{"reason":"max_output_tokens"}}}));
+            let reason = if tool {
+                "max_output_tokens"
+            } else {
+                "content_filter"
+            };
+            script.events.push(json!({"type":"response.incomplete","response":{"id":"resp_fixture","status":"incomplete","output":script.output,"usage":usage,"incomplete_details":{"reason":reason}}}));
             let fixture = Fixture::start(vec![Reply::sse(script.body())]).await;
             let report = call(provider(&fixture.endpoint).as_ref(), request(tool)).await;
             assert_eq!(report.attempts, 1);
@@ -1780,13 +1840,30 @@ async fn stream_fix_incomplete_items_keep_terminal_facts() {
             assert_eq!(replay.format(), "minicore-host.openai-responses.partial.v2");
             assert_eq!(replay.payload()["status"], "incomplete");
             assert_eq!(replay.payload()["usage"], usage);
-            assert_eq!(
-                replay.payload()["incomplete_details"]["reason"],
-                "max_output_tokens"
-            );
+            assert_eq!(replay.payload()["incomplete_details"]["reason"], reason);
             assert_eq!(fixture.finish().await.len(), 1);
         }
     }
+
+    // Text truncated by `max_output_tokens` with no unfinished tool calls finishes with `Length`.
+    let mut truncated = Script::new();
+    truncated.message("msg_len", Some("commentary"), &["actual partial"]);
+    truncated.events.last_mut().unwrap()["item"]["status"] = json!("incomplete");
+    truncated.output[0]["status"] = json!("incomplete");
+    let usage = json!({"input_tokens":3,"output_tokens":1,"total_tokens":4});
+    truncated.events.push(json!({"type":"response.incomplete","response":{"id":"resp_fixture","status":"incomplete","output":truncated.output,"usage":usage,"incomplete_details":{"reason":"max_output_tokens"}}}));
+    let fixture = Fixture::start(vec![Reply::sse(truncated.body())]).await;
+    let report = call(provider(&fixture.endpoint).as_ref(), request(false)).await;
+    let response = answer(&report);
+    assert_eq!(response.finish_reason(), ModelFinishReason::Length);
+    assert_eq!(response.usage().unwrap().provider_total_tokens(), Some(4));
+    let replay = response.provider_replay().unwrap();
+    assert_eq!(replay.payload()["status"], "incomplete");
+    assert_eq!(
+        replay.payload()["incomplete_details"]["reason"],
+        "max_output_tokens"
+    );
+    assert_eq!(fixture.finish().await.len(), 1);
 }
 
 #[tokio::test]
@@ -1850,7 +1927,7 @@ async fn responses_incomplete_reasoning_preserves_terminal_and_native_partial() 
         script.arguments(index, "{}");
         script.end_call(index);
         let usage = json!({"input_tokens":3,"output_tokens":2,"total_tokens":5,"output_tokens_details":{"reasoning_tokens":1}});
-        script.events.push(json!({"type":"response.incomplete","response":{"id":"resp_fixture","status":"incomplete","output":script.output,"usage":usage,"incomplete_details":{"reason":"max_output_tokens"}}}));
+        script.events.push(json!({"type":"response.incomplete","response":{"id":"resp_fixture","status":"incomplete","output":script.output,"usage":usage,"incomplete_details":{"reason":"content_filter"}}}));
         let fixture =
             Fixture::start(vec![Reply::sse(script.body()), Reply::sse(script.body())]).await;
         let model = provider(&fixture.endpoint);
@@ -1884,7 +1961,7 @@ async fn responses_incomplete_reasoning_preserves_terminal_and_native_partial() 
         assert_eq!(replay.payload()["usage"], usage);
         assert_eq!(
             replay.payload()["incomplete_details"]["reason"],
-            "max_output_tokens"
+            "content_filter"
         );
 
         let mut stream = model
@@ -1984,11 +2061,15 @@ async fn responses_incomplete_reasoning_keeps_identity_content_and_status_guards
 }
 
 #[tokio::test]
-async fn responses_incomplete_reasoning_is_invalid_in_complete_replay() {
+async fn responses_incomplete_reasoning_degrades_safely_in_complete_replay() {
     let mut script = Script::new();
     script.reasoning(true);
     script.finish(None);
-    let fixture = Fixture::start(vec![Reply::sse(script.body())]).await;
+    let fixture = Fixture::start(vec![
+        Reply::sse(script.body()),
+        Reply::sse(final_text("degraded")),
+    ])
+    .await;
     let model = provider(&fixture.endpoint);
     let report = call(model.as_ref(), request(false)).await;
     let response = answer(&report);
@@ -2006,16 +2087,13 @@ async fn responses_incomplete_reasoning_is_invalid_in_complete_replay() {
         ReasoningPreference::Auto,
     )
     .unwrap();
+    assert!(call(model.as_ref(), next).await.outcome.is_ok());
+    let requests = fixture.finish().await;
+    assert_eq!(requests.len(), 2);
     assert_eq!(
-        call(model.as_ref(), next)
-            .await
-            .outcome
-            .unwrap_err()
-            .error()
-            .kind(),
-        ModelErrorKind::InvalidRequest
+        requests[1].body["input"][0]["content"][0]["text"],
+        minicore_host_provider::OMITTED_REASONING
     );
-    assert_eq!(fixture.finish().await.len(), 1);
 }
 
 #[tokio::test]
@@ -2214,4 +2292,458 @@ async fn responses_bare_503_and_529_are_retryable_not_started() {
         assert!(matches!(err.retry_hint(), RetryHint::Retryable { .. }));
         assert_eq!(single.finish().await.len(), 1);
     }
+}
+
+#[tokio::test]
+async fn responses_tolerates_omitted_added_omitted_part_events_and_sparse_indices() {
+    let events = vec![
+        json!({"type":"response.created","response":{"id":"resp_sparse","status":"in_progress","output":[]}}),
+        json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg_custom_phase","role":"assistant","phase":"planning_draft","content":[]}}),
+        json!({"type":"response.output_text.delta","output_index":0,"delta":"draft"}),
+        json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg_custom_phase","role":"assistant","phase":"planning_draft","status":"completed","content":[{"type":"output_text","text":"draft"}]}}),
+        // Skip output_index 1, 2 and omit output_item.added for index 3 and 7.
+        json!({"type":"response.output_item.done","output_index":3,"item":{"type":"message","id":"msg_done_only","role":"assistant","status":"completed","content":[{"type":"output_text","text":" done"}]}}),
+        json!({"type":"response.output_item.done","output_index":7,"item":{"type":"function_call","id":"fc_done_only","call_id":"call_done_only","name":"echo","arguments":"{\"value\":\"ok\"}","status":"completed"}}),
+        json!({"type":"response.completed","response":{"id":"resp_sparse","status":"completed","output":[]}}),
+    ];
+    let fixture = Fixture::start(vec![
+        Reply::sse(body(&events)),
+        Reply::sse(final_text("after")),
+    ])
+    .await;
+    let model = provider(&fixture.endpoint);
+    let report = call(model.as_ref(), request(true)).await;
+    let response = answer(&report);
+    assert_eq!(response.finish_reason(), ModelFinishReason::ToolCalls);
+    assert!(
+        matches!(&response.parts()[0], AssistantPart::Text(text) if text.as_ref() == "draft done")
+    );
+    assert_eq!(
+        response.parts()[1].as_tool_call().unwrap().arguments(),
+        &json!({"value":"ok"})
+    );
+    let next = ModelRequest::new(
+        vec![
+            replay_message(response),
+            ModelMessage::tool_with_outcome(
+                "call_done_only".parse().unwrap(),
+                ToolOutput::new("ok").unwrap(),
+                ToolResultOutcome::Success,
+            )
+            .unwrap(),
+        ],
+        specs(),
+        ModelLimits::default(),
+        ReasoningPreference::Auto,
+    )
+    .unwrap();
+    assert!(call(model.as_ref(), next).await.outcome.is_ok());
+    let requests = fixture.finish().await;
+    assert_eq!(requests[1].body["input"][0]["phase"], "planning_draft");
+    assert_eq!(requests[1].body["input"][1]["id"], "msg_done_only");
+    assert_eq!(requests[1].body["input"][2]["id"], "fc_done_only");
+}
+
+#[tokio::test]
+async fn responses_refusal_done_only_finishes_refused_and_rejects_mixed_tool() {
+    let refusal_only = vec![
+        json!({"type":"response.created","response":{"id":"resp_refuse","status":"in_progress","output":[]}}),
+        json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg_ref","role":"assistant","status":"completed","content":[{"type":"refusal","refusal":"cannot help"}]}}),
+        json!({"type":"response.completed","response":{"id":"resp_refuse","status":"completed","output":[]}}),
+    ];
+    let mixed = vec![
+        json!({"type":"response.created","response":{"id":"resp_mix","status":"in_progress","output":[]}}),
+        json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg_ref","role":"assistant","content":[]}}),
+        json!({"type":"response.refusal.delta","output_index":0,"delta":"cannot help"}),
+        json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg_ref","role":"assistant","status":"completed","content":[{"type":"refusal","refusal":"cannot help"}]}}),
+        json!({"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"fc_mix","call_id":"call_mix","name":"echo","arguments":"{}","status":"completed"}}),
+        json!({"type":"response.completed","response":{"id":"resp_mix","status":"completed","output":[]}}),
+    ];
+    let fixture = Fixture::start(vec![
+        Reply::sse(body(&refusal_only)),
+        Reply::sse(body(&mixed)),
+    ])
+    .await;
+    let model = provider(&fixture.endpoint);
+    let r1 = call(model.as_ref(), request(false)).await;
+    assert_eq!(answer(&r1).finish_reason(), ModelFinishReason::Refused);
+    let r2 = call(model.as_ref(), request(true)).await;
+    assert_eq!(
+        r2.outcome.unwrap_err().error().kind(),
+        ModelErrorKind::InvalidProviderResponse
+    );
+    assert_eq!(fixture.finish().await.len(), 2);
+}
+
+#[tokio::test]
+async fn responses_incomplete_max_output_tokens_guards_empty_and_accepts_response_done() {
+    let done_length = vec![
+        json!({"type":"response.created","response":{"id":"resp_len","status":"in_progress","output":[]}}),
+        json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg_len","role":"assistant","status":"incomplete","content":[{"type":"output_text","text":"cut"}]}}),
+        json!({"type":"response.done","response":{"id":"resp_len","status":"incomplete","output":[],"incomplete_details":{"reason":"max_output_tokens"}}}),
+    ];
+    let empty_length = vec![
+        json!({"type":"response.created","response":{"id":"resp_empty_len","status":"in_progress","output":[]}}),
+        json!({"type":"response.incomplete","response":{"id":"resp_empty_len","status":"incomplete","output":[],"incomplete_details":{"reason":"max_output_tokens"}}}),
+    ];
+    let fixture = Fixture::start(vec![
+        Reply::sse(body(&done_length)),
+        Reply::sse(body(&empty_length)),
+    ])
+    .await;
+    let model = provider(&fixture.endpoint);
+    let r1 = call(model.as_ref(), request(false)).await;
+    assert_eq!(answer(&r1).finish_reason(), ModelFinishReason::Length);
+    let r2 = call(model.as_ref(), request(false)).await;
+    assert_eq!(
+        r2.outcome.unwrap_err().error().kind(),
+        ModelErrorKind::IncompleteResponse
+    );
+    assert_eq!(fixture.finish().await.len(), 2);
+}
+
+#[tokio::test]
+async fn responses_azure_backfills_encrypted_content_and_keeps_unknown_reasoning_fields() {
+    let events = vec![
+        json!({"type":"response.created","response":{"id":"resp_az","status":"in_progress","output":[]}}),
+        json!({"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":"rs_az","summary":[]}}),
+        json!({"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_az","status":"completed","summary":[{"type":"summary_text","text":"plan"}],"future_meta":{"tier":2}}}),
+        json!({"type":"response.completed","response":{"id":"resp_az","status":"completed","output":[{"type":"reasoning","id":"rs_az","status":"completed","summary":[{"type":"summary_text","text":"plan"}],"encrypted_content":"azure-cipher"}]}}),
+    ];
+    let fixture = Fixture::start(vec![
+        Reply::sse(body(&events)),
+        Reply::sse(final_text("next")),
+    ])
+    .await;
+    let model = provider(&fixture.endpoint);
+    let report = call(model.as_ref(), request(false)).await;
+    let response = answer(&report);
+    let item = &response.provider_replay().unwrap().payload()["items"][0]["item"];
+    assert_eq!(item["encrypted_content"], "azure-cipher");
+    assert_eq!(item["future_meta"], json!({"tier":2}));
+    let next = ModelRequest::new(
+        vec![
+            replay_message(response),
+            ModelMessage::user("continue").unwrap(),
+        ],
+        vec![],
+        ModelLimits::default(),
+        ReasoningPreference::Auto,
+    )
+    .unwrap();
+    assert!(call(model.as_ref(), next).await.outcome.is_ok());
+    let requests = fixture.finish().await;
+    assert_eq!(
+        requests[1].body["input"][0]["encrypted_content"],
+        "azure-cipher"
+    );
+    assert_eq!(
+        requests[1].body["input"][0]["future_meta"],
+        json!({"tier":2})
+    );
+}
+
+#[tokio::test]
+async fn responses_rejects_unfinished_tool_and_clamps_max_tokens_with_response_done() {
+    let unfinished = vec![
+        json!({"type":"response.created","response":{"id":"resp_unf","status":"in_progress","output":[]}}),
+        json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_unf","call_id":"call_unf","name":"echo","arguments":"","status":"in_progress"}}),
+        json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"value\":\"x\"}"}),
+        json!({"type":"response.completed","response":{"id":"resp_unf","status":"completed","output":[]}}),
+    ];
+    let done_empty = vec![
+        json!({"type":"response.created","response":{"id":"resp_done","status":"in_progress","output":[]}}),
+        json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg_d","role":"assistant","status":"completed","content":[{"type":"output_text","text":"via done"}]}}),
+        json!({"type":"response.done","response":{"id":"resp_done","status":"completed","output":[]}}),
+    ];
+    let fixture = Fixture::start(vec![
+        Reply::sse(body(&unfinished)),
+        Reply::sse(body(&done_empty)),
+    ])
+    .await;
+    let model = provider(&fixture.endpoint);
+    let r1 = call(model.as_ref(), request(true)).await;
+    let failure = r1.outcome.unwrap_err();
+    assert_eq!(
+        failure.error().kind(),
+        ModelErrorKind::InvalidProviderResponse
+    );
+    assert!(
+        failure
+            .partial
+            .unwrap()
+            .content
+            .iter()
+            .all(|p| p.as_tool_call().is_none())
+    );
+
+    let capped = ModelRequest::new(
+        request(false).messages().to_vec(),
+        vec![],
+        ModelLimits::new(None, Some(5)).unwrap(),
+        ReasoningPreference::Auto,
+    )
+    .unwrap();
+    let r2 = call(model.as_ref(), capped).await;
+    assert!(
+        matches!(answer(&r2).parts(), [AssistantPart::Text(text)] if text.as_ref() == "via done")
+    );
+    let requests = fixture.finish().await;
+    assert_eq!(requests[1].body["max_output_tokens"], 16);
+}
+
+#[tokio::test]
+async fn responses_rejects_invalid_json_and_accepts_snapshot_only_completed() {
+    let snapshot_only = vec![
+        json!({"type":"response.created","response":{"id":"resp_snap","status":"in_progress","output":[]}}),
+        json!({"type":"response.completed","response":{"id":"resp_snap","status":"completed","output":[
+            {"type":"message","id":"msg_snap","role":"assistant","status":"completed","content":[{"type":"output_text","text":"snapshot"}]},
+            {"type":"function_call","id":"fc_snap","call_id":"call_snap","name":"echo","arguments":"{\"value\":\"s\"}","status":"completed"}
+        ]}}),
+    ];
+    let fixture = Fixture::start(vec![
+        Reply::sse("data: {not-json\n\n".to_owned()),
+        Reply::sse(body(&snapshot_only)),
+    ])
+    .await;
+    let model = provider(&fixture.endpoint);
+    let r1 = call(model.as_ref(), request(false)).await;
+    let err1 = r1.outcome.unwrap_err();
+    assert_eq!(err1.error().kind(), ModelErrorKind::InvalidProviderResponse);
+    assert!(
+        err1.error()
+            .diagnostic()
+            .message()
+            .as_str()
+            .contains("unparseable Responses event JSON")
+    );
+    let r2 = call(model.as_ref(), request(true)).await;
+    let resp = answer(&r2);
+    assert_eq!(resp.finish_reason(), ModelFinishReason::ToolCalls);
+    assert!(matches!(&resp.parts()[0], AssistantPart::Text(t) if t.as_ref() == "snapshot"));
+    assert_eq!(
+        resp.parts()[1].as_tool_call().unwrap().arguments(),
+        &json!({"value":"s"})
+    );
+    assert_eq!(fixture.finish().await.len(), 2);
+}
+
+#[tokio::test]
+async fn responses_length_next_turn_replay_keeps_text_and_encrypted_reasoning_turn() {
+    let text_len = vec![
+        json!({"type":"response.created","response":{"id":"resp_tl","status":"in_progress","output":[]}}),
+        json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg_tl","role":"assistant","status":"incomplete","content":[{"type":"output_text","text":"truncated"}]}}),
+        json!({"type":"response.incomplete","response":{"id":"resp_tl","status":"incomplete","output":[],"incomplete_details":{"reason":"max_output_tokens"}}}),
+    ];
+    let enc_len = vec![
+        json!({"type":"response.created","response":{"id":"resp_el","status":"in_progress","output":[]}}),
+        json!({"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_el","status":"incomplete","summary":[],"encrypted_content":"enc-cut"}}),
+        json!({"type":"response.incomplete","response":{"id":"resp_el","status":"incomplete","output":[],"incomplete_details":{"reason":"max_output_tokens"}}}),
+    ];
+    let fixture = Fixture::start(vec![
+        Reply::sse(body(&text_len)),
+        Reply::sse(final_text("after text")),
+        Reply::sse(body(&enc_len)),
+        Reply::sse(final_text("after enc")),
+    ])
+    .await;
+    let model = provider(&fixture.endpoint);
+
+    let r_text = call(model.as_ref(), request(false)).await;
+    let text_resp = answer(&r_text);
+    assert_eq!(text_resp.finish_reason(), ModelFinishReason::Length);
+    let next_text = ModelRequest::new(
+        vec![
+            ModelMessage::user("q1").unwrap(),
+            replay_message(text_resp),
+            ModelMessage::user("continue").unwrap(),
+        ],
+        vec![],
+        ModelLimits::default(),
+        ReasoningPreference::Auto,
+    )
+    .unwrap();
+    assert!(call(model.as_ref(), next_text).await.outcome.is_ok());
+
+    let r_enc = call(model.as_ref(), request(false)).await;
+    let enc_resp = answer(&r_enc);
+    assert_eq!(enc_resp.finish_reason(), ModelFinishReason::Length);
+    assert!(enc_resp.parts().is_empty());
+    let next_enc = ModelRequest::new(
+        vec![
+            ModelMessage::user("q2").unwrap(),
+            replay_message(enc_resp),
+            ModelMessage::user("continue").unwrap(),
+        ],
+        vec![],
+        ModelLimits::default(),
+        ReasoningPreference::Auto,
+    )
+    .unwrap();
+    assert!(call(model.as_ref(), next_enc).await.outcome.is_ok());
+
+    let requests = fixture.finish().await;
+    assert_eq!(requests.len(), 4);
+    assert_eq!(
+        requests[1].body["input"][1]["content"][0]["text"],
+        "truncated"
+    );
+    assert!(requests[1].body["input"][1].get("id").is_none());
+    assert_eq!(
+        requests[3].body["input"][1]["content"][0]["text"],
+        minicore_host_provider::OMITTED_REASONING
+    );
+}
+
+#[tokio::test]
+async fn responses_annotation_before_done_sparse_content_index_and_multipart_done() {
+    let citation = json!({"type":"url_citation","url":"https://example.com/a","title":"A","start_index":0,"end_index":4});
+    let ann_before_text = vec![
+        json!({"type":"response.created","response":{"id":"resp_ann","status":"in_progress","output":[]}}),
+        json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg_ann","role":"assistant","status":"in_progress","content":[]}}),
+        json!({"type":"response.output_text.annotation.added","output_index":0,"content_index":0,"annotation_index":0,"annotation":citation}),
+        json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg_ann","role":"assistant","status":"completed","content":[{"type":"output_text","text":"Spec","annotations":[]}]}}),
+        json!({"type":"response.completed","response":{"id":"resp_ann","status":"completed","output":[]}}),
+    ];
+    let sparse_idx = vec![
+        json!({"type":"response.created","response":{"id":"resp_sp","status":"in_progress","output":[]}}),
+        json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg_sp","role":"assistant","status":"in_progress","content":[]}}),
+        json!({"type":"response.output_text.delta","output_index":0,"content_index":10_000_000,"delta":"huge ok"}),
+        json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg_sp","role":"assistant","status":"completed","content":[]}}),
+        json!({"type":"response.completed","response":{"id":"resp_sp","status":"completed","output":[]}}),
+    ];
+    let multipart = vec![
+        json!({"type":"response.created","response":{"id":"resp_mp","status":"in_progress","output":[]}}),
+        json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg_mp","role":"assistant","status":"in_progress","content":[]}}),
+        json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"hello"}),
+        json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg_mp","role":"assistant","status":"completed","content":[
+            {"type":"output_text","text":"hello"},
+            {"type":"output_text","text":" world"}
+        ]}}),
+        json!({"type":"response.completed","response":{"id":"resp_mp","status":"completed","output":[]}}),
+    ];
+    let fixture = Fixture::start(vec![
+        Reply::sse(body(&ann_before_text)),
+        Reply::sse(body(&sparse_idx)),
+        Reply::sse(body(&multipart)),
+    ])
+    .await;
+    let model = provider(&fixture.endpoint);
+
+    let r1 = call(model.as_ref(), request(false)).await;
+    let resp1 = answer(&r1);
+    assert!(matches!(resp1.parts(), [AssistantPart::Text(t)] if t.as_ref() == "Spec"));
+    let c1 = &resp1.provider_replay().unwrap().payload()["items"][0]["item"]["content"][0];
+    assert_eq!(c1["text"], "Spec");
+    assert_eq!(c1["annotations"], json!([citation]));
+
+    let r2 = call(model.as_ref(), request(false)).await;
+    let resp2 = answer(&r2);
+    assert!(matches!(resp2.parts(), [AssistantPart::Text(t)] if t.as_ref() == "huge ok"));
+    let c2 = resp2.provider_replay().unwrap().payload()["items"][0]["item"]["content"]
+        .as_array()
+        .unwrap();
+    assert_eq!(c2.len(), 1);
+    assert_eq!(c2[0]["text"], "huge ok");
+
+    let r3 = call(model.as_ref(), request(false)).await;
+    let resp3 = answer(&r3);
+    assert!(matches!(resp3.parts(), [AssistantPart::Text(t)] if t.as_ref() == "hello world"));
+    let c3 = resp3.provider_replay().unwrap().payload()["items"][0]["item"]["content"]
+        .as_array()
+        .unwrap();
+    assert_eq!(c3.len(), 2);
+    assert_eq!(c3[0]["text"], "hello");
+    assert_eq!(c3[1]["text"], " world");
+    assert_eq!(fixture.finish().await.len(), 3);
+}
+
+#[tokio::test]
+async fn responses_incomplete_max_tokens_rejects_unstreamed_tool_and_failed_keeps_upstream_error() {
+    let unstreamed_tool_len = vec![
+        json!({"type":"response.created","response":{"id":"resp_ut","status":"in_progress","output":[]}}),
+        json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg_ut","role":"assistant","status":"incomplete","content":[{"type":"output_text","text":"partial"}]}}),
+        json!({"type":"response.incomplete","response":{"id":"resp_ut","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[
+            {"type":"message","id":"msg_ut","role":"assistant","status":"incomplete","content":[{"type":"output_text","text":"partial"}]},
+            {"type":"function_call","id":"fc_unstreamed","call_id":"call_ut","name":"echo","arguments":"{}","status":"completed"}
+        ]}}),
+    ];
+    let failed_no_id = vec![
+        json!({"type":"response.failed","response":{"status":"failed","output":[],"error":{"code":"invalid_api_key","message":"bad key"}}}),
+    ];
+    let fixture = Fixture::start(vec![
+        Reply::sse(body(&unstreamed_tool_len)),
+        Reply::sse(body(&failed_no_id)),
+    ])
+    .await;
+    let model = provider(&fixture.endpoint);
+
+    let r1 = call(model.as_ref(), request(true)).await;
+    let err1 = r1.outcome.unwrap_err();
+    assert_eq!(err1.error().kind(), ModelErrorKind::IncompleteResponse);
+    assert!(
+        err1.partial
+            .unwrap()
+            .content
+            .iter()
+            .all(|p| p.as_tool_call().is_none())
+    );
+
+    let r2 = call(model.as_ref(), request(false)).await;
+    let err2 = r2.outcome.unwrap_err();
+    assert_eq!(err2.error().kind(), ModelErrorKind::AuthRejected);
+    assert!(
+        err2.error()
+            .diagnostic()
+            .message()
+            .as_str()
+            .contains("bad key")
+    );
+    assert_eq!(fixture.finish().await.len(), 2);
+}
+
+#[tokio::test]
+async fn responses_omitted_done_normalizes_status_drops_dead_slot_and_backfills_reasoning() {
+    let events = vec![
+        json!({"type":"response.created","response":{"id":"resp_nd","status":"in_progress","output":[]}}),
+        json!({"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":"rs_nd","summary":[]}}),
+        json!({"type":"response.output_item.added","output_index":1,"item":{"type":"message","id":"msg_dead","role":"assistant","status":"in_progress","content":[]}}),
+        json!({"type":"response.output_item.added","output_index":2,"item":{"type":"message","id":"msg_live","role":"assistant","status":"in_progress","content":[]}}),
+        json!({"type":"response.output_text.delta","output_index":2,"delta":"live"}),
+        json!({"type":"response.completed","response":{"id":"resp_nd","status":"completed","output":[
+            {"type":"reasoning","id":"rs_nd","status":"completed","summary":[{"type":"summary_text","text":"think"}],"encrypted_content":"enc-nd"}
+        ]}}),
+    ];
+    let ignored_mutated = vec![
+        json!({"type":"response.created","response":{"id":"resp_ig","status":"in_progress","output":[]}}),
+        json!({"type":"response.output_item.added","output_index":0,"item":{"type":"mcp_call","id":"mcp_1"}}),
+        json!({"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"mcp_1","call_id":"call_1","name":"echo","arguments":"{}"}}),
+        json!({"type":"response.completed","response":{"id":"resp_ig","status":"completed","output":[]}}),
+    ];
+    let fixture = Fixture::start(vec![
+        Reply::sse(body(&events)),
+        Reply::sse(body(&ignored_mutated)),
+    ])
+    .await;
+    let model = provider(&fixture.endpoint);
+
+    let r1 = call(model.as_ref(), request(false)).await;
+    let resp1 = answer(&r1);
+    assert!(
+        matches!(resp1.parts(), [AssistantPart::Text(t), AssistantPart::Reasoning(r)] if t.as_ref() == "live" && r.text() == Some("think"))
+    );
+    let items = resp1.provider_replay().unwrap().payload()["items"]
+        .as_array()
+        .unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["item"]["encrypted_content"], "enc-nd");
+    assert_eq!(items[1]["item"]["id"], "msg_live");
+    assert_eq!(items[1]["item"]["status"], "completed");
+
+    let r2 = call(model.as_ref(), request(true)).await;
+    assert_eq!(
+        r2.outcome.unwrap_err().error().kind(),
+        ModelErrorKind::InvalidProviderResponse
+    );
+    assert_eq!(fixture.finish().await.len(), 2);
 }

@@ -230,12 +230,7 @@ pub(super) async fn frame(socket: &mut Socket) -> Result<Bytes, FrameError> {
                     "WebSocket closed before completion",
                 ));
             }
-            Some(Ok(Message::Binary(_))) => {
-                return Err(FrameError::new(
-                    ModelErrorKind::InvalidProviderResponse,
-                    "unexpected binary WebSocket frame",
-                ));
-            }
+            Some(Ok(Message::Binary(bytes))) => return Ok(bytes),
             Some(Ok(_)) => {
                 return Err(FrameError::new(
                     ModelErrorKind::InvalidProviderResponse,

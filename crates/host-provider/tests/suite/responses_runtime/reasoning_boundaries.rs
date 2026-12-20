@@ -308,3 +308,26 @@ async fn responses_reasoning_boundaries_preserve_streamed_deltas_and_reject_dupl
     assert_eq!(reasoning_text(&failure.partial.unwrap().content), observed,);
     assert_eq!(fixture.finish().await.len(), 1);
 }
+
+#[tokio::test]
+async fn responses_reasoning_separates_parts_without_part_added_or_indices() {
+    let events = vec![
+        json!({"type":"response.created","response":{"id":"resp_fixture","status":"in_progress","output":[]}}),
+        json!({"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":"rs_nopart","summary":[]}}),
+        json!({"type":"response.reasoning_summary_text.delta","output_index":0,"delta":"First"}),
+        json!({"type":"response.reasoning_summary_part.done","output_index":0}),
+        json!({"type":"response.reasoning_summary_text.delta","output_index":0,"delta":"Second"}),
+        json!({"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_nopart","status":"completed","encrypted_content":"enc-nopart","summary":[{"type":"summary_text","text":"First"},{"type":"summary_text","text":"Second"}]}}),
+        json!({"type":"response.completed","response":{"id":"resp_fixture","status":"completed","output":[]}}),
+    ];
+    let fixture = Fixture::start(vec![Reply::sse(body(&events))]).await;
+    let (report, observed) = observed_call(provider(&fixture.endpoint).as_ref()).await;
+    let response = answer(&report);
+    assert_eq!(observed, "First\nSecond");
+    assert_eq!(reasoning_text(response.parts()), "First\nSecond");
+    assert_eq!(
+        response.provider_replay().unwrap().payload()["items"][0]["item"]["encrypted_content"],
+        "enc-nopart"
+    );
+    assert_eq!(fixture.finish().await.len(), 1);
+}

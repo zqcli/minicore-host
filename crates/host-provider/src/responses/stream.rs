@@ -1,14 +1,14 @@
 use minicore_host_runtime::model::{
     ModelError, ModelErrorKind, ModelEvent, ModelFinishReason, ProviderReplay,
 };
+use serde_json::{Map, Value};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    accumulator::Accumulator,
-    events::{FrameOutcome, decode_frame},
+    decoder::{Decoder, FrameOutcome, decode_frame},
     replay,
-    wire::{self, ProviderUsage, Response},
+    wire::{self, ProviderUsage},
 };
 use crate::{
     error,
@@ -74,7 +74,7 @@ pub(super) struct State {
     incomplete_details: Option<wire::IncompleteDetails>,
     usage: Option<ProviderUsage>,
     model: String,
-    accumulator: Accumulator,
+    decoder: Decoder,
 }
 
 impl State {
@@ -96,7 +96,7 @@ impl State {
             incomplete_details: None,
             usage: None,
             model,
-            accumulator: Accumulator::default(),
+            decoder: Decoder::default(),
         }
     }
 
@@ -105,137 +105,159 @@ impl State {
     }
 
     fn handle(&mut self, frame: &sse::Frame) -> Result<(), ModelError> {
-        let event = match decode_frame(frame, &mut self.error_context, &mut self.seen)? {
-            FrameOutcome::Ignored => return Ok(()),
-            FrameOutcome::Failed(response) => return self.failed(response),
-            FrameOutcome::Incomplete(response) => return self.incomplete(response),
-            FrameOutcome::Lifecycle(response) => return self.lifecycle(response),
-            FrameOutcome::Event(event) => *event,
-        };
-        let kind = event.kind.clone();
-        let result = match kind.as_str() {
-            "response.completed" => self.complete(event.response.ok_or(())),
-            "response.done" => {
-                let response = event
-                    .response
-                    .ok_or_else(|| self.malformed("response.done missing response"))?;
-                match response.status.as_str() {
-                    "incomplete" => return self.incomplete(response),
-                    _ => self.complete(Ok(response)),
-                }
-            }
-            _ => self
-                .accumulator
-                .apply_event(event, &mut self.control.pending),
-        };
-        result.map_err(|_| self.malformed(&format!("invalid payload in {kind}")))
+        match decode_frame(frame, &mut self.error_context, &mut self.seen)? {
+            FrameOutcome::Ignored => Ok(()),
+            FrameOutcome::Failed(root) => self.failed(root),
+            FrameOutcome::Incomplete(response) => self.incomplete(response),
+            FrameOutcome::Lifecycle(response) => self.lifecycle(&response),
+            FrameOutcome::Completed(response) => self
+                .complete(response)
+                .map_err(|reason| self.malformed(reason)),
+            FrameOutcome::Event { kind, object } => self
+                .decoder
+                .apply_event(&kind, object, &mut self.control.pending)
+                .map_err(|reason| self.malformed(reason)),
+        }
     }
 
-    fn lifecycle(&mut self, response: Response) -> Result<(), ModelError> {
-        if let Some(err) = response.error.as_ref() {
-            return Err(error::provider(err, self.seen, &self.error_context));
-        }
-        self.response_identity(&response)
-            .map_err(|_| self.malformed("invalid response id in lifecycle event"))?;
-        self.response_id = Some(response.id);
-        if let Some(usage) = response.usage {
+    fn lifecycle(&mut self, response: &Map<String, Value>) -> Result<(), ModelError> {
+        let id = self
+            .response_identity(response)
+            .map_err(|reason| self.malformed(reason))?;
+        self.response_id = Some(id);
+        if let Some(usage) = wire::parse_usage(response).map_err(|r| self.malformed(r))? {
             self.usage = Some(usage);
         }
         Ok(())
     }
 
-    fn failed(&mut self, response: Response) -> Result<(), ModelError> {
+    fn failed(&mut self, root: Map<String, Value>) -> Result<(), ModelError> {
+        let response = root
+            .get("response")
+            .and_then(Value::as_object)
+            .ok_or_else(|| self.malformed("response.failed missing response"))?;
         let value = response
-            .error
-            .as_ref()
+            .get("error")
+            .filter(|v| !v.is_null())
             .ok_or_else(|| self.malformed("response.failed missing error"))?;
         let failure = error::provider(value, self.seen, &self.error_context);
-        self.terminal_metadata(&response, "failed")
-            .map_err(|_| self.malformed("response.failed metadata mismatch"))?;
+        // Preserve the upstream error even if optional response metadata is missing or invalid.
+        if let Ok(id) = self.response_identity(response) {
+            self.response_id = Some(id);
+        }
+        self.terminal_status = Some("failed".to_owned());
+        self.incomplete_details = response
+            .get("incomplete_details")
+            .and_then(Value::as_object)
+            .and_then(|d| d.get("reason"))
+            .and_then(Value::as_str)
+            .and_then(|reason| self.error_context.text(reason))
+            .map(|reason| wire::IncompleteDetails { reason });
+        if let Ok(Some(usage)) = wire::parse_usage(response) {
+            self.usage = Some(usage);
+        }
         Err(failure)
     }
 
-    fn incomplete(&mut self, response: Response) -> Result<(), ModelError> {
-        self.terminal_metadata(&response, "incomplete")
-            .map_err(|_| self.malformed("response.incomplete metadata mismatch"))?;
-        Err(self.error_context.incomplete(
-            response
-                .incomplete_details
-                .as_ref()
-                .map(|details| details.reason.as_str()),
-            self.seen,
-        ))
-    }
-
-    fn response_identity(&self, response: &Response) -> Result<(), ()> {
-        if !wire::valid_id(&response.id)
-            || self
-                .response_id
-                .as_ref()
-                .is_some_and(|id| id != &response.id)
-        {
-            return Err(());
-        }
-        Ok(())
-    }
-
-    fn terminal_metadata(&mut self, response: &Response, expected: &str) -> Result<(), ()> {
-        self.response_identity(response)?;
-        if response.status != expected {
-            return Err(());
-        }
-        self.response_id = Some(response.id.clone());
-        self.terminal_status = Some(response.status.clone());
-        self.incomplete_details = response.incomplete_details.as_ref().and_then(|details| {
-            self.error_context
-                .text(&details.reason)
-                .map(|reason| wire::IncompleteDetails { reason })
-        });
-        if let Some(usage) = response.usage.clone() {
-            self.usage = Some(usage);
-        }
-        Ok(())
-    }
-
-    fn complete(&mut self, response: Result<Response, ()>) -> Result<(), ()> {
-        let response = response?;
-        if response.error.is_some()
-            || response.incomplete_details.is_some()
-            || response.output.is_empty()
-        {
-            return Err(());
-        }
-        let synthesized = self.accumulator.items.is_empty();
-        let checked = self
-            .accumulator
-            .materialize_completed_items(&response.output, &mut self.control.pending)
-            .and_then(|()| self.terminal_metadata(&response, "completed"));
-        if checked.is_err()
-            || (synthesized && self.accumulator.items.iter().any(|item| item.incomplete))
-        {
-            // Preserve completed native items for partial replay even when a later
-            // item or the terminal metadata is malformed.
-            if synthesized {
-                for (state, item) in self.accumulator.items.iter_mut().zip(response.output) {
-                    if state.done
-                        && let wire::OutputItem::Known(item) = item
-                    {
-                        state.body.accept_snapshot(*item);
-                    }
+    fn incomplete(&mut self, mut response: Map<String, Value>) -> Result<(), ModelError> {
+        self.record_terminal_metadata(&response, "incomplete")
+            .map_err(|reason| self.malformed(reason))?;
+        let raw_reason = response
+            .get("incomplete_details")
+            .and_then(Value::as_object)
+            .and_then(|d| d.get("reason"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let mut output_ok = true;
+        let mut saw_tool_in_output = false;
+        match response.remove("output") {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(output)) => {
+                saw_tool_in_output = output
+                    .iter()
+                    .any(|item| item.get("type").and_then(Value::as_str) == Some("function_call"));
+                if !output.is_empty()
+                    && self
+                        .decoder
+                        .apply_terminal_output(output, false, &mut self.control.pending)
+                        .is_err()
+                {
+                    output_ok = false;
                 }
             }
-            return Err(());
+            Some(_) => output_ok = false,
         }
-        let (tool_ids, refusal) = self
-            .accumulator
-            .finalize_output(response.output, &mut self.control.pending)?;
+        let tool_ids = self.decoder.tool_ids();
+        if raw_reason.as_deref() == Some("max_output_tokens")
+            && output_ok
+            && !saw_tool_in_output
+            && tool_ids.is_empty()
+            && !self.decoder.has_incomplete_tool_header()
+            && !self.decoder.has_unfinished_web_search()
+            && self.decoder.has_output(false)
+        {
+            return self
+                .finish_stream(tool_ids, ModelFinishReason::Length)
+                .map_err(|reason| self.malformed(reason));
+        }
+        Err(self
+            .error_context
+            .incomplete(raw_reason.as_deref(), self.seen))
+    }
+
+    fn complete(&mut self, mut response: Map<String, Value>) -> Result<(), &'static str> {
+        if response
+            .get("incomplete_details")
+            .is_some_and(|v| !v.is_null())
+        {
+            return Err("response.completed contains incomplete_details");
+        }
+        match response.get("status").and_then(Value::as_str) {
+            None | Some("") | Some("completed") => {}
+            _ => return Err("unexpected status in response.completed"),
+        }
+        self.record_terminal_metadata(&response, "completed")?;
+        let output = match response.remove("output") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(items)) => items,
+            Some(_) => return Err("response output must be an array"),
+        };
+        if self.decoder.slots.is_empty() && output.is_empty() {
+            return Err("empty completion without output");
+        }
+        if !output.is_empty() {
+            self.decoder
+                .apply_terminal_output(output, true, &mut self.control.pending)?;
+        }
+        if self.decoder.has_unfinished_tool() {
+            return Err("unfinished function_call at response.completed");
+        }
+        if self.decoder.slots.values().any(|slot| slot.incomplete) {
+            return Err("incomplete output item in response.completed");
+        }
+        let tool_ids = self.decoder.tool_ids();
+        if self.decoder.refusal && !tool_ids.is_empty() {
+            return Err("refusal combined with tool calls");
+        }
+        if !self.decoder.has_output(true) {
+            return Err("empty completion without output");
+        }
         let reason = if !tool_ids.is_empty() {
             ModelFinishReason::ToolCalls
-        } else if refusal {
+        } else if self.decoder.refusal {
             ModelFinishReason::Refused
         } else {
             ModelFinishReason::Stop
         };
+        self.finish_stream(tool_ids, reason)
+    }
+
+    fn finish_stream(
+        &mut self,
+        tool_ids: Vec<minicore_host_runtime::ToolCallId>,
+        reason: ModelFinishReason,
+    ) -> Result<(), &'static str> {
         let runtime_usage = self.usage.as_ref().map(ProviderUsage::runtime);
         let replay = self.take_replay(replay::FORMAT)?;
         self.control
@@ -257,8 +279,47 @@ impl State {
         Ok(())
     }
 
-    fn take_replay(&mut self, format: &str) -> Result<ProviderReplay, ()> {
-        self.accumulator.take_replay(
+    fn response_identity(&self, response: &Map<String, Value>) -> Result<String, &'static str> {
+        let id = response
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or("response missing string id")?;
+        if !wire::valid_id(id) || self.response_id.as_deref().is_some_and(|prev| prev != id) {
+            return Err("invalid or conflicting response id");
+        }
+        Ok(id.to_owned())
+    }
+
+    fn record_terminal_metadata(
+        &mut self,
+        response: &Map<String, Value>,
+        expected: &'static str,
+    ) -> Result<(), &'static str> {
+        let id = self.response_identity(response)?;
+        if response
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty() && s != expected)
+        {
+            return Err("response terminal status mismatch");
+        }
+        self.response_id = Some(id);
+        self.terminal_status = Some(expected.to_owned());
+        self.incomplete_details = response
+            .get("incomplete_details")
+            .and_then(Value::as_object)
+            .and_then(|d| d.get("reason"))
+            .and_then(Value::as_str)
+            .and_then(|reason| self.error_context.text(reason))
+            .map(|reason| wire::IncompleteDetails { reason });
+        if let Some(usage) = wire::parse_usage(response)? {
+            self.usage = Some(usage);
+        }
+        Ok(())
+    }
+
+    fn take_replay(&mut self, format: &str) -> Result<ProviderReplay, &'static str> {
+        self.decoder.take_replay(
             format,
             self.model.clone(),
             self.response_id.take(),
@@ -273,7 +334,7 @@ impl State {
         self.control.pending.clear();
         self.control.done = true;
         self.source.discard();
-        if self.seen || self.usage.is_some() || self.accumulator.has_incomplete_tool_header() {
+        if self.seen || self.usage.is_some() || self.decoder.has_incomplete_tool_header() {
             let runtime_usage = self.usage.as_ref().map(ProviderUsage::runtime);
             if let Ok(replay) = self.take_replay(replay::PARTIAL_FORMAT) {
                 if let Some(usage) = runtime_usage {

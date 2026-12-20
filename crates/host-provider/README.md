@@ -1,7 +1,7 @@
 # minicore-host-provider
 
 > - **Purpose**: OpenAI-compatible provider transport, streaming and history projection contracts.
-> - **Baseline**: `0.26.2` · **Updated**: `2026-12-19`
+> - **Baseline**: `0.26.3` · **Updated**: `2026-12-19`
 > - **Update when**: Provider wire behavior, replay formats or model request boundaries change.
 
 A `minicore_host_runtime::model::Model` adapter for OpenAI-compatible
@@ -191,8 +191,9 @@ send full `input`, `store: false`, `truncation: disabled`, and
 `input` over the reused WSS connection: live single-account benchmarks confirm
 identical prefix cache hit rates and latency while keeping Host history as the
 single source of truth without provider-internal retry loops or proxy
-incompatibilities. An output limit is sent only when supplied by Runtime.
-Declared function schemas are forwarded
+incompatibilities. An output limit is sent only when supplied by Runtime, and
+is clamped to a minimum of `16` (matching `pi#6265`). System messages remain
+`"role": "system"`. Declared function schemas are forwarded
 without silently enabling strict schema conversion. Configured reasoning effort
 is forwarded; reasoning-capable descriptors also request an automatic summary.
 
@@ -212,28 +213,48 @@ metadata on `response.created` / `response.in_progress` are tolerated open-world
 without aborting the turn. Provider token counts are recorded faithfully without
 rejecting turns on upstream `total_tokens` arithmetic discrepancies.
 
-Matching the OpenAI SDK and `pi`, `sequence_number` is not enforced for ordering
-or presence over ordered TCP streams, and unrecognized non-error events (such as
-keepalive/heartbeat frames, `response.metadata`, `codex.*`/`responsesapi.*`
-telemetry, or future extension events) are ignored without marking delivery
-`Started`, completing a response, or authorizing a tool. Error envelopes are
-always classified as upstream failures.
+Matching `pi`'s Responses decoder (`openai-responses-shared.js`), frames parse
+UTF-8 JSON to `serde_json::Value` first (supporting UTF-8 WebSocket binary
+frames as well as text frames), prioritize upstream error envelopes before
+routing by `type`, and track items in a sparse `BTreeMap<usize, Slot>` keyed by
+`output_index` without a `Part` sub-state machine. `sequence_number`,
+`item_id`, `content_index`, `content_part.*`, `*.done` text snapshots, and
+unrecognized non-error events (such as keepalive/heartbeat frames,
+`response.metadata`, `codex.response.metadata`, `responsesapi.websocket_timing`,
+or future extension events) are tolerated without marking delivery `Started`,
+completing a response, or authorizing a tool. `output_item.done` lazily creates
+slots when `output_item.added` is omitted and backfills unemitted text,
+reasoning, tool arguments, and search updates; `web_search_call` progress events
+advance idempotently; unknown `phase` values (without control characters),
+unknown search actions/sources, and empty `encrypted_content: ""` strings are
+accepted open-world. Error envelopes are always classified as upstream failures.
 
 Distinct nonempty reasoning parts/items are separated by one LF when neither
 side already supplies CR or LF. Same-part chunks concatenate; empty parts and
 repeated completion snapshots add no separator. Done-only reasoning follows the
 same rule.
 
-Only a valid `response.completed` (or Codex `response.done`) terminal can complete the protocol. A failed
-or incomplete response, error event, `[DONE]` without a Responses completion,
-malformed event, interruption or EOF returns a failure with actual partial data.
+A valid `response.completed` (or Codex `response.done`, including empty
+`output: []` after streamed items or snapshot-only `output` when no items were
+streamed) completes the protocol; missing `encrypted_content` in reasoning
+`output_item.done` is backfilled by `id` from `response.output` (matching Azure
+`pi#6409`). When `response.incomplete` (or `response.done` with
+`status: "incomplete"`) carries `incomplete_details.reason == "max_output_tokens"`,
+no tool calls (completed or unfinished), no unfinished web search items, and
+valid output, it finishes cleanly with `ModelFinishReason::Length` and releases
+pooled WebSocket connections.
+Any other incomplete reason, failed response, error event, unfinished tool
+call, empty completion with zero output, refusal mixed with tool calls, `[DONE]`
+without a terminal completion, malformed event, interruption, or EOF returns a
+failure with actual partial data.
 `response.created` already establishes Started delivery, even before visible
 text. Native completion/usage metadata is emitted before tool ends; Runtime
 alone validates arguments and returns the authoritative complete/partial result.
 No tool from a failed model request becomes executable.
 
 Completed history uses `minicore-host.openai-responses.v2` replay metadata. Native
-reasoning IDs, summaries and encrypted content come from `output_item.done`;
+reasoning items are stored as raw JSON objects from `output_item.done` (with
+empty `encrypted_content: ""` stripped and future provider fields preserved);
 provisional encrypted content in `output_item.added` is never replayed. Original
 function item IDs and call IDs, item order and assistant `phase` are preserved.
 Completed native message items are retained and passed back as input, without
@@ -255,14 +276,21 @@ The completed format may also appear in a ModelPartial after Runtime rejects an
 argument at tool end; its format tag never proves success. Earlier failures use
 `minicore-host.openai-responses.partial.v2`, preserving completed native reasoning,
 received status/usage, and an invalid tool header where applicable. Partial replay
-is not accepted as complete input. Corrupted same-format replay payloads and
-inconsistent tool identities fail before submission; foreign or mismatched replay
-formats fall back to portable canonical projection (skipping non-native reasoning
-without fabricating item IDs, and rendering `WebSearch` parts as
-`<historical-web-search>` observations). Model changes retain ordinary history while dropping model-bound
-reasoning, message IDs/phases and message encrypted content. The old range-based v1 payload is not accepted
-for native continuation; stored history remains readable and is never rewritten
-or automatically migrated.
+is not accepted as complete input. Same-format `v2` replay structs tolerate
+unknown fields for forward compatibility; corrupted, incomplete, or mismatched
+`v2` replay payloads safely degrade to portable canonical projection (preserving
+text and tool calls while dropping unsafe native reasoning and rendering
+`WebSearch` parts as `<historical-web-search>` observations) instead of failing
+the turn. Cross-source `call_id`s outside `[a-zA-Z0-9_-]` or longer than 64
+bytes are deterministically hashed and truncated with 1:1 pairing between
+`function_call` and `function_call_output` (valid IDs <= 64 bytes stay
+unchanged). Same-model replay retains `function_call.id` only when prefixed
+with `fc_` and <= 64 bytes, always emits `status: "completed"` on replayed
+`function_call` items (`pi#12367`), and compresses `message.id` > 64 bytes to
+`msg_<short_hash>`. Model changes retain ordinary history while dropping
+model-bound reasoning, message IDs/phases and message encrypted content. The old
+range-based v1 payload is not accepted for native continuation; stored history
+remains readable and is never rewritten or automatically migrated.
 
 ## Validation baseline
 

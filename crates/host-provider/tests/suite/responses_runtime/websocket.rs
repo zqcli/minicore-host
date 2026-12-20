@@ -769,3 +769,57 @@ async fn websocket_with_outbound_uses_isolated_session_pool() {
     assert!(matches!(answer(&r2).parts(), [AssistantPart::Text(t)] if t.as_ref() == "from B"));
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn responses_websocket_accepts_utf8_binary_and_rejects_invalid_utf8_binary() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let model = ws_provider(
+        &format!("ws://{}/v1/responses", listener.local_addr().unwrap()),
+        None,
+    );
+    let server = tokio::spawn(async move {
+        // Turn 1: valid UTF-8 binary frames with Codex-style empty `output: []`.
+        let (tcp1, _) = listener.accept().await.unwrap();
+        let mut ws1 = tokio_tungstenite::accept_async(tcp1).await.unwrap();
+        assert!(matches!(ws1.next().await, Some(Ok(Message::Text(_)))));
+        let mut script = Script::new();
+        script.message("msg_bin", Some("final_answer"), &["binary ok"]);
+        script.finish(None);
+        script.events.last_mut().unwrap()["response"]["output"] = json!([]);
+        for event in script.events {
+            ws1.send(Message::Binary(event.to_string().into_bytes().into()))
+                .await
+                .unwrap();
+        }
+        // Turn 2: reuses the pooled socket, returns `max_output_tokens` -> `Length` (still reusable).
+        assert!(matches!(ws1.next().await, Some(Ok(Message::Text(_)))));
+        let len_events = vec![
+            json!({"type":"response.created","response":{"id":"resp_len_ws","status":"in_progress","output":[]}}),
+            json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg_len_ws","role":"assistant","status":"incomplete","content":[{"type":"output_text","text":"cut ws"}]}}),
+            json!({"type":"response.incomplete","response":{"id":"resp_len_ws","status":"incomplete","output":[],"incomplete_details":{"reason":"max_output_tokens"}}}),
+        ];
+        for event in len_events {
+            ws1.send(Message::Text(event.to_string().into()))
+                .await
+                .unwrap();
+        }
+        // Turn 3: reuses the pooled socket again, then receives invalid UTF-8 binary bytes.
+        assert!(matches!(ws1.next().await, Some(Ok(Message::Text(_)))));
+        ws1.send(Message::Binary(vec![0xff, 0xfe].into()))
+            .await
+            .unwrap();
+    });
+
+    let ok = call_session(&model, request(false), "sess-binary").await;
+    assert!(matches!(answer(&ok).parts(), [AssistantPart::Text(t)] if t.as_ref() == "binary ok"));
+
+    let length = call_session(&model, request(false), "sess-binary").await;
+    assert_eq!(answer(&length).finish_reason(), ModelFinishReason::Length);
+
+    let bad = call_session(&model, request(false), "sess-binary").await;
+    assert_eq!(
+        bad.outcome.unwrap_err().error().kind(),
+        ModelErrorKind::InvalidProviderResponse
+    );
+    server.await.unwrap();
+}

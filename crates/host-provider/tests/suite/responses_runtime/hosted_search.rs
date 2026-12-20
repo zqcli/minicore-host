@@ -361,3 +361,65 @@ async fn responses_accepts_extended_and_indexless_output_text_annotations() {
     );
     let _ = fixture.finish().await;
 }
+
+#[tokio::test]
+async fn hosted_search_tolerates_duplicate_progress_unknown_action_and_unknown_source() {
+    use minicore_host_runtime::model::{WebSearchAction, WebSearchPhase, WebSearchSource};
+
+    let mut script = Script::new();
+    let unknown_action = json!({
+        "type": "web_search_call",
+        "id": "ws_unknown_action",
+        "status": "completed",
+        "action": {"type": "future_search", "extra": true}
+    });
+    let mixed_sources = json!({
+        "type": "web_search_call",
+        "id": "ws_mixed_sources",
+        "status": "completed",
+        "action": {
+            "type": "search",
+            "query": "rust",
+            "sources": [
+                {"type": "url", "url": "https://example.org/valid"},
+                {"type": "future_source", "id": "ignored"}
+            ]
+        }
+    });
+    script.events.extend([
+        json!({"type":"response.output_item.added","output_index":0,
+               "item":{"type":"web_search_call","id":"ws_unknown_action","status":"in_progress"}}),
+        json!({"type":"response.web_search_call.searching","output_index":0,"item_id":"ws_unknown_action"}),
+        json!({"type":"response.web_search_call.searching","output_index":0,"item_id":"ws_unknown_action"}),
+        json!({"type":"response.web_search_call.in_progress","output_index":0,"item_id":"ws_unknown_action"}),
+        json!({"type":"response.output_item.done","output_index":0,"item":unknown_action}),
+        // Omit output_item.added for the second search item.
+        json!({"type":"response.output_item.done","output_index":3,"item":mixed_sources}),
+    ]);
+    script.output.extend([unknown_action, mixed_sources]);
+    script.finish(None);
+
+    let fixture = Fixture::start(vec![Reply::sse(script.body())]).await;
+    let model = provider_with_search(&fixture.endpoint, "fixture-responses-model", Some(true));
+    let report = call(model.as_ref(), request(false)).await;
+    let response = answer(&report);
+    assert_eq!(response.finish_reason(), ModelFinishReason::Stop);
+    let parts = response.parts();
+    assert_eq!(parts.len(), 2);
+    let first = parts[0].as_web_search().unwrap();
+    assert_eq!(first.phase(), WebSearchPhase::Completed);
+    assert_eq!(first.action(), None);
+    let second = parts[1].as_web_search().unwrap();
+    assert_eq!(second.phase(), WebSearchPhase::Completed);
+    assert_eq!(
+        second.action(),
+        Some(&WebSearchAction::Search {
+            query: Some("rust".into()),
+            queries: vec![],
+            sources: vec![WebSearchSource::Url {
+                url: "https://example.org/valid".into(),
+            }],
+        })
+    );
+    let _ = fixture.finish().await;
+}

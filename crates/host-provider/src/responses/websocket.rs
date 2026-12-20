@@ -274,8 +274,9 @@ impl Drop for SlotReservation {
 
 /// Active lease on either a pooled per-session socket or an ephemeral socket.
 ///
-/// Only `return_to_pool` (invoked after a validated `response.completed`)
-/// returns the socket as `Idle`. Any failure, cancellation, timeout, or drop
+/// Only `return_to_pool` (invoked after a validated `response.completed`,
+/// `response.done`, or `response.incomplete` with `max_output_tokens` mapped to
+/// `Length`) returns the socket as `Idle`. Any failure, cancellation, timeout, or drop
 /// evicts the slot and closes the socket so a desynchronized stream is never
 /// reused.
 pub(super) struct SocketLease {

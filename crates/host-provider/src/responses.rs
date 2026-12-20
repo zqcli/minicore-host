@@ -11,9 +11,7 @@ use crate::{
     OpenAiConnection, OpenAiResponsesConfig, ProviderConfigError, SecretApiKey, diagnostics, error,
 };
 
-mod accumulator;
-mod events;
-mod finalize;
+mod decoder;
 mod replay;
 mod request;
 mod stream;

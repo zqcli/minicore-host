@@ -143,24 +143,56 @@ async fn metadata_never_completes_eof_or_done_sentinel() {
 
 #[tokio::test]
 async fn metadata_preserves_failed_and_incomplete_terminals() {
-    for failed in [true, false] {
-        let mut script = script();
-        script.events.pop();
-        script.events.push(metadata());
-        if failed {
-            script.events.push(json!({"type":"response.failed","response":{"id":"resp_fixture","status":"failed","output":script.output,"error":{"code":"invalid_request_error","message":"fixture failure"}}}));
+    for (case, expected_err) in [
+        ("failed", Some(ModelErrorKind::InvalidRequest)),
+        ("content_filter", Some(ModelErrorKind::IncompleteResponse)),
+        ("max_output_tokens_length", None),
+        (
+            "max_output_tokens_completed_tool",
+            Some(ModelErrorKind::IncompleteResponse),
+        ),
+        (
+            "max_output_tokens_unfinished_tool",
+            Some(ModelErrorKind::IncompleteResponse),
+        ),
+    ] {
+        let mut script = if case == "max_output_tokens_length" {
+            let mut text_only = Script::new();
+            text_only.reasoning(true);
+            text_only.message("msg_len", Some("final_answer"), &["truncated"]);
+            text_only
         } else {
-            script.events.push(json!({"type":"response.incomplete","response":{"id":"resp_fixture","status":"incomplete","output":script.output,"incomplete_details":{"reason":"max_output_tokens"}}}));
-        }
-        rejected(
-            script.body(),
-            if failed {
-                ModelErrorKind::InvalidRequest
+            let mut with_tool = script();
+            if case == "max_output_tokens_unfinished_tool" {
+                // Remove the tool's output_item.done so the call remains unfinished.
+                with_tool.events.pop(); // response.completed
+                with_tool.events.pop(); // output_item.done for call
             } else {
-                ModelErrorKind::IncompleteResponse
-            },
-        )
-        .await;
+                with_tool.events.pop();
+            }
+            with_tool
+        };
+        script.events.push(metadata());
+        match case {
+            "failed" => {
+                script.events.push(json!({"type":"response.failed","response":{"id":"resp_fixture","status":"failed","output":script.output,"error":{"code":"invalid_request_error","message":"fixture failure"}}}));
+            }
+            "content_filter" => {
+                script.events.push(json!({"type":"response.incomplete","response":{"id":"resp_fixture","status":"incomplete","output":script.output,"incomplete_details":{"reason":"content_filter"}}}));
+            }
+            _ => {
+                script.events.push(json!({"type":"response.incomplete","response":{"id":"resp_fixture","status":"incomplete","output":script.output,"incomplete_details":{"reason":"max_output_tokens"}}}));
+            }
+        }
+        if let Some(expected) = expected_err {
+            rejected(script.body(), expected).await;
+        } else {
+            let fixture = Fixture::start(vec![Reply::sse(script.body())]).await;
+            let report = call(provider(&fixture.endpoint).as_ref(), request(false)).await;
+            let response = report.outcome.unwrap();
+            assert_eq!(response.finish_reason(), ModelFinishReason::Length);
+            assert_eq!(fixture.finish().await.len(), 1);
+        }
     }
 }
 
@@ -169,6 +201,8 @@ async fn unknown_non_error_events_are_ignored_and_terminal_conflicts_still_fail(
     for unknown in [
         json!({"type":"response.unknown_fixture","response_id":"resp_fixture","delta":{"nested":true}}),
         json!({"type":"response.queued","response":{"id":"resp_fixture","status":"queued"}}),
+        json!({"type":"codex.response.metadata","payload":{}}),
+        json!({"type":"responsesapi.websocket_timing","ms":12}),
         json!({"type":"keepalive","message":"ok"}),
         json!({"type":"heartbeat"}),
         json!({"ping":true}),
@@ -178,18 +212,20 @@ async fn unknown_non_error_events_are_ignored_and_terminal_conflicts_still_fail(
         successful(script).await;
     }
 
-    for case in ["wrong_call_id", "empty_output"] {
-        let mut script = script();
-        script.events.insert(script.events.len() - 1, metadata());
-        if case == "wrong_call_id" {
-            script.events.last_mut().unwrap()["response"]["output"][1]["call_id"] =
-                json!("call_wrong");
-        }
-        if case == "empty_output" {
-            script.events.last_mut().unwrap()["response"]["output"] = json!([]);
-        }
-        rejected(script.body(), ModelErrorKind::InvalidProviderResponse).await;
-    }
+    let mut wrong_call = script();
+    wrong_call
+        .events
+        .insert(wrong_call.events.len() - 1, metadata());
+    wrong_call.events.last_mut().unwrap()["response"]["output"][1]["call_id"] = json!("call_wrong");
+    rejected(wrong_call.body(), ModelErrorKind::InvalidProviderResponse).await;
+
+    // Codex WSS/SSE sends `output: []` in `response.completed` after streamed items.
+    let mut empty_output = script();
+    empty_output
+        .events
+        .insert(empty_output.events.len() - 1, metadata());
+    empty_output.events.last_mut().unwrap()["response"]["output"] = json!([]);
+    successful(empty_output).await;
 }
 
 #[tokio::test]

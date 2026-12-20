@@ -1,7 +1,7 @@
 # Source and licensing provenance
 
 > - **Purpose**: Provider implementation sources, licensing and upstream contract references.
-> - **Baseline**: `0.22.0` · **Updated**: `2026-12-16`
+> - **Baseline**: `0.26.3` · **Updated**: `2026-12-19`
 > - **Update when**: Imported implementation sources or provider replay references change.
 
 This crate implements OpenAI-compatible Chat Completions and Responses adapters against
@@ -41,6 +41,21 @@ The 2026-12-11 replay simplification checked native-output reuse against
 and [Codex's context manager](https://github.com/openai/codex/blob/0c62cf6cbf623f3518d2b9bf333fc2baef14cb46/codex-rs/core/src/context_manager/history.rs).
 The v2 format removes local normalized text ranges and their reconstruction
 checks; original message bodies are retained separately from display parts.
+
+The 2026-12-19 Responses decoder and replay refactor aligned directly with
+`@earendil-works/pi-ai`'s `openai-responses-shared.js`, `openai-responses.js`,
+`openai-codex-responses.js`, and `utils/hash.js`: two-stage `Value` dispatch
+with priority error envelopes, sparse `BTreeMap<usize, Slot>` accumulation
+without a `Part` sub-state machine, Codex empty terminal `output: []` handling,
+Azure `encrypted_content` backfill (`pi#6409`), `max_output_tokens` mapping to
+`ModelFinishReason::Length` (when no tool calls, completed or unfinished, no
+unfinished `web_search` items, and valid output exist), `max_output_tokens >= 16`
+clamping (`pi#6265`), deterministic
+`short_hash` sanitization for `call_id` and >64-byte `message.id`, `fc_`
+function item ID filtering with `status: "completed"` (`pi#12367`), raw JSON
+reasoning replay objects, open-world `phase` and search action/source handling,
+safe portable degradation for mismatched `v2` replay, and UTF-8 WebSocket
+binary frame acceptance.
 
 Responses wire fields and lifecycle were checked against the official OpenAI
 API documentation on 2026-11-13:
