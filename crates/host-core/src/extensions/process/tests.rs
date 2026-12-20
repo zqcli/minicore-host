@@ -26,6 +26,9 @@ mod model_stream;
 
 const FIXTURE: &str = r#"
 import sys, json, os
+# Protocol frames are UTF-8 and end with one LF on every platform.
+sys.stdin.reconfigure(encoding='utf-8', newline='\n')
+sys.stdout.reconfigure(encoding='utf-8', newline='\n')
 mode = sys.argv[1]
 def read():
     global frame_bytes
@@ -822,15 +825,17 @@ async fn shorter_cancellation_interrupts_an_already_armed_long_deadline() {
     })
     .await
     .unwrap();
-    tokio::time::pause();
+    // Real child pipes can keep Tokio's blocking pool active on Windows, preventing
+    // a paused clock from auto-advancing the supervisor or the test's timeout.
+    let deadline = tokio::time::Instant::now() + LONG_CANCEL_GRACE - Duration::from_millis(100);
     drop(long);
-    tokio::time::advance(Duration::from_millis(100)).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
     let at = tokio::time::Instant::now();
     drop(short);
     // Both slots stay held until the supervisor closes the semaphore.
     let waiter = transport.short_request::<_, Value>("hook.before_prompt", &params, None);
     assert!(
-        timeout(Duration::from_millis(750), waiter)
+        tokio::time::timeout_at(deadline, waiter)
             .await
             .unwrap()
             .is_err()
@@ -840,8 +845,10 @@ async fn shorter_cancellation_interrupts_an_already_armed_long_deadline() {
         transport.failure().unwrap().to_string(),
         "extension request did not stop after cancellation"
     );
-    tokio::time::resume();
-    transport.wait_reaped().await.unwrap();
+    timeout(Duration::from_secs(5), transport.wait_reaped())
+        .await
+        .expect("extension process was not reaped")
+        .unwrap();
 }
 
 #[tokio::test]
