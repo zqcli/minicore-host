@@ -57,10 +57,10 @@ impl HistoryTree {
             .and_then(|id| self.by_id.get(id))
             .map(|&index| index as u64)
     }
-    pub fn index_nodes(&self, start: usize, end: usize) -> Vec<crate::storage::TreeIndexNode> {
+    pub fn index_nodes(&self, start: usize, end: usize) -> Vec<crate::SessionTreeNode> {
         self.nodes[start..end]
             .iter()
-            .map(|node| crate::storage::TreeIndexNode {
+            .map(|node| crate::SessionTreeNode {
                 turn_id: node.turn_id.clone(),
                 parent: node.parent.clone(),
                 depth: node.depth,
@@ -69,6 +69,20 @@ impl HistoryTree {
             })
             .collect()
     }
+    pub(crate) fn page(
+        &self,
+        request: minicore_host_protocol::SessionTreeRequest,
+    ) -> crate::SessionTreeData {
+        let total = self.nodes.len() as u64;
+        let range = crate::session_tree::page_range(request, self.selected_offset(), total);
+        crate::SessionTreeData::page(
+            self.selected.clone(),
+            range.start,
+            total,
+            self.index_nodes(range.start as usize, range.end as usize),
+        )
+    }
+
     /// The caller captures the source stamp before reading authoritative records.
     /// Complete rebuilds happen only on cache miss; ordinary appends update a tail.
     pub fn write_index(

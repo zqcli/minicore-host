@@ -2232,8 +2232,10 @@ async fn automatic_compaction_preserves_bound_input_positions_and_cold_snapshot(
         .lock()
         .unwrap()
         .runner
-        .completion_order
-        .clone();
+        .completed
+        .keys()
+        .cloned()
+        .collect::<Vec<_>>();
     let mut retained = Vec::new();
     for turn in &turns {
         let result = fixture

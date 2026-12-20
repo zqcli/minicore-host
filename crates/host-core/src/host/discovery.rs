@@ -89,14 +89,22 @@ impl Host {
                 .map(|(_, agent)| agent.clone())
                 .collect())
         })?;
-        let (mut items, mut next_cursor) = (Vec::new(), None);
-        for agent in agents {
-            if req.limit == Some(items.len()) {
-                next_cursor = items.last().map(|i: &AgentSummary| i.id.clone());
-                break;
-            }
-            items.push(agent.summary(c)?);
-        }
+        let take = req.limit.unwrap_or(agents.len()).min(agents.len());
+        let next_cursor = (take < agents.len()).then(|| agents[take - 1].id.clone());
+        let mut sessions = self.group_sessions(
+            agents[..take]
+                .iter()
+                .map(|a| (a.id.clone(), Vec::new()))
+                .collect(),
+        );
+        let items = agents
+            .into_iter()
+            .take(take)
+            .map(|a| {
+                let sessions = sessions.remove(&a.id).expect("group for requested Agent");
+                a.summary_with_sessions(c, sessions)
+            })
+            .collect::<Result<_, _>>()?;
         Ok(AgentListPage { items, next_cursor })
     }
     pub fn agents(&self, c: &CallerContext) -> Result<Vec<AgentSummary>, Fault> {

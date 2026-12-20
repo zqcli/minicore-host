@@ -377,7 +377,7 @@ impl SessionController {
             binding_revision,
             config_revision,
             old_remote_generation,
-            labels: Self::labels_from_state(&s, None),
+            labels: Self::labels_from_state(&s),
             state_data: self.snapshots.borrow().data.clone(),
         }
     }
@@ -468,7 +468,7 @@ impl SessionController {
             s.info.pending_reconcile_operation_id = None;
             s.lifecycle.block_reason = None;
             self.publish(&mut s);
-            (Self::labels_from_state(&s, None), old)
+            (Self::labels_from_state(&s), old)
         };
         if let Some(old) = old {
             let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {

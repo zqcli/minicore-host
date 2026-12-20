@@ -5,7 +5,6 @@ use std::collections::{HashMap, HashSet};
 pub(super) struct SessionRegistry {
     sessions: HashMap<SessionId, Arc<SessionController>>,
     session_load_failures: BTreeMap<SessionId, (AgentId, Fault)>,
-    reclaimed_sessions: HashSet<SessionId>,
 }
 
 #[derive(Clone)]
@@ -62,16 +61,10 @@ impl Host {
         if let Some((_, f)) = r.session_load_failures.get(id) {
             return Err(f.clone());
         }
-        r.sessions.get(id).cloned().ok_or_else(|| {
-            Fault::new(
-                FaultKind::AgentSessionNotFound,
-                if r.reclaimed_sessions.contains(id) {
-                    "Session was reclaimed"
-                } else {
-                    "Session is not retained"
-                },
-            )
-        })
+        r.sessions
+            .get(id)
+            .cloned()
+            .ok_or_else(|| Fault::new(FaultKind::AgentSessionNotFound, "Session is not retained"))
     }
     pub(super) fn recovery_counts(&self) -> (u64, u64) {
         let r = self.registry();
@@ -96,6 +89,23 @@ impl Host {
         sessions.sort_unstable_by(|a, b| a.id.cmp(&b.id));
         sessions
     }
+    pub(super) fn group_sessions(
+        &self,
+        mut groups: BTreeMap<AgentId, Vec<Arc<SessionController>>>,
+    ) -> BTreeMap<AgentId, Vec<Arc<SessionController>>> {
+        if !groups.is_empty() {
+            for session in self.registry().sessions.values() {
+                if let Some(group) = groups.get_mut(&session.published_agent_id()) {
+                    group.push(Arc::clone(session));
+                }
+            }
+            for group in groups.values_mut() {
+                group.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+            }
+        }
+        groups
+    }
+
     pub(crate) fn register_session(&self, s: Arc<SessionController>) {
         self.registry().sessions.insert(s.id.clone(), s);
     }
@@ -108,7 +118,6 @@ impl Host {
         {
             return false;
         }
-        r.reclaimed_sessions.insert(s.id.clone());
         r.sessions.remove(&s.id);
         true
     }

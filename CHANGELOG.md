@@ -1,12 +1,22 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.26.3` · **Updated**: `2026-12-19`
+> - **Baseline**: `0.26.4` · **Updated**: `2026-12-20`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
 
 ## [Unreleased]
+
+## [0.26.4] - 2026-12-20
+
+- Group retained Sessions for the requested page of Agents in one pass, preserving the catalog wire shape and binding checks.
+- Reuse the Turn's prior tool-call ID set across Native model steps without copying it or relaxing duplicate-ID rejection.
+- Share the tree-preview node and page projection between live and indexed reads. Keep the existing wire fields and cache schema.
+- Keep the loaded persistent transcript with the Session instead of retaining another copy in the Journal. Loaded saved-Turn reads use confirmed Session records; cold reads use the validated journal.
+- Route external Session close through one ownership table per Host or independent resolver. Keep reload, exact remote-generation close, and dispatch admission semantics.
+- **Rust API:** Replace `HistoryBackend::read_saved_turn` with `read_saved_history`; the storage tree page API now uses the shared `SessionTreeData` / `SessionTreeNode` types.
+- Remove the unused usage Agent name, completed-Turn ordering mirror, and reclaimed-Session ID tombstones. Retained Turn results, current Session bindings, team settlement history, and fault codes are unchanged.
 
 ## [0.26.3] - 2026-12-19
 

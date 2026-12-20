@@ -17,7 +17,6 @@ use tokio_util::sync::CancellationToken;
 pub(in crate::session) struct RunnerState {
     pub(in crate::session) active: Option<ActiveTurn>,
     pub(in crate::session) completed: BTreeMap<TurnId, RetainedTurnResult>,
-    pub(in crate::session) completion_order: Vec<TurnId>,
     pub(in crate::session) last_visible_result: Option<TurnId>,
     pub(in crate::session) last_outcome: Option<TurnOutcome>,
     pub(in crate::session) preparing: bool,

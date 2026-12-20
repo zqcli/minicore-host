@@ -1,7 +1,8 @@
 use crate::storage::{
     HistoryRecord, HistoryTree, LegacyExecutionBaseline, SessionJournal, SessionStore,
-    StorageError, TREE_INDEX_PAGE_SIZE, TreeIndexMeta, TreeIndexNode, TreeIndexPage,
+    StorageError, TREE_INDEX_PAGE_SIZE, TreeIndexMeta,
 };
+use crate::{SessionTreeData, SessionTreeNode};
 use minicore_host_protocol::{
     AgentId, AgentSource, Fault, FaultDetails,
     FaultKind::{self, SessionHistoryLoadFailed as LoadErr, SessionHistoryWriteFailed as WriteErr},
@@ -25,9 +26,9 @@ pub struct TreeCheckpoint {
     pub total_nodes: u64,
     pub selected: Option<TurnId>,
     pub selected_offset: Option<u64>,
-    pub tail: Vec<TreeIndexNode>,
+    pub tail: Vec<SessionTreeNode>,
 }
-pub type TreePageFuture<'a> = BoxFuture<'a, Result<Option<TreeIndexPage>, Fault>>;
+pub type TreePageFuture<'a> = BoxFuture<'a, Result<Option<SessionTreeData>, Fault>>;
 
 fn unsupported<T: Send + 'static>(msg: &'static str) -> BoxFuture<'static, Result<T, Fault>> {
     let err = Fault::new(LoadErr, msg);
@@ -50,14 +51,8 @@ pub trait HistoryBackend: Send + Sync + std::any::Any {
     fn checkpoint_tree(&self, _checkpoint: TreeCheckpoint) -> BoxFuture<'_, ()> {
         Box::pin(async {})
     }
-    /// Read validated records of one saved Turn without loading execution.
-    /// Resolve execution using physical journal positions before translating
-    /// records into branch-relative positions.
-    fn read_saved_turn(
-        &self,
-        _id: &TurnId,
-        _legacy: Option<LegacyExecutionBaseline>,
-    ) -> LoadFuture<'_> {
+    /// Read the saved transcript when the Session has not published a resident view.
+    fn read_saved_history(&self) -> LoadFuture<'_> {
         unsupported("this history backend does not support saved Turn reads")
     }
     fn append<'a>(&'a self, entries: Vec<HistoryRecord>) -> SaveFuture<'a>;
@@ -118,12 +113,8 @@ impl HistoryBackend for MemoryHistory {
     fn read_cold(&self) -> HistoryReadFuture<'_> {
         self.run(|r| Ok(Some(r.clone())))
     }
-    fn read_saved_turn(
-        &self,
-        id: &TurnId,
-        legacy: Option<LegacyExecutionBaseline>,
-    ) -> LoadFuture<'_> {
-        self.run(|r| saved_turn_records(r, id, legacy.as_ref()))
+    fn read_saved_history(&self) -> LoadFuture<'_> {
+        self.load()
     }
     fn append<'a>(&'a self, entries: Vec<HistoryRecord>) -> SaveFuture<'a> {
         self.run(|r| {
@@ -206,8 +197,8 @@ impl HistoryBackend for JournalHistory {
             let store = cur.store()?;
             cur.journal.take();
             cur.stale_stamp = false;
-            let journal = store.open_journal().map_err(load_fault)?;
-            let recs = journal.loaded_records().to_vec();
+            let mut journal = store.open_journal().map_err(load_fault)?;
+            let recs = journal.take_loaded_history().records;
             let src = journal.tree_index_source();
             cur.tree_index_ready = store.read_tree_page(None, 1).ok().flatten().is_some()
                 || HistoryTree::from_records(&recs)
@@ -267,23 +258,16 @@ impl HistoryBackend for JournalHistory {
             .await;
         })
     }
-    fn read_saved_turn(
-        &self,
-        id: &TurnId,
-        legacy: Option<LegacyExecutionBaseline>,
-    ) -> LoadFuture<'_> {
-        let id = id.clone();
-        self.spawn(LoadErr, move |cur| {
+    fn read_saved_history(&self) -> LoadFuture<'_> {
+        self.spawn(LoadErr, |cur| {
             let store = cur.store()?;
             cur.maybe_block();
-            match &cur.journal {
-                Some(j) => saved_turn_records(j.loaded_records(), &id, legacy.as_ref()),
-                None => saved_turn_records(
-                    &store.read_history().map_err(load_fault)?.records,
-                    &id,
-                    legacy.as_ref(),
-                ),
+            match &mut cur.journal {
+                Some(j) => j.read_confirmed_history(),
+                None => store.read_history(),
             }
+            .map(|history| history.records)
+            .map_err(load_fault)
         })
     }
     fn append<'a>(&'a self, entries: Vec<HistoryRecord>) -> SaveFuture<'a> {
@@ -291,9 +275,11 @@ impl HistoryBackend for JournalHistory {
             let store = cur.store()?;
             let journal = match &mut cur.journal {
                 Some(j) => j,
-                None => cur
-                    .journal
-                    .insert(store.open_journal().map_err(load_fault)?),
+                None => {
+                    let mut opened = store.open_journal().map_err(load_fault)?;
+                    opened.take_loaded_history();
+                    cur.journal.insert(opened)
+                }
             };
             #[cfg(test)]
             if let Some(f) = cur.failure.take() {
@@ -329,8 +315,8 @@ impl HistoryBackend for JournalHistory {
             let store = cur.store()?;
             cur.stale_stamp = true;
             drop(cur.journal.take());
-            let reopened = store.open_journal().map_err(write_fault)?;
-            if reopened.loaded_records() != confirmed_prefix.as_slice() {
+            let mut reopened = store.open_journal().map_err(write_fault)?;
+            if reopened.take_loaded_history().records != confirmed_prefix {
                 return Err(Fault::new(
                     WriteErr,
                     "history on disk no longer matches the confirmed prefix",
@@ -367,7 +353,7 @@ fn tree_page_blocking(
     slot: &RwLock<Option<SessionStore>>,
     state: &Mutex<JournalState>,
     req: SessionTreeRequest,
-) -> Result<Option<TreeIndexPage>, Fault> {
+) -> Result<Option<SessionTreeData>, Fault> {
     let page = |s: &SessionStore| s.read_tree_page(req.offset, req.limit).ok().flatten();
     if let Some(p) = page(slot.read().unwrap().as_ref().ok_or_else(retired_history)?) {
         return Ok(Some(p));
@@ -389,26 +375,7 @@ fn tree_page_blocking(
     let records = store.read_history().map_err(load_fault)?.records;
     let tree = parse_tree(&records)?;
     let _ = tree.write_index(&store, source, records.len() as u64);
-    let total = tree.nodes().len() as u64;
-    let sel = tree
-        .selected_offset()
-        .unwrap_or(0)
-        .saturating_sub(u64::from(req.limit) - 1);
-    let start = req.offset.unwrap_or(sel).min(total);
-    let end = start.saturating_add(u64::from(req.limit)).min(total);
-    let meta = TreeIndexMeta {
-        source,
-        records_len: records.len() as u64,
-        total_nodes: total,
-        selected: tree.selected().cloned(),
-        selected_offset: tree.selected_offset(),
-    };
-    let nodes = tree.index_nodes(start as usize, end as usize);
-    Ok(Some(TreeIndexPage {
-        meta,
-        offset: start,
-        nodes,
-    }))
+    Ok(Some(tree.page(req)))
 }
 
 pub(crate) fn origin_for(agent_id: &AgentId, source: &AgentSource) -> HistoryExecutionOrigin {
@@ -429,27 +396,6 @@ pub(crate) fn resolve_record_execution(
     })
 }
 
-/// Saved-result views use the same stable branch-relative positions as history
-/// pages and live events. The original on-disk envelopes are never rewritten.
-fn saved_turn_records(
-    records: &[HistoryRecord],
-    id: &TurnId,
-    legacy: Option<&LegacyExecutionBaseline>,
-) -> Result<Vec<HistoryRecord>, Fault> {
-    let tree = parse_tree(records)?;
-    Ok(records
-        .iter()
-        .filter(|r| r.entry.turn_id() == Some(id))
-        .map(|r| {
-            let mut r = r.clone();
-            if r.execution.is_none() {
-                r.execution = resolve_record_execution(&r, legacy);
-            }
-            r.position = tree.position(r.position as usize) as u64;
-            r
-        })
-        .collect())
-}
 fn retired_history() -> Fault {
     let kind = FaultKind::SessionLifecycleClosed;
     Fault::new(kind, "history resources were retired")

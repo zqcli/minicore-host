@@ -163,9 +163,19 @@ async fn duplicate_message_ids_bind_independently_and_remain_removable_while_que
     enqueue("second");
     session.resume(&caller).unwrap();
     until(&fixture, |s| s.runner.completed.len() == 2).await;
-    let turns = session.lock().runner.completion_order.clone();
-    assert_ne!(turns[0], turns[1]);
-    for (turn, expected, position) in [(&turns[0], "first", 0), (&turns[1], "second", 3)] {
+    let (first, second) = {
+        let state = session.lock();
+        let second = state.runner.last_visible_result.as_ref().unwrap().clone();
+        let first = state
+            .runner
+            .completed
+            .keys()
+            .find(|id| *id != &second)
+            .unwrap()
+            .clone();
+        (first, second)
+    };
+    for (turn, expected, position) in [(&first, "first", 0), (&second, "second", 3)] {
         let result = session
             .retained_result_snapshot(&caller, turn)
             .unwrap()

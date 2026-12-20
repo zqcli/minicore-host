@@ -205,6 +205,7 @@ struct LoadPublicationGate {
     inner: Arc<JournalHistory>,
     entered: Semaphore,
     release: Semaphore,
+    saved_reads: std::sync::atomic::AtomicUsize,
 }
 impl HistoryBackend for LoadPublicationGate {
     fn mode(&self) -> StorageMode {
@@ -218,12 +219,9 @@ impl HistoryBackend for LoadPublicationGate {
             result
         })
     }
-    fn read_saved_turn(
-        &self,
-        id: &TurnId,
-        legacy: Option<crate::storage::LegacyExecutionBaseline>,
-    ) -> LoadFuture<'_> {
-        self.inner.read_saved_turn(id, legacy)
+    fn read_saved_history(&self) -> LoadFuture<'_> {
+        self.saved_reads.fetch_add(1, Ordering::Relaxed);
+        self.inner.read_saved_history()
     }
     fn append<'a>(&'a self, entries: Vec<crate::storage::HistoryRecord>) -> SaveFuture<'a> {
         self.inner.append(entries)
@@ -238,6 +236,7 @@ async fn saved_read_during_loaded_journal_before_owner_publication_never_waits_f
         inner: fixture.journal.as_ref().unwrap().clone(),
         entered: Semaphore::new(0),
         release: Semaphore::new(0),
+        saved_reads: std::sync::atomic::AtomicUsize::new(0),
     });
     let (session, connection) = restored(&fixture, backend.clone());
     let caller = connection.caller();
@@ -267,7 +266,12 @@ async fn saved_read_during_loaded_journal_before_owner_publication_never_waits_f
     assert!(session.state.lock().unwrap().live_output.turns.is_empty());
     backend.release.add_permits(1);
     loaded(&session).await;
-    assert!(session.turn_result_snapshot(&caller, &id).await.is_ok());
+    let resident = session.turn_result_snapshot(&caller, &id).await.unwrap();
+    assert_eq!(
+        serde_json::to_value(resident.saved_terminal()).unwrap(),
+        serde_json::to_value(saved.saved_terminal()).unwrap()
+    );
+    assert_eq!(backend.saved_reads.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

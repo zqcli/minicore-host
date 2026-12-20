@@ -1,16 +1,14 @@
-mod sessions;
 use super::{
     CommandBinding, ExtensionPackage, ExternalAgentDriver, PackageRegistrar,
     package::{PackageContributions, ToolBindings, invalid},
 };
 use super::{ExtensionInstance, ExtensionInstanceId, process::ProcessExtensionInstance};
+use crate::configuration::ExternalCloseRoutes;
 use crate::{HookRegistry, config::ExtensionBackendDeclaration};
 use minicore_host_protocol::{
     AgentSource, ExtensionHealthState, ExtensionId, ExtensionKind, ExtensionPackageDescription,
     ExternalAgentCapabilityDescription, ExternalAgentId, Fault, FaultKind,
 };
-pub(crate) use sessions::SessionSlotHandle;
-use sessions::SessionTable;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
@@ -52,7 +50,7 @@ pub struct ExtensionRegistry {
     dormant_tools: BTreeSet<String>,
     pub(crate) tools: ToolBindings,
     pub(crate) hooks: Arc<HookRegistry>,
-    sessions: Arc<SessionTable>,
+    direct_session_routes: Arc<ExternalCloseRoutes>,
     cancel: CancellationToken,
 }
 
@@ -439,6 +437,28 @@ fn authorize_entry(
 }
 
 impl ExtensionRegistry {
+    pub(crate) fn process_driver(
+        &self,
+        source: &AgentSource,
+    ) -> Option<&Arc<super::process::ProcessExternalAgentDriver>> {
+        let AgentSource::External(id) = source else {
+            return None;
+        };
+        self.packages.get(id.as_str())?.process_driver.as_ref()
+    }
+
+    pub(crate) fn builtin_drivers(&self) -> Vec<Arc<dyn ExternalAgentDriver>> {
+        self.packages
+            .values()
+            .filter(|package| package.description.kind == ExtensionKind::Builtin)
+            .filter_map(RegisteredPackage::lifecycle_driver)
+            .collect()
+    }
+
+    pub(crate) fn direct_session_routes(&self) -> &Arc<ExternalCloseRoutes> {
+        &self.direct_session_routes
+    }
+
     pub fn merge_hooks(&mut self, mut hooks: Arc<HookRegistry>) -> Result<(), Fault> {
         let mut standalone = hooks.clone();
         Arc::make_mut(&mut hooks).merge_from(&self.hooks)?;
@@ -505,11 +525,7 @@ impl ExtensionRegistry {
             result = result.and(driver.shutdown().await);
         }
         if result.is_ok() {
-            self.sessions
-                .map
-                .lock()
-                .expect("external session registry poisoned")
-                .clear();
+            self.direct_session_routes.clear_sessions();
         }
         result
     }

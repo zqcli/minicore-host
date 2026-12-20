@@ -181,6 +181,36 @@ impl SessionJournal {
             },
         )
     }
+    /// Observation can race with load publication. In that window use the
+    /// existing owned handle; do not open a second lock or retain a copy.
+    pub(crate) fn read_confirmed_history(&mut self) -> Result<LoadedHistory, StorageError> {
+        if !self.is_ready() {
+            return Err(StorageError::UncertainWrite);
+        }
+        let backend = &mut self.backend;
+        backend.dir.verify_attached()?;
+        backend
+            .dir
+            .verify_file_identity("history.jsonl", &backend.file)?;
+        backend.file.rewind().map_err(|error| {
+            crate::storage::error::io_error(
+                "rewind history reader",
+                backend.dir.path.join("history.jsonl"),
+                error,
+            )
+        })?;
+        let (stamp, _, history) = read_verified_history(
+            &mut backend.file,
+            &backend.dir.path,
+            &self.session_id,
+            "read confirmed history",
+        )?;
+        if stamp != backend.stamp {
+            return Err(StorageError::UncertainWrite);
+        }
+        Ok(history)
+    }
+
     pub fn append_entries(
         &mut self,
         entries: Vec<HistoryEntry>,

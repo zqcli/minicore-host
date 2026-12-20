@@ -157,10 +157,9 @@ impl Host {
             if s.storage_mode() != StorageMode::Persistent {
                 continue;
             }
-            let Some(mut labels) = s.usage_retention_labels(None) else {
+            let Some(labels) = s.usage_retention_labels() else {
                 continue;
             };
-            labels.agent_name = self.agent_name_owned(&labels.agent_id);
             // Activity labels may reach disk before the corresponding history.
             // Reconcile after the ledger's confirmed position, not the activity timestamp.
             let ingested = self.ingested_position(&s.id).unwrap_or(0);
@@ -247,8 +246,7 @@ impl Host {
         })?;
         if session.storage_mode() == StorageMode::Persistent
             && let Some(records) = session.usage_cold_records(0).await?
-            && let Some(labels) =
-                session.usage_retention_labels(self.agent_name_owned(&session.agent_id()))
+            && let Some(labels) = session.usage_retention_labels()
         {
             self.ledger().record_facts(&labels, records);
         }
@@ -298,12 +296,7 @@ impl Host {
         }
         let mut extra = Vec::new();
         for session in self.all_sessions() {
-            let agent = session.published_agent_id();
-            let name = self.agent_name_owned(&agent).unwrap_or_default();
-            if let Some(mut labels) = session.usage_query_labels(&req, &name)? {
-                if labels.agent_id != agent || name.is_empty() {
-                    labels.agent_name = self.agent_name_owned(&labels.agent_id);
-                }
+            if let Some(labels) = session.usage_query_labels(&req)? {
                 extra.push(labels);
             }
         }

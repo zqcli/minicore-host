@@ -64,8 +64,7 @@ pub(super) fn fault(reason: impl ToString) -> Fault {
 }
 
 pub(crate) type OnDispatch = Box<
-    dyn FnOnce() -> Result<[Option<Arc<dyn crate::extensions::ExternalAgentDriver>>; 2], Fault>
-        + Send,
+    dyn FnOnce() -> Result<Option<Arc<dyn crate::extensions::ExternalAgentDriver>>, Fault> + Send,
 >;
 
 type Activation = (String, Box<dyn FnOnce() + Send>);

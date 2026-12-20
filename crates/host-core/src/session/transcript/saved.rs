@@ -152,11 +152,45 @@ impl SessionController {
         if let Some(result) = self.retained_result_snapshot(caller, id)? {
             return Ok(result);
         }
-        let legacy = self.lock().legacy_origin.clone();
+        let (resident, legacy) = self.read_state(caller, |s| {
+            let transcript = &s.transcript;
+            Ok((
+                transcript.records.as_ref().map(|records| {
+                    (
+                        records.clone(),
+                        transcript.tree.clone(),
+                        transcript.flushed_position,
+                    )
+                }),
+                s.legacy_origin.clone(),
+            ))
+        })?;
+        let project = async {
+            let (records, tree, flushed_position) = match resident {
+                Some((records, tree, flushed_position)) => (records, Some(tree), flushed_position),
+                None => {
+                    let records = self.backend.read_saved_history().await?;
+                    let end = records.len() as u64;
+                    (Arc::new(records), None, end)
+                }
+            };
+            let id = id.clone();
+            tokio::task::spawn_blocking(move || {
+                let records = confirmed_records(&records, flushed_position);
+                let tree = match tree {
+                    Some(tree) => tree,
+                    None => Arc::new(
+                        crate::storage::HistoryTree::from_records(records)
+                            .map_err(|e| err(FaultKind::SessionHistoryLoadFailed, e.to_string()))?,
+                    ),
+                };
+                saved_rows(&id, records, &tree, legacy.as_ref())
+            })
+            .await
+            .map_err(|_| saved_read_failed())?
+        };
         let saved = tokio::select! {
-            result = AssertUnwindSafe(self.backend.read_saved_turn(id,legacy)).catch_unwind() => {
-                result.unwrap_or_else(|_| Err(err(FaultKind::SessionHistoryLoadFailed, "saved Turn reader failed unexpectedly")))
-            }
+            result = AssertUnwindSafe(project).catch_unwind() => result.unwrap_or_else(|_| Err(saved_read_failed())),
             _ = read::read_revoked(caller) => return Err(err(FaultKind::HostAccessInvalid, "saved Turn reader connection is no longer valid")),
         };
         let failed = saved
@@ -175,12 +209,10 @@ impl SessionController {
         if let Some(result) = self.retained_result_snapshot(caller, id)? {
             return Ok(result);
         }
-        let saved = saved?;
-        let execution = saved.iter().find_map(|r| r.execution.as_ref());
-        let rows = saved
+        let rows = saved?;
+        let agent_id = rows
             .iter()
-            .map(|r| HistoryRecordData::from_record(r, None))
-            .collect::<Result<Vec<_>, _>>()?;
+            .find_map(|r| r.execution.as_ref().map(|e| e.agent_id.clone()));
         let (records, terminal) = project_records(id, rows);
         let terminal = terminal.ok_or_else(|| {
             err(
@@ -192,8 +224,8 @@ impl SessionController {
             return Ok(result);
         }
         let mut identity = self.identity();
-        if let Some(execution) = execution {
-            identity.agent_id = execution.agent_id.clone();
+        if let Some(agent_id) = agent_id {
+            identity.agent_id = agent_id;
         }
         Ok(TurnResultSnapshot {
             session: identity,
@@ -201,6 +233,27 @@ impl SessionController {
             origin: TurnResultOrigin::Saved { terminal, records },
         })
     }
+}
+
+fn saved_read_failed() -> Fault {
+    err(
+        FaultKind::SessionHistoryLoadFailed,
+        "saved Turn reader failed unexpectedly",
+    )
+}
+
+/// Resolve provenance at physical positions before deriving branch-relative rows.
+fn saved_rows(
+    id: &TurnId,
+    records: &[HistoryRecord],
+    tree: &crate::storage::HistoryTree,
+    legacy: Option<&LegacyExecutionBaseline>,
+) -> Result<Vec<HistoryRecordData>, Fault> {
+    records
+        .iter()
+        .filter(|record| record.entry.turn_id() == Some(id))
+        .map(|record| route_record(record, tree, legacy))
+        .collect()
 }
 
 pub(in crate::session) fn project_records(

@@ -22,7 +22,7 @@ struct NativeStepCtx<'a> {
     driver: &'a ModelDriver<'a>,
     cancellation: &'a CancellationToken,
     options: &'a minicore_host_runtime::ExecutionOptions,
-    seen_tools: BTreeSet<minicore_host_runtime::ToolCallId>,
+    seen_tools: Arc<BTreeSet<minicore_host_runtime::ToolCallId>>,
 }
 
 impl SessionController {
@@ -135,7 +135,7 @@ impl SessionController {
             driver: &driver,
             cancellation: &cancellation,
             options,
-            seen_tools: BTreeSet::new(),
+            seen_tools: Arc::default(),
         };
         loop {
             if !self
@@ -175,7 +175,7 @@ impl SessionController {
                 .filter_map(AssistantPart::as_tool_call)
                 .collect();
             for c in &calls {
-                ctx.seen_tools.insert(c.tool_call_id().clone());
+                Arc::make_mut(&mut ctx.seen_tools).insert(c.tool_call_id().clone());
             }
             let finish = calls
                 .is_empty()
@@ -308,7 +308,7 @@ impl SessionController {
             cancellation: ctx.cancellation.clone(),
             deadline: ctx.options.deadline.map(tokio::time::Instant::into_std),
             session_id: Some(Arc::from(self.id.as_str())),
-            prior_tool_call_ids: Some(Arc::new(ctx.seen_tools.clone())),
+            prior_tool_call_ids: Some(Arc::clone(&ctx.seen_tools)),
         };
         let (mut started_at, mut first_token_ms) = (None::<tokio::time::Instant>, None::<u64>);
         let report = ctx

@@ -86,9 +86,7 @@ async fn fixture() -> (
     assert_eq!(session.agent_id(), created.agent_id.unwrap());
     host.ensure_usage_ready_owned().await.unwrap();
     host.flush_usage_barrier().await.unwrap();
-    let labels = session
-        .usage_retention_labels(Some("usage fixture".into()))
-        .unwrap();
+    let labels = session.usage_retention_labels().unwrap();
     (root, host, connection, labels)
 }
 

@@ -2,7 +2,8 @@
 //! A cold page reads only its small manifest and at most two 256-node pages. Native
 //! history remains authoritative and is validated when loading execution.
 use crate::storage::{SessionStore, StorageError, filesystem::Directory, journal::FileStamp};
-use minicore_host_protocol::{OperationId, TurnId};
+use crate::{SessionTreeData, SessionTreeNode, session_tree::page_range};
+use minicore_host_protocol::{OperationId, SessionTreeRequest, TurnId};
 use serde::{Deserialize, Serialize};
 
 pub const TREE_INDEX_PAGE_SIZE: u64 = 256;
@@ -16,29 +17,12 @@ pub struct TreeIndexSource {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct TreeIndexNode {
-    pub turn_id: TurnId,
-    pub parent: Option<TurnId>,
-    pub prompt: Option<String>,
-    pub reply: Option<String>,
-    pub depth: u32,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TreeIndexMeta {
     pub source: TreeIndexSource,
     pub records_len: u64,
     pub total_nodes: u64,
     pub selected: Option<TurnId>,
     pub selected_offset: Option<u64>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct TreeIndexPage {
-    pub meta: TreeIndexMeta,
-    /// Actual logical offset, independent of physical cache page boundaries.
-    pub offset: u64,
-    pub nodes: Vec<TreeIndexNode>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -58,7 +42,7 @@ impl SessionStore {
         &self,
         offset: Option<u64>,
         limit: u16,
-    ) -> Result<Option<TreeIndexPage>, StorageError> {
+    ) -> Result<Option<SessionTreeData>, StorageError> {
         if limit == 0 || u64::from(limit) > TREE_INDEX_PAGE_SIZE {
             return Err(invalid("tree page limit must be 1..=256"));
         }
@@ -80,16 +64,18 @@ impl SessionStore {
         {
             return Ok(None);
         }
-        let limit = u64::from(limit);
-        let start = offset
-            .unwrap_or_else(|| meta.selected_offset.unwrap_or(0).saturating_sub(limit - 1))
-            .min(meta.total_nodes);
-        let end = start.saturating_add(limit).min(meta.total_nodes);
+        let range = page_range(
+            SessionTreeRequest { offset, limit },
+            meta.selected_offset,
+            meta.total_nodes,
+        );
+        let (start, end) = (range.start, range.end);
         let mut nodes = Vec::with_capacity((end - start) as usize);
         let mut current = start;
         while current < end {
             let page = current / TREE_INDEX_PAGE_SIZE;
-            let Some(cached) = read_cached::<Vec<TreeIndexNode>>(&cache, &page_name(page))? else {
+            let Some(cached) = read_cached::<Vec<SessionTreeNode>>(&cache, &page_name(page))?
+            else {
                 return Ok(None);
             };
             let base = page * TREE_INDEX_PAGE_SIZE;
@@ -109,16 +95,21 @@ impl SessionStore {
         if before != source(&directory)? {
             return Ok(None);
         }
-        Ok(Some(TreeIndexPage {
-            meta,
-            offset: start,
+        Ok(Some(SessionTreeData::page(
+            meta.selected,
+            start,
+            meta.total_nodes,
             nodes,
-        }))
+        )))
     }
 
     /// Write one complete physical page. Rebuilds stream pages; appends replace
     /// only the tail page. Publish the manifest last with `publish_tree_index`.
-    pub fn write_tree_page(&self, page: u64, nodes: &[TreeIndexNode]) -> Result<(), StorageError> {
+    pub fn write_tree_page(
+        &self,
+        page: u64,
+        nodes: &[SessionTreeNode],
+    ) -> Result<(), StorageError> {
         if nodes.is_empty() || nodes.len() > TREE_INDEX_PAGE_SIZE as usize {
             return Err(invalid("tree cache page must contain 1..=256 nodes"));
         }

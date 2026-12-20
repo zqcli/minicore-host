@@ -117,7 +117,7 @@ impl SessionController {
                         "load_finished",
                         Some(&operation),
                     ));
-                    let labels = Self::labels_from_state(&state, None);
+                    let labels = Self::labels_from_state(&state);
                     (records, labels)
                 };
             owner.push_usage_labels(labels);
@@ -368,7 +368,6 @@ impl SessionController {
                     state.transcript.release_cold_ram();
                     state.live_output.turns.clear();
                     state.runner.completed.clear();
-                    state.runner.completion_order.clear();
                     self.backend.unload();
                     self.publish(&mut state);
                 }

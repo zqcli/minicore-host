@@ -352,7 +352,7 @@ async fn restored_metadata_floor_and_update_survive_reentrant_resolver_panic() {
     assert_eq!(fixture.store.load().unwrap().data.config_revision, 1);
     let state = session.lock();
     assert_eq!(state.metadata.invalidating_prefix, 0);
-    let labels = SessionController::labels_from_state(&state, None).unwrap();
+    let labels = SessionController::labels_from_state(&state).unwrap();
     assert!(labels.metadata_revision > 832);
 }
 

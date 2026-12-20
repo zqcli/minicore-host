@@ -512,7 +512,7 @@ impl SessionController {
             title_changed,
         )
         .published(s.controller_revision, s.runner_revision);
-        (Self::labels_from_state(s, None), diag)
+        (Self::labels_from_state(s), diag)
     }
 
     fn persistent_candidate(

@@ -403,7 +403,7 @@ impl ProcessExternalAgentRunner {
         let on_dispatch: OnDispatch = Box::new(move || {
             let replaced = match on_dispatch {
                 Some(commit) => commit()?,
-                None => [None, None],
+                None => None,
             };
             // A partial write is ambiguous even if no flush acknowledgement arrives.
             attempted.store(true, Ordering::Release);

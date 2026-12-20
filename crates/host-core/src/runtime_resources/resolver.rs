@@ -316,9 +316,20 @@ impl ResourceResolver for ProductionResources {
         Box::pin(async move { self.prepare_external_agent_turn(config, binding).await })
     }
     fn close_external_session(&self, session_id: &SessionId) {
-        self.extensions.close_all_for_session(session_id);
-        self.invalidate_session_prefix(session_id);
-        self.clear_team_tail(session_id);
+        self.extensions
+            .direct_session_routes()
+            .close_all_session_generations(session_id);
+        self.close_published_external_session(session_id, None);
+    }
+    fn close_published_external_session(
+        &self,
+        session_id: &SessionId,
+        remote_generation: Option<u64>,
+    ) {
+        if remote_generation.is_none() {
+            self.invalidate_session_prefix(session_id);
+            self.clear_team_tail(session_id);
+        }
     }
     fn team_manager(&self) -> Option<Arc<TeamManager>> {
         Some(self.scopes.clone())
@@ -330,7 +341,9 @@ impl ResourceResolver for ProductionResources {
         self.extensions.builtin_drivers()
     }
     fn close_external_session_generation(&self, session_id: &SessionId, remote_generation: u64) {
-        self.extensions.close_session(session_id, remote_generation);
+        self.extensions
+            .direct_session_routes()
+            .close_session_generation(session_id, remote_generation);
     }
     fn invalidate_session_prefix(&self, session_id: &SessionId) {
         self.session_prefixes.invalidate(session_id);

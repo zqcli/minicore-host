@@ -34,7 +34,6 @@ pub(crate) struct SessionUsageLabels {
     pub metadata_revision: u64,
     pub agent_id: AgentId,
     pub session_id: SessionId,
-    pub agent_name: Option<String>,
     pub title: Option<String>,
     pub preview: Option<String>,
     pub is_delegated: bool,
@@ -61,7 +60,6 @@ pub(crate) struct SessionUsageEntry {
     pub inherited_history_len: u64,
     pub agent_id: AgentId,
     pub session_id: SessionId,
-    pub agent_name: Option<String>,
     pub title: Option<String>,
     pub preview: Option<String>,
     pub is_delegated: bool,
@@ -92,7 +90,6 @@ impl SessionUsageEntry {
             inherited_history_len: 0,
             agent_id: l.agent_id.clone(),
             session_id: l.session_id.clone(),
-            agent_name: l.agent_name.clone(),
             title: l.title.clone(),
             preview: l.preview.clone(),
             is_delegated: l.is_delegated,
@@ -134,7 +131,7 @@ impl SessionUsageEntry {
             ($($f:ident),+) => { $(if self.$f != l.$f { self.$f.clone_from(&l.$f); c = true; })+ };
         }
         sync!(binding_revision, metadata_revision, agent_id);
-        sync!(agent_name, title, preview);
+        sync!(title, preview);
         sync!(is_delegated, ephemeral);
         sync!(delegated_by, delegation_root, member_name);
         if l.last_activity_ms > self.last_activity_ms {
@@ -146,7 +143,6 @@ impl SessionUsageEntry {
 
     /// Retained usage is not a second source of human-readable Session data.
     pub(crate) fn clear_labels(&mut self) {
-        self.agent_name = None;
         self.title = None;
         self.preview = None;
         self.member_name = None;

@@ -188,8 +188,10 @@ async fn agent_pages_are_exclusive_lexical_and_none_returns_all() {
     let host = Host::memory(Arc::new(UnusedResources)).unwrap();
     let connection = host.connect().unwrap();
     let caller = connection.caller();
+    let mut created = std::collections::BTreeMap::new();
     for _ in 0..5 {
-        create(&host, &caller, StorageMode::Memory).await;
+        let session = create(&host, &caller, StorageMode::Memory).await;
+        created.insert(session.agent_id, session.session_id);
     }
     let all = host
         .list_agents(&caller, &AgentListRequest::default())
@@ -209,6 +211,11 @@ async fn agent_pages_are_exclusive_lexical_and_none_returns_all() {
         .unwrap();
     assert_eq!(first.items.len(), 2);
     assert_eq!(first.next_cursor, Some(all.items[1].id.clone()));
+    for agent in all.items.iter().chain(&first.items) {
+        assert_eq!(agent.sessions.len(), 1);
+        assert_eq!(agent.sessions[0].agent_id, agent.id);
+        assert_eq!(agent.sessions[0].id, created[&agent.id]);
+    }
     let rest = host
         .list_agents(
             &caller,

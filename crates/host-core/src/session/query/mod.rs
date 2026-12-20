@@ -135,9 +135,9 @@ impl SessionController {
         self.read_state(caller, |s| {
             let mut turns: Vec<_> = s
                 .runner
-                .completion_order
-                .iter()
-                .filter_map(|id| s.runner.completed.get(id).map(|r| r.info.clone()))
+                .completed
+                .values()
+                .map(|result| result.info.clone())
                 .collect();
             if let Some(a) = &s.runner.active {
                 turns.push(a.info.clone());

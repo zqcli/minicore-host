@@ -34,7 +34,6 @@ fn labels(agent_id: AgentId, session_id: SessionId, ephemeral: bool) -> SessionU
         metadata_revision: 0,
         agent_id,
         session_id,
-        agent_name: Some("default-agent".into()),
         title: Some("Test Session".into()),
         preview: Some("hello".into()),
         is_delegated: false,
@@ -504,6 +503,17 @@ fn ephemeral_retirement_strips_labels_or_drops_empty_and_persists_in_v7() {
     assert!(index_json.contains(&format!("\"schema_version\":{INDEX_SCHEMA_VERSION}")));
     assert!(!index_json.contains("edge_audit"));
     assert!(!index_json.contains("Subagent Title"));
+    assert!(!index_json.contains("agent_name"));
+
+    // An older v7 file can contain this unused label. The same schema remains readable.
+    let mut old_v7: serde_json::Value = serde_json::from_str(&index_json).unwrap();
+    old_v7["sessions"][UsageTracker::session_key(&active_eph)]["agent_name"] =
+        serde_json::json!("Former Agent");
+    fs::write(
+        dir.path().join("usage/index.json"),
+        serde_json::to_vec(&old_v7).unwrap(),
+    )
+    .unwrap();
 
     let mut reloaded = UsageTracker::default();
     assert!(reloaded.load_if_needed(Some(dir.path())).unwrap());
@@ -582,7 +592,6 @@ fn deleted_session_and_agent_anonymization_preserve_rollups_across_reload() {
     assert!(used_entry.deleted);
     assert_eq!(used_entry.title, None);
     assert_eq!(used_entry.preview, None);
-    assert_eq!(used_entry.agent_name, None);
 
     // Late apply_labels on a deleted entry must not resurrect labels.
     tracker.sync_labels(&lbl_used);

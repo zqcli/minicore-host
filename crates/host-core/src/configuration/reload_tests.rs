@@ -598,7 +598,7 @@ async fn reload_candidates_cannot_replace_the_initial_application_preparer() {
 }
 
 #[tokio::test]
-async fn close_clears_dropped_independent_builder_session_table_before_reuse() {
+async fn published_close_route_survives_dropped_resources_without_a_builder_copy() {
     use crate::extensions::{
         ExtensionPackage, ExtensionRegistry, ExternalAgentCapabilities, ExternalAgentDriver,
         ExternalConfigChangeEffect, ExternalDriverResolveRequest, ExternalSessionKey,
@@ -813,15 +813,44 @@ async fn close_clears_dropped_independent_builder_session_table_before_reuse() {
     };
     assert_eq!(key.remote_generation, 1);
 
-    // A -> B (idle reload drops A's ResourceResolver while builder_a keeps registry_a.sessions).
+    // Only the Host owns a Published dispatch route. Keep the builder alive
+    // and reload to a different resolver while the first generation is idle.
+    assert!(host.configuration.close_routes.tracks(&key));
+    assert!(!registry_a.direct_session_routes().tracks(&key));
     let driver_b = make_driver();
     let mut registry_b = ExtensionRegistry::default();
     registry_b
         .register_package(&Package(driver_b.clone()))
         .unwrap();
-    let builder_b = HostResourceBuilder::new(registry_b)
+    let builder_b = HostResourceBuilder::new(registry_b.clone())
         .with_environment_exclusions(host.tool_environment_exclusions());
     let next_b = builder_b.prepare(cfg.clone()).await.unwrap();
+    let direct = crate::configuration::OwnerResources::Direct(next_b.resources.clone());
+    let direct_driver = make_driver();
+    let driver: Arc<dyn ExternalAgentDriver> = direct_driver.clone();
+    let routes = registry_b.direct_session_routes();
+    let direct_key = ExternalSessionKey {
+        host_incarnation: HostIncarnation::new().unwrap(),
+        ..key.clone()
+    };
+    let newer = ExternalSessionKey {
+        remote_generation: key.remote_generation + 1,
+        ..direct_key.clone()
+    };
+    routes
+        .commit_session(&driver, direct_key.clone(), routes.id())
+        .unwrap();
+    routes
+        .commit_session(&driver, newer.clone(), routes.id())
+        .unwrap();
+    assert_eq!(
+        routes
+            .commit_session(&driver, key.clone(), routes.id())
+            .err()
+            .unwrap()
+            .kind(),
+        Some(FaultKind::SessionConfigConflict)
+    );
     assert!(matches!(
         host.reload_configuration(&caller, 0, next_b).await.unwrap(),
         HostReloadResult::Applied { .. }
@@ -856,10 +885,23 @@ async fn close_clears_dropped_independent_builder_session_table_before_reuse() {
     .await
     .unwrap();
     assert_eq!(*driver_a.closes.lock().unwrap(), vec![key.clone()]);
-    assert!(
-        registry_a
-            .take_session(&target.session_id, key.remote_generation)
-            .is_none()
+    assert!(!host.configuration.close_routes.tracks(&key));
+    assert!(!registry_a.direct_session_routes().tracks(&key));
+
+    // Published close does not invoke the Direct table, even on a live resolver.
+    // Direct cleanup is generation-specific and idempotent.
+    assert!(routes.tracks(&direct_key));
+    assert!(routes.tracks(&newer));
+    assert!(direct_driver.closes.lock().unwrap().is_empty());
+    direct.close_external_session_generation(&direct_key.session_id, direct_key.remote_generation);
+    direct.close_external_session_generation(&direct_key.session_id, direct_key.remote_generation);
+    assert!(!routes.tracks(&direct_key));
+    assert!(routes.tracks(&newer));
+    direct.close_external_session(&direct_key.session_id);
+    assert!(!routes.tracks(&newer));
+    assert_eq!(
+        *direct_driver.closes.lock().unwrap(),
+        vec![direct_key, newer]
     );
 
     // Reload back to original builder_a; no stale Session entry or duplicate close remains.
@@ -878,7 +920,7 @@ async fn close_clears_dropped_independent_builder_session_table_before_reuse() {
     )
     .unwrap();
     stopped(&host, &caller).await;
-    assert_eq!(*driver_a.closes.lock().unwrap(), vec![key]);
+    assert_eq!(*driver_a.closes.lock().unwrap(), vec![key.clone()]);
     assert_eq!(driver_a.shutdowns.load(Ordering::SeqCst), 1);
     assert_eq!(driver_b.shutdowns.load(Ordering::SeqCst), 1);
 }

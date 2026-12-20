@@ -1,8 +1,6 @@
 //! External agent turn and compaction bindings.
 use super::model::PreparedModel;
-use crate::extensions::{
-    ExtensionRegistry, ExternalAgentDriver, ExternalDriverResolveRequest, ExternalSessionKey,
-};
+use crate::extensions::{ExternalAgentDriver, ExternalDriverResolveRequest, ExternalSessionKey};
 use crate::resources::{ExternalPrepareOutcome, ExternalTurnSettlement};
 use crate::runtime_resources::{
     approval_policy,
@@ -30,10 +28,10 @@ fn external_cwd(workspace: Option<&crate::workspace::Workspace>) -> Result<PathB
 /// Preparation can be discarded by revision, resume-domain or prompt checks.
 /// Only a dispatched Turn may replace the physical close route.
 struct BindingExternalAgentRunner {
-    registry: Arc<ExtensionRegistry>,
+    routes: Arc<crate::configuration::ExternalCloseRoutes>,
     driver: Arc<dyn ExternalAgentDriver>,
     key: ExternalSessionKey,
-    close_routes: Option<Arc<crate::configuration::ExternalCloseRoutes>>,
+    builder_id: u64,
     inner: Arc<dyn ExternalAgentRunner>,
 }
 
@@ -44,11 +42,8 @@ impl BindingExternalAgentRunner {
         {
             return Err(session_invalid("external session identity changed"));
         }
-        self.registry.commit_session_binding_with(
-            &self.driver,
-            self.key.clone(),
-            self.close_routes.as_deref(),
-        )?;
+        self.routes
+            .commit_session(&self.driver, self.key.clone(), self.builder_id)?;
         Ok(())
     }
 }
@@ -188,24 +183,21 @@ impl ProductionResources {
         }
         self.check_external_compaction_binding(&request)?;
         let driver = self.extensions.require(&request.config.source)?;
-        let key = self.extensions.prepare_session_key(
-            driver,
+        let local_routes = self.extensions.direct_session_routes();
+        let builder_id = local_routes.id();
+        let routes = prepared
+            .close_routes
+            .unwrap_or_else(|| local_routes.clone());
+        let key = routes.prepare_key(
+            driver.as_ref(),
             &request.host_incarnation,
             &request.session_id,
             request.remote_generation,
         )?;
         if let Some(process_driver) = self.extensions.process_driver(&request.config.source) {
-            let registry = self.extensions.clone();
             let commit_driver = driver.clone();
-            let commit_key = key;
-            let commit_routes = prepared.close_routes;
-            let on_dispatch = Box::new(move || {
-                registry.commit_session_binding_with(
-                    &commit_driver,
-                    commit_key,
-                    commit_routes.as_deref(),
-                )
-            });
+            let on_dispatch =
+                Box::new(move || routes.commit_session(&commit_driver, key, builder_id));
             process_driver
                 .compact_session_with_commit(
                     request,
@@ -216,12 +208,7 @@ impl ProductionResources {
                 )
                 .await
         } else {
-            let replaced = self.extensions.commit_session_binding_with(
-                driver,
-                key,
-                prepared.close_routes.as_deref(),
-            )?;
-            drop(replaced);
+            drop(routes.commit_session(driver, key, builder_id)?);
             driver
                 .compact_session(request, cwd, provider, provider_model)
                 .await
@@ -256,8 +243,14 @@ impl ProductionResources {
         let workspace_cwd = external_cwd(workspace.as_deref())?;
 
         let driver = self.extensions.require(&config.source)?;
-        let key = self.extensions.prepare_session_key(
-            driver,
+        let local_routes = self.extensions.direct_session_routes();
+        let builder_id = local_routes.id();
+        let routes = binding
+            .close_routes
+            .clone()
+            .unwrap_or_else(|| local_routes.clone());
+        let key = routes.prepare_key(
+            driver.as_ref(),
             &binding.source().host_incarnation,
             &binding.source().session.session_id,
             binding.remote_generation,
@@ -290,7 +283,6 @@ impl ProductionResources {
                 });
 
         let environment_exclusions = binding.tool_environment_exclusions()?;
-        let close_routes = binding.close_routes.clone();
         let selected = self.bind_tools(&config.tools, binding, workspace.as_ref())?;
         let tool_specs = selected.specs().to_vec();
 
@@ -354,24 +346,14 @@ impl ProductionResources {
         // A setup RPC needs a cleanup route before admission. Combined turns
         // defer binding until the writer commits driver.turn.start.
         let runner = if let Some(process_driver) = self.extensions.process_driver(&config.source) {
-            let registry = self.extensions.clone();
             let commit_driver = driver.clone();
             let commit_key = key.clone();
-            let commit_routes = close_routes.clone();
+            let commit_routes = routes.clone();
             let on_dispatch = Box::new(move || {
-                registry.commit_session_binding_with(
-                    &commit_driver,
-                    commit_key,
-                    commit_routes.as_deref(),
-                )
+                commit_routes.commit_session(&commit_driver, commit_key, builder_id)
             });
-            let registry = self.extensions.clone();
             let on_abort = Box::new(move || {
-                if let Some(routes) = &close_routes {
-                    routes.close_session_generation(&key.session_id, key.remote_generation);
-                } else {
-                    registry.close_session(&key.session_id, key.remote_generation);
-                }
+                routes.close_session_generation(&key.session_id, key.remote_generation);
             });
             process_driver
                 .resolve_turn_with_commit(resolve_req, on_dispatch, on_abort)
@@ -379,10 +361,10 @@ impl ProductionResources {
         } else {
             let inner = driver.resolve_turn(resolve_req).await?;
             Arc::new(BindingExternalAgentRunner {
-                registry: self.extensions.clone(),
+                routes,
                 driver: driver.clone(),
                 key,
-                close_routes,
+                builder_id,
                 inner,
             }) as Arc<dyn ExternalAgentRunner>
         };

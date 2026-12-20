@@ -1,7 +1,7 @@
 //! Same-session branch navigation, tree indexing, and fork export.
 use super::*;
 use crate::storage::HistoryTree;
-use crate::{SessionTreeData, SessionTreeNode, SessionTreeSelectionData};
+use crate::{SessionTreeData, SessionTreeSelectionData};
 
 impl SessionController {
     pub(in crate::session) async fn checkpoint_tree(&self) {
@@ -48,21 +48,21 @@ impl SessionController {
                 Ok(s.transcript
                     .records
                     .as_ref()
-                    .map(|_| tree_page(&s.transcript.tree, request)))
+                    .map(|_| s.transcript.tree.page(request)))
             })? {
                 return Ok(page);
             }
             if let Some(page) = self.backend.tree_page(request).await? {
                 return self.read_state(caller, |s| {
                     Ok(if s.transcript.records.is_some() {
-                        tree_page(&s.transcript.tree, request)
+                        s.transcript.tree.page(request)
                     } else {
-                        indexed_page(page)
+                        page
                     })
                 });
             }
             if let Some(page) = self.read_state(caller, |s| {
-                Ok(tree_index(&s.transcript).map(|t| tree_page(t, request)))
+                Ok(tree_index(&s.transcript).map(|t| t.page(request)))
             })? {
                 return Ok(page);
             }
@@ -401,55 +401,6 @@ fn tree_idle(state: &SessionState) -> Result<(), Fault> {
         ));
     }
     Ok(())
-}
-
-fn tree_page(tree: &HistoryTree, request: SessionTreeRequest) -> SessionTreeData {
-    let offset = request.offset.unwrap_or_else(|| {
-        tree.selected_offset()
-            .unwrap_or(0)
-            .saturating_sub(u64::from(request.limit) - 1)
-    });
-    let start = usize::try_from(offset)
-        .unwrap_or(usize::MAX)
-        .min(tree.nodes().len());
-    let end = start
-        .saturating_add(usize::from(request.limit))
-        .min(tree.nodes().len());
-    SessionTreeData {
-        selected: tree.selected().cloned(),
-        start_offset: start as u64,
-        nodes: tree.nodes()[start..end]
-            .iter()
-            .map(|n| SessionTreeNode {
-                turn_id: n.turn_id.clone(),
-                parent: n.parent.clone(),
-                depth: n.depth,
-                prompt: n.prompt.clone(),
-                reply: n.reply.clone(),
-            })
-            .collect(),
-        next_offset: (end < tree.nodes().len()).then_some(end as u64),
-    }
-}
-
-fn indexed_page(page: crate::storage::TreeIndexPage) -> SessionTreeData {
-    let end = page.offset + page.nodes.len() as u64;
-    SessionTreeData {
-        selected: page.meta.selected,
-        start_offset: page.offset,
-        next_offset: (end < page.meta.total_nodes).then_some(end),
-        nodes: page
-            .nodes
-            .into_iter()
-            .map(|n| SessionTreeNode {
-                turn_id: n.turn_id,
-                parent: n.parent,
-                depth: n.depth,
-                prompt: n.prompt,
-                reply: n.reply,
-            })
-            .collect(),
-    }
 }
 
 fn branch_export(

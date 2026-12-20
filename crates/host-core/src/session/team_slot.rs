@@ -250,7 +250,7 @@ impl SessionController {
         });
         s.team.retained_spec = Some((spec.clone(), None));
         let accepted = self.enqueue_input_locked(&mut s, entry);
-        let labels = Self::labels_from_state(&s, None);
+        let labels = Self::labels_from_state(&s);
         drop(s);
         self.push_usage_labels(labels);
         Ok(accepted)
@@ -283,7 +283,7 @@ impl SessionController {
             self.access.ensure_business_owned()?;
         }
         let accepted = self.accept_message_locked(&mut state, input, runtime, source)?;
-        let labels = Self::labels_from_state(&state, None);
+        let labels = Self::labels_from_state(&state);
         drop(state);
         self.push_usage_labels(labels);
         Ok(accepted)

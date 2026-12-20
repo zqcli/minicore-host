@@ -283,7 +283,6 @@ impl SessionController {
     pub(crate) fn usage_query_labels(
         &self,
         request: &crate::usage::UsageQueryRequest,
-        agent_name: &str,
     ) -> Result<Option<SessionUsageLabels>, Fault> {
         let state = self.lock();
         if let Some(fault) = state.transcript.usage_fault.as_deref()
@@ -299,14 +298,11 @@ impl SessionController {
         if state.lifecycle.deleting {
             return Ok(None);
         }
-        Ok(Self::labels_from_state(&state, Some(agent_name.to_owned())))
+        Ok(Self::labels_from_state(&state))
     }
 
-    pub(crate) fn usage_retention_labels(
-        &self,
-        agent_name: Option<String>,
-    ) -> Option<SessionUsageLabels> {
-        Self::labels_from_state(&self.lock(), agent_name)
+    pub(crate) fn usage_retention_labels(&self) -> Option<SessionUsageLabels> {
+        Self::labels_from_state(&self.lock())
     }
 
     pub(crate) async fn usage_cold_records(
@@ -343,7 +339,6 @@ impl SessionController {
 
     pub(in crate::session) fn labels_from_state(
         state: &SessionState,
-        agent_name: Option<String>,
     ) -> Option<SessionUsageLabels> {
         if state.lifecycle.reclaimed {
             return None;
@@ -353,7 +348,6 @@ impl SessionController {
             metadata_revision: state.metadata_revision,
             agent_id: state.info.agent_id.clone(),
             session_id: state.info.id.clone(),
-            agent_name,
             title: state.info.title.clone(),
             preview: state.info.first_user_preview.clone(),
             is_delegated: state.info.delegated_by.is_some(),
@@ -418,7 +412,7 @@ impl SessionController {
                 state.transcript.usage_fault = None;
                 return;
             }
-            let Some(labels) = Self::labels_from_state(&state, None) else {
+            let Some(labels) = Self::labels_from_state(&state) else {
                 return;
             };
             let min_pos = ingested.unwrap_or(0).max(state.transcript.inherited_len);

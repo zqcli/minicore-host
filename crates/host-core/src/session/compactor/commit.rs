@@ -213,7 +213,7 @@ impl SessionController {
             to_append.push(entry.clone());
             let (inherited, labels) = (
                 state.transcript.inherited_len,
-                Self::labels_from_state(&state, None),
+                Self::labels_from_state(&state),
             );
             self.checkpoint_activity_locked(&mut state);
             self.publish(&mut state);

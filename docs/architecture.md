@@ -1,7 +1,7 @@
 # Architecture
 
 > - **Purpose**: Workspace module overview, direct ownership hierarchy, crate layering, concurrency boundaries, and core execution invariants.
-> - **Baseline**: `0.26.2` · **Updated**: `2026-12-19`
+> - **Baseline**: `0.26.4` · **Updated**: `2026-12-20`
 > - **Update when**: Adding/splitting crates or major modules, changing lock/ownership boundaries, storage schema, or execution/compaction/usage architecture.
 
 ## Table of Contents
@@ -123,6 +123,11 @@ can invoke a tool or gate on the same process. Host owns callback routing,
 remote Session persistence and completion. Commands carry business `args` and
 `data`. Only `session` scope passes the Session reference, configuration revision
 and optional workspace root.
+
+A dispatched external Session is registered in one close-route table. A
+published Host keeps that table across resource generations; a direct resolver
+has its own. Closing a remote generation leaves later generations untouched.
+Driver callbacks and replacement cleanup run outside owner locks.
 
 Candidate preparation computes dependency levels and credential names once.
 Every child launch combines the candidate names with the live exclusion history.

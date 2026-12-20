@@ -184,13 +184,19 @@ fn assert_published(
     assert_eq!(state.binding_revision, info.binding_revision);
     assert!(info.pending_reconcile_operation_id.is_none());
     assert!(state.pending_reconcile_operation_id.is_none());
-    assert_eq!(
-        host.bound_sessions(expected)
-            .iter()
-            .filter(|s| s.id == target.session_id)
-            .count(),
-        1
-    );
+    let catalog = host.list_agents(caller, &Default::default()).unwrap();
+    let actual: Vec<_> = catalog
+        .items
+        .iter()
+        .flat_map(|agent| {
+            agent
+                .sessions
+                .iter()
+                .filter(|session| session.id == target.session_id)
+                .map(|session| (&agent.id, &session.agent_id, session.binding_revision))
+        })
+        .collect();
+    assert_eq!(actual, [(expected, expected, info.binding_revision)]);
 }
 
 #[tokio::test]

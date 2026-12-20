@@ -466,6 +466,18 @@ pub trait ResourceResolver: Send + Sync + 'static {
     }
     /// Retire exactly one remote candidate without touching a newer binding.
     fn close_external_session_generation(&self, _session_id: &SessionId, _remote_generation: u64) {}
+    /// Clean up alongside a Published Host's physical close. Custom resolvers
+    /// that manage their own drivers still receive the appropriate close hook.
+    fn close_published_external_session(
+        &self,
+        session_id: &SessionId,
+        remote_generation: Option<u64>,
+    ) {
+        match remote_generation {
+            Some(generation) => self.close_external_session_generation(session_id, generation),
+            None => self.close_external_session(session_id),
+        }
+    }
     /// Collaboration scopes shared by resource generations of the same builder.
     fn team_manager(&self) -> Option<Arc<crate::team::TeamManager>> {
         None

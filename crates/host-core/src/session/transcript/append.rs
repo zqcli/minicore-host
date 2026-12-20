@@ -140,7 +140,7 @@ impl SessionController {
             state.transcript.position,
             state.transcript.inherited_len,
         );
-        let labels = Self::labels_from_state(state, None);
+        let labels = Self::labels_from_state(state);
         self.publish(state);
         let ctx = Context {
             turn_id: turn_id.cloned(),

@@ -31,8 +31,9 @@ async fn complete(fixture: &Fixture, text: &str, count: usize) -> TurnId {
         .lock()
         .unwrap()
         .runner
-        .completion_order[count - 1]
+        .last_visible_result
         .clone()
+        .unwrap()
 }
 #[tokio::test]
 async fn branch_selection_changes_actual_requests_without_replaying_work() {
@@ -268,16 +269,32 @@ async fn branch_selection_changes_actual_requests_without_replaying_work() {
             .collect::<Vec<_>>(),
         [3, 4]
     );
+    fixture
+        .session
+        .control(
+            &caller,
+            SessionControlRequest {
+                binding: BindingExpectation::Current {},
+                target: (&fixture.session.id).into(),
+                operation_id: OperationId::new().unwrap(),
+            },
+            SessionControlAction::Unload,
+        )
+        .unwrap();
     let saved = fixture
         .session
-        .backend
-        .read_saved_turn(&third, None)
+        .turn_result_snapshot(&caller, &third)
         .await
         .unwrap();
     assert_eq!(
-        saved.iter().map(|row| row.position).collect::<Vec<_>>(),
-        [3, 4, 5]
+        saved
+            .history()
+            .into_iter()
+            .map(|row| row.position)
+            .collect::<Vec<_>>(),
+        [3, 4]
     );
+    assert_eq!(saved.saved_terminal().unwrap().position, 5);
     assert_eq!(model.requests.lock().unwrap().len(), 3);
 }
 
@@ -473,9 +490,9 @@ async fn cold_tree_pages_rebuild_once_and_resident_append_checkpoints_only_the_t
         .unwrap();
     let live = complete(&fixture, "resident branch", 1).await;
     let saved = fixture.store.read_tree_page(None, 50).unwrap().unwrap();
-    assert_eq!(saved.offset, 251);
+    assert_eq!(saved.start_offset, 251);
     assert_eq!(saved.nodes.len(), 50);
-    assert_eq!(saved.meta.selected, Some(live.clone()));
+    assert_eq!(saved.selected, Some(live.clone()));
     assert_eq!(saved.nodes[49].parent, Some(ids[10].clone()));
     assert_eq!(saved.nodes[49].depth, 11);
     assert_eq!(
@@ -504,7 +521,7 @@ async fn cold_tree_pages_rebuild_once_and_resident_append_checkpoints_only_the_t
     backend.release().await.unwrap();
     let restarted = JournalHistory::new(fixture.store.clone());
     let cold = restarted.tree_page(request).await.unwrap().unwrap();
-    assert_eq!(cold.meta.selected, Some(live));
+    assert_eq!(cold.selected, Some(live));
     assert_eq!(cold.nodes.len(), 50);
     assert_eq!(restarted.tree_native_reads(), 0);
     assert_eq!(model.calls.load(Ordering::SeqCst), 1);
@@ -581,7 +598,7 @@ async fn indexed_preview_does_not_wait_for_native_decode_and_release_fences_both
     .expect("a valid preview must not wait for authoritative native decoding")
     .unwrap()
     .unwrap();
-    assert_eq!(page.meta.selected, Some(id));
+    assert_eq!(page.selected, Some(id));
     let mut release = {
         let backend = backend.clone();
         tokio::spawn(async move { backend.release().await })

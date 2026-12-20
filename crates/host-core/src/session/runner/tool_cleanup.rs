@@ -206,7 +206,6 @@ impl SessionController {
             &result.info,
             active.started_at,
         );
-        s.runner.completion_order.push(turn_id.clone());
         s.runner.last_visible_result = Some(turn_id.clone());
         if let Some(o) = result.info.outcome {
             s.runner.last_outcome = Some(o);

@@ -945,7 +945,7 @@ async fn on_dispatch_is_skipped_for_oversized_and_presend_cancelled_turns() {
             Some((route.token.clone(), Box::new(|| {}))),
             Some(Box::new(move || {
                 counter.fetch_add(1, Ordering::SeqCst);
-                Ok([None, None])
+                Ok(None)
             })),
         )
         .await
@@ -967,7 +967,7 @@ async fn on_dispatch_is_skipped_for_oversized_and_presend_cancelled_turns() {
             Some((route.token.clone(), Box::new(|| {}))),
             Some(Box::new(move || {
                 counter.fetch_add(1, Ordering::SeqCst);
-                Ok([None, None])
+                Ok(None)
             })),
         )
         .await
@@ -1007,7 +1007,7 @@ async fn on_dispatch_runs_without_route_and_skips_saturated_slot_cancellations()
             activate,
             Some(Box::new(move || {
                 counter.fetch_add(1, Ordering::SeqCst);
-                Ok([None, None])
+                Ok(None)
             })),
         ));
         assert!(futures_util::poll!(&mut call).is_pending());
@@ -1032,7 +1032,7 @@ async fn on_dispatch_runs_without_route_and_skips_saturated_slot_cancellations()
             None,
             Some(Box::new(move || {
                 counter.fetch_add(1, Ordering::SeqCst);
-                Ok([None, None])
+                Ok(None)
             })),
         )
         .await

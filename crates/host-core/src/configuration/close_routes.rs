@@ -1,36 +1,59 @@
-//! Cross-generation external Session close routing and independent builtin shutdown.
+//! Ownership of external Session close routes, independent of resource generations.
 use crate::ResourceResolver;
-use crate::extensions::{ExternalAgentDriver, ExternalSessionKey, SessionSlotHandle};
-use minicore_host_protocol::{Fault, FaultKind, SessionId};
+use crate::extensions::{ExternalAgentDriver, ExternalSessionKey};
+use minicore_host_protocol::{Fault, FaultKind, HostIncarnation, SessionId};
 use std::{
     collections::{BTreeMap, BTreeSet},
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
-struct SessionRouteEntry {
+struct SessionRoute {
     key: ExternalSessionKey,
-    driver: Arc<dyn ExternalAgentDriver>,
-    slot: SessionSlotHandle,
+    drivers: BTreeMap<u64, Arc<dyn ExternalAgentDriver>>,
+}
+
+impl SessionRoute {
+    fn check_owner(&self, key: &ExternalSessionKey) -> Result<(), Fault> {
+        if self.key == *key {
+            Ok(())
+        } else {
+            Err(Fault::new(
+                FaultKind::SessionConfigConflict,
+                "external session already belongs to another host or driver",
+            ))
+        }
+    }
 }
 
 #[derive(Default)]
 struct CloseRoutesState {
-    // Live resolvers retain prefix/tail cleanup and mock close_external_session hooks.
+    // Live resolvers retain prefix/tail cleanup and custom resolver close hooks.
     resolvers: Vec<Weak<dyn ResourceResolver>>,
-    // Per-SessionId map keyed by ExtensionRegistry table id so independent
-    // builders preserve distinct close handles while reloads sharing one builder
-    // update their slot in place. For process drivers this holds only
-    // ProcessTransport (never ProcessExtensionInstance).
-    sessions: BTreeMap<(SessionId, u64), BTreeMap<u64, SessionRouteEntry>>,
+    // Independent builders retain distinct drivers; reloads of one builder
+    // update its slot. A process driver retains transport, not process ownership.
+    sessions: BTreeMap<(SessionId, u64), SessionRoute>,
     // Independent ExtensionKind::Builtin drivers registered across published generations.
     builtins: Vec<Arc<dyn ExternalAgentDriver>>,
 }
 
-#[derive(Default)]
 pub(crate) struct ExternalCloseRoutes {
+    id: u64,
     // Leaf lock: never invoke drivers or resolvers while held.
     state: Mutex<CloseRoutesState>,
+}
+
+impl Default for ExternalCloseRoutes {
+    fn default() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            state: Mutex::default(),
+        }
+    }
 }
 
 fn driver_addr(driver: &Arc<dyn ExternalAgentDriver>) -> usize {
@@ -76,34 +99,69 @@ impl ExternalCloseRoutes {
         }
     }
 
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub(crate) fn prepare_key(
+        &self,
+        driver: &dyn ExternalAgentDriver,
+        host: &HostIncarnation,
+        session_id: &SessionId,
+        remote_generation: u64,
+    ) -> Result<ExternalSessionKey, Fault> {
+        let key = ExternalSessionKey {
+            host_incarnation: host.clone(),
+            driver_id: driver.id().clone(),
+            session_id: session_id.clone(),
+            remote_generation,
+        };
+        let state = self.state.lock().expect("external close routes poisoned");
+        if let Some(route) = state.sessions.get(&(session_id.clone(), remote_generation)) {
+            route.check_owner(&key)?;
+        }
+        Ok(key)
+    }
+
+    /// Commit at dispatch, including a fresh ownership check. If ran under the
+    /// process transport lock, the writer drops the previous driver afterward.
     pub(crate) fn commit_session(
         &self,
         driver: &Arc<dyn ExternalAgentDriver>,
         key: ExternalSessionKey,
-        slot: SessionSlotHandle,
+        builder_id: u64,
     ) -> Result<Option<Arc<dyn ExternalAgentDriver>>, Fault> {
         let mut state = self.state.lock().expect("external close routes poisoned");
-        let slots = state
+        let route = state
             .sessions
             .entry((key.session_id.clone(), key.remote_generation))
-            .or_default();
-        if slots.values().any(|old| old.key != key) {
-            return Err(Fault::new(
-                FaultKind::SessionConfigConflict,
-                "external session already belongs to another host or driver",
-            ));
-        }
-        let source_id = slot.source_id();
-        Ok(slots
-            .insert(
-                source_id,
-                SessionRouteEntry {
-                    key,
-                    driver: driver.clone(),
-                    slot,
-                },
-            )
-            .map(|old| old.driver))
+            .or_insert_with(|| SessionRoute {
+                key: key.clone(),
+                drivers: BTreeMap::new(),
+            });
+        route.check_owner(&key)?;
+        Ok(route.drivers.insert(builder_id, driver.clone()))
+    }
+
+    pub(crate) fn clear_sessions(&self) {
+        let sessions = std::mem::take(
+            &mut self
+                .state
+                .lock()
+                .expect("external close routes poisoned")
+                .sessions,
+        );
+        drop(sessions);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracks(&self, key: &ExternalSessionKey) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .sessions
+            .get(&(key.session_id.clone(), key.remote_generation))
+            .is_some_and(|route| route.key == *key)
     }
 
     pub(crate) fn close_session_generation(&self, session_id: &SessionId, remote_generation: u64) {
@@ -126,7 +184,6 @@ impl ExternalCloseRoutes {
             let tracked: Vec<_> = keys
                 .into_iter()
                 .filter_map(|key| state.sessions.remove(&key))
-                .flat_map(BTreeMap::into_values)
                 .collect();
             let mut live = Vec::new();
             state.resolvers.retain(|weak| {
@@ -139,25 +196,18 @@ impl ExternalCloseRoutes {
             });
             (tracked, live)
         };
-        let mut seen = BTreeSet::new();
-        let mut to_close = Vec::new();
-        for entry in tracked {
-            // Clear the originating builder's table even after its resolver dropped.
-            entry.slot.remove(session_id, entry.key.remote_generation);
-            if seen.insert((driver_addr(&entry.driver), entry.key.clone())) {
-                to_close.push((entry.key, entry.driver));
-            }
-        }
         for resolver in live_resolvers {
-            let _ = catch_unwind(AssertUnwindSafe(|| match generation {
-                Some(generation) => {
-                    resolver.close_external_session_generation(session_id, generation)
-                }
-                None => resolver.close_external_session(session_id),
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                resolver.close_published_external_session(session_id, generation)
             }));
         }
-        for (key, driver) in to_close {
-            let _ = catch_unwind(AssertUnwindSafe(|| driver.close_session(&key)));
+        for route in tracked {
+            let mut seen = BTreeSet::new();
+            for driver in route.drivers.into_values() {
+                if seen.insert(driver_addr(&driver)) {
+                    let _ = catch_unwind(AssertUnwindSafe(|| driver.close_session(&route.key)));
+                }
+            }
         }
     }
 
@@ -173,7 +223,7 @@ impl ExternalCloseRoutes {
                 state
                     .sessions
                     .values()
-                    .flat_map(|slots| slots.values().map(|entry| entry.driver.clone())),
+                    .flat_map(|route| route.drivers.values().cloned()),
             );
             out
         };
@@ -184,9 +234,14 @@ impl ExternalCloseRoutes {
             }
         }
         if result.is_ok() {
-            let mut state = self.state.lock().expect("external close routes poisoned");
-            state.sessions.clear();
-            state.builtins.clear();
+            let removed = {
+                let mut state = self.state.lock().expect("external close routes poisoned");
+                (
+                    std::mem::take(&mut state.sessions),
+                    std::mem::take(&mut state.builtins),
+                )
+            };
+            drop(removed);
         }
         result
     }

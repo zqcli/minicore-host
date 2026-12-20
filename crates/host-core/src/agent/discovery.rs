@@ -3,6 +3,14 @@ use crate::{AgentSummary, SessionListPage, SessionListRequest};
 
 impl AgentOwner {
     pub(crate) fn summary(&self, caller: &CallerContext) -> Result<AgentSummary, Fault> {
+        self.summary_with_sessions(caller, self.list_sessions(caller)?)
+    }
+
+    pub(crate) fn summary_with_sessions(
+        &self,
+        caller: &CallerContext,
+        sessions: Vec<Arc<SessionController>>,
+    ) -> Result<AgentSummary, Fault> {
         let mut summary = self.access.read(caller, || {
             let state = self.state.lock().expect("Agent mutex poisoned");
             let info = &state.info;
@@ -20,7 +28,7 @@ impl AgentOwner {
             })
         })?;
         summary.sessions = self
-            .session_page(caller, &SessionListRequest::default())?
+            .session_page_from(caller, &SessionListRequest::default(), sessions)?
             .items;
         Ok(summary)
     }
@@ -31,7 +39,16 @@ impl AgentOwner {
         request: &SessionListRequest,
     ) -> Result<SessionListPage, Fault> {
         crate::discovery::validate_list_limit(request.limit)?;
-        let children = self.list_sessions(caller)?.into_iter().filter(|child| {
+        self.session_page_from(caller, request, self.list_sessions(caller)?)
+    }
+
+    fn session_page_from(
+        &self,
+        caller: &CallerContext,
+        request: &SessionListRequest,
+        sessions: Vec<Arc<SessionController>>,
+    ) -> Result<SessionListPage, Fault> {
+        let children = sessions.into_iter().filter(|child| {
             request
                 .cursor
                 .as_ref()

@@ -539,8 +539,7 @@ impl Reservation {
                 .close_external_session_generation(&s.id, output.old_remote_generation);
         }));
         let _ = catch_unwind(AssertUnwindSafe(|| s.finish_rebind_post_commit(barrier)));
-        if let Some(mut labels) = output.labels {
-            labels.agent_name = Some(target.name);
+        if let Some(labels) = output.labels {
             host.sync_labels(&labels);
         }
         let receipt = SessionRebindReceipt {

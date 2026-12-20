@@ -1,13 +1,14 @@
 //! Disk-page tests use synthetic previews; branch correctness is covered by
 //! core's native-history tests rather than reconstructed here.
 use super::*;
+use minicore_host_core::SessionTreeNode;
 
-fn nodes(count: usize) -> Vec<TreeIndexNode> {
+fn nodes(count: usize) -> Vec<SessionTreeNode> {
     let mut result = Vec::new();
     let mut parent = None;
     for index in 0..count {
         let turn_id = TurnId::new().unwrap();
-        result.push(TreeIndexNode {
+        result.push(SessionTreeNode {
             turn_id: turn_id.clone(),
             parent,
             prompt: Some(format!("prompt {index}")),
@@ -19,7 +20,7 @@ fn nodes(count: usize) -> Vec<TreeIndexNode> {
     result
 }
 
-fn publish(store: &SessionStore, nodes: &[TreeIndexNode]) -> TreeIndexMeta {
+fn publish(store: &SessionStore, nodes: &[SessionTreeNode]) -> TreeIndexMeta {
     let meta = TreeIndexMeta {
         source: store.tree_index_source().unwrap(),
         records_len: 0,
@@ -44,10 +45,10 @@ fn cold_tree_window_reads_only_requested_pages_and_includes_selected_anchor() {
         .read_tree_page(Some(254), 5)
         .unwrap()
         .unwrap();
-    assert_eq!(page.offset, 254);
+    assert_eq!(page.start_offset, 254);
     assert_eq!(page.nodes, nodes[254..259]);
     let page = fixture.session.read_tree_page(None, 50).unwrap().unwrap();
-    assert_eq!(page.offset, 550);
+    assert_eq!(page.start_offset, 550);
     assert_eq!(page.nodes, nodes[550..600]);
 
     // An unreadable unrelated page does not affect a local window after reopen.
@@ -84,7 +85,7 @@ fn tree_cache_rejects_stale_native_stamp_and_updates_only_tail_page() {
     assert!(fixture.session.read_tree_page(None, 50).unwrap().is_none());
     assert!(!fixture.session.publish_tree_index(&meta).unwrap());
 
-    nodes.push(TreeIndexNode {
+    nodes.push(SessionTreeNode {
         turn_id: TurnId::new().unwrap(),
         parent: nodes.last().map(|node| node.turn_id.clone()),
         prompt: Some("new tail".into()),

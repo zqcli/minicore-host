@@ -241,7 +241,6 @@ impl SessionController {
                 ),
                 std::mem::take(&mut s.inbox),
                 std::mem::take(&mut s.runner.completed),
-                std::mem::take(&mut s.runner.completion_order),
             );
             s.transcript.release_cold_ram();
             s.compactor.last = None;

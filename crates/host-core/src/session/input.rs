@@ -238,7 +238,7 @@ impl SessionController {
                 entry.bootstrap_fit = bootstrap_fit;
             }
             let accepted = self.enqueue_input_locked(&mut state, entry);
-            Ok((accepted, Self::labels_from_state(&state, None)))
+            Ok((accepted, Self::labels_from_state(&state)))
         };
         let ((receipt, record), labels) = match caller {
             Some(c) => self.access.accept_business(c, accept)?,

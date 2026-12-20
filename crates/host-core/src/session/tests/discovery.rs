@@ -248,7 +248,13 @@ async fn settled_delegation_updates_outcome_and_saves_typed_notice() {
         agent_id: parent.session.agent_id(),
         session_id: parent.session.id.clone(),
     };
-    let turn_id = parent.session.state.lock().unwrap().runner.completion_order[0].clone();
+    let turn_id = parent
+        .session
+        .lock()
+        .runner
+        .last_visible_result
+        .clone()
+        .unwrap();
     let origin = ToolCallRef {
         turn_id,
         tool_call_id: ToolCallId::new(call).unwrap(),

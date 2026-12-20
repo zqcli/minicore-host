@@ -201,7 +201,7 @@ async fn writer(
                 if let Some(on_dispatch) = on_dispatch {
                     match on_dispatch() {
                         Ok(replaced) => {
-                            dropped_after_lock = Some(replaced);
+                            dropped_after_lock = replaced;
                         }
                         Err(fault) => {
                             let entry = pending.remove(&id).expect("checked pending entry");

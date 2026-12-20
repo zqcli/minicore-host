@@ -1,6 +1,7 @@
 //! Read-only tree projection and independently owned fork result.
-use minicore_host_protocol::{SessionIdentity, SessionRef, TurnId};
+use minicore_host_protocol::{SessionIdentity, SessionRef, SessionTreeRequest, TurnId};
 use serde::{Deserialize, Serialize};
+use std::ops::Range;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -20,6 +21,37 @@ pub struct SessionTreeData {
     pub start_offset: u64,
     pub nodes: Vec<SessionTreeNode>,
     pub next_offset: Option<u64>,
+}
+
+impl SessionTreeData {
+    pub(crate) fn page(
+        selected: Option<TurnId>,
+        start_offset: u64,
+        total: u64,
+        nodes: Vec<SessionTreeNode>,
+    ) -> Self {
+        let end = start_offset + nodes.len() as u64;
+        Self {
+            selected,
+            start_offset,
+            nodes,
+            next_offset: (end < total).then_some(end),
+        }
+    }
+}
+
+/// With no explicit offset, end the page at the current anchor.
+pub(crate) fn page_range(
+    request: SessionTreeRequest,
+    selected_offset: Option<u64>,
+    total: u64,
+) -> Range<u64> {
+    let limit = u64::from(request.limit);
+    let start = request
+        .offset
+        .unwrap_or_else(|| selected_offset.unwrap_or(0).saturating_sub(limit - 1))
+        .min(total);
+    start..start.saturating_add(limit).min(total)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
