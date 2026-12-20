@@ -1,12 +1,19 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.26.2` · **Updated**: `2026-12-19`
+> - **Baseline**: `0.26.3` · **Updated**: `2026-12-19`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
 
 ## [Unreleased]
+
+## [0.26.3] - 2026-12-19
+
+- Refactored the Responses streaming decoder and request/replay adapter in `minicore-host-provider` to match `pi`'s event-consumer design: two-stage open-world JSON dispatch by `type`, `BTreeMap<usize, Slot>` indexing by `output_index` with lazy `output_item.done` slot creation, removal of the brittle `Part` sub-state machine, and explicit static diagnostic failure reasons.
+- Accepted `response.completed` / `response.done` with empty `output: []` once streamed items have finished (matching OpenAI Codex WSS/SSE streams), backfilled missing `encrypted_content` from `completed.output` when present (Azure OpenAI), mapped `response.incomplete` with `reason = "max_output_tokens"` to `ModelFinishReason::Length` when no tool calls or unfinished web searches are present and valid output was produced, and accepted UTF-8 binary WebSocket frames.
+- Made Responses wire fields open-world (`phase`, `SearchAction`, `SearchSource`, verbatim JSON `reasoning` replay items, empty `encrypted_content` normalization, idempotent `web_search_call` progress), clamped `max_output_tokens` to at least `16`, sanitized cross-source `call_id` / `message.id` / `fc_` tool item IDs, and degraded non-portable replay metadata safely to canonical history.
+- Preserved MiniCore's delivery-state boundary (`NotStarted` / `Started` / `Unknown`), unfinished-tool-call rejection, zero-output completion rejection, credential redaction, and stateless full-`input` WebSocket pooling.
 
 ## [0.26.2] - 2026-12-19
 
