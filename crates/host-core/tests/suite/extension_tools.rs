@@ -2473,12 +2473,16 @@ async fn cancelling_compaction_queued_behind_tool_is_confirmed_unsent() {
     stop_fixture(&host, &caller).await;
 }
 
+// These tests drive budget expiry with virtual time. Leave real scheduling
+// room for the peer subprocess and its IPC on loaded runners.
+const PROCESS_BUDGET_MS: u64 = 5_000;
+
 fn budget_directory(mode: &str) -> Directory {
     let dir = driver_directory(mode);
     let path = dir.root.path().join("config/agents/test.json");
     let mut agent: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    agent["session_defaults"]["execution"] = json!({"model_timeout_ms":250});
+    agent["session_defaults"]["execution"] = json!({"model_timeout_ms": PROCESS_BUDGET_MS});
     if mode == "budget" {
         agent["session_defaults"]["execution"]["approval"] = json!("ask");
     }
@@ -2504,7 +2508,7 @@ async fn peer_and_host_tool_approval_both_pause_the_turn_budget() {
         .unwrap();
     send(&host, &caller, &target, "approve");
     for name in ["peer", NAME] {
-        let interaction_id = tokio::time::timeout(Duration::from_secs(5), async {
+        let interaction_id = tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 let state = states.snapshot().unwrap().data;
                 if let Some(pending) = state.pending_interactions.first() {
@@ -2515,9 +2519,9 @@ async fn peer_and_host_tool_approval_both_pause_the_turn_budget() {
             }
         })
         .await
-        .unwrap();
+        .unwrap_or_else(|_| panic!("timed out waiting for {name} approval"));
         tokio::task::yield_now().await;
-        advance_budget(400).await;
+        advance_budget(PROCESS_BUDGET_MS + 400).await;
         host.answer_interaction(
             &caller,
             InteractionAnswerRequest {
@@ -2544,11 +2548,12 @@ async fn ordinary_deltas_do_not_restart_the_turn_budget() {
     let target = only_target(&host, &caller);
     send(&host, &caller, &target, "go");
     wait_for_event(&signal, "first").await;
-    advance_budget(150).await;
+    let part = PROCESS_BUDGET_MS * 3 / 5;
+    advance_budget(part).await;
     steer(&host, &caller, &target);
     wait_for_event(&signal, "second").await;
     tokio::time::pause();
-    tokio::time::advance(Duration::from_millis(150)).await;
+    tokio::time::advance(Duration::from_millis(part)).await;
     // Keep virtual time fixed below a restarted deadline until the peer
     // acknowledges cancellation. A wall-clock watchdog only bounds failures.
     let watchdog = std::time::Instant::now();
