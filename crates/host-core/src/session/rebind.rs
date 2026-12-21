@@ -220,6 +220,10 @@ impl SessionController {
             require_barrier(&s, barrier_id)?;
             !s.transcript.loaded
         };
+        {
+            let _io = self.metadata_lock.lock().await;
+            self.protect_remote(None).await?;
+        }
         let loaded = if needs_load {
             Some(self.backend.load().await?)
         } else {
@@ -274,7 +278,6 @@ impl SessionController {
                 instructions: true,
             };
             r.data.external_continuity = ExternalContinuity::None {};
-            r.external_recovery = None;
             r.data.external_context = None;
             r.data.legacy_origin = legacy_origin(&s, verified_eof);
             r
@@ -369,7 +372,7 @@ impl SessionController {
             role: true,
             instructions: true,
         };
-        let old_remote_generation = s.external.invalidate();
+        let old_remote_generation = s.external.retire_generation();
         s.binding_epoch += 1;
         s.metadata.record_base = saved_record;
         s.metadata.rebind_candidate = None;
@@ -457,7 +460,7 @@ impl SessionController {
                 s.info.config = record.data.effective_config.clone();
                 s.legacy_origin = record.data.legacy_origin.clone();
                 s.compactor.prompt_inheritance = record.data.prompt_inheritance;
-                Some(s.external.invalidate())
+                Some(s.external.retire_generation())
             } else {
                 None
             };

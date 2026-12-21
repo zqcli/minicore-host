@@ -30,6 +30,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Copy)]
 pub(crate) enum ProjectionScope {
     PriorToTurn { end_record_exclusive: usize },
+    StrictBootstrap { end_record_exclusive: usize },
     CurrentModelRequest { current_loop_id: LoopId },
     Preview { end_record_exclusive: usize },
 }
@@ -59,8 +60,12 @@ pub(crate) fn select_history<'a>(
     scope: ProjectionScope,
     history_scope: HistoryScope,
 ) -> Result<Selection<'a>, PromptError> {
+    let strict = matches!(scope, ProjectionScope::StrictBootstrap { .. });
     let (end, current) = match scope {
         ProjectionScope::PriorToTurn {
+            end_record_exclusive,
+        }
+        | ProjectionScope::StrictBootstrap {
             end_record_exclusive,
         }
         | ProjectionScope::Preview {
@@ -115,6 +120,14 @@ pub(crate) fn select_history<'a>(
                 remote_delivery,
                 ..
             } if current.is_none() => {
+                // A subsequent session/new must not retry a failed prompt. Completed
+                // native and steered Turns remain valid history even with unknown delivery.
+                if strict
+                    && *outcome != TurnOutcome::Completed
+                    && *remote_delivery != Some(RemoteDeliveryState::Delivered)
+                {
+                    continue;
+                }
                 // A turn-level acknowledgement cannot prove delivery of later
                 // steering inputs; no per-steer acknowledgement is persisted.
                 let status = match remote_delivery {
@@ -136,7 +149,7 @@ pub(crate) fn select_history<'a>(
     let mut provenance = InputProvenance::default();
     #[cfg(test)]
     let mut canonical = 0;
-    let coverage = if let Some(record) = marker {
+    let mut coverage = if let Some(record) = marker {
         items.push(SelectedItem {
             record,
             delivery: None,
@@ -161,21 +174,29 @@ pub(crate) fn select_history<'a>(
             segment += 1;
             last_turn = turn;
         }
-        let status = match &record.entry {
-            HistoryEntry::Input { turn_id, .. } => current.is_none().then(|| {
-                delivery
-                    .get(turn_id)
-                    .copied()
-                    .unwrap_or(InputDeliveryStatus::Unknown)
-            }),
-            HistoryEntry::Runtime { .. } | HistoryEntry::Partial { .. } => None,
+        let partial = match &record.entry {
+            HistoryEntry::Input { .. } | HistoryEntry::Runtime { .. } => false,
+            HistoryEntry::Partial { .. } => true,
             _ => continue,
         };
-        let partial = matches!(record.entry, HistoryEntry::Partial { .. });
         if covered > 0 {
             covered -= u64::from(!partial);
             continue;
         }
+        let status = if let HistoryEntry::Input { turn_id, .. } = &record.entry
+            && current.is_none()
+        {
+            match delivery.get(turn_id).copied() {
+                // Also exclude interrupted Turns with no terminal record.
+                None | Some(InputDeliveryStatus::NotDispatched) if strict => {
+                    coverage = ExternalHistoryCoverage::Unknown {};
+                    continue;
+                }
+                status => Some(status.unwrap_or(InputDeliveryStatus::Unknown)),
+            }
+        } else {
+            None
+        };
         #[cfg(test)]
         if current.is_none() && !partial {
             provenance.record(canonical, &record.entry);

@@ -1,7 +1,7 @@
 # Error Codes & Diagnostic Taxonomy
 
 > - **Purpose**: Authoritative registry of all MiniCore `FaultKind` error codes (`1xxx–4xxx`), `FaultDetails` schemas, client `CallError` mappings, internal-to-public error boundaries, and `diagnostic_id` log correlation.
-> - **Baseline**: `0.26.1` · **Updated**: `2026-12-19`
+> - **Baseline**: `0.26.8` · **Updated**: `2026-12-21`
 > - **Update when**: Adding or modifying any `FaultKind`, `FaultClass`, `FaultDetails` schema, `allows_retry_after_ms` flag, or `CallError` mapping in [`crates/host-protocol/src/fault.rs`](../crates/host-protocol/src/fault.rs). Keep normative error-handling semantics in [SPEC.md](../SPEC.md#11-异常与错误处理).
 
 ## Table of Contents
@@ -119,9 +119,9 @@ Total registered leaves: **82**.
 | `3301` | `SESSION_HISTORY_WRITE_FAILED` | `HistoryWrite` | No | Appending or syncing `history.jsonl` failed (`stage: "write" \| "sync"`); Session blocks further unsafe writes |
 | `3302` | `SESSION_HISTORY_LOAD_FAILED` | `HistoryLoad` | No | Reading or validating `history.jsonl` failed (corrupt/truncated record), with `line`/`byte_offset` when known |
 | `3303` | `SESSION_HISTORY_CAPACITY_EXCEEDED` | None | No | Projected history and prompt exceed target wire frame or context capacity without silent truncation |
-| `3304` | `SESSION_TREE_UNSUPPORTED` | None | No | Tree branch selection is unsupported in the Session's current external continuity state without explicit reset |
-| `3401` | `SESSION_CONFIG_INVALID` | None | No | Session configuration, overrides, fork/tree selection, or model preference failed validation |
-| `3402` | `SESSION_CONFIG_CONFLICT` | None | No | Session configuration update conflicts with current revision or immutable constraints |
+| `3304` | `SESSION_TREE_UNSUPPORTED` | None | No | Tree selection requires explicit reset for a replaceable remote conversation. Pending or bound strict conversations reject in-place selection even with reset; use `/new` or `/fork` |
+| `3401` | `SESSION_CONFIG_INVALID` | None | No | Session configuration, overrides, fork/tree selection, or model preference failed validation; includes forbidden strict reset and incompatible recovery identity. Host retains the binding |
+| `3402` | `SESSION_CONFIG_CONFLICT` | None | No | Session configuration conflicts with current revision or immutable constraints, or a strict remote creation remains unresolved and blocks another creation |
 | `3403` | `SESSION_RESOURCE_MISSING` | None | No | Required execution resource (configured model, provider, toolset, or runtime executor) is unavailable |
 | `3404` | `SESSION_BINDING_CONFLICT` | None | No | Session Agent binding revision does not match the caller's expected binding revision |
 | `3405` | `SESSION_REBIND_PREVIEW_STALE` | None | No | Session, Agent, Host, or history state drifted after `session.rebind.preview`; re-preview before committing |
@@ -166,6 +166,13 @@ Total registered leaves: **82**.
 | `4299` | `TURN_MODEL_UPSTREAM_UNCLASSIFIED` | `Upstream` | No | Confirmed upstream rejection (`http_status >= 400` or upstream `provider_type`/`provider_code`, including `InvalidRequest` and `ContextOverflow`) or malformed/unexpected upstream response not matched to `4201–4206` / `4211`; actual upstream message is passed through in `Fault.message` |
 | `4301` | `TURN_EXTERNAL_SESSION_NOT_FOUND` | None | No | External Agent backend explicitly confirmed that the referenced remote session no longer exists or its resume domain no longer matches |
 | `4999` | `TURN_INTERNAL_UNEXPECTED` | None | No | Unexpected internal Turn failure: Runtime/provider/tool panic, tool infrastructure/cleanup failure (`ToolError::Internal`/`Panicked`), or internal invariant violation |
+
+AGY returns explicit ACP upstream errors as `4299`, preserving the original
+`message` in `Fault.message` except for credential redaction. Do not expose the
+RPC `data` object or reclassify errors by message text. Local disconnects and
+timeouts remain `4211`. Neither code establishes prompt delivery or permits
+automatic replay. Only definitive rejection of `session/new` releases its
+creation reservation; an unknown outcome leaves it in place.
 
 ---
 

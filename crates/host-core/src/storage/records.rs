@@ -228,17 +228,28 @@ pub struct SessionRecord {
     pub data: SessionData,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) external_recovery: Option<ExternalRecovery>,
+    /// Written before session/new. Only its initiating Turn can resolve it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) external_creation: Option<ExternalCreation>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ExternalCreation {
+    pub source: AgentSource,
+    pub scope: String,
+    pub turn_id: TurnId,
 }
 
 /// Independent of transcript coverage: survives withdrawal of a confirmed checkpoint.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ExternalRecovery {
+    /// Empty only for an unbound 0.25 AGY identity; never a usable profile.
     pub scope: String,
     pub reference: minicore_host_protocol::ExternalSessionRef,
-    pub binding_revision: BindingRevision,
-    pub route_generation: u64,
 }
+
 /// A field follows the Agent until the Session explicitly sets it, even to the same value.
 /// Older records have no provenance, so keep their saved prompt fields intact.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -328,6 +339,7 @@ impl SessionRecord {
             agent_id,
             data,
             external_recovery: None,
+            external_creation: None,
         }
     }
 }

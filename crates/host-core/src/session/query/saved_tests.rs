@@ -561,7 +561,6 @@ async fn failed_route_append_after_remote_reset_does_not_restore_remote() {
     );
     let state = fixture.session.lock();
     assert_eq!(state.external.current(), &ExternalContinuity::None {});
-    assert_eq!(state.external.invalidation_epoch, 1);
     assert_eq!(state.external.next_remote_generation, 1);
     assert_eq!(state.transcript.tree.selected(), Some(&original));
     assert_eq!(state.transcript.tree.generation(), 0);

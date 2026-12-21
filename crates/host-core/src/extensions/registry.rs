@@ -485,6 +485,28 @@ impl ExtensionRegistry {
     pub fn driver(&self, id: &ExternalAgentId) -> Option<&dyn ExternalAgentDriver> {
         self.packages.get(id.as_str())?.driver.as_deref()
     }
+    // Profile lookup is local metadata work, not admission to the old process.
+    pub(crate) fn recovery_scope(
+        &self,
+        config: &minicore_host_protocol::SessionConfig,
+        exclusions: &crate::ToolEnvironmentExclusions,
+    ) -> Result<Option<String>, Fault> {
+        let AgentSource::External(id) = &config.source else {
+            return Ok(None);
+        };
+        let package = self.packages.get(id.as_str());
+        if let Some(driver) = package.and_then(RegisteredPackage::lifecycle_driver) {
+            return driver.recovery_scope(config.external_agent.as_deref(), exclusions);
+        }
+        // Disabled process packages have no live driver and no scoped recovery SPI.
+        if package.is_some_and(|p| p.description.kind == ExtensionKind::Process) {
+            return Ok(None);
+        }
+        Err(Fault::new(
+            FaultKind::SessionResourceMissing,
+            format!("external agent driver {id} is not registered"),
+        ))
+    }
     pub(crate) fn require(
         &self,
         source: &AgentSource,

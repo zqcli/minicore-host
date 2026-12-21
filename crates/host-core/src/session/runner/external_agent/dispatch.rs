@@ -5,7 +5,7 @@ use crate::session::history_projection::{
     select_history,
 };
 
-fn interrupted() -> Fault {
+pub(super) fn interrupted() -> Fault {
     err(
         FaultKind::TurnModelRequestFailed,
         "external Turn interrupted before dispatch",
@@ -31,58 +31,6 @@ fn resume(
     turn.coverage = Some(coverage);
     turn.resume = restore_if_unsent;
     turn.register_remote(reference);
-}
-
-impl SessionExternalAgentSink {
-    pub(super) async fn save_recovery(&self, reference: ExternalSessionRef) -> Result<(), Fault> {
-        let scope = self.resources.runner.recovery_scope();
-        if scope.is_none()
-            || self.resources.capabilities.resume_capability != ExternalResumeCapability::Durable
-        {
-            return Err(source_mismatch());
-        }
-        let _io = self.session.metadata_lock.lock().await;
-        let recovery = {
-            let mut state = self.session.lock();
-            let active = state
-                .runner
-                .active
-                .as_ref()
-                .filter(|a| {
-                    a.info.id == self.turn_id
-                        && a.external_current(&state)
-                        && a.info.state == TurnState::Running
-                        && !self.cancellation.is_cancelled()
-                })
-                .ok_or_else(interrupted)?;
-            if !continuity::valid_reference(&self.resources, &active.info.config.source, &reference)
-            {
-                return Err(source_mismatch());
-            }
-            let recovery = ExternalRecovery::bind(&state, &reference, scope)?;
-            let turn = &mut state
-                .runner
-                .active
-                .as_mut()
-                .expect("owned Turn")
-                .external_turn;
-            turn.register_remote(reference);
-            if turn.identity_conflict {
-                return Err(source_mismatch());
-            }
-            if state.external.recovery.is_some() {
-                return Ok(());
-            }
-            recovery
-        };
-        self.session
-            .save_external_checkpoint(ExternalCheckpoint::unconfirmed(recovery))
-            .await?;
-        if self.cancellation.is_cancelled() {
-            return Err(interrupted());
-        }
-        Ok(())
-    }
 }
 
 // Setup has no business input, including the current-input footer of a text bootstrap.
@@ -122,7 +70,8 @@ fn bootstrap(
         )
     };
     // The frame serializer may consult live team/prompt owners; invoke it outside the Session lock.
-    let (entries, tree, start_record, history_scope, bootstrap_fit) = {
+    let strict = resources.runner.recovery_scope().is_some();
+    let (entries, tree, start_record, history_scope, bootstrap_fit, origin) = {
         let state = session.lock();
         let active = state.runner.active.as_ref().expect("owned Turn");
         (
@@ -131,17 +80,52 @@ fn bootstrap(
             active.start_record,
             active.history_scope,
             active.bootstrap_fit,
+            strict.then(|| {
+                (
+                    active.info.config.source.clone(),
+                    state.transcript.inherited_len,
+                    state.legacy_origin.clone(),
+                    state.info.binding_revision == 0 && state.info.forked_from.is_none(),
+                )
+            }),
         )
     };
-    let selection = select_history(
-        &entries,
-        &tree,
+    let scope = if let Some((source, inherited, legacy, original_owner)) = origin {
+        // Only a strict Fresh candidate needs this check. Search the physical journal,
+        // not just the current route: switching branches cannot undo a dispatch.
+        let own = entries
+            .get(inherited as usize..start_record)
+            .ok_or_else(invalid)?;
+        if own.iter().rev().any(|record| {
+            matches!(
+                record.entry,
+                HistoryEntry::TurnFinished {
+                    remote_delivery: Some(
+                        RemoteDeliveryState::Delivered
+                            | RemoteDeliveryState::UncertainOrInterrupted
+                    ),
+                    ..
+                } | HistoryEntry::Runtime { .. }
+                    | HistoryEntry::Partial { .. }
+                    | HistoryEntry::ExternalCompaction { .. }
+            ) && transcript::resolve_record_execution(record, legacy.as_ref())
+                // As in fork export, only the original owner can attribute pre-origin rows.
+                .map_or(original_owner, |execution| execution.source == source)
+        }) {
+            return Err(err(
+                FaultKind::SessionConfigConflict,
+                "prior external dispatch has no recoverable session ID; use /new or /fork",
+            ));
+        }
+        ProjectionScope::StrictBootstrap {
+            end_record_exclusive: start_record,
+        }
+    } else {
         ProjectionScope::PriorToTurn {
             end_record_exclusive: start_record,
-        },
-        history_scope,
-    )
-    .map_err(|_| invalid())?;
+        }
+    };
+    let selection = select_history(&entries, &tree, scope, history_scope).map_err(|_| invalid())?;
     if selection.items.is_empty() {
         return Ok((ExternalTurnHistoryMode::Fresh, selection.coverage));
     }
@@ -210,13 +194,24 @@ impl SessionController {
     ) -> Result<bool, Fault> {
         let instance = resources.runner.extension_instance_id();
         let scope = resources.runner.recovery_scope();
-        if scope.is_some()
-            && resources.capabilities.resume_capability != ExternalResumeCapability::Durable
-        {
+        if scope.is_some_and(|s| {
+            s.trim().is_empty()
+                || resources.capabilities.resume_capability != ExternalResumeCapability::Durable
+        }) {
             return Err(source_mismatch());
         }
         let _io = self.metadata_lock.lock().await;
-        let (checkpoint, valid) = {
+        if self.lock().external.unscoped_recovery() {
+            self.protect_remote(None).await?;
+        }
+        // A prior binding write was published without a confirmed directory sync.
+        // Confirm it before letting another strict Turn enter the driver.
+        if scope.is_some() && self.lock().metadata.recovery_needs_sync {
+            let record = self.lock().metadata.record_base.clone();
+            self.save_record(record).await?;
+            self.lock().metadata.recovery_needs_sync = false;
+        }
+        let (checkpoint, valid, promotion) = {
             let mut state = self.lock();
             let active = state
                 .runner
@@ -224,52 +219,51 @@ impl SessionController {
                 .as_ref()
                 .filter(|a| a.info.id == req.turn_id && a.external_current(&state))
                 .ok_or_else(interrupted)?;
-            if !state.external.has_remote() {
-                return Ok(false);
+            let source = &active.info.config.source;
+            if state.external.creation.is_some()
+                && (scope.is_some() || state.external.protects_source(source))
+            {
+                return Err(creation_unknown());
             }
-            if active.history_scope == HistoryScope::FullRawRoute {
-                return Err(err(
-                    FaultKind::SessionConfigInvalid,
-                    "full_raw_route requires reset_remote: true before resuming an external session",
-                ));
-            }
-            let mut checkpoint = ExternalCheckpoint::current(&state);
+            let checkpoint = ExternalCheckpoint::current(&state);
             let ExternalContinuity::Confirmed { reference, .. } = &checkpoint.continuity else {
-                let saved = checkpoint.recovery.ok_or_else(source_mismatch)?;
-                if !continuity::valid_reference(
-                    resources,
-                    &active.info.config.source,
-                    &saved.reference,
-                ) {
-                    return Err(source_mismatch());
+                if let Some(saved) = &state.external.recovery
+                    && (scope.is_some() || &saved.reference.external_agent == source)
+                {
+                    if !continuity::valid_reference(resources, source, &saved.reference) {
+                        return Err(source_mismatch());
+                    }
+                    ExternalRecovery::bind(&state, &saved.reference, scope)?;
+                    state.external.check_replay(source, active.history_scope)?;
+                    let reference = saved.reference.clone();
+                    resume(
+                        &mut state,
+                        req,
+                        reference,
+                        ExternalHistoryCoverage::Unknown {},
+                        None,
+                    );
                 }
-                ExternalRecovery::bind(&state, &saved.reference, scope)?;
-                resume(
-                    &mut state,
-                    req,
-                    saved.reference,
-                    ExternalHistoryCoverage::Unknown {},
-                    None,
-                );
                 return Ok(false);
             };
-            let valid = checkpoint.valid_prefix(&state, active.start_record)
-                && resources.capabilities.accepts_checkpoint(
-                    &active.info.config.source,
-                    &resources.resume_domain,
-                    instance,
-                    reference,
-                    checkpoint.instance,
-                );
-            if scope.is_some() && !valid {
+            state.external.check_replay(source, active.history_scope)?;
+            let compatible = resources.capabilities.accepts_checkpoint(
+                source,
+                &resources.resume_domain,
+                instance,
+                reference,
+                checkpoint.instance,
+            );
+            if scope.is_some() && !compatible {
                 return Err(source_mismatch());
             }
-            checkpoint.recovery = ExternalRecovery::bind(&state, reference, scope)?;
-            (checkpoint, valid)
+            let promotion = ExternalRecovery::bind(&state, reference, scope)?;
+            let valid = compatible && checkpoint.valid_prefix(&state, active.start_record);
+            (checkpoint, valid, promotion)
         };
-        self.save_external_checkpoint(ExternalCheckpoint::unconfirmed(checkpoint.recovery.clone()))
+        self.save_external_checkpoint(ExternalCheckpoint::unconfirmed(promotion))
             .await?;
-        if !valid {
+        if !valid && scope.is_none() {
             return Ok(true);
         }
         let mut state = self.lock();
@@ -283,8 +277,12 @@ impl SessionController {
                 &mut state,
                 req,
                 reference.clone(),
-                *coverage,
-                Some(checkpoint),
+                if valid {
+                    *coverage
+                } else {
+                    ExternalHistoryCoverage::Unknown {}
+                },
+                valid.then_some(checkpoint),
             );
         }
         Ok(false)
@@ -310,11 +308,10 @@ impl SessionController {
                     "remote session missing after possible dispatch; input was not resent",
                 ));
             }
-            let old = state.external.invalidate();
+            let old = state.external.retire_generation();
             let state = &mut *state;
             let active = state.runner.active.as_mut().expect("owned Turn");
             active.external_turn = ExternalTurnState::default();
-            active.turn_invalidation_epoch = state.external.invalidation_epoch;
             active.remote_generation = state.external.next_remote_generation;
             active.info.context_used_tokens = None;
             active.info.context_window_tokens = None;
@@ -418,7 +415,12 @@ impl SessionController {
                     ExternalPrepareOutcome::Ready => (),
                     ExternalPrepareOutcome::Failed(fault) => return Err(fault),
                     ExternalPrepareOutcome::RemoteSessionNotFound { reason } => {
-                        return Err(err(FaultKind::TurnModelRequestFailed, reason));
+                        let kind = if resources.runner.recovery_scope().is_some() {
+                            FaultKind::TurnExternalSessionNotFound
+                        } else {
+                            FaultKind::TurnModelRequestFailed
+                        };
+                        return Err(err(kind, reason));
                     }
                 }
             }

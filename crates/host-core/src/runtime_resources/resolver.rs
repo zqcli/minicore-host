@@ -420,6 +420,14 @@ impl ResourceResolver for ProductionResources {
         })
     }
 
+    fn external_recovery_scope(
+        &self,
+        config: &SessionConfig,
+        exclusions: &crate::ToolEnvironmentExclusions,
+    ) -> Result<Option<String>, Fault> {
+        self.extensions.recovery_scope(config, exclusions)
+    }
+
     fn external_resume_binding(
         &self,
         source: &AgentSource,

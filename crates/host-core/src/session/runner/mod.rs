@@ -34,11 +34,11 @@ pub(in crate::session) struct ProcessLocalContinuity {
 }
 
 pub(in crate::session) struct ExternalAgentState {
+    pub(in crate::session) creation: Option<crate::storage::ExternalCreation>,
     pub(in crate::session) recovery: Option<crate::storage::ExternalRecovery>,
     pub(in crate::session) continuity: ExternalContinuity,
     pub(in crate::session) process_local: Option<ProcessLocalContinuity>,
     pub(in crate::session) next_remote_generation: u64,
-    pub(in crate::session) invalidation_epoch: u64,
     pub(in crate::session) context: Option<ExternalContextSnapshot>,
 }
 impl Default for ExternalAgentState {
@@ -46,30 +46,58 @@ impl Default for ExternalAgentState {
         Self {
             continuity: ExternalContinuity::None {},
             recovery: None,
+            creation: None,
             process_local: None,
             next_remote_generation: 0,
-            invalidation_epoch: 0,
             context: None,
         }
     }
 }
 impl ExternalAgentState {
+    pub(in crate::session) fn protected(&self) -> bool {
+        self.creation.is_some() || self.recovery.is_some()
+    }
+    fn unscoped_recovery(&self) -> bool {
+        self.recovery.as_ref().is_some_and(|r| r.scope.is_empty())
+    }
+    pub(in crate::session) fn protects_source(&self, source: &AgentSource) -> bool {
+        self.creation.as_ref().is_some_and(|c| &c.source == source)
+            || self
+                .recovery
+                .as_ref()
+                .is_some_and(|r| &r.reference.external_agent == source)
+    }
     pub(in crate::session) fn has_remote(&self) -> bool {
-        self.recovery.is_some() || matches!(self.current(), ExternalContinuity::Confirmed { .. })
+        self.protected() || matches!(self.current(), ExternalContinuity::Confirmed { .. })
+    }
+    pub(in crate::session) fn check_replay(
+        &self,
+        source: &AgentSource,
+        scope: HistoryScope,
+    ) -> Result<(), Fault> {
+        if scope == HistoryScope::FullRawRoute
+            && (self.protects_source(source)
+                || matches!(self.current(), ExternalContinuity::Confirmed { .. }))
+        {
+            return Err(err(
+                FaultKind::SessionConfigInvalid,
+                if self.protects_source(source) {
+                    "cannot replay the full route into a bound remote session; use /new or /fork"
+                } else {
+                    "full raw replay requires a replaceable remote session and reset_remote; use /new or /fork"
+                },
+            ));
+        }
+        Ok(())
     }
     pub(in crate::session) fn current(&self) -> &ExternalContinuity {
         self.process_local
             .as_ref()
             .map_or(&self.continuity, |local| &local.continuity)
     }
-    pub(in crate::session) fn invalidate(&mut self) -> u64 {
-        self.recovery = None;
-        self.retire_generation()
-    }
     pub(in crate::session) fn retire_generation(&mut self) -> u64 {
         let old = self.next_remote_generation;
         self.next_remote_generation += 1;
-        self.invalidation_epoch += 1;
         self.continuity = ExternalContinuity::None {};
         self.process_local = None;
         self.context = None;
@@ -79,7 +107,6 @@ impl ExternalAgentState {
 
 pub(in crate::session) struct ActiveTurn {
     pub(in crate::session) binding_revision: BindingRevision,
-    pub(in crate::session) turn_invalidation_epoch: u64,
     pub(in crate::session) remote_generation: u64,
     pub(in crate::session) external_turn: external_agent::ExternalTurnState,
     pub(in crate::session) replay_origin: Option<ReplayOrigin>,
@@ -419,7 +446,6 @@ impl SessionController {
                 });
                 s.runner.active = Some(ActiveTurn {
                     binding_revision: s.binding.binding_revision,
-                    turn_invalidation_epoch: s.external.invalidation_epoch,
                     remote_generation: binding.remote_generation,
                     external_turn: Default::default(),
                     replay_origin: match &resources {

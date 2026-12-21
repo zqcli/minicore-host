@@ -111,11 +111,17 @@ impl SessionController {
             let mut state = self.lock();
             let revision = Self::check_binding(&state, request.binding)?;
             tree_idle(&state)?;
+            if state.external.protected() {
+                return Err(err(
+                    FaultKind::SessionTreeUnsupported,
+                    "cannot change the route of a bound remote session; use /new or /fork",
+                ));
+            }
             let reset = state.info.config.source.is_external() && state.external.has_remote();
             if reset && !request.reset_remote {
                 return Err(err(
                     FaultKind::SessionTreeUnsupported,
-                    "selecting another route requires resetting the remote session",
+                    "selecting another route requires a replaceable remote session and reset_remote; use /new or /fork",
                 ));
             }
             state.runner.preparing = true;
@@ -154,6 +160,11 @@ impl SessionController {
         binding_revision: BindingRevision,
         remote_reset: bool,
     ) -> Result<SessionTreeSelectionData, Fault> {
+        if request.reset_remote && !remote_reset {
+            let _io = self.metadata_lock.lock().await;
+            self.protect_remote(Some(FaultKind::SessionTreeUnsupported))
+                .await?;
+        }
         let needs_load = self.lock().transcript.records.is_none();
         let loaded = if needs_load {
             Some(self.backend.load().await?)

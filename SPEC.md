@@ -1,5 +1,5 @@
 > - **Purpose**: Normative backend, object-ownership, execution, and protocol specification (single source of truth for Host semantics).
-> - **Baseline**: `0.26.5` (design `v4.11.22`) · **Updated**: `2026-12-21`
+> - **Baseline**: `0.26.8` (design `v4.11.22`) · **Updated**: `2026-12-21`
 > - **Update when**: Changing any protocol schema, ownership boundary, Turn/delegation/tree rule, persistence semantics, or acceptance invariant. Keep operational config details in `docs/guide.md`.
 
 **设计基线：v4.11.22｜2026-12-03。** Host 管理自身与直属对象，其他 Host 的连接与调用归工具。对象按直接归属标识，会话内操作复用已有 Session 调用上下文；普通消息正文仅为 text。异步委派采用 DSH 模式：启动工具返回受理事实后结束，子 Session 独立执行，最终结果作为新消息通知原直接父方。主会话与委派子会话遵循统一的权威运行生命周期状态 `SessionStatus`（`idle`／`running`／`waiting_input`／`paused`／`compacting`／`blocked`／`closing`／`closed`）与正交的 `last_outcome`（`completed`／`failed`／`cancelled`）：每轮 Turn 结束后会话回到 `idle` 并保留完整上下文，随时可接受后续消息；仅显式关闭（`closed`）或内存 LRU 回收（`released`）后不可再投递。SessionController 通过可复用的 `InputLanes` 抽象分别持有独立的 User 队列（`next_step` / `next_turn`）与 Agent 队列（`agent_next_step` / `agent_next_turn`），由既有任务唯一驱动完整 Turn，并保持人工优先消费顺序；同 workspace 的内部 Runtime 提供模型调用和工具执行原语。`MessageSource::Agent` 由 Host 权威补齐 `member`、`agent_name`、`role`、`relation` 与 `message_kind`，Agent 来源的 `Input context` 额外附带 `mode` 与 `received_at`。`AgentSummary` 与 `SessionSummary` 暴露 `role`、`status`、`last_outcome` 与双通道排队计数。模型响应结束、Turn 结束和子执行结束分别表达。核心流程保留明确的状态、交接与竞争边界；辅助接口首版提供实际对接所需的基本功能。回执、事件、状态、读取、持久记录、执行交接、配置、错误与交互共用已有身份和类型定义，各自表达对应事实。
@@ -1190,8 +1190,11 @@ Host 运行环境的装配代码登记可用工具模块，复用同一声明供
 #### 外部 Agent 进程驱动
 
 - `remote_generation` 隔离同一 Session 的远端会话代。`ExternalContinuity` 只取 `None` 或 `Confirmed`；持久会话在派发前先持久化失效屏障，结算后才可确认连续性。`driver.session.prepare` 独立探测恢复，不投递用户输入。
-- 要求原会话的持久恢复驱动（AGY）在首次写入业务输入前须等待 `persist_recovery` 成功。持久 Session 在 `session.json` 顶层以可选 `external_recovery` 保存远端引用、`binding_revision`、`route_generation` 和驱动提供的非敏感 `scope`（AGY 的实际配置目录与应用数据子目录）。恢复和压缩前核对这些字段；旧版已确认的会话在首次使用时绑定目录。撤销连续性确认及隔离旧执行代时保留恢复身份；该身份不证明历史覆盖或投递成功。
-- 首轮或后续派发中断后保留 `uncertain_or_interrupted`。仅凭恢复身份续接时历史覆盖为 `Unknown`；原绑定、路线、来源及恢复域须匹配，复用或恢复同一远端 ID 后仅投递新输入。恢复失败须保留引用并报告失败，禁止自动新建、文本引导或重发。显式远端重置、重绑或使远端失效的配置变更清除恢复身份；仅有恢复身份时切换路线同样须显式重置。
+- 返回 `Some(recovery_scope)` 的驱动（AGY）使用严格恢复，须支持 `Durable` 且作用域非空白。远端 ID 一经绑定即随 Host Session 终身保留。配置更新、切换 `source`、`session.rebind`、撤销连续性确认或隔离旧执行代均保留创建记录及绑定。新建、fork 或复制所得的新 Session ID 独立建立远端身份，不继承这两项记录。
+- 首次 `session/new` 前，驱动须等待 Host sink 的 `begin_remote_creation` 成功。Host 先记录 `Creating`，持久 Session 写入 `session.json` 顶层 `external_creation`（`source`、`scope`、`turn_id`）。仅明确未创建时可用 `abort_remote_creation` 撤销。超时、断线等导致结果未知时保留记录，拒绝再次创建（`3402`），持久 Session 重启后仍生效。
+- 创建成功取得 ID 后立即调用 `persist_recovery`，成功后才可投递业务输入。Host 同次保存清除 `external_creation` 并写入 `external_recovery`（`reference`、`scope`）；`memory` Session 仅在内存维护这些状态。迟到的创建结果可结算原记录，但不能授权旧执行代派发。复用或 `session/resume` 原 ID 无需再次调用 `persist_recovery`。
+- AGY 的 `scope` 由实际配置目录和应用数据子目录确定。旧记录仅有已确认引用时，在首次使用或变更可能使其失效前按原配置绑定。恢复和压缩须核对来源、恢复域与作用域；身份不兼容时拒绝使用并保留原记录。恢复失败禁止改用 `session/new` 或 `TextBootstrap`。未声明严格恢复的驱动沿用原有连续性、重置和历史引导规则。
+- 恢复身份独立于交付和历史覆盖。仅凭恢复身份续接时覆盖为 `Unknown`；首轮或后续派发中断后保留 `uncertain_or_interrupted`，仅投递新输入，禁止自动重发。
 - 结构化分批导入须支持结构化回放：`driver.history.import.begin` 和 `driver.history.import.batch` 暂存，再由 `driver.history.import.commit` 提交。文本引导统一使用 Host 的 `TextBootstrap`；`BootstrapFitPolicy` 默认拒绝超限，显式授权后才可依次裁剪工具输出和最早历史。
 
 - `driver.turn.start` 使用当前 Turn 专属 `callback_token`，并发额度与工具及 Hook 分开；伪造或过期令牌无效。驱动声明动态片段能力后可接收 `prompt_fragments`。整个 Turn 共用一份模型超时预算，等待审批期间暂停，回调不重置预算。取消后须等终态回复或进程回收才可跨代复用该会话。
@@ -1478,7 +1481,7 @@ tool.list 描述可选或已启用工具，toolcall.* 描述一次实际执行�
 - 记录按原有物理顺序追加。普通旧会话自然形成线性路线；选择旧的已结束回合（或根）不删除、反做或重新执行后续回合。活动回合和未结算的会话工作不允许切换路线。
 - `session.tree.get` 按完成顺序分页（`offset`、`limit`，最多 256 个节点），返回实际起点 `start_offset`、父节点、深度、短预览和选中节点。省略 `offset` 时返回包含当前选中节点的一页。既有节点的序位不因新回合而改变。客户端按导航请求读取其他页，不要求预取完整树。
 - 持久化会话的树浏览使用可重建的派生索引，不以索引作为正文、续聊、Fork 或 Duplicate 的数据来源。缺失或与当前历史不匹配的索引从权威历史重建。模型上下文和普通历史查询使用当前路线；历史分页不混入切换后的路线。
-- `session.tree.select` 由操作连接发起，外部会话需要重置远端时须明确传 `reset_remote: true`；返回的 `remote_reset` 与 `route_changed` 分别表示远端重置和路线变化。选择用户提示时，选择该回合之前的路线并返回原提示词作为草稿，不接受或投递一条新消息。
+- `session.tree.select` 由操作连接发起。严格恢复驱动禁止 `session.update` 的 `changes.reset_remote: true`（`3401`）；创建未决或已绑定时禁止原地选分支（`3304`），即使传 `reset_remote: true` 也不能覆盖。需要独立路线时用 `/new` 或 `/fork`。可替换的外部会话需要重置远端时须明确传 `reset_remote: true`；返回的 `remote_reset` 与 `route_changed` 分别表示远端重置和路线变化。选择用户提示时，选择该回合之前的路线并返回原提示词作为草稿，不接受或投递一条新消息。
 - `session.fork` 从选定的已结束回合复制该路线到独立 Session。子级派生挂在来源会话下，同级派生保留来源会话的树形父级；来源引用和树形父级独立于委派关系。已复制历史不计入新用量，也不恢复旧工具副作用、待审批、排队输入或委派资格。没有回滚工作区或创建 Git 分支的语义。
 
 ### 目录选择与文件引用
@@ -2155,8 +2158,8 @@ type、code、message 必需；message 供阅读，不用于程序分支。回�
 | 4205 | TURN_MODEL_RESPONSE_REJECTED | 模型明确拒答或内容被过滤 |
 | 4206 | TURN_MODEL_OUTPUT_LIMIT | 模型输出达到限制而终止 |
 | 4210 | TURN_MODEL_STREAM_INTERRUPTED | 输出流未正常结束 |
-| 4211 | TURN_MODEL_REQUEST_FAILED | 模型请求、连接或等待失败，尚未取得上游回应 |
-| 4299 | TURN_MODEL_UPSTREAM_UNCLASSIFIED | 已确认来自上游，但未适配具体原因 |
+| 4211 | TURN_MODEL_REQUEST_FAILED | 模型请求、连接或等待失败，包括 AGY 本地断线和超时 |
+| 4299 | TURN_MODEL_UPSTREAM_UNCLASSIFIED | 未分类上游错误；AGY 明确返回的 ACP 错误保留脱敏后的消息原文，不按文本重新分类或推断交付状态 |
 | 1999 | HOST_INTERNAL_UNEXPECTED | Host 所属操作的非预期内部异常 |
 | 2999 | AGENT_INTERNAL_UNEXPECTED | Agent 所属操作的非预期内部异常 |
 | 3999 | SESSION_INTERNAL_UNEXPECTED | Session 所属操作的非预期内部异常 |

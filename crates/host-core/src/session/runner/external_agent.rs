@@ -2,6 +2,7 @@
 mod continuity;
 mod coordinator;
 mod dispatch;
+mod recovery;
 use super::interaction::SessionToolHost;
 use super::*;
 use crate::diagnostics::{self as diagnostic};
@@ -296,11 +297,14 @@ impl ExternalAgentTurnSink for SessionExternalAgentSink {
             active.external_turn.register_remote(reference);
         }
     }
+    fn begin_remote_creation(&self) -> OwnerFuture<'_, ()> {
+        Box::pin(self.update_creation(recovery::Creation::Begin))
+    }
+    fn abort_remote_creation(&self) -> OwnerFuture<'_, ()> {
+        Box::pin(self.update_creation(recovery::Creation::Abort))
+    }
     fn persist_recovery(&self, reference: ExternalSessionRef) -> OwnerFuture<'_, ()> {
-        Box::pin(async move {
-            let _callback = self.callback()?;
-            self.save_recovery(reference).await
-        })
+        Box::pin(self.update_creation(recovery::Creation::Bind(reference)))
     }
     fn mark_business_input_dispatched(&self) {
         let Ok(_callback) = self.callback() else {
@@ -442,7 +446,14 @@ pub(super) fn format_external_agent_input_batch(batch: &[QueuedInput]) -> String
 fn source_mismatch() -> Fault {
     err(
         FaultKind::SessionConfigInvalid,
-        "external session does not match the effective Agent source or resume domain",
+        "external session does not match the effective Agent source or resume domain; restore the original configuration or use /new or /fork",
+    )
+}
+
+fn creation_unknown() -> Fault {
+    err(
+        FaultKind::SessionConfigConflict,
+        "remote session creation is unresolved; use /new or /fork",
     )
 }
 

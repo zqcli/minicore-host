@@ -483,14 +483,37 @@ fn write_object<T: Serialize>(dir: &Directory, name: &str, record: &T) -> Result
     dir.atomic_write(name, &bytes)
 }
 
-// Decode only the two retired 0.25 fields. Keep opaque configurations as raw
-// JSON and leave all other fields subject to the strict current schema.
+// Migrate only retired fields in both the strict comparison and the wire input.
+// Never reserialize opaque configuration through a sorted Value map.
 fn decode_legacy_metadata(
     name: &str,
     bytes: Vec<u8>,
     value: &mut serde_json::Value,
 ) -> serde_json::Result<Vec<u8>> {
-    use serde_json::value::RawValue;
+    use minicore_host_protocol::{BindingRevision, ExternalSessionRef};
+    use serde::{Deserialize, de::Error as _};
+    use serde_json::value::{RawValue, to_raw_value};
+
+    if name == "session.json"
+        && let Some(recovery) = value.get_mut("external_recovery")
+        && let Some(fields) = recovery.as_object_mut()
+        && let (Some(binding), Some(route)) = (
+            fields.get("binding_revision"),
+            fields.get("route_generation"),
+        )
+    {
+        // 0.26.5 always wrote both coordinates. A partial pair remains invalid.
+        BindingRevision::deserialize(binding)?;
+        u64::deserialize(route)?;
+        fields.remove("binding_revision");
+        fields.remove("route_generation");
+        let mut object: BTreeMap<String, &RawValue> = serde_json::from_slice(&bytes)?;
+        let migrated = to_raw_value(recovery)?;
+        object.insert("external_recovery".into(), &migrated);
+        return serde_json::to_vec(&object);
+    }
+    let has_identity =
+        value.get("external_recovery").is_some() || value.get("external_creation").is_some();
     let Some(data) = value
         .get_mut("data")
         .and_then(serde_json::Value::as_object_mut)
@@ -500,9 +523,10 @@ fn decode_legacy_metadata(
     let field = match name {
         "host.json" => return Ok(bytes),
         "session.json"
-            if ["binding_revision", "external_continuity", "legacy_origin"]
-                .iter()
-                .any(|k| data.contains_key(*k)) =>
+            if has_identity
+                || ["binding_revision", "external_continuity", "legacy_origin"]
+                    .iter()
+                    .any(|k| data.contains_key(*k)) =>
         {
             return Ok(bytes);
         }
@@ -512,15 +536,38 @@ fn decode_legacy_metadata(
     let Some(old) = data.remove(field) else {
         return Ok(bytes);
     };
+    let mut object: BTreeMap<String, &RawValue> = serde_json::from_slice(&bytes)?;
+    let recovery;
     if field == "external_session" {
-        serde_json::from_value::<Option<minicore_host_protocol::ExternalSessionRef>>(old)?;
+        let agy = data
+            .get("effective_config")
+            .and_then(|config| config.get("source"))
+            .and_then(|s| s.as_str())
+            == Some("agy");
+        if let Some(reference) = Option::<ExternalSessionRef>::deserialize(&old)?
+            && (agy || reference.external_agent.as_str() == "agy")
+        {
+            if reference.external_agent.as_str() != "agy"
+                || reference.session_id.trim().is_empty()
+                || reference.session_id.contains('\0')
+            {
+                return Err(serde_json::Error::custom("invalid legacy AGY identity"));
+            }
+            // 0.25 recorded identity only, without a profile or history proof.
+            let saved = crate::storage::ExternalRecovery {
+                scope: String::new(),
+                reference,
+            };
+            value["external_recovery"]["reference"] = old;
+            recovery = to_raw_value(&saved)?;
+            object.insert("external_recovery".into(), &recovery);
+        }
     } else {
         serde_json::from_value::<Option<SessionId>>(old)?;
     }
-    let mut object: BTreeMap<String, &RawValue> = serde_json::from_slice(&bytes)?;
     let mut fields: BTreeMap<String, &RawValue> = serde_json::from_str(object["data"].get())?;
     fields.remove(field);
-    let filtered = serde_json::value::to_raw_value(&fields)?;
+    let filtered = to_raw_value(&fields)?;
     object.insert("data".into(), &filtered);
     serde_json::to_vec(&object)
 }

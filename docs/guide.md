@@ -1,7 +1,7 @@
 # Host Configuration & Tool Approval Guide
 
 > - **Purpose**: Operator and user reference for the Host JSON configuration directory, `default_model` fallback, instruction layers, explicit reload, and built-in tool approval.
-> - **Baseline**: `0.26.5` · **Updated**: `2026-12-21`
+> - **Baseline**: `0.26.8` · **Updated**: `2026-12-21`
 > - **Update when**: Changing `host.json`/`extensions.json`/`agents/*.json`/`roles/*.json` schemas, CLI startup flags, fallback rules, or tool approval policies. Keep protocol semantics in `SPEC.md`.
 
 ## Table of Contents
@@ -311,9 +311,10 @@ Refresh on conflict; use `session.reconcile` for an uncertain publication.
 
 For a send tied to an observed binding, pass `binding: {mode: "revision",
 binding_revision: ...}`. `{mode: "current"}` explicitly accepts the current
-binding. Session history and ID survive a switch. For external tree selection,
-authorize a remote reset with `reset_remote: true`; check `remote_reset` and
-`route_changed` separately in the result.
+binding. Session history and ID survive a switch. For a replaceable external
+conversation, authorize a required tree reset with `reset_remote: true`; check
+`remote_reset` and `route_changed` separately in the result. A pending or bound
+strict conversation blocks in-place tree selection even with this flag.
 
 ## External Agent sessions
 
@@ -336,11 +337,20 @@ With the matching AGY adapter, `external_agent.prompt_idle_timeout_ms`
 prompt and Steers. Model and tool progress renew it; approval waits and active
 Host MCP calls suspend it. Setup and compaction retain separate budgets.
 
-After interruption, send only new input in the same Session. With unchanged
-binding, route and AGY identity, the driver must reuse or resume the original
-conversation, even after an interrupted first Turn. A failed resume blocks
-dispatch. To deliberately start over, set `changes.reset_remote: true` in
-`session.update`. Recovery does not confirm delivery of the earlier prompt.
+AGY uses strict recovery. Its conversation ID stays with the Host Session for
+life, including across configuration changes, source switches and Agent rebinds.
+If the AGY profile or source no longer matches, restore the original settings.
+The driver can only reuse or resume the original ID; failed resume preserves it
+and blocks dispatch. AGY rejects `changes.reset_remote: true` in `session.update`.
+Use `/new` to start over or `/fork` to branch. Each new Host Session ID gets an
+independent conversation, including duplicates.
+
+If the first `session/new` has an unknown outcome, Host blocks another creation
+(`3402`), even after reopening a persistent Session. Only confirmed non-creation
+allows a fresh attempt. AGY upstream errors retain their original message after
+credential redaction (`4299`). Local disconnects and timeouts are separate
+(`4211`). Neither recovery nor the error code confirms prompt delivery. After
+interruption, send only new input; Host never automatically replays the old prompt.
 
 Protocol v4 drivers can prepare resume separately, import structured history
 or receive Host-generated text bootstrap. `history_scope` and `bootstrap_fit`

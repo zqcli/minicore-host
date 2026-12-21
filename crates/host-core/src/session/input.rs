@@ -219,14 +219,10 @@ impl SessionController {
             Self::check_team_admission(&state)?;
             let initiator =
                 matches!(source, MessageSource::User {}) && message.mode == MessageMode::FollowUp;
-            if initiator
-                && history_scope == Some(HistoryScope::FullRawRoute)
-                && state.external.has_remote()
-            {
-                return Err(err(
-                    FaultKind::SessionConfigInvalid,
-                    "reset_remote is required before replaying the full raw route",
-                ));
+            if initiator && let Some(scope) = history_scope {
+                state
+                    .external
+                    .check_replay(&state.info.config.source, scope)?;
             }
             let mut entry =
                 self.prepare_input_locked(&mut state, message, runtime, source, Vec::new())?;

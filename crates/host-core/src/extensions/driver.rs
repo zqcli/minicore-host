@@ -12,6 +12,8 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 pub struct ExternalDriverResolveRequest {
     /// Read the live exclusions at child launch, including explicit env overrides.
     pub environment_exclusions: crate::ToolEnvironmentExclusions,
+    /// Expected profile identity to check at launch. Never log or print it.
+    pub recovery_scope: Option<String>,
     pub key: ExternalSessionKey,
     pub descriptor: ModelDescriptor,
     pub provider: String,

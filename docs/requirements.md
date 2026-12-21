@@ -1,7 +1,7 @@
 # Backend Requirements & Bug Tracker
 
 > - **Purpose**: Active feature roadmap and verified backend bugs owned by `minicore-host` (keep items version-free).
-> - **Baseline**: `0.26.5` · **Updated**: `2026-12-21`
+> - **Baseline**: `0.26.8` · **Updated**: `2026-12-21`
 > - **Update when**: Adding a new Host requirement or verified bug, moving status (`[ ]` / `[-]` / `[x]`), or closing completed work.
 > - **Cross-repo**: Terminal frontend → `../minicore-tui/docs/requirements.md` · Web frontend → `../minicore-web/AGENTS.md`
 > - **Status legend**: `[ ]` Planned · `[-]` In progress · `[x]` Completed
@@ -13,10 +13,12 @@
 ### Shutdown & Lifecycle
 
 - [-] **`H24` [P0] Keep active AGY prompts alive and resume the same AGY Session after interruption** (with `../minicore-extension` and TUI `T27`)
-  - **Status**: Implemented, pending paired release. The former per-prompt deadline caused `4211` even 3.2 s after a successful read.
+  - **Status**: Implemented locally in Host and Extension `0.26.8`; the formal pairing has not been pushed. The former per-prompt deadline caused `4211` even 3.2 s after a successful read.
   - **Extension**: Use `external_agent.prompt_idle_timeout_ms` (default to `model_timeout_ms`) for a shared ACP prompt inactivity timer. Reset on nonempty model/reasoning deltas, real tool progress or completion, dispatched Steer and prompt replies. Ignore keepalives, repeated status and metadata. Pause for approvals and actual Host MCP execution under its own tool budget; handle concurrent calls and cancellation. Keep Stop responsive, require every prompt to settle and bound the wait for missing earlier replies after the latest completes. Distinguish idle expiry from missing acknowledgements in diagnostics. Leave setup, compaction, native model and process-driver budgets unchanged.
-  - **Host + Extension**: Keep the original AGY Session ID recoverable across timeout, disconnect and restart, including an interrupted first Turn. For the same MiniCore Session, unchanged binding, route and AGY identity, reuse the live conversation or `session/resume` that ID before dispatching new input. Do not silently use `session/new` + `TextBootstrap` on interruption or failed resume. If safe resumption cannot be established, surface the failure and require an explicit reset to start over. Keep recovery identity separate from confirmed delivery: fence the old execution, preserve `uncertain_or_interrupted` and never replay the previous business input automatically.
-  - **Verify**: Exercise a long active stream, genuine silence, approval, long tools, overlapping Steers, Stop, and interrupted hot/cold recovery with a controlled ACP peer. Assert the same remote ID, no second `session/new`, no duplicate prompt and no dispatch on a mismatched or unavailable resume target.
+  - **Lifetime identity**: For strict drivers (`recovery_scope` set), keep the original remote ID for the life of the Host Session across configuration, source and Agent binding changes. Reuse or `session/resume` only that ID. On mismatch or resume failure retain it and fail before dispatch, without `TextBootstrap`. Forbid reset and in-place branch selection while bound or creating. Use `/new` or `/fork`; new Session IDs are independent. Preserve replaceable drivers' existing behavior.
+  - **Creation**: Await Host sink `begin_remote_creation` before `session/new` to save `Creating`. Call `abort_remote_creation` only on confirmed non-creation. Unknown outcomes block another creation, including after persistent restart. On success immediately await `persist_recovery` before business input; do not repeat it on resume.
+  - **Errors and delivery**: Preserve the credential-redacted AGY upstream message under `4299`. Keep local disconnects and timeouts separate (`4211`). Fence the old execution, preserve `uncertain_or_interrupted` independently of recovery and error classification, and never automatically replay business input.
+  - **Verify**: Exercise active streams, silence, approvals, long tools, overlapping Steers, Stop and interrupted hot/cold recovery with a controlled ACP peer. Contrast explicit creation rejection with a lost reply. Check identity across source switches and rebind, independent fork/duplicate IDs, refused reset and branch changes, no duplicate prompt and no dispatch on an incompatible or unavailable target.
 
 - [ ] **`H17` [P2] Secondary internal error & diagnostic cleanup (`compaction`, `prompt`, `transport`, `config`)**
   - **Location**: `crates/host-core/src/{compaction/utility.rs,config/{host,directory}.rs,runtime_resources/{builder,approval}.rs,team/,storage/error.rs,workspace/error.rs,diagnostics.rs}`, `crates/host-runtime/src/{prompt.rs,model/error.rs,model/driver.rs,tools/batch.rs,diagnostics/}`, `crates/host/src/{wss.rs,operations.rs,rpc/,app/{cli,diagnostics}.rs}`

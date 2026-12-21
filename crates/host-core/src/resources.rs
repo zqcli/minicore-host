@@ -25,6 +25,8 @@ pub type PromptRefreshFuture<'a> =
 pub struct ExternalAgentCompactionRequest {
     /// Read the live exclusions at child launch, including explicit env overrides.
     pub environment_exclusions: crate::ToolEnvironmentExclusions,
+    /// Expected profile identity to check at launch. Never log or print it.
+    pub recovery_scope: Option<String>,
     pub host_incarnation: HostIncarnation,
     pub session_id: SessionId,
     pub remote_generation: u64,
@@ -49,6 +51,7 @@ impl ExternalAgentCompactionRequest {
     ) -> Self {
         Self {
             environment_exclusions,
+            recovery_scope: None,
             host_incarnation,
             session_id,
             remote_generation,
@@ -94,16 +97,17 @@ pub struct PreparedExternalCompaction {
 }
 
 impl PreparedExternalCompaction {
-    pub fn new(request: ExternalAgentCompactionRequest) -> Self {
+    pub fn new(mut request: ExternalAgentCompactionRequest) -> Self {
         Self {
+            recovery_scope: request.recovery_scope.take(),
             request,
-            recovery_scope: None,
             binding: None,
             close_routes: None,
         }
     }
 
-    pub fn into_request(self) -> ExternalAgentCompactionRequest {
+    pub fn into_request(mut self) -> ExternalAgentCompactionRequest {
+        self.request.recovery_scope = self.recovery_scope;
         self.request
     }
 }
@@ -171,7 +175,25 @@ pub trait ExternalAgentTurnSink: Send + Sync + 'static {
     ) -> Pin<Box<dyn Future<Output = Result<bool, Fault>> + Send + 'a>>;
     /// A cleanup candidate only. Never establishes durable continuity.
     fn register_provisional_remote(&self, reference: ExternalSessionRef);
-    /// Await before writing business input. This records identity, never delivery.
+    /// Strict drivers must await this immediately before dispatching session/new.
+    fn begin_remote_creation(&self) -> BoxFuture<'_, Result<(), Fault>> {
+        Box::pin(async {
+            Err(Fault::new(
+                FaultKind::SessionConfigInvalid,
+                "remote creation is unsupported",
+            ))
+        })
+    }
+    /// Only a definitive rejection proving no session was created permits rollback.
+    fn abort_remote_creation(&self) -> BoxFuture<'_, Result<(), Fault>> {
+        Box::pin(async {
+            Err(Fault::new(
+                FaultKind::SessionConfigInvalid,
+                "remote creation rollback is unsupported",
+            ))
+        })
+    }
+    /// Await immediately upon creation, before any further setup or business input.
     fn persist_recovery(&self, reference: ExternalSessionRef) -> BoxFuture<'_, Result<(), Fault>>;
     /// Called at business prompt dispatch, never for setup, replay or cleanup.
     fn mark_business_input_dispatched(&self);
@@ -372,6 +394,14 @@ pub trait ResourceResolver: Send + Sync + 'static {
         _name: &str,
     ) -> Option<&crate::extensions::CommandBinding> {
         None
+    }
+    /// Resolve a pre-scope durable checkpoint before replacing its original configuration.
+    fn external_recovery_scope(
+        &self,
+        _config: &SessionConfig,
+        _exclusions: &crate::ToolEnvironmentExclusions,
+    ) -> Result<Option<String>, Fault> {
+        Ok(None)
     }
     /// Pure identity lookup for saved external references, independent of peer health.
     fn external_resume_domain(

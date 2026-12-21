@@ -10,10 +10,10 @@ impl ExternalRecovery {
         scope: Option<&str>,
     ) -> Result<Option<Self>, Fault> {
         let Some(scope) = scope else {
-            return if state.external.recovery.is_none() {
-                Ok(None)
-            } else {
+            return if state.external.protects_source(&state.info.config.source) {
                 Err(source_mismatch())
+            } else {
+                Ok(None)
             };
         };
         if scope.trim().is_empty()
@@ -22,24 +22,25 @@ impl ExternalRecovery {
         {
             return Err(source_mismatch());
         }
-        let recovery = Self {
+        if let Some(saved) = &state.external.recovery {
+            if saved.scope == scope && &saved.reference == reference {
+                return Ok(None);
+            }
+            // A migrated 0.25 identity has no scope until its original profile is resolved.
+            if !saved.scope.is_empty() || &saved.reference != reference {
+                return Err(err(
+                    FaultKind::SessionConfigConflict,
+                    "external recovery identity changed; restore the original profile or use /new or /fork",
+                ));
+            }
+        }
+        if state.external.creation.is_some() {
+            return Err(creation_unknown());
+        }
+        Ok(Some(Self {
             scope: scope.to_owned(),
             reference: reference.clone(),
-            binding_revision: state.binding.binding_revision,
-            route_generation: state.transcript.tree.generation(),
-        };
-        if state
-            .external
-            .recovery
-            .as_ref()
-            .is_some_and(|saved| saved != &recovery)
-        {
-            return Err(err(
-                FaultKind::SessionConfigConflict,
-                "external recovery identity changed; reset_remote is required to start over",
-            ));
-        }
-        Ok(Some(recovery))
+        }))
     }
 }
 
@@ -67,7 +68,7 @@ pub(super) enum HostObservedDelivery {
 #[derive(Default)]
 pub(in crate::session) struct ExternalTurnState {
     pub(super) observed: HostObservedDelivery,
-    provisional: Option<ExternalSessionRef>,
+    pub(super) provisional: Option<ExternalSessionRef>,
     pub(super) identity_conflict: bool,
     pub(super) pending_external_context: Option<(u64, Option<u64>)>,
     pub(super) coverage: Option<ExternalHistoryCoverage>,
@@ -149,7 +150,10 @@ impl ExternalTurnState {
             return self
                 .resume
                 .as_ref()
-                .filter(|prior| !self.identity_conflict || prior.recovery.is_some())
+                .filter(|_| {
+                    !self.identity_conflict
+                        || state.external.protects_source(&active.info.config.source)
+                })
                 .cloned();
         }
         if self.identity_conflict
@@ -168,7 +172,7 @@ impl ExternalTurnState {
                 window_tokens,
             });
         Some(ExternalCheckpoint {
-            recovery: state.external.recovery.clone(),
+            promotion: None,
             continuity: ExternalContinuity::Confirmed {
                 reference,
                 binding_revision: active.binding_revision,
@@ -186,14 +190,14 @@ impl ActiveTurn {
     pub(super) fn external_current(&self, state: &SessionState) -> bool {
         self.binding_epoch == state.binding_epoch
             && self.binding_revision == state.binding.binding_revision
-            && self.turn_invalidation_epoch == state.external.invalidation_epoch
             && self.remote_generation == state.external.next_remote_generation
     }
 }
 
 #[derive(Clone)]
 pub(in crate::session) struct ExternalCheckpoint {
-    pub(in crate::session) recovery: Option<ExternalRecovery>,
+    // A legacy confirmation may supply the first binding. Ordinary checkpoints never own it.
+    pub(super) promotion: Option<ExternalRecovery>,
     pub(in crate::session) continuity: ExternalContinuity,
     pub(in crate::session) instance: Option<u64>,
     pub(in crate::session) context: Option<ExternalContextSnapshot>,
@@ -202,7 +206,7 @@ pub(in crate::session) struct ExternalCheckpoint {
 impl ExternalCheckpoint {
     pub(in crate::session) fn current(state: &SessionState) -> Self {
         Self {
-            recovery: state.external.recovery.clone(),
+            promotion: None,
             continuity: state.external.current().clone(),
             instance: state
                 .external
@@ -212,9 +216,9 @@ impl ExternalCheckpoint {
             context: state.external.context.clone(),
         }
     }
-    pub(in crate::session) fn unconfirmed(recovery: Option<ExternalRecovery>) -> Self {
+    pub(in crate::session) fn unconfirmed(promotion: Option<ExternalRecovery>) -> Self {
         Self {
-            recovery,
+            promotion,
             continuity: ExternalContinuity::None {},
             instance: None,
             context: None,
@@ -276,7 +280,9 @@ impl SessionController {
             let state = self.lock();
             (state.info.mode == StorageMode::Persistent && durable).then(|| {
                 let mut record = self.record(&state);
-                record.external_recovery = checkpoint.recovery.clone();
+                if let Some(recovery) = &checkpoint.promotion {
+                    record.external_recovery = Some(recovery.clone());
+                }
                 record.data.external_continuity = checkpoint.continuity.clone();
                 record.data.external_context = checkpoint.context.clone();
                 record
@@ -297,7 +303,9 @@ impl SessionController {
             state.external.continuity = checkpoint.continuity;
             state.external.process_local = None;
         }
-        state.external.recovery = checkpoint.recovery;
+        if let Some(recovery) = checkpoint.promotion {
+            state.external.recovery = Some(recovery);
+        }
         state.external.context = checkpoint.context;
         self.publish(&mut state);
         Ok(())

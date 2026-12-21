@@ -32,6 +32,7 @@ fn runner(transport: Arc<ProcessTransport>, calls: Arc<AtomicUsize>) -> ProcessE
         resume_domain: None,
         ctx: ExternalDriverResolveRequest {
             environment_exclusions: Default::default(),
+            recovery_scope: None,
             key: ExternalSessionKey {
                 host_incarnation: HostIncarnation::new().unwrap(),
                 driver_id: "fixture".parse().unwrap(),

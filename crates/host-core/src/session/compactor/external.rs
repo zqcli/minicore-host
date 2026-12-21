@@ -7,7 +7,6 @@ use crate::{ExternalAgentCompactionRequest, ExternalAgentCompactionResult};
 pub(super) struct ExternalCommit {
     original: ExternalCheckpoint,
     epoch: u64,
-    invalidation_epoch: u64,
     pub(super) generation: u64,
     model: ModelRef,
 }
@@ -100,9 +99,9 @@ impl SessionController {
         scope: Option<&str>,
     ) -> Result<ExternalCommit, Fault> {
         let _io = self.metadata_lock.lock().await;
-        let commit = {
+        let (commit, promotion) = {
             let state = self.lock();
-            let mut original = ExternalCheckpoint::current(&state);
+            let original = ExternalCheckpoint::current(&state);
             if state.binding_epoch != epoch
                 || original.instance != request.expected_instance_id
                 || state.external.next_remote_generation != request.remote_generation
@@ -117,23 +116,21 @@ impl SessionController {
             {
                 return Err(stale());
             }
-            original.recovery = ExternalRecovery::bind(&state, &request.external_session, scope)?;
-            ExternalCommit {
+            let promotion = ExternalRecovery::bind(&state, &request.external_session, scope)?;
+            let commit = ExternalCommit {
                 original,
                 epoch,
-                invalidation_epoch: state.external.invalidation_epoch,
                 generation: request.remote_generation,
                 model: request.config.model.clone(),
-            }
+            };
+            (commit, promotion)
         };
-        self.save_external_checkpoint(ExternalCheckpoint::unconfirmed(
-            commit.original.recovery.clone(),
-        ))
-        .await?;
+        self.save_external_checkpoint(ExternalCheckpoint::unconfirmed(promotion))
+            .await?;
         let cancelled = {
             let mut state = self.lock();
             if state.binding_epoch != epoch
-                || state.external.invalidation_epoch != commit.invalidation_epoch
+                || state.external.next_remote_generation != commit.generation
             {
                 return Err(stale());
             }
@@ -300,7 +297,6 @@ impl SessionController {
         let valid = {
             let state = self.lock();
             state.binding_epoch == commit.epoch
-                && state.external.invalidation_epoch == commit.invalidation_epoch
                 && state.external.next_remote_generation == commit.generation
                 && state.lifecycle.block_reason.is_none()
                 && state.compactor.active.as_ref().is_some_and(|work| {

@@ -68,7 +68,6 @@ fn attach_active_turn(session: &Arc<SessionController>, turn_id: &TurnId) {
     .unwrap();
     state.runner.active = Some(runner::ActiveTurn {
         binding_revision: 0,
-        turn_invalidation_epoch: 0,
         remote_generation: 0,
         external_turn: Default::default(),
         replay_origin: None,

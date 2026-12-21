@@ -125,6 +125,96 @@ fn legacy_metadata_discards_only_retired_fields_and_can_rebind_in_place() {
     );
 }
 
+fn write_legacy_session(store: &SessionStore, session: &serde_json::Value) {
+    let wire = serde_json::to_string(session).unwrap().replace(
+        r#""source":"agy""#,
+        r#""source":"agy","external_agent":{"z":1,"a":2}"#,
+    );
+    std::fs::write(store.canonical_path().join("session.json"), wire).unwrap();
+}
+
+#[test]
+fn load_0265_recovery_retires_only_the_typed_coordinate_pair() {
+    use serde_json::json;
+    let (_temp, store) = fixture();
+    let mut session = json!(store.load().unwrap());
+    session["data"]["effective_config"]["source"] = json!("agy");
+    session["external_recovery"] = json!({
+        "scope": "profile-a",
+        "reference": {"external_agent":"agy", "session_id":"remote", "resume_domain":"domain"},
+        "binding_revision": 7, "route_generation": 8
+    });
+    write_legacy_session(&store, &session);
+    let record = store.load().unwrap();
+    let recovery = record.external_recovery.as_ref().unwrap();
+    assert_eq!(recovery.scope, "profile-a");
+    assert_eq!(
+        json!(recovery.reference),
+        session["external_recovery"]["reference"]
+    );
+    store.save(&record).unwrap();
+    assert_eq!(store.load().unwrap(), record);
+    let wire = std::fs::read_to_string(store.canonical_path().join("session.json")).unwrap();
+    assert!(wire.contains(r#""external_agent":{"z":1,"a":2}"#));
+    assert!(!wire.contains("route_generation"));
+    for (key, bad) in [
+        ("binding_revision", json!(null)),
+        ("route_generation", json!("8")),
+        ("extra", json!(1)),
+    ] {
+        let mut invalid = session.clone();
+        invalid["external_recovery"][key] = bad;
+        write_legacy_session(&store, &invalid);
+        assert!(store.load().is_err());
+    }
+    session["external_recovery"]
+        .as_object_mut()
+        .unwrap()
+        .remove("binding_revision");
+    write_legacy_session(&store, &session);
+    assert!(store.load().is_err());
+}
+
+#[test]
+fn load_025_agy_keeps_unbound_identity_without_confirming_history() {
+    use serde_json::json;
+    let (_temp, store) = fixture();
+    let mut session = json!(store.load().unwrap());
+    let data = session["data"].as_object_mut().unwrap();
+    data.remove("binding_revision");
+    data.remove("external_continuity");
+    session["data"]["effective_config"]["source"] = json!("agy");
+    for reference in [
+        json!({"external_agent":"agy", "session_id":"legacy"}),
+        json!({"external_agent":"agy", "session_id":"legacy", "resume_domain":"domain"}),
+    ] {
+        session["data"]["external_session"] = reference.clone();
+        write_legacy_session(&store, &session);
+        let record = store.load().unwrap();
+        let recovery = record.external_recovery.as_ref().unwrap();
+        assert!(recovery.scope.is_empty());
+        assert_eq!(json!(recovery.reference), reference);
+        assert_eq!(
+            record.data.external_continuity,
+            minicore_host_protocol::ExternalContinuity::None {}
+        );
+        store.save(&record).unwrap();
+        assert_eq!(store.load().unwrap(), record);
+        let wire = std::fs::read_to_string(store.canonical_path().join("session.json")).unwrap();
+        assert!(wire.contains(r#""external_agent":{"z":1,"a":2}"#));
+        assert!(!wire.contains("external_session"));
+    }
+    for invalid in [
+        json!({"external_agent":"agy", "session_id":" "}),
+        json!({"external_agent":"driver", "session_id":"legacy"}),
+        json!({"external_agent":"agy", "session_id":"legacy", "unknown":1}),
+    ] {
+        session["data"]["external_session"] = invalid;
+        write_legacy_session(&store, &session);
+        assert!(store.load().is_err());
+    }
+}
+
 #[test]
 fn mixed_history_envelopes_retain_execution_and_delivery_across_selection() {
     use minicore_host_protocol::{
