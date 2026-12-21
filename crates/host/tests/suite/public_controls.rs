@@ -407,7 +407,7 @@ async fn stdio_reconcile_retirement_update_and_tree_select_require_operation_rig
             .tree_select(
                 SessionTreeSelectRequest {
                     binding,
-                    turn_id: None,
+                    anchor: None,
                     edit_prompt: false,
                 },
                 options(2000),

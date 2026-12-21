@@ -36,7 +36,7 @@ fn live_addresses_ignore_frozen_agent_identity_without_accepting_it_on_the_wire(
 #[test]
 fn session_extension_calls_and_tree_edits_require_explicit_binding() {
     let mut call = json!({"operation_id":ID,"extension_id":"demo","command":"apply","session":{"session_id":ID}});
-    let mut tree = json!({"target":{"session_id":ID},"request":{"turn_id":null}});
+    let mut tree = json!({"target":{"session_id":ID},"request":{"anchor":null}});
     for invalid in [
         Value::Null,
         json!({"mode":"revision"}),

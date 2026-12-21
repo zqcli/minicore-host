@@ -15,15 +15,9 @@ impl SessionController {
             {
                 return;
             }
-            let total = state.transcript.tree.nodes().len();
-            let page = crate::storage::TREE_INDEX_PAGE_SIZE as usize;
-            let start = total.saturating_sub(1) / page * page;
             crate::backend::TreeCheckpoint {
                 records_len: state.transcript.position,
-                total_nodes: total as u64,
-                selected: state.transcript.tree.selected().cloned(),
-                selected_offset: state.transcript.tree.selected_offset(),
-                tail: state.transcript.tree.index_nodes(start, total),
+                tree: Arc::clone(&state.transcript.tree),
             }
         };
         self.backend.checkpoint_tree(checkpoint).await;
@@ -111,7 +105,7 @@ impl SessionController {
             let mut state = self.lock();
             let revision = Self::check_binding(&state, request.binding)?;
             tree_idle(&state)?;
-            if state.external.has_remote() {
+            if state.external.has_remote() && !request.edit_prompt {
                 return Err(err(
                     FaultKind::SessionTreeUnsupported,
                     "cannot change the route while a remote session exists or creation is protected; use /fork or /new",
@@ -159,7 +153,7 @@ impl SessionController {
             None
         };
         let _guard = self.append_lock.lock().await;
-        let (record, position, result) = {
+        let (record, draft) = {
             let mut state = self.lock();
             Self::check_binding(&state, BindingExpectation::Revision { binding_revision })?;
             Self::open(&state)?;
@@ -167,38 +161,30 @@ impl SessionController {
                 state.replace_history_locked(records)?;
                 state.transcript.loaded = true;
             }
-            let node = request
-                .turn_id
-                .as_ref()
-                .map(|id| state.transcript.tree.node(id).ok_or_else(anchor_missing))
+            let (entry, prompt) = state
+                .transcript
+                .tree
+                .selection_entry(request.anchor.as_ref(), request.edit_prompt)
+                .map_err(|_| anchor_missing())?;
+            let draft = prompt
+                .map(|position| {
+                    read_prompt(
+                        state.transcript.records.as_deref().expect("loaded records"),
+                        position,
+                    )
+                })
                 .transpose()?;
-            let (selected, draft) = if request.edit_prompt {
-                let node = node.ok_or_else(anchor_missing)?;
-                let draft = node.prompt_position.and_then(|pos| {
-                    match &state.transcript.records.as_ref()?[pos].entry {
-                        HistoryEntry::Input { user, .. } => Some(user.input.as_text().to_owned()),
-                        _ => None,
-                    }
+            if state.external.has_remote() {
+                return Ok(SessionTreeSelectionData {
+                    selected: state.transcript.tree.selected().cloned(),
+                    draft,
                 });
-                (node.parent.clone(), draft)
-            } else {
-                (request.turn_id, None)
-            };
-            let mut record = HistoryRecord::new(
-                self.id.clone(),
-                state.transcript.position,
-                HistoryEntry::TreeSelected {
-                    turn_id: selected.clone(),
-                },
-            );
+            }
+            let mut record = HistoryRecord::new(self.id.clone(), state.transcript.position, entry);
             record.execution = Some(execution_origin(&state));
-            let position = record.position;
-            (
-                record,
-                position,
-                SessionTreeSelectionData { selected, draft },
-            )
+            (record, draft)
         };
+        let position = record.position;
         let edit_prompt = request.edit_prompt;
         if let Err(fault) =
             append::checked_save(async { self.backend.append(vec![record.clone()]).await }).await
@@ -220,50 +206,46 @@ impl SessionController {
             failed_record.emit();
             return Err(fault);
         }
-        {
-            let mut state = self.lock();
-            state.transcript.push_record(record)?;
-            state.transcript.flushed_position = state.transcript.position;
-            state.runner.last_visible_result = None;
-            state.runner.last_outcome = result.selected.as_ref().and_then(|t| {
-                state
-                    .transcript
-                    .records
-                    .as_deref()
-                    .map(Vec::as_slice)
-                    .unwrap_or_default()
-                    .iter()
-                    .rev()
-                    .find_map(|e| match &e.entry {
+        let (selected, last_finished) =
+            {
+                let mut state = self.lock();
+                state.transcript.push_record(record)?;
+                state.transcript.flushed_position = state.transcript.position;
+                state.runner.last_visible_result = None;
+                let records = state.transcript.records.as_deref().expect("loaded records");
+                let last_finished = state.transcript.tree.route().iter().rev().find_map(|&i| {
+                    match &records[i].entry {
                         HistoryEntry::TurnFinished {
                             turn_id, outcome, ..
-                        } if turn_id == t => Some(*outcome),
+                        } => Some((turn_id.clone(), *outcome)),
                         _ => None,
-                    })
-            });
-            state.transcript.rebuild_context()?;
-            state.transcript.loaded = true;
-            state.transcript.cold_cache = None;
-            state.transcript.cold_tree = None;
-            self.publish(&mut state);
-        }
+                    }
+                });
+                state.runner.last_outcome = last_finished.as_ref().map(|(_, outcome)| *outcome);
+                state.transcript.rebuild_context()?;
+                state.transcript.loaded = true;
+                state.transcript.cold_cache = None;
+                state.transcript.cold_tree = None;
+                self.publish(&mut state);
+                (state.transcript.tree.selected().cloned(), last_finished)
+            };
         self.checkpoint_tree().await;
         diagnostics::session_branch_selected(
             &self.identity(),
-            result.selected.as_ref(),
+            last_finished.as_ref().map(|(id, _)| id),
             edit_prompt,
             position,
         )
         .emit();
-        Ok(result)
+        Ok(SessionTreeSelectionData { selected, draft })
     }
 
     pub(crate) async fn export_for_fork(
         &self,
         caller: &CallerContext,
-        turn_id: Option<TurnId>,
+        anchor: Option<SessionTreeAnchor>,
         binding: BindingExpectation,
-    ) -> Result<Vec<HistoryRecord>, Fault> {
+    ) -> Result<ForkHistory, Fault> {
         let (binding_revision, retained) = self.read_state(caller, |s| {
             let revision = Self::check_binding(s, binding)?;
             tree_idle(s)?;
@@ -271,7 +253,7 @@ impl SessionController {
                 .transcript
                 .records
                 .as_ref()
-                .map(|r| branch_export(r, &s.transcript.tree, turn_id.as_ref()))
+                .map(|r| branch_export(r, &s.transcript.tree, anchor.as_ref()))
                 .transpose()?;
             Ok((revision, rows))
         })?;
@@ -289,9 +271,9 @@ impl SessionController {
             Self::check_binding(s, BindingExpectation::Revision { binding_revision })?;
             tree_idle(s)?;
             if let Some(cur) = &s.transcript.records {
-                branch_export(cur, &s.transcript.tree, turn_id.as_ref())
+                branch_export(cur, &s.transcript.tree, anchor.as_ref())
             } else {
-                branch_export(&records, &tree, turn_id.as_ref())
+                branch_export(&records, &tree, anchor.as_ref())
             }
         })
     }
@@ -369,13 +351,29 @@ fn tree_idle(state: &SessionState) -> Result<(), Fault> {
     Ok(())
 }
 
+#[derive(Debug)]
+pub(crate) struct ForkHistory {
+    pub records: Vec<HistoryRecord>,
+    pub draft: Option<String>,
+}
+
+fn read_prompt(records: &[HistoryRecord], position: usize) -> Result<String, Fault> {
+    match &records.get(position).ok_or_else(anchor_missing)?.entry {
+        HistoryEntry::Input { user, .. } => Ok(user.input.as_text().to_owned()),
+        _ => Err(anchor_missing()),
+    }
+}
+
 fn branch_export(
     records: &[HistoryRecord],
     tree: &HistoryTree,
-    turn_id: Option<&TurnId>,
-) -> Result<Vec<HistoryRecord>, Fault> {
-    let route = tree.route_to(turn_id).map_err(|_| anchor_missing())?;
-    Ok(route
+    anchor: Option<&SessionTreeAnchor>,
+) -> Result<ForkHistory, Fault> {
+    let (route, draft_position) = tree.route_to(anchor).map_err(|_| anchor_missing())?;
+    let draft = draft_position
+        .map(|p| read_prompt(records, p))
+        .transpose()?;
+    let records = route
         .into_iter()
         .enumerate()
         .map(|(pos, src)| {
@@ -389,12 +387,13 @@ fn branch_export(
             }
             r
         })
-        .collect())
+        .collect();
+    Ok(ForkHistory { records, draft })
 }
 
 fn anchor_missing() -> Fault {
     err(
         FaultKind::SessionTurnNotFound,
-        "tree anchor is not a completed Turn",
+        "tree anchor is not a selectable message or completed Turn",
     )
 }

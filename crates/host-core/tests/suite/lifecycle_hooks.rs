@@ -701,7 +701,7 @@ async fn session_creation_observer_distinguishes_forks() {
             SessionForkRequest {
                 binding: BindingExpectation::Current {},
                 operation_id: OperationId::new().unwrap(),
-                turn_id: None,
+                anchor: None,
                 placement: SessionForkPlacement::Child,
             },
         )
@@ -710,7 +710,7 @@ async fn session_creation_observer_distinguishes_forks() {
         .data;
     for expected in [
         (target.session_id, SessionCreateReason::Created),
-        (fork.session_id, SessionCreateReason::Forked),
+        (fork.session.session_id, SessionCreateReason::Forked),
     ] {
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(5), rx.recv())

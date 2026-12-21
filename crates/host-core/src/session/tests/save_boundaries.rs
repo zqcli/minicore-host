@@ -944,7 +944,7 @@ async fn failed_cold_tree_save_requires_explicit_verified_resume() {
                 &caller,
                 SessionTreeSelectRequest {
                     binding: BindingExpectation::Current {},
-                    turn_id: None,
+                    anchor: None,
                     edit_prompt: false,
                 },
             )

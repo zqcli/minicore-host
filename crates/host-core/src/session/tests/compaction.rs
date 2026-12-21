@@ -2356,14 +2356,21 @@ async fn selecting_before_compaction_excludes_future_summary_from_actual_model_r
     );
     seed(&fixture, false).await;
     let caller = fixture.connection.caller();
-    let nodes = fixture
+    let turns: Vec<_> = fixture
         .session
-        .tree(&caller, SessionTreeRequest::default())
-        .await
+        .lock()
+        .transcript
+        .records
+        .as_ref()
         .unwrap()
-        .nodes;
-    let first = nodes[0].turn_id.clone();
-    let original_tip = nodes[2].turn_id.clone();
+        .iter()
+        .filter_map(|record| match &record.entry {
+            HistoryEntry::TurnFinished { turn_id, .. } => Some(turn_id.clone()),
+            _ => None,
+        })
+        .collect();
+    let first = turns[0].clone();
+    let original_tip = turns[2].clone();
     start(&fixture);
     let compacted = compacted(&fixture).await;
     assert!(matches!(
@@ -2386,7 +2393,7 @@ async fn selecting_before_compaction_excludes_future_summary_from_actual_model_r
             &caller,
             SessionTreeSelectRequest {
                 binding: BindingExpectation::Current {},
-                turn_id: Some(first),
+                anchor: Some(minicore_host_protocol::SessionTreeAnchor::Turn(first)),
                 edit_prompt: false,
             },
         )
@@ -2435,6 +2442,7 @@ async fn selecting_before_compaction_excludes_future_summary_from_actual_model_r
         .unwrap();
     assert!(
         !branch
+            .records
             .iter()
             .any(|record| matches!(record.entry, HistoryEntry::Compaction { .. }))
     );
@@ -2442,12 +2450,15 @@ async fn selecting_before_compaction_excludes_future_summary_from_actual_model_r
         .session
         .export_for_fork(
             &caller,
-            Some(original_tip.clone()),
+            Some(minicore_host_protocol::SessionTreeAnchor::Turn(
+                original_tip.clone(),
+            )),
             BindingExpectation::Current {},
         )
         .await
         .unwrap();
     let marker = original
+        .records
         .iter()
         .find(|record| matches!(record.entry, HistoryEntry::Compaction { .. }))
         .unwrap();
@@ -2460,7 +2471,9 @@ async fn selecting_before_compaction_excludes_future_summary_from_actual_model_r
             &caller,
             SessionTreeSelectRequest {
                 binding: BindingExpectation::Current {},
-                turn_id: Some(original_tip),
+                anchor: Some(minicore_host_protocol::SessionTreeAnchor::Turn(
+                    original_tip,
+                )),
                 edit_prompt: false,
             },
         )

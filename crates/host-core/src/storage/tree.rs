@@ -1,41 +1,32 @@
-//! Append-only conversation routes. Positions in this index refer to the one
-//! native journal; rendering and model projection select a route without replay.
+//! Append-only conversation routes. Positions refer to the authoritative native
+//! journal, while the browsing index holds only bounded message previews.
 use crate::storage::{HistoryEntry, HistoryProblem, HistoryRecord};
-use minicore_host_protocol::{TurnId, TurnOutcome};
+use crate::{SessionTreeData, SessionTreeNode, SessionTreeNodeKind as Kind};
+use minicore_host_protocol::{SessionTreeAnchor as Anchor, TurnId, TurnOutcome};
 use minicore_host_runtime::{HistoryItem, model::AssistantPart};
 use std::collections::BTreeMap;
 
-#[derive(Clone, Debug)]
-pub struct HistoryTreeNode {
-    pub turn_id: TurnId,
-    pub parent: Option<TurnId>,
-    pub depth: u32,
-    pub prompt: Option<String>,
-    pub reply: Option<String>,
-    pub prompt_position: Option<usize>,
-    tip: usize,
-}
 #[derive(Clone, Debug, Default)]
-struct PendingTurn {
-    parent: Option<TurnId>,
-    prompt_position: Option<usize>,
-    prompt: Option<String>,
-    reply: Option<String>,
+struct TurnBoundary {
+    prompt: Option<usize>,
+    tip: Option<usize>,
+    reply: Option<usize>,
 }
-/// No transcript bodies are held here. Previews are bounded and each ancestor
-/// link is walked only when selecting/exporting a route, never once per node.
+
 #[derive(Clone, Debug, Default)]
 pub struct HistoryTree {
-    nodes: Vec<HistoryTreeNode>,
-    by_id: BTreeMap<TurnId, usize>,
-    pending: BTreeMap<TurnId, PendingTurn>,
+    // Physical position, runnable end (including an adjacent successful terminal), preview.
+    nodes: Vec<(usize, usize, SessionTreeNode)>,
+    turns: BTreeMap<TurnId, TurnBoundary>,
     previous: Vec<Option<usize>>,
     depths: Vec<usize>,
     route: Vec<usize>,
     tip: Option<usize>,
-    selected: Option<TurnId>,
+    selected: Option<usize>,
+    settled: Option<TurnId>,
     generation: u64,
 }
+
 impl HistoryTree {
     pub fn from_records(records: &[HistoryRecord]) -> Result<Self, HistoryProblem> {
         let mut tree = Self::default();
@@ -45,67 +36,89 @@ impl HistoryTree {
         tree.route = tree.path(tree.tip);
         Ok(tree)
     }
-    pub fn nodes(&self) -> &[HistoryTreeNode] {
-        &self.nodes
+
+    pub(crate) fn len(&self) -> usize {
+        self.nodes.len()
     }
-    pub fn selected(&self) -> Option<&TurnId> {
-        self.selected.as_ref()
+
+    pub fn selected(&self) -> Option<&Anchor> {
+        self.selected.map(|i| &self.nodes[i].2.anchor)
     }
+
+    fn copy_anchor(&self) -> Option<Anchor> {
+        if let Some(turn) = &self.settled {
+            return Some(Anchor::Turn(turn.clone()));
+        }
+        let mut cursor = self.tip;
+        while let Some(i) = self.nearest_node(cursor) {
+            let (position, _, node) = &self.nodes[i];
+            if node.kind.selectable() {
+                return Some(node.anchor.clone());
+            }
+            cursor = self.previous[*position];
+        }
+        None
+    }
+
     pub fn selected_offset(&self) -> Option<u64> {
-        self.selected
-            .as_ref()
-            .and_then(|id| self.by_id.get(id))
-            .map(|&index| index as u64)
+        self.selected.map(|i| i as u64)
     }
-    pub fn index_nodes(&self, start: usize, end: usize) -> Vec<crate::SessionTreeNode> {
+
+    pub fn index_nodes(&self, start: usize, end: usize) -> Vec<SessionTreeNode> {
         self.nodes[start..end]
             .iter()
-            .map(|node| crate::SessionTreeNode {
-                turn_id: node.turn_id.clone(),
-                parent: node.parent.clone(),
-                depth: node.depth,
-                prompt: node.prompt.clone(),
-                reply: node.reply.clone(),
-            })
+            .map(|(_, _, node)| node.clone())
             .collect()
     }
+
     pub(crate) fn page(
         &self,
         request: minicore_host_protocol::SessionTreeRequest,
-    ) -> crate::SessionTreeData {
-        let total = self.nodes.len() as u64;
+    ) -> SessionTreeData {
+        let total = self.len() as u64;
         let range = crate::session_tree::page_range(request, self.selected_offset(), total);
-        crate::SessionTreeData::page(
-            self.selected.clone(),
+        SessionTreeData::page(
+            self.selected().cloned(),
+            self.copy_anchor(),
             range.start,
             total,
             self.index_nodes(range.start as usize, range.end as usize),
         )
     }
 
-    /// The caller captures the source stamp before reading authoritative records.
-    /// Complete rebuilds happen only on cache miss; ordinary appends update a tail.
     pub fn write_index(
         &self,
         store: &crate::storage::SessionStore,
         source: crate::storage::TreeIndexSource,
         records_len: u64,
     ) -> Result<bool, crate::storage::StorageError> {
-        for start in (0..self.nodes.len()).step_by(crate::storage::TREE_INDEX_PAGE_SIZE as usize) {
-            let end = (start + crate::storage::TREE_INDEX_PAGE_SIZE as usize).min(self.nodes.len());
-            store.write_tree_page(
-                start as u64 / crate::storage::TREE_INDEX_PAGE_SIZE,
-                &self.index_nodes(start, end),
-            )?;
+        self.write_index_from(store, source, records_len, 0)
+    }
+
+    pub(crate) fn write_index_from(
+        &self,
+        store: &crate::storage::SessionStore,
+        source: crate::storage::TreeIndexSource,
+        records_len: u64,
+        old_count: usize,
+    ) -> Result<bool, crate::storage::StorageError> {
+        let page = crate::storage::TREE_INDEX_PAGE_SIZE as usize;
+        if old_count != self.len() {
+            for start in (old_count / page * page..self.len()).step_by(page) {
+                let end = (start + page).min(self.len());
+                store.write_tree_page((start / page) as u64, &self.index_nodes(start, end))?;
+            }
         }
         store.publish_tree_index(&crate::storage::TreeIndexMeta {
             source,
             records_len,
-            total_nodes: self.nodes.len() as u64,
-            selected: self.selected.clone(),
+            total_nodes: self.len() as u64,
+            selected: self.selected().cloned(),
+            copy_anchor: self.copy_anchor(),
             selected_offset: self.selected_offset(),
         })
     }
+
     pub fn generation(&self) -> u64 {
         self.generation
     }
@@ -115,19 +128,97 @@ impl HistoryTree {
     pub fn position(&self, physical: usize) -> usize {
         self.depths[physical]
     }
-    pub fn node(&self, id: &TurnId) -> Option<&HistoryTreeNode> {
-        self.by_id.get(id).map(|index| &self.nodes[*index])
+
+    fn lookup(&self, position: usize) -> Option<usize> {
+        self.nodes
+            .binary_search_by_key(&position, |(pos, _, _)| *pos)
+            .ok()
     }
-    pub fn route_to(&self, id: Option<&TurnId>) -> Result<Vec<usize>, HistoryProblem> {
-        let tip = id
-            .map(|id| {
-                self.node(id)
-                    .map(|node| node.tip)
-                    .ok_or_else(|| bad("tree anchor is not a completed Turn"))
-            })
-            .transpose()?;
-        Ok(self.path(tip))
+
+    fn nearest_node(&self, mut cursor: Option<usize>) -> Option<usize> {
+        while let Some(position) = cursor {
+            if let Some(i) = self.lookup(position) {
+                return Some(i);
+            }
+            cursor = self.previous[position];
+        }
+        None
     }
+
+    fn message_cut(&self, position: u64) -> Result<(Option<usize>, Option<usize>), HistoryProblem> {
+        let position = usize::try_from(position).map_err(|_| bad("invalid tree position"))?;
+        let node = self.lookup(position).map(|i| &self.nodes[i]);
+        match node.map(|(_, tip, n)| (n.kind, *tip)) {
+            Some((Kind::User, _)) => Ok((self.previous[position], Some(position))),
+            Some((Kind::Assistant | Kind::Completed, tip)) => Ok((Some(tip), None)),
+            _ => Err(bad("tree anchor is not a selectable message")),
+        }
+    }
+
+    pub(crate) fn selection_entry(
+        &self,
+        anchor: Option<&Anchor>,
+        edit_prompt: bool,
+    ) -> Result<(HistoryEntry, Option<usize>), HistoryProblem> {
+        match anchor {
+            Some(Anchor::Message(position)) => {
+                let (_, prompt) = self.message_cut(*position)?;
+                if edit_prompt && prompt.is_none() {
+                    return Err(bad("tree anchor is not a user message"));
+                }
+                Ok((
+                    HistoryEntry::TreeMessageSelected {
+                        position: *position,
+                    },
+                    prompt.filter(|_| edit_prompt),
+                ))
+            }
+            Some(Anchor::Turn(id)) if edit_prompt => {
+                let prompt = self
+                    .turns
+                    .get(id)
+                    .and_then(|b| b.prompt)
+                    .ok_or_else(|| bad("tree anchor is not a user message"))?;
+                Ok((
+                    HistoryEntry::TreeMessageSelected {
+                        position: prompt as u64,
+                    },
+                    Some(prompt),
+                ))
+            }
+            Some(Anchor::Turn(id)) => {
+                self.turn_tip(id)?;
+                Ok((
+                    HistoryEntry::TreeSelected {
+                        turn_id: Some(id.clone()),
+                    },
+                    None,
+                ))
+            }
+            None if !edit_prompt => Ok((HistoryEntry::TreeSelected { turn_id: None }, None)),
+            None => Err(bad("tree anchor is not a user message")),
+        }
+    }
+
+    fn turn_tip(&self, id: &TurnId) -> Result<usize, HistoryProblem> {
+        self.turns
+            .get(id)
+            .and_then(|b| b.tip)
+            .ok_or_else(|| bad("tree anchor is not a completed Turn"))
+    }
+
+    pub(crate) fn route_to(
+        &self,
+        anchor: Option<&Anchor>,
+    ) -> Result<(Vec<usize>, Option<usize>), HistoryProblem> {
+        let (tip, draft) = match anchor {
+            Some(Anchor::Message(position)) => self.message_cut(*position)?,
+            Some(Anchor::Turn(id)) => (Some(self.turn_tip(id)?), None),
+            None => (None, None),
+        };
+        Ok((self.path(tip), draft))
+    }
+
     fn path(&self, mut cursor: Option<usize>) -> Vec<usize> {
         let mut route = Vec::new();
         while let Some(index) = cursor {
@@ -137,121 +228,155 @@ impl HistoryTree {
         route.reverse();
         route
     }
+
     pub fn push(&mut self, entry: &HistoryEntry) -> Result<(), HistoryProblem> {
         self.push_index(entry, true)
     }
+
     fn push_index(
         &mut self,
         entry: &HistoryEntry,
         materialize: bool,
     ) -> Result<(), HistoryProblem> {
         let index = self.previous.len();
-        if matches!(entry, HistoryEntry::UtilityUsage) {
-            self.previous.push(None);
-            self.depths.push(0);
-            return Ok(());
-        }
-        if let HistoryEntry::TreeSelected { turn_id } = entry {
-            self.pending.clear();
-            self.tip = turn_id
-                .as_ref()
-                .map(|id| {
-                    self.node(id)
-                        .map(|node| node.tip)
-                        .ok_or_else(|| bad("tree anchor is not a completed Turn"))
-                })
-                .transpose()?;
-            if materialize {
-                self.route = self.path(self.tip);
+        match entry {
+            HistoryEntry::UtilityUsage => {
+                self.previous.push(None);
+                self.depths.push(0);
+                return Ok(());
             }
-            self.selected = turn_id.clone();
-            self.previous.push(None);
-            self.depths.push(0);
-            self.generation = index as u64 + 1;
-            return Ok(());
+            HistoryEntry::TreeSelected { turn_id } => {
+                self.tip = turn_id.as_ref().map(|id| self.turn_tip(id)).transpose()?;
+                self.settled = turn_id.clone();
+            }
+            HistoryEntry::TreeMessageSelected { position } => {
+                self.tip = self.message_cut(*position)?.0;
+                self.settled = None;
+            }
+            _ => {
+                self.append(entry, index, materialize);
+                return Ok(());
+            }
         }
-        let parent = self.tip;
-        self.previous.push(parent);
+        self.selected = self.nearest_node(self.tip);
+        if materialize {
+            self.route = self.path(self.tip);
+        }
+        self.previous.push(None);
+        self.depths.push(0);
+        self.generation = index as u64 + 1;
+        Ok(())
+    }
+
+    fn append(&mut self, entry: &HistoryEntry, index: usize, materialize: bool) {
+        let physical_parent = self.tip;
+        self.previous.push(physical_parent);
         self.depths
-            .push(parent.map_or(0, |index| self.depths[index] + 1));
+            .push(physical_parent.map_or(0, |i| self.depths[i] + 1));
         self.tip = Some(index);
         if materialize {
             self.route.push(index);
         }
-        if let Some(turn_id) = entry.turn_id() {
-            let pending = self
-                .pending
-                .entry(turn_id.clone())
-                .or_insert_with(|| PendingTurn {
-                    parent: self.selected.clone(),
-                    ..PendingTurn::default()
-                });
-            match entry {
-                HistoryEntry::Input { user, .. } if pending.prompt_position.is_none() => {
-                    pending.prompt_position = Some(index);
-                    pending.prompt = Some(preview(user.input.as_text()));
-                }
-                HistoryEntry::Runtime {
-                    item: HistoryItem::Assistant(item),
-                    ..
-                } => {
-                    let text = item
-                        .content
-                        .iter()
-                        .filter_map(|part| match part {
-                            AssistantPart::Text(text) => Some(text.as_ref()),
-                            _ => None,
-                        })
-                        .flat_map(str::chars)
-                        .take(160)
-                        .collect::<String>();
-                    if !text.is_empty() {
-                        pending.reply = Some(preview(&text));
-                    }
-                }
-                HistoryEntry::TurnFinished { outcome, .. } => {
-                    let pending = self.pending.remove(turn_id).expect("pending Turn");
-                    if *outcome == TurnOutcome::Completed {
-                        let node = HistoryTreeNode {
-                            turn_id: turn_id.clone(),
-                            depth: pending
-                                .parent
-                                .as_ref()
-                                .and_then(|id| self.node(id))
-                                .map_or(0, |node| node.depth + 1),
-                            parent: pending.parent,
-                            prompt: pending.prompt,
-                            reply: pending.reply,
-                            prompt_position: pending.prompt_position,
-                            tip: index,
-                        };
-                        self.by_id.insert(turn_id.clone(), self.nodes.len());
-                        self.nodes.push(node);
-                        self.selected = Some(turn_id.clone());
-                    }
-                }
-                _ => {}
+
+        let settled = self.settled.take();
+        let node = match entry {
+            HistoryEntry::Input { turn_id, user, .. } => {
+                self.turns
+                    .entry(turn_id.clone())
+                    .or_default()
+                    .prompt
+                    .get_or_insert(index);
+                Some((Kind::User, Some(preview(user.input.as_text()))))
             }
-        } else if matches!(
-            entry,
-            HistoryEntry::Compaction { .. } | HistoryEntry::ExternalCompaction { .. }
-        ) && self.pending.is_empty()
-            && let Some(id) = &self.selected
-            && let Some(&node_index) = self.by_id.get(id)
-            && Some(self.nodes[node_index].tip) == parent
-        {
-            // A manual summary at this exact boundary belongs to that boundary.
-            self.nodes[node_index].tip = index;
+            HistoryEntry::Runtime {
+                turn_id,
+                item: HistoryItem::Assistant(item),
+                ..
+            } => assistant_preview(&item.content).map(|text| {
+                self.turns.entry(turn_id.clone()).or_default().reply = Some(self.nodes.len());
+                (Kind::Assistant, Some(text))
+            }),
+            HistoryEntry::Partial { partial, .. } => {
+                assistant_preview(&partial.content).map(|text| (Kind::Partial, Some(text)))
+            }
+            HistoryEntry::TurnFinished {
+                turn_id,
+                outcome,
+                reason,
+                ..
+            } => match outcome {
+                TurnOutcome::Completed => {
+                    let boundary = self.turns.entry(turn_id.clone()).or_default();
+                    boundary.tip = Some(index);
+                    self.settled = Some(turn_id.clone());
+                    if let Some(row) = boundary.reply
+                        && Some(self.nodes[row].0) == physical_parent
+                    {
+                        self.nodes[row].1 = index;
+                        None
+                    } else {
+                        Some((Kind::Completed, None))
+                    }
+                }
+                TurnOutcome::Failed | TurnOutcome::Cancelled => {
+                    self.turns.remove(turn_id);
+                    let kind = if *outcome == TurnOutcome::Failed {
+                        Kind::Failed
+                    } else {
+                        Kind::Cancelled
+                    };
+                    Some((kind, reason.as_deref().map(preview)))
+                }
+            },
+            HistoryEntry::Compaction { .. } | HistoryEntry::ExternalCompaction { .. } => {
+                // Retain the legacy complete-Turn cut when a manual summary was
+                // appended at exactly that boundary.
+                if let Some(id) = settled {
+                    self.turns.get_mut(&id).expect("known boundary").tip = Some(index);
+                    self.settled = Some(id);
+                }
+                None
+            }
+            _ => None,
+        };
+        if let Some((kind, preview)) = node {
+            let parent = self.selected().cloned();
+            let anchor = Anchor::Message(index as u64);
+            self.selected = Some(self.nodes.len());
+            self.nodes.push((
+                index,
+                index,
+                SessionTreeNode {
+                    anchor,
+                    parent,
+                    kind,
+                    preview,
+                },
+            ));
         }
-        Ok(())
     }
 }
+
+fn assistant_preview(parts: &[AssistantPart]) -> Option<String> {
+    let text: String = parts
+        .iter()
+        .filter_map(|part| match part {
+            AssistantPart::Text(text) => Some(text.as_ref()),
+            _ => None,
+        })
+        .flat_map(str::chars)
+        .take(160)
+        .collect();
+    (!text.trim().is_empty()).then(|| preview(&text))
+}
+
 fn preview(text: &str) -> String {
     text.chars()
         .take(160)
         .map(|c| if c.is_whitespace() { ' ' } else { c })
         .collect()
 }
+
 fn bad(message: &str) -> HistoryProblem {
     HistoryProblem::InvalidRecord(message.into())
 }
@@ -290,11 +415,11 @@ mod tests {
             ));
         }
         let tree = HistoryTree::from_records(&records).unwrap();
-        assert_eq!(tree.nodes().len(), 50_000);
+        assert_eq!(tree.len(), 50_000);
         assert_eq!(tree.route().len(), 50_000);
-        assert_eq!(tree.route_to(tree.selected()).unwrap().len(), 50_000);
+        assert_eq!(tree.route_to(tree.selected()).unwrap().0.len(), 50_000);
         assert_eq!(tree.position(99_998), 49_999);
-        assert_eq!(tree.nodes()[49_744..50_000].len(), 256);
+        assert_eq!(tree.index_nodes(49_744, 50_000).len(), 256);
         eprintln!(
             "50k completed Turns + 50k selections indexed in {:?}",
             started.elapsed()

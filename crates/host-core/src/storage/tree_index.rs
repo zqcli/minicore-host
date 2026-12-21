@@ -3,13 +3,13 @@
 //! history remains authoritative and is validated when loading execution.
 use crate::storage::{SessionStore, StorageError, filesystem::Directory, journal::FileStamp};
 use crate::{SessionTreeData, SessionTreeNode, session_tree::page_range};
-use minicore_host_protocol::{OperationId, SessionTreeRequest, TurnId};
+use minicore_host_protocol::{OperationId, SessionTreeAnchor, SessionTreeRequest};
 use serde::{Deserialize, Serialize};
 
 pub const TREE_INDEX_PAGE_SIZE: u64 = 256;
 const DIRECTORY: &str = "tree-index";
 const MANIFEST: &str = "manifest.json";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TreeIndexSource {
@@ -21,7 +21,8 @@ pub struct TreeIndexMeta {
     pub source: TreeIndexSource,
     pub records_len: u64,
     pub total_nodes: u64,
-    pub selected: Option<TurnId>,
+    pub selected: Option<SessionTreeAnchor>,
+    pub copy_anchor: Option<SessionTreeAnchor>,
     pub selected_offset: Option<u64>,
 }
 
@@ -34,6 +35,18 @@ struct Manifest {
 impl SessionStore {
     pub fn tree_index_source(&self) -> Result<TreeIndexSource, StorageError> {
         source(&self.directory(false)?)
+    }
+
+    pub(crate) fn tree_index_node_count(&self) -> Result<Option<usize>, StorageError> {
+        let directory = self.directory(false)?;
+        if !directory.contains(DIRECTORY)? {
+            return Ok(None);
+        }
+        let cache = directory.child(DIRECTORY, false)?;
+        let current = source(&directory)?;
+        Ok(read_cached::<Manifest>(&cache, MANIFEST)?
+            .filter(|m| m.version == VERSION && m.meta.source == current)
+            .and_then(|m| usize::try_from(m.meta.total_nodes).ok()))
     }
 
     /// Missing, stale or malformed derived data is a cache miss, not permission
@@ -97,6 +110,7 @@ impl SessionStore {
         }
         Ok(Some(SessionTreeData::page(
             meta.selected,
+            meta.copy_anchor,
             start,
             meta.total_nodes,
             nodes,

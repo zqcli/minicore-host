@@ -1355,7 +1355,7 @@ async fn assert_tree_blocked(session: &Arc<SessionController>, caller: &CallerCo
             caller,
             SessionTreeSelectRequest {
                 binding: BindingExpectation::Current {},
-                turn_id: None,
+                anchor: None,
                 edit_prompt: false,
             },
         )
@@ -1518,7 +1518,7 @@ async fn scoped_remote_follows_host_session_across_rebind_but_not_fork_or_duplic
             &target,
             SessionTreeSelectRequest {
                 binding: BindingExpectation::Current {},
-                turn_id: None,
+                anchor: None,
                 edit_prompt: false,
             },
         )
@@ -1538,14 +1538,14 @@ async fn scoped_remote_follows_host_session_across_rebind_but_not_fork_or_duplic
                 SessionForkRequest {
                     binding: BindingExpectation::Current {},
                     operation_id: OperationId::new().unwrap(),
-                    turn_id: before.selected.clone(),
+                    anchor: before.selected.clone(),
                     placement,
                 },
             )
             .await
             .unwrap()
             .data;
-        let copy = SessionTarget::from(copy);
+        let copy = SessionTarget::from(copy.session);
         assert_ne!(copy.session_id, target.session_id);
         let saved = load(&copy);
         assert!(saved.data.inherited_history_len > 0);
@@ -1797,7 +1797,7 @@ async fn missing_driver_keeps_cold_history_readable_but_rejects_execution() {
             SessionForkRequest {
                 binding: BindingExpectation::Current {},
                 operation_id: OperationId::new().unwrap(),
-                turn_id: None,
+                anchor: None,
                 placement: SessionForkPlacement::Child,
             },
         )

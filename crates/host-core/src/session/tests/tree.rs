@@ -1,5 +1,6 @@
 //! Real Session scheduling/storage, with an explicitly mocked model.
 use super::*;
+use minicore_host_protocol::SessionTreeAnchor::Message as at;
 use minicore_host_runtime::model::ModelMessage;
 
 struct CapturedModel {
@@ -76,13 +77,15 @@ async fn branch_selection_changes_actual_requests_without_replaying_work() {
             &caller,
             SessionTreeSelectRequest {
                 binding: BindingExpectation::Current {},
-                turn_id: Some(second.clone()),
+                anchor: Some(minicore_host_protocol::SessionTreeAnchor::Turn(
+                    second.clone(),
+                )),
                 edit_prompt: true,
             },
         )
         .await
         .unwrap();
-    assert_eq!(selection.selected.as_ref(), Some(&first));
+    assert_eq!(selection.selected.as_ref(), Some(&at(1)));
     assert!(
         fixture
             .session
@@ -167,9 +170,9 @@ async fn branch_selection_changes_actual_requests_without_replaying_work() {
         .tree(&caller, SessionTreeRequest::default())
         .await
         .unwrap();
-    assert_eq!(tree.nodes.len(), 3);
-    assert_eq!(tree.nodes[2].parent.as_ref(), Some(&first));
-    assert_eq!(tree.selected, Some(third.clone()));
+    assert_eq!(tree.nodes.len(), 6);
+    assert_eq!(tree.nodes[4].parent.as_ref(), Some(&at(1)));
+    assert_eq!(tree.selected, Some(at(8)));
     let page = fixture
         .session
         .history_read(
@@ -206,13 +209,15 @@ async fn branch_selection_changes_actual_requests_without_replaying_work() {
         .session
         .export_for_fork(
             &caller,
-            Some(second.clone()),
+            Some(minicore_host_protocol::SessionTreeAnchor::Turn(
+                second.clone(),
+            )),
             BindingExpectation::Current {},
         )
         .await
         .unwrap();
-    assert_eq!(branch.len(), 6);
-    assert!(branch.iter().any(
+    assert_eq!(branch.records.len(), 6);
+    assert!(branch.records.iter().any(
         |r| matches!(&r.entry, HistoryEntry::Input { user, .. } if user.input.as_text()==exact)
     ));
     fixture
@@ -221,7 +226,7 @@ async fn branch_selection_changes_actual_requests_without_replaying_work() {
             &caller,
             SessionTreeSelectRequest {
                 binding: BindingExpectation::Current {},
-                turn_id: Some(second),
+                anchor: Some(minicore_host_protocol::SessionTreeAnchor::Turn(second)),
                 edit_prompt: false,
             },
         )
@@ -312,6 +317,7 @@ async fn queued_input_blocks_tree_selection_and_root_export_is_empty() {
             .export_for_fork(&caller, None, BindingExpectation::Current {})
             .await
             .unwrap()
+            .records
             .is_empty()
     );
     fixture.session.pause(&caller).unwrap();
@@ -322,7 +328,7 @@ async fn queued_input_blocks_tree_selection_and_root_export_is_empty() {
             &caller,
             SessionTreeSelectRequest {
                 binding: BindingExpectation::Current {},
-                turn_id: None,
+                anchor: None,
                 edit_prompt: false,
             },
         )
@@ -350,7 +356,7 @@ async fn failed_tree_selection_save_blocks_and_resume_reloads_disk_state() {
                 backend
             },
         );
-        let first = complete(&fixture, "A", 1).await;
+        complete(&fixture, "A", 1).await;
         stored
             .lock()
             .unwrap()
@@ -364,7 +370,7 @@ async fn failed_tree_selection_save_blocks_and_resume_reloads_disk_state() {
                 &caller,
                 SessionTreeSelectRequest {
                     binding: BindingExpectation::Current {},
-                    turn_id: None,
+                    anchor: None,
                     edit_prompt: false,
                 },
             )
@@ -398,7 +404,7 @@ async fn failed_tree_selection_save_blocks_and_resume_reloads_disk_state() {
             .unwrap()
             .selected;
         if expect_selected {
-            assert_eq!(selected, Some(first));
+            assert_eq!(selected, Some(at(1)));
         } else {
             assert!(selected.is_none());
         }
@@ -452,8 +458,8 @@ async fn cold_tree_pages_rebuild_once_and_resident_append_checkpoints_only_the_t
     assert_eq!(page, again.unwrap());
     assert_eq!(page.start_offset, 250);
     assert_eq!(page.nodes.len(), 50);
-    assert_eq!(page.nodes[49].depth, 299);
-    assert_eq!(page.selected, Some(ids[299].clone()));
+    assert_eq!(page.nodes[49].parent, Some(at(298)));
+    assert_eq!(page.selected, Some(at(299)));
     assert_eq!(backend.tree_native_reads(), 1);
     assert_eq!(model.calls.load(Ordering::SeqCst), 0);
     assert!(
@@ -476,7 +482,7 @@ async fn cold_tree_pages_rebuild_once_and_resident_append_checkpoints_only_the_t
     drop(journal);
     let old_anchor = fixture.session.tree(&caller, request).await.unwrap();
     assert_eq!(old_anchor.start_offset, 0);
-    assert_eq!(old_anchor.selected, Some(ids[10].clone()));
+    assert_eq!(old_anchor.selected, Some(at(10)));
     assert_eq!(backend.tree_native_reads(), 2);
     let cache = fixture.store.canonical_path().join("tree-index");
     let first_page = std::fs::read(cache.join("page-0.json")).unwrap();
@@ -484,13 +490,12 @@ async fn cold_tree_pages_rebuild_once_and_resident_append_checkpoints_only_the_t
         .unwrap()
         .modified()
         .unwrap();
-    let live = complete(&fixture, "resident branch", 1).await;
+    complete(&fixture, "resident branch", 1).await;
     let saved = fixture.store.read_tree_page(None, 50).unwrap().unwrap();
-    assert_eq!(saved.start_offset, 251);
+    assert_eq!(saved.start_offset, 252);
     assert_eq!(saved.nodes.len(), 50);
-    assert_eq!(saved.selected, Some(live.clone()));
-    assert_eq!(saved.nodes[49].parent, Some(ids[10].clone()));
-    assert_eq!(saved.nodes[49].depth, 11);
+    assert_eq!(saved.selected, Some(at(302)));
+    assert_eq!(saved.nodes[48].parent, Some(at(10)));
     assert_eq!(
         std::fs::read(cache.join("page-0.json")).unwrap(),
         first_page
@@ -517,7 +522,7 @@ async fn cold_tree_pages_rebuild_once_and_resident_append_checkpoints_only_the_t
     backend.release().await.unwrap();
     let restarted = JournalHistory::new(fixture.store.clone());
     let cold = restarted.tree_page(request).await.unwrap().unwrap();
-    assert_eq!(cold.selected, Some(live));
+    assert_eq!(cold.selected, Some(at(302)));
     assert_eq!(cold.nodes.len(), 50);
     assert_eq!(restarted.tree_native_reads(), 0);
     assert_eq!(model.calls.load(Ordering::SeqCst), 1);
@@ -573,7 +578,7 @@ async fn indexed_preview_does_not_wait_for_native_decode_and_release_fences_both
         }),
         |inner| inner,
     );
-    let id = complete(&fixture, "question", 1).await;
+    complete(&fixture, "question", 1).await;
     fixture.session.backend.release().await.unwrap();
     let backend = Arc::new(JournalHistory::new(fixture.store.clone()));
     let gate = TestReadGate::new();
@@ -594,7 +599,7 @@ async fn indexed_preview_does_not_wait_for_native_decode_and_release_fences_both
     .expect("a valid preview must not wait for authoritative native decoding")
     .unwrap()
     .unwrap();
-    assert_eq!(page.selected, Some(id));
+    assert_eq!(page.selected, Some(at(1)));
     let mut release = {
         let backend = backend.clone();
         tokio::spawn(async move { backend.release().await })
@@ -640,4 +645,83 @@ async fn indexed_preview_does_not_wait_for_native_decode_and_release_fences_both
             .kind(),
         Some(FaultKind::SessionLifecycleClosed)
     );
+}
+
+#[tokio::test]
+async fn failed_turn_messages_remain_navigable_without_rerunning() {
+    use crate::SessionTreeNodeKind::{Assistant, Failed, User};
+    use minicore_host_runtime::model::ModelFinishReason;
+
+    let output_limit = |text: &str| {
+        vec![
+            ModelEvent::text_delta(text),
+            ModelEvent::Finish {
+                reason: ModelFinishReason::Length,
+            },
+        ]
+    };
+    let fixture = setup(
+        Arc::new(Resources {
+            model: model(vec![
+                final_events("last final"),
+                output_limit("work one"),
+                output_limit("work two"),
+                vec![ModelEvent::Finish {
+                    reason: ModelFinishReason::Length,
+                }],
+            ]),
+            tools: ToolSet::default(),
+        }),
+        |inner| inner,
+    );
+    let caller = fixture.connection.caller();
+    for (count, input) in ["start", "continue one", "continue two", "continue three"]
+        .into_iter()
+        .enumerate()
+    {
+        complete(&fixture, input, count + 1).await;
+    }
+    let tree = fixture
+        .session
+        .tree(&caller, SessionTreeRequest::default())
+        .await
+        .unwrap();
+    let rows = tree.nodes.iter().map(|node| node.kind).collect::<Vec<_>>();
+    assert_eq!(
+        rows,
+        [
+            User, Assistant, User, Assistant, Failed, User, Assistant, Failed, User, Failed
+        ]
+    );
+    assert_eq!(tree.selected.as_ref(), Some(&tree.nodes[9].anchor));
+    let third_prompt = tree.nodes[8].anchor.clone();
+    let second_reply = tree.nodes[6].anchor.clone();
+    assert_eq!(tree.nodes[6].preview.as_deref(), Some("work two"));
+    let fork = fixture
+        .session
+        .export_for_fork(
+            &caller,
+            Some(third_prompt.clone()),
+            BindingExpectation::Current {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(fork.draft.as_deref(), Some("continue three"));
+    assert!(!fork.records.iter().any(|row| matches!(&row.entry, HistoryEntry::Input { user, .. } if user.input.as_text() == "continue three")));
+    let selected = fixture
+        .session
+        .tree_select(
+            &caller,
+            SessionTreeSelectRequest {
+                binding: BindingExpectation::Current {},
+                anchor: Some(second_reply.clone()),
+                edit_prompt: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(selected.selected, Some(second_reply));
+    let reopened = fixture.store.read_tree_page(None, 50).unwrap().unwrap();
+    assert_eq!(reopened.selected, selected.selected);
+    assert_eq!(reopened.nodes, tree.nodes);
 }

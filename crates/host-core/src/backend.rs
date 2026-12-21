@@ -1,13 +1,9 @@
-use crate::storage::{
-    HistoryRecord, HistoryTree, SessionJournal, SessionStore, StorageError, TREE_INDEX_PAGE_SIZE,
-    TreeIndexMeta,
-};
-use crate::{SessionTreeData, SessionTreeNode};
+use crate::SessionTreeData;
+use crate::storage::{HistoryRecord, HistoryTree, SessionJournal, SessionStore, StorageError};
 use minicore_host_protocol::{
     AgentId, AgentSource, Fault, FaultDetails,
     FaultKind::{self, SessionHistoryLoadFailed as LoadErr, SessionHistoryWriteFailed as WriteErr},
-    HistoryExecutionOrigin, HistoryLoadDetails, SessionTreeRequest, StorageMode, TurnId,
-    UsageScope,
+    HistoryExecutionOrigin, HistoryLoadDetails, SessionTreeRequest, StorageMode, UsageScope,
 };
 use std::sync::{Arc, Mutex, RwLock};
 use std::{future::Future, pin::Pin};
@@ -19,14 +15,10 @@ pub type LoadFuture<'a> = BoxFuture<'a, Result<Vec<HistoryRecord>, Fault>>;
 /// A validated cold snapshot, or None when the existing execution owner has
 /// acquired the journal and must publish its accepted history instead.
 pub type HistoryReadFuture<'a> = BoxFuture<'a, Result<Option<Vec<HistoryRecord>>, Fault>>;
-/// Small derived browsing checkpoint, not an execution or save acknowledgement.
-/// At most one physical page is copied, independently of full history size.
+/// Derived browsing snapshot, not an execution or save acknowledgement.
 pub struct TreeCheckpoint {
     pub records_len: u64,
-    pub total_nodes: u64,
-    pub selected: Option<TurnId>,
-    pub selected_offset: Option<u64>,
-    pub tail: Vec<SessionTreeNode>,
+    pub tree: Arc<HistoryTree>,
 }
 pub type TreePageFuture<'a> = BoxFuture<'a, Result<Option<SessionTreeData>, Fault>>;
 
@@ -140,7 +132,7 @@ struct JournalState {
     store: Arc<RwLock<Option<SessionStore>>>,
     journal: Option<SessionJournal>,
     stale_stamp: bool,
-    tree_index_ready: bool,
+    indexed_nodes: Option<usize>,
     #[cfg(test)]
     tree_native_reads: usize,
     #[cfg(test)]
@@ -200,11 +192,12 @@ impl HistoryBackend for JournalHistory {
             let mut journal = store.open_journal().map_err(load_fault)?;
             let recs = journal.take_loaded_history().records;
             let src = journal.tree_index_source();
-            cur.tree_index_ready = store.read_tree_page(None, 1).ok().flatten().is_some()
-                || HistoryTree::from_records(&recs)
-                    .ok()
-                    .and_then(|t| t.write_index(&store, src, recs.len() as u64).ok())
-                    .is_some();
+            cur.indexed_nodes = store.tree_index_node_count().ok().flatten().or_else(|| {
+                let tree = HistoryTree::from_records(&recs).ok()?;
+                tree.write_index(&store, src, recs.len() as u64)
+                    .ok()?
+                    .then(|| tree.len())
+            });
             cur.journal = Some(journal);
             Ok(recs)
         })
@@ -235,25 +228,24 @@ impl HistoryBackend for JournalHistory {
         let state = Arc::clone(&self.state);
         Box::pin(async move {
             let _ = tokio::task::spawn_blocking(move || -> Result<(), StorageError> {
-                let cur = state.lock().unwrap();
-                let (Some(j), Ok(store)) = (cur.journal.as_ref(), cur.store()) else {
+                let mut cur = state.lock().unwrap();
+                let (Some(j), Some(old_count), Ok(store)) =
+                    (cur.journal.as_ref(), cur.indexed_nodes, cur.store())
+                else {
                     return Ok(());
                 };
-                if !cur.tree_index_ready || j.positions().persisted != Some(cp.records_len) {
-                    return Ok(());
+                if j.positions().persisted == Some(cp.records_len) {
+                    let updated = cp.tree.write_index_from(
+                        &store,
+                        j.tree_index_source(),
+                        cp.records_len,
+                        old_count,
+                    )?;
+                    if updated {
+                        cur.indexed_nodes = Some(cp.tree.len());
+                    }
                 }
-                if !cp.tail.is_empty() {
-                    store.write_tree_page((cp.total_nodes - 1) / TREE_INDEX_PAGE_SIZE, &cp.tail)?;
-                }
-                store
-                    .publish_tree_index(&TreeIndexMeta {
-                        source: j.tree_index_source(),
-                        records_len: cp.records_len,
-                        total_nodes: cp.total_nodes,
-                        selected: cp.selected,
-                        selected_offset: cp.selected_offset,
-                    })
-                    .map(|_| ())
+                Ok(())
             })
             .await;
         })
@@ -322,7 +314,7 @@ impl HistoryBackend for JournalHistory {
                     "history on disk no longer matches the confirmed prefix",
                 ));
             }
-            cur.tree_index_ready = false;
+            cur.indexed_nodes = None;
             cur.stale_stamp = false;
             cur.journal = Some(reopened);
             Ok(())
@@ -332,7 +324,7 @@ impl HistoryBackend for JournalHistory {
         let mut cur = self.state.lock().unwrap();
         let journal = cur.journal.take();
         cur.stale_stamp = false;
-        cur.tree_index_ready = false;
+        cur.indexed_nodes = None;
         drop((cur, journal));
     }
     fn release(&self) -> BoxFuture<'_, Result<(), Fault>> {

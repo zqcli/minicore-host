@@ -508,19 +508,23 @@ async fn phase1_diagnostics_cover_core_business_flows_without_leaking_private_co
                 SessionForkRequest {
                     binding: BindingExpectation::Current {},
                     operation_id: OperationId::new().unwrap(),
-                    turn_id: Some(turn_id.clone()),
+                    anchor: Some(minicore_host_protocol::SessionTreeAnchor::Turn(
+                        turn_id.clone(),
+                    )),
                     placement: SessionForkPlacement::Child,
                 },
                 options(),
             )
             .await
             .unwrap();
-        let forked_ref = forked.data.clone();
+        let forked_ref = forked.data.session.clone();
         main_session
             .tree_select(
                 SessionTreeSelectRequest {
                     binding: BindingExpectation::Current {},
-                    turn_id: Some(turn_id.clone()),
+                    anchor: Some(minicore_host_protocol::SessionTreeAnchor::Turn(
+                        turn_id.clone(),
+                    )),
                     edit_prompt: false,
                 },
                 options(),

@@ -521,7 +521,7 @@ mod tests {
             );
             assert_eq!(transcript.position, 0);
             assert!(transcript.tree.route().is_empty());
-            assert!(transcript.tree.nodes().is_empty());
+            assert!(transcript.tree.len() == 0);
             assert!(transcript.records.as_ref().unwrap().is_empty());
             assert!(transcript.runtime_items.is_empty());
         }

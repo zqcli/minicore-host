@@ -46,7 +46,7 @@ fn metadata_changes_reject_empty_unknown_and_illegal_null_values() {
 #[test]
 fn session_update_and_tree_select_reject_reset_remote() {
     let changes = json!({"title":"updated","reset_remote":true});
-    let tree = json!({"binding":{"mode":"current"},"turn_id":null,"reset_remote":true});
+    let tree = json!({"binding":{"mode":"current"},"anchor":null,"reset_remote":true});
     assert!(serde_json::from_value::<SessionUpdateChanges>(changes).is_err());
     assert!(serde_json::from_value::<SessionTreeSelectRequest>(tree).is_err());
 }

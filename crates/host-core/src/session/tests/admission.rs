@@ -374,7 +374,7 @@ async fn team_retirement_fences_load_resume_tree_and_metadata_before_claim() {
     };
     let select = || SessionTreeSelectRequest {
         binding,
-        turn_id: None,
+        anchor: None,
         edit_prompt: false,
     };
     session.begin_team_retire().unwrap();
@@ -412,6 +412,7 @@ async fn team_retirement_fences_load_resume_tree_and_metadata_before_claim() {
             .export_for_fork(&caller, None, binding)
             .await
             .unwrap()
+            .records
             .is_empty()
     );
     session

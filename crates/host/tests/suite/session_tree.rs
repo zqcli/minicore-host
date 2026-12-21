@@ -1,5 +1,6 @@
 //! Conversation routes through native Host owners and the stdio wire.
 use crate::common::*;
+use SessionTreeAnchor::Message as at;
 use minicore_host::*;
 use minicore_host_core::{HistoryItemData, Host, HostSettings};
 use minicore_host_protocol::*;
@@ -59,14 +60,19 @@ async fn select(session: &SessionClient, turn_id: TurnId) {
         .tree_select(
             SessionTreeSelectRequest {
                 binding: BindingExpectation::Current {},
-                turn_id: Some(turn_id.clone()),
+                anchor: Some(minicore_host_protocol::SessionTreeAnchor::Turn(
+                    turn_id.clone(),
+                )),
                 edit_prompt: false,
             },
             options(5000),
         )
         .await
         .unwrap();
-    assert_eq!(response.data.selected, Some(turn_id));
+    assert!(matches!(
+        response.data.selected,
+        Some(SessionTreeAnchor::Message(_))
+    ));
     assert!(response.data.draft.is_none());
 }
 
@@ -126,14 +132,14 @@ async fn routes_copy_and_reopen_without_replaying_turns() {
             .unwrap()
             .data
             .selected,
-        Some(left.clone())
+        Some(at(4))
     );
     assert!(matches!(
         observer
             .tree_select(
                 SessionTreeSelectRequest {
                     binding: BindingExpectation::Current {},
-                    turn_id: Some(first.clone()),
+                    anchor: Some(minicore_host_protocol::SessionTreeAnchor::Turn(first.clone())),
                     edit_prompt: false,
                 },
                 options(5000),
@@ -146,14 +152,16 @@ async fn routes_copy_and_reopen_without_replaying_turns() {
         .tree_select(
             SessionTreeSelectRequest {
                 binding: BindingExpectation::Current {},
-                turn_id: Some(left.clone()),
+                anchor: Some(minicore_host_protocol::SessionTreeAnchor::Turn(
+                    left.clone(),
+                )),
                 edit_prompt: true,
             },
             options(5000),
         )
         .await
         .unwrap();
-    assert_eq!(draft.data.selected, Some(first.clone()));
+    assert_eq!(draft.data.selected, Some(at(1)));
     assert_eq!(draft.data.draft.as_deref(), Some(long_input.as_str()));
     assert_eq!(fixture.model.calls.load(Ordering::SeqCst), 2);
     let right = completed(&session, &fixture, "new branch").await;
@@ -169,13 +177,20 @@ async fn routes_copy_and_reopen_without_replaying_turns() {
         .await
         .unwrap()
         .data;
-    assert_eq!(initial.start_offset, 2);
-    assert_eq!(initial.nodes[0].turn_id, right);
+    assert_eq!(initial.start_offset, 5);
+    assert_eq!(initial.nodes[0].anchor, at(8));
     assert_eq!(initial.next_offset, None);
 
-    for (index, turn) in [first.clone(), left.clone(), right.clone()]
-        .iter()
-        .enumerate()
+    for (index, (position, parent)) in [
+        (0, None),
+        (1, Some(0)),
+        (3, Some(1)),
+        (4, Some(3)),
+        (7, Some(1)),
+        (8, Some(7)),
+    ]
+    .iter()
+    .enumerate()
     {
         let page = session
             .tree(
@@ -187,17 +202,16 @@ async fn routes_copy_and_reopen_without_replaying_turns() {
             )
             .await
             .unwrap();
-        assert_eq!(page.data.selected, Some(right.clone()));
+        assert_eq!(page.data.selected, Some(at(8)));
         assert_eq!(page.data.start_offset, index as u64);
         assert_eq!(page.data.nodes.len(), 1);
         let node = &page.data.nodes[0];
-        assert_eq!(&node.turn_id, turn);
-        assert_eq!(node.parent, (index != 0).then(|| first.clone()));
-        assert_eq!(node.depth, u32::from(index != 0));
-        assert!(node.prompt.as_ref().unwrap().len() < long_input.len());
+        assert_eq!(node.anchor, at(*position));
+        assert_eq!(node.parent, parent.map(at));
+        assert!(node.preview.as_ref().unwrap().len() < long_input.len());
         assert_eq!(
             page.data.next_offset,
-            (index != 2).then_some(index as u64 + 1)
+            (index != 5).then_some(index as u64 + 1)
         );
     }
     assert_eq!(prompts(&session).await, ["shared parent", "new branch"]);
@@ -237,14 +251,17 @@ async fn routes_copy_and_reopen_without_replaying_turns() {
             SessionForkRequest {
                 binding: BindingExpectation::Current {},
                 operation_id: OperationId::new().unwrap(),
-                turn_id: Some(right.clone()),
+                anchor: Some(minicore_host_protocol::SessionTreeAnchor::Turn(
+                    right.clone(),
+                )),
                 placement: SessionForkPlacement::Child,
             },
             options(5000),
         )
         .await
         .unwrap()
-        .data;
+        .data
+        .session;
     let child = client.session(fork.clone());
     assert_eq!(prompts(&child).await, ["shared parent", "new branch"]);
     let child_info = child.info(options(5000)).await.unwrap();
@@ -255,21 +272,22 @@ async fn routes_copy_and_reopen_without_replaying_turns() {
         .tree(SessionTreeRequest::default(), options(5000))
         .await
         .unwrap();
-    assert_eq!(child_tree.data.nodes.len(), 2);
+    assert_eq!(child_tree.data.nodes.len(), 4);
     let child_leaf = child_tree.data.selected.unwrap();
     let duplicate = child
         .fork_session(
             SessionForkRequest {
                 binding: BindingExpectation::Current {},
                 operation_id: OperationId::new().unwrap(),
-                turn_id: Some(child_leaf),
+                anchor: Some(child_leaf),
                 placement: SessionForkPlacement::Sibling,
             },
             options(5000),
         )
         .await
         .unwrap()
-        .data;
+        .data
+        .session;
     let sibling = client.session(duplicate.clone());
     let sibling_info = sibling.info(options(5000)).await.unwrap();
     assert_eq!(sibling_info.tree_parent.as_ref(), Some(&original));
@@ -303,10 +321,10 @@ async fn routes_copy_and_reopen_without_replaying_turns() {
         .await
         .unwrap()
         .data;
-    assert_eq!(reopened_page.start_offset, 1);
-    assert_eq!(reopened_page.selected, Some(left.clone()));
-    assert_eq!(reopened_page.nodes[0].turn_id, left);
-    assert_eq!(reopened_page.next_offset, Some(2));
+    assert_eq!(reopened_page.start_offset, 3);
+    assert_eq!(reopened_page.selected, Some(at(4)));
+    assert_eq!(reopened_page.nodes[0].anchor, at(4));
+    assert_eq!(reopened_page.next_offset, Some(4));
     assert_eq!(
         prompts(&session).await,
         ["shared parent".to_owned(), long_input]
@@ -342,7 +360,7 @@ async fn an_executing_session_cannot_reselect_or_copy_its_route() {
             .tree_select(
                 SessionTreeSelectRequest {
                     binding: BindingExpectation::Current {},
-                    turn_id: None,
+                    anchor: None,
                     edit_prompt: false,
                 },
                 options(5000),
@@ -356,7 +374,7 @@ async fn an_executing_session_cannot_reselect_or_copy_its_route() {
                 SessionForkRequest {
                      binding: BindingExpectation::Current {},
                     operation_id: OperationId::new().unwrap(),
-                    turn_id: None,
+                    anchor: None,
                     placement: SessionForkPlacement::Child,
                 },
                 options(5000),

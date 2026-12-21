@@ -506,7 +506,7 @@ async fn failed_route_append_for_unbound_external_session_preserves_selection() 
     let fixture = fixture(0, true);
     let caller = fixture.connection.caller();
     let store = fixture.store.as_ref().unwrap();
-    let original = seed_terminal(&fixture, TurnOutcome::Completed);
+    seed_terminal(&fixture, TurnOutcome::Completed);
     let path = store.canonical_path().join("history.jsonl");
     let before = read_history_bytes(&path).unwrap();
     let mut saved = store.load().unwrap();
@@ -529,7 +529,7 @@ async fn failed_route_append_for_unbound_external_session_preserves_selection() 
             &caller,
             SessionTreeSelectRequest {
                 binding: BindingExpectation::Current {},
-                turn_id: None,
+                anchor: None,
                 edit_prompt: false,
             },
         )
@@ -538,6 +538,9 @@ async fn failed_route_append_for_unbound_external_session_preserves_selection() 
     assert_eq!(fault.kind(), Some(FaultKind::SessionHistoryWriteFailed));
     assert_eq!(read_history_bytes(path).unwrap(), before);
     let state = fixture.session.lock();
-    assert_eq!(state.transcript.tree.selected(), Some(&original));
+    assert_eq!(
+        state.transcript.tree.selected(),
+        Some(&minicore_host_protocol::SessionTreeAnchor::Message(1))
+    );
     assert_eq!(state.transcript.tree.generation(), 0);
 }

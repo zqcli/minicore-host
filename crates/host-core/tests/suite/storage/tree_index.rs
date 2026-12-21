@@ -1,21 +1,21 @@
 //! Disk-page tests use synthetic previews; branch correctness is covered by
 //! core's native-history tests rather than reconstructed here.
 use super::*;
-use minicore_host_core::SessionTreeNode;
+use minicore_host_core::{SessionTreeNode, SessionTreeNodeKind};
+use minicore_host_protocol::SessionTreeAnchor as Anchor;
 
 fn nodes(count: usize) -> Vec<SessionTreeNode> {
     let mut result = Vec::new();
     let mut parent = None;
     for index in 0..count {
-        let turn_id = TurnId::new().unwrap();
+        let anchor = Anchor::Message(index as u64);
         result.push(SessionTreeNode {
-            turn_id: turn_id.clone(),
+            anchor: anchor.clone(),
             parent,
-            prompt: Some(format!("prompt {index}")),
-            reply: Some(format!("reply {index}")),
-            depth: index as u32,
+            preview: Some(format!("prompt {index}")),
+            kind: SessionTreeNodeKind::User,
         });
-        parent = Some(turn_id);
+        parent = Some(anchor);
     }
     result
 }
@@ -25,7 +25,8 @@ fn publish(store: &SessionStore, nodes: &[SessionTreeNode]) -> TreeIndexMeta {
         source: store.tree_index_source().unwrap(),
         records_len: 0,
         total_nodes: nodes.len() as u64,
-        selected: nodes.last().map(|node| node.turn_id.clone()),
+        selected: nodes.last().map(|node| node.anchor.clone()),
+        copy_anchor: nodes.last().map(|node| node.anchor.clone()),
         selected_offset: nodes.len().checked_sub(1).map(|index| index as u64),
     };
     for (page, chunk) in nodes.chunks(TREE_INDEX_PAGE_SIZE as usize).enumerate() {
@@ -86,16 +87,16 @@ fn tree_cache_rejects_stale_native_stamp_and_updates_only_tail_page() {
     assert!(!fixture.session.publish_tree_index(&meta).unwrap());
 
     nodes.push(SessionTreeNode {
-        turn_id: TurnId::new().unwrap(),
-        parent: nodes.last().map(|node| node.turn_id.clone()),
-        prompt: Some("new tail".into()),
-        reply: None,
-        depth: 300,
+        anchor: Anchor::Message(300),
+        parent: nodes.last().map(|node| node.anchor.clone()),
+        preview: Some("new tail".into()),
+        kind: SessionTreeNodeKind::Assistant,
     });
     meta.source = fixture.session.tree_index_source().unwrap();
     meta.records_len = 1;
     meta.total_nodes = 301;
-    meta.selected = nodes.last().map(|node| node.turn_id.clone());
+    meta.selected = nodes.last().map(|node| node.anchor.clone());
+    meta.copy_anchor = meta.selected.clone();
     meta.selected_offset = Some(300);
     fixture.session.write_tree_page(1, &nodes[256..]).unwrap();
     assert!(fixture.session.publish_tree_index(&meta).unwrap());

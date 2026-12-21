@@ -356,6 +356,8 @@ pub enum HistoryEntry {
     },
     /// Select a settled route without rewriting any earlier transcript bytes.
     TreeSelected { turn_id: Option<TurnId> },
+    /// Select a saved message; a user message cuts at its preceding record.
+    TreeMessageSelected { position: u64 },
     Input {
         received_at: Timestamp,
         turn_id: TurnId,
@@ -407,6 +409,7 @@ impl HistoryEntry {
             Self::ExternalCompaction { .. }
             | Self::Compaction { .. }
             | Self::TreeSelected { .. }
+            | Self::TreeMessageSelected { .. }
             | Self::UtilityUsage => None,
         }
     }
@@ -421,6 +424,7 @@ impl HistoryEntry {
             | Self::TurnFinished { .. }
             | Self::Compaction { .. }
             | Self::TreeSelected { .. }
+            | Self::TreeMessageSelected { .. }
             | Self::UtilityUsage => None,
         }
     }

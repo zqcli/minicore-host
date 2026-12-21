@@ -242,6 +242,34 @@ async fn cancelled_partial_keeps_order_through_paging_unload_reload_and_restart(
         let result = wait_turn(&session, &original, options(3000)).await.unwrap();
         assert_eq!(result.info().unwrap().outcome, Some(TurnOutcome::Cancelled));
         assert_eq!(result.partials().len(), 1);
+        let tree = session
+            .tree(SessionTreeRequest::default(), options(3000))
+            .await
+            .unwrap()
+            .data;
+        assert_eq!(
+            tree.nodes.iter().map(|node| node.kind).collect::<Vec<_>>(),
+            [
+                SessionTreeNodeKind::User,
+                SessionTreeNodeKind::Partial,
+                SessionTreeNodeKind::Cancelled,
+            ]
+        );
+        let partial_anchor = Some(tree.nodes[1].anchor.clone());
+        assert_eq!(tree.nodes[1].preview.as_deref(), Some(PARTIAL));
+        let err = session
+            .tree_select(
+                SessionTreeSelectRequest {
+                    binding: BindingExpectation::Current {},
+                    anchor: partial_anchor,
+                    edit_prompt: false,
+                },
+                options(3000),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CallError::Business(fault)
+            if fault.kind() == Some(FaultKind::SessionTurnNotFound)));
         let accepted = pages(&session, 1).await;
         assert_eq!(accepted.as_array().unwrap().len(), 3);
         for row in accepted.as_array().unwrap() {

@@ -261,7 +261,7 @@ async fn cold_history_partial_consumption_keeps_its_cursor_and_route() {
             &caller,
             SessionTreeSelectRequest {
                 binding: BindingExpectation::Current {},
-                turn_id: anchor,
+                anchor: anchor.map(minicore_host_protocol::SessionTreeAnchor::Turn),
                 edit_prompt: false,
             },
         )

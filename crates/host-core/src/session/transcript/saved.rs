@@ -28,7 +28,9 @@ impl HistoryItemData {
         entry: &HistoryEntry,
     ) -> Result<Option<Self>, &'static str> {
         match entry {
-            HistoryEntry::TreeSelected { .. } | HistoryEntry::UtilityUsage => Ok(None),
+            HistoryEntry::TreeSelected { .. }
+            | HistoryEntry::TreeMessageSelected { .. }
+            | HistoryEntry::UtilityUsage => Ok(None),
             HistoryEntry::Input {
                 received_at,
                 user,

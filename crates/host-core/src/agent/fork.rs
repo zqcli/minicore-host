@@ -18,7 +18,7 @@ impl AgentOwner {
         caller: &CallerContext,
         source: &SessionId,
         req: SessionForkRequest,
-    ) -> Result<SessionRef, Fault> {
+    ) -> Result<crate::SessionForkData, Fault> {
         let session = self
             .access
             .accept_business(caller, || self.session(source))?;
@@ -34,10 +34,10 @@ impl AgentOwner {
                 "Session binding changed",
             ));
         }
-        let records = session
+        let history = session
             .export_for_fork(
                 caller,
-                req.turn_id.clone(),
+                req.anchor.clone(),
                 BindingExpectation::Revision {
                     binding_revision: info.binding_revision,
                 },
@@ -46,8 +46,11 @@ impl AgentOwner {
         let (op, placement, turn_id, len) = (
             req.operation_id.clone(),
             req.placement,
-            req.turn_id.clone(),
-            records.len(),
+            req.anchor.as_ref().and_then(|anchor| match anchor {
+                SessionTreeAnchor::Turn(id) => Some(id.clone()),
+                SessionTreeAnchor::Message(_) => None,
+            }),
+            history.records.len(),
         );
         let src_ref = SessionRef {
             agent_id: self.id.clone(),
@@ -63,9 +66,9 @@ impl AgentOwner {
             },
             origin: SessionForkOrigin {
                 session: src_ref,
-                turn_id: req.turn_id,
+                anchor: req.anchor,
             },
-            records,
+            records: history.records,
         };
         let receipt = self
             .create_session_internal(
@@ -91,9 +94,12 @@ impl AgentOwner {
         })?;
         self.session_forked_record(&sid, source, turn_id.as_ref(), placement, len, &op)
             .emit();
-        Ok(SessionRef {
-            agent_id: self.id.clone(),
-            session_id: sid,
+        Ok(crate::SessionForkData {
+            session: SessionRef {
+                agent_id: self.id.clone(),
+                session_id: sid,
+            },
+            draft: history.draft,
         })
     }
 

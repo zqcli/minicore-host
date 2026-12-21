@@ -52,7 +52,7 @@ async fn stdio_rebind_preserves_session_address_and_notifies_new_agent() {
         .tree_select(
             SessionTreeSelectRequest {
                 binding,
-                turn_id: None,
+                anchor: None,
                 edit_prompt: false,
             },
             options(2000),

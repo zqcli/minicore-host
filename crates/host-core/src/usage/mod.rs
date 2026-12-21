@@ -68,7 +68,9 @@ impl UsageRecordFact {
                 .to_owned()
         };
         let entry = match &r.entry {
-            HistoryEntry::TreeSelected { .. } => return None,
+            HistoryEntry::TreeSelected { .. } | HistoryEntry::TreeMessageSelected { .. } => {
+                return None;
+            }
             HistoryEntry::Input { .. } => UsageEntry::Input,
             HistoryEntry::Runtime {
                 item: HistoryItem::Assistant(a),

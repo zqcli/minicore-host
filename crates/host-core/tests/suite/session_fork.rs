@@ -195,13 +195,14 @@ async fn copy(
         SessionForkRequest {
             binding: BindingExpectation::Current {},
             operation_id: OperationId::new().unwrap(),
-            turn_id,
+            anchor: turn_id.map(minicore_host_protocol::SessionTreeAnchor::Turn),
             placement,
         },
     )
     .await
     .unwrap()
     .data
+    .session
 }
 async fn history(
     host: &Host,
@@ -274,7 +275,9 @@ async fn memory_copy_keeps_selected_native_context_but_starts_fresh_execution_an
             SessionForkRequest {
                 binding: BindingExpectation::Current {},
                 operation_id: OperationId::new().unwrap(),
-                turn_id: Some(TurnId::new().unwrap()),
+                anchor: Some(minicore_host_protocol::SessionTreeAnchor::Turn(
+                    TurnId::new().unwrap(),
+                )),
                 placement: SessionForkPlacement::Child,
             },
         )
@@ -301,7 +304,9 @@ async fn memory_copy_keeps_selected_native_context_but_starts_fresh_execution_an
         info.forked_from.unwrap(),
         SessionForkOrigin {
             session: source.clone(),
-            turn_id: Some(first.clone())
+            anchor: Some(minicore_host_protocol::SessionTreeAnchor::Turn(
+                first.clone()
+            ))
         }
     );
     assert_eq!(info.first_user_preview.as_deref(), Some("first path"));
@@ -692,7 +697,7 @@ async fn copied_compaction_belongs_to_the_selected_route_and_keeps_its_native_co
         &SessionTarget::from(&source),
         SessionTreeSelectRequest {
             binding: BindingExpectation::Current {},
-            turn_id: Some(first),
+            anchor: Some(minicore_host_protocol::SessionTreeAnchor::Turn(first)),
             edit_prompt: false,
         },
     )
