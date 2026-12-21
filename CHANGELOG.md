@@ -8,7 +8,7 @@ All notable changes to `minicore-host` are documented in this file.
 
 ## [Unreleased]
 
-### 0.26.8 — local Host/Extension pairing, not yet pushed
+### 0.26.8 — Session lifetime binding and AGY recovery
 
 - Bind the AGY conversation ID to the Host Session across interruptions, persistent restart, configuration changes and Agent switches. Reuse or resume only that ID.
 - Block in-place tree selection for all drivers while a remote conversation is associated or creation is pending. Use `/new` or `/fork`. Otherwise native selection remains available.

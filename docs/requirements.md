@@ -12,8 +12,8 @@
 
 ### Shutdown & Lifecycle
 
-- [-] **`H24` [P0] Keep active AGY prompts alive and resume the same AGY Session after interruption** (with `../minicore-extension` and TUI `T27`)
-  - **Status**: Implemented locally in Host and Extension `0.26.8`; the formal pairing has not been pushed. The former per-prompt deadline caused `4211` even 3.2 s after a successful read.
+- [x] **`H24` [P0] Keep active AGY prompts alive and resume the same AGY Session after interruption** (with `../minicore-extension` and TUI `T27`)
+  - **Status**: Implemented and verified with Host and Extension `0.26.8` using a controlled ACP peer. The former per-prompt deadline caused `4211` even 3.2 s after a successful read.
   - **Extension**: Use `external_agent.prompt_idle_timeout_ms` (default to `model_timeout_ms`) for a shared ACP prompt inactivity timer. Reset on nonempty model/reasoning deltas, real tool progress or completion, dispatched Steer and prompt replies. Ignore keepalives, repeated status and metadata. Pause for approvals and actual Host MCP execution under its own tool budget; handle concurrent calls and cancellation. Keep Stop responsive, require every prompt to settle and bound the wait for missing earlier replies after the latest completes. Distinguish idle expiry from missing acknowledgements in diagnostics. Leave setup, compaction, native model and process-driver budgets unchanged.
   - **Lifetime identity**: For strict drivers (`recovery_scope` set), keep the original remote ID for the life of the Host Session across configuration, source and Agent binding changes. Reuse or `session/resume` only that ID. On mismatch or resume failure retain it and fail before dispatch, without `TextBootstrap`. New Session IDs are independent. Preserve other drivers' recovery and bootstrap policies.
   - **Branch selection**: For every driver, reject in-place selection while a remote conversation is associated or creation is pending (`3304`). Use `/new` or `/fork`. Otherwise retain native tree selection.

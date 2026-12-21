@@ -20,8 +20,7 @@ native resources with no pre-registered extension packages. Embedders can add
 packages with `with_extension()`. The ACP framework and Antigravity adapter
 live in the separate `minicore-extension` repository.
 [AGY interruption recovery](docs/guide.md#external-agent-sessions) requires
-the matching Extension `0.26.8` working tree. The formal Host/Extension pairing
-has not been pushed.
+the matching Extension `0.26.8`.
 Use [extensions.json](example-config/extensions.json) to toggle packages,
 declare `depends_on` or launch trusted protocol v4 processes without rebuilding Host.
 Discover tools, hooks, commands, drivers and model providers with `host.extensions`; invoke a
