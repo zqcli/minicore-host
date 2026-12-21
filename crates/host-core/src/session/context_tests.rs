@@ -42,11 +42,14 @@ struct ScriptedModel {
     ordinary: AtomicUsize,
     utility: AtomicUsize,
     external_turns: AtomicUsize,
+    recovery_scope: Mutex<Option<&'static str>>,
+    missing_resume: AtomicBool,
     instance: Mutex<Option<u64>>,
     mismatched_prepare: AtomicBool,
     conflicting_callback: AtomicBool,
     mismatched_reply: AtomicBool,
     last_dispatch: Mutex<Option<(u64, ExternalTurnHistoryMode)>>,
+    last_prompt: Mutex<String>,
     driver_missing: AtomicBool,
     closed: AtomicUsize,
     cancel_compaction: AtomicBool,
@@ -99,6 +102,9 @@ fn reported_response(loop_id: LoopId, prompt_tokens: u64) -> HistoryItem {
 }
 
 impl ExternalAgentRunner for ScriptedModel {
+    fn recovery_scope(&self) -> Option<&str> {
+        *self.recovery_scope.lock().unwrap()
+    }
     fn extension_instance_id(&self) -> Option<u64> {
         *self.instance.lock().unwrap()
     }
@@ -114,6 +120,22 @@ impl ExternalAgentRunner for ScriptedModel {
     ) -> BoxFuture<'a, ExternalPrepareOutcome> {
         Box::pin(async move {
             assert!(request.prompt_text.is_empty());
+            if self.recovery_scope().is_some() {
+                if self.conflicting_callback.load(Ordering::SeqCst) {
+                    return ExternalPrepareOutcome::Failed(Fault::new(
+                        FaultKind::SessionConfigConflict,
+                        "fixture remote identity changed",
+                    ));
+                }
+                if self.missing_resume.load(Ordering::SeqCst)
+                    && matches!(request.history_mode, ExternalTurnHistoryMode::Resume { .. })
+                {
+                    return ExternalPrepareOutcome::RemoteSessionNotFound {
+                        reason: "fixture resume unavailable".into(),
+                    };
+                }
+                return ExternalPrepareOutcome::Ready;
+            }
             if matches!(self.resume_domain, ExternalResumeDomain::Unscoped) {
                 let mut reference = Self::reference(&request.history_mode);
                 if self.mismatched_prepare.load(Ordering::SeqCst) {
@@ -127,6 +149,14 @@ impl ExternalAgentRunner for ScriptedModel {
     fn run_turn(&self, request: ExternalAgentTurnRequest) -> BoxFuture<'_, ExternalTurnSettlement> {
         Box::pin(async move {
             let mut reference = Self::reference(&request.history_mode);
+            if self.recovery_scope().is_some() {
+                if self.mismatched_prepare.load(Ordering::SeqCst) {
+                    reference.session_id.push_str("-other");
+                }
+                if let Err(fault) = request.sink.persist_recovery(reference.clone()).await {
+                    return ExternalTurnSettlement::not_dispatched(fault);
+                }
+            }
             if self.conflicting_callback.load(Ordering::SeqCst) {
                 let mut other = reference.clone();
                 other.session_id.push_str("-other");
@@ -142,6 +172,9 @@ impl ExternalAgentRunner for ScriptedModel {
                 result,
                 delivery: if delivered {
                     RemoteDeliveryState::Delivered
+                } else if self.recovery_scope().is_some() {
+                    // The independently observed dispatch must win over this stale report.
+                    RemoteDeliveryState::NotDispatched
                 } else {
                     RemoteDeliveryState::UncertainOrInterrupted
                 },
@@ -187,11 +220,14 @@ impl ScriptedModel {
     }
 
     async fn run_script(&self, request: ExternalAgentTurnRequest) -> Result<(), Fault> {
+        *self.last_prompt.lock().unwrap() = request.prompt_text;
         *self.last_dispatch.lock().unwrap() =
             Some((request.remote_generation, request.history_mode));
         let sink = request.sink;
         sink.mark_business_input_dispatched();
-        if matches!(self.resume_domain, ExternalResumeDomain::Required(_)) {
+        if self.recovery_scope().is_some()
+            || matches!(self.resume_domain, ExternalResumeDomain::Required(_))
+        {
             self.external_turns.fetch_add(1, Ordering::SeqCst);
             sink.begin_model_step();
             sink.report_context_usage(1200, Some(8000));
@@ -309,6 +345,17 @@ impl ResourceResolver for Resources {
                 runner: self.0.clone(),
                 options: ExecutionOptions::default(),
             }))
+        })
+    }
+    fn prepare_external_compaction(
+        &self,
+        request: crate::ExternalAgentCompactionRequest,
+    ) -> crate::ExternalCompactionPreparation<'_> {
+        Box::pin(async move {
+            self.validate(&request.config)?;
+            let mut prepared = crate::PreparedExternalCompaction::new(request);
+            prepared.recovery_scope = self.0.recovery_scope().map(str::to_owned);
+            Ok(prepared)
         })
     }
     fn compact_external_session(
@@ -520,11 +567,14 @@ fn scripted_fixture(
         ordinary: AtomicUsize::new(0),
         utility: AtomicUsize::new(0),
         external_turns: AtomicUsize::new(0),
+        recovery_scope: Mutex::new(None),
+        missing_resume: AtomicBool::new(false),
         instance: Mutex::new(None),
         mismatched_prepare: AtomicBool::new(false),
         conflicting_callback: AtomicBool::new(false),
         mismatched_reply: AtomicBool::new(false),
         last_dispatch: Mutex::new(None),
+        last_prompt: Mutex::new(String::new()),
         driver_missing: AtomicBool::new(false),
         closed: AtomicUsize::new(0),
         cancel_compaction: AtomicBool::new(false),
@@ -846,6 +896,184 @@ fn compacted_native_suffix_is_not_current_occupancy_until_a_new_request() {
     assert_eq!(occupancy.used_tokens, Some(250));
 }
 
+fn last_delivery(f: &Fixture) -> RemoteDeliveryState {
+    let state = f.session.lock();
+    let records = state.transcript.records.as_ref().unwrap();
+    let HistoryEntry::TurnFinished {
+        remote_delivery, ..
+    } = &records.last().unwrap().entry
+    else {
+        panic!("expected terminal record");
+    };
+    remote_delivery.unwrap()
+}
+
+#[tokio::test]
+async fn interrupted_same_session_resumes_only_new_input_hot_and_after_reopen() {
+    for cold in [false, true] {
+        let f = fixture_for(agy());
+        *f.model.recovery_scope.lock().unwrap() = Some("profile-a");
+        if !cold {
+            f.model.compact_release.add_permits(1);
+            send(&f);
+            f.session.wait_quiescent_owned().await;
+            f.model.compact_entered.try_acquire().unwrap().forget();
+            assert!(matches!(
+                f.store.load().unwrap().data.external_continuity,
+                ExternalContinuity::Confirmed { .. }
+            ));
+        }
+        send(&f);
+        tokio::time::timeout(Duration::from_secs(5), f.model.compact_entered.acquire())
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
+        let saved = f.store.load().unwrap();
+        assert_eq!(saved.data.external_continuity, ExternalContinuity::None {});
+        assert!(saved.data.external_context.is_none());
+        let reference = saved.external_recovery.unwrap().reference;
+        assert_eq!(reference.session_id, "fixture-external-session");
+        let caller = f.connection.caller();
+        let id = read(&f).await.data.active_turn.unwrap().turn_id;
+        f.session
+            .cancel(
+                &caller,
+                Some(&id),
+                true,
+                None,
+                BindingExpectation::Current {},
+            )
+            .unwrap();
+        f.session.wait_quiescent_owned().await;
+        assert_eq!(
+            last_delivery(&f),
+            RemoteDeliveryState::UncertainOrInterrupted
+        );
+        assert_eq!(f.model.closed.load(Ordering::SeqCst), 1);
+        let Fixture {
+            _directory,
+            connection,
+            session,
+            backend,
+            model,
+            store,
+        } = f;
+        let session = if cold {
+            let host_id = session.host_id.clone();
+            let incarnation = session.incarnation.clone();
+            let access = session.access.clone();
+            let resources = session.resources_owned().unwrap();
+            session.begin_host_shutdown_owned(true);
+            session.wait_quiescent_owned().await;
+            session.release_host_resources_owned().await.unwrap();
+            drop(session);
+            drop(backend);
+            SessionController::from_record(
+                store.load().unwrap(),
+                store.clone(),
+                host_id,
+                incarnation,
+                access,
+                resources,
+                Arc::new(AtomicBool::new(true)),
+                0,
+                true,
+            )
+        } else {
+            session
+        };
+        let before = model.external_turns.load(Ordering::SeqCst);
+        model.compact_release.add_permits(1);
+        session
+            .send(
+                &connection.caller(),
+                MessageInput {
+                    message_id: MessageId::new().unwrap(),
+                    mode: MessageMode::FollowUp,
+                    text: "continue".into(),
+                    in_reply_to: None,
+                },
+            )
+            .unwrap();
+        session.wait_quiescent_owned().await;
+        assert_eq!(model.external_turns.load(Ordering::SeqCst), before + 1);
+        assert_eq!(*model.last_prompt.lock().unwrap(), "continue");
+        assert_eq!(
+            model.last_dispatch.lock().unwrap().as_ref().unwrap().1,
+            ExternalTurnHistoryMode::Resume {
+                reference: reference.clone()
+            }
+        );
+        assert!(matches!(
+            store.load().unwrap().data.external_continuity,
+            ExternalContinuity::Confirmed {
+                reference: resumed,
+                coverage: ExternalHistoryCoverage::Unknown {},
+                ..
+            } if resumed == reference
+        ));
+    }
+}
+
+#[tokio::test]
+async fn failed_same_session_resume_preserves_id_without_rebind_until_reset() {
+    let f = fixture_for(agy());
+    *f.model.recovery_scope.lock().unwrap() = Some("profile-a");
+    f.model.compact_release.add_permits(4);
+    send(&f);
+    f.session.wait_quiescent_owned().await;
+    let original = f.store.load().unwrap();
+    assert!(matches!(
+        original.data.external_continuity,
+        ExternalContinuity::Confirmed { .. }
+    ));
+    let recovery = original.external_recovery.unwrap();
+    assert_eq!(recovery.scope, "profile-a");
+    for (missing, conflict) in [(true, false), (false, true), (false, false)] {
+        f.model.missing_resume.store(missing, Ordering::SeqCst);
+        f.model
+            .conflicting_callback
+            .store(conflict, Ordering::SeqCst);
+        f.model
+            .mismatched_prepare
+            .store(!missing && !conflict, Ordering::SeqCst);
+        send(&f);
+        f.session.wait_quiescent_owned().await;
+        assert_eq!(f.model.external_turns.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            f.session.lock().runner.last_outcome,
+            Some(TurnOutcome::Failed)
+        );
+        let saved = f.store.load().unwrap();
+        assert_eq!(saved.external_recovery.as_ref(), Some(&recovery));
+        assert_eq!(
+            saved.data.external_continuity,
+            original.data.external_continuity
+        );
+        assert_eq!(saved.data.external_context, original.data.external_context);
+        assert_eq!(last_delivery(&f), RemoteDeliveryState::NotDispatched);
+    }
+    f.session
+        .update_control(
+            &f.connection.caller(),
+            SessionUpdateRequest {
+                binding: BindingExpectation::Current {},
+                operation_id: OperationId::new().unwrap(),
+                target: (&f.session.id).into(),
+                expected_config_revision: 0,
+                changes: SessionUpdateChanges {
+                    reset_remote: true,
+                    ..Default::default()
+                },
+            },
+        )
+        .await
+        .unwrap();
+    assert!(f.store.load().unwrap().external_recovery.is_none());
+    assert!(!f.session.lock().external.has_remote());
+}
+
 #[tokio::test]
 async fn remote_identity_conflicts_cannot_confirm_even_after_coordinator_completion() {
     for callback in [false, true] {
@@ -958,6 +1186,72 @@ fn request_external_compaction(fixture: &Fixture) {
             },
         )
         .unwrap();
+}
+
+#[tokio::test]
+async fn changed_or_missing_scope_blocks_resume_and_compaction() {
+    let f = fixture_for(agy());
+    *f.model.recovery_scope.lock().unwrap() = Some("profile-a");
+    f.model.compact_release.add_permits(5);
+    send(&f);
+    f.session.wait_quiescent_owned().await;
+    let original = f.store.load().unwrap();
+    f.model.compact_entered.try_acquire().unwrap().forget();
+    for scope in [Some("profile-b"), None] {
+        *f.model.recovery_scope.lock().unwrap() = scope;
+        request_external_compaction(&f);
+        f.session.wait_quiescent_owned().await;
+        assert_eq!(f.model.compact_entered.available_permits(), 0);
+        send(&f);
+        f.session.wait_quiescent_owned().await;
+        assert_eq!(f.model.external_turns.load(Ordering::SeqCst), 1);
+        assert_eq!(last_delivery(&f), RemoteDeliveryState::NotDispatched);
+        let saved = f.store.load().unwrap();
+        assert_eq!(saved.external_recovery, original.external_recovery);
+        assert_eq!(
+            saved.data.external_continuity,
+            original.data.external_continuity
+        );
+    }
+}
+
+#[tokio::test]
+async fn failed_same_session_compaction_keeps_only_recovery_identity() {
+    for legacy in [false, true] {
+        let f = external_fixture_with_occupancy().await;
+        assert!(f.store.load().unwrap().external_recovery.is_none());
+        *f.model.recovery_scope.lock().unwrap() = Some("profile-a");
+        f.model.compact_release.add_permits(3);
+        if !legacy {
+            send(&f);
+            f.session.wait_quiescent_owned().await;
+        }
+        let original = f.store.load().unwrap();
+        assert_eq!(original.external_recovery.is_none(), legacy);
+        let ExternalContinuity::Confirmed { reference, .. } = original.data.external_continuity
+        else {
+            panic!("expected confirmed checkpoint");
+        };
+        let before = f.model.external_turns.load(Ordering::SeqCst);
+        f.model.fail_compaction.store(1, Ordering::SeqCst);
+        request_external_compaction(&f);
+        f.session.wait_quiescent_owned().await;
+        let saved = f.store.load().unwrap();
+        let recovery = saved.external_recovery.as_ref().unwrap();
+        assert_eq!(recovery.scope, "profile-a");
+        assert_eq!(recovery.reference, reference);
+        assert_eq!(saved.data.external_continuity, ExternalContinuity::None {});
+        assert!(saved.data.external_context.is_none());
+        assert_eq!(f.session.lock().external.recovery, saved.external_recovery);
+        f.model.missing_resume.store(true, Ordering::SeqCst);
+        send(&f);
+        f.session.wait_quiescent_owned().await;
+        assert_eq!(last_delivery(&f), RemoteDeliveryState::NotDispatched);
+        assert_eq!(f.model.external_turns.load(Ordering::SeqCst), before);
+        let after = f.store.load().unwrap();
+        assert_eq!(after.external_recovery, saved.external_recovery);
+        assert_eq!(after.data.external_continuity, ExternalContinuity::None {});
+    }
 }
 
 #[tokio::test]
@@ -1650,7 +1944,7 @@ async fn external_checkpoint_save_failure_preserves_confirmed_id_for_explicit_re
     let _io = session.metadata_lock.lock().await;
     let checkpoint = ExternalCheckpoint::current(&session.lock());
     session
-        .save_external_checkpoint(ExternalCheckpoint::empty())
+        .save_external_checkpoint(ExternalCheckpoint::unconfirmed(None))
         .await
         .unwrap();
     let path = fixture.store.canonical_path().join("session.json");

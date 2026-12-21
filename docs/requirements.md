@@ -1,7 +1,7 @@
 # Backend Requirements & Bug Tracker
 
 > - **Purpose**: Active feature roadmap and verified backend bugs owned by `minicore-host` (keep items version-free).
-> - **Baseline**: `0.26.2` · **Updated**: `2026-12-19`
+> - **Baseline**: `0.26.5` · **Updated**: `2026-12-21`
 > - **Update when**: Adding a new Host requirement or verified bug, moving status (`[ ]` / `[-]` / `[x]`), or closing completed work.
 > - **Cross-repo**: Terminal frontend → `../minicore-tui/docs/requirements.md` · Web frontend → `../minicore-web/AGENTS.md`
 > - **Status legend**: `[ ]` Planned · `[-]` In progress · `[x]` Completed
@@ -11,6 +11,12 @@
 ## Active Bugs & Improvements
 
 ### Shutdown & Lifecycle
+
+- [-] **`H24` [P0] Keep active AGY prompts alive and resume the same AGY Session after interruption** (with `../minicore-extension` and TUI `T27`)
+  - **Status**: Implemented, pending paired release. The former per-prompt deadline caused `4211` even 3.2 s after a successful read.
+  - **Extension**: Use `external_agent.prompt_idle_timeout_ms` (default to `model_timeout_ms`) for a shared ACP prompt inactivity timer. Reset on nonempty model/reasoning deltas, real tool progress or completion, dispatched Steer and prompt replies. Ignore keepalives, repeated status and metadata. Pause for approvals and actual Host MCP execution under its own tool budget; handle concurrent calls and cancellation. Keep Stop responsive, require every prompt to settle and bound the wait for missing earlier replies after the latest completes. Distinguish idle expiry from missing acknowledgements in diagnostics. Leave setup, compaction, native model and process-driver budgets unchanged.
+  - **Host + Extension**: Keep the original AGY Session ID recoverable across timeout, disconnect and restart, including an interrupted first Turn. For the same MiniCore Session, unchanged binding, route and AGY identity, reuse the live conversation or `session/resume` that ID before dispatching new input. Do not silently use `session/new` + `TextBootstrap` on interruption or failed resume. If safe resumption cannot be established, surface the failure and require an explicit reset to start over. Keep recovery identity separate from confirmed delivery: fence the old execution, preserve `uncertain_or_interrupted` and never replay the previous business input automatically.
+  - **Verify**: Exercise a long active stream, genuine silence, approval, long tools, overlapping Steers, Stop, and interrupted hot/cold recovery with a controlled ACP peer. Assert the same remote ID, no second `session/new`, no duplicate prompt and no dispatch on a mismatched or unavailable resume target.
 
 - [ ] **`H17` [P2] Secondary internal error & diagnostic cleanup (`compaction`, `prompt`, `transport`, `config`)**
   - **Location**: `crates/host-core/src/{compaction/utility.rs,config/{host,directory}.rs,runtime_resources/{builder,approval}.rs,team/,storage/error.rs,workspace/error.rs,diagnostics.rs}`, `crates/host-runtime/src/{prompt.rs,model/error.rs,model/driver.rs,tools/batch.rs,diagnostics/}`, `crates/host/src/{wss.rs,operations.rs,rpc/,app/{cli,diagnostics}.rs}`

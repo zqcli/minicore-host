@@ -1,12 +1,16 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.26.4` · **Updated**: `2026-12-20`
+> - **Baseline**: `0.26.5` · **Updated**: `2026-12-21`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
 
 ## [Unreleased]
+
+### 0.26.5 — pending paired release
+
+- Preserve the AGY conversation ID independently of delivery across interruption and persistent Session restart. With Extension `0.26.6`, resume that ID or fail before sending new input. Active prompts use a shared inactivity timeout.
 
 ## [0.26.4] - 2026-12-20
 

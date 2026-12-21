@@ -1,7 +1,7 @@
 # Host Configuration & Tool Approval Guide
 
 > - **Purpose**: Operator and user reference for the Host JSON configuration directory, `default_model` fallback, instruction layers, explicit reload, and built-in tool approval.
-> - **Baseline**: `0.26.2` · **Updated**: `2026-12-19`
+> - **Baseline**: `0.26.5` · **Updated**: `2026-12-21`
 > - **Update when**: Changing `host.json`/`extensions.json`/`agents/*.json`/`roles/*.json` schemas, CLI startup flags, fallback rules, or tool approval policies. Keep protocol semantics in `SPEC.md`.
 
 ## Table of Contents
@@ -330,6 +330,17 @@ In `persistent` mode Host saves metadata and observed content in `session.json`
 and `history.jsonl`, including the external conversation reference needed for
 resume. In `memory` mode Host creates no Session files. Neither mode controls
 the backend's own disk persistence.
+
+With the matching AGY adapter, `external_agent.prompt_idle_timeout_ms`
+(1–86,400,000 ms; defaults to `model_timeout_ms`) limits silence across the
+prompt and Steers. Model and tool progress renew it; approval waits and active
+Host MCP calls suspend it. Setup and compaction retain separate budgets.
+
+After interruption, send only new input in the same Session. With unchanged
+binding, route and AGY identity, the driver must reuse or resume the original
+conversation, even after an interrupted first Turn. A failed resume blocks
+dispatch. To deliberately start over, set `changes.reset_remote: true` in
+`session.update`. Recovery does not confirm delivery of the earlier prompt.
 
 Protocol v4 drivers can prepare resume separately, import structured history
 or receive Host-generated text bootstrap. `history_scope` and `bootstrap_fit`

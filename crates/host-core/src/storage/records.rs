@@ -226,6 +226,18 @@ pub struct SessionRecord {
     pub id: SessionId,
     pub agent_id: AgentId,
     pub data: SessionData,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) external_recovery: Option<ExternalRecovery>,
+}
+
+/// Independent of transcript coverage: survives withdrawal of a confirmed checkpoint.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ExternalRecovery {
+    pub scope: String,
+    pub reference: minicore_host_protocol::ExternalSessionRef,
+    pub binding_revision: BindingRevision,
+    pub route_generation: u64,
 }
 /// A field follows the Agent until the Session explicitly sets it, even to the same value.
 /// Older records have no provenance, so keep their saved prompt fields intact.
@@ -315,6 +327,7 @@ impl SessionRecord {
             id,
             agent_id,
             data,
+            external_recovery: None,
         }
     }
 }

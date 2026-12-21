@@ -60,6 +60,7 @@ impl SessionController {
             .or_else(|| record.data.parent.clone());
         s.legacy_origin = record.data.legacy_origin.clone();
         s.external.continuity = record.data.external_continuity.clone();
+        s.external.recovery = record.external_recovery.clone();
         s.info.external_continuity = s.external.continuity.clone();
         s.compactor.prompt_inheritance = record.data.prompt_inheritance;
         s.external.context = record.data.external_context.clone();

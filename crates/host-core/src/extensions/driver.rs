@@ -54,6 +54,14 @@ impl ExternalResumeDomain {
 pub trait ExternalAgentDriver: Send + Sync + 'static {
     fn id(&self) -> &ExternalAgentId;
     fn capabilities(&self) -> ExternalAgentCapabilities;
+    /// Resolve the non-secret identity of a profile requiring same-session recovery.
+    fn recovery_scope(
+        &self,
+        _config: Option<&ExternalAgentConfig>,
+        _exclusions: &crate::ToolEnvironmentExclusions,
+    ) -> Result<Option<String>, Fault> {
+        Ok(None)
+    }
     /// Pure, stable identity within this driver generation.
     fn resume_domain_policy(&self) -> ExternalResumeDomain {
         ExternalResumeDomain::Unscoped

@@ -1,7 +1,7 @@
 # Architecture
 
 > - **Purpose**: Workspace module overview, direct ownership hierarchy, crate layering, concurrency boundaries, and core execution invariants.
-> - **Baseline**: `0.26.4` · **Updated**: `2026-12-20`
+> - **Baseline**: `0.26.5` · **Updated**: `2026-12-21`
 > - **Update when**: Adding/splitting crates or major modules, changing lock/ownership boundaries, storage schema, or execution/compaction/usage architecture.
 
 ## Table of Contents
@@ -142,8 +142,13 @@ Runtime drains admitted events before consuming the terminal result. Driver
 cancellation waits for a reply or process reaping before Session reuse.
 
 `remote_generation` isolates each remote conversation. `driver.session.prepare`
-probes resume separately from dispatch. `ExternalContinuity` is authoritative:
-persist invalidation before dispatch, then settle from the driver result.
+probes resume separately from dispatch. Host withdraws `ExternalContinuity`
+confirmation before remote writes. For durable same-session drivers, the sink
+records `external_recovery` before the first business prompt. The reference,
+binding revision, route generation and storage scope survive retirement of the
+execution generation. AGY opens or resumes inside `run_turn`, avoiding a second
+connection check. Recovery alone grants neither delivery nor history coverage.
+Only replaceable conversations may fall back to bootstrap on missing resume.
 Structured import stages `begin` and `batch` before `commit`; text bootstrap
 uses the same Host projection with an explicit `BootstrapFitPolicy`.
 

@@ -32,6 +32,7 @@ struct BindingExternalAgentRunner {
     driver: Arc<dyn ExternalAgentDriver>,
     key: ExternalSessionKey,
     builder_id: u64,
+    recovery_scope: Option<String>,
     inner: Arc<dyn ExternalAgentRunner>,
 }
 
@@ -49,6 +50,9 @@ impl BindingExternalAgentRunner {
 }
 
 impl ExternalAgentRunner for BindingExternalAgentRunner {
+    fn recovery_scope(&self) -> Option<&str> {
+        self.recovery_scope.as_deref()
+    }
     fn descriptor(&self) -> &ModelDescriptor {
         self.inner.descriptor()
     }
@@ -152,7 +156,12 @@ impl ProductionResources {
         };
         let cwd = self.compaction_cwd(&request.config).await?;
         self.check_external_compaction_binding(&request)?;
+        let driver = self.extensions.require(&request.config.source)?;
         Ok(crate::PreparedExternalCompaction {
+            recovery_scope: driver.recovery_scope(
+                request.config.external_agent.as_deref(),
+                &request.environment_exclusions,
+            )?,
             request,
             binding: Some((cwd, provider.clone(), provider_model.clone())),
             close_routes: None,
@@ -183,6 +192,13 @@ impl ProductionResources {
         }
         self.check_external_compaction_binding(&request)?;
         let driver = self.extensions.require(&request.config.source)?;
+        if driver.recovery_scope(
+            request.config.external_agent.as_deref(),
+            &request.environment_exclusions,
+        )? != prepared.recovery_scope
+        {
+            return Err(session_invalid("external compaction profile changed"));
+        }
         let local_routes = self.extensions.direct_session_routes();
         let builder_id = local_routes.id();
         let routes = prepared
@@ -359,8 +375,13 @@ impl ProductionResources {
                 .resolve_turn_with_commit(resolve_req, on_dispatch, on_abort)
                 .await?
         } else {
+            let recovery_scope = driver.recovery_scope(
+                resolve_req.external_agent.as_ref(),
+                &resolve_req.environment_exclusions,
+            )?;
             let inner = driver.resolve_turn(resolve_req).await?;
             Arc::new(BindingExternalAgentRunner {
+                recovery_scope,
                 routes,
                 driver: driver.clone(),
                 key,

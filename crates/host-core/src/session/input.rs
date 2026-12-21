@@ -221,10 +221,7 @@ impl SessionController {
                 matches!(source, MessageSource::User {}) && message.mode == MessageMode::FollowUp;
             if initiator
                 && history_scope == Some(HistoryScope::FullRawRoute)
-                && matches!(
-                    state.external.current(),
-                    ExternalContinuity::Confirmed { .. }
-                )
+                && state.external.has_remote()
             {
                 return Err(err(
                     FaultKind::SessionConfigInvalid,

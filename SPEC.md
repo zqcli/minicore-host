@@ -1,5 +1,5 @@
 > - **Purpose**: Normative backend, object-ownership, execution, and protocol specification (single source of truth for Host semantics).
-> - **Baseline**: `0.26.2` (design `v4.11.22`) · **Updated**: `2026-12-19`
+> - **Baseline**: `0.26.5` (design `v4.11.22`) · **Updated**: `2026-12-21`
 > - **Update when**: Changing any protocol schema, ownership boundary, Turn/delegation/tree rule, persistence semantics, or acceptance invariant. Keep operational config details in `docs/guide.md`.
 
 **设计基线：v4.11.22｜2026-12-03。** Host 管理自身与直属对象，其他 Host 的连接与调用归工具。对象按直接归属标识，会话内操作复用已有 Session 调用上下文；普通消息正文仅为 text。异步委派采用 DSH 模式：启动工具返回受理事实后结束，子 Session 独立执行，最终结果作为新消息通知原直接父方。主会话与委派子会话遵循统一的权威运行生命周期状态 `SessionStatus`（`idle`／`running`／`waiting_input`／`paused`／`compacting`／`blocked`／`closing`／`closed`）与正交的 `last_outcome`（`completed`／`failed`／`cancelled`）：每轮 Turn 结束后会话回到 `idle` 并保留完整上下文，随时可接受后续消息；仅显式关闭（`closed`）或内存 LRU 回收（`released`）后不可再投递。SessionController 通过可复用的 `InputLanes` 抽象分别持有独立的 User 队列（`next_step` / `next_turn`）与 Agent 队列（`agent_next_step` / `agent_next_turn`），由既有任务唯一驱动完整 Turn，并保持人工优先消费顺序；同 workspace 的内部 Runtime 提供模型调用和工具执行原语。`MessageSource::Agent` 由 Host 权威补齐 `member`、`agent_name`、`role`、`relation` 与 `message_kind`，Agent 来源的 `Input context` 额外附带 `mode` 与 `received_at`。`AgentSummary` 与 `SessionSummary` 暴露 `role`、`status`、`last_outcome` 与双通道排队计数。模型响应结束、Turn 结束和子执行结束分别表达。核心流程保留明确的状态、交接与竞争边界；辅助接口首版提供实际对接所需的基本功能。回执、事件、状态、读取、持久记录、执行交接、配置、错误与交互共用已有身份和类型定义，各自表达对应事实。
@@ -708,13 +708,13 @@ Session 的 pending_interactions 是当前待回答请求列表，没有待回�
 
 原生普通请求和压缩共用 Runtime 模型调用原语；压缩只提交无工具的完整 ModelRequest，不创建对话 Turn，不取得工具执行权限。每次压缩模型调用初期只尝试一次，真实请求次数和用量单独记入该压缩工作，不计入普通响应序号。
 
-外部手动压缩复用 SessionController 的受理、互斥、取消和保存边界。受理前拒绝与当前源不符的外部会话引用；无引用时以 `unchanged` 结束。有引用时使用同一资源快照预检配置、外部模型、工作目录、外部会话来源与驱动压缩能力；预检失败保留原上下文占用。核对绑定代次、会话引用、活动操作及取消状态后，先清除旧占用（持久会话须先保存），再调用驱动。ACP 仅复用存活、启动指纹匹配且会话 ID 一致的连接，否则关闭旧连接并恢复原会话。压缩使用空提示追加及空 MCP 工具声明，不授予普通 Turn 的工具执行权。
+外部手动压缩复用 SessionController 的受理、互斥、取消和保存边界。受理前拒绝与当前源不符的外部会话引用；无已确认引用（含仅有恢复身份）时以 `unchanged` 结束。有已确认引用时使用同一资源快照预检配置、外部模型、工作目录、外部会话来源与驱动压缩能力；预检失败保留原上下文占用。核对绑定代次、会话引用、活动操作及取消状态后，先撤销连续性确认并清除旧占用，保留恢复身份（持久会话须先保存），再调用驱动。ACP 仅复用存活、启动指纹匹配且会话 ID 一致的连接，否则关闭旧连接并恢复原会话。压缩使用空提示追加及空 MCP 工具声明，不授予普通 Turn 的工具执行权。
 
 AGY 的 ACP 驱动等待会话命令目录明确包含 `compact` 后，通过 `session/prompt` 发送裸 `/compact`，不附加正文、协作状态或可执行工具，也不创建普通 Turn。取消发给原 ACP 会话并等待其真实终结；超时或协议失败关闭该连接，禁止旧请求串入下一次执行。只有带后端 `compactionId` 的 `compaction_update(status=completed)` 确认压缩完成，普通摘要、token 降幅或 `end_turn` 不能单独作为成功证明。
 
 外部成功结果为 `external_compacted`，携带后端检查点 ID、可选摘要和实际已知的压缩前后上下文计数，不伪造原生 `covered_items`。后端 ID 只是观测事实，Host 操作关联仍使用既有 `operation_id`。后端已完成、Host 正在保存观测时阶段为 `committing_external`，不再认领撤销该变化的取消。确认事实作为 `external_compaction` 记录追加到原 Host 历史，原用户、模型和工具记录保持不变；保存失败如实返回故障，不声称后端变化被撤销。后端不提供确认事件时明确报告结果未确认，不自动重发压缩。普通 Turn 内确认的自动压缩事件触发下一个 Turn 的固定前缀刷新，不能由 token 使用量的经验阈值猜测。
 
-ACP 的 mode 只决定 Host 侧会话数据保存：`persistent` 复用现有 metadata/JSONL 并保存恢复所需的外部会话 ID；该 ID 必须先确认保存，再允许发送提示。`memory` 不产生 Host 会话文件，复用原有匿名计费统计，agy 自身是否落盘不受此 mode 控制。恢复必须命中原外部会话，缺失或返回另一个 ID 都报错并保留原 Host 历史，禁止静默新建空后端会话。
+AGY 的 `persistent`／`memory` 只决定 Host 侧保存方式，不控制 AGY 自身落盘。业务提示和 Steer 共用 `external_agent.prompt_idle_timeout_ms`（默认 `model_timeout_ms`）空闲预算。有效模型输出、工具进展、Steer 派发和提示回复重置计时，审批等待及 Host MCP 工具执行期间暂停。最新提示回复后，早先未返回的请求共用一次不可续期的确认期限。建连、压缩及进程驱动的预算不变。
 
 压缩的模型调用期限、所属压缩操作及原 Turn 的适用绝对期限明确传入并取最早截止点；提示词准备与压缩分别计时，不用外层 prompt_timeout 隐式截断压缩，也不因分块调用、重试或新输入重置原操作期限。
 
@@ -1190,6 +1190,8 @@ Host 运行环境的装配代码登记可用工具模块，复用同一声明供
 #### 外部 Agent 进程驱动
 
 - `remote_generation` 隔离同一 Session 的远端会话代。`ExternalContinuity` 只取 `None` 或 `Confirmed`；持久会话在派发前先持久化失效屏障，结算后才可确认连续性。`driver.session.prepare` 独立探测恢复，不投递用户输入。
+- 要求原会话的持久恢复驱动（AGY）在首次写入业务输入前须等待 `persist_recovery` 成功。持久 Session 在 `session.json` 顶层以可选 `external_recovery` 保存远端引用、`binding_revision`、`route_generation` 和驱动提供的非敏感 `scope`（AGY 的实际配置目录与应用数据子目录）。恢复和压缩前核对这些字段；旧版已确认的会话在首次使用时绑定目录。撤销连续性确认及隔离旧执行代时保留恢复身份；该身份不证明历史覆盖或投递成功。
+- 首轮或后续派发中断后保留 `uncertain_or_interrupted`。仅凭恢复身份续接时历史覆盖为 `Unknown`；原绑定、路线、来源及恢复域须匹配，复用或恢复同一远端 ID 后仅投递新输入。恢复失败须保留引用并报告失败，禁止自动新建、文本引导或重发。显式远端重置、重绑或使远端失效的配置变更清除恢复身份；仅有恢复身份时切换路线同样须显式重置。
 - 结构化分批导入须支持结构化回放：`driver.history.import.begin` 和 `driver.history.import.batch` 暂存，再由 `driver.history.import.commit` 提交。文本引导统一使用 Host 的 `TextBootstrap`；`BootstrapFitPolicy` 默认拒绝超限，显式授权后才可依次裁剪工具输出和最早历史。
 
 - `driver.turn.start` 使用当前 Turn 专属 `callback_token`，并发额度与工具及 Hook 分开；伪造或过期令牌无效。驱动声明动态片段能力后可接收 `prompt_fragments`。整个 Turn 共用一份模型超时预算，等待审批期间暂停，回调不重置预算。取消后须等终态回复或进程回收才可跨代复用该会话。

@@ -7,6 +7,7 @@ use super::*;
 use crate::diagnostics::{self as diagnostic};
 use crate::resources::{ExternalPrepareOutcome, ExternalTurnHistoryMode};
 use crate::session::live_output::ToolRecord;
+use crate::storage::ExternalRecovery;
 use crate::{
     ApprovalRisk, BoundExternalAgentResources, ExternalAgentTurnRequest, ExternalAgentTurnSink,
     OwnerFuture, ToolCallState,
@@ -294,6 +295,12 @@ impl ExternalAgentTurnSink for SessionExternalAgentSink {
         {
             active.external_turn.register_remote(reference);
         }
+    }
+    fn persist_recovery(&self, reference: ExternalSessionRef) -> OwnerFuture<'_, ()> {
+        Box::pin(async move {
+            let _callback = self.callback()?;
+            self.save_recovery(reference).await
+        })
     }
     fn mark_business_input_dispatched(&self) {
         let Ok(_callback) = self.callback() else {

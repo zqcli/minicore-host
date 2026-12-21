@@ -96,6 +96,7 @@ impl SessionController {
             (s.info.mode == StorageMode::Persistent).then(|| {
                 let mut r = self.record(&s);
                 r.data.external_continuity = ExternalContinuity::None {};
+                r.external_recovery = None;
                 r.data.external_context = None;
                 r
             })
@@ -416,6 +417,7 @@ impl SessionController {
                 rec.data.prompt_inheritance.apply(&request.changes.config);
                 if update.invalidate_remote {
                     rec.data.external_continuity = ExternalContinuity::None {};
+                    rec.external_recovery = None;
                     rec.data.external_context = None;
                 }
             }

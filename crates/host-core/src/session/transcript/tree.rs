@@ -111,15 +111,11 @@ impl SessionController {
             let mut state = self.lock();
             let revision = Self::check_binding(&state, request.binding)?;
             tree_idle(&state)?;
-            let reset = state.info.config.source.is_external()
-                && matches!(
-                    state.external.current(),
-                    ExternalContinuity::Confirmed { .. }
-                );
+            let reset = state.info.config.source.is_external() && state.external.has_remote();
             if reset && !request.reset_remote {
                 return Err(err(
                     FaultKind::SessionTreeUnsupported,
-                    "selecting another route requires resetting the confirmed remote session",
+                    "selecting another route requires resetting the remote session",
                 ));
             }
             state.runner.preparing = true;

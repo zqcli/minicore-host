@@ -1,7 +1,7 @@
 //! External compaction keeps Host history intact and saves only confirmed facts.
 use super::*;
 use crate::session::runner::external_agent::ExternalCheckpoint;
-use crate::storage::UtilityUsageSample;
+use crate::storage::{ExternalRecovery, UtilityUsageSample};
 use crate::{ExternalAgentCompactionRequest, ExternalAgentCompactionResult};
 
 pub(super) struct ExternalCommit {
@@ -60,7 +60,12 @@ impl SessionController {
         }
         prepared.close_routes = close_routes;
         let commit = match self
-            .prepare_external(binding, epoch, &prepared.request)
+            .prepare_external(
+                binding,
+                epoch,
+                &prepared.request,
+                prepared.recovery_scope.as_deref(),
+            )
             .await
         {
             Ok(commit) => commit,
@@ -86,17 +91,18 @@ impl SessionController {
             .await;
     }
 
-    // The saved absence of a reference must precede even a partial remote write.
+    // Withdraw confirmation before any remote write, retaining only recovery identity.
     async fn prepare_external(
         &self,
         binding: &CompactionBinding,
         epoch: u64,
         request: &ExternalAgentCompactionRequest,
+        scope: Option<&str>,
     ) -> Result<ExternalCommit, Fault> {
         let _io = self.metadata_lock.lock().await;
         let commit = {
             let state = self.lock();
-            let original = ExternalCheckpoint::current(&state);
+            let mut original = ExternalCheckpoint::current(&state);
             if state.binding_epoch != epoch
                 || original.instance != request.expected_instance_id
                 || state.external.next_remote_generation != request.remote_generation
@@ -111,6 +117,7 @@ impl SessionController {
             {
                 return Err(stale());
             }
+            original.recovery = ExternalRecovery::bind(&state, &request.external_session, scope)?;
             ExternalCommit {
                 original,
                 epoch,
@@ -119,8 +126,10 @@ impl SessionController {
                 model: request.config.model.clone(),
             }
         };
-        self.save_external_checkpoint(ExternalCheckpoint::empty())
-            .await?;
+        self.save_external_checkpoint(ExternalCheckpoint::unconfirmed(
+            commit.original.recovery.clone(),
+        ))
+        .await?;
         let cancelled = {
             let mut state = self.lock();
             if state.binding_epoch != epoch
@@ -154,7 +163,7 @@ impl SessionController {
         {
             let mut state = self.lock();
             if state.external.next_remote_generation == generation {
-                state.external.invalidate();
+                state.external.retire_generation();
                 self.publish(&mut state);
             }
         }

@@ -2,6 +2,60 @@
 use super::*;
 use crate::resources::{ExternalTurnSettlement, RemoteContinuityEvidence};
 
+impl ExternalRecovery {
+    // A legacy Confirmed checkpoint acquires its profile on the first bound use.
+    pub(in crate::session) fn bind(
+        state: &SessionState,
+        reference: &ExternalSessionRef,
+        scope: Option<&str>,
+    ) -> Result<Option<Self>, Fault> {
+        let Some(scope) = scope else {
+            return if state.external.recovery.is_none() {
+                Ok(None)
+            } else {
+                Err(source_mismatch())
+            };
+        };
+        if scope.trim().is_empty()
+            || reference.session_id.trim().is_empty()
+            || reference.session_id.contains('\0')
+        {
+            return Err(source_mismatch());
+        }
+        let recovery = Self {
+            scope: scope.to_owned(),
+            reference: reference.clone(),
+            binding_revision: state.binding.binding_revision,
+            route_generation: state.transcript.tree.generation(),
+        };
+        if state
+            .external
+            .recovery
+            .as_ref()
+            .is_some_and(|saved| saved != &recovery)
+        {
+            return Err(err(
+                FaultKind::SessionConfigConflict,
+                "external recovery identity changed; reset_remote is required to start over",
+            ));
+        }
+        Ok(Some(recovery))
+    }
+}
+
+pub(super) fn valid_reference(
+    resources: &BoundExternalAgentResources,
+    source: &AgentSource,
+    reference: &ExternalSessionRef,
+) -> bool {
+    reference.external_agent == *source
+        && !reference.session_id.trim().is_empty()
+        && !reference.session_id.contains('\0')
+        && resources
+            .resume_domain
+            .accepts(reference.resume_domain.as_deref())
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum HostObservedDelivery {
     #[default]
@@ -65,12 +119,7 @@ impl ExternalTurnState {
                 return Err(source_mismatch());
             }
             if capability != resources.capabilities.resume_capability
-                || reference.external_agent != *source
-                || reference.session_id.trim().is_empty()
-                || reference.session_id.contains('\0')
-                || !resources
-                    .resume_domain
-                    .accepts(reference.resume_domain.as_deref())
+                || !valid_reference(resources, source, &reference)
                 || capability == ExternalResumeCapability::ProcessLocal && instance.is_none()
             {
                 return Err(source_mismatch());
@@ -87,8 +136,7 @@ impl ExternalTurnState {
     }
 
     fn checkpoint(&self, active: &ActiveTurn, state: &SessionState) -> Option<ExternalCheckpoint> {
-        if self.identity_conflict
-            || !active.tool_cleanup.complete
+        if !active.tool_cleanup.complete
             || !active.terminal_accepted
             || state.lifecycle.block_reason.is_some()
             || state.transcript.flushed_position != state.transcript.position
@@ -97,9 +145,15 @@ impl ExternalTurnState {
             return None;
         }
         if self.remote_delivery() == RemoteDeliveryState::NotDispatched {
-            return self.resume.clone();
+            // A rejected identity cannot replace the scoped checkpoint we resumed from.
+            return self
+                .resume
+                .as_ref()
+                .filter(|prior| !self.identity_conflict || prior.recovery.is_some())
+                .cloned();
         }
-        if active.info.outcome != Some(TurnOutcome::Completed)
+        if self.identity_conflict
+            || active.info.outcome != Some(TurnOutcome::Completed)
             || self.remote_delivery() != RemoteDeliveryState::Delivered
         {
             return None;
@@ -114,6 +168,7 @@ impl ExternalTurnState {
                 window_tokens,
             });
         Some(ExternalCheckpoint {
+            recovery: state.external.recovery.clone(),
             continuity: ExternalContinuity::Confirmed {
                 reference,
                 binding_revision: active.binding_revision,
@@ -138,6 +193,7 @@ impl ActiveTurn {
 
 #[derive(Clone)]
 pub(in crate::session) struct ExternalCheckpoint {
+    pub(in crate::session) recovery: Option<ExternalRecovery>,
     pub(in crate::session) continuity: ExternalContinuity,
     pub(in crate::session) instance: Option<u64>,
     pub(in crate::session) context: Option<ExternalContextSnapshot>,
@@ -146,6 +202,7 @@ pub(in crate::session) struct ExternalCheckpoint {
 impl ExternalCheckpoint {
     pub(in crate::session) fn current(state: &SessionState) -> Self {
         Self {
+            recovery: state.external.recovery.clone(),
             continuity: state.external.current().clone(),
             instance: state
                 .external
@@ -155,8 +212,9 @@ impl ExternalCheckpoint {
             context: state.external.context.clone(),
         }
     }
-    pub(in crate::session) fn empty() -> Self {
+    pub(in crate::session) fn unconfirmed(recovery: Option<ExternalRecovery>) -> Self {
         Self {
+            recovery,
             continuity: ExternalContinuity::None {},
             instance: None,
             context: None,
@@ -218,6 +276,7 @@ impl SessionController {
             let state = self.lock();
             (state.info.mode == StorageMode::Persistent && durable).then(|| {
                 let mut record = self.record(&state);
+                record.external_recovery = checkpoint.recovery.clone();
                 record.data.external_continuity = checkpoint.continuity.clone();
                 record.data.external_context = checkpoint.context.clone();
                 record
@@ -238,6 +297,7 @@ impl SessionController {
             state.external.continuity = checkpoint.continuity;
             state.external.process_local = None;
         }
+        state.external.recovery = checkpoint.recovery;
         state.external.context = checkpoint.context;
         self.publish(&mut state);
         Ok(())
@@ -284,7 +344,7 @@ impl SessionController {
         {
             let mut state = self.lock();
             if state.external.next_remote_generation == generation {
-                state.external.invalidate();
+                state.external.retire_generation();
                 self.publish(&mut state);
             }
         }

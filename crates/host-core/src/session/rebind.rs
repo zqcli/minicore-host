@@ -274,6 +274,7 @@ impl SessionController {
                 instructions: true,
             };
             r.data.external_continuity = ExternalContinuity::None {};
+            r.external_recovery = None;
             r.data.external_context = None;
             r.data.legacy_origin = legacy_origin(&s, verified_eof);
             r

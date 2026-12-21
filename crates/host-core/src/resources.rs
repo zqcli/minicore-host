@@ -88,6 +88,7 @@ pub(crate) fn normalize_unconfirmed_cleanup_fault(fault: Fault) -> Fault {
 /// passing this exact request and its immutable binding back to the resolver.
 pub struct PreparedExternalCompaction {
     pub(crate) request: ExternalAgentCompactionRequest,
+    pub(crate) recovery_scope: Option<String>,
     pub(crate) binding: Option<(std::path::PathBuf, String, String)>,
     pub(crate) close_routes: Option<Arc<crate::configuration::ExternalCloseRoutes>>,
 }
@@ -96,6 +97,7 @@ impl PreparedExternalCompaction {
     pub fn new(request: ExternalAgentCompactionRequest) -> Self {
         Self {
             request,
+            recovery_scope: None,
             binding: None,
             close_routes: None,
         }
@@ -169,6 +171,8 @@ pub trait ExternalAgentTurnSink: Send + Sync + 'static {
     ) -> Pin<Box<dyn Future<Output = Result<bool, Fault>> + Send + 'a>>;
     /// A cleanup candidate only. Never establishes durable continuity.
     fn register_provisional_remote(&self, reference: ExternalSessionRef);
+    /// Await before writing business input. This records identity, never delivery.
+    fn persist_recovery(&self, reference: ExternalSessionRef) -> BoxFuture<'_, Result<(), Fault>>;
     /// Called at business prompt dispatch, never for setup, replay or cleanup.
     fn mark_business_input_dispatched(&self);
     /// Whether mid-Turn steering inputs are currently ready to be claimed.
@@ -300,6 +304,10 @@ pub enum ExternalPrepareOutcome {
 
 /// Turn execution contract implemented by external agent integrations.
 pub trait ExternalAgentRunner: Send + Sync + 'static {
+    /// A bound profile requires resuming the same durable conversation or failing closed.
+    fn recovery_scope(&self) -> Option<&str> {
+        None
+    }
     fn descriptor(&self) -> &ModelDescriptor;
     fn usage_source(&self) -> Option<&ModelUsageSource>;
     /// Live process instance identifier for `ProcessLocal` continuity checks.

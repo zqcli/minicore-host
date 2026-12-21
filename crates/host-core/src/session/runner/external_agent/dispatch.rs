@@ -1,5 +1,4 @@
-//! Resume is probed before the business prompt. A definitive miss may rebind
-//! once; no outcome of run_turn ever enters the bootstrap path again.
+//! Probe resume before the business prompt. Only replaceable sessions may rebind.
 use super::*;
 use crate::session::history_projection::{
     BootstrapError, ProjectionScope, pack_external_text_bootstrap, project_external_structured,
@@ -11,6 +10,79 @@ fn interrupted() -> Fault {
         FaultKind::TurnModelRequestFailed,
         "external Turn interrupted before dispatch",
     )
+}
+
+fn resume(
+    state: &mut SessionState,
+    req: &mut ExternalAgentTurnRequest,
+    reference: ExternalSessionRef,
+    coverage: ExternalHistoryCoverage,
+    restore_if_unsent: Option<ExternalCheckpoint>,
+) {
+    let turn = &mut state
+        .runner
+        .active
+        .as_mut()
+        .expect("owned Turn")
+        .external_turn;
+    req.history_mode = ExternalTurnHistoryMode::Resume {
+        reference: reference.clone(),
+    };
+    turn.coverage = Some(coverage);
+    turn.resume = restore_if_unsent;
+    turn.register_remote(reference);
+}
+
+impl SessionExternalAgentSink {
+    pub(super) async fn save_recovery(&self, reference: ExternalSessionRef) -> Result<(), Fault> {
+        let scope = self.resources.runner.recovery_scope();
+        if scope.is_none()
+            || self.resources.capabilities.resume_capability != ExternalResumeCapability::Durable
+        {
+            return Err(source_mismatch());
+        }
+        let _io = self.session.metadata_lock.lock().await;
+        let recovery = {
+            let mut state = self.session.lock();
+            let active = state
+                .runner
+                .active
+                .as_ref()
+                .filter(|a| {
+                    a.info.id == self.turn_id
+                        && a.external_current(&state)
+                        && a.info.state == TurnState::Running
+                        && !self.cancellation.is_cancelled()
+                })
+                .ok_or_else(interrupted)?;
+            if !continuity::valid_reference(&self.resources, &active.info.config.source, &reference)
+            {
+                return Err(source_mismatch());
+            }
+            let recovery = ExternalRecovery::bind(&state, &reference, scope)?;
+            let turn = &mut state
+                .runner
+                .active
+                .as_mut()
+                .expect("owned Turn")
+                .external_turn;
+            turn.register_remote(reference);
+            if turn.identity_conflict {
+                return Err(source_mismatch());
+            }
+            if state.external.recovery.is_some() {
+                return Ok(());
+            }
+            recovery
+        };
+        self.session
+            .save_external_checkpoint(ExternalCheckpoint::unconfirmed(recovery))
+            .await?;
+        if self.cancellation.is_cancelled() {
+            return Err(interrupted());
+        }
+        Ok(())
+    }
 }
 
 // Setup has no business input, including the current-input footer of a text bootstrap.
@@ -137,25 +209,50 @@ impl SessionController {
         req: &mut ExternalAgentTurnRequest,
     ) -> Result<bool, Fault> {
         let instance = resources.runner.extension_instance_id();
+        let scope = resources.runner.recovery_scope();
+        if scope.is_some()
+            && resources.capabilities.resume_capability != ExternalResumeCapability::Durable
+        {
+            return Err(source_mismatch());
+        }
         let _io = self.metadata_lock.lock().await;
         let (checkpoint, valid) = {
-            let state = self.lock();
+            let mut state = self.lock();
             let active = state
                 .runner
                 .active
                 .as_ref()
                 .filter(|a| a.info.id == req.turn_id && a.external_current(&state))
                 .ok_or_else(interrupted)?;
-            let checkpoint = ExternalCheckpoint::current(&state);
-            let ExternalContinuity::Confirmed { reference, .. } = &checkpoint.continuity else {
+            if !state.external.has_remote() {
                 return Ok(false);
-            };
+            }
             if active.history_scope == HistoryScope::FullRawRoute {
                 return Err(err(
                     FaultKind::SessionConfigInvalid,
-                    "full_raw_route requires reset_remote: true before resuming a confirmed external session",
+                    "full_raw_route requires reset_remote: true before resuming an external session",
                 ));
             }
+            let mut checkpoint = ExternalCheckpoint::current(&state);
+            let ExternalContinuity::Confirmed { reference, .. } = &checkpoint.continuity else {
+                let saved = checkpoint.recovery.ok_or_else(source_mismatch)?;
+                if !continuity::valid_reference(
+                    resources,
+                    &active.info.config.source,
+                    &saved.reference,
+                ) {
+                    return Err(source_mismatch());
+                }
+                ExternalRecovery::bind(&state, &saved.reference, scope)?;
+                resume(
+                    &mut state,
+                    req,
+                    saved.reference,
+                    ExternalHistoryCoverage::Unknown {},
+                    None,
+                );
+                return Ok(false);
+            };
             let valid = checkpoint.valid_prefix(&state, active.start_record)
                 && resources.capabilities.accepts_checkpoint(
                     &active.info.config.source,
@@ -164,27 +261,31 @@ impl SessionController {
                     reference,
                     checkpoint.instance,
                 );
+            if scope.is_some() && !valid {
+                return Err(source_mismatch());
+            }
+            checkpoint.recovery = ExternalRecovery::bind(&state, reference, scope)?;
             (checkpoint, valid)
         };
-        self.save_external_checkpoint(ExternalCheckpoint::empty())
+        self.save_external_checkpoint(ExternalCheckpoint::unconfirmed(checkpoint.recovery.clone()))
             .await?;
         if !valid {
             return Ok(true);
         }
         let mut state = self.lock();
-        let active = state.runner.active.as_mut().expect("owned Turn");
         if let ExternalContinuity::Confirmed {
             reference,
             coverage,
             ..
         } = &checkpoint.continuity
         {
-            req.history_mode = ExternalTurnHistoryMode::Resume {
-                reference: reference.clone(),
-            };
-            active.external_turn.coverage = Some(*coverage);
-            active.external_turn.register_remote(reference.clone());
-            active.external_turn.resume = Some(checkpoint);
+            resume(
+                &mut state,
+                req,
+                reference.clone(),
+                *coverage,
+                Some(checkpoint),
+            );
         }
         Ok(false)
     }
@@ -281,6 +382,11 @@ impl SessionController {
                             .identity_conflict = true;
                     }
                     return Err(fault);
+                }
+                ExternalPrepareOutcome::RemoteSessionNotFound { reason }
+                    if resources.runner.recovery_scope().is_some() =>
+                {
+                    return Err(err(FaultKind::TurnExternalSessionNotFound, reason));
                 }
                 ExternalPrepareOutcome::RemoteSessionNotFound { .. } => rebind = true,
             }

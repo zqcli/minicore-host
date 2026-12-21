@@ -34,6 +34,7 @@ pub(in crate::session) struct ProcessLocalContinuity {
 }
 
 pub(in crate::session) struct ExternalAgentState {
+    pub(in crate::session) recovery: Option<crate::storage::ExternalRecovery>,
     pub(in crate::session) continuity: ExternalContinuity,
     pub(in crate::session) process_local: Option<ProcessLocalContinuity>,
     pub(in crate::session) next_remote_generation: u64,
@@ -44,6 +45,7 @@ impl Default for ExternalAgentState {
     fn default() -> Self {
         Self {
             continuity: ExternalContinuity::None {},
+            recovery: None,
             process_local: None,
             next_remote_generation: 0,
             invalidation_epoch: 0,
@@ -52,12 +54,19 @@ impl Default for ExternalAgentState {
     }
 }
 impl ExternalAgentState {
+    pub(in crate::session) fn has_remote(&self) -> bool {
+        self.recovery.is_some() || matches!(self.current(), ExternalContinuity::Confirmed { .. })
+    }
     pub(in crate::session) fn current(&self) -> &ExternalContinuity {
         self.process_local
             .as_ref()
             .map_or(&self.continuity, |local| &local.continuity)
     }
     pub(in crate::session) fn invalidate(&mut self) -> u64 {
+        self.recovery = None;
+        self.retire_generation()
+    }
+    pub(in crate::session) fn retire_generation(&mut self) -> u64 {
         let old = self.next_remote_generation;
         self.next_remote_generation += 1;
         self.invalidation_epoch += 1;
