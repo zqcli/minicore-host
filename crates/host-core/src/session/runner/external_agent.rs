@@ -13,8 +13,8 @@ use crate::{
     ApprovalRisk, BoundExternalAgentResources, ExternalAgentTurnRequest, ExternalAgentTurnSink,
     OwnerFuture, ToolCallState,
 };
-use continuity::HostObservedDelivery;
 pub(in crate::session) use continuity::{ExternalCheckpoint, ExternalTurnState};
+use continuity::{HostObservedDelivery, source_mismatch};
 use coordinator::ExternalTurnCoordinator;
 use minicore_host_runtime::{model::ModelCallEvent, tools::ToolName};
 use tokio::sync::{mpsc, watch};
@@ -31,17 +31,6 @@ struct SessionExternalAgentSink {
 }
 
 impl SessionExternalAgentSink {
-    fn observe(&self, observation: HostObservedDelivery) {
-        let mut state = self.session.lock();
-        if let Some(active) = state
-            .runner
-            .active
-            .as_mut()
-            .filter(|a| a.info.id == self.turn_id)
-        {
-            active.external_turn.observed = active.external_turn.observed.max(observation);
-        }
-    }
     fn callback(&self) -> Result<tokio::sync::RwLockReadGuard<'_, bool>, Fault> {
         self.callbacks
             .try_read()
@@ -170,8 +159,8 @@ impl ExternalAgentTurnSink for SessionExternalAgentSink {
             ToolCallState::Running,
             Some(Instant::now()),
         );
-        let started_record = SessionController::publish_tool_started_locked(
-            &self.session.access,
+        let started_record = self.session.publish_tool_started_locked(
+            SessionController::is_automation_visible_locked(&state),
             &tool_source,
             &mut record,
             revision,
@@ -212,17 +201,12 @@ impl ExternalAgentTurnSink for SessionExternalAgentSink {
             return;
         };
         let source = self.session.turn_identity(&active.info);
+        let visible = SessionController::is_automation_visible_locked(&state);
         let Some(tool) = state.live_output.tool_mut(&self.turn_id, &id) else {
             return;
         };
-        SessionController::push_tool_output_locked(
-            &self.session.access,
-            source,
-            id,
-            tool,
-            channel,
-            text,
-        );
+        self.session
+            .push_tool_output_locked(visible, source, id, tool, channel, text);
     }
 
     fn commit_history_items<'a>(&'a self, items: Vec<HistoryItem>) -> OwnerFuture<'a, ()> {
@@ -425,6 +409,9 @@ pub(super) fn format_external_agent_input_batch(batch: &[QueuedInput]) -> String
             }
             Some(match &entry.source {
                 MessageSource::User {} => text.to_owned(),
+                MessageSource::Automation { automation_id } => {
+                    format!("[automation:{automation_id}]\n{text}")
+                }
                 MessageSource::Agent {
                     source,
                     member,
@@ -441,13 +428,6 @@ pub(super) fn format_external_agent_input_batch(batch: &[QueuedInput]) -> String
         })
         .collect::<Vec<_>>()
         .join("\n\n")
-}
-
-fn source_mismatch() -> Fault {
-    err(
-        FaultKind::SessionConfigInvalid,
-        "external session does not match the effective Agent source or resume domain; restore the original configuration or use /new or /fork",
-    )
 }
 
 fn creation_unknown() -> Fault {

@@ -164,11 +164,14 @@ impl minicore_host_runtime::tools::ToolBatchHost for SessionToolHost {
             tx.send_replace(true);
         }
         active.info.phase = Some(TurnPhase::WaitingForInput);
-        self.session.pub_act(ActivityEvent::InteractionRequested {
-            source: tool_source,
-            interaction_id: data.interaction_id,
-            data: data.request,
-        });
+        self.session.pub_act(
+            SessionController::is_automation_visible_locked(&state),
+            ActivityEvent::InteractionRequested {
+                source: tool_source,
+                interaction_id: data.interaction_id,
+                data: data.request,
+            },
+        );
         self.session.publish(&mut state);
         drop(state);
         requested_record.emit();
@@ -207,6 +210,7 @@ impl minicore_host_runtime::tools::ToolBatchHost for SessionToolHost {
             .is_external()
             .then(|| self.session.turn_identity(&active.info));
         let record = cancelled.and_then(|turn| {
+            let visible = SessionController::is_automation_visible_locked(&state);
             let rec = state
                 .live_output
                 .turns
@@ -215,6 +219,7 @@ impl minicore_host_runtime::tools::ToolBatchHost for SessionToolHost {
                 .get_mut(&id)?;
             (!rec.resolved).then(|| {
                 self.session.resolve_interaction_locked(
+                    visible,
                     turn,
                     rec,
                     InteractionResolution::Cancelled,
@@ -326,6 +331,7 @@ impl SessionController {
             }
             pending.reply.send(answer).map_err(|_| not_pending())?;
             active.info.phase = Some(TurnPhase::Tools);
+            let visible = Self::is_automation_visible_locked(&state);
             let rec = state
                 .live_output
                 .turns
@@ -333,6 +339,7 @@ impl SessionController {
                 .and_then(|o| o.interactions.get_mut(&pending.request.interaction_id))
                 .expect("display record");
             let resolved_record = self.resolve_interaction_locked(
+                visible,
                 source.clone(),
                 rec,
                 InteractionResolution::Answered,

@@ -1,8 +1,10 @@
 //! Paginated history read (live and cold read-ahead).
 use super::*;
+use crate::session::history_projection::JsonByteBudget;
 use crate::{HistoryPageCursor, HistoryRecordData, SessionHistorySnapshot};
 
 type HistoryReadPage = (SessionHistorySnapshot, HistoryPageCursor);
+const MAX_AUTOMATION_HISTORY_BYTES: usize = 768 * 1024;
 
 impl SessionController {
     pub(crate) async fn history_read(
@@ -24,27 +26,29 @@ impl SessionController {
             .validate()
             .map_err(|e| err(FaultKind::SessionHistoryCursorInvalid, e.to_string()))?;
         let window = self.history_cursor(request.cursor.as_deref(), request.direction)?;
-        let retained = self.read_state(caller, |state| {
-            if let Some(history) = &state.transcript.records {
-                return self
-                    .history_page(history, &state.transcript.tree, window, request)
-                    .map(Some);
-            }
-            if !state.runner.preparing
-                && state.lifecycle.block_reason.is_none()
-                && let Some(w) = window
-                && let Some(cache) = &state.transcript.cold_cache
-                && let Some(page) = self.cached_history_page(cache, w, request)?
-            {
-                Self::available(state)?;
-                if page.0.data.next_cursor.is_none() {
-                    state.transcript.cold_cache = None;
+        let automation = caller.is_automation();
+        let retained =
+            self.read_visible(caller, AutomationMethod::SessionHistoryRead, |state| {
+                if let Some(history) = &state.transcript.records {
+                    return self
+                        .history_page(history, &state.transcript.tree, window, request, automation)
+                        .map(Some);
                 }
-                return Ok(Some(page));
-            }
-            state.transcript.cold_cache = None;
-            Ok(None)
-        })?;
+                if !state.runner.preparing
+                    && state.lifecycle.block_reason.is_none()
+                    && let Some(w) = window
+                    && let Some(cache) = &state.transcript.cold_cache
+                    && let Some(page) = self.cached_history_page(cache, w, request, automation)?
+                {
+                    Self::available(state)?;
+                    if page.0.data.next_cursor.is_none() {
+                        state.transcript.cold_cache = None;
+                    }
+                    return Ok(Some(page));
+                }
+                state.transcript.cold_cache = None;
+                Ok(None)
+            })?;
         if let Some(page) = retained {
             return Ok(page);
         }
@@ -69,39 +73,49 @@ impl SessionController {
             });
         diagnostic::emit(failed);
         let mut content = cold.and_then(|rows| {
-            rows.map(|r| self.cold_history_page(&r, window, request))
+            rows.map(|r| self.cold_history_page(&r, window, request, automation))
                 .transpose()
         });
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            let page = self.read_state(caller, |state| {
-                if let Some(history) = &state.transcript.records {
-                    return self
-                        .history_page(history, &state.transcript.tree, window, request)
-                        .map(Some);
-                }
-                Self::available(state)?;
-                match &mut content {
-                    Ok(page @ Some(_)) => {
-                        let (page, cache, tree) = page.take().expect("cold page");
-                        if !state.runner.preparing && state.lifecycle.block_reason.is_none() {
-                            state.transcript.cold_cache = cache;
-                            state.transcript.cold_tree = Some(tree);
-                        }
-                        Ok(Some(page))
+            self.access.ensure_live_connection(caller)?;
+            let page =
+                self.read_visible(caller, AutomationMethod::SessionHistoryRead, |state| {
+                    if let Some(history) = &state.transcript.records {
+                        return self
+                            .history_page(
+                                history,
+                                &state.transcript.tree,
+                                window,
+                                request,
+                                automation,
+                            )
+                            .map(Some);
                     }
-                    Ok(None) if state.runner.preparing => Ok(None),
-                    Ok(None) => Err(state.lifecycle.block_reason.clone().unwrap_or_else(|| {
-                        err(
-                            FaultKind::SessionHistoryLoadFailed,
-                            "the history owner has no readable retained content",
-                        )
-                    })),
-                    Err(fault) => Err(fault.clone()),
-                }
-            })?;
+                    Self::available(state)?;
+                    match &mut content {
+                        Ok(page @ Some(_)) => {
+                            let (page, cache, tree) = page.take().expect("cold page");
+                            if !state.runner.preparing && state.lifecycle.block_reason.is_none() {
+                                state.transcript.cold_cache = cache;
+                                state.transcript.cold_tree = Some(tree);
+                            }
+                            Ok(Some(page))
+                        }
+                        Ok(None) if state.runner.preparing => Ok(None),
+                        Ok(None) => {
+                            Err(state.lifecycle.block_reason.clone().unwrap_or_else(|| {
+                                err(
+                                    FaultKind::SessionHistoryLoadFailed,
+                                    "the history owner has no readable retained content",
+                                )
+                            }))
+                        }
+                        Err(fault) => Err(fault.clone()),
+                    }
+                })?;
             if let Some(page) = page {
                 return Ok(page);
             }
@@ -117,6 +131,7 @@ impl SessionController {
         history: &[HistoryRecord],
         window: Option<HistoryWindow>,
         request: &HistoryReadRequest,
+        automation: bool,
     ) -> Result<
         (
             HistoryReadPage,
@@ -127,7 +142,7 @@ impl SessionController {
     > {
         let tree = crate::storage::HistoryTree::from_records(history)
             .map_err(|e| err(FaultKind::SessionHistoryLoadFailed, e.to_string()))?;
-        let page = self.history_page(history, &tree, window, request)?;
+        let page = self.history_page(history, &tree, window, request, automation)?;
         let cache = page
             .0
             .data
@@ -142,6 +157,7 @@ impl SessionController {
         cache: &ColdHistoryCache,
         window: HistoryWindow,
         request: &HistoryReadRequest,
+        automation: bool,
     ) -> Result<Option<HistoryReadPage>, Fault> {
         if window.upper != cache.upper || window.generation != cache.generation {
             return Ok(None);
@@ -151,10 +167,9 @@ impl SessionController {
         if start < cache.start || end > cache.start + cache.items.len() {
             return Ok(None);
         }
-        self.history_snapshot(
-            cache.items[start - cache.start..end - cache.start].to_vec(),
-            cursor,
-        )
+        self.history_snapshot(cursor, automation, |i| {
+            Ok(cache.items[i - cache.start].clone())
+        })
         .map(Some)
     }
 
@@ -164,33 +179,71 @@ impl SessionController {
         tree: &crate::storage::HistoryTree,
         window: Option<HistoryWindow>,
         request: &HistoryReadRequest,
+        automation: bool,
     ) -> Result<HistoryReadPage, Fault> {
         let cursor = self.history_range(tree.route().len(), tree.generation(), window, request)?;
-        let items = tree.route()[cursor.range.clone()]
-            .iter()
-            .map(|&i| saved::route_record(&history[i], tree))
-            .collect::<Result<Vec<_>, _>>()?;
-        self.history_snapshot(items, cursor)
+        self.history_snapshot(cursor, automation, |i| {
+            saved::route_record(&history[tree.route()[i]], tree)
+        })
     }
 
     fn history_snapshot(
         &self,
-        items: Vec<HistoryRecordData>,
-        cursor: HistoryPageCursor,
+        mut cursor: HistoryPageCursor,
+        automation: bool,
+        row: impl Fn(usize) -> Result<HistoryRecordData, Fault>,
     ) -> Result<HistoryReadPage, Fault> {
-        let next_cursor = cursor.after(items.len())?;
-        let upper_bound = cursor.upper as u64;
-        Ok((
-            SessionHistorySnapshot {
-                source: self.identity(),
-                data: HistoryPageData {
-                    items,
-                    next_cursor,
-                    upper_bound,
-                },
+        let mut snapshot = SessionHistorySnapshot {
+            source: self.identity(),
+            data: HistoryPageData {
+                items: Vec::new(),
+                next_cursor: None,
+                upper_bound: cursor.upper as u64,
             },
-            cursor,
-        ))
+        };
+        if !automation {
+            snapshot.data.items = cursor.range.clone().map(row).collect::<Result<_, _>>()?;
+        } else {
+            let mut budget = JsonByteBudget(MAX_AUTOMATION_HISTORY_BYTES);
+            serde_json::to_writer(&mut budget, &snapshot).map_err(history_encoding_failed)?;
+            let items = &mut snapshot.data.items;
+            let backward = cursor.direction == HistoryDirection::Backward;
+            // Advance from the requested edge; wire order remains chronological.
+            for offset in 0..cursor.range.len() {
+                let i = if backward {
+                    cursor.range.end - 1 - offset
+                } else {
+                    cursor.range.start + offset
+                };
+                let item = row(i)?;
+                // The empty snapshot includes [] and a null cursor. A v3 cursor
+                // is ASCII without escapes, replacing null with a quoted string.
+                let cursor_bytes = cursor.after(offset + 1)?.map_or(0, |s| s.len() - 2);
+                let fits = match serde_json::to_writer(&mut budget, &item) {
+                    Ok(()) => budget.0 >= cursor_bytes + offset,
+                    Err(e) if e.is_io() => false,
+                    Err(e) => return Err(history_encoding_failed(e)),
+                };
+                if !fits {
+                    if items.is_empty() {
+                        return Err(err(
+                            FaultKind::SessionHistoryLoadFailed,
+                            "single history record exceeds automation byte budget",
+                        ));
+                    }
+                    break;
+                }
+                items.push(item);
+            }
+            if backward {
+                items.reverse();
+                cursor.range.start = cursor.range.end - items.len();
+            } else {
+                cursor.range.end = cursor.range.start + items.len();
+            }
+        }
+        snapshot.data.next_cursor = cursor.after(snapshot.data.items.len())?;
+        Ok((snapshot, cursor))
     }
 
     fn history_range(
@@ -309,7 +362,7 @@ impl ColdHistoryCache {
         } else {
             (page.range.end, page.upper - page.range.end)
         };
-        let (mut budget, mut items) = (CacheByteBudget(Self::MAX_BYTES), Vec::new());
+        let (mut budget, mut items) = (JsonByteBudget(Self::MAX_BYTES), Vec::new());
         for offset in 0..available.min(Self::MAX_RECORDS) {
             let index = if backward {
                 edge - offset - 1
@@ -340,17 +393,8 @@ impl ColdHistoryCache {
     }
 }
 
-struct CacheByteBudget(usize);
-impl std::io::Write for CacheByteBudget {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0 = self.0.checked_sub(bytes.len()).ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::WriteZero, "history read-ahead is full")
-        })?;
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+fn history_encoding_failed(error: serde_json::Error) -> Fault {
+    err(FaultKind::SessionHistoryLoadFailed, error.to_string())
 }
 
 pub(in crate::session) async fn read_revoked(caller: &CallerContext) {

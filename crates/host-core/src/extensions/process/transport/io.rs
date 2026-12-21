@@ -1,6 +1,8 @@
-use super::{Failure, ProcessTransport, Shared, fault};
+use super::{Failure, ProcessTransport, Shared, automation, fault};
 use crate::config::ProcessExtensionDeclaration;
-use crate::extensions::process::{logging::ProcessLogger, protocol::*};
+use crate::extensions::process::{
+    automation::AUTOMATION_WRITE_TIMEOUT, logging::ProcessLogger, protocol::*,
+};
 use minicore_host_protocol::{Fault, JsonRpcVersion, RpcNotification, SessionId};
 use minicore_host_runtime::framing::{
     FrameReadError, FrameReader, FrameWriteError, FrameWriter, LineReader, LineWriter,
@@ -63,8 +65,10 @@ impl ProcessTransport {
         let (closes, notifications) = mpsc::channel(64);
         let (replies, responses) = mpsc::channel(32);
         let (rejections, stale) = mpsc::channel(4);
+        let (automation, outbound) = automation::Automation::new();
         let logger = ProcessLogger::new(params);
         let shared = Arc::new(Shared {
+            automation,
             rejections,
             replies,
             state: Mutex::default(),
@@ -92,7 +96,18 @@ impl ProcessTransport {
                 &owner,
                 child,
                 stdout,
-                writer(&owner, stdin, rx, controls, responses, notifications, stale),
+                writer(
+                    &owner,
+                    stdin,
+                    WriterQueues {
+                        requests: rx,
+                        controls,
+                        replies: responses,
+                        closes: notifications,
+                        stale,
+                        automation: outbound,
+                    },
+                ),
                 logger,
                 grace,
             )
@@ -112,13 +127,16 @@ impl ProcessTransport {
 }
 
 pub(super) fn encode(value: &impl Serialize) -> Result<Vec<u8>, Failure> {
+    encode_limit(value, MAX_FRAME_BYTES)
+}
+
+pub(super) fn encode_limit(value: &impl Serialize, limit: usize) -> Result<Vec<u8>, Failure> {
     // Bound the actual envelope, including the allocated RPC ID, JSON escaping
     // and all dynamic prompt material. Never enqueue a partially encoded frame.
-    #[derive(Default)]
-    struct Frame(Vec<u8>);
+    struct Frame(Vec<u8>, usize);
     impl std::io::Write for Frame {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            if bytes.len() > MAX_FRAME_BYTES - self.0.len() {
+            if bytes.len() > self.1 - self.0.len() {
                 return Err(std::io::ErrorKind::FileTooLarge.into());
             }
             self.0.extend_from_slice(bytes);
@@ -128,7 +146,7 @@ pub(super) fn encode(value: &impl Serialize) -> Result<Vec<u8>, Failure> {
             Ok(())
         }
     }
-    let mut frame = Frame::default();
+    let mut frame = Frame(Vec::new(), limit);
     serde_json::to_writer(&mut frame, value).map_err(|error| match error.io_error_kind() {
         Some(std::io::ErrorKind::FileTooLarge) => Failure::Oversized,
         _ => Failure::Protocol,
@@ -144,29 +162,35 @@ fn write_failure(error: FrameWriteError) -> Failure {
     }
 }
 
+struct WriterQueues {
+    requests: mpsc::Receiver<(u64, Vec<u8>)>,
+    controls: mpsc::Receiver<u64>,
+    replies: mpsc::Receiver<Vec<u8>>,
+    closes: mpsc::Receiver<(SessionId, u64)>,
+    stale: mpsc::Receiver<Vec<u8>>,
+    automation: automation::Outbound,
+}
+
 async fn writer(
     shared: &Shared,
     mut stdin: impl FrameWriter,
-    mut requests: mpsc::Receiver<(u64, Vec<u8>)>,
-    mut controls: mpsc::Receiver<u64>,
-    mut replies: mpsc::Receiver<Vec<u8>>,
-    mut closes: mpsc::Receiver<(SessionId, u64)>,
-    mut stale: mpsc::Receiver<Vec<u8>>,
+    mut queues: WriterQueues,
 ) -> Result<(), Failure> {
     let mut deferred = None;
     loop {
         let mut started = None;
+        let mut automation_frame = false;
         let mut dropped_after_lock = None;
         let bytes = tokio::select! {
             biased;
             _ = shared.shutdown.cancelled() => break,
-            Some(id) = controls.recv() => encode(&RpcNotification {
+            Some(id) = queues.controls.recv() => encode(&RpcNotification {
                 jsonrpc: JsonRpcVersion::V2,
                 method: "$/cancelRequest",
                 params: json!({"id":id}),
             })?,
-            Some(frame) = replies.recv() => frame,
-            Some((session_id, remote_generation)) = closes.recv() => encode(&RpcNotification {
+            Some(frame) = queues.replies.recv() => frame,
+            Some((session_id, remote_generation)) = queues.closes.recv() => encode(&RpcNotification {
                 jsonrpc: JsonRpcVersion::V2,
                 method: "driver.session.close",
                 params: json!({"session_id":session_id,"remote_generation":remote_generation}),
@@ -174,12 +198,12 @@ async fn writer(
             Some((id, frame)) = async {
                 match deferred.take() {
                     Some(request) => Some(request),
-                    None => requests.recv().await,
+                    None => queues.requests.recv().await,
                 }
             } => {
                 // A producer can enqueue both frames between the two polls.
                 // Recheck after receiving the request before marking it sent.
-                if !closes.is_empty() {
+                if !queues.closes.is_empty() {
                     deferred = Some((id, frame));
                     tokio::task::yield_now().await;
                     continue;
@@ -219,10 +243,16 @@ async fn writer(
                 pending.get_mut(&id).expect("checked pending entry").started = true;
                 frame
             }
-            Some(frame) = stale.recv() => frame,
+            Some(frame) = queues.stale.recv() => frame,
+            frame = queues.automation.recv(&shared.automation) => {
+                let Some(frame) = frame else { continue };
+                started = frame.on_written;
+                automation_frame = true;
+                frame.bytes
+            }
         };
         drop(dropped_after_lock);
-        stdin.write(bytes).await.map_err(write_failure)?;
+        write_frame(&shared.automation, &mut stdin, bytes, automation_frame).await?;
         if let Some(written) = started {
             written();
         }
@@ -232,8 +262,33 @@ async fn writer(
         method: "ext.shutdown",
         params: json!({}),
     })?;
-    stdin.write(bytes).await.map_err(write_failure)?;
+    write_frame(&shared.automation, &mut stdin, bytes, false).await?;
     stdin.close().await.map_err(write_failure)
+}
+
+async fn write_frame(
+    auto: &automation::Automation,
+    stdin: &mut impl FrameWriter,
+    bytes: Vec<u8>,
+    automation_frame: bool,
+) -> Result<(), Failure> {
+    // Arm even if publication races an already stalled forward write. A
+    // timed-out write can be partial; the supervisor must kill this child.
+    let write = stdin.write(bytes);
+    tokio::pin!(write);
+    if !automation_frame && auto.binding_cancel.is_cancelled() {
+        return write.await.map_err(write_failure);
+    }
+    if !automation_frame && !auto.activated.is_cancelled() {
+        tokio::select! {
+            result = &mut write => return result.map_err(write_failure),
+            _ = auto.activated.cancelled() => (),
+        }
+    }
+    timeout(AUTOMATION_WRITE_TIMEOUT, write)
+        .await
+        .map_err(|_| Failure::Timeout)?
+        .map_err(write_failure)
 }
 
 async fn reader(
@@ -249,7 +304,17 @@ async fn reader(
             Err(FrameReadError::Unterminated) => return Err(Failure::Protocol),
             Err(FrameReadError::Io(_)) => return Err(Failure::Io),
         };
-        shared.dispatch(decode(&bytes).ok_or(Failure::Protocol)?, logger.as_mut())?;
+        if let Some(frame) =
+            shared.dispatch(decode(&bytes).ok_or(Failure::Protocol)?, logger.as_mut())?
+        {
+            // Only a full rejection queue suspends the reader. Give the writer
+            // a chance to drain a burst without spawning unbounded senders.
+            tokio::select! {
+                _ = shared.shutdown.cancelled() => return Ok(()),
+                _ = shared.failed.cancelled() => return Ok(()),
+                result = shared.automation.send_rejection(frame) => result?,
+            }
+        }
     }
 }
 
@@ -268,7 +333,9 @@ pub(super) async fn supervise(
         _ = shared.failed.cancelled() => (),
         _ = shared.cancellation_expired() => shared.fail(Failure::CancelTimeout),
         _ = shared.shutdown.cancelled() => (),
-        result = reader(shared, stdout, logger) => shared.fail(result.err().unwrap_or(Failure::Stopped)),
+        result = reader(shared, stdout, logger) => {
+            if let Err(reason) = result { shared.fail(reason); }
+        }
         result = &mut write => {
             write_finished = true;
             if !shared.shutdown.is_cancelled() {
@@ -301,4 +368,21 @@ pub(super) async fn supervise(
         .kill()
         .await
         .map_err(|_| fault("extension process kill or reap failed"))
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn activation_bounds_even_an_already_stalled_forward_write() {
+    let (auto, _out) = automation::Automation::new();
+    let (pipe, _reader) = tokio::io::duplex(1);
+    let mut stdin = LineWriter::bounded(pipe, MAX_FRAME_BYTES);
+    let write = write_frame(&auto, &mut stdin, vec![0; 16], false);
+    tokio::pin!(write);
+    assert!(futures_util::poll!(&mut write).is_pending());
+    tokio::time::advance(AUTOMATION_WRITE_TIMEOUT).await;
+    assert!(futures_util::poll!(&mut write).is_pending());
+    auto.activated.cancel();
+    assert!(futures_util::poll!(&mut write).is_pending());
+    tokio::time::advance(AUTOMATION_WRITE_TIMEOUT).await;
+    assert!(matches!(write.await, Err(Failure::Timeout)));
 }

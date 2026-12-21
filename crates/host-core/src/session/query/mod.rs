@@ -8,19 +8,33 @@ use super::*;
 use crate::{TurnResultOrigin, TurnResultSnapshot};
 
 impl SessionController {
-    pub(in crate::session) fn retained_result_snapshot(
+    pub(in crate::session) fn read_visible<T>(
         &self,
         caller: &CallerContext,
-        id: &TurnId,
-    ) -> Result<Option<TurnResultSnapshot>, Fault> {
-        self.access.read(caller, || {
-            let state = self.lock();
+        method: AutomationMethod,
+        read: impl FnOnce(&mut SessionState) -> Result<T, Fault>,
+    ) -> Result<T, Fault> {
+        self.access.read_allowed(caller, method, || {
+            let mut state = self.lock();
+            if let Some(policy) = caller.automation_policy() {
+                Self::check_automation_visible_locked(&state, policy)?;
+            }
             if state.lifecycle.reclaimed {
                 return Err(err(
                     FaultKind::AgentSessionNotFound,
                     "memory Session has been reclaimed",
                 ));
             }
+            read(&mut state)
+        })
+    }
+
+    pub(in crate::session) fn retained_result_snapshot(
+        &self,
+        caller: &CallerContext,
+        id: &TurnId,
+    ) -> Result<Option<TurnResultSnapshot>, Fault> {
+        self.read_visible(caller, AutomationMethod::TurnResult, |state| {
             let Some(result) = state.runner.completed.get(id) else {
                 if state
                     .runner
@@ -33,7 +47,7 @@ impl SessionController {
                         "Turn is not available in this Session",
                     ));
                 }
-                Self::available(&state)?;
+                Self::available(state)?;
                 return Ok(None);
             };
             let records = state
@@ -41,23 +55,25 @@ impl SessionController {
                 .records
                 .as_deref()
                 .expect("retained history");
-            let rows = records[result.records.clone()]
-                .iter()
-                .filter(|r| r.entry.turn_id() == Some(id))
-                .map(|r| transcript::saved::route_record(r, &state.transcript.tree))
-                .collect::<Result<Vec<_>, _>>()?;
-            let (records, _) = transcript::saved::project_records(id, rows);
-            let identity = self.retained_identity(&state, &result.info)?;
-            Ok(Some(TurnResultSnapshot {
-                session: identity.session,
-                turn_id: identity.turn_id,
-                origin: TurnResultOrigin::Retained {
-                    load_id: identity.load_id.expect("retained Turn has a LoadId"),
-                    info: Box::new(Self::retained_turn_state(&state, &result.info)),
-                    config: Box::new(result.info.config.clone()),
-                    records,
-                },
-            }))
+            let projection = transcript::saved::project_records(
+                id,
+                &records[result.records.clone()],
+                &state.transcript.tree,
+                caller.is_automation(),
+            )?;
+            let identity = self.retained_identity(state, &result.info)?;
+            projection
+                .finish(TurnResultSnapshot {
+                    session: identity.session,
+                    turn_id: identity.turn_id,
+                    origin: TurnResultOrigin::Retained {
+                        load_id: identity.load_id.expect("retained Turn has a LoadId"),
+                        info: Box::new(Self::retained_turn_state(state, &result.info)),
+                        config: Box::new(result.info.config.clone()),
+                        records: Vec::new(),
+                    },
+                })
+                .map(Some)
         })
     }
 
@@ -85,12 +101,11 @@ impl SessionController {
     }
 
     pub(crate) fn info(&self, caller: &CallerContext) -> Result<SessionInfo, Fault> {
-        self.read_state(caller, |s| Ok(s.info.clone()))
+        self.read_visible(caller, AutomationMethod::SessionGet, |s| Ok(s.info.clone()))
     }
 
     pub(crate) fn snapshot(&self, caller: &CallerContext) -> Result<SessionSnapshot, Fault> {
-        self.access.read(caller, || {
-            self.ensure_visible()?;
+        self.read_visible(caller, AutomationMethod::SessionState, |_| {
             Ok(self.snapshots.borrow().clone())
         })
     }

@@ -319,6 +319,8 @@ fn every_fault_type_and_code_has_one_registry_mapping() {
         assert_eq!(serde_json::from_value::<Fault>(value).unwrap(), fault);
     }
     assert_eq!(FaultKind::SessionLifecycleClosed.code(), 3101);
+    assert_eq!(FaultKind::HostAccessForbidden.code(), 1004);
+    assert!(FaultKind::HostAccessForbidden.is_a(FaultClass::HostAccess));
     assert_eq!(FaultKind::HostAgentNotFound.code(), 1201);
     assert!(FaultKind::HostAgentNotFound.is_a(FaultClass::HostLookup));
     assert_eq!(FaultKind::SessionHistoryWriteFailed.code(), 3301);

@@ -2,6 +2,13 @@
 use super::*;
 use crate::resources::{ExternalTurnSettlement, RemoteContinuityEvidence};
 
+pub(super) fn source_mismatch() -> Fault {
+    err(
+        FaultKind::SessionConfigInvalid,
+        "external session does not match the effective Agent source or resume domain; restore the original configuration or use /new or /fork",
+    )
+}
+
 pub(super) fn valid_reference(
     resources: &BoundExternalAgentResources,
     source: &AgentSource,
@@ -21,6 +28,20 @@ pub(super) enum HostObservedDelivery {
     NotStarted,
     MayHaveBeenDispatched,
     Acknowledged,
+}
+
+impl SessionExternalAgentSink {
+    pub(super) fn observe(&self, observation: HostObservedDelivery) {
+        let mut state = self.session.lock();
+        if let Some(active) = state
+            .runner
+            .active
+            .as_mut()
+            .filter(|a| a.info.id == self.turn_id)
+        {
+            active.external_turn.observed = active.external_turn.observed.max(observation);
+        }
+    }
 }
 
 #[derive(Default)]

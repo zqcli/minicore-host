@@ -287,6 +287,7 @@ async fn settled_delegation_updates_outcome_and_saves_typed_notice() {
         Arc::new(AtomicBool::new(true)),
         0,
         None,
+        SessionOrigin::Agent {},
     );
     child.publish_initial();
     let input = MessageInput {
@@ -425,7 +426,7 @@ async fn settled_delegation_updates_outcome_and_saves_typed_notice() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn task071_result_handoff_and_scope_cleanup_are_published_before_waits() {
-    let fixture = setup(
+    let fixture = setup_with_origin(
         Arc::new(Resources {
             model: model(vec![
                 final_events("child actual result"),
@@ -434,6 +435,7 @@ async fn task071_result_handoff_and_scope_cleanup_are_published_before_waits() {
             tools: ToolSet::default(),
         }),
         |inner| inner,
+        SessionOrigin::Agent {},
     );
     let caller = fixture.connection.caller();
     let root_model_entered = Arc::new(Semaphore::new(0));
@@ -463,6 +465,7 @@ async fn task071_result_handoff_and_scope_cleanup_are_published_before_waits() {
         Arc::new(AtomicBool::new(true)),
         0,
         None,
+        SessionOrigin::User {},
     );
     root.publish_initial();
     let root_closed = Arc::new(Semaphore::new(0));
@@ -532,7 +535,7 @@ async fn task071_result_handoff_and_scope_cleanup_are_published_before_waits() {
     assert!(
         fixture
             .session
-            .summary(&caller)
+            .summary_for(&caller, AutomationMethod::SessionList)
             .unwrap()
             .unwrap()
             .owned_work

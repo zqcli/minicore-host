@@ -1,6 +1,8 @@
 use crate::backend::HistoryBackend;
 use crate::configuration::OwnerResources;
-use crate::control::{CallerContext, ConnectionRegistry};
+use crate::control::{
+    AutomationMethod, AutomationPolicy, CallerContext, ConnectionRegistry, forbidden,
+};
 use crate::diagnostics::{self as diagnostic, Record};
 use crate::storage::{HistoryEntry, HistoryRecord, PromptInheritance, SessionRecord, SessionStore};
 use crate::types::*;
@@ -154,7 +156,7 @@ impl InboxState {
     }
 }
 
-pub(in crate::session) struct SessionState {
+pub(crate) struct SessionState {
     binding: SessionBinding,
     rebind_barrier: Option<u64>,
     team_retiring: bool,
@@ -232,6 +234,7 @@ impl SessionController {
         agent_enabled: Arc<AtomicBool>,
         agent_lifecycle_epoch: u64,
         store: Option<SessionStore>,
+        origin: SessionOrigin,
     ) -> Arc<Self> {
         let created_at = Timestamp::now();
         let edits_complete = history.is_empty();
@@ -260,6 +263,7 @@ impl SessionController {
             metadata_revision: 0,
             binding_epoch: 0,
             info: SessionInfo {
+                origin,
                 pending_reconcile_operation_id: None,
                 binding_revision,
                 external_continuity: ExternalContinuity::None {},
@@ -315,6 +319,47 @@ impl SessionController {
 
     pub(in crate::session) fn lock(&self) -> std::sync::MutexGuard<'_, SessionState> {
         self.state.lock().expect("Session mutex poisoned")
+    }
+
+    pub(crate) fn is_automation_visible_locked(state: &SessionState) -> bool {
+        !state.info.origin.is_agent()
+            && state.info.delegated_by.is_none()
+            && state.binding.binding_revision == 0
+            && state.info.forked_from.is_none()
+            && state.transcript.inherited_len == 0
+            && state.pending_reconcile_op.is_none()
+            && !state.lifecycle.reclaimed
+    }
+
+    pub(crate) fn is_automation_visible_for(&self, policy: &AutomationPolicy) -> bool {
+        let state = self.lock();
+        policy.allows_agent(&state.binding.agent_id) && Self::is_automation_visible_locked(&state)
+    }
+
+    pub(crate) fn check_automation_visible_locked(
+        state: &SessionState,
+        policy: &AutomationPolicy,
+    ) -> Result<(), Fault> {
+        if policy.allows_agent(&state.binding.agent_id) && Self::is_automation_visible_locked(state)
+        {
+            Ok(())
+        } else {
+            Err(forbidden("session is not accessible to this automation"))
+        }
+    }
+
+    fn check_automation_control_locked(
+        state: &SessionState,
+        policy: &AutomationPolicy,
+    ) -> Result<(), Fault> {
+        Self::check_automation_visible_locked(state, policy)?;
+        if state.initial_delivery_pending {
+            return Err(err(
+                FaultKind::SessionBusy,
+                "initial message delivery is pending",
+            ));
+        }
+        Ok(())
     }
 
     fn available(state: &SessionState) -> Result<(), Fault> {

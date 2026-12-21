@@ -428,6 +428,7 @@ fn seed(path: &Path, entries: Vec<HistoryEntry>) -> (SessionRef, PathBuf, Vec<Hi
             target.session_id.clone(),
             target.agent_id.clone(),
             SessionData {
+                origin: SessionOrigin::User {},
                 tree_parent: None,
                 forked_from: None,
                 inherited_history_len: 0,

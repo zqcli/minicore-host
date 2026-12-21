@@ -36,6 +36,7 @@ pub use records::*;
 pub use tree::*;
 pub use tree_index::*;
 
+/// Host and Agent identity schema. See [`SESSION_SCHEMA_VERSION`] for Session metadata.
 /// Open a stable Host identity while retaining its exclusive root guard.
 ///
 /// ```no_run

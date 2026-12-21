@@ -302,6 +302,7 @@ pub(in crate::session) fn is_authoritative_directive(
 ) -> bool {
     match source {
         None | Some(MessageSource::User {}) => true,
+        Some(MessageSource::Automation { .. }) => false,
         Some(MessageSource::Agent {
             source: sender,
             relation,

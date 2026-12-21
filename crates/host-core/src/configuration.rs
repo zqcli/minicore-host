@@ -5,8 +5,8 @@
 #[cfg(test)]
 use crate::ResourceFuture;
 use crate::extensions::{
-    ExtensionInstance, ExtensionRuntimeSupervisor, GenerationAdmission, GenerationId,
-    GenerationLease,
+    AutomationRpcDispatcher, ExtensionInstance, ExtensionRegistry, ExtensionRuntimeSupervisor,
+    GenerationAdmission, GenerationId, GenerationLease,
 };
 use crate::{BoundExternalAgentResources, BoundResources, PreparedTurnBinding, ResourceResolver};
 use minicore_host_protocol::*;
@@ -49,10 +49,25 @@ pub type HostConfigurationFuture<'a> = std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<PreparedHostConfiguration, Fault>> + Send + 'a>,
 >;
 
+impl HostConfig {
+    pub(crate) fn automation_grants(
+        &self,
+    ) -> impl Iterator<Item = (&ExtensionId, &crate::config::AutomationGrant)> {
+        self.extensions
+            .iter()
+            .filter(|(_, entry)| entry.enabled)
+            .filter_map(|(id, entry)| {
+                Some((id, entry.backend.as_ref()?.grants.automation.as_ref()?))
+            })
+    }
+}
+
 /// Fully prepared candidate. Construction never publishes it. The assembler is
 /// responsible for resolving every configured model and tool before returning.
 /// This object cannot be decoded from business JSON or expose private handles.
 pub struct PreparedHostConfiguration {
+    pub(crate) automation_dispatcher: Option<Arc<dyn AutomationRpcDispatcher>>,
+    pub(crate) extensions: Option<Arc<ExtensionRegistry>>,
     pub(crate) pending_processes: Option<crate::extensions::PendingProcesses>,
     pub(crate) environment: ToolEnvironmentExclusions,
     pub(crate) credential_names: BTreeSet<String>,
@@ -114,6 +129,8 @@ impl PreparedHostConfiguration {
             ));
         }
         Ok(Self {
+            automation_dispatcher: None,
+            extensions: None,
             pending_processes: None,
             environment: ToolEnvironmentExclusions::default(),
             credential_names: plan.credentials,
@@ -129,6 +146,13 @@ impl PreparedHostConfiguration {
             access_key,
             preparer: None,
         })
+    }
+    pub fn with_automation_dispatcher(
+        mut self,
+        dispatcher: Arc<dyn AutomationRpcDispatcher>,
+    ) -> Self {
+        self.automation_dispatcher = Some(dispatcher);
+        self
     }
     pub(crate) async fn abort_processes(&self) -> Result<(), Fault> {
         if let Some(processes) = &self.pending_processes {
@@ -207,6 +231,8 @@ pub(crate) struct ConfigurationState {
     pub(crate) failed_candidate: Option<PreparedHostConfiguration>,
 }
 pub(crate) struct PublishedConfiguration {
+    pub(crate) automation_dispatcher: Option<Arc<dyn AutomationRpcDispatcher>>,
+    pub(crate) extensions: Option<Arc<ExtensionRegistry>>,
     pub(crate) generation: Option<Arc<GenerationAdmission>>,
     pub(crate) hooks: Arc<crate::HookRegistry>,
     pub(crate) observers: Option<Arc<crate::ObserveDispatcher>>,
@@ -248,6 +274,8 @@ impl ConfigurationOwner {
             state: Mutex::new(ConfigurationState {
                 preparer: candidate.preparer,
                 snapshot: Arc::new(PublishedConfiguration {
+                    automation_dispatcher: candidate.automation_dispatcher,
+                    extensions: candidate.extensions,
                     generation: Some(generation),
                     hooks: candidate.hooks,
                     observers,
@@ -301,6 +329,8 @@ impl ConfigurationOwner {
                 .expect("Host configuration mutex poisoned");
             let prior = &state.snapshot;
             let retired = Arc::new(PublishedConfiguration {
+                automation_dispatcher: None,
+                extensions: None,
                 generation: None,
                 hooks: Arc::default(),
                 observers: None,

@@ -300,6 +300,16 @@ impl SessionController {
         .await
     }
 
+    fn resync_visibility(&self, agent: &AgentId) -> Vec<Record> {
+        self.access.observation.resync_automation_agent(
+            agent,
+            err(
+                FaultKind::HostObservationResyncRequired,
+                "session visibility changed",
+            ),
+        )
+    }
+
     pub(crate) fn mark_reconcile_required(
         &self,
         barrier_id: u64,
@@ -310,6 +320,7 @@ impl SessionController {
         if s.rebind_barrier != Some(barrier_id) {
             return;
         }
+        let was_visible = Self::is_automation_visible_locked(&s);
         s.pending_reconcile_op = Some(operation_id.clone());
         s.info.pending_reconcile_operation_id = Some(operation_id);
         s.rebind_barrier = None;
@@ -320,7 +331,14 @@ impl SessionController {
                 fault.message()
             ),
         ));
+        let resync_logs = if was_visible {
+            self.resync_visibility(&s.binding.agent_id)
+        } else {
+            Vec::new()
+        };
         self.publish(&mut s);
+        drop(s);
+        diagnostic::emit(resync_logs);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -337,6 +355,8 @@ impl SessionController {
     ) -> SessionRebindCommitOutput {
         let mut s = self.lock();
         assert_eq!(s.rebind_barrier, Some(barrier_id));
+        let old_visible_agent =
+            Self::is_automation_visible_locked(&s).then(|| s.binding.agent_id.clone());
         let binding_revision = s.binding.binding_revision + 1;
         let config_revision = s.info.config_revision + 1;
         s.binding = SessionBinding {
@@ -359,14 +379,20 @@ impl SessionController {
         s.binding_epoch += 1;
         s.metadata.record_base = saved_record;
         s.metadata.rebind_candidate = None;
+        let resync_logs = old_visible_agent
+            .as_ref()
+            .map_or_else(Vec::new, |agent| self.resync_visibility(agent));
         self.publish(&mut s);
-        SessionRebindCommitOutput {
+        let output = SessionRebindCommitOutput {
             binding_revision,
             config_revision,
             old_remote_generation,
             labels: Self::labels_from_state(&s),
             state_data: self.snapshots.borrow().data.clone(),
-        }
+        };
+        drop(s);
+        diagnostic::emit(resync_logs);
+        output
     }
 
     pub(crate) fn finish_rebind_post_commit(&self, barrier_id: u64) {
@@ -424,7 +450,7 @@ impl SessionController {
         if changed {
             self.invalidate_prefix();
         }
-        let (labels, old) = {
+        let (labels, old, resync_logs) = {
             let mut s = self.lock();
             if s.pending_reconcile_op.as_ref() != Some(operation_id) {
                 return Err(conflict());
@@ -453,9 +479,15 @@ impl SessionController {
             s.pending_reconcile_op = None;
             s.info.pending_reconcile_operation_id = None;
             s.lifecycle.block_reason = None;
+            let resync_logs = if !changed && Self::is_automation_visible_locked(&s) {
+                self.resync_visibility(&s.binding.agent_id)
+            } else {
+                Vec::new()
+            };
             self.publish(&mut s);
-            (Self::labels_from_state(&s), old)
+            (Self::labels_from_state(&s), old, resync_logs)
         };
+        diagnostic::emit(resync_logs);
         if let Some(old) = old {
             let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
                 self.close_external_generation_owned(old);

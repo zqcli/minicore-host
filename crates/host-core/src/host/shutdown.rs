@@ -72,16 +72,6 @@ impl Host {
                 };
                 self.access.set_host_lifecycle_owned(s.lifecycle);
             }
-            if spawn_worker {
-                let (owner, op) = (Arc::clone(self), req.operation_id.clone());
-                s.shutdown_task = Some(
-                    exec.expect("executor").spawn(
-                        async move { owner.run_shutdown(mode, op).await }
-                            .instrument(span.take().expect("span"))
-                            .with_current_subscriber(),
-                    ),
-                );
-            }
             let receipt = HostShutdownReceipt {
                 host_id: self.id.clone(),
                 host_incarnation: self.incarnation.clone(),
@@ -110,14 +100,35 @@ impl Host {
                 (s.lifecycle, s.agents.values().cloned().collect::<Vec<_>>()),
                 receipt,
                 diag,
+                spawn_worker,
             ))
         };
-        let (children, receipt, diag) = match caller {
+        let (children, receipt, diag, spawn_worker) = match caller {
             Some(c) => self.access.accept(c, accept)?,
             None => self.access.accept_internal_owned(accept)?,
         };
         crate::diagnostics::emit(diag);
         if children.0 != HostLifecycle::Stopped {
+            // No shutdown worker or child may start draining before revocation.
+            self.access.revoke_all_automation();
+            if let Some(extensions) = &self.configuration.snapshot().extensions {
+                extensions.deactivate_all_automation();
+            }
+            if spawn_worker {
+                let (owner, op) = (Arc::clone(self), receipt.operation_id.clone());
+                // A fast failure must clear its own registered handle before a Force retry.
+                let (start_tx, start_rx) = tokio::sync::oneshot::channel();
+                let task = exec.expect("executor").spawn(
+                    async move {
+                        let _ = start_rx.await;
+                        owner.run_shutdown(mode, op).await;
+                    }
+                    .instrument(span.take().expect("span"))
+                    .with_current_subscriber(),
+                );
+                self.lock_state().shutdown_task = Some(task);
+                let _ = start_tx.send(());
+            }
             if receipt.result.strategy == HostShutdownStrategy::Force {
                 self.configuration.supervisor.begin_force_shutdown();
             }
@@ -265,5 +276,68 @@ impl Host {
             .emit();
         self.notify_process();
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::future::BoxFuture;
+    use std::time::Duration;
+
+    struct FailFirstShutdown(AtomicBool);
+    impl ResourceResolver for FailFirstShutdown {
+        fn validate(&self, _: &SessionConfig) -> Result<(), Fault> {
+            unreachable!()
+        }
+        fn resolve<'a>(&'a self, _: &'a SessionConfig) -> crate::ResourceFuture<'a> {
+            unreachable!()
+        }
+        fn shutdown(&self) -> BoxFuture<'_, Result<(), Fault>> {
+            Box::pin(async {
+                if self.0.swap(false, Ordering::SeqCst) {
+                    return Err(Fault::new(
+                        FaultKind::HostLifecycleUnavailable,
+                        "first shutdown failed",
+                    ));
+                }
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn force_restarts_worker_after_immediate_graceful_resource_failure() {
+        let host = Host::memory(Arc::new(FailFirstShutdown(AtomicBool::new(true)))).unwrap();
+        let control = host.process_control();
+        let shutdown = |strategy| {
+            control
+                .shutdown(HostShutdownRequest {
+                    operation_id: OperationId::new().unwrap(),
+                    strategy,
+                })
+                .unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            shutdown(HostShutdownStrategy::Graceful);
+            let mut state = control.snapshot().unwrap();
+            while state.shutdown_fault.is_none() {
+                state = control.changed(&state).await.unwrap();
+            }
+            assert_eq!(state.lifecycle, HostLifecycle::Stopping);
+            assert_eq!(
+                state.shutdown_fault.as_ref().unwrap().message(),
+                "first shutdown failed"
+            );
+            assert!(host.lock_state().shutdown_task.is_none());
+            shutdown(HostShutdownStrategy::Force);
+            while state.lifecycle != HostLifecycle::Stopped {
+                state = control.changed(&state).await.unwrap();
+            }
+            assert_eq!(state.shutdown_strategy, Some(HostShutdownStrategy::Force));
+            assert!(state.shutdown_fault.is_none());
+        })
+        .await
+        .unwrap();
     }
 }

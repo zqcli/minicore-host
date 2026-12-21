@@ -1,7 +1,7 @@
 # MiniCore Host protocol foundation
 
 > - **Purpose**: Shared wire DTOs, IDs, Fault registry (`src/fault.rs`), and canonical 60-method RPC catalog (`src/catalog.rs`).
-> - **Baseline**: `0.26.2` · **Updated**: `2026-12-19`
+> - **Baseline**: `0.26.10` · **Updated**: `2026-12-21`
 > - **Update when**: Public wire DTOs, ID grammars, Fault kinds, or RPC catalog entries change.
 
 Shared value contracts for the design in [SPEC.md](../../SPEC.md).
@@ -46,7 +46,7 @@ keep their requests, facts, and receipts together:
   `ExtensionCallResult` for command data, revision tokens and pagination.
   Only `session` scope accepts an `ExtensionCallSession` (`session_id`, `binding`) and an optional
   `expected_session_revision`; `host` scope rejects both.
-- [`ownership.rs`](src/ownership.rs) contains `DelegationAssociation`
+- [`ownership.rs`](src/ownership.rs) contains `SessionOrigin`, `DelegationAssociation`
   and team delegation metadata shared across queues, history, and observations.
 - [`rebind.rs`](src/rebind.rs) defines binding previews and changes, reconciliation
   and team scope retirement. Omitted overrides preserve the Session selection;
@@ -93,6 +93,10 @@ ownership; intentional wire changes are tracked in [CHANGELOG.md](../../CHANGELO
   operation rights, attachment payloads or caller waiting options. Paths are not
   read or rewritten by message contracts. Empty text is structurally a string;
   an actual Runtime input incompatibility must be reported by its real owner.
+- `SessionOrigin` records who created a Session. `MessageSource` records who
+  sent each message. Both use `kind: "automation"` with an `automation_id` of
+  type `ExtensionId` for Automation. User and Automation messages share the
+  main FIFO (`InputChannel::User`).
 - `MessageAcceptedFacts` (`delivery`, `queue`, `controller_revision`, `load_id`,
   `start_error`) describes acceptance, actual queue and already-known startup
   facts. `message.send` returns it in `result`; `AgentCreateResult` and
@@ -105,7 +109,7 @@ ownership; intentional wire changes are tracked in [CHANGELOG.md](../../CHANGELO
   contain pending/running; `validate_call_return()` rejects them in ordinary
   creation-call returns.
 - Fault type/code pairs and explicit classification are registered centrally in
-  `src/fault.rs` (82 registered `FaultKind` leaves) and cataloged in
+  `src/fault.rs` (83 registered `FaultKind` leaves) and cataloged in
   [docs/error-codes.md](../../docs/error-codes.md)
   (kept in sync by `tests/suite/unknown_faults.rs`). Details are typed and limited to
   relevant branches. Retry hints are not retry permission. `CallError` preserves
@@ -169,7 +173,8 @@ unrecognized peer leaves and opaque details; `kind()` then returns `None`.
 Registered type/code/details combinations remain strictly validated.
 
 Tagged unit variants use Rust empty-struct variant syntax (`{}`) with `#[serde(deny_unknown_fields)]`:
-`MessageSource::User {}`, `CreateStep::{Pending, Running, Succeeded, NotAttempted} {}`,
+`SessionOrigin::{User, Agent} {}`, `MessageSource::User {}`,
+`CreateStep::{Pending, Running, Succeeded, NotAttempted} {}`,
 `CompactionOutcome::{Unchanged, Cancelled} {}`, and
 `CompactionState::{Preparing, Summarizing, Merging} {}`.
 Wire JSON retains the discriminator tag object (for example `{"kind":"user"}`,

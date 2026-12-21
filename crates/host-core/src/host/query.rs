@@ -7,12 +7,12 @@ use crate::{
 };
 
 macro_rules! fwd {
-    ($f:ident, $r:ty, $m:ident) => {
-        pub fn $f(&self, c: &CallerContext, t: &SessionTarget) -> Result<$r, Fault> { self.session(c, t)?.$m(c) }
+    ($f:ident, $r:ty, $m:ident, $method:ident) => {
+        pub fn $f(&self, c: &CallerContext, t: &SessionTarget) -> Result<$r, Fault> { self.session_allowed(c, AutomationMethod::$method, t)?.$m(c) }
     };
-    (async $v:vis $f:ident($($a:ident: $t:ty),*) -> $r:ty => $m:ident) => {
+    (async $v:vis $f:ident($($a:ident: $t:ty),*) -> $r:ty => $m:ident, $method:ident) => {
         $v async fn $f(&self, c: &CallerContext, t: &SessionTarget $(, $a: $t)*) -> Result<$r, Fault> {
-            self.session(c, t)?.$m(c $(, $a)*).await
+            self.session_allowed(c, AutomationMethod::$method, t)?.$m(c $(, $a)*).await
         }
     };
     (snap $f:ident, $q:ty, $r:ident, $m:ident) => {
@@ -45,17 +45,21 @@ impl Host {
     }
 
     pub fn agent_info(&self, c: &CallerContext, target: &AgentRef) -> Result<AgentInfo, Fault> {
-        self.check_host(&target.host_id)?;
-        self.agent(c, &target.agent_id)?.info(c)
+        self.check_agent_host(c, &target.host_id)?;
+        self.agent_allowed(c, AutomationMethod::AgentGet, &target.agent_id)?
+            .info(c)
     }
 
-    fwd!(session_info, SessionInfo, info);
-    fwd!(session_state, SessionSnapshot, snapshot);
-    fwd!(input_list, InputList, input_list);
-    fwd!(async pub turn_result_snapshot(id: &TurnId) -> TurnSnap => turn_result_snapshot);
-    fwd!(async pub history_read(req: &HistoryReadRequest) -> SessionHistorySnapshot => history_read);
-    fwd!(async pub(crate) history_read_with_cursor(req: &HistoryReadRequest) -> (SessionHistorySnapshot, Cursor) => history_read_with_cursor);
-    fwd!(async pub session_context() -> CtxSnap => context);
+    pub fn input_list(&self, c: &CallerContext, t: &SessionTarget) -> Result<InputList, Fault> {
+        self.session(c, t)?.input_list(c)
+    }
+
+    fwd!(session_info, SessionInfo, info, SessionGet);
+    fwd!(session_state, SessionSnapshot, snapshot, SessionState);
+    fwd!(async pub turn_result_snapshot(id: &TurnId) -> TurnSnap => turn_result_snapshot, TurnResult);
+    fwd!(async pub history_read(req: &HistoryReadRequest) -> SessionHistorySnapshot => history_read, SessionHistoryRead);
+    fwd!(async pub(crate) history_read_with_cursor(req: &HistoryReadRequest) -> (SessionHistorySnapshot, Cursor) => history_read_with_cursor, SessionHistoryRead);
+    fwd!(async pub session_context() -> CtxSnap => context, SessionContext);
     fwd!(snap session_tree, SessionTreeRequest, TreeSnap, tree);
     fwd!(snap session_tree_select, SessionTreeSelectRequest, TreeSelSnap, tree_select);
 

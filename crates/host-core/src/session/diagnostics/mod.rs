@@ -105,7 +105,7 @@ pub(super) fn input(
             Some(source.agent_id.as_str()),
             Some(source.session_id.as_str()),
         ),
-        MessageSource::User {} => (None, None),
+        MessageSource::User {} | MessageSource::Automation { .. } => (None, None),
     };
     let c = Context {
         message_id: Some(r.message.message_id.clone()),

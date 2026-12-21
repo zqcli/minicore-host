@@ -89,12 +89,18 @@ impl ToolOutputLease {
             .as_ref()
             .and_then(|a| a._activation.observers.clone());
         let rev = s.next_runner_rev();
+        let visible = SessionController::is_automation_visible_locked(&s);
         let rec = s
             .live_output
             .tool_mut(&self.source().turn.turn_id, &self.source().tool_call_id)
             .unwrap();
-        let diagnostic =
-            session.publish_tool_finished(self.source().clone(), rec, rev, observers.as_deref());
+        let diagnostic = session.publish_tool_finished(
+            visible,
+            self.source().clone(),
+            rec,
+            rev,
+            observers.as_deref(),
+        );
         let transitioned = diagnostic.is_some();
         drop(s);
         if transitioned {
@@ -105,7 +111,7 @@ impl ToolOutputLease {
     }
 
     pub fn mark_non_utf8(&self, channel: &str) -> bool {
-        self.with_admitted(channel, |_, rec| {
+        self.with_admitted(channel, |_, _, rec| {
             rec.output.entry(channel.into()).or_default().non_utf8 = true;
             true
         })
@@ -119,9 +125,9 @@ impl ToolOutputLease {
         if !self.live.load(Ordering::SeqCst) {
             return false;
         }
-        self.with_admitted(channel, |session, rec| {
-            SessionController::push_tool_output_locked(
-                &session.access,
+        self.with_admitted(channel, |session, visible, rec| {
+            session.push_tool_output_locked(
+                visible,
                 self.source().turn.clone(),
                 self.source().tool_call_id.clone(),
                 rec,
@@ -134,7 +140,7 @@ impl ToolOutputLease {
     fn with_admitted(
         &self,
         channel: &str,
-        f: impl FnOnce(&SessionController, &mut ToolRecord) -> bool,
+        f: impl FnOnce(&SessionController, bool, &mut ToolRecord) -> bool,
     ) -> bool {
         let Some(session) = self
             .context
@@ -148,11 +154,12 @@ impl ToolOutputLease {
         if !self.admitted(&s) {
             return false;
         }
+        let visible = SessionController::is_automation_visible_locked(&s);
         let rec = s
             .live_output
             .tool_mut(&self.source().turn.turn_id, &self.source().tool_call_id)
             .unwrap();
-        f(&session, rec)
+        f(&session, visible, rec)
     }
 }
 
@@ -245,6 +252,7 @@ impl SessionController {
             return false;
         };
         let turn = self.turn_identity(&active.info);
+        let visible = Self::is_automation_visible_locked(&s);
         let Some(rec) = s.live_output.tool_mut(turn_id, call_id).filter(|r| {
             r.data.result.is_none()
                 && r.owned_output
@@ -253,11 +261,12 @@ impl SessionController {
         }) else {
             return false;
         };
-        Self::push_tool_output_locked(&self.access, turn, call_id.clone(), rec, channel, text)
+        self.push_tool_output_locked(visible, turn, call_id.clone(), rec, channel, text)
     }
 
     pub(in crate::session) fn push_tool_output_locked(
-        access: &ConnectionRegistry,
+        &self,
+        visible: bool,
         turn: TurnIdentity,
         tool_call_id: ToolCallId,
         record: &mut ToolRecord,
@@ -270,9 +279,9 @@ impl SessionController {
         }
         let start = body.text.len() as u64;
         body.text.push_str(text);
-        access
-            .observation
-            .publish(ObservationEvent::Activity(ActivityEvent::ToolOutput {
+        self.pub_act(
+            visible,
+            ActivityEvent::ToolOutput {
                 source: tool_id(turn, tool_call_id),
                 data: OutputDelta {
                     channel: channel.into(),
@@ -280,7 +289,8 @@ impl SessionController {
                     end: body.text.len() as u64,
                     text: text.into(),
                 },
-            }));
+            },
+        );
         true
     }
 }

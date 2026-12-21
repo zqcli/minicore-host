@@ -1,12 +1,18 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.26.9` · **Updated**: `2026-12-21`
+> - **Baseline**: `0.26.10` · **Updated**: `2026-12-21`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
 
 ## [Unreleased]
+
+## [0.26.10] - 2026-12-21
+
+- Process extensions can use `backend.grants.automation` in `extensions.json` to call an Agent-scoped subset of existing JSON-RPC methods. After `ext.initialize`, `ext.host_ready` activates a restricted connection without taking the human Operator slot. End-to-end backpressure and per-Session input limits bound the channel.
+- Record immutable `SessionOrigin` separately from each message's source. `MessageSource::Automation` identifies the sending extension. Unauthorized calls return `1004 / HOST_ACCESS_FORBIDDEN`.
+- **Breaking: manually migrate v3 Sessions.** `session.json` now requires `schema_version = 4` and `data.origin`. Host, Agent and history records remain v3. Host provides no v3 Session reader or automatic migration. Unmigrated Sessions are isolated individually as `SessionHistoryLoadFailed`; Host and persistent Agents can still start. See the [migration guide](docs/guide.md#persistent-storage-format).
 
 ## [0.26.9] - 2026-12-21
 

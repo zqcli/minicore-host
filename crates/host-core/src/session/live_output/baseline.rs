@@ -10,8 +10,12 @@ impl SessionController {
         turn: Option<&TurnId>,
         states: bool,
         outputs: bool,
+        policy: Option<&AutomationPolicy>,
     ) -> Result<(Vec<StateEvent>, Vec<OutputPosition>), Fault> {
         let state = self.lock();
+        if let Some(policy) = policy {
+            Self::check_automation_visible_locked(&state, policy)?;
+        }
         if state.lifecycle.reclaimed {
             return Err(err(
                 FaultKind::AgentSessionNotFound,

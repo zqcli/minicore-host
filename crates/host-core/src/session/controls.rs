@@ -165,8 +165,21 @@ impl SessionController {
         operation: Option<OperationId>,
         binding: BindingExpectation,
     ) -> Result<(CancelResult, Option<SessionCancelReceiptKind>), Fault> {
-        let (result, receipt, handle, record) = self.access.accept(caller, || {
+        let policy = caller.automation_policy();
+        if policy.is_some()
+            && (target.is_none()
+                || !keep_inbox
+                || !matches!(binding, BindingExpectation::Revision { .. }))
+        {
+            return Err(forbidden(
+                "automation requires a revision-bound turn cancellation with keep_inbox",
+            ));
+        }
+        let accept = || {
             let mut state = self.lock();
+            if let Some(policy) = policy {
+                Self::check_automation_control_locked(&state, policy)?;
+            }
             Self::check_binding(&state, binding)?;
             Self::available(&state)?;
             if let Some(id) = target
@@ -256,7 +269,13 @@ impl SessionController {
                 }
             });
             Ok((CancelResult { status, cleared }, receipt, handle, record))
-        })?;
+        };
+        let (result, receipt, handle, record) = if policy.is_some() {
+            self.access
+                .accept_execution_allowed(caller, AutomationMethod::TurnCancel, accept)?
+        } else {
+            self.access.accept(caller, accept)?
+        };
         diagnostic::emit(record);
         if let Some(handle) = handle {
             handle.cancel();

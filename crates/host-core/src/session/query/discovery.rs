@@ -40,15 +40,25 @@ impl SessionController {
         })
     }
 
-    pub(crate) fn summary(&self, caller: &CallerContext) -> Result<Option<SessionSummary>, Fault> {
-        self.access.read(caller, || {
+    pub(crate) fn summary_for(
+        &self,
+        caller: &CallerContext,
+        method: AutomationMethod,
+    ) -> Result<Option<SessionSummary>, Fault> {
+        self.access.read_allowed(caller, method, || {
             let state = self.lock();
-            if state.lifecycle.reclaimed {
+            if state.lifecycle.reclaimed
+                || caller.automation_policy().is_some_and(|policy| {
+                    !policy.allows_agent(&state.binding.agent_id)
+                        || !Self::is_automation_visible_locked(&state)
+                })
+            {
                 return Ok(None);
             }
             let control = Self::control_facts(&state);
             let status = Self::session_status(&state, &control);
             Ok(Some(SessionSummary {
+                origin: state.info.origin.clone(),
                 created_at: state.info.created_at,
                 last_activity_at: state.info.last_activity_at,
                 workspace: state.info.config.workspace.clone(),

@@ -645,6 +645,7 @@ async fn usage_only_failed_request_is_saved_and_cold_read_without_invented_text(
         Arc::new(AtomicBool::new(true)),
         0,
         None,
+        SessionOrigin::User {},
     );
     original.begin_host_shutdown_owned(false);
     original.release_host_resources_owned().await.unwrap();
@@ -818,7 +819,11 @@ async fn failed_history_save_blocks_shutdown_release_and_close() {
 
         fixture
             .session
-            .begin_close_owned(OperationId::new().unwrap(), BindingExpectation::Current {})
+            .begin_close_owned(
+                OperationId::new().unwrap(),
+                BindingExpectation::Current {},
+                None,
+            )
             .unwrap();
         let fault = fixture.session.finish_close_owned(None).await.unwrap_err();
         assert_eq!(fault.kind(), Some(FaultKind::SessionHistoryWriteFailed));

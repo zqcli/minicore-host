@@ -203,7 +203,8 @@ impl SessionController {
             ));
         }
         let is_first = s.team.retained_spec.is_none();
-        if s.binding.agent_id != spec.child.agent_id
+        if !s.info.origin.is_agent()
+            || s.binding.agent_id != spec.child.agent_id
             || s.team
                 .retained_spec
                 .as_ref()
@@ -390,17 +391,20 @@ impl SessionController {
             tool
         };
         data.runner_revision = s.runner_revision;
-        self.pub_state(crate::StateEvent::Toolcall {
-            source: ToolCallIdentity {
-                turn: TurnIdentity {
-                    session: self.identity(),
-                    turn_id: origin.turn_id.clone(),
-                    load_id,
+        self.pub_state(
+            Self::is_automation_visible_locked(&s),
+            crate::StateEvent::Toolcall {
+                source: ToolCallIdentity {
+                    turn: TurnIdentity {
+                        session: self.identity(),
+                        turn_id: origin.turn_id.clone(),
+                        load_id,
+                    },
+                    tool_call_id: origin.tool_call_id.clone(),
                 },
-                tool_call_id: origin.tool_call_id.clone(),
+                data,
             },
-            data,
-        });
+        );
     }
 
     pub(crate) fn deliver_handoff_local(

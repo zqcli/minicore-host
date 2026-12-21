@@ -1,6 +1,8 @@
 use super::*;
 use crate::storage::{AgentData, AgentRecord, DataRoot, HostRecord, SessionData, SessionRecord};
-use minicore_host_protocol::{AgentConfig, AgentId, HostId, SessionConfig, StorageMode};
+use minicore_host_protocol::{
+    AgentConfig, AgentId, HostId, SessionConfig, SessionOrigin, SessionRef, StorageMode,
+};
 use minicore_host_runtime::{Text, history::SummaryHistory};
 use std::io::Read;
 
@@ -40,6 +42,7 @@ fn fixture_with_host() -> (tempfile::TempDir, crate::storage::HostStore, Session
             session.id().clone(),
             agent.id().clone(),
             SessionData {
+                origin: SessionOrigin::User {},
                 tree_parent: None,
                 forked_from: None,
                 inherited_history_len: 0,
@@ -63,6 +66,66 @@ fn fixture_with_host() -> (tempfile::TempDir, crate::storage::HostStore, Session
         ))
         .unwrap();
     (temp, host, session)
+}
+
+#[test]
+fn v3_session_is_rejected_while_v3_host_and_agent_still_load() {
+    let (_temp, host, store) = fixture_with_host();
+    let record = store.load().unwrap();
+    assert_eq!(record.schema_version, 4);
+    let mut old = serde_json::json!(record);
+    old["schema_version"] = serde_json::json!(3);
+    old["data"]
+        .as_object_mut()
+        .unwrap()
+        .remove("origin")
+        .unwrap();
+    let path = store.canonical_path().join("session.json");
+    let bytes = serde_json::to_vec(&old).unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+    assert!(matches!(
+        store.load(),
+        Err(StorageError::UnsupportedSchema {
+            found: 3,
+            supported: 4,
+            position: None,
+        })
+    ));
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+    assert_eq!(
+        host.load_host::<serde_json::Value>()
+            .unwrap()
+            .schema_version,
+        3
+    );
+    let agent = host.agent(record.agent_id, StorageMode::Persistent);
+    assert_eq!(agent.load().unwrap().schema_version, 3);
+}
+
+#[test]
+fn delegated_session_requires_agent_origin_on_save_and_load() {
+    let (_temp, store) = fixture();
+    let mut record = store.load().unwrap();
+    record.data.parent = Some(SessionRef {
+        agent_id: record.agent_id.clone(),
+        session_id: SessionId::new().unwrap(),
+    });
+    assert!(matches!(
+        store.save(&record),
+        Err(StorageError::InvalidObject { .. })
+    ));
+    std::fs::write(
+        store.canonical_path().join("session.json"),
+        serde_json::to_vec(&record).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        store.load(),
+        Err(StorageError::InvalidObject { .. })
+    ));
+    record.data.origin = SessionOrigin::Agent {};
+    store.save(&record).unwrap();
+    assert_eq!(store.load().unwrap(), record);
 }
 
 #[test]
@@ -156,6 +219,7 @@ fn invalid_session_metadata_is_rejected_without_rewriting() {
     };
     let mut session = json!(store.load().unwrap());
     for field in [
+        "origin",
         "binding_revision",
         "external_continuity",
         "prompt_inheritance",

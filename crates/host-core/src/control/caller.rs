@@ -1,5 +1,5 @@
-use super::ConnectionRegistry;
-use minicore_host_protocol::{ConnectionInfo, Fault, FaultKind, MessageSource};
+use super::{AutomationIdentity, AutomationPolicy, ConnectionRegistry};
+use minicore_host_protocol::{ConnectionInfo, Fault, FaultKind, MessageSource, SessionOrigin};
 use std::sync::{Arc, Weak};
 use subtle::ConstantTimeEq;
 
@@ -28,10 +28,33 @@ impl CallerContext {
             internal: Some(authority),
         }
     }
+    pub(crate) fn automation_policy(&self) -> Option<&Arc<AutomationPolicy>> {
+        Some(&self.identity.as_ref()?.automation.as_ref()?.policy)
+    }
+    pub(crate) fn is_automation(&self) -> bool {
+        self.automation_policy().is_some()
+    }
+    pub(crate) fn session_origin(&self) -> SessionOrigin {
+        if self.internal.is_some() {
+            SessionOrigin::Agent {}
+        } else if let Some(policy) = self.automation_policy() {
+            SessionOrigin::Automation {
+                automation_id: policy.id.clone(),
+            }
+        } else {
+            SessionOrigin::User {}
+        }
+    }
     pub(crate) fn source(&self) -> MessageSource {
-        self.internal
-            .as_ref()
-            .map_or(MessageSource::User {}, |authority| authority.source())
+        if let Some(authority) = &self.internal {
+            authority.source()
+        } else if let Some(policy) = self.automation_policy() {
+            MessageSource::Automation {
+                automation_id: policy.id.clone(),
+            }
+        } else {
+            MessageSource::User {}
+        }
     }
     pub(crate) fn connection_number(&self) -> u64 {
         self.identity
@@ -147,5 +170,6 @@ pub struct NetworkStatus {
 pub(super) struct ConnectionIdentity {
     pub(super) number: u64,
     pub(super) network: bool,
+    pub(super) automation: Option<AutomationIdentity>,
     pub(super) validity: tokio::sync::watch::Sender<bool>,
 }

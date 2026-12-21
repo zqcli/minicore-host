@@ -176,7 +176,10 @@ fn current_envelopes_and_literal_summary_remain_exact_when_compaction_is_appende
     assert_eq!(loaded.records[10].schema_version, HISTORY_SCHEMA_VERSION);
     assert_eq!(loaded.runtime_history(), raw(&entries));
     assert_eq!(loaded.records[10].entry, marker);
-    assert_eq!(f.session.load().unwrap().schema_version, SCHEMA_VERSION);
+    assert_eq!(
+        f.session.load().unwrap().schema_version,
+        SESSION_SCHEMA_VERSION
+    );
 }
 
 #[test]

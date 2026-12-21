@@ -1,11 +1,13 @@
 //! Extension declarations in extensions.json. Only capability descriptions leave the host.
 use super::{HostConfig, invalid};
-use minicore_host_protocol::{ExtensionId, ExtensionKind, Fault, OrderedJsonObject};
+use minicore_host_protocol::{AgentId, ExtensionId, ExtensionKind, Fault, OrderedJsonObject};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
 };
+
+pub const MAX_AUTOMATION_EXTENSIONS: usize = 16;
 
 pub(super) fn declarations<'de, D: serde::Deserializer<'de>>(
     d: D,
@@ -137,22 +139,32 @@ fn builtin() -> ExtensionKind {
     ExtensionKind::Builtin
 }
 
-fn validate_settings(
-    kind: ExtensionKind,
-    settings: &OrderedJsonObject,
-) -> Result<(), &'static str> {
-    if kind == ExtensionKind::Builtin && !empty_settings(settings) {
-        return Err("builtin extension cannot configure settings");
+impl ExtensionBackendDeclaration {
+    fn validate_settings_and_grants(&self) -> Result<(), &'static str> {
+        if self.kind == ExtensionKind::Builtin && !empty_settings(&self.settings) {
+            return Err("builtin extension cannot configure settings");
+        }
+        if let Some(grant) = &self.grants.automation {
+            if self.kind == ExtensionKind::Builtin {
+                return Err("builtin extension cannot configure automation");
+            }
+            if grant.agents.is_empty() {
+                return Err("automation requires at least one agent");
+            }
+            let mut seen = BTreeSet::new();
+            if grant.agents.iter().any(|agent| !seen.insert(agent)) {
+                return Err("duplicate agent in automation grant");
+            }
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 impl TryFrom<BackendFile> for ExtensionBackendDeclaration {
     type Error = &'static str;
     fn try_from(file: BackendFile) -> Result<Self, Self::Error> {
-        validate_settings(file.kind, &file.settings)?;
         let builtin = file.kind == ExtensionKind::Builtin;
-        Ok(Self {
+        let declaration = Self {
             kind: file.kind,
             settings: file.settings,
             grants: file.grants.unwrap_or(ExtensionGrants {
@@ -165,11 +177,26 @@ impl TryFrom<BackendFile> for ExtensionBackendDeclaration {
                 driver: builtin,
                 driver_approval: false,
                 model_provider: false,
+                automation: None,
             }),
             required: file.required,
             process: file.process,
-        })
+        };
+        declaration.validate_settings_and_grants()?;
+        Ok(declaration)
     }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AutomationGrant {
+    pub agents: Vec<AgentId>,
+    #[serde(default)]
+    pub allow_steer: bool,
+    #[serde(default)]
+    pub allow_message_events: bool,
+    #[serde(default)]
+    pub allow_output_events: bool,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -184,6 +211,12 @@ pub struct ExtensionGrants {
     pub driver: bool,
     pub driver_approval: bool,
     pub model_provider: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "explicit"
+    )]
+    pub automation: Option<AutomationGrant>,
 }
 impl ExtensionGrants {
     pub(crate) fn names(&self) -> Vec<String> {
@@ -197,6 +230,7 @@ impl ExtensionGrants {
             (self.driver, "driver"),
             (self.driver_approval, "driver.approval"),
             (self.model_provider, "model.provider"),
+            (self.automation.is_some(), "automation"),
         ]
         .into_iter()
         .filter(|(enabled, _)| *enabled)
@@ -314,6 +348,7 @@ impl HostConfig {
 
     pub(super) fn validate_extensions(&self) -> Result<ExtensionPlan, Fault> {
         let credentials = self.credential_environment_names();
+        let mut automation_count = 0;
         for (id, entry) in &self.extensions {
             let mut seen = BTreeSet::new();
             for dep in &entry.depends_on {
@@ -326,7 +361,15 @@ impl HostConfig {
             let Some(decl) = &entry.backend else {
                 continue;
             };
-            validate_settings(decl.kind, &decl.settings).map_err(invalid)?;
+            decl.validate_settings_and_grants().map_err(invalid)?;
+            if entry.enabled && decl.grants.automation.is_some() {
+                automation_count += 1;
+                if automation_count > MAX_AUTOMATION_EXTENSIONS {
+                    return Err(invalid(format!(
+                        "at most {MAX_AUTOMATION_EXTENSIONS} enabled extensions may use automation"
+                    )));
+                }
+            }
             if !entry.enabled && !decl.required.is_empty() {
                 return Err(invalid(format!("disabled extension {id} has requirements")));
             }
@@ -372,5 +415,52 @@ impl HostConfig {
             levels: self.extension_levels()?,
             credentials,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn automation_requires_an_explicit_process_grant_with_distinct_agents() {
+        let agent = AgentId::new().unwrap();
+        let omitted: ExtensionGrants = serde_json::from_str("{}").unwrap();
+        assert!(json!(omitted).get("automation").is_none());
+        for grant in [
+            json!(null),
+            json!([[agent]]),
+            json!({"agents": []}),
+            json!({"agents": [agent, agent]}),
+            json!({"agents": [agent], "unknown": true}),
+        ] {
+            let backend = json!({"kind": "process", "grants": {"automation": grant}});
+            assert!(serde_json::from_value::<ExtensionBackendDeclaration>(backend).is_err());
+        }
+        let builtin = json!({"grants": {"automation": {"agents": [agent]}}});
+        assert!(serde_json::from_value::<ExtensionBackendDeclaration>(builtin).is_err());
+    }
+
+    #[test]
+    fn only_enabled_automation_extensions_count_toward_the_limit() {
+        let entry: ExtensionDeclaration = serde_json::from_value(json!({"backend": {
+            "kind": "process", "process": {"command": "test"},
+            "grants": {"automation": {"agents": [AgentId::new().unwrap()]}}
+        }}))
+        .unwrap();
+        let grants = &entry.backend.as_ref().unwrap().grants;
+        assert_eq!(grants.names(), ["automation"]);
+        let grant = grants.automation.as_ref().unwrap();
+        assert!(!grant.allow_steer && !grant.allow_message_events && !grant.allow_output_events);
+        let mut config = HostConfig::default();
+        for index in 0..=MAX_AUTOMATION_EXTENSIONS {
+            config
+                .extensions
+                .insert(format!("auto{index}").parse().unwrap(), entry.clone());
+        }
+        assert!(config.validate_extensions().is_err());
+        config.extensions.get_mut("auto0").unwrap().enabled = false;
+        config.validate_extensions().unwrap();
     }
 }

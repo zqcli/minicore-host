@@ -1,7 +1,7 @@
 use minicore_host_core::storage::*;
 use minicore_host_protocol::{
     AgentConfig, AgentId, HostId, MessageId, MessageMode, MessageSource, SessionConfig, SessionId,
-    StorageMode, TurnId, TurnOutcome,
+    SessionOrigin, StorageMode, TurnId, TurnOutcome,
 };
 use minicore_host_runtime::{
     LoopId, UserInput,
@@ -89,6 +89,7 @@ impl Fixture {
                 session.id().clone(),
                 agent.id().clone(),
                 SessionData {
+                    origin: SessionOrigin::User {},
                     tree_parent: None,
                     forked_from: None,
                     inherited_history_len: 0,
@@ -277,7 +278,11 @@ fn unsupported_objects_and_ownership_mismatch_are_not_rewritten() {
     for (field, value) in [
         ("schema_version", serde_json::json!(1)),
         ("schema_version", serde_json::json!(2)),
-        ("schema_version", serde_json::json!(SCHEMA_VERSION + 1)),
+        ("schema_version", serde_json::json!(3)),
+        (
+            "schema_version",
+            serde_json::json!(SESSION_SCHEMA_VERSION + 1),
+        ),
         ("agent_id", serde_json::json!(AgentId::new().unwrap())),
         ("id", serde_json::json!(SessionId::new().unwrap())),
     ] {
@@ -325,6 +330,7 @@ fn memory_records_create_no_files_and_cannot_open_a_journal() {
             session.id().clone(),
             agent_id.clone(),
             SessionData {
+                origin: SessionOrigin::User {},
                 tree_parent: None,
                 forked_from: None,
                 inherited_history_len: 0,
@@ -1105,6 +1111,7 @@ fn create_sibling_session(host: &HostStore, agent: &AgentStore) -> SessionStore 
             session.id().clone(),
             agent.id().clone(),
             SessionData {
+                origin: SessionOrigin::User {},
                 tree_parent: None,
                 forked_from: None,
                 inherited_history_len: 0,

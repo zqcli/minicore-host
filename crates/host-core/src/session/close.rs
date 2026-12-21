@@ -40,7 +40,13 @@ impl SessionController {
         &self,
         operation: OperationId,
     ) -> Result<(SessionCloseReceipt, Option<CancellationToken>, Vec<Record>), Fault> {
-        self.close_owned_inner(operation, false, BindingExpectation::Current {})
+        self.close_owned_inner(operation, false, BindingExpectation::Current {}, None)
+    }
+
+    fn has_root_team_scope_locked(state: &SessionState) -> bool {
+        state.team.is_root_scope
+            || state.team.root_close_hook.is_some()
+            || state.team.root_seal_token.is_some()
     }
 
     fn close_owned_inner(
@@ -48,11 +54,20 @@ impl SessionController {
         operation: OperationId,
         idle_only: bool,
         binding: BindingExpectation,
+        policy: Option<&AutomationPolicy>,
     ) -> Result<(SessionCloseReceipt, Option<CancellationToken>, Vec<Record>), Fault> {
         let mut state = self.lock();
+        if let Some(policy) = policy {
+            Self::check_automation_control_locked(&state, policy)?;
+            if Self::has_root_team_scope_locked(&state) {
+                return Err(forbidden(
+                    "automation cannot close a session with an attached team scope",
+                ));
+            }
+        }
         Self::check_binding(&state, binding)?;
         Self::available(&state)?;
-        if idle_only && !Self::idle_for_reclaim_locked(&state) {
+        if (idle_only || policy.is_some()) && !Self::idle_for_reclaim_locked(&state) {
             return Err(err(
                 FaultKind::SessionBusy,
                 "Session has active execution or queued input and cannot be evicted",
@@ -143,8 +158,10 @@ impl SessionController {
         &self,
         operation: OperationId,
         binding: BindingExpectation,
+        policy: Option<&AutomationPolicy>,
     ) -> Result<(SessionCloseReceipt, Vec<Record>), Fault> {
-        let (receipt, handle, records) = self.close_owned_inner(operation, false, binding)?;
+        let (receipt, handle, records) =
+            self.close_owned_inner(operation, false, binding, policy)?;
         if let Some(handle) = handle {
             handle.cancel();
         }
@@ -155,7 +172,7 @@ impl SessionController {
         &self,
         operation: OperationId,
     ) -> Result<Option<(SessionCloseReceipt, Vec<Record>)>, Fault> {
-        match self.close_owned_inner(operation, true, BindingExpectation::Current {}) {
+        match self.close_owned_inner(operation, true, BindingExpectation::Current {}, None) {
             Ok((receipt, handle, records)) => {
                 if let Some(handle) = handle {
                     handle.cancel();

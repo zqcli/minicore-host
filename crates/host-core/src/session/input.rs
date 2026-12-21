@@ -1,6 +1,9 @@
 //! Session input acceptance and Runtime queue consumption share the owner state.
 use super::*;
 
+const MAX_AUTOMATION_QUEUED_INPUTS: usize = 32;
+const MAX_AUTOMATION_QUEUED_BYTES: usize = 256 * 1024;
+
 #[derive(Clone)]
 pub(super) struct QueuedInput {
     pub(super) history_scope: Option<HistoryScope>,
@@ -192,8 +195,36 @@ impl SessionController {
     }
     pub(crate) fn ensure_input_driver(&self) -> Result<(), Fault> {
         let source = self.lock().info.config.source.clone();
+        self.check_input_driver(&source)
+    }
+    fn check_input_driver(&self, source: &AgentSource) -> Result<(), Fault> {
         if source.is_external() {
-            self.resources_owned()?.current()?.ensure_driver(&source)?;
+            self.resources_owned()?.current()?.ensure_driver(source)?;
+        }
+        Ok(())
+    }
+
+    fn check_automation_queue(state: &SessionState, message: &MessageInput) -> Result<(), Fault> {
+        let (mut count, mut bytes) = (1, message.text.len());
+        for lanes in [&state.inbox.user, &state.inbox.agent] {
+            for queued in lanes.next_step.iter().chain(&lanes.next_turn) {
+                if queued.message.message_id == message.message_id {
+                    return Err(err(
+                        FaultKind::SessionInputInvalid,
+                        "duplicate queued message_id",
+                    ));
+                }
+                if queued.source.is_automation() {
+                    count += 1;
+                    bytes = bytes.saturating_add(queued.message.text.len());
+                }
+            }
+        }
+        if count > MAX_AUTOMATION_QUEUED_INPUTS || bytes > MAX_AUTOMATION_QUEUED_BYTES {
+            return Err(err(
+                FaultKind::SessionBusy,
+                "automation queued input capacity exceeded",
+            ));
         }
         Ok(())
     }
@@ -207,15 +238,40 @@ impl SessionController {
         history_scope: Option<HistoryScope>,
         bootstrap_fit: Option<BootstrapFitPolicy>,
     ) -> Result<MessageAccepted, Fault> {
+        let policy = caller.and_then(CallerContext::automation_policy);
+        if let Some(policy) = policy
+            && (history_scope.is_some()
+                || bootstrap_fit.is_some()
+                || (message.mode == MessageMode::Steer && !policy.allow_steer)
+                || !matches!(binding, BindingExpectation::Revision { .. })
+                || source.automation_id() != Some(&policy.id))
+        {
+            return Err(forbidden("automation cannot send this message"));
+        }
+        let (binding_revision, driver) = {
+            let state = self.lock();
+            if let Some(policy) = policy {
+                Self::check_automation_visible_locked(&state, policy)?;
+            }
+            (
+                Self::check_binding(&state, binding)?,
+                state.info.config.source.clone(),
+            )
+        };
         self.ensure_executor()?;
         self.access.ensure_execution_owned()?;
         let runtime = UserInput::text(&message.text)
             .map_err(|_| err(FaultKind::SessionInputInvalid, "input must not be empty"))?;
-        let binding_revision = Self::check_binding(&self.lock(), binding)?;
-        self.ensure_input_driver()?;
+        self.check_input_driver(&driver)?;
         let accept = || {
             let mut state = self.lock();
+            if let Some(policy) = policy {
+                Self::check_automation_control_locked(&state, policy)?;
+            }
             Self::check_binding(&state, BindingExpectation::Revision { binding_revision })?;
+            if policy.is_some() {
+                Self::check_automation_queue(&state, &message)?;
+            }
             Self::check_team_admission(&state)?;
             let initiator =
                 matches!(source, MessageSource::User {}) && message.mode == MessageMode::FollowUp;
@@ -234,7 +290,10 @@ impl SessionController {
             Ok((accepted, Self::labels_from_state(&state)))
         };
         let ((receipt, record), labels) = match caller {
-            Some(c) => self.access.accept_business(c, accept)?,
+            Some(c) => {
+                self.access
+                    .accept_business_allowed(c, AutomationMethod::MessageSend, accept)?
+            }
             None => accept()?,
         };
         self.push_usage_labels(labels);

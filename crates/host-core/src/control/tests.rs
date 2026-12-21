@@ -1,4 +1,7 @@
 use super::*;
+use crate::config::{AutomationGrant, MAX_AUTOMATION_EXTENSIONS};
+use crate::extensions::ExtensionInstanceId;
+use minicore_host_protocol::{AgentId, EventCategory, MessageSource, SessionOrigin};
 
 fn registry() -> Arc<ConnectionRegistry> {
     ConnectionRegistry::new(HostId::new().unwrap(), HostIncarnation::new().unwrap())
@@ -6,6 +9,158 @@ fn registry() -> Arc<ConnectionRegistry> {
 
 const FIRST: &str = "fixture-first-network-access-key";
 const SECOND: &str = "fixture-second-network-access-key";
+
+fn policy() -> Arc<AutomationPolicy> {
+    Arc::new(AutomationPolicy::from_grant(
+        "fixture".parse().unwrap(),
+        &AutomationGrant {
+            agents: vec![AgentId::new().unwrap()],
+            allow_steer: false,
+            allow_message_events: true,
+            allow_output_events: false,
+        },
+    ))
+}
+
+#[test]
+fn automation_has_no_operator_rights_and_only_explicit_methods_are_admitted() {
+    let access = registry();
+    let policy = policy();
+    let conn = access
+        .connect_automation(policy.clone(), 1, ExtensionInstanceId(2))
+        .unwrap();
+    let caller = conn.caller();
+    assert!(!conn.initial_info().can_operate);
+    assert!(!conn.initial_info().control.occupied);
+    assert_eq!(access.control_state_owned().revision, 0);
+    assert_eq!(access.network_status(), NetworkStatus::default());
+    assert_eq!(
+        caller.source(),
+        MessageSource::Automation {
+            automation_id: policy.id.clone()
+        }
+    );
+    assert_eq!(
+        caller.session_origin(),
+        SessionOrigin::Automation {
+            automation_id: policy.id.clone()
+        }
+    );
+    assert!(policy.allows_category(EventCategory::Completion));
+    assert!(policy.allows_category(EventCategory::Message));
+    assert!(!policy.allows_category(EventCategory::Output));
+    for result in [
+        access.read(&caller, || Ok(())),
+        access.accept(&caller, || Ok(())),
+        access.accept_business(&caller, || Ok(())),
+        access.accept_execution(&caller, || Ok(())),
+        access.snapshot(&caller).map(drop),
+        access.release_operator(&caller),
+        access.reclaim_operator(&caller),
+    ] {
+        assert_eq!(
+            result.unwrap_err().kind(),
+            Some(FaultKind::HostAccessForbidden)
+        );
+    }
+    access
+        .read_allowed(&caller, AutomationMethod::AgentGet, || Ok(()))
+        .unwrap();
+    assert_eq!(
+        registry()
+            .read_allowed(&caller, AutomationMethod::SessionGet, || Ok(()))
+            .unwrap_err()
+            .kind(),
+        Some(FaultKind::HostAccessInvalid)
+    );
+    access
+        .accept_business_allowed(&caller, AutomationMethod::MessageSend, || Ok(()))
+        .unwrap();
+    let local = access.connect().unwrap();
+    assert!(local.initial_info().can_operate);
+    let reader = access.connect().unwrap();
+    assert_eq!(
+        access
+            .accept_business_allowed(&reader.caller(), AutomationMethod::SessionCreate, || Ok(()))
+            .unwrap_err()
+            .kind(),
+        Some(FaultKind::HostAccessReadOnly)
+    );
+    access.set_host_lifecycle_owned(HostLifecycle::Draining);
+    assert_eq!(
+        access
+            .accept_business_allowed(&caller, AutomationMethod::MessageSend, || Ok(()))
+            .unwrap_err()
+            .kind(),
+        Some(FaultKind::HostLifecycleUnavailable)
+    );
+    access
+        .accept_execution_allowed(&caller, AutomationMethod::TurnCancel, || Ok(()))
+        .unwrap();
+    access.set_host_lifecycle_owned(HostLifecycle::Stopping);
+    assert_eq!(
+        access
+            .accept_execution_allowed(&caller, AutomationMethod::SessionClose, || Ok(()))
+            .unwrap_err()
+            .kind(),
+        Some(FaultKind::HostLifecycleUnavailable)
+    );
+    conn.close();
+    assert_eq!(access.control_state_owned().revision, 1);
+}
+
+#[test]
+fn automation_revocation_is_scoped_and_only_committed_after_successful_publication() {
+    let access = registry();
+    let open = |generation, instance| {
+        access
+            .connect_automation(policy(), generation, ExtensionInstanceId(instance))
+            .unwrap()
+    };
+    let one = open(1, 1);
+    let two = open(1, 2);
+    let next = open(2, 1);
+    let local = access.connect().unwrap();
+    let live = |c: &ConnectionHandle| access.ensure_live_connection(&c.caller()).is_ok();
+    let fault = Fault::new(FaultKind::HostMethodUnavailable, "rejected configuration");
+    assert_eq!(
+        access.publish_configuration_atomic(None, Some(1), || Err::<(), _>(fault.clone())),
+        Err(fault)
+    );
+    assert!(live(&one) && live(&two) && live(&next));
+    access.revoke_automation_instance(1, ExtensionInstanceId(1));
+    assert!(!live(&one) && live(&two) && live(&next));
+    access
+        .publish_configuration_atomic(None, Some(1), || Ok(()))
+        .unwrap();
+    assert!(!live(&two) && live(&next));
+    assert_eq!(
+        access
+            .accept_business_allowed(&two.caller(), AutomationMethod::MessageSend, || Ok(()))
+            .unwrap_err()
+            .kind(),
+        Some(FaultKind::HostAccessInvalid)
+    );
+    access.revoke_all_automation();
+    assert!(!live(&next) && live(&local));
+    assert_eq!(access.control_state_owned().revision, 1);
+}
+
+#[test]
+fn automation_capacity_is_released_by_revocation_even_when_handles_survive() {
+    let access = registry();
+    let open = |i: usize| access.connect_automation(policy(), 1, ExtensionInstanceId(i as u64));
+    let active: Vec<_> = (0..MAX_AUTOMATION_EXTENSIONS)
+        .map(|i| open(i).unwrap())
+        .collect();
+    assert_eq!(
+        open(active.len()).err().unwrap().kind(),
+        Some(FaultKind::HostLifecycleUnavailable)
+    );
+    access.revoke_automation_instance(1, ExtensionInstanceId(0));
+    let replacement = open(active.len()).unwrap();
+    assert!(!replacement.initial_info().can_operate);
+}
 
 #[test]
 fn disabled_or_invalid_configuration_never_authenticates_and_secrets_are_redacted() {

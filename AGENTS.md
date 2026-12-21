@@ -1,7 +1,7 @@
 # AGENTS.md
 
 > - **Purpose**: AI agent entry point and progressive-disclosure navigation map for `minicore-host`.
-> - **Baseline**: `0.26.3` · **Updated**: `2026-12-19`
+> - **Baseline**: `0.26.10` · **Updated**: `2026-12-21`
 > - **Update when**: Workspace crate layout, quality-gate commands, doc routes, or non-negotiable rules change. Current package version lives in `Cargo.toml`.
 
 `minicore-host` is the Rust 2024 multi-agent, multi-session backend workspace
@@ -22,7 +22,7 @@ WSS/stdio transports. Current package version and Rust toolchain live in
 
 | Crate | Responsibility (see crate `README.md` for details) |
 |---|---|
-| `crates/host-protocol` | Shared JSON-RPC envelopes (`src/rpc.rs`), canonical IDs, snapshots, sanitized `HostConfigDescription` & `UsageQuery*` and `ExtensionCall*` DTOs, 60 resource RPCs, embedded-`target` request/receipt contracts, and `Fault`/`CallError` (82 registered `FaultKind` leaves) |
+| `crates/host-protocol` | Shared JSON-RPC envelopes (`src/rpc.rs`), canonical IDs, snapshots, sanitized `HostConfigDescription` & `UsageQuery*` and `ExtensionCall*` DTOs, 60 resource RPCs, embedded-`target` request/receipt contracts, and `Fault`/`CallError` (83 registered `FaultKind` leaves) |
 | `crates/host-runtime` | Shared bounded frame I/O (`src/framing.rs`), stateless model/tool execution primitives and structured `diagnostics` pipeline (`diagnostic_events!`, no Host owner deps) |
 | `crates/host-provider` | OpenAI-compatible Chat Completions and Responses (SSE/WSS) adapters, coarse HTTP-status error classification, and shared rustls root-store / proxy validators |
 | `crates/host-core` | Direct owners (`Host` -> `AgentOwner` and `SessionController` with decomposed `session/` sub-modules: `transcript/`, `runner/`, `live_output/`, `compactor/`, `query/`, `diagnostics/`), `control/`, `config/`, `storage/`, `compaction/`, `workspace/`, `local_tools/` (`read`, `write`, `edit`, `apply_patch`, `bash`), `team/` (single-track team collaboration & `agent` tool), `hooks/`, `extensions/`, `runtime_resources/`, and single-ledger event-push `usage/` (`usage/index.json` schema v7) |

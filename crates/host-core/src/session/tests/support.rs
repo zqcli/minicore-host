@@ -136,6 +136,14 @@ pub(super) fn setup(
     resources: Arc<dyn ResourceResolver>,
     wrap: impl FnOnce(Arc<JournalHistory>) -> Arc<dyn HistoryBackend>,
 ) -> Fixture {
+    setup_with_origin(resources, wrap, SessionOrigin::User {})
+}
+
+pub(super) fn setup_with_origin(
+    resources: Arc<dyn ResourceResolver>,
+    wrap: impl FnOnce(Arc<JournalHistory>) -> Arc<dyn HistoryBackend>,
+    origin: SessionOrigin,
+) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let root = DataRoot::acquire(dir.path().join("host")).unwrap();
     let host_id = HostId::new().unwrap();
@@ -170,6 +178,7 @@ pub(super) fn setup(
             id.clone(),
             agent_id.clone(),
             SessionData {
+                origin: origin.clone(),
                 tree_parent: None,
                 forked_from: None,
                 inherited_history_len: 0,
@@ -210,6 +219,7 @@ pub(super) fn setup(
         Arc::new(AtomicBool::new(true)),
         0,
         None,
+        origin,
     );
     Fixture {
         _dir: dir,
@@ -220,6 +230,23 @@ pub(super) fn setup(
         session,
     }
 }
+pub(super) fn automation_connection(fixture: &Fixture) -> crate::ConnectionHandle {
+    fixture
+        .access
+        .connect_automation(
+            Arc::new(AutomationPolicy {
+                id: "fixture".parse().unwrap(),
+                agents: BTreeSet::from([fixture.session.agent_id()]),
+                allow_steer: false,
+                allow_message_events: false,
+                allow_output_events: false,
+            }),
+            1,
+            crate::extensions::ExtensionInstanceId(1),
+        )
+        .unwrap()
+}
+
 pub(super) fn install_metadata_owner(fixture: &Fixture) {
     let record = fixture.store.load().unwrap();
     *fixture.session.store.lock().unwrap() = Some(fixture.store.clone());

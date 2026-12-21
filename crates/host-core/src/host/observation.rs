@@ -1,4 +1,6 @@
 use super::*;
+use crate::control::{AutomationPolicy, forbidden};
+use crate::extensions::MAX_AUTOMATION_OUTBOUND_BYTES;
 use crate::observation::*;
 
 impl Host {
@@ -33,9 +35,17 @@ impl Host {
             req.categories.contains(&EventCategory::State),
             req.categories.contains(&EventCategory::Output),
         );
-        let mut sub = self
-            .access
-            .read(c, || self.access.observation.register(c, &self.access, req))?;
+        let policy = c.automation_policy().map(AsRef::as_ref);
+        let method = AutomationMethod::EventsSubscribe;
+        let hub = &self.access.observation;
+        let mut sub = self.access.read_allowed(c, method, || {
+            if let Some(policy) = policy
+                && !matches!(&scope, SubscriptionScope::Agent { host_id, agent_id } if host_id == &self.id && policy.allows_agent(agent_id))
+            {
+                return Err(forbidden("automation subscription is outside its grant"));
+            }
+            hub.register(c, &self.access, req)
+        })?;
         let sessions = match &scope {
             SubscriptionScope::Host { host_id } => {
                 self.check_host(host_id)?;
@@ -54,7 +64,12 @@ impl Host {
             }
             SubscriptionScope::Agent { host_id, agent_id } => {
                 self.check_host(host_id)?;
-                self.agent(c, agent_id)?.list_sessions(c)?
+                let agent = self.agent_allowed(c, method, agent_id)?;
+                if policy.is_some() {
+                    self.bound_sessions(agent_id)
+                } else {
+                    agent.list_sessions(c)?
+                }
             }
             SubscriptionScope::Session { session_id }
             | SubscriptionScope::Turn { session_id, .. } => {
@@ -69,23 +84,48 @@ impl Host {
             scope,
             SubscriptionScope::Host { .. } | SubscriptionScope::Agent { .. }
         );
+        // EventSubscription::drop unsubscribes on every error, including budget overflow.
+        let mut budget = BaselineBudget(MAX_AUTOMATION_OUTBOUND_BYTES);
+        if policy.is_some() {
+            budget.charge(&sub.result, false)?;
+        }
         for s in sessions {
-            let (init, pos) = descendant_baseline(&s, turn, states, outputs, broad)?;
+            let (init, pos) = descendant_baseline(&s, turn, states, outputs, broad, policy)?;
+            if policy.is_some() {
+                for (i, state) in init.iter().enumerate() {
+                    budget.charge(state, i != 0 || !sub.result.initial_states.is_empty())?;
+                }
+                for (i, position) in pos.iter().enumerate() {
+                    budget.charge(position, i != 0 || !sub.result.output_positions.is_empty())?;
+                }
+            }
             sub.result.initial_states.extend(init);
             sub.result.output_positions.extend(pos);
         }
-        self.access.read(c, || Ok(sub))
+        self.access.read_allowed(c, method, || {
+            if policy.is_some() && !hub.is_subscription_active(&sub.result.subscription_id) {
+                return Err(sub.try_pop_terminated().map_or_else(
+                    || {
+                        Fault::new(
+                            FaultKind::HostObservationResyncRequired,
+                            "automation subscription ended during baseline collection",
+                        )
+                    },
+                    |terminal| terminal.fault,
+                ));
+            }
+            Ok(sub)
+        })
     }
     pub fn events_unsubscribe(
         &self,
         c: &CallerContext,
         req: &UnsubscribeRequest,
     ) -> Result<UnsubscribeResult, Fault> {
-        self.access.read(c, || {
-            self.access
-                .observation
-                .unsubscribe(c.connection_number(), &req.subscription_id)
-        })
+        self.access
+            .read_allowed(c, AutomationMethod::EventsUnsubscribe, || {
+                self.access.observation.unsubscribe(c, &req.subscription_id)
+            })
     }
     pub fn session_states(
         &self,
@@ -96,15 +136,47 @@ impl Host {
     }
 }
 
+// The empty result accounts for the envelope and both pairs of array brackets.
+// Stream each subsequent item into the remaining budget without a second buffer.
+struct BaselineBudget(usize);
+impl std::io::Write for BaselineBudget {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_sub(bytes.len())
+            .ok_or(std::io::ErrorKind::FileTooLarge)?;
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+impl BaselineBudget {
+    fn charge(&mut self, value: &impl serde::Serialize, comma: bool) -> Result<(), Fault> {
+        self.0 = self.0.saturating_sub(usize::from(comma));
+        serde_json::to_writer(self, value).map_err(|_| {
+            Fault::new(
+                FaultKind::HostObservationInvalid,
+                "automation baseline cannot be encoded within the outbound frame limit",
+            )
+        })
+    }
+}
+
 fn descendant_baseline(
     s: &crate::session::SessionController,
     turn: Option<&TurnId>,
     states: bool,
     outputs: bool,
     broad: bool,
+    policy: Option<&AutomationPolicy>,
 ) -> Result<(Vec<StateEvent>, Vec<OutputPosition>), Fault> {
-    match s.observation_baseline(turn, states, outputs) {
-        Err(f) if broad && f.kind() == Some(FaultKind::AgentSessionNotFound) => {
+    match s.observation_baseline(turn, states, outputs, policy) {
+        Err(f)
+            if broad
+                && (f.kind() == Some(FaultKind::AgentSessionNotFound)
+                    || policy.is_some() && f.kind() == Some(FaultKind::HostAccessForbidden)) =>
+        {
             Ok((Vec::new(), Vec::new()))
         }
         res => res,
@@ -160,10 +232,11 @@ mod baseline_race_tests {
         })
         .await
         .unwrap();
-        let (states, positions) = descendant_baseline(&enumerated, None, true, true, true).unwrap();
+        let (states, positions) =
+            descendant_baseline(&enumerated, None, true, true, true, None).unwrap();
         assert!(states.is_empty() && positions.is_empty());
         assert_eq!(
-            descendant_baseline(&enumerated, None, true, true, false)
+            descendant_baseline(&enumerated, None, true, true, false, None)
                 .unwrap_err()
                 .kind(),
             Some(FaultKind::AgentSessionNotFound)

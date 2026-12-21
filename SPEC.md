@@ -1,5 +1,5 @@
 > - **Purpose**: Normative backend, object-ownership, execution, and protocol specification (single source of truth for Host semantics).
-> - **Baseline**: `0.26.9` (design `v4.11.22`) · **Updated**: `2026-12-21`
+> - **Baseline**: `0.26.10` · **Updated**: `2026-12-21`
 > - **Update when**: Changing any protocol schema, ownership boundary, Turn/delegation/tree rule, persistence semantics, or acceptance invariant. Keep operational config details in `docs/guide.md`.
 
 **设计基线：v4.11.22｜2026-12-03。** Host 管理自身与直属对象，其他 Host 的连接与调用归工具。对象按直接归属标识，会话内操作复用已有 Session 调用上下文；普通消息正文仅为 text。异步委派采用 DSH 模式：启动工具返回受理事实后结束，子 Session 独立执行，最终结果作为新消息通知原直接父方。主会话与委派子会话遵循统一的权威运行生命周期状态 `SessionStatus`（`idle`／`running`／`waiting_input`／`paused`／`compacting`／`blocked`／`closing`／`closed`）与正交的 `last_outcome`（`completed`／`failed`／`cancelled`）：每轮 Turn 结束后会话回到 `idle` 并保留完整上下文，随时可接受后续消息；仅显式关闭（`closed`）或内存 LRU 回收（`released`）后不可再投递。SessionController 通过可复用的 `InputLanes` 抽象分别持有独立的 User 队列（`next_step` / `next_turn`）与 Agent 队列（`agent_next_step` / `agent_next_turn`），由既有任务唯一驱动完整 Turn，并保持人工优先消费顺序；同 workspace 的内部 Runtime 提供模型调用和工具执行原语。`MessageSource::Agent` 由 Host 权威补齐 `member`、`agent_name`、`role`、`relation` 与 `message_kind`，Agent 来源的 `Input context` 额外附带 `mode` 与 `received_at`。`AgentSummary` 与 `SessionSummary` 暴露 `role`、`status`、`last_outcome` 与双通道排队计数。模型响应结束、Turn 结束和子执行结束分别表达。核心流程保留明确的状态、交接与竞争边界；辅助接口首版提供实际对接所需的基本功能。回执、事件、状态、读取、持久记录、执行交接、配置、错误与交互共用已有身份和类型定义，各自表达对应事实。
@@ -423,7 +423,11 @@ type StoredObject<D> = {
 
 Host 记录使用基本外形，Agent 记录在外层增加 host_id，Session 记录在外层增加 agent_id；data 不重复外层身份。对象文件已确定类型，无须再添加 kind。schema_version 表示存储格式，独立于 spec 版本；不支持的格式明确失败并保留原文件，不迁移或改写。
 
-对象与历史记录的 `schema_version` 均为 3，只接受 0.26.8 当前格式。即使版本号相同，也拒绝旧字段、未知字段、缺少必需字段的记录及旧嵌套布局。旧数据由用户自行迁移，Host 不自动转换或覆盖。Host/Agent 的 data.configuration 使用互斥分支，禁止引用和正文同时存在：
+`session.json` 使用 `SESSION_SCHEMA_VERSION = 4`，必填 `data.origin`；Host、Agent 与历史记录保持 v3。**旧 v3 Session 不兼容读取、不自动迁移，须由用户手动迁移**。未迁移的会话逐个隔离并登记为 `SessionHistoryLoadFailed`，不阻止 Host 与持久 Agent 启动。即使版本号相同，也拒绝旧字段、未知字段、缺少必需字段的记录及旧嵌套布局。
+
+`SessionOrigin` 在创建时确定且不可变，取 `{kind:"user"}`、`{kind:"agent"}` 或 `{kind:"automation", automation_id:ExtensionId}`。有委派 `parent` 的 Session 必须为 `agent` 来源。创建来源独立于当前 Agent 绑定和逐条消息的 `MessageSource`，不授予访问权。
+
+Host/Agent 的 data.configuration 使用互斥分支，禁止引用和正文同时存在：
 
 | 记录 | configuration 形状 |
 | --- | --- |
@@ -1167,13 +1171,21 @@ Host 运行环境的装配代码登记可用工具模块，复用同一声明供
 
 `enabled` 默认 true，未列出的已登记内置包默认启用；贡献模型提供商的内置包必须显式列出，启用时须授予 `model_provider`。`backend` 下的 `kind` 默认 `builtin`，只能引用已登记包；`process` 不得与内置包同名。启用进程包必须配置 `backend.process.command`，可指定 `args`、`cwd`、`env`、启动／调用／退出超时和并发上限；`backend.settings` 为交给进程插件的对象。内置包不接受 `process` 或非空 `settings`，文件解码与程序化配置校验均拒绝非空内置设置。配置示例见[接入指南](docs/guide.md#configure-packages)。
 
-`backend.grants` 指定能力上限，显式 `null` 无效。省略整个对象时内置包默认允许 `tools`、`commands`、`hooks_before_prompt`、`hooks_before_toolcall`、`hooks_observe`、`driver`，进程包默认全拒绝。`hooks_observe_payload`、`driver_approval`、`model_provider` 均须独立显式授权；显式对象只允许值为 true 的项。`backend.required` 指定必须实际登记的工具名、命令名、各类 Hook ID 数组及驱动布尔要求，观察负载仅作授权。禁用包不得保留非空要求。超权、缺项、握手失败均使候选配置整体失败，保留原发布结果。
+`backend.grants` 指定能力上限，显式 `null` 无效。省略整个对象时内置包默认允许 `tools`、`commands`、`hooks_before_prompt`、`hooks_before_toolcall`、`hooks_observe`、`driver`，进程包默认全拒绝。`hooks_observe_payload`、`driver_approval`、`model_provider` 均须独立显式授权；显式对象中的布尔授权仅在值为 true 时生效。`backend.required` 指定必须实际登记的工具名、命令名、各类 Hook ID 数组及驱动布尔要求，观察负载仅作授权。禁用包不得保留非空要求。超权、缺项、握手失败均使候选配置整体失败，保留原发布结果。
+
+仅进程包可配置 `backend.grants.automation` 对象，`agents` 必须为非空、无重复的 AgentId 数组。`allow_steer`、`allow_message_events`、`allow_output_events` 默认均为 false。最多同时启用 16 个带此授权的包。
 
 `host.reload` 可切换已静态登记包的启用状态、装配进程包，并将资源和 Hook 一起发布。Turn 固定使用接纳时取得的一代资源，命令与外部压缩也持有代际租约。旧代停止接纳后等待在途工作结束，各代在自身租约排空后回收该代进程实例；强制关闭先发取消再等待回收。禁用包仍可发现，贡献不再供新工作使用。目录中禁用来源的 Agent 可保留，不能启动该驱动执行。已知的停用工具可保留选择但不参与执行；进程工具名称只在本次 Host 运行中记忆，禁用后冷启动须同步清理 `tools` 引用。未知工具仍报错。包市场、安装更新与客户端代码分发不属于 Host 职责。
 
 ### 本机进程协议与权限
 
-进程通过 stdin/stdout 交换逐行 JSON-RPC 2.0，单帧上限 4 MiB。协议 v4（`EXT_PROTOCOL_VERSION = 4`）的 `ext.initialize` 请求包含 `ext_protocol_version`、`extension_id`、进程实例 `instance_id`、`logging` 模式、`host_capabilities`、`settings` 和授权名称数组 `grants`。Host 能力声明不授予权限；Hook 授权使用点分名称，`driver_approval` 和 `model_provider` 分别映射为 `driver.approval` 和 `model.provider`。Host 先核对回复版本，再解码 `tools`、`hooks`、`commands` 和两个独立可选对象 `driver?: DriverCaps`、`model_provider?: ModelProviderCaps`。后两者可同时声明。`driver` 下声明 `system_prompt_append`、`dynamic_prompt_fragments`、`compaction`、`approval`、`resume_capability`、`separate_session_prepare`、`structured_history_replay`、`chunked_history_import` 和可选 `resume_domain`；`model_provider` 当前使用 `{}`。Host 发出的请求按数字 ID 对应唯一 `result` 或 `error`。取消发 `$/cancelRequest`，正常退出通知为 `ext.shutdown`。
+进程通过 stdin/stdout 交换逐行 JSON-RPC 2.0，常规帧上限 4 MiB。协议 v4（`EXT_PROTOCOL_VERSION = 4`）的 `ext.initialize` 请求包含 `ext_protocol_version`、`extension_id`、进程实例 `instance_id`、`logging` 模式、`host_capabilities`、`settings` 和授权名称数组 `grants`。Host 能力声明不授予权限；Hook 授权使用点分名称，`driver_approval` 和 `model_provider` 分别映射为 `driver.approval` 和 `model.provider`。Host 先核对回复版本，再解码 `tools`、`hooks`、`commands` 和三个独立可选对象 `driver?: DriverCaps`、`model_provider?: ModelProviderCaps`、`automation?: AutomationCaps`。`driver` 下声明 `system_prompt_append`、`dynamic_prompt_fragments`、`compaction`、`approval`、`resume_capability`、`separate_session_prepare`、`structured_history_replay`、`chunked_history_import` 和可选 `resume_domain`；`model_provider` 当前使用 `{}`。Host 发出的请求按数字 ID 对应唯一 `result` 或 `error`。取消发 `$/cancelRequest`，正常退出通知为 `ext.shutdown`。
+
+Automation 分两阶段激活：经授权的进程在 `ext.initialize` 结果中声明 `automation: {}`；配置发布后，须等到 `ext.host_ready` 通知才可发起控制请求。通知参数含 `host_id`、`host_incarnation` 和 `automation: {id, agents, permissions}`，其中 `permissions` 给出上述三个布尔开关。Host 为该代进程实例分配独立受限连接，不占用人工 Operator。授权按 Agent 共享，覆盖其绑定的会话，不按创建来源隔离；仅约束直接 RPC，不提供传递性的工具、委派或 OS 沙箱。越权返回 `1004 / HOST_ACCESS_FORBIDDEN`。
+
+Automation 请求 ID 为非空字符串（最多 128 字节），双向帧各限 1 MiB。每连接最多 8 个在途请求和 4 个订阅，出站事件队列满时终止受影响的订阅并通知 `events.resync_required`。
+
+允许的方法仅为 `agent.get`、`session.list`、`session.get`、`session.state`、`session.context`、`session.history.read`、`turn.result`、`session.create`、`message.send`、`turn.cancel`、`session.close`、`events.subscribe`、`events.unsubscribe`。事件允许状态与完成，消息与输出须分别授权，禁止交互事件。Host 以扩展 ID 填写 `MessageSource::Automation`，输入与 User 共用队列，受 Session 输入限额约束；`steer` 须单独授权。
 
 仅运行可信程序：进程继承宿主账号权限，Host 排除已知凭据环境变量并禁止经 `env` 重注入，不提供 OS 沙箱。`backend.process.logging` 为对象，`kind` 取 `none`（默认关闭）、`own`（插件自管）或 `host`；三者的子进程 stderr 均接 null。仅 `host` 模式接受限速的 `ext.log` 通知，参数限标准 `level`、有符号 64 位整数 `event_code` 与可选同类型 `detail_code`。Host 补齐包和实例身份后复用标准诊断管线，非法或超额日志丢弃。
 

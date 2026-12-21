@@ -1,7 +1,7 @@
 # Error Codes & Diagnostic Taxonomy
 
 > - **Purpose**: Authoritative registry of all MiniCore `FaultKind` error codes (`1xxx–4xxx`), `FaultDetails` schemas, client `CallError` mappings, internal-to-public error boundaries, and `diagnostic_id` log correlation.
-> - **Baseline**: `0.26.8` · **Updated**: `2026-12-21`
+> - **Baseline**: `0.26.10` · **Updated**: `2026-12-21`
 > - **Update when**: Adding or modifying any `FaultKind`, `FaultClass`, `FaultDetails` schema, `allows_retry_after_ms` flag, or `CallError` mapping in [`crates/host-protocol/src/fault.rs`](../crates/host-protocol/src/fault.rs). Keep normative error-handling semantics in [SPEC.md](../SPEC.md#11-异常与错误处理).
 
 ## Table of Contents
@@ -50,12 +50,12 @@ MiniCore separates **external raw failures**, **internal execution errors**, **p
 
 | Range | Prefix | Count | Ownership & scope |
 | --- | --- | --- | --- |
-| `1000–1999` | `HOST_` | 21 | Host service, access control, shared storage, catalogs, config, Host workspace queries, and Host unexpected internals (`1999`) |
+| `1000–1999` | `HOST_` | 22 | Host service, access control, shared storage, catalogs, config, Host workspace queries, and Host unexpected internals (`1999`) |
 | `2000–2999` | `AGENT_` | 7 | Agent configuration, lifecycle, lookup, deletion, and Agent unexpected internals (`2999`) |
 | `3000–3999` | `SESSION_` | 43 | Session lifecycle, busy state, input/queue, history read/write, config/resources, binding/rebind, outputs/cursors, interactions, compaction, Session workspace/diff, deletion, and Session unexpected internals (`3999`) |
 | `4000–4999` | `TURN_` | 11 | Turn execution, model upstream & local/stream failures (`4201–4299`), external session lookup (`4301`), and Turn unexpected internals (`4999`) |
 
-Total registered leaves: **82**.
+Total registered leaves: **83**.
 
 ---
 
@@ -66,6 +66,7 @@ Total registered leaves: **82**.
 | `1001` | `HOST_ACCESS_INVALID` | None | No | Caller authentication/access credentials or connection handshake are invalid or rejected |
 | `1002` | `HOST_ACCESS_READ_ONLY` | None | No | Mutation requested over a read-only Host connection or while another controller holds write control |
 | `1003` | `HOST_OWNERSHIP_MISMATCH` | None | No | Target reference does not belong to this Host instance or incarnation |
+| `1004` | `HOST_ACCESS_FORBIDDEN` | None | No | Caller connection is authenticated but forbidden from calling this method or accessing this target (e.g. restricted Automation scope) |
 | `1101` | `HOST_STORAGE_UNAVAILABLE` | None | No | Shared Host storage root or durable metadata backend is unavailable, locked, or failed I/O |
 | `1201` | `HOST_AGENT_NOT_FOUND` | None | No | Referenced `AgentId` does not exist on this Host |
 | `1301` | `HOST_LIFECYCLE_UNAVAILABLE` | None | No | Host is starting, draining, stopping, or stopped and cannot accept this operation |

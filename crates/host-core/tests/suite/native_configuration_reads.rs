@@ -5,8 +5,8 @@ use minicore_host_core::storage::{
     AgentData, AgentRecord, DataRoot, HistoryEntry, HostRecord, SessionData, SessionRecord,
 };
 use minicore_host_protocol::{
-    AgentConfig, AgentId, ExternalCompaction, HostId, SessionConfig, SessionId, StorageMode,
-    Timestamp,
+    AgentConfig, AgentId, ExternalCompaction, HostId, SessionConfig, SessionId, SessionOrigin,
+    StorageMode, Timestamp,
 };
 use serde_json::Value;
 use std::path::Path;
@@ -50,6 +50,7 @@ fn explicit_empty_and_omitted_native_instructions_remain_readable() {
             session.id().clone(),
             agent.id().clone(),
             SessionData {
+                origin: SessionOrigin::User {},
                 tree_parent: None,
                 forked_from: None,
                 inherited_history_len: 0,

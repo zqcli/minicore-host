@@ -1,3 +1,4 @@
+mod automation;
 mod io;
 mod model;
 mod route;
@@ -113,6 +114,7 @@ struct State {
 }
 
 struct Shared {
+    automation: Arc<automation::Automation>,
     replies: mpsc::Sender<Vec<u8>>,
     rejections: mpsc::Sender<Vec<u8>>,
     state: Mutex<State>,
@@ -148,6 +150,7 @@ impl Shared {
     }
 
     fn stop(&self, reason: Failure) -> Option<Instant> {
+        self.automation.deactivate();
         let pending = {
             let mut state = self.state.lock().unwrap();
             state.failure.get_or_insert_with(|| reason.clone());
@@ -172,14 +175,22 @@ impl Shared {
         self.failed.cancel();
     }
 
+    // Return at most one pre-admission rejection for the reader to retry.
     fn dispatch(
         &self,
         incoming: Incoming,
         logger: Option<&mut ProcessLogger>,
-    ) -> Result<(), Failure> {
+    ) -> Result<Option<Vec<u8>>, Failure> {
         match incoming {
             Incoming::ModelEvent(params, size) => self.dispatch_model(&params, size),
             Incoming::Callback(callback, size) => self.dispatch_callback(callback, size),
+            Incoming::HostRpc {
+                id: Some(id),
+                method,
+                params,
+                size,
+            } => return self.automation.admit(id, method, params, size),
+            Incoming::HostRpc { id: None, .. } => (),
             Incoming::Log(params) => {
                 if let (Some(logger), Some(raw)) = (logger, params) {
                     logger.emit(&raw);
@@ -207,7 +218,7 @@ impl Shared {
                         .filter(|p| p.started)
                         .ok_or(Failure::Protocol)?;
                     if entry.reply.is_closed() || entry.cancel_deadline.is_some() {
-                        return Ok(());
+                        return Ok(None);
                     }
                     entry.output.clone().ok_or(Failure::Protocol)?
                 };
@@ -221,7 +232,7 @@ impl Shared {
                 .map_err(|_| Failure::Io)?;
             }
         }
-        Ok(())
+        Ok(None)
     }
 }
 

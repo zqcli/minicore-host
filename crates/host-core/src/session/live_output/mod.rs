@@ -201,10 +201,12 @@ impl ToolRecord {
 }
 
 impl SessionController {
-    pub(in crate::session) fn pub_state(&self, ev: StateEvent) {
-        self.access.observation.publish(ObservationEvent::State(ev));
+    pub(in crate::session) fn pub_state(&self, visible: bool, ev: StateEvent) {
+        self.access
+            .observation
+            .publish_scoped(ObservationEvent::State(ev), visible);
     }
-    pub(in crate::session) fn pub_act(&self, ev: ActivityEvent) {
+    pub(in crate::session) fn pub_act(&self, visible: bool, ev: ActivityEvent) {
         if matches!(&ev, ActivityEvent::SessionClosed { .. })
             && let Some(dispatcher) = self.access.current_observers()
         {
@@ -212,7 +214,7 @@ impl SessionController {
         }
         self.access
             .observation
-            .publish(ObservationEvent::Activity(ev));
+            .publish_scoped(ObservationEvent::Activity(ev), visible);
     }
     pub(in crate::session) fn identity(&self) -> SessionIdentity {
         SessionIdentity {
@@ -300,27 +302,37 @@ impl SessionController {
         if !state.live_output.published {
             return;
         }
-        self.pub_state(StateEvent::Session {
-            source: SessionIdentity {
-                agent_id: snapshot.agent_id.clone(),
-                ..self.identity()
+        let visible = Self::is_automation_visible_locked(state);
+        self.pub_state(
+            visible,
+            StateEvent::Session {
+                source: SessionIdentity {
+                    agent_id: snapshot.agent_id.clone(),
+                    ..self.identity()
+                },
+                data: Box::new(snapshot.data.clone()),
             },
-            data: Box::new(snapshot.data.clone()),
-        });
+        );
         if let Some(a) = &state.runner.active {
-            self.pub_state(StateEvent::Turn {
-                source: self.turn_identity(&a.info),
-                data: Box::new(Self::turn_state(&a.info, state.runner_revision)),
-            });
+            self.pub_state(
+                visible,
+                StateEvent::Turn {
+                    source: self.turn_identity(&a.info),
+                    data: Box::new(Self::turn_state(&a.info, state.runner_revision)),
+                },
+            );
         }
         if state.lifecycle.lifecycle == SessionLifecycle::Closed
             && !state.live_output.closed_published
         {
             state.live_output.closed_published = true;
-            self.pub_act(ActivityEvent::SessionClosed {
-                source: self.identity(),
-                data: Box::new(snapshot.data.clone()),
-            });
+            self.pub_act(
+                visible,
+                ActivityEvent::SessionClosed {
+                    source: self.identity(),
+                    data: Box::new(snapshot.data.clone()),
+                },
+            );
         }
     }
     pub(crate) fn publish_created(&self, reason: crate::SessionCreateReason) {
@@ -374,18 +386,21 @@ impl SessionController {
             controller_revision: state.controller_revision,
         };
         let message_id = record.message.message_id.clone();
-        self.pub_act(match turn {
-            Some(i) => ActivityEvent::MessageBound {
-                source: self.turn_identity(i),
-                message_id,
-                data: Box::new(data),
+        self.pub_act(
+            Self::is_automation_visible_locked(state),
+            match turn {
+                Some(i) => ActivityEvent::MessageBound {
+                    source: self.turn_identity(i),
+                    message_id,
+                    data: Box::new(data),
+                },
+                None => ActivityEvent::MessageAccepted {
+                    source: self.identity(),
+                    message_id,
+                    data: Box::new(data),
+                },
             },
-            None => ActivityEvent::MessageAccepted {
-                source: self.identity(),
-                message_id,
-                data: Box::new(data),
-            },
-        });
+        );
         let ctx = turn.map_or_else(
             || diagnostic::session_context(&self.identity()),
             |i| diagnostic::turn_context(&self.turn_identity(i)),

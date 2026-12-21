@@ -1,6 +1,8 @@
 //! Connection-bound dispatch. Source owners retain bodies; this facility never does.
 use crate::context::{UsageScope, usage_generated_tokens, usage_prompt_tokens};
+use crate::control::subscription::{Receiver, Registration};
 use crate::control::{CallerContext, ConnectionRegistry};
+use crate::diagnostics::Record;
 use crate::types::*;
 use minicore_host_protocol::*;
 use minicore_host_runtime::model::{
@@ -8,9 +10,12 @@ use minicore_host_runtime::model::{
 };
 use minicore_host_runtime::{AssistantHistory, ToolResultHistory, diagnostics::*, tools::*};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, Weak};
-use tokio::sync::mpsc;
+
+pub const MAX_AUTOMATION_SUB_EVENTS: usize = 128;
+pub const MAX_AUTOMATION_SUB_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_AUTOMATION_FRAME_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HostStateData {
@@ -340,7 +345,7 @@ impl ObservationEvent {
             Self::Activity(_) => EventCategory::Completion,
         }
     }
-    fn matches(&self, scope: &SubscriptionScope) -> bool {
+    pub(crate) fn matches(&self, scope: &SubscriptionScope) -> bool {
         use ActivityEvent::*;
         use SubscriptionScope as S;
         let (s, turn) = match self {
@@ -400,12 +405,6 @@ pub enum ObservationNotification {
     Event(Box<SubscriptionPush<ObservationEvent>>),
     ResyncRequired(ResyncRequired),
 }
-struct Registration(
-    u64,
-    SubscriptionScope,
-    BTreeSet<EventCategory>,
-    mpsc::UnboundedSender<ObservationNotification>,
-);
 pub(crate) struct ObservationHub {
     host_id: HostId,
     incarnation: HostIncarnation,
@@ -430,9 +429,7 @@ impl ObservationHub {
             .map_err(|e| Fault::new(FaultKind::HostObservationInvalid, e.to_string()))?;
         let id = SubscriptionId::new()
             .map_err(|e| Fault::new(FaultKind::HostInternalUnexpected, e.to_string()))?;
-        let (sender, receiver) = mpsc::unbounded_channel();
-        let conn = caller.connection_number();
-        let reg = Registration(conn, request.scope, request.categories, sender);
+        let (reg, receiver) = Registration::new(caller, request)?;
         self.subscriptions.lock().unwrap().insert(id.clone(), reg);
         let result = SubscribeResult {
             subscription_id: id,
@@ -448,30 +445,40 @@ impl ObservationHub {
         })
     }
     pub(crate) fn publish(&self, event: ObservationEvent) {
+        self.publish_scoped(event, false);
+    }
+    pub(crate) fn publish_scoped(&self, event: ObservationEvent, automation_visible: bool) {
+        let mut encoded_bytes = None;
         self.subscriptions.lock().unwrap().retain(|id, entry| {
-            !entry.2.contains(&event.category()) || !event.matches(&entry.1) || {
-                let p = SubscriptionPush {
-                    subscription_id: id.clone(),
-                    event: event.clone(),
-                };
-                entry
-                    .3
-                    .send(ObservationNotification::Event(Box::new(p)))
-                    .is_ok()
-            }
+            entry.publish(
+                id,
+                &event,
+                automation_visible,
+                &mut encoded_bytes,
+                |fault| self.resync_record(id, entry.connection, fault),
+            )
         });
     }
     pub(crate) fn close_connection(&self, connection: u64) {
         let mut subs = self.subscriptions.lock().unwrap();
-        subs.retain(|_, e| e.0 != connection);
+        subs.retain(|_, e| e.connection != connection);
+    }
+    pub(crate) fn is_subscription_active(&self, id: &SubscriptionId) -> bool {
+        self.subscriptions.lock().unwrap().contains_key(id)
     }
     pub(crate) fn unsubscribe(
         &self,
-        connection: u64,
+        caller: &CallerContext,
         id: &SubscriptionId,
     ) -> Result<UnsubscribeResult, Fault> {
         let mut entries = self.subscriptions.lock().unwrap();
-        if entries.get(id).is_some_and(|e| e.0 != connection) {
+        if entries
+            .get(id)
+            .is_some_and(|e| e.connection != caller.connection_number())
+        {
+            if caller.is_automation() {
+                return Ok(UnsubscribeResult { ended: false });
+            }
             return Err(Fault::new(
                 FaultKind::HostAccessInvalid,
                 "subscription belongs to another connection",
@@ -480,13 +487,33 @@ impl ObservationHub {
         let ended = entries.remove(id).is_some();
         Ok(UnsubscribeResult { ended })
     }
-    /// Called only when dispatch itself knows that this baseline is invalid.
-    /// It is not a client RPC and does not infer loss from ordinary slow consumers.
+    /// The caller emits these records after releasing its owner locks.
+    pub(crate) fn resync_automation_agent(&self, agent_id: &AgentId, fault: Fault) -> Vec<Record> {
+        let mut records = Vec::new();
+        self.subscriptions.lock().unwrap().retain(|id, entry| {
+            if entry.automation_policy.is_some()
+                && matches!(&entry.scope, SubscriptionScope::Agent { agent_id: a, .. } if a == agent_id)
+            {
+                entry.terminate_resync(id, fault.clone());
+                records.push(self.resync_record(id, entry.connection, &fault));
+                return false;
+            }
+            true
+        });
+        records
+    }
+    /// Transport-reported delivery failure, not a client RPC.
     pub(crate) fn resync(&self, id: &SubscriptionId, fault: Fault) {
-        let Some(entry) = self.subscriptions.lock().unwrap().remove(id) else {
+        let mut entries = self.subscriptions.lock().unwrap();
+        let Some(entry) = entries.remove(id) else {
             return;
         };
-        use crate::diagnostics::{Record, event};
+        entry.terminate_resync(id, fault.clone());
+        drop(entries);
+        self.resync_record(id, entry.connection, &fault).emit();
+    }
+    fn resync_record(&self, id: &SubscriptionId, connection: u64, fault: &Fault) -> Record {
+        use crate::diagnostics::event;
         let mut ctx = Context::default();
         (ctx.host_id, ctx.host_incarnation) =
             (Some(self.host_id.clone()), Some(self.incarnation.clone()));
@@ -501,24 +528,17 @@ impl ObservationHub {
             ),
             EventData::default()
                 .context(ctx)
-                .fault(&fault)
+                .fault(fault)
                 .attribute("subscription_id", id.as_str())
-                .attribute("connection_number", entry.0),
+                .attribute("connection_number", connection),
         )
-        .emit();
-        let note = ResyncRequired {
-            subscription_id: id.clone(),
-            fault,
-        };
-        let msg = ObservationNotification::ResyncRequired(note);
-        let _ = entry.3.send(msg);
     }
 }
 pub struct EventSubscription {
     hub: Weak<ObservationHub>,
     caller: CallerContext,
     access: Arc<ConnectionRegistry>,
-    receiver: mpsc::UnboundedReceiver<ObservationNotification>,
+    receiver: Receiver,
     pub(crate) result: SubscribeResult<StateEvent>,
 }
 impl EventSubscription {
@@ -532,21 +552,30 @@ impl EventSubscription {
             hub.resync(&self.result.subscription_id, fault);
         }
     }
+    /// Consume only the independent terminal notice of a bounded subscription.
+    pub fn try_pop_terminated(&mut self) -> Option<ResyncRequired> {
+        self.receiver.try_pop_terminated()
+    }
     pub async fn recv(&mut self) -> Result<Option<ObservationNotification>, Fault> {
-        self.access.read(&self.caller, || Ok(()))?;
         let mut revoked = self.caller.revocation();
+        self.access.ensure_live_connection(&self.caller)?;
         tokio::select! {
             biased;
             _ = revoked.changed() => Err(Fault::new(FaultKind::HostAccessInvalid, "observation connection ended")),
-            value = self.receiver.recv() => self.access.read(&self.caller, || Ok(value)),
+            (value, pending_log) = self.receiver.recv() => {
+                if let Some(record) = pending_log {
+                    record.emit();
+                }
+                self.access.ensure_live_connection(&self.caller)?;
+                Ok(value)
+            },
         }
     }
 }
 impl Drop for EventSubscription {
     fn drop(&mut self) {
         if let Some(hub) = self.hub.upgrade() {
-            let conn = self.caller.connection_number();
-            let _ = hub.unsubscribe(conn, &self.result.subscription_id);
+            let _ = hub.unsubscribe(&self.caller, &self.result.subscription_id);
         }
     }
 }

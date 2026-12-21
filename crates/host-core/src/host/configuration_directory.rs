@@ -4,6 +4,7 @@ use super::*;
 use crate::config::{AgentDefinition, LoadedConfiguration, load_config_directory};
 use crate::persistence::disk;
 use crate::storage::{DataRoot, HostConfiguration, configuration_fingerprint};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 pub(super) type ConfiguredOwners = BTreeMap<String, (Arc<AgentOwner>, AgentInfo)>;
@@ -11,22 +12,58 @@ fn cfg_err(kind: FaultKind, msg: impl Into<String>) -> Fault {
     Fault::new(kind, msg)
 }
 
-async fn load_and_prepare_dir<F, Fut>(
-    dir: PathBuf,
-    prepare: F,
-) -> Result<(LoadedConfiguration, PreparedHostConfiguration), Fault>
-where
-    F: FnOnce(HostConfig) -> Fut,
-    Fut: std::future::Future<Output = Result<PreparedHostConfiguration, Fault>>,
-{
-    let mut loaded = tokio::task::spawn_blocking(move || load_config_directory(dir))
+async fn load_directory(dir: PathBuf) -> Result<LoadedConfiguration, Fault> {
+    tokio::task::spawn_blocking(move || load_config_directory(dir))
         .await
         .map_err(|_| {
             cfg_err(
                 FaultKind::HostInternalUnexpected,
                 "config directory reader ended",
             )
-        })??;
+        })?
+}
+
+fn validate_grants(config: &HostConfig, valid: impl Fn(&AgentId) -> bool) -> Result<(), Fault> {
+    for (id, grant) in config.automation_grants() {
+        if let Some(agent) = grant.agents.iter().find(|agent| !valid(agent)) {
+            return Err(crate::configuration::invalid(format!(
+                "automation grant for {id} requires an existing persistent Agent: {agent}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn grant_conflict(
+    old: &HostConfig,
+    loaded: &LoadedConfiguration,
+    existing: &ConfiguredOwners,
+) -> bool {
+    fn grants(config: &HostConfig) -> impl Iterator<Item = (&ExtensionId, &AgentId)> {
+        config
+            .automation_grants()
+            .flat_map(|(id, grant)| grant.agents.iter().map(move |agent| (id, agent)))
+    }
+    let previous: BTreeSet<_> = grants(old).collect();
+    let added: BTreeSet<_> = grants(&loaded.host)
+        .filter(|pair| !previous.contains(pair))
+        .map(|(_, agent)| agent)
+        .collect();
+    loaded.agents.iter().any(|def| {
+        existing.get(&def.key).is_some_and(|(_, info)| {
+            added.contains(&info.id) && (info.name != def.name || info.config != def.config)
+        })
+    })
+}
+
+async fn prepare_dir<F, Fut>(
+    mut loaded: LoadedConfiguration,
+    prepare: F,
+) -> Result<(LoadedConfiguration, PreparedHostConfiguration), Fault>
+where
+    F: FnOnce(HostConfig) -> Fut,
+    Fut: std::future::Future<Output = Result<PreparedHostConfiguration, Fault>>,
+{
     let cand = prepare(loaded.host.clone()).await?;
     if cand.config != loaded.host {
         cand.abort_processes().await?;
@@ -78,14 +115,26 @@ impl Host {
             DataRoot::acquire(p)
         })
         .await?;
-        let (loaded, cand) =
-            load_and_prepare_dir(config_dir.as_ref().to_path_buf(), prepare).await?;
         let rd = root.clone();
         let prev = disk(FaultKind::HostStorageUnavailable, move || {
             rd.load_host::<HostConfig>()
         })
         .await?;
-        let (rec, agents) = match prev {
+        let agents = match &prev {
+            Some(rec) => super::persistent::read_agents(root.host(rec.id.clone())).await?,
+            None => Vec::new(),
+        };
+        let loaded = load_directory(config_dir.as_ref().to_path_buf()).await?;
+        validate_grants(&loaded.host, |id| {
+            agents.iter().any(|a| {
+                &a.id == id
+                    && a.record
+                        .as_ref()
+                        .is_ok_and(|r| r.data.mode == StorageMode::Persistent)
+            })
+        })?;
+        super::persistent::validate_sources(&agents, Some(&loaded.agents))?;
+        let rec = match prev {
             Some(mut rec) => {
                 let HostConfiguration::File { fingerprint: pfp } = &rec.data.configuration else {
                     return Err(crate::configuration::invalid(
@@ -94,8 +143,6 @@ impl Host {
                 };
                 let fp = configuration_fingerprint(&loaded.host)
                     .map_err(|e| crate::configuration::invalid(e.to_string()))?;
-                let agents = super::persistent::read_agents(root.host(rec.id.clone())).await?;
-                super::persistent::validate_sources(&agents, Some(&loaded.agents))?;
                 if pfp != &fp {
                     rec.data.config_revision =
                         rec.data.config_revision.checked_add(1).ok_or_else(|| {
@@ -103,18 +150,16 @@ impl Host {
                         })?;
                     rec.data.configuration = HostConfiguration::File { fingerprint: fp };
                 }
-                (rec, agents)
+                rec
             }
             None => {
                 let id = HostId::new()
                     .map_err(|e| cfg_err(FaultKind::HostInternalUnexpected, e.to_string()))?;
-                (
-                    HostRecord::file(id, &loaded.host, 0)
-                        .map_err(|e| crate::configuration::invalid(e.to_string()))?,
-                    Vec::new(),
-                )
+                HostRecord::file(id, &loaded.host, 0)
+                    .map_err(|e| crate::configuration::invalid(e.to_string()))?
             }
         };
+        let (loaded, cand) = prepare_dir(loaded, prepare).await?;
         let (store, saved) = (root.host(rec.id.clone()), rec.clone());
         let st = store.clone();
         disk(FaultKind::HostStorageUnavailable, move || {
@@ -159,6 +204,7 @@ impl Host {
             }
         }
         owner.complete_persistent_open().await?;
+        owner.activate_automation_extensions();
         Ok(owner)
     }
 
@@ -174,8 +220,10 @@ impl Host {
         ),
         Fault,
     > {
+        let loaded = load_directory(dir).await?;
+        validate_grants(&loaded.host, |id| self.automation_agent(id).is_some())?;
         let (loaded, cand) =
-            load_and_prepare_dir(dir, move |h| async move { prep.prepare(h).await }).await?;
+            prepare_dir(loaded, move |h| async move { prep.prepare(h).await }).await?;
         let existing = match self.configured_agents_owned() {
             Ok(existing) => existing,
             Err(fault) => {
@@ -190,6 +238,13 @@ impl Host {
                     "missing Agent declaration for key {key}"
                 )));
             }
+        }
+        if grant_conflict(&self.configuration.snapshot().config, &loaded, &existing) {
+            cand.abort_processes().await?;
+            return Err(cfg_err(
+                FaultKind::HostConfigConflict,
+                "cannot grant automation access and change the same Agent in one reload",
+            ));
         }
         Ok((loaded, cand, existing))
     }

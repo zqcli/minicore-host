@@ -47,6 +47,7 @@ init = read()
 assert init['method'] == 'ext.initialize' and init['params']['ext_protocol_version'] == 4
 assert init['params']['instance_id'] == 42 and 'config_revision' not in init['params']
 assert 'ext.log' in init['params']['host_capabilities']
+assert 'automation' in init['params']['host_capabilities']
 assert init['params']['logging'] in ['none','own','host']
 assert 'HOME' not in os.environ and os.environ['FIXTURE_PUBLIC'] == 'ok'
 name = mode if mode in ['bash','bad.name'] else 'echo_test'
@@ -96,6 +97,38 @@ while True:
         continue
     if method == 'mixed':
         output(req)
+        continue
+    if method == 'reverse_burst':
+        burst = ''.join(json.dumps(dict(jsonrpc='2.0', id=str(i), method='turn.result'))+'\n'
+                        for i in range(24))
+        sys.stdout.write(burst)
+        sys.stdout.flush()
+        rejected = 0
+        forwarded = False
+        while rejected < 24 or not forwarded:
+            response = read()
+            if response.get('method') == 'forward_probe':
+                reply(response, ok=True)
+                forwarded = True
+                continue
+            assert response['id'] == str(rejected) and response['error']['data']['code'] == 1301
+            rejected += 1
+        reply(req, rejected=rejected)
+        continue
+    if method == 'reverse_probe':
+        send(method='turn.cancel', params={})
+        for name in ['turn.result', 'turn.cancel', 'session.get', 'future.method']:
+            send(id=name, method=name, params={})
+            response = read()
+            assert response['id'] == name and response['error']['code'] == -32000
+            assert response['error']['data']['type'] == 'HOST_LIFECYCLE_UNAVAILABLE'
+        for bad_id in [None, 7, -1, '', 'x'*129]:
+            send(id=bad_id, method='turn.result')
+            assert read()['error']['code'] == -32600
+        send(id='large', method='turn.cancel', params=dict(value='x'*(1024*1024)))
+        response = read()
+        assert response['id'] == 'large' and response['error']['code'] == -32600
+        reply(req, ok=True)
         continue
     if mode == 'raw' and method == '$/cancelRequest': continue
     if method == 'logs':
@@ -456,6 +489,54 @@ async fn callback_budget_and_reply_limit_exclude_lf() {
     assert!(!route.overloaded.is_cancelled());
     drop(route);
     transport.shutdown().await.unwrap();
+}
+
+#[test]
+fn only_driver_callbacks_use_the_turn_token_route() {
+    use protocol::{Incoming, RpcId, decode};
+    for method in ["turn.result", "turn.cancel", "turn.future", "session.get"] {
+        let wire = serde_json::to_vec(&json!({
+            "jsonrpc":"2.0", "id":"probe", "method": method, "params":{"callback_token":"fake"}
+        }))
+        .unwrap();
+        assert!(matches!(decode(&wire), Some(Incoming::HostRpc {
+            id: Some(RpcId::String(id)), method: name, params: Some(_), size
+        }) if id == "probe" && name == method && size == wire.len()));
+    }
+    assert!(matches!(
+        decode(br#"{"jsonrpc":"2.0","method":"turn.delta","params":{}}"#),
+        Some(Incoming::Callback(_, _))
+    ));
+}
+
+#[tokio::test]
+async fn unready_reverse_requests_are_rejected_without_interrupting_forward_calls() {
+    let transport = transport(ProcessLogMode::None).await;
+    let reply: Value = transport
+        .short_request("reverse_probe", &json!({}), None)
+        .await
+        .unwrap();
+    assert_eq!(reply, json!({"ok":true}));
+    let reply: Value = transport
+        .short_request("logs", &json!({}), None)
+        .await
+        .unwrap();
+    assert_eq!(reply, json!({"ok":true}));
+    transport.shutdown().await.unwrap();
+}
+
+#[test]
+fn automation_requires_its_own_grant() {
+    let declared: InitializeResult = serde_json::from_value(json!({
+        "ext_protocol_version": 4, "automation": {}
+    }))
+    .unwrap();
+    assert!(adapters::validate(&declared, &Default::default()).is_err());
+    let grants = serde_json::from_value(json!({
+        "automation":{"agents":[AgentId::new().unwrap()]}
+    }))
+    .unwrap();
+    adapters::validate(&declared, &grants).unwrap();
 }
 
 #[test]

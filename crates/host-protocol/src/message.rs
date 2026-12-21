@@ -88,17 +88,18 @@ impl SendMessage {
     }
 }
 
-/// Logical input channel separating human user input from inter-agent messages.
+/// Scheduling channel for accepted input.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InputChannel {
+    /// The main FIFO channel; this does not establish human provenance.
     User,
     Agent,
 }
 impl InputChannel {
     pub const fn from_source(source: &MessageSource) -> Self {
         match source {
-            MessageSource::User {} => Self::User,
+            MessageSource::User {} | MessageSource::Automation { .. } => Self::User,
             MessageSource::Agent { .. } => Self::Agent,
         }
     }
@@ -177,6 +178,9 @@ pub enum MessageSource {
         )]
         message_kind: Option<AgentMessageKind>,
     },
+    Automation {
+        automation_id: crate::ExtensionId,
+    },
 }
 
 impl MessageSource {
@@ -195,12 +199,31 @@ impl MessageSource {
         }
     }
 
+    pub fn automation(automation_id: crate::ExtensionId) -> Self {
+        Self::Automation { automation_id }
+    }
+
     pub fn channel(&self) -> InputChannel {
         InputChannel::from_source(self)
     }
 
+    pub const fn is_user(&self) -> bool {
+        matches!(self, Self::User {})
+    }
+
     pub fn is_agent(&self) -> bool {
         matches!(self, Self::Agent { .. })
+    }
+
+    pub const fn is_automation(&self) -> bool {
+        matches!(self, Self::Automation { .. })
+    }
+
+    pub fn automation_id(&self) -> Option<&crate::ExtensionId> {
+        match self {
+            Self::Automation { automation_id } => Some(automation_id),
+            _ => None,
+        }
     }
 }
 

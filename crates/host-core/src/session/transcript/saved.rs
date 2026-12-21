@@ -1,5 +1,7 @@
 //! Record projection DTOs and cold saved turn snapshot reads.
 use super::*;
+use crate::extensions::MAX_AUTOMATION_OUTBOUND_BYTES;
+use crate::session::history_projection::JsonByteBudget;
 use crate::{
     HistoryItemData, HistoryRecordData, SavedTurnTerminal, TurnHistoryItemData, TurnPartialData,
     TurnRecordData, TurnResultOrigin, TurnResultSnapshot, TurnTerminalData,
@@ -147,10 +149,11 @@ impl SessionController {
         caller: &CallerContext,
         id: &TurnId,
     ) -> Result<TurnResultSnapshot, Fault> {
+        self.access.ensure_live_connection(caller)?;
         if let Some(result) = self.retained_result_snapshot(caller, id)? {
             return Ok(result);
         }
-        let resident = self.read_state(caller, |s| {
+        let resident = self.read_visible(caller, AutomationMethod::TurnResult, |s| {
             let transcript = &s.transcript;
             Ok(transcript.records.as_ref().map(|records| {
                 (
@@ -170,6 +173,7 @@ impl SessionController {
                 }
             };
             let id = id.clone();
+            let automation = caller.is_automation();
             tokio::task::spawn_blocking(move || {
                 let records = confirmed_records(&records, flushed_position);
                 let tree = match tree {
@@ -179,7 +183,7 @@ impl SessionController {
                             .map_err(|e| err(FaultKind::SessionHistoryLoadFailed, e.to_string()))?,
                     ),
                 };
-                saved_rows(&id, records, &tree)
+                project_records(&id, records, &tree, automation)
             })
             .await
             .map_err(|_| saved_read_failed())?
@@ -201,41 +205,36 @@ impl SessionController {
                 )
             });
         diagnostic::emit(failed);
+        self.access.ensure_live_connection(caller)?;
         if let Some(result) = self.retained_result_snapshot(caller, id)? {
             return Ok(result);
         }
-        let rows = saved?;
-        let agent_id = rows
-            .iter()
-            .find_map(|r| r.execution.as_ref().map(|e| e.agent_id.clone()));
-        let (records, terminal) = project_records(id, rows);
-        let terminal = terminal.ok_or_else(|| {
+        let mut projection = saved?;
+        let terminal = projection.terminal.take().ok_or_else(|| {
             err(
                 FaultKind::SessionTurnNotFound,
                 "Turn is not available in this Session",
             )
         })?;
-        if let Some(result) = self.retained_result_snapshot(caller, id)? {
-            return Ok(result);
-        }
-        let mut identity = self.identity();
-        if let Some(agent_id) = agent_id {
-            identity.agent_id = agent_id;
-        } else {
-            // A journal entry without execution metadata has no unambiguous
-            // owner once its Session has changed hands or inherited history.
-            let state = self.lock();
-            if state.binding.binding_revision != 0 || state.info.forked_from.is_some() {
+        self.read_visible(caller, AutomationMethod::TurnResult, |state| {
+            let mut identity = self.identity();
+            if let Some(agent_id) = projection.agent_id.take() {
+                identity.agent_id = agent_id;
+            } else if state.binding.binding_revision != 0 || state.info.forked_from.is_some() {
+                // No unambiguous execution identity after rebind or inheritance.
                 return Err(err(
                     FaultKind::SessionHistoryLoadFailed,
                     "saved Turn has no execution identity",
                 ));
             }
-        }
-        Ok(TurnResultSnapshot {
-            session: identity,
-            turn_id: id.clone(),
-            origin: TurnResultOrigin::Saved { terminal, records },
+            projection.finish(TurnResultSnapshot {
+                session: identity,
+                turn_id: id.clone(),
+                origin: TurnResultOrigin::Saved {
+                    terminal,
+                    records: Vec::new(),
+                },
+            })
         })
     }
 }
@@ -247,50 +246,91 @@ fn saved_read_failed() -> Fault {
     )
 }
 
-fn saved_rows(
-    id: &TurnId,
-    records: &[HistoryRecord],
-    tree: &crate::storage::HistoryTree,
-) -> Result<Vec<HistoryRecordData>, Fault> {
-    records
-        .iter()
-        .filter(|record| record.entry.turn_id() == Some(id))
-        .map(|record| route_record(record, tree))
-        .collect()
+pub(in crate::session) struct TurnProjection {
+    agent_id: Option<AgentId>,
+    terminal: Option<SavedTurnTerminal>,
+    records: Vec<TurnRecordData>,
+    budget: Option<JsonByteBudget>,
+}
+
+impl TurnProjection {
+    pub(in crate::session) fn finish(
+        self,
+        mut snapshot: TurnResultSnapshot,
+    ) -> Result<TurnResultSnapshot, Fault> {
+        // The empty records array accounts for the brackets; the individual
+        // entries and separators have already been charged during projection.
+        if let Some(budget) = self.budget {
+            serde_json::to_writer(budget, &snapshot).map_err(turn_encoding_failed)?;
+        }
+        match &mut snapshot.origin {
+            TurnResultOrigin::Retained { records, .. }
+            | TurnResultOrigin::Saved { records, .. } => *records = self.records,
+        }
+        Ok(snapshot)
+    }
+}
+
+fn turn_encoding_failed(error: serde_json::Error) -> Fault {
+    if error.is_io() {
+        err(
+            FaultKind::HostObservationInvalid,
+            "automation turn.result response exceeds size budget",
+        )
+    } else {
+        err(FaultKind::SessionHistoryLoadFailed, error.to_string())
+    }
 }
 
 pub(in crate::session) fn project_records(
     id: &TurnId,
-    rows: impl IntoIterator<Item = HistoryRecordData>,
-) -> (Vec<TurnRecordData>, Option<SavedTurnTerminal>) {
-    let (mut records, mut terminal) = (Vec::new(), None);
-    for row in rows.into_iter().filter(|r| r.turn_id.as_ref() == Some(id)) {
-        match row.item {
-            HistoryItemData::Partial { partial } => {
-                records.push(TurnRecordData::Partial(TurnPartialData {
-                    position: row.position,
-                    recorded_at: row.recorded_at,
-                    response_index: row.response_index.expect("native partial response index"),
-                    partial,
-                }))
-            }
+    rows: &[HistoryRecord],
+    tree: &crate::storage::HistoryTree,
+    automation: bool,
+) -> Result<TurnProjection, Fault> {
+    let mut projection = TurnProjection {
+        agent_id: None,
+        terminal: None,
+        records: Vec::new(),
+        budget: automation.then_some(JsonByteBudget(MAX_AUTOMATION_OUTBOUND_BYTES)),
+    };
+    for record in rows.iter().filter(|r| r.entry.turn_id() == Some(id)) {
+        let row = route_record(record, tree)?;
+        if projection.agent_id.is_none() {
+            projection.agent_id = row.execution.map(|e| e.agent_id);
+        }
+        let item = match row.item {
+            HistoryItemData::Partial { partial } => TurnRecordData::Partial(TurnPartialData {
+                position: row.position,
+                recorded_at: row.recorded_at,
+                response_index: row.response_index.expect("native partial response index"),
+                partial,
+            }),
             HistoryItemData::TurnFinished {
                 terminal: facts, ..
             } => {
-                terminal = Some(SavedTurnTerminal {
+                projection.terminal = Some(SavedTurnTerminal {
                     position: row.position,
                     recorded_at: row.recorded_at,
                     terminal: facts,
-                })
+                });
+                continue;
             }
-            item => records.push(TurnRecordData::Item(TurnHistoryItemData {
+            item => TurnRecordData::Item(TurnHistoryItemData {
                 delegations: row.delegations,
                 position: row.position,
                 recorded_at: row.recorded_at,
                 response_index: row.response_index,
                 item,
-            })),
+            }),
+        };
+        if let Some(budget) = &mut projection.budget {
+            budget.0 = budget
+                .0
+                .saturating_sub(usize::from(!projection.records.is_empty()));
+            serde_json::to_writer(budget, &item).map_err(turn_encoding_failed)?;
         }
+        projection.records.push(item);
     }
-    (records, terminal)
+    Ok(projection)
 }

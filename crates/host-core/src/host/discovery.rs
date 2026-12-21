@@ -25,11 +25,17 @@ impl Host {
         self.agent(c, &t.agent_id)?.summary(c)
     }
     pub fn agent_details(&self, c: &CallerContext, t: &AgentRef) -> Result<AgentDetails, Fault> {
-        self.check_host(&t.host_id)?;
-        let a = self.agent(c, &t.agent_id)?;
+        self.check_agent_host(c, &t.host_id)?;
+        let a = self.agent_allowed(c, AutomationMethod::AgentGet, &t.agent_id)?;
         Ok(AgentDetails {
             info: a.info(c)?,
-            sessions: a.session_page(c, &SessionListRequest::default())?.items,
+            sessions: a
+                .session_page(
+                    c,
+                    &SessionListRequest::default(),
+                    AutomationMethod::AgentGet,
+                )?
+                .items,
         })
     }
     pub(super) fn discovery_info(
@@ -133,7 +139,7 @@ impl Host {
     ) -> Result<Option<SessionSummary>, Fault> {
         Ok(self
             .session(c, &t.into())?
-            .summary(c)?
+            .summary_for(c, AutomationMethod::SessionList)?
             .filter(|s| s.agent_id == t.agent_id))
     }
     pub fn list_sessions(
@@ -142,8 +148,9 @@ impl Host {
         t: &AgentRef,
         req: &SessionListRequest,
     ) -> Result<SessionListPage, Fault> {
-        self.check_host(&t.host_id)?;
-        self.agent(c, &t.agent_id)?.session_page(c, req)
+        self.check_agent_host(c, &t.host_id)?;
+        self.agent_allowed(c, AutomationMethod::SessionList, &t.agent_id)?
+            .session_page(c, req, AutomationMethod::SessionList)
     }
     pub fn sessions(&self, c: &CallerContext, t: &AgentRef) -> Result<Vec<SessionSummary>, Fault> {
         Ok(self

@@ -9,6 +9,7 @@ use minicore_host_runtime::diagnostics::{
 use tracing::Level;
 
 diagnostic_events! {
+    const AUTOMATION_FAILED: (Level::ERROR, Scope::Host, "host.owner", "host.automation_activation_failed", "Host could not activate automation for a published extension", ["extension_id", "generation"]);
     const AGENT_CREATED: (Level::INFO, Scope::Agent, "host.owner", "agent.created", "Agent published by its direct Host owner", ["mode", "phase"]);
     const AGENT_REMOVED: (Level::INFO, Scope::Host, "host.owner", "host.agent_removed", "Host removed its retired Agent from the direct owner index", ["mode", "phase"]);
     const SHUTDOWN_FAILED: (Level::ERROR, Scope::Host, "host.owner", "host.shutdown_failed", "Host could not join its owned shutdown work", ["mode", "phase"]);
@@ -66,6 +67,14 @@ impl Host {
         op: Option<OperationId>,
     ) -> Record {
         rec!(event(Level::INFO, Scope::Host, "host.owner", name, "Host lifecycle boundary", &["mode", "phase"]), self.d(op.as_ref(), None), "mode" => mn(m), "phase" => phase)
+    }
+    pub(super) fn automation_failure_record(
+        &self,
+        id: &ExtensionId,
+        generation: u64,
+        fault: &Fault,
+    ) -> Record {
+        rec!(AUTOMATION_FAILED, self.d(None, None).fault(fault), "extension_id" => id.as_str(), "generation" => generation)
     }
     pub(super) fn agent_created_record(&self, ctx: Context, m: StorageMode) -> Record {
         rec!(AGENT_CREATED, EventData::default().context(ctx), "mode" => mn(m), "phase" => "published")

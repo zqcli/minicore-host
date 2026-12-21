@@ -171,6 +171,7 @@ fn fixture(rounds: usize, persistent: bool) -> Fixture {
                 session_id.clone(),
                 agent_id.clone(),
                 SessionData {
+                    origin: SessionOrigin::User {},
                     tree_parent: None,
                     forked_from: None,
                     inherited_history_len: 0,
@@ -216,6 +217,7 @@ fn fixture(rounds: usize, persistent: bool) -> Fixture {
         Arc::new(AtomicBool::new(true)),
         0,
         store.clone(),
+        SessionOrigin::User {},
     );
     Fixture {
         _directory: directory,
@@ -488,7 +490,7 @@ async fn original_config_and_actual_indexes_survive_tool_only_empty_response_and
     assert!(reasoning.has_more);
     let (states, positions) = fixture
         .session
-        .observation_baseline(Some(&first), true, true)
+        .observation_baseline(Some(&first), true, true, None)
         .unwrap();
     let model_positions: BTreeMap<_, _> = positions
         .into_iter()
@@ -578,7 +580,7 @@ async fn original_config_and_actual_indexes_survive_tool_only_empty_response_and
     );
     let (states, _) = fixture
         .session
-        .observation_baseline(None, true, false)
+        .observation_baseline(None, true, false, None)
         .unwrap();
     for state in states {
         let wire = serde_json::to_value(state).unwrap();

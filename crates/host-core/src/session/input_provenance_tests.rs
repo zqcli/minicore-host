@@ -38,6 +38,7 @@ fn session(history: Vec<HistoryItem>) -> Arc<SessionController> {
         Arc::new(AtomicBool::new(true)),
         0,
         None,
+        SessionOrigin::User {},
     )
 }
 fn user(text: &str) -> UserHistory {
@@ -64,6 +65,29 @@ fn id(entry: &HistoryEntry) -> &MessageId {
     };
     message_id
 }
+#[tokio::test]
+async fn automation_is_labeled_without_rewriting_saved_input() {
+    let owner = session(vec![]);
+    let source = MessageSource::automation("fixture".parse().unwrap());
+    let entry = input("scheduled", source.clone(), None);
+    owner
+        .lock()
+        .replace_history_locked(test_history_records(&owner.id, [entry]))
+        .unwrap();
+    let history = compactor::prompt::RequestHistory::new(&owner.lock()).unwrap();
+    let messages = project(&history).await;
+    let ModelMessage::User(text) = messages.last().unwrap() else {
+        panic!("expected user-role input")
+    };
+    let (context, body) = input_context::decode(text);
+    assert_eq!(context.source, source);
+    assert_eq!(body, "[automation:fixture]\nscheduled");
+    let HistoryItem::User(user) = &history.test_raw()[0] else {
+        panic!("expected raw input")
+    };
+    assert_eq!(user.input.as_text(), "scheduled");
+}
+
 async fn project(history: &compactor::prompt::RequestHistory) -> Vec<ModelMessage> {
     let descriptor = ModelDescriptor::new(
         "test/model".parse().unwrap(),

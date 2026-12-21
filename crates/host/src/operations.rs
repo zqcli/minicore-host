@@ -143,9 +143,9 @@ macro_rules! operations {
         /// This route list is not a runtime capability negotiation.
         pub const SUPPORTED_METHODS: &[&str] = &[Method::EventsSubscribe.as_str(), $(Method::$method.as_str(),)+];
 
-        pub(crate) async fn dispatch(host: Arc<Host>, caller: CallerContext, method: &str, params: Value, id: &RpcId) -> Result<Vec<u8>, RpcError> {
+        pub(crate) async fn dispatch_bounded(host: Arc<Host>, caller: CallerContext, method: &str, params: Value, id: &RpcId, max_bytes: usize) -> Result<Vec<u8>, RpcError> {
             match method.parse::<Method>() {
-                $(Ok(Method::$method) => run::<$name>(host, caller, params, id).await,)+
+                $(Ok(Method::$method) => run::<$name>(host, caller, params, id, max_bytes).await,)+
                 Ok(Method::EventsSubscribe) => Err(RpcError::business(Fault::new(
                     FaultKind::HostMethodUnavailable, "this method is not implemented by the current adapter",
                 ))),
@@ -261,11 +261,22 @@ operations! {
     Unsubscribe, EventsUnsubscribe, UnsubscribeRequest => UnsubscribeResult, none, manual, |h, c, p| { h.events_unsubscribe(&c, &p) };
 }
 
+pub(crate) async fn dispatch(
+    host: Arc<Host>,
+    caller: CallerContext,
+    method: &str,
+    params: Value,
+    id: &RpcId,
+) -> Result<Vec<u8>, RpcError> {
+    dispatch_bounded(host, caller, method, params, id, usize::MAX).await
+}
+
 async fn run<O: Operation>(
     host: Arc<Host>,
     caller: CallerContext,
     params: Value,
     id: &RpcId,
+    max_bytes: usize,
 ) -> Result<Vec<u8>, RpcError> {
     let request: O = serde_json::from_value(params)
         .map_err(|_| protocol_error(-32602, "Invalid method parameters"))?;
@@ -273,7 +284,11 @@ async fn run<O: Operation>(
         .execute(host, caller)
         .await
         .map_err(RpcError::business)?;
-    encode_success(id, result)
+    if max_bytes == usize::MAX {
+        encode_success(id, result)
+    } else {
+        encode_bounded(&RpcResponse::success(id.clone(), result), max_bytes)
+    }
 }
 
 pub(crate) fn encode_success(id: &RpcId, result: impl Serialize) -> Result<Vec<u8>, RpcError> {
@@ -283,10 +298,75 @@ pub(crate) fn encode_success(id: &RpcId, result: impl Serialize) -> Result<Vec<u
         .map_err(|_| protocol_error(-32603, "Unable to encode the business result"))
 }
 
+struct BoundedJsonWriter {
+    buf: Vec<u8>,
+    limit: usize,
+}
+
+impl std::io::Write for BoundedJsonWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() > self.limit - self.buf.len() {
+            return Err(std::io::ErrorKind::FileTooLarge.into());
+        }
+        self.buf.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(crate) fn encode_bounded(value: &impl Serialize, limit: usize) -> Result<Vec<u8>, RpcError> {
+    let mut writer = BoundedJsonWriter {
+        buf: Vec::new(),
+        limit,
+    };
+    serde_json::to_writer(&mut writer, value).map_err(|error| match error.io_error_kind() {
+        Some(std::io::ErrorKind::FileTooLarge) => {
+            protocol_error(-32603, "Automation response exceeds frame limit")
+        }
+        _ => protocol_error(-32603, "Unable to encode the business result"),
+    })?;
+    Ok(writer.buf)
+}
+
 pub(crate) fn protocol_error(code: i64, message: &str) -> RpcError {
     RpcError {
         code,
         message: message.into(),
         data: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_encoding_includes_envelope_and_stops_before_serializing_the_tail() {
+        let id = RpcId::String("escaped\n".into());
+        let response = RpcResponse::success(id.clone(), "\"body\"");
+        let expected = encode_success(&id, "\"body\"").unwrap();
+        assert_eq!(encode_bounded(&response, expected.len()).unwrap(), expected);
+        assert_eq!(
+            encode_bounded(&response, expected.len() - 1)
+                .unwrap_err()
+                .code,
+            -32603
+        );
+
+        struct Unreachable;
+        impl Serialize for Unreachable {
+            fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+                panic!("serialization continued after frame overflow")
+            }
+        }
+        let result = ("x".repeat(1024), Unreachable);
+        assert_eq!(
+            encode_bounded(&RpcResponse::success(id, result), 128)
+                .unwrap_err()
+                .code,
+            -32603
+        );
     }
 }

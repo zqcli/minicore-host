@@ -1486,6 +1486,7 @@ async fn compaction_memory_releases_ram_on_unload_and_reloads_projection_without
         Arc::new(AtomicBool::new(true)),
         0,
         None,
+        SessionOrigin::User {},
     );
     session
         .backend
@@ -2317,6 +2318,7 @@ async fn automatic_compaction_preserves_bound_input_positions_and_cold_snapshot(
         Arc::new(AtomicBool::new(true)),
         0,
         None,
+        SessionOrigin::User {},
     );
     let cold_rows = cold
         .history_read(&connection.caller(), &request)

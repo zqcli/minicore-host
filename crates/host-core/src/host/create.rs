@@ -19,6 +19,11 @@ impl Host {
         c: &CallerContext,
         req: AgentCreate,
     ) -> Result<AgentCreateReceipt, Fault> {
+        if c.is_automation() {
+            return Err(crate::control::forbidden(
+                "automation connection is not allowed to call this operation",
+            ));
+        }
         self.accept_agent_creation(Some(c), req, None).await
     }
 
@@ -118,10 +123,15 @@ impl Host {
                 st.creations.insert(id.clone(), initial);
                 st.creating += 1;
                 let (owner, tid) = (Arc::clone(self), id.clone());
+                let origin = caller.map_or(SessionOrigin::User {}, CallerContext::session_origin);
                 let task = rt.spawn(
-                    async move { owner.run_agent_creation_task(tid, req, cctx, src, tx).await }
-                        .instrument(span.take().expect("span"))
-                        .with_subscriber(sub),
+                    async move {
+                        owner
+                            .run_agent_creation_task(tid, req, cctx, src, origin, tx)
+                            .await
+                    }
+                    .instrument(span.take().expect("span"))
+                    .with_subscriber(sub),
                 );
                 st.create_tasks.insert(id, task);
                 Ok(())
@@ -153,18 +163,20 @@ impl Host {
         req: AgentCreate,
         ctx: Context,
         src: Option<AgentConfigurationSource>,
+        origin: SessionOrigin,
         tx: oneshot::Sender<AgentCreateReceipt>,
     ) {
         let (key, mode) = (src.as_ref().map(|s| s.key.clone()), req.mode);
-        let outcome = AssertUnwindSafe(self.create_agent_work(id.clone(), req, ctx.clone(), src))
-            .catch_unwind()
-            .await
-            .unwrap_or_else(|_| {
-                Err((
-                    "agent_creation",
-                    ferr!(HostInternalUnexpected, "accepted Agent creation panicked"),
-                ))
-            });
+        let outcome =
+            AssertUnwindSafe(self.create_agent_work(id.clone(), req, ctx.clone(), src, origin))
+                .catch_unwind()
+                .await
+                .unwrap_or_else(|_| {
+                    Err((
+                        "agent_creation",
+                        ferr!(HostInternalUnexpected, "accepted Agent creation panicked"),
+                    ))
+                });
         let (receipt, diag) = match outcome {
             Ok(r) => (r, None),
             Err((phase, error)) => {
@@ -234,6 +246,7 @@ impl Host {
         req: AgentCreate,
         ctx: Context,
         src: Option<AgentConfigurationSource>,
+        origin: SessionOrigin,
     ) -> Result<AgentCreateReceipt, (&'static str, Fault)> {
         let (op, mode, cfg_creation) = (req.operation_id.clone(), req.mode, src.is_some());
         if !cfg_creation {
@@ -317,6 +330,7 @@ impl Host {
                 SessionOptions::default(),
                 req.initial_message,
                 cfg_creation,
+                origin,
             )
             .await;
         agent.finish_initial_creation();
@@ -348,9 +362,61 @@ impl Host {
         c: &CallerContext,
         req: SessionCreate,
     ) -> Result<SessionCreateReceipt, Fault> {
-        self.check_host(&req.target.host_id)?;
-        self.agent(c, &req.target.agent_id)?
+        self.check_agent_host(c, &req.target.host_id)?;
+        self.agent_allowed(c, AutomationMethod::SessionCreate, &req.target.agent_id)?
             .create_session_async(c, req)
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{UnusedResources, control::AutomationPolicy, extensions::ExtensionInstanceId};
+
+    #[tokio::test]
+    async fn automation_agent_create_is_denied_before_driver_resolution() {
+        let host = Host::memory(Arc::new(UnusedResources("no execution"))).unwrap();
+        let automation = host
+            .access
+            .connect_automation(
+                Arc::new(AutomationPolicy {
+                    id: "fixture".parse().unwrap(),
+                    agents: [AgentId::new().unwrap()].into(),
+                    allow_steer: false,
+                    allow_message_events: false,
+                    allow_output_events: false,
+                }),
+                0,
+                ExtensionInstanceId(1),
+            )
+            .unwrap();
+        let request = AgentCreate {
+            operation_id: OperationId::new().unwrap(),
+            name: "missing driver".into(),
+            mode: StorageMode::Memory,
+            config: AgentConfig {
+                source: AgentSource::External("missing".parse().unwrap()),
+                ..AgentConfig::default()
+            },
+            initial_message: None,
+        };
+        let denied = host
+            .create_agent_async(&automation.caller(), request.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(denied.kind(), Some(FaultKind::HostAccessForbidden));
+        assert_eq!(denied.code(), 1004);
+        let human = host.connect().unwrap();
+        let missing = host
+            .create_agent_async(&human.caller(), request)
+            .await
+            .unwrap_err();
+        assert_eq!(missing.kind(), Some(FaultKind::AgentConfigInvalid));
+        assert!(
+            missing
+                .message()
+                .contains("driver missing is not registered")
+        );
     }
 }

@@ -35,6 +35,7 @@ impl SessionController {
             enabled,
             agent_lifecycle_epoch,
             Some(store.clone()),
+            record.data.origin.clone(),
         );
         let mutable = Arc::get_mut(&mut owner).expect("new unpublished Session");
         *mutable.root_lease.get_mut().expect("lease poisoned") = Some(Arc::new(store.clone()));

@@ -36,6 +36,7 @@ pub struct AgentInfo {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionInfo {
+    pub origin: SessionOrigin,
     pub binding_revision: BindingRevision,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_reconcile_operation_id: Option<OperationId>,

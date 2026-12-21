@@ -14,6 +14,7 @@ pub(super) enum CreationOrigin {
 }
 
 struct PreparedSession {
+    session_origin: SessionOrigin,
     cfg_creation: bool,
     id: SessionId,
     mode: StorageMode,
@@ -58,6 +59,7 @@ impl AgentOwner {
             opts,
             req.initial_message,
             CreationOrigin::SessionRequest,
+            c.session_origin(),
             None,
         )
         .await
@@ -68,15 +70,17 @@ impl AgentOwner {
         opts: SessionOptions,
         msg: Option<MessageInput>,
         cfg_creation: bool,
+        session_origin: SessionOrigin,
     ) -> Result<SessionCreateReceipt, Fault> {
         let origin = if cfg_creation {
             CreationOrigin::ConfigurationCreation
         } else {
             CreationOrigin::AgentCreation
         };
-        self.create_session_internal(None, op, opts, msg, origin, None)
+        self.create_session_internal(None, op, opts, msg, origin, session_origin, None)
             .await
     }
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn create_session_internal(
         self: &Arc<Self>,
         caller: Option<&CallerContext>,
@@ -84,6 +88,7 @@ impl AgentOwner {
         opts: SessionOptions,
         msg: Option<MessageInput>,
         origin: CreationOrigin,
+        session_origin: SessionOrigin,
         fork: Option<SessionForkSeed>,
     ) -> Result<SessionCreateReceipt, Fault> {
         let m = msg.as_ref();
@@ -102,6 +107,13 @@ impl AgentOwner {
         };
         let mut span = Some(ctx.span());
         let accepted = (|| {
+            if let Some(policy) = caller.and_then(CallerContext::automation_policy)
+                && (!policy.allows_agent(&self.id)
+                    || opts.overrides.as_ref().is_some_and(|ov| !ov.0.is_empty())
+                    || msg.is_some())
+            {
+                return Err(forbidden("automation cannot create this Session"));
+            }
             if fork.is_none() && source.is_external() {
                 self.resources_owned()?.current()?.ensure_driver(&source)?;
             }
@@ -111,6 +123,7 @@ impl AgentOwner {
                     opts,
                     msg,
                     origin,
+                    session_origin,
                     fork,
                     &source,
                     ctx.clone(),
@@ -118,7 +131,10 @@ impl AgentOwner {
                 )
             };
             match caller {
-                Some(c) => self.access.accept_business(c, accept),
+                Some(c) => {
+                    self.access
+                        .accept_business_allowed(c, AutomationMethod::SessionCreate, accept)
+                }
                 None => accept(),
             }
         })();
@@ -141,6 +157,7 @@ impl AgentOwner {
         opts: SessionOptions,
         msg: Option<MessageInput>,
         origin: CreationOrigin,
+        session_origin: SessionOrigin,
         fork: Option<SessionForkSeed>,
         source: &AgentSource,
         ctx: Context,
@@ -206,6 +223,7 @@ impl AgentOwner {
             ),
         };
         let prep = PreparedSession {
+            session_origin,
             cfg_creation,
             id: id.clone(),
             mode,
@@ -366,6 +384,7 @@ impl AgentOwner {
                 prep.agent_revision,
                 prep.config,
                 prep.prompt_inheritance,
+                prep.session_origin,
                 prep.fork,
             )
             .await

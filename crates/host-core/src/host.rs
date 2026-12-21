@@ -1,12 +1,13 @@
 use crate::ResourceResolver;
 use crate::agent::AgentOwner;
 use crate::configuration::{ConfigurationOwner, HostConfig, PreparedHostConfiguration};
-use crate::control::{CallerContext, ConnectionHandle, ConnectionRegistry};
+use crate::control::{AutomationMethod, CallerContext, ConnectionHandle, ConnectionRegistry};
 use crate::session::{SessionController, SessionSubscription};
 use crate::storage::{HostRecord, HostStore};
 use crate::types::*;
 use minicore_host_protocol::*;
 
+mod automation;
 mod collaboration;
 mod configuration;
 mod configuration_directory;
@@ -115,6 +116,7 @@ impl Host {
         owner
             .lifecycle_record("host.started", "running", StorageMode::Memory, None)
             .emit();
+        owner.activate_automation_extensions();
         Ok(owner)
     }
     fn construct(
@@ -313,7 +315,8 @@ impl Host {
         caller: &CallerContext,
         request: SendMessage,
     ) -> Result<MessageAccepted, Fault> {
-        let session = self.session(caller, &request.target)?;
+        let session =
+            self.session_allowed(caller, AutomationMethod::MessageSend, &request.target)?;
         let source = match caller.source() {
             MessageSource::Agent {
                 source: sender_ref, ..

@@ -27,6 +27,21 @@ use minicore_host_protocol::{
 use minicore_host_runtime::{HistoryItem, LoopId, history::UserMessageKind, prompt::PromptError};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Count serialized bytes without building a second copy of the response.
+pub(crate) struct JsonByteBudget(pub(crate) usize);
+impl std::io::Write for JsonByteBudget {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_sub(bytes.len())
+            .ok_or(std::io::ErrorKind::FileTooLarge)?;
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum ProjectionScope {
     PriorToTurn { end_record_exclusive: usize },

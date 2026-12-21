@@ -186,6 +186,58 @@ async fn cold_page(
 }
 
 #[tokio::test]
+async fn automation_history_bounds_encoded_bytes_from_each_edge_without_skipping_rows() {
+    let (fixture, _) = seed_cold_turns(5, Some("\n".repeat(150 * 1024)));
+    let connection = automation_connection(&fixture);
+    let caller = connection.caller();
+    for direction in [HistoryDirection::Forward, HistoryDirection::Backward] {
+        let mut request = HistoryReadRequest {
+            direction,
+            cursor: None,
+            limit: 5,
+        };
+        let expected = match direction {
+            HistoryDirection::Forward => [0..2, 2..4, 4..5],
+            HistoryDirection::Backward => [3..5, 1..3, 0..1],
+        };
+        for positions in expected {
+            let (page, cursor) = fixture
+                .session
+                .history_read_with_cursor(&caller, &request)
+                .await
+                .unwrap();
+            assert!(serde_json::to_vec(&page).unwrap().len() <= 768 * 1024);
+            assert_eq!(page.data.upper_bound, 5);
+            assert!(page.data.items.iter().map(|r| r.position).eq(positions));
+            assert_eq!(
+                page.data.next_cursor,
+                cursor.after(page.data.items.len()).unwrap()
+            );
+            request.cursor = page.data.next_cursor;
+        }
+        assert!(request.cursor.is_none());
+    }
+}
+
+#[tokio::test]
+async fn oversized_history_record_is_an_explicit_error_only_for_automation() {
+    let (fixture, _) = seed_cold_turns(1, Some("x".repeat(768 * 1024)));
+    let connection = automation_connection(&fixture);
+    let request = HistoryReadRequest {
+        direction: HistoryDirection::Forward,
+        cursor: None,
+        limit: 1,
+    };
+    let fault = fixture
+        .session
+        .history_read(&connection.caller(), &request)
+        .await
+        .unwrap_err();
+    assert_eq!(fault.kind(), Some(FaultKind::SessionHistoryLoadFailed));
+    assert_eq!(read(&fixture).await.len(), 1);
+}
+
+#[tokio::test]
 async fn cold_history_prefetch_reads_the_adjacent_window_in_both_directions() {
     let count = 600;
     let (fixture, backend) = seed_cold_turns(count, None);

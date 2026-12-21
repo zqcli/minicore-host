@@ -1,6 +1,6 @@
 use crate::MemoryHistory;
 use crate::configuration::OwnerResources;
-use crate::control::{CallerContext, ConnectionRegistry};
+use crate::control::{AutomationMethod, CallerContext, ConnectionRegistry, forbidden};
 use crate::session::SessionController;
 use crate::storage::{AgentRecord, AgentStore, PromptInheritance};
 use crate::types::AgentInfo;
@@ -188,13 +188,30 @@ impl AgentOwner {
         self
     }
     pub(crate) fn info(&self, caller: &CallerContext) -> Result<AgentInfo, Fault> {
-        self.access.read(caller, || {
-            Ok(self
-                .state
-                .lock()
-                .expect("Agent mutex poisoned")
-                .info
-                .clone())
+        self.read_for(caller, AutomationMethod::AgentGet, || {
+            self.lock_state().info.clone()
+        })
+    }
+    pub(crate) fn automation_eligible(&self) -> bool {
+        let state = self.lock_state();
+        state.info.mode == StorageMode::Persistent
+            && state.info.deletion.is_none()
+            && !state.deleting
+    }
+    fn read_for<T>(
+        &self,
+        caller: &CallerContext,
+        method: AutomationMethod,
+        read: impl FnOnce() -> T,
+    ) -> Result<T, Fault> {
+        self.access.read_allowed(caller, method, || {
+            if caller
+                .automation_policy()
+                .is_some_and(|p| !p.allows_agent(&self.id))
+            {
+                return Err(forbidden("agent is not accessible to this automation"));
+            }
+            Ok(read())
         })
     }
     pub(crate) fn session(&self, id: &SessionId) -> Result<Arc<SessionController>, Fault> {

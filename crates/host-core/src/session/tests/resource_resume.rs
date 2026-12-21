@@ -87,6 +87,7 @@ impl RecoveryFixture {
                 id,
                 agent_id,
                 SessionData {
+                    origin: SessionOrigin::User {},
                     tree_parent: None,
                     forked_from: None,
                     inherited_history_len: 0,
@@ -135,6 +136,7 @@ impl RecoveryFixture {
                 enabled,
                 0,
                 None,
+                SessionOrigin::User {},
             )
         };
         Self {

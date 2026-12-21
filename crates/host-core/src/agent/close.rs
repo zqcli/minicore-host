@@ -30,6 +30,23 @@ impl AgentOwner {
         id: &SessionId,
         request: SessionCloseRequest,
     ) -> Result<SessionCloseReceipt, Fault> {
+        let policy = caller.automation_policy().map(AsRef::as_ref);
+        let checked = if let Some(policy) = policy {
+            if !matches!(request.binding, BindingExpectation::Revision { .. })
+                || !policy.allows_agent(&self.id)
+            {
+                return Err(forbidden("automation cannot close this session"));
+            }
+            let child = self
+                .session(id)
+                .map_err(|_| forbidden("automation cannot close this session"))?;
+            if !child.is_automation_visible_for(policy) {
+                return Err(forbidden("automation cannot close this session"));
+            }
+            Some(child)
+        } else {
+            None
+        };
         let operation = request.operation_id.clone();
         let persistent = self.store().is_some();
         let durable_usage = self.access.host_owned().is_ok_and(|h| h.usage_is_durable());
@@ -44,39 +61,48 @@ impl AgentOwner {
             None
         };
         let mut diagnostics = Vec::new();
-        let accepted = self.access.accept_execution(caller, || {
-            let (child, first) = {
-                let mut state = self.lock_state();
-                if state.deleting {
-                    return Err(Fault::new(
-                        FaultKind::AgentLifecycleUnavailable,
-                        "Agent deletion has fenced new external close requests",
-                    ));
-                }
-                if state.deleting_sessions.contains(id) {
-                    return Err(Fault::new(
-                        FaultKind::SessionBusy,
-                        "Session deletion already owns its cleanup",
-                    ));
-                }
-                let child = self.session(id)?;
-                (child, state.close_running.insert(id.clone()))
-            };
-            let receipt = match child.begin_close_owned(request.operation_id, request.binding) {
-                Ok((receipt, records)) => {
-                    diagnostics.extend(records);
-                    receipt
-                }
-                Err(error) => {
-                    if first {
-                        self.lock_state().close_running.remove(id);
-                    }
-                    return Err(error);
-                }
-            };
-            self.lock_state().closing.insert(id.clone());
-            Ok((child, first, receipt))
-        });
+        let accepted =
+            self.access
+                .accept_execution_allowed(caller, AutomationMethod::SessionClose, || {
+                    let (child, first) = {
+                        let mut state = self.lock_state();
+                        if state.deleting {
+                            return Err(Fault::new(
+                                FaultKind::AgentLifecycleUnavailable,
+                                "Agent deletion has fenced new external close requests",
+                            ));
+                        }
+                        if state.deleting_sessions.contains(id) {
+                            return Err(Fault::new(
+                                FaultKind::SessionBusy,
+                                "Session deletion already owns its cleanup",
+                            ));
+                        }
+                        let child = match checked {
+                            Some(child) => child,
+                            None => self.session(id)?,
+                        };
+                        (child, state.close_running.insert(id.clone()))
+                    };
+                    let receipt = match child.begin_close_owned(
+                        request.operation_id,
+                        request.binding,
+                        policy,
+                    ) {
+                        Ok((receipt, records)) => {
+                            diagnostics.extend(records);
+                            receipt
+                        }
+                        Err(error) => {
+                            if first {
+                                self.lock_state().close_running.remove(id);
+                            }
+                            return Err(error);
+                        }
+                    };
+                    self.lock_state().closing.insert(id.clone());
+                    Ok((child, first, receipt))
+                });
         crate::diagnostics::emit(diagnostics);
         let (child, first, receipt) = accepted?;
         child.close_external_session_owned();

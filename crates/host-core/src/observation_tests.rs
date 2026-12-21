@@ -1,7 +1,11 @@
 use super::*;
+use crate::control::{AutomationMethod, AutomationPolicy, ConnectionHandle};
+use crate::extensions::ExtensionInstanceId;
 use minicore_host_runtime::model::{
     AssistantPart, ModelFinishReason, ModelTiming, ReasoningPreference, Usage,
 };
+use std::collections::BTreeSet;
+use tokio::sync::mpsc;
 
 #[test]
 fn model_response_data_projects_model_and_timing_and_deserializes_legacy_json() {
@@ -49,19 +53,19 @@ fn rebind_keeps_session_stream_and_routes_agent_membership() {
     let session_id = SessionId::new().unwrap();
     let old = AgentId::new().unwrap();
     let new = AgentId::new().unwrap();
-    let hub = ObservationHub::new(host_id.clone(), incarnation.clone());
+    let registry = ConnectionRegistry::new(host_id.clone(), incarnation.clone());
+    let hub = &registry.observation;
+    let local = registry.connect().unwrap();
     let subscribe = |scope| {
-        let (tx, rx) = mpsc::unbounded_channel();
-        hub.subscriptions.lock().unwrap().insert(
-            SubscriptionId::new().unwrap(),
-            Registration(
-                1,
+        hub.register(
+            &local.caller(),
+            &registry,
+            SubscribeRequest {
                 scope,
-                BTreeSet::from([EventCategory::State, EventCategory::Message]),
-                tx,
-            ),
-        );
-        rx
+                categories: BTreeSet::from([EventCategory::State, EventCategory::Message]),
+            },
+        )
+        .unwrap()
     };
     let agent = |id: &AgentId| {
         subscribe(SubscriptionScope::Agent {
@@ -133,8 +137,10 @@ fn rebind_keeps_session_stream_and_routes_agent_membership() {
     for event in &events {
         hub.publish(event.clone());
     }
-    let verify = |mut rx: mpsc::UnboundedReceiver<ObservationNotification>,
-                  expected: &[ObservationEvent]| {
+    let verify = |mut sub: EventSubscription, expected: &[ObservationEvent]| {
+        let Receiver::Unbounded(rx) = &mut sub.receiver else {
+            panic!("expected local subscription");
+        };
         for event in expected {
             let ObservationNotification::Event(push) = rx.try_recv().unwrap() else {
                 panic!("unexpected resync")
@@ -153,4 +159,296 @@ fn rebind_keeps_session_stream_and_routes_agent_membership() {
     verify(before, &events[..2]);
     verify(after, &events[2..]);
     verify(unrelated, &[]);
+}
+
+fn automation(registry: &Arc<ConnectionRegistry>, agent: &AgentId) -> ConnectionHandle {
+    let policy = AutomationPolicy {
+        id: "observer".parse().unwrap(),
+        agents: BTreeSet::from([agent.clone()]),
+        allow_steer: false,
+        allow_message_events: false,
+        allow_output_events: true,
+    };
+    registry
+        .connect_automation(Arc::new(policy), 1, ExtensionInstanceId(2))
+        .unwrap()
+}
+fn subscribe_output(
+    registry: &Arc<ConnectionRegistry>,
+    caller: &CallerContext,
+    agent: &AgentId,
+) -> EventSubscription {
+    registry
+        .read_allowed(caller, AutomationMethod::EventsSubscribe, || {
+            registry.observation.register(
+                caller,
+                registry,
+                SubscribeRequest {
+                    scope: SubscriptionScope::Agent {
+                        host_id: registry.observation.host_id.clone(),
+                        agent_id: agent.clone(),
+                    },
+                    categories: BTreeSet::from([EventCategory::State, EventCategory::Output]),
+                },
+            )
+        })
+        .unwrap()
+}
+fn output(hub: &ObservationHub, agent: &AgentId, text: String) -> ObservationEvent {
+    ObservationEvent::Activity(ActivityEvent::ModelOutput {
+        source: ModelOutputIdentity {
+            turn: TurnIdentity {
+                session: SessionIdentity {
+                    host_id: hub.host_id.clone(),
+                    host_incarnation: hub.incarnation.clone(),
+                    agent_id: agent.clone(),
+                    session_id: SessionId::new().unwrap(),
+                },
+                turn_id: TurnId::new().unwrap(),
+                load_id: None,
+            },
+            response_index: 0,
+        },
+        data: OutputDelta {
+            channel: "text".into(),
+            start: 0,
+            end: text.len() as u64,
+            text,
+        },
+    })
+}
+
+#[tokio::test]
+async fn automation_filters_scope_membership_and_hidden_sessions_and_masks_foreign_ids() {
+    let registry = ConnectionRegistry::new(HostId::new().unwrap(), HostIncarnation::new().unwrap());
+    let hub = &registry.observation;
+    let agent = AgentId::new().unwrap();
+    let other = AgentId::new().unwrap();
+    let conn = automation(&registry, &agent);
+    let caller = conn.caller();
+    let scope = |agent_id: &AgentId| SubscriptionScope::Agent {
+        host_id: hub.host_id.clone(),
+        agent_id: agent_id.clone(),
+    };
+    for (scope, cat) in [
+        (
+            SubscriptionScope::Host {
+                host_id: hub.host_id.clone(),
+            },
+            EventCategory::State,
+        ),
+        (scope(&other), EventCategory::State),
+        (scope(&agent), EventCategory::Message),
+        (scope(&agent), EventCategory::Interaction),
+    ] {
+        let request = SubscribeRequest {
+            scope,
+            categories: BTreeSet::from([cat]),
+        };
+        assert_eq!(
+            hub.register(&caller, &registry, request)
+                .err()
+                .unwrap()
+                .kind(),
+            Some(FaultKind::HostAccessForbidden)
+        );
+    }
+    let mut sub = subscribe_output(&registry, &caller, &agent);
+    let local = registry.connect().unwrap();
+    let mut normal = subscribe_output(&registry, &local.caller(), &agent);
+    let foreign = &normal.result().subscription_id;
+    let missing = SubscriptionId::new().unwrap();
+    for id in [foreign, &missing] {
+        assert!(!hub.unsubscribe(&caller, id).unwrap().ended);
+    }
+    assert!(hub.is_subscription_active(foreign));
+    assert_eq!(
+        hub.unsubscribe(&local.caller(), &sub.result().subscription_id)
+            .unwrap_err()
+            .kind(),
+        Some(FaultKind::HostAccessInvalid)
+    );
+    hub.publish_scoped(
+        ObservationEvent::State(StateEvent::Membership(SessionMembershipChanged {
+            host_id: hub.host_id.clone(),
+            host_incarnation: hub.incarnation.clone(),
+            agent_id: agent.clone(),
+            session_id: SessionId::new().unwrap(),
+            binding_revision: 2,
+            change: SessionMembershipChangeKind::Entered {
+                from_agent_id: other.clone(),
+            },
+        })),
+        true,
+    );
+    hub.publish_scoped(output(hub, &agent, "hidden".into()), false);
+    hub.publish(output(hub, &agent, "unscoped".into()));
+    hub.publish_scoped(output(hub, &other, "unrelated".into()), true);
+    hub.publish_scoped(output(hub, &agent, "visible".into()), true);
+    let Some(ObservationNotification::Event(push)) = sub.recv().await.unwrap() else {
+        panic!("missing output");
+    };
+    assert!(
+        matches!(push.event, ObservationEvent::Activity(ActivityEvent::ModelOutput { data, .. }) if data.text == "visible")
+    );
+    hub.publish_scoped(output(hub, &agent, "queued".into()), true);
+    let fault = Fault::new(
+        FaultKind::HostObservationResyncRequired,
+        "visibility changed",
+    );
+    assert!(
+        hub.resync_automation_agent(&other, fault.clone())
+            .is_empty()
+    );
+    assert!(hub.is_subscription_active(&sub.result().subscription_id));
+    crate::diagnostics::emit(hub.resync_automation_agent(&agent, fault.clone()));
+    assert!(!hub.is_subscription_active(&sub.result().subscription_id));
+    assert_eq!(sub.try_pop_terminated().unwrap().fault, fault);
+    assert!(sub.recv().await.unwrap().is_none());
+    assert!(hub.is_subscription_active(foreign));
+    assert!(matches!(
+        normal.recv().await.unwrap(),
+        Some(ObservationNotification::Event(_))
+    ));
+}
+
+#[tokio::test]
+async fn bounded_overflow_discards_backlog_and_delivers_exactly_one_resync() {
+    let registry = ConnectionRegistry::new(HostId::new().unwrap(), HostIncarnation::new().unwrap());
+    let hub = &registry.observation;
+    let agent = AgentId::new().unwrap();
+    let conn = automation(&registry, &agent);
+    for (text, accepted) in [
+        ("small".into(), MAX_AUTOMATION_SUB_EVENTS),
+        ("x".repeat(800_000), 2),
+        ("\"".repeat(MAX_AUTOMATION_FRAME_BYTES / 2), 0),
+    ] {
+        let mut sub = subscribe_output(&registry, &conn.caller(), &agent);
+        let id = sub.result().subscription_id.clone();
+        let event = output(hub, &agent, text);
+        if accepted > 0 {
+            hub.publish_scoped(event.clone(), true);
+            assert!(matches!(
+                sub.recv().await.unwrap(),
+                Some(ObservationNotification::Event(_))
+            ));
+        }
+        for _ in 0..accepted {
+            hub.publish_scoped(event.clone(), true);
+        }
+        assert!(hub.is_subscription_active(&id));
+        hub.publish_scoped(event, true);
+        assert!(!hub.is_subscription_active(&id));
+        let Some(ObservationNotification::ResyncRequired(note)) = sub.recv().await.unwrap() else {
+            panic!("missing resync");
+        };
+        assert_eq!(note.subscription_id, id);
+        assert_eq!(
+            note.fault.kind(),
+            Some(FaultKind::HostObservationResyncRequired)
+        );
+        assert!(sub.recv().await.unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn resync_diagnostics_wait_for_owner_release_and_terminal_delivery() {
+    use futures_util::FutureExt;
+    let registry = ConnectionRegistry::new(HostId::new().unwrap(), HostIncarnation::new().unwrap());
+    let hub = &registry.observation;
+    let agent = AgentId::new().unwrap();
+    let conn = automation(&registry, &agent);
+    let caller = conn.caller();
+    let mut overflow = subscribe_output(&registry, &caller, &agent);
+    let mut baseline = subscribe_output(&registry, &caller, &agent);
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let mut options = Options::new("observation-test");
+    options.output = Output::File(file.path().into());
+    let (dispatch, guard) = prepare(options).unwrap();
+    let verify = |captured: Option<Vec<u8>>, sub: &EventSubscription| {
+        let row: serde_json::Value = serde_json::from_slice(&captured.unwrap()).unwrap();
+        assert_eq!(row["event"], "observation.resync_required");
+        assert_eq!(
+            row["attributes"]["subscription_id"],
+            sub.result().subscription_id.as_str()
+        );
+    };
+    tracing::dispatcher::with_default(&dispatch, || {
+        let event = output(hub, &agent, "small".into());
+        let (_, captured) = capture_emitted_record(|| {
+            registry
+                .accept_internal_owned(|| {
+                    for _ in 0..=MAX_AUTOMATION_SUB_EVENTS {
+                        hub.publish_scoped(event.clone(), true);
+                    }
+                    assert!(baseline.try_pop_terminated().is_some());
+                    Ok(())
+                })
+                .unwrap();
+        });
+        assert!(captured.is_none());
+        let (note, captured) =
+            capture_emitted_record(|| overflow.recv().now_or_never().unwrap().unwrap());
+        assert!(matches!(
+            note,
+            Some(ObservationNotification::ResyncRequired(_))
+        ));
+        verify(captured, &overflow);
+
+        let mut visibility = subscribe_output(&registry, &caller, &agent);
+        let fault = Fault::new(
+            FaultKind::HostObservationResyncRequired,
+            "visibility changed",
+        );
+        let (records, captured) = capture_emitted_record(|| {
+            registry
+                .accept_internal_owned(|| Ok(hub.resync_automation_agent(&agent, fault)))
+                .unwrap()
+        });
+        assert!(captured.is_none());
+        assert_eq!(records.len(), 1);
+        let (_, captured) = capture_emitted_record(|| crate::diagnostics::emit(records));
+        verify(captured, &visibility);
+        let (note, captured) =
+            capture_emitted_record(|| visibility.recv().now_or_never().unwrap().unwrap());
+        assert!(matches!(
+            note,
+            Some(ObservationNotification::ResyncRequired(_))
+        ));
+        assert!(captured.is_none(), "visibility failure logged twice");
+    });
+    assert_eq!(
+        guard.shutdown(std::time::Duration::from_secs(2)),
+        ShutdownOutcome::Flushed
+    );
+}
+
+#[tokio::test]
+async fn bounded_unsubscribe_and_revocation_drop_pending_output() {
+    let registry = ConnectionRegistry::new(HostId::new().unwrap(), HostIncarnation::new().unwrap());
+    let hub = &registry.observation;
+    let agent = AgentId::new().unwrap();
+    let conn = automation(&registry, &agent);
+    let mut unsub = subscribe_output(&registry, &conn.caller(), &agent);
+    let mut revoked = subscribe_output(&registry, &conn.caller(), &agent);
+    hub.publish_scoped(output(hub, &agent, "unread".into()), true);
+    assert!(
+        hub.unsubscribe(&conn.caller(), &unsub.result().subscription_id)
+            .unwrap()
+            .ended
+    );
+    assert!(unsub.recv().await.unwrap().is_none());
+    let mut waiting = subscribe_output(&registry, &conn.caller(), &agent);
+    let mut pending = Box::pin(waiting.recv());
+    assert!(futures_util::poll!(&mut pending).is_pending());
+    registry.revoke_automation_instance(1, ExtensionInstanceId(2));
+    assert_eq!(
+        pending.await.unwrap_err().kind(),
+        Some(FaultKind::HostAccessInvalid)
+    );
+    assert!(!hub.is_subscription_active(&revoked.result().subscription_id));
+    assert_eq!(
+        revoked.recv().await.unwrap_err().kind(),
+        Some(FaultKind::HostAccessInvalid)
+    );
 }

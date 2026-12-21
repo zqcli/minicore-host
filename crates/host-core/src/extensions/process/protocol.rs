@@ -17,6 +17,7 @@ pub(crate) fn host_capabilities() -> Vec<String> {
         "driver.dynamic_prompt_fragments",
         "ext.log",
         "model.provider",
+        "automation",
     ]
     .map(String::from)
     .into()
@@ -47,6 +48,8 @@ pub struct InitializeResult {
     pub driver: Option<DriverCaps>,
     #[serde(default)]
     pub model_provider: Option<ModelProviderCaps>,
+    #[serde(default)]
+    pub automation: Option<AutomationCaps>,
 }
 
 fn no_resume() -> minicore_host_protocol::ExternalResumeCapability {
@@ -77,6 +80,9 @@ pub struct DriverCaps {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ModelProviderCaps {}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AutomationCaps {}
 
 // Deserialization uses the runtime's checked ToolName, description and schema.
 pub type ProcessToolDecl = ToolSpec;
@@ -167,6 +173,7 @@ struct Envelope {
 pub(super) enum RpcId {
     Number(u64),
     String(String),
+    Invalid(Value),
 }
 
 pub(super) struct Callback {
@@ -178,12 +185,37 @@ pub(super) struct Callback {
 pub(super) enum Incoming {
     ModelEvent(Box<RawValue>, usize),
     Callback(Callback, usize),
+    HostRpc {
+        id: Option<RpcId>,
+        method: String,
+        params: Option<Box<RawValue>>,
+        size: usize,
+    },
     Log(Option<Box<RawValue>>),
     Response {
         id: u64,
         result: Result<Box<RawValue>, RpcError>,
     },
     Output(OutputParams),
+}
+
+fn is_driver_callback(method: &str) -> bool {
+    matches!(
+        method,
+        "turn.delta"
+            | "turn.remote_session"
+            | "turn.observed_tool_start"
+            | "turn.observed_tool_output"
+            | "turn.observed_tool_finish"
+            | "turn.request_approval"
+            | "turn.execute_host_tool"
+            | "turn.context_usage"
+            | "turn.title"
+            | "turn.external_compaction"
+            | "turn.wave_finish"
+            | "turn.claim_steering"
+            | "turn.try_complete"
+    )
 }
 
 pub(super) fn decode(bytes: &[u8]) -> Option<Incoming> {
@@ -213,16 +245,25 @@ pub(super) fn decode(bytes: &[u8]) -> Option<Incoming> {
         (None, Some("tool.output"), Some(params), None, None) => serde_json::from_str(params.get())
             .ok()
             .map(Incoming::Output),
-        (id, Some(method), Some(params), None, None) if method.starts_with("turn.") => {
+        (id, Some(method), params, None, None) if is_driver_callback(method) => {
+            if matches!(id, Some(RpcId::Invalid(_))) {
+                return None;
+            }
             Some(Incoming::Callback(
                 Callback {
                     id,
-                    method: method.to_owned(),
-                    params,
+                    method: frame.method?,
+                    params: params.unwrap_or_default(),
                 },
                 bytes.len(),
             ))
         }
+        (id, Some(_), params, None, None) => Some(Incoming::HostRpc {
+            id,
+            method: frame.method?,
+            params,
+            size: bytes.len(),
+        }),
         _ => None,
     }
 }

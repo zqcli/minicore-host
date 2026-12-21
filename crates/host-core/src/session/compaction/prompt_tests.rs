@@ -137,6 +137,10 @@ fn authoritative_directive_filters_agent_results_and_peers_by_session_role() {
         None
     ));
     assert!(!is_authoritative_directive(Some(&child_result), None));
+    assert!(!is_authoritative_directive(
+        Some(&MessageSource::automation("fixture".parse().unwrap())),
+        None,
+    ));
     assert!(!is_authoritative_directive(Some(&parent_steer), None));
     assert!(!is_authoritative_directive(Some(&peer_message), None));
 

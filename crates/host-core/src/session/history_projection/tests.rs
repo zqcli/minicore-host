@@ -475,6 +475,17 @@ fn rebind_preview_byte_count_matches_individually_encoded_portable_entries() {
 }
 
 #[test]
+fn portable_automation_input_retains_its_source_in_user_text() {
+    let mut entry = input(&TurnId::new().unwrap(), LoopId::new().unwrap(), "scheduled");
+    if let HistoryEntry::Input { source, .. } = &mut entry {
+        *source = MessageSource::automation("fixture".parse().unwrap());
+    }
+    assert!(
+        matches!(external::project(&entry).unwrap(), Entry::UserMessage { text } if text == "[automation:fixture]\nscheduled")
+    );
+}
+
+#[test]
 fn portable_agent_and_all_tool_outcomes_preserve_physical_order() {
     let turn = TurnId::new().unwrap();
     let id = LoopId::new().unwrap();

@@ -16,6 +16,7 @@ impl SessionController {
         records: &[HistoryRecord],
     ) -> Vec<Record> {
         let mut diags = Vec::new();
+        let visible = Self::is_automation_visible_locked(state);
         let active = state.runner.active.as_ref().expect("accepted active Turn");
         let (source, loop_id, rev, turn_id) = (
             self.turn_identity(&active.info),
@@ -32,6 +33,7 @@ impl SessionController {
             match item {
                 HistoryItem::Assistant(result) => diags.extend(
                     self.observe_assistant_item(
+                        visible,
                         obs,
                         &source,
                         loop_id,
@@ -53,6 +55,7 @@ impl SessionController {
                     rec.data.result = Some(result.into());
                     rec.history_record = Some((pos, native.recorded_at));
                     diags.extend(self.publish_tool_finished(
+                        visible,
                         tool_id(source.clone(), result.call_id.clone()),
                         rec,
                         rev,
@@ -68,6 +71,7 @@ impl SessionController {
     #[allow(clippy::too_many_arguments)]
     fn observe_assistant_item(
         &self,
+        visible: bool,
         obs: &mut TurnObservation,
         source: &TurnIdentity,
         loop_id: LoopId,
@@ -91,10 +95,13 @@ impl SessionController {
                         ToolCallState::Pending,
                         None,
                     );
-                    self.pub_state(StateEvent::Toolcall {
-                        source: tool_id(source.clone(), id.clone()),
-                        data: rec.data.state.clone(),
-                    });
+                    self.pub_state(
+                        visible,
+                        StateEvent::Toolcall {
+                            source: tool_id(source.clone(), id.clone()),
+                            data: rec.data.state.clone(),
+                        },
+                    );
                     obs.tools.insert(id, rec);
                 }
                 AssistantPart::WebSearch(call) => {
@@ -113,20 +120,24 @@ impl SessionController {
             .complete(reasoning);
         let mut response: crate::ModelResponseData = result.into();
         response.apply_recorded_usage(cfg_source);
-        self.pub_act(ActivityEvent::ModelFinished {
-            source: model_id(source.clone(), idx),
-            data: Box::new(ModelFinishedData {
-                history_position,
-                recorded_at,
-                result: response,
-                output_positions: positions(ch),
-            }),
-        });
+        self.pub_act(
+            visible,
+            ActivityEvent::ModelFinished {
+                source: model_id(source.clone(), idx),
+                data: Box::new(ModelFinishedData {
+                    history_position,
+                    recorded_at,
+                    result: response,
+                    output_positions: positions(ch),
+                }),
+            },
+        );
         diags
     }
 
     pub(in crate::session) fn publish_tool_finished(
         &self,
+        visible: bool,
         source: ToolCallIdentity,
         rec: &mut ToolRecord,
         rev: u64,
@@ -149,10 +160,13 @@ impl SessionController {
             .started_at
             .and_then(|s| u64::try_from(s.elapsed().as_millis()).ok());
         let diag = diagnostics::tool_finished(&source, &rec.data.state, result.outcome, dur);
-        self.pub_state(StateEvent::Toolcall {
-            source: source.clone(),
-            data: rec.data.state.clone(),
-        });
+        self.pub_state(
+            visible,
+            StateEvent::Toolcall {
+                source: source.clone(),
+                data: rec.data.state.clone(),
+            },
+        );
         let event = ActivityEvent::ToolFinished {
             source,
             data: Box::new(ToolFinishedData {
@@ -165,7 +179,7 @@ impl SessionController {
         if let Some(dispatcher) = observers {
             dispatcher.activity(&event);
         }
-        self.pub_act(event);
+        self.pub_act(visible, event);
         Some(diag)
     }
 
@@ -178,6 +192,7 @@ impl SessionController {
         let observers = active._activation.observers.clone();
         let source = self.turn_identity(&active.info);
         let rev = state.next_runner_rev();
+        let visible = Self::is_automation_visible_locked(state);
         state
             .live_output
             .turns
@@ -187,6 +202,7 @@ impl SessionController {
                     .iter_mut()
                     .filter_map(|(id, r)| {
                         self.publish_tool_finished(
+                            visible,
                             tool_id(source.clone(), id.clone()),
                             r,
                             rev,
@@ -267,21 +283,23 @@ impl SessionController {
     }
 
     pub(in crate::session) fn publish_tool_started_locked(
-        access: &ConnectionRegistry,
+        &self,
+        visible: bool,
         tool_source: &ToolCallIdentity,
         tool: &mut ToolRecord,
         revision: u64,
         transition: bool,
     ) -> Option<Record> {
-        access
-            .observation
-            .publish(ObservationEvent::Activity(ActivityEvent::ToolStarted {
+        self.pub_act(
+            visible,
+            ActivityEvent::ToolStarted {
                 source: tool_source.clone(),
                 data: ToolInvocationData {
                     name: tool.data.state.name.clone(),
                     arguments: tool.data.arguments.as_ref().clone(),
                 },
-            }));
+            },
+        );
         if transition {
             if tool.data.state.state == ToolCallState::Finished {
                 return None;
@@ -291,12 +309,13 @@ impl SessionController {
             tool.data.state.runner_revision = revision;
         }
         let rec = diagnostics::tool_started(tool_source, &tool.data.state);
-        access
-            .observation
-            .publish(ObservationEvent::State(StateEvent::Toolcall {
+        self.pub_state(
+            visible,
+            StateEvent::Toolcall {
                 source: tool_source.clone(),
                 data: tool.data.state.clone(),
-            }));
+            },
+        );
         Some(rec)
     }
 
@@ -384,15 +403,18 @@ impl SessionController {
                     "reasoning"
                 };
                 let (start, end) = s.live_output.push_turn_delta(turn_id, idx, ch, d.as_str());
-                self.pub_act(ActivityEvent::ModelOutput {
-                    source: model_id(source, idx),
-                    data: OutputDelta {
-                        channel: ch.into(),
-                        start,
-                        end,
-                        text: d.as_str().into(),
+                self.pub_act(
+                    Self::is_automation_visible_locked(&s),
+                    ActivityEvent::ModelOutput {
+                        source: model_id(source, idx),
+                        data: OutputDelta {
+                            channel: ch.into(),
+                            start,
+                            end,
+                            text: d.as_str().into(),
+                        },
                     },
-                });
+                );
             }
             ModelCallEvent::WebSearchUpdate(call) => {
                 let e = s
@@ -409,15 +431,18 @@ impl SessionController {
                         diagnostic = e.finish_diag(&source, loop_id, request_index, &call, t);
                     }
                 }
-                self.pub_act(ActivityEvent::WebSearch {
-                    source: model_id(source, idx),
-                    data: WebSearchEventData {
-                        id: call.id().into(),
-                        phase: call.phase(),
-                        action: call.action().cloned(),
-                        recorded_at: Timestamp::now(),
+                self.pub_act(
+                    Self::is_automation_visible_locked(&s),
+                    ActivityEvent::WebSearch {
+                        source: model_id(source, idx),
+                        data: WebSearchEventData {
+                            id: call.id().into(),
+                            phase: call.phase(),
+                            action: call.action().cloned(),
+                            recorded_at: Timestamp::now(),
+                        },
                     },
-                });
+                );
             }
         }
         drop(s);
@@ -431,12 +456,13 @@ impl SessionController {
         };
         let source = self.turn_identity(&active.info);
         let rev = s.next_runner_rev();
+        let visible = Self::is_automation_visible_locked(&s);
         let mut rec = None;
         if let ToolBatchEvent::Started { call_id, .. } = event
             && let Some(tool) = s.live_output.tool_mut(turn_id, &call_id)
         {
-            rec = Self::publish_tool_started_locked(
-                &self.access,
+            rec = self.publish_tool_started_locked(
+                visible,
                 &tool_id(source, call_id),
                 tool,
                 rev,
@@ -452,6 +478,7 @@ impl SessionController {
 
     pub(in crate::session) fn resolve_interaction_locked(
         &self,
+        visible: bool,
         turn: TurnIdentity,
         rec: &mut InteractionRecord,
         resolution: InteractionResolution,
@@ -464,11 +491,14 @@ impl SessionController {
         let record = diagnostics::interaction_resolved(
             &source, &rec.data, resolution, decision, duration, operation,
         );
-        self.pub_act(ActivityEvent::InteractionResolved {
-            source,
-            interaction_id: rec.data.interaction_id.clone(),
-            data: InteractionResolvedData { resolution },
-        });
+        self.pub_act(
+            visible,
+            ActivityEvent::InteractionResolved {
+                source,
+                interaction_id: rec.data.interaction_id.clone(),
+                data: InteractionResolvedData { resolution },
+            },
+        );
         record
     }
 
@@ -480,6 +510,7 @@ impl SessionController {
         observers: Option<&crate::ObserveDispatcher>,
     ) -> Vec<Record> {
         let mut records = Vec::new();
+        let visible = Self::is_automation_visible_locked(state);
         let rev = state.next_runner_rev();
         let res = match info.outcome {
             Some(TurnOutcome::Cancelled) if deadline_expired => {
@@ -498,6 +529,7 @@ impl SessionController {
         {
             for r in out.interactions.values_mut().filter(|r| !r.resolved) {
                 records.push(self.resolve_interaction_locked(
+                    visible,
                     self.turn_identity(info),
                     r,
                     res,
@@ -527,10 +559,13 @@ impl SessionController {
             .entry(info.id.clone())
             .or_default()
             .terminal_state = Some(data.clone());
-        self.pub_state(StateEvent::Turn {
-            source: source.clone(),
-            data: Box::new(data.clone()),
-        });
+        self.pub_state(
+            visible,
+            StateEvent::Turn {
+                source: source.clone(),
+                data: Box::new(data.clone()),
+            },
+        );
         let event = ActivityEvent::TurnFinished {
             source,
             data: Box::new(data),
@@ -538,7 +573,7 @@ impl SessionController {
         if let Some(dispatcher) = observers {
             dispatcher.activity(&event);
         }
-        self.pub_act(event);
+        self.pub_act(visible, event);
         records
     }
 }

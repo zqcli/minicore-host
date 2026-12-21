@@ -25,6 +25,7 @@ mod support;
 use support::*;
 
 mod admission;
+mod automation;
 mod compaction;
 mod deletion;
 mod discovery;

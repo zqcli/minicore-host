@@ -1,7 +1,7 @@
 //! Process extensions use one supervised, non-restarting stdio connection per instance.
 //! The child runs as the host OS user; environment filtering is not a sandbox.
 //!
-//! Protocol v4 drivers receive `driver.turn.start`. Every reverse call includes
+//! Protocol v4 drivers receive `driver.turn.start`. Every driver callback includes
 //! its `params.callback_token`. `turn.delta`, `turn.wave_finish`, `turn.title`,
 //! `turn.context_usage`, `turn.external_compaction` and `turn.observed_tool_start`,
 //! `turn.observed_tool_output`, `turn.observed_tool_finish` may be notifications.
@@ -12,6 +12,7 @@
 //! completion or cancellation. Service tool and gate RPCs while waiting for
 //! callbacks; driver Turns have their own `max_concurrency` pool.
 mod adapters;
+mod automation;
 mod driver;
 mod fault;
 mod logging;
@@ -20,6 +21,10 @@ mod protocol;
 mod transport;
 
 pub(crate) use adapters::{ProcessExtensionInstance, ProcessToolProvider};
+pub use automation::{
+    AutomationRpcDispatcher, AutomationRpcFuture, AutomationRpcOutcome,
+    MAX_AUTOMATION_OUTBOUND_BYTES,
+};
 pub(crate) use driver::ProcessExternalAgentDriver;
 pub(super) use protocol::host_capabilities;
 use transport::ProcessTransport;

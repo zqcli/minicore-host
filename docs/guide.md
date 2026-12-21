@@ -1,7 +1,7 @@
 # Host Configuration & Tool Approval Guide
 
 > - **Purpose**: Operator and user reference for the Host JSON configuration directory, `default_model` fallback, instruction layers, explicit reload, and built-in tool approval.
-> - **Baseline**: `0.26.8` · **Updated**: `2026-12-21`
+> - **Baseline**: `0.26.10` · **Updated**: `2026-12-21`
 > - **Update when**: Changing `host.json`/`extensions.json`/`agents/*.json`/`roles/*.json` schemas, CLI startup flags, fallback rules, or tool approval policies. Keep protocol semantics in `SPEC.md`.
 
 ## Table of Contents
@@ -16,7 +16,7 @@
 - [Agent identity & Role references](#agent-identity--role-references)
 - [External prompt files & prompt assembly](#external-prompt-files--prompt-assembly)
 - [Explicit reload](#explicit-reload)
-- [Persistent storage format (v3)](#persistent-storage-format-v3)
+- [Persistent storage format](#persistent-storage-format)
 - [Tool approval policy](#tool-approval-policy)
 
 ---
@@ -145,13 +145,22 @@ order, sorting each level by ID. Dependencies grant no capabilities.
 Under `backend`, omitted `grants` enables `tools`, `commands`, `hooks_before_prompt`,
 `hooks_before_toolcall`, `hooks_observe` and `driver` for built-ins and grants
 nothing to processes. `hooks_observe_payload`, `driver_approval` and `model_provider`
-always require explicit opt-in. In an explicit object only `true` grants access.
+always require explicit opt-in. Only `true` enables a boolean grant.
 To request independent approvals, a process driver needs both `driver` and
 `driver_approval` and must declare `driver.approval` in its handshake result.
 `required` takes arrays of tool names, command names or hook IDs under
 the corresponding keys and a boolean for `driver`. Payload access
 is a grant only. Missing requirements or excess declarations reject the entire
 candidate. Remove requirements when disabling a package.
+
+For a trusted process, set `backend.grants.automation` in `extensions.json` to
+`{"agents":["<AgentId>"]}` using real, distinct Agent IDs. Omit it to deny access.
+`allow_steer`, `allow_message_events` and `allow_output_events` default to `false`.
+The process declares `"automation": {}` in its `ext.initialize` result and waits
+for the `ext.host_ready` notification before calling [allowed methods](../SPEC.md#本机进程协议与权限).
+This shares direct RPC access to the listed Agents' Sessions, including those
+created by others. Use a dedicated Agent to limit sharing. The grant does not
+sandbox the process, tools or delegated work.
 
 Apply changes with `host.reload`. Existing Turns keep their bindings; new work
 uses the published generation. Disabled drivers cannot run. Tool registration
@@ -568,7 +577,7 @@ revision and per-Agent results (`session_error` remains `None` during reload)
 without rolling back the Host configuration. Accepted reload work survives
 caller disconnect and participates in the Host shutdown barrier.
 
-## Persistent storage format (v3)
+## Persistent storage format
 
 | Data-root path | Contents |
 | --- | --- |
@@ -579,9 +588,16 @@ caller disconnect and participates in the Host shutdown barrier.
 | `usage/index.json` | Single-ledger incremental usage index (schema v7, compact hourly rollups incl. delegation attribution & tool/message counts; in-place label anonymization on deletion/retirement) |
 | `tui/history.jsonl` | Confirmed TUI prompt recall (owned by TUI) |
 
-Object and history schemas remain v3. Migrate older data yourself before use:
-Host accepts only the 0.26.8 format and rejects obsolete or unknown fields and
-nested Agent/Session layouts. In `session.json`, `data` requires explicit
+**Manually migrate v3 Sessions before use.** Host has no compatibility reader
+or automatic migration. Stop Host and back up the data root. In each v3
+`session.json`, set `schema_version` to `4` (`SESSION_SCHEMA_VERSION`) and add
+the immutable `SessionOrigin` at `data.origin`: `{"kind":"agent"}` for delegated
+Sessions with a `parent`, `{"kind":"user"}` for user-created Sessions. Preserve
+Host, Agent and history records at v3. Unmigrated Sessions are isolated as
+`SessionHistoryLoadFailed` without blocking Host or persistent Agent startup.
+
+Host rejects obsolete or unknown fields and nested Agent/Session layouts.
+In `session.json`, `data` also requires explicit
 `binding_revision`, `external_continuity` and `prompt_inheritance` values.
 For a bound AGY Session, preserve the original remote ID and matching profile
 in the top-level `external_recovery` (`reference`, `scope`). Host never derives

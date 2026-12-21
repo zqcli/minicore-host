@@ -31,7 +31,7 @@ impl ConnectionRegistry {
             self.emit_auth_rejected(configured, &fault);
             return Err(fault);
         }
-        self.open_connection(state, true)
+        self.open_connection(state, true, None)
     }
     pub(crate) fn require_network_enabled(&self) -> Result<(), Fault> {
         let state = self.state.lock().expect("connection mutex poisoned");
@@ -76,11 +76,15 @@ impl ConnectionRegistry {
         &self,
         candidate: Option<String>,
         is_override: bool,
+        revoke_generation: Option<u64>,
         publish: impl FnOnce() -> Result<T, Fault>,
     ) -> Result<T, Fault> {
         let candidate = candidate.map(AccessKey::new).transpose()?;
         let mut state = self.state.lock().expect("connection mutex poisoned");
         let result = publish()?;
+        if let Some(generation) = revoke_generation {
+            self.revoke_automation_matching_locked(&mut state, |a| a.generation == generation);
+        }
         // Stopping an embedded listener must release its operator immediately,
         // even when the underlying Host happens to use the same key.
         let stopping = is_override && candidate.is_none() && state.override_network_key.is_some();
@@ -128,11 +132,21 @@ impl ConnectionRegistry {
         candidate: Option<String>,
         publish: impl FnOnce() -> Result<T, Fault>,
     ) -> Result<T, Fault> {
-        self.apply_network_key(candidate, false, publish)
+        self.publish_configuration_atomic(candidate, None, publish)
+    }
+    /// Publish and invalidate the old generation at the same admission boundary.
+    /// The callback must not call back into the registry, including revocation.
+    pub(crate) fn publish_configuration_atomic<T>(
+        &self,
+        key: Option<String>,
+        revoke_generation: Option<u64>,
+        apply: impl FnOnce() -> Result<T, Fault>,
+    ) -> Result<T, Fault> {
+        self.apply_network_key(key, false, revoke_generation, apply)
     }
     /// Set or clear an embedded runtime network access key override so
     /// `host.reload` without a configured key does not drop an active remote session.
     pub(crate) fn set_network_override(&self, candidate: Option<String>) -> Result<(), Fault> {
-        self.apply_network_key(candidate, true, || Ok(()))
+        self.apply_network_key(candidate, true, None, || Ok(()))
     }
 }

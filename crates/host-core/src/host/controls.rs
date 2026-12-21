@@ -38,7 +38,7 @@ macro_rules! fwd {
             }
         }
     };
-    (cn $f:ident, $q:ty, $r:ty, $v:ident, $p:pat => $tid:expr) => {
+    (cn $f:ident, $q:ty, $r:ty, $v:ident, $p:pat => $tid:expr, $lookup:ident $(, $method:ident)?) => {
         pub fn $f(&self, c: &CallerContext, r: $q) -> Result<$r, Fault> {
             let op = r.operation_id.clone();
             let tid = {
@@ -46,7 +46,7 @@ macro_rules! fwd {
                 $tid
             };
             match self
-                .session(c, &r.target)?
+                .$lookup(c, $(AutomationMethod::$method,)? &r.target)?
                 .cancel(c, tid, r.keep_inbox, Some(op), r.binding)?
             {
                 (_, Some(SessionCancelReceiptKind::$v(x))) => Ok(x),
@@ -74,8 +74,8 @@ impl Host {
     }
     fwd!(en agent_start, AgentStartRequest, AgentStartReceipt, true, Start);
     fwd!(en agent_stop, AgentStopRequest, AgentStopReceipt, false, Stop);
-    fwd!(cn turn_cancel, TurnCancelRequest, TurnCancelReceipt, Turn, r => Some(&r.turn_id));
-    fwd!(cn session_cancel, SessionCancelRequest, SessionCancelReceipt, Session, _ => None);
+    fwd!(cn turn_cancel, TurnCancelRequest, TurnCancelReceipt, Turn, r => Some(&r.turn_id), session_allowed, TurnCancel);
+    fwd!(cn session_cancel, SessionCancelRequest, SessionCancelReceipt, Session, _ => None, session);
     fwd!(input_remove, IRem, IRemR, remove_control);
     fwd!(session_compact, CompactRequest, CompactReceipt, compact);
     fwd!(session_compact_cancel, CCanc, CCancR, compact_cancel);
@@ -147,10 +147,9 @@ impl Host {
         c: &CallerContext,
         req: SessionCloseRequest,
     ) -> Result<SessionCloseReceipt, Fault> {
-        let (agent, sid) = (
-            self.agent(c, &self.session(c, &req.target)?.agent_id())?,
-            req.target.session_id.clone(),
-        );
+        let session = self.session_allowed(c, AutomationMethod::SessionClose, &req.target)?;
+        let agent = self.agent_allowed(c, AutomationMethod::SessionClose, &session.agent_id())?;
+        let sid = req.target.session_id.clone();
         let receipt = agent.close_session(c, &sid, req)?;
         self.ensure_retirement_watch();
         agent.try_retire_empty_owned(Some(&receipt.operation_id));

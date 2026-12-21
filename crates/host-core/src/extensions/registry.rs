@@ -4,7 +4,10 @@ use super::{
 };
 use super::{ExtensionInstance, ExtensionInstanceId, process::ProcessExtensionInstance};
 use crate::configuration::ExternalCloseRoutes;
-use crate::{HookRegistry, config::ExtensionBackendDeclaration};
+use crate::{
+    HookRegistry,
+    config::{AutomationGrant, ExtensionBackendDeclaration},
+};
 use minicore_host_protocol::{
     AgentSource, ExtensionHealthState, ExtensionId, ExtensionKind, ExtensionPackageDescription,
     ExternalAgentCapabilityDescription, ExternalAgentId, Fault, FaultKind,
@@ -95,6 +98,27 @@ fn check_required<'a>(
 }
 
 impl ExtensionRegistry {
+    pub(crate) fn automation_instances(
+        &self,
+    ) -> Vec<(ExtensionId, Arc<ProcessExtensionInstance>, AutomationGrant)> {
+        self.packages
+            .iter()
+            .filter_map(|(id, package)| {
+                let process = package.process.as_ref()?;
+                let grant = process.automation_grant()?;
+                Some((id.clone(), process.clone(), grant.clone()))
+            })
+            .collect()
+    }
+
+    pub(crate) fn deactivate_all_automation(&self) {
+        for process in self.packages.values().filter_map(|p| p.process.as_ref()) {
+            if process.automation_grant().is_some() {
+                process.deactivate_automation();
+            }
+        }
+    }
+
     pub(crate) fn model_provider(
         &self,
         id: &ExtensionId,

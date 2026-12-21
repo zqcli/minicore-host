@@ -454,7 +454,7 @@ async fn perf_observation_fanout_baseline() {
         }
         let started = Instant::now();
         for _ in 0..EVENTS {
-            registry.observation.publish(event.clone());
+            registry.observation.publish_scoped(event.clone(), true);
         }
         let elapsed = started.elapsed();
         drop(active);

@@ -43,6 +43,9 @@ pub(super) fn project(entry: &HistoryEntry) -> Result<Entry, PromptError> {
             let text = user.input.as_text().to_owned();
             match source {
                 MessageSource::User {} => Entry::UserMessage { text },
+                MessageSource::Automation { automation_id } => Entry::UserMessage {
+                    text: format!("[automation:{automation_id}]\n{text}"),
+                },
                 MessageSource::Agent { source, .. } => Entry::AgentMessage {
                     source: source.clone(),
                     text,

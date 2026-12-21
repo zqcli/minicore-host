@@ -10,6 +10,7 @@ mod collaboration;
 pub mod compaction;
 pub mod config;
 pub mod extensions;
+pub use extensions::{AutomationRpcDispatcher, AutomationRpcFuture, AutomationRpcOutcome};
 pub mod hooks;
 pub use hooks::*;
 pub mod local_tools;

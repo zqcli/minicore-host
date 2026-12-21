@@ -71,24 +71,18 @@ impl SessionController {
         &self,
         caller: &CallerContext,
     ) -> Result<SessionContextSnapshot, Fault> {
-        let (mut snapshot, saved) = self.access.read(caller, || {
-            let state = self.lock();
-            if state.lifecycle.reclaimed {
-                return Err(err(
-                    FaultKind::AgentSessionNotFound,
-                    "memory Session has been reclaimed",
-                ));
-            }
-            let saved = confirmed_reference(&state).map(|reference| {
-                let instance = state
-                    .external
-                    .process_local
-                    .as_ref()
-                    .map(|p| p.extension_instance_id);
-                (reference.clone(), instance)
-            });
-            Ok((self.context_snapshot(&state), saved))
-        })?;
+        let (mut snapshot, saved) =
+            self.read_visible(caller, AutomationMethod::SessionContext, |state| {
+                let saved = confirmed_reference(state).map(|reference| {
+                    let instance = state
+                        .external
+                        .process_local
+                        .as_ref()
+                        .map(|p| p.extension_instance_id);
+                    (reference.clone(), instance)
+                });
+                Ok((self.context_snapshot(state), saved))
+            })?;
         let source = &snapshot.data.source;
         if source.is_external()
             && snapshot

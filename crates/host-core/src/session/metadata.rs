@@ -148,6 +148,7 @@ impl SessionController {
     }
 
     fn sync_record_data(state: &SessionState, d: &mut SessionData) {
+        d.origin = state.info.origin.clone();
         d.created_at = state.info.created_at;
         d.last_activity_at = state.info.last_activity_at;
         d.title = state.info.title.clone();

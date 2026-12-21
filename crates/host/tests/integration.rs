@@ -33,6 +33,8 @@ mod app_diagnostic_health;
 mod app_log_readiness;
 #[path = "suite/app_tool_approval.rs"]
 mod app_tool_approval;
+#[path = "suite/automation_extension.rs"]
+mod automation_extension;
 #[path = "suite/compaction.rs"]
 mod compaction;
 #[path = "suite/credential_environment.rs"]

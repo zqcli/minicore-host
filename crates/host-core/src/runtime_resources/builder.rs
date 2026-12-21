@@ -2,7 +2,7 @@
 //! One builder shares the collaboration TeamManager and weak Workspace
 //! bindings across reloads; only explicitly configured credential sources are read.
 use crate::config::invalid;
-use crate::extensions::ExtensionRegistry;
+use crate::extensions::{AutomationRpcDispatcher, ExtensionRegistry};
 use crate::runtime_resources::{
     outbound::{prepare_network, prepare_provider_headers},
     prompt::{SessionPrefixCache, TeamTailRegistry},
@@ -38,6 +38,7 @@ impl ProductionResources {
 /// reloads: agent-tool delegation scopes remain owned across public Turns.
 #[derive(Clone)]
 pub struct HostResourceBuilder {
+    automation_dispatcher: Option<Arc<dyn AutomationRpcDispatcher>>,
     scopes: Arc<TeamManager>,
     workspaces: Arc<WorkspaceBindings>,
     extensions: ExtensionRegistry,
@@ -101,6 +102,14 @@ impl PreparedProvider {
 }
 
 impl HostResourceBuilder {
+    pub fn with_automation_dispatcher(
+        mut self,
+        dispatcher: Arc<dyn AutomationRpcDispatcher>,
+    ) -> Self {
+        self.automation_dispatcher = Some(dispatcher);
+        self
+    }
+
     /// Bind a fresh builder to the target Host before preparing process extensions.
     /// Existing explicit exclusions immediately join the shared set.
     pub fn with_environment_exclusions(mut self, exclusions: ToolEnvironmentExclusions) -> Self {
@@ -137,6 +146,7 @@ impl HostResourceBuilder {
     }
     pub fn new(extensions: ExtensionRegistry) -> Self {
         Self {
+            automation_dispatcher: None,
             scopes: TeamManager::new(),
             workspaces: Arc::default(),
             environment: Default::default(),
@@ -212,6 +222,11 @@ impl HostResourceBuilder {
         credentials: HostCredentials,
         credential_sources: BTreeMap<String, ModelCredentialSource>,
     ) -> Result<PreparedHostConfiguration, Fault> {
+        if self.automation_dispatcher.is_none() && config.automation_grants().next().is_some() {
+            return Err(invalid(
+                "automation extension grants require an automation dispatcher",
+            ));
+        }
         let mut extensions = self.extensions.candidate(&config)?;
         let launched = extensions
             .launch_processes(&config, &plan, &self.environment)
@@ -226,6 +241,9 @@ impl HostResourceBuilder {
         };
         match result {
             Ok(mut candidate) => {
+                if let Some(dispatcher) = &self.automation_dispatcher {
+                    candidate = candidate.with_automation_dispatcher(dispatcher.clone());
+                }
                 candidate.environment = self.environment.clone();
                 if let Some(processes) = processes {
                     for process in &processes.instances {
@@ -467,6 +485,7 @@ impl HostResourceBuilder {
             }
             let access_key = credentials.remote_access_key;
             let models = Arc::new(super::model::ModelCatalog::new(models));
+            let extensions = Arc::new(extensions);
             let resources = Arc::new(ProductionResources {
                 workspaces,
                 models,
@@ -480,17 +499,18 @@ impl HostResourceBuilder {
                 enabled: config.tools.iter().map(|tool| tool.name.clone()).collect(),
                 prompts: Arc::new(config.prompts.clone()),
                 model_retries: config.model_retries,
-                extensions: Arc::new(extensions),
+                extensions: Arc::clone(&extensions),
                 team_tails,
                 session_prefixes,
             });
-            let candidate = PreparedHostConfiguration::from_validated(
+            let mut candidate = PreparedHostConfiguration::from_validated(
                 config,
                 plan,
                 resources,
                 selected_specs,
                 access_key,
             )?;
+            candidate.extensions = Some(extensions);
             Ok(candidate.with_hooks(hooks)?.with_preparer(preparer))
         })
         .await

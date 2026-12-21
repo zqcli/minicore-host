@@ -1,12 +1,16 @@
+mod automation;
 mod caller;
 mod diagnostics;
 mod network;
+pub(crate) mod subscription;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use automation::{AutomationMethod, AutomationPolicy, forbidden};
 pub(crate) use caller::InternalAuthority;
 pub use caller::{CallerContext, ConnectionHandle, NetworkStatus};
 
+use automation::AutomationIdentity;
 use caller::ConnectionIdentity;
 use minicore_host_protocol::{
     ConnectionInfo, ControlStateData, Fault, FaultKind, HostId, HostIncarnation, HostLifecycle,
@@ -129,14 +133,15 @@ impl ConnectionRegistry {
     }
     pub(crate) fn connect(self: &Arc<Self>) -> Result<ConnectionHandle, Fault> {
         let state = self.state.lock().expect("connection mutex poisoned");
-        self.open_connection(state, false)
+        self.open_connection(state, false, None)
     }
     fn open_connection(
         self: &Arc<Self>,
         mut state: MutexGuard<'_, RegistryState>,
         network: bool,
+        automation: Option<AutomationIdentity>,
     ) -> Result<ConnectionHandle, Fault> {
-        let connection = self.register(&mut state, network)?;
+        let connection = self.register(&mut state, network, automation)?;
         let status = network.then(|| state.network_status());
         let connection_number = connection.identity.number;
         let can_operate = connection.initial.can_operate;
@@ -239,6 +244,7 @@ impl ConnectionRegistry {
         self: &Arc<Self>,
         state: &mut RegistryState,
         network: bool,
+        automation: Option<AutomationIdentity>,
     ) -> Result<ConnectionHandle, Fault> {
         let number = state.next_number;
         state.next_number = number.checked_add(1).ok_or_else(|| {
@@ -247,7 +253,7 @@ impl ConnectionRegistry {
                 "connection sequence exhausted",
             )
         })?;
-        let can_operate = state.operator.is_none();
+        let can_operate = automation.is_none() && state.operator.is_none();
         if can_operate {
             state.revision = state.revision.checked_add(1).ok_or_else(|| {
                 Fault::new(
@@ -261,6 +267,7 @@ impl ConnectionRegistry {
         let identity = Arc::new(ConnectionIdentity {
             number,
             network,
+            automation,
             validity,
         });
         state.connections.insert(number, Arc::downgrade(&identity));
@@ -301,12 +308,7 @@ impl ConnectionRegistry {
             self.publish_control_change();
         }
     }
-    fn check(
-        &self,
-        state: &RegistryState,
-        caller: &CallerContext,
-        write: bool,
-    ) -> Result<(), Fault> {
+    fn check_live(&self, state: &RegistryState, caller: &CallerContext) -> Result<(), Fault> {
         let same_registry = caller
             .registry
             .upgrade()
@@ -327,7 +329,26 @@ impl ConnectionRegistry {
                 "the original connection is no longer valid for this Host",
             ));
         }
-        if write && state.operator != Some(identity.number) {
+        Ok(())
+    }
+    pub(crate) fn ensure_live_connection(&self, caller: &CallerContext) -> Result<(), Fault> {
+        let state = self.state.lock().expect("connection mutex poisoned");
+        self.check_live(&state, caller)
+    }
+    fn check(
+        &self,
+        state: &RegistryState,
+        caller: &CallerContext,
+        write: bool,
+    ) -> Result<(), Fault> {
+        if caller.is_automation() {
+            return Err(forbidden("method is unavailable to automation"));
+        }
+        self.check_live(state, caller)?;
+        if write
+            && let Some(identity) = &caller.identity
+            && state.operator != Some(identity.number)
+        {
             return Err(Fault::new(
                 FaultKind::HostAccessReadOnly,
                 "this connection has read-only access",

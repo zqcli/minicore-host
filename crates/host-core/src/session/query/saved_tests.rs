@@ -26,6 +26,7 @@ fn restored(
         Arc::new(AtomicBool::new(true)),
         0,
         fixture.store.clone(),
+        SessionOrigin::User {},
     );
     (session, connection)
 }

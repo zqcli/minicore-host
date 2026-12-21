@@ -56,6 +56,7 @@ fault_registry! {
     HostAccessInvalid = 1001, "HOST_ACCESS_INVALID", [Host, HostAccess], None, false;
     HostAccessReadOnly = 1002, "HOST_ACCESS_READ_ONLY", [Host, HostAccess], None, false;
     HostOwnershipMismatch = 1003, "HOST_OWNERSHIP_MISMATCH", [Host], None, false;
+    HostAccessForbidden = 1004, "HOST_ACCESS_FORBIDDEN", [Host, HostAccess], None, false;
     HostStorageUnavailable = 1101, "HOST_STORAGE_UNAVAILABLE", [Host, HostStorage], None, false;
     HostAgentNotFound = 1201, "HOST_AGENT_NOT_FOUND", [Host, HostLookup], None, false;
     HostLifecycleUnavailable = 1301, "HOST_LIFECYCLE_UNAVAILABLE", [Host], None, false;

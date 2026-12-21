@@ -45,6 +45,35 @@ pub enum BindingExpectation {
     Current {},
 }
 
+/// Immutable creation-origin fact recorded when a Session is admitted.
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SessionOrigin {
+    User {},
+    Agent {},
+    Automation { automation_id: crate::ExtensionId },
+}
+impl SessionOrigin {
+    pub const fn is_user(&self) -> bool {
+        matches!(self, Self::User {})
+    }
+
+    pub const fn is_agent(&self) -> bool {
+        matches!(self, Self::Agent {})
+    }
+
+    pub const fn is_automation(&self) -> bool {
+        matches!(self, Self::Automation { .. })
+    }
+
+    pub fn automation_id(&self) -> Option<&crate::ExtensionId> {
+        match self {
+            Self::Automation { automation_id } => Some(automation_id),
+            _ => None,
+        }
+    }
+}
+
 /// Frozen identity at the time a historical fact was recorded.
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

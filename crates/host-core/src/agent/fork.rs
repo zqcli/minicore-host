@@ -80,6 +80,7 @@ impl AgentOwner {
                 },
                 None,
                 CreationOrigin::SessionRequest,
+                SessionOrigin::User {},
                 Some(fork),
             )
             .await?;
@@ -103,6 +104,7 @@ impl AgentOwner {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn persist_new_session(
         &self,
         id: &SessionId,
@@ -110,6 +112,7 @@ impl AgentOwner {
         agent_revision: ConfigRevision,
         config: SessionConfig,
         prompt_inheritance: PromptInheritance,
+        origin: SessionOrigin,
         mut fork: Option<SessionForkSeed>,
     ) -> Result<Arc<SessionController>, Fault> {
         if mode == StorageMode::Persistent {
@@ -127,6 +130,7 @@ impl AgentOwner {
             let now = Timestamp::now();
             let f = fork.as_ref();
             let data = SessionData {
+                origin,
                 tree_parent: f.and_then(|s| s.tree_parent.clone()),
                 forked_from: f.map(|s| s.origin.clone()),
                 inherited_history_len: f.map_or(0, |s| s.records.len() as u64),
@@ -183,6 +187,7 @@ impl AgentOwner {
                 Arc::clone(&self.enabled),
                 self.lifecycle_epoch(),
                 None,
+                origin,
             );
             match fork {
                 Some(f) => s

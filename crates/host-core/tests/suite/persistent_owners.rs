@@ -57,6 +57,7 @@ fn seed(path: &Path) -> (HostId, AgentId, Vec<SessionId>) {
                 id.clone(),
                 agent_id.clone(),
                 SessionData {
+                    origin: SessionOrigin::User {},
                     tree_parent: None,
                     forked_from: None,
                     inherited_history_len: 0,

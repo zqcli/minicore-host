@@ -8,6 +8,10 @@ mod supervisor;
 pub use command::*;
 pub use driver::*;
 pub use package::*;
+pub use process::{
+    AutomationRpcDispatcher, AutomationRpcFuture, AutomationRpcOutcome,
+    MAX_AUTOMATION_OUTBOUND_BYTES,
+};
 pub use registry::*;
 pub use supervisor::*;
 mod shutdown_tracker;

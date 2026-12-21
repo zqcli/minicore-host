@@ -4,7 +4,7 @@ use super::{
     transport::{ProcessTransport, SHORT_CANCEL_GRACE, fault},
 };
 use crate::{
-    config::{ExtensionGrants, ProcessExtensionDeclaration},
+    config::{AutomationGrant, ExtensionGrants, ProcessExtensionDeclaration},
     extensions::{
         CommandContext, CommandOutput, CommandProvider, ExtensionHealth, ExtensionInstance,
         ExtensionInstanceId, PackageRegistrar, ToolBindContext, ToolBinder, invalid,
@@ -25,6 +25,7 @@ use tokio_util::sync::CancellationToken;
 pub struct ProcessExtensionInstance {
     id: ExtensionInstanceId,
     extension: ExtensionId,
+    automation_grant: Option<AutomationGrant>,
     pub(super) transport: Arc<ProcessTransport>,
 }
 
@@ -83,6 +84,12 @@ impl ProcessExtensionInstance {
         let instance = Self {
             id,
             extension: extension.clone(),
+            automation_grant: handshake
+                .as_ref()
+                .ok()
+                .and_then(|decl| decl.automation.as_ref())
+                .and(grants.automation.as_ref())
+                .cloned(),
             transport,
         };
         let pending = handshake.and_then(|declarations| {
@@ -97,6 +104,28 @@ impl ProcessExtensionInstance {
                 Err(error)
             }
         }
+    }
+
+    pub(crate) fn automation_grant(&self) -> Option<&AutomationGrant> {
+        self.automation_grant.as_ref()
+    }
+
+    pub(crate) fn activate_automation(
+        &self,
+        host: std::sync::Weak<crate::Host>,
+        handle: crate::ConnectionHandle,
+        dispatcher: Arc<dyn super::AutomationRpcDispatcher>,
+        ready_params: Value,
+    ) -> Result<(), Fault> {
+        if self.automation_grant.is_none() {
+            return Err(fault("automation not negotiated"));
+        }
+        self.transport
+            .activate_automation(host, handle, dispatcher, ready_params)
+    }
+
+    pub(crate) fn deactivate_automation(&self) {
+        self.transport.deactivate_automation();
     }
 
     fn register(
@@ -169,6 +198,7 @@ pub(super) fn validate(result: &InitializeResult, grants: &ExtensionGrants) -> R
         || (result.driver.is_some() && !grants.driver)
         || (result.driver.as_ref().is_some_and(|d| d.approval) && !grants.driver_approval)
         || (result.model_provider.is_some() && !grants.model_provider)
+        || (result.automation.is_some() && grants.automation.is_none())
     {
         return Err(invalid("ungranted extension capability"));
     }

@@ -255,6 +255,8 @@ async fn rebind_fences_admission_and_only_matching_owner_can_release() {
 async fn uncertain_publication_requires_exact_operation_before_recovery() {
     let (fixture, target) = idle_fixture();
     let session = &fixture.session;
+    let automation = automation_connection(&fixture);
+    assert!(session.info(&automation.caller()).unwrap().origin.is_user());
     let current = BindingExpectation::Current {};
     let before = session.try_acquire_rebind_barrier(3, current).unwrap();
     let (_, eof, _, _) = session.load_cold_history_for_rebind(3).await.unwrap();
@@ -269,6 +271,10 @@ async fn uncertain_publication_requires_exact_operation_before_recovery() {
         err(FaultKind::SessionHistoryWriteFailed, "injected sync fault"),
     );
     session.release_rebind_barrier(3);
+    assert_eq!(
+        session.info(&automation.caller()).unwrap_err().kind(),
+        Some(FaultKind::HostAccessForbidden)
+    );
     let caller = fixture.connection.caller();
     let pending = || {
         let info = session.info(&caller).unwrap();
@@ -307,6 +313,12 @@ async fn uncertain_publication_requires_exact_operation_before_recovery() {
         .unwrap();
     assert_eq!(result.resolved_agent_id, target);
     assert_eq!(pending(), None);
+    assert!(session.info(&caller).unwrap().origin.is_user());
+    assert!(fixture.store.load().unwrap().data.origin.is_user());
+    assert_eq!(
+        session.info(&automation.caller()).unwrap_err().kind(),
+        Some(FaultKind::HostAccessForbidden)
+    );
     assert_eq!(session.check_binding_owned(current).unwrap(), 1);
 }
 

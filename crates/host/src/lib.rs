@@ -18,6 +18,7 @@
 //!     Ok(())
 //! }
 //! ```
+mod automation;
 mod client;
 mod diagnostics;
 mod operations;
@@ -40,5 +41,6 @@ pub use wss::{
 
 /// Assemble the CLI's built-in resources without registering extension packages.
 pub fn default_host_builder() -> Result<HostResourceBuilder, protocol::Fault> {
-    HostResourceBuilder::builtins()
+    Ok(HostResourceBuilder::builtins()?
+        .with_automation_dispatcher(std::sync::Arc::new(automation::HostAutomationDispatcher)))
 }

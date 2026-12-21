@@ -65,7 +65,11 @@ impl AgentOwner {
                     }
                 }
             } else {
-                match child.begin_close_owned(operation.clone(), BindingExpectation::Current {}) {
+                match child.begin_close_owned(
+                    operation.clone(),
+                    BindingExpectation::Current {},
+                    None,
+                ) {
                     Ok((_, records)) => records,
                     Err(error) => {
                         if first {

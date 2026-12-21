@@ -251,6 +251,36 @@ fn extension_call_keeps_pagination_inside_business_data() {
 }
 
 #[test]
+fn automation_provenance_survives_the_shared_user_channel() {
+    let id: ExtensionId = "demo".parse().unwrap();
+    let wire = json!({"kind":"automation","automation_id":"demo"});
+    let origin: SessionOrigin = serde_json::from_value(wire.clone()).unwrap();
+    assert!(origin.is_automation() && !origin.is_user() && !origin.is_agent());
+    assert_eq!(origin.automation_id(), Some(&id));
+    assert_eq!(serde_json::to_value(origin).unwrap(), wire);
+
+    let source = MessageSource::automation(id.clone());
+    assert!(source.is_automation() && !source.is_user() && !source.is_agent());
+    assert_eq!(source.automation_id(), Some(&id));
+    assert_eq!(source.channel(), InputChannel::User);
+    assert_eq!(serde_json::to_value(&source).unwrap(), wire);
+    let decoded: MessageSource = serde_json::from_value(wire).unwrap();
+    assert_eq!(decoded, source);
+}
+
+#[test]
+fn automation_id_is_required_and_exclusive_to_automation() {
+    for wire in [
+        json!({"kind":"automation"}),
+        json!({"kind":"automation","automation_id":"host"}),
+        json!({"kind":"user","automation_id":"demo"}),
+    ] {
+        assert!(serde_json::from_value::<SessionOrigin>(wire.clone()).is_err());
+        assert!(serde_json::from_value::<MessageSource>(wire).is_err());
+    }
+}
+
+#[test]
 fn persisted_provenance_is_strict_and_does_not_grant_authority() {
     assert!(
         serde_json::from_value::<MessageSource>(

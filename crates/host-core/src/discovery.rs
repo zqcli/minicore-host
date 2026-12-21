@@ -98,6 +98,7 @@ pub struct SessionListPage {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionSummary {
+    pub origin: SessionOrigin,
     pub binding_revision: BindingRevision,
     pub created_at: Timestamp,
     pub last_activity_at: Timestamp,

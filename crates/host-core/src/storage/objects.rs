@@ -1,6 +1,6 @@
 use crate::storage::{
-    AgentRecord, AtomicWriteError, HostRecord, SCHEMA_VERSION, SessionJournal, SessionRecord,
-    StorageError, filesystem::Directory, strict_json,
+    AgentRecord, AtomicWriteError, HostRecord, SCHEMA_VERSION, SESSION_SCHEMA_VERSION,
+    SessionJournal, SessionRecord, StorageError, filesystem::Directory, strict_json,
 };
 use minicore_host_protocol::{AgentId, HostId, SessionId, StorageMode};
 use serde::{Serialize, de::DeserializeOwned};
@@ -47,7 +47,8 @@ impl DataRoot {
             }
             return Ok(None);
         }
-        let record: HostRecord<C> = read_object(&self.inner.directory, "host.json")?;
+        let record: HostRecord<C> =
+            read_object_version(&self.inner.directory, "host.json", SCHEMA_VERSION)?;
         record.data.configuration.validate()?;
         Ok(Some(record))
     }
@@ -77,7 +78,8 @@ impl HostStore {
     pub fn load_host<C: DeserializeOwned + Serialize>(
         &self,
     ) -> Result<HostRecord<C>, StorageError> {
-        let record: HostRecord<C> = read_object(&self.root.inner.directory, "host.json")?;
+        let record: HostRecord<C> =
+            read_object_version(&self.root.inner.directory, "host.json", SCHEMA_VERSION)?;
         if record.id != self.host_id {
             return Err(StorageError::OwnershipMismatch);
         }
@@ -85,7 +87,7 @@ impl HostStore {
         Ok(record)
     }
     pub fn save_host<C: Serialize>(&self, record: &HostRecord<C>) -> Result<(), StorageError> {
-        check_schema(record.schema_version)?;
+        check_schema_version(record.schema_version, SCHEMA_VERSION)?;
         record.data.configuration.validate()?;
         if record.id != self.host_id {
             return Err(StorageError::OwnershipMismatch);
@@ -164,8 +166,7 @@ impl HostStore {
     fn check_host(&self) -> Result<(), StorageError> {
         // Only identity is needed here. The Host remains the owner of its actual
         // typed configuration and must load/validate that config during startup.
-        let record: HostRecord<serde_json::Value> = self.load_host()?;
-        check_schema(record.schema_version)
+        self.load_host::<serde_json::Value>().map(drop)
     }
 }
 
@@ -193,7 +194,8 @@ impl AgentStore {
         format!("{}.json", self.agent_id)
     }
     pub fn load_record(&self) -> Result<AgentRecord, StorageError> {
-        let record: AgentRecord = read_object(&self.directory(false)?, &self.filename())?;
+        let record: AgentRecord =
+            read_object_version(&self.directory(false)?, &self.filename(), SCHEMA_VERSION)?;
         self.validate(&record)?;
         Ok(record)
     }
@@ -201,7 +203,7 @@ impl AgentStore {
         self.load_record()
     }
     fn validate(&self, record: &AgentRecord) -> Result<(), StorageError> {
-        check_schema(record.schema_version)?;
+        check_schema_version(record.schema_version, SCHEMA_VERSION)?;
         if record.id != self.agent_id || record.host_id != self.host.host_id {
             return Err(StorageError::OwnershipMismatch);
         }
@@ -270,12 +272,17 @@ impl SessionStore {
             .child(self.session_id.as_str(), create)
     }
     fn validate(&self, record: &SessionRecord) -> Result<(), StorageError> {
-        check_schema(record.schema_version)?;
+        check_schema_version(record.schema_version, SESSION_SCHEMA_VERSION)?;
         if record.id != self.session_id {
             return Err(StorageError::OwnershipMismatch);
         }
         if record.data.mode != self.mode {
             return Err(StorageError::InvalidStorageMode);
+        }
+        if record.data.parent.is_some() && !record.data.origin.is_agent() {
+            return Err(StorageError::InvalidObject {
+                reason: "delegated session must have agent origin".into(),
+            });
         }
         if self.mode == StorageMode::Persistent {
             self.host
@@ -336,7 +343,7 @@ impl SessionStore {
         &self,
         dir: &Directory,
     ) -> Result<SessionRecord, StorageError> {
-        let record = read_object(dir, "session.json")?;
+        let record = read_object_version(dir, "session.json", SESSION_SCHEMA_VERSION)?;
         self.validate(&record)?;
         Ok(record)
     }
@@ -452,20 +459,21 @@ fn list_ids<I: std::str::FromStr>(dir: &Directory) -> Result<Vec<I>, StorageErro
         })
         .collect()
 }
-pub(crate) fn check_schema(version: u32) -> Result<(), StorageError> {
-    if version != SCHEMA_VERSION {
+fn check_schema_version(version: u32, expected: u32) -> Result<(), StorageError> {
+    if version != expected {
         Err(StorageError::UnsupportedSchema {
             found: u64::from(version),
-            supported: SCHEMA_VERSION,
+            supported: expected,
             position: None,
         })
     } else {
         Ok(())
     }
 }
-fn read_object<T: DeserializeOwned + Serialize>(
+fn read_object_version<T: DeserializeOwned + Serialize>(
     dir: &Directory,
     name: &str,
+    expected: u32,
 ) -> Result<T, StorageError> {
     let bytes = dir.read_metadata(name)?;
     let value =
@@ -476,10 +484,10 @@ fn read_object<T: DeserializeOwned + Serialize>(
         .ok_or_else(|| StorageError::InvalidObject {
             reason: "missing or invalid schema_version".into(),
         })?;
-    if version != u64::from(SCHEMA_VERSION) {
+    if version != u64::from(expected) {
         return Err(StorageError::UnsupportedSchema {
             found: version,
-            supported: SCHEMA_VERSION,
+            supported: expected,
             position: None,
         });
     }

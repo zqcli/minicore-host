@@ -206,6 +206,7 @@ impl Host {
                 let agents = owner
                     .apply_directory_agents(loaded.agents, existing, &op_id)
                     .await;
+                owner.activate_automation_extensions();
                 owner.settle_reload_result(rev, agents, Some(&op_id)).await
             })
             .catch_unwind()
@@ -472,49 +473,65 @@ impl Host {
             }
         }
         let builtin_drivers = cand.resources.builtin_drivers();
-        let published = self.access.publish_network(cand.access_key.take(), || {
-            let mut st = self.config_state();
-            debug_assert!(st.saving && st.snapshot.revision + 1 == rev);
-            let next_overrides = filter_candidate_overrides(&cand, &st.provider_network_overrides);
-            // A late selection can be valid for the old resolver only. The saved
-            // configuration must still publish with the last validated map.
-            let final_overrides = if next_overrides != pre_save_overrides
-                && cand
-                    .resources
-                    .validate_network_overrides(&next_overrides)
-                    .is_err()
-            {
-                pre_save_overrides
-            } else {
-                next_overrides
-            };
-            supervisor.activate(&generation)?;
-            cand.resources
-                .apply_network_overrides(final_overrides.clone());
-            st.provider_network_overrides = final_overrides;
-            self.configuration
-                .close_routes
-                .record_resolver(&cand.resources, builtin_drivers);
-            if let Some(processes) = cand.pending_processes {
-                processes.published();
-            }
-            let snap = Arc::new(PublishedConfiguration {
-                generation: Some(generation),
-                hooks: cand.hooks,
-                observers,
-                config: cand.config,
-                revision: rev,
-                tools: cand.tools,
-                directories: cand.directories,
-                resources: Some(cand.resources),
-            });
-            self.configuration
-                .tool_environment
-                .include(cand.credential_names);
-            Ok(std::mem::replace(&mut st.snapshot, snap))
-        });
+        let old_generation = self
+            .configuration
+            .snapshot()
+            .generation
+            .as_ref()
+            .map(|g| g.id().0);
+        let published = self.access.publish_configuration_atomic(
+            cand.access_key.take(),
+            old_generation,
+            || {
+                let mut st = self.config_state();
+                debug_assert!(st.saving && st.snapshot.revision + 1 == rev);
+                let next_overrides =
+                    filter_candidate_overrides(&cand, &st.provider_network_overrides);
+                // A late selection can be valid for the old resolver only. The saved
+                // configuration must still publish with the last validated map.
+                let final_overrides = if next_overrides != pre_save_overrides
+                    && cand
+                        .resources
+                        .validate_network_overrides(&next_overrides)
+                        .is_err()
+                {
+                    pre_save_overrides
+                } else {
+                    next_overrides
+                };
+                supervisor.activate(&generation)?;
+                cand.resources
+                    .apply_network_overrides(final_overrides.clone());
+                st.provider_network_overrides = final_overrides;
+                self.configuration
+                    .close_routes
+                    .record_resolver(&cand.resources, builtin_drivers);
+                if let Some(processes) = cand.pending_processes {
+                    processes.published();
+                }
+                let snap = Arc::new(PublishedConfiguration {
+                    automation_dispatcher: cand.automation_dispatcher,
+                    extensions: cand.extensions,
+                    generation: Some(generation),
+                    hooks: cand.hooks,
+                    observers,
+                    config: cand.config,
+                    revision: rev,
+                    tools: cand.tools,
+                    directories: cand.directories,
+                    resources: Some(cand.resources),
+                });
+                self.configuration
+                    .tool_environment
+                    .include(cand.credential_names);
+                Ok(std::mem::replace(&mut st.snapshot, snap))
+            },
+        );
         match published {
             Ok(old) => {
+                if let Some(extensions) = &old.extensions {
+                    extensions.deactivate_all_automation();
+                }
                 supervisor.retire(crate::extensions::GenerationId(old.revision));
                 drop(old);
                 self.changed.notify_waiters();

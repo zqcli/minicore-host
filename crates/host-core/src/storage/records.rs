@@ -3,8 +3,8 @@ use minicore_host_protocol::{
     AgentConfig, AgentConfigurationSource, AgentId, AgentSource, BindingRevision, ConfigRevision,
     DelegationAssociation, ExternalContextSnapshot, ExternalContinuity, HistoryExecutionOrigin,
     HostId, MessageId, MessageMode, MessageSource, RemoteDeliveryState, ReplayOrigin,
-    SessionConfig, SessionConfigPatch, SessionForkOrigin, SessionId, SessionRef, StorageMode,
-    Timestamp, TurnId, TurnOutcome,
+    SessionConfig, SessionConfigPatch, SessionForkOrigin, SessionId, SessionOrigin, SessionRef,
+    StorageMode, Timestamp, TurnId, TurnOutcome,
 };
 use minicore_host_runtime::{
     LoopId,
@@ -14,8 +14,11 @@ use minicore_host_runtime::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// Object-file schema version, independent of the design-specification version.
+/// Host and Agent identity records.
 pub const SCHEMA_VERSION: u32 = 3;
+
+/// Session metadata requires an explicit creation origin.
+pub const SESSION_SCHEMA_VERSION: u32 = 4;
 
 /// Timestamped native Host envelopes. Older envelopes are explicitly unsupported;
 /// their bytes and native Runtime values are never migrated or backfilled.
@@ -267,6 +270,7 @@ impl PromptInheritance {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionData {
+    pub origin: SessionOrigin,
     pub created_at: Timestamp,
     pub last_activity_at: Timestamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -315,7 +319,7 @@ fn is_zero(value: &u64) -> bool {
 impl SessionRecord {
     pub fn new(id: SessionId, agent_id: AgentId, data: SessionData) -> Self {
         Self {
-            schema_version: SCHEMA_VERSION,
+            schema_version: SESSION_SCHEMA_VERSION,
             id,
             agent_id,
             data,
