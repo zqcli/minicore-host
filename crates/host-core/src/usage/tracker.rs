@@ -51,12 +51,10 @@ impl SessionUsageLabels {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct SessionUsageEntry {
-    #[serde(default)]
     pub binding_revision: BindingRevision,
-    #[serde(default)]
     pub metadata_revision: u64,
-    #[serde(default)]
     pub inherited_history_len: u64,
     pub agent_id: AgentId,
     pub session_id: SessionId,

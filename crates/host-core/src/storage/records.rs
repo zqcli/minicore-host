@@ -245,13 +245,11 @@ pub(crate) struct ExternalCreation {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ExternalRecovery {
-    /// Empty only for an unbound 0.25 AGY identity; never a usable profile.
     pub scope: String,
     pub reference: minicore_host_protocol::ExternalSessionRef,
 }
 
 /// A field follows the Agent until the Session explicitly sets it, even to the same value.
-/// Older records have no provenance, so keep their saved prompt fields intact.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PromptInheritance {
@@ -292,19 +290,14 @@ pub struct SessionData {
     pub agent_config_revision: ConfigRevision,
     pub config_revision: ConfigRevision,
     pub effective_config: SessionConfig,
-    #[serde(default)]
     pub prompt_inheritance: PromptInheritance,
     /// First accepted delegation parent, never a resumable delegation.
     pub parent: Option<SessionRef>,
     /// Historical root Session of the first accepted delegation scope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegation_root: Option<SessionRef>,
-    #[serde(default)]
     pub binding_revision: BindingRevision,
-    #[serde(default = "default_external_continuity")]
     pub external_continuity: ExternalContinuity,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub legacy_origin: Option<LegacyExecutionBaseline>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_context: Option<ExternalContextSnapshot>,
     /// Persist only a committed close, never a runtime closing transition.
@@ -314,18 +307,6 @@ pub struct SessionData {
 #[serde(deny_unknown_fields)]
 pub struct SessionClosure {
     pub reason: String,
-}
-
-fn default_external_continuity() -> ExternalContinuity {
-    ExternalContinuity::None {}
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LegacyExecutionBaseline {
-    pub agent_id: AgentId,
-    pub source: AgentSource,
-    pub end_position_exclusive: u64,
 }
 
 fn is_zero(value: &u64) -> bool {

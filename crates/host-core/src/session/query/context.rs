@@ -144,10 +144,7 @@ impl SessionController {
             .as_ref()
             .map_or(state.info.config.model.as_str(), |t| t.model.model.as_str());
         let history = state.transcript.records.as_ref().map(|_| {
-            let mut origins = state
-                .transcript
-                .assistant_origins(state.legacy_origin.as_ref())
-                .peekable();
+            let mut origins = state.transcript.assistant_origins().peekable();
             context_history_with_origins(
                 state.transcript.position,
                 &state.transcript.runtime_items,

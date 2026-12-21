@@ -322,7 +322,6 @@ fn prompt_update(session: &SessionController) -> SessionUpdateRequest {
                 ..Default::default()
             },
             title: NullablePatch::Unchanged,
-            reset_remote: false,
         },
     }
 }
@@ -375,7 +374,6 @@ async fn team_retirement_fences_load_resume_tree_and_metadata_before_claim() {
     };
     let select = || SessionTreeSelectRequest {
         binding,
-        reset_remote: false,
         turn_id: None,
         edit_prompt: false,
     };

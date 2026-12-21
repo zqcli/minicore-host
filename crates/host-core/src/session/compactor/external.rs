@@ -1,7 +1,7 @@
 //! External compaction keeps Host history intact and saves only confirmed facts.
 use super::*;
 use crate::session::runner::external_agent::ExternalCheckpoint;
-use crate::storage::{ExternalRecovery, UtilityUsageSample};
+use crate::storage::UtilityUsageSample;
 use crate::{ExternalAgentCompactionRequest, ExternalAgentCompactionResult};
 
 pub(super) struct ExternalCommit {
@@ -38,6 +38,8 @@ impl SessionController {
             .external_resume_binding(&request.config.source)
             .is_some_and(|(caps, instance)| {
                 caps.compaction
+                    && (prepared.recovery_scope.is_none()
+                        || caps.resume_capability == ExternalResumeCapability::Durable)
                     && caps.accepts_checkpoint(
                         &request.config.source,
                         &resolver.external_resume_domain(&request.config.source),
@@ -99,13 +101,12 @@ impl SessionController {
         scope: Option<&str>,
     ) -> Result<ExternalCommit, Fault> {
         let _io = self.metadata_lock.lock().await;
-        let (commit, promotion) = {
+        let commit = {
             let state = self.lock();
             let original = ExternalCheckpoint::current(&state);
             if state.binding_epoch != epoch
                 || original.instance != request.expected_instance_id
                 || state.external.next_remote_generation != request.remote_generation
-                || !matches!(&original.continuity,ExternalContinuity::Confirmed{reference,..} if reference == &request.external_session)
                 || !original.valid_prefix(&state, state.transcript.position as usize)
                 || state
                     .compactor
@@ -116,16 +117,19 @@ impl SessionController {
             {
                 return Err(stale());
             }
-            let promotion = ExternalRecovery::bind(&state, &request.external_session, scope)?;
-            let commit = ExternalCommit {
+            if state.external.recovery_for(&request.config.source, scope)?
+                != Some(&request.external_session)
+            {
+                return Err(stale());
+            }
+            ExternalCommit {
                 original,
                 epoch,
                 generation: request.remote_generation,
                 model: request.config.model.clone(),
-            };
-            (commit, promotion)
+            }
         };
-        self.save_external_checkpoint(ExternalCheckpoint::unconfirmed(promotion))
+        self.save_external_checkpoint(ExternalCheckpoint::unconfirmed())
             .await?;
         let cancelled = {
             let mut state = self.lock();

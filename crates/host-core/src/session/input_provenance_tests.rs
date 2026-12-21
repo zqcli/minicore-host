@@ -288,7 +288,7 @@ async fn task055_native_legacy_rows_are_not_assigned_adjacent_known_input_facts(
         .as_ref()
         .unwrap()
         .iter()
-        .map(|record| HistoryRecordData::from_record(record, None).unwrap())
+        .map(|record| HistoryRecordData::from_record(record).unwrap())
         .collect::<Vec<_>>();
     for position in [0, 2] {
         let expected = serde_json::json!({"kind":"user", "text":"same text"});
@@ -366,9 +366,7 @@ fn runtime_summary_record_returns_error_instead_of_panicking_during_projection()
     assert!(HistoryItemData::from_entry(&entry).is_err());
     let record = HistoryRecord::new(SessionId::new().unwrap(), 0, entry);
     assert_eq!(
-        HistoryRecordData::from_record(&record, None)
-            .unwrap_err()
-            .kind(),
+        HistoryRecordData::from_record(&record).unwrap_err().kind(),
         Some(FaultKind::SessionHistoryLoadFailed)
     );
 }

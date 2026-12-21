@@ -652,7 +652,6 @@ async fn manual_compaction_after_restart_refreshes_only_inherited_prompt_fields(
             operation_id: OperationId::new().unwrap(),
             expected_config_revision: 0,
             changes: SessionUpdateChanges {
-                reset_remote: false,
                 title: NullablePatch::Unchanged,
                 config: SessionConfigPatch {
                     instructions: Some("SESSION INSTRUCTIONS".into()),
@@ -861,7 +860,6 @@ async fn pinned_session_prefix_survives_reload_and_refreshes_on_manual_and_autom
             operation_id: OperationId::new().unwrap(),
             expected_config_revision: 0,
             changes: SessionUpdateChanges {
-                reset_remote: false,
                 title: NullablePatch::Unchanged,
                 config: SessionConfigPatch {
                     instructions: Some("CUSTOM SESSION".into()),

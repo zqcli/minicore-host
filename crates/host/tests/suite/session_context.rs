@@ -69,7 +69,6 @@ async fn exercise(client: HostClient, reader: HostClient, resources: Arc<Fixture
             op_id(),
             0,
             SessionUpdateChanges {
-                reset_remote: false,
                 title: NullablePatch::Unchanged,
                 config: SessionConfigPatch {
                     execution: Some(execution),

@@ -38,6 +38,7 @@ const REAP_DIAGNOSTIC: &str = "scripted-reap-failure";
 enum CreationReply {
     #[default]
     Created,
+    GatedCreated,
     Rejected,
     Disconnected,
     Crashed,
@@ -227,7 +228,7 @@ impl ScriptedModel {
                 return Err(err(FaultKind::TurnModelRequestFailed, "new reply lost"));
             }
             CreationReply::Crashed => panic!("driver crashed during new"),
-            CreationReply::Created => {
+            CreationReply::Created | CreationReply::GatedCreated => {
                 reference.session_id = format!("fixture-remote-{number}");
             }
         }
@@ -322,17 +323,6 @@ fn other_driver() -> AgentSource {
 
 struct Resources(Arc<ScriptedModel>);
 impl ResourceResolver for Resources {
-    fn external_recovery_scope(
-        &self,
-        config: &SessionConfig,
-        _: &crate::ToolEnvironmentExclusions,
-    ) -> Result<Option<String>, Fault> {
-        Ok(if config.source == agy() {
-            self.0.recovery_scope().map(str::to_owned)
-        } else {
-            None
-        })
-    }
     fn external_resume_binding(
         &self,
         _: &AgentSource,
@@ -610,7 +600,6 @@ fn scripted_fixture(
             delegation_root: None,
             closed: None,
             binding_revision: 0,
-            legacy_origin: None,
             external_continuity: ExternalContinuity::None {},
             external_context: None,
         },
@@ -1049,6 +1038,58 @@ fn assert_resumed(model: &ScriptedModel, reference: &ExternalSessionRef) {
     );
 }
 
+async fn pending_creation(reply: CreationReply) -> Fixture {
+    let f = fixture_for(agy());
+    *f.model.recovery_scope.lock().unwrap() = Some("profile-a");
+    *f.model.creation_reply.lock().unwrap() = reply;
+    send(&f);
+    tokio::time::timeout(Duration::from_secs(5), f.model.compact_entered.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    f
+}
+
+#[tokio::test]
+async fn unpublished_remote_binding_blocks_dispatch_until_same_id_is_saved() {
+    let f = pending_creation(CreationReply::GatedCreated).await;
+    let reservation = f.store.load().unwrap().external_creation.unwrap();
+    let path = f.store.canonical_path().join("session.json");
+    let backup = f._directory.path().join("original-session.json");
+    std::fs::rename(&path, &backup).unwrap();
+    f.model.compact_release.add_permits(2);
+    f.session.wait_quiescent_owned().await;
+    std::fs::rename(&backup, &path).unwrap();
+
+    assert_eq!(f.store.load().unwrap().external_creation, Some(reservation));
+    let caller = f.connection.caller();
+    let turn = f.session.turns(&caller).unwrap().pop().unwrap();
+    assert_eq!(turn.outcome, Some(TurnOutcome::Failed));
+    assert_eq!(
+        turn.fault.unwrap().kind(),
+        Some(FaultKind::SessionHistoryWriteFailed)
+    );
+    assert_eq!(last_delivery(&f), RemoteDeliveryState::NotDispatched);
+    assert_eq!(f.model.external_turns.load(Ordering::SeqCst), 0);
+    let recovery = f.session.lock().external.recovery.clone().unwrap();
+    assert_eq!(recovery.reference.session_id, "fixture-remote-1");
+
+    send_text(&f.session, &caller, "new input".into());
+    f.session.wait_quiescent_owned().await;
+    assert_eq!(
+        f.session.lock().runner.last_outcome,
+        Some(TurnOutcome::Completed)
+    );
+    assert_eq!(f.model.creations.load(Ordering::SeqCst), 1);
+    assert_eq!(f.model.external_turns.load(Ordering::SeqCst), 1);
+    assert_eq!(*f.model.last_prompt.lock().unwrap(), "new input");
+    assert_resumed(&f.model, &recovery.reference);
+    let saved = f.store.load().unwrap();
+    assert!(saved.external_creation.is_none());
+    assert_eq!(saved.external_recovery, Some(recovery));
+}
+
 #[tokio::test]
 async fn only_explicit_rejection_allows_another_creation_hot_and_after_reopen() {
     for reply in [
@@ -1058,15 +1099,7 @@ async fn only_explicit_rejection_allows_another_creation_hot_and_after_reopen() 
     ] {
         let rejected = matches!(reply, CreationReply::Rejected);
         for cold in [false, true] {
-            let f = fixture_for(agy());
-            *f.model.recovery_scope.lock().unwrap() = Some("profile-a");
-            *f.model.creation_reply.lock().unwrap() = reply;
-            send(&f);
-            tokio::time::timeout(Duration::from_secs(5), f.model.compact_entered.acquire())
-                .await
-                .unwrap()
-                .unwrap()
-                .forget();
+            let f = pending_creation(reply).await;
             let creating = f.store.load().unwrap().external_creation.unwrap();
             assert_eq!(creating.source, agy());
             assert_eq!(creating.scope, "profile-a");
@@ -1086,7 +1119,7 @@ async fn only_explicit_rejection_allows_another_creation_hot_and_after_reopen() 
             };
             assert_eq!(last_delivery(&f), delivery);
             if !rejected {
-                assert_reset_blocked(&f).await;
+                assert_tree_blocked(&f.session, &f.connection.caller()).await;
             }
             assert_eq!(f.model.creations.load(Ordering::SeqCst), 1);
             assert_eq!(f.model.external_turns.load(Ordering::SeqCst), 0);
@@ -1195,34 +1228,57 @@ async fn interrupted_same_session_resumes_only_new_input_hot_and_after_reopen() 
 }
 
 #[tokio::test]
-async fn cold_host_resumes_legacy_ids_but_never_recreates_a_lost_remote() {
-    for (lost, unscoped) in [(false, true), (false, false), (true, false)] {
-        let (f, reference) = interrupted_session(false).await;
+async fn cold_host_resumes_only_the_bound_remote_and_never_recreates_a_lost_one() {
+    for (confirmed, lost, missing_execution) in [
+        (false, false, false),
+        (false, true, false),
+        (false, true, true),
+        (true, true, false),
+    ] {
+        let (f, reference) = if confirmed {
+            let (f, saved) = bound_fixture().await;
+            (f, saved.external_recovery.unwrap().reference)
+        } else {
+            interrupted_session(false).await
+        };
         let id = f.session.id.clone();
         let model = f.model.clone();
         let (_directory, host) = reopen_host(f, |store| {
-            // Exercise the strict metadata reader with the actual previous on-disk shapes.
-            let path = store.canonical_path().join("session.json");
-            let mut raw: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-            if unscoped {
-                // The 0.25 metadata reader preserves the ID without a profile.
-                raw["external_recovery"]["scope"] = "".into();
-            } else if lost {
-                raw.as_object_mut()
-                    .unwrap()
-                    .remove("external_recovery")
-                    .unwrap();
-            } else {
-                raw["external_recovery"]["binding_revision"] = 0.into();
-                raw["external_recovery"]["route_generation"] = 0.into();
+            if lost {
+                let mut saved = store.load().unwrap();
+                assert_eq!(saved.external_recovery.take().unwrap().reference, reference);
+                store.save(&saved).unwrap();
             }
-            std::fs::write(path, serde_json::to_vec(&raw).unwrap()).unwrap();
+            if missing_execution {
+                let mut records = store.read_history().unwrap().records;
+                let terminal = records.last_mut().unwrap();
+                assert!(matches!(
+                    terminal.entry,
+                    HistoryEntry::TurnFinished {
+                        remote_delivery: Some(RemoteDeliveryState::UncertainOrInterrupted),
+                        ..
+                    }
+                ));
+                assert!(terminal.execution.take().is_some());
+                let mut bytes = Vec::new();
+                for record in records {
+                    serde_json::to_writer(&mut bytes, &record).unwrap();
+                    bytes.push(b'\n');
+                }
+                std::fs::write(store.canonical_path().join("history.jsonl"), bytes).unwrap();
+            }
         })
         .await;
         let connection = host.connect().unwrap();
         let session = host.lookup_session(&id).unwrap();
-        model.compact_release.add_permits(1);
+        if confirmed {
+            assert!(matches!(
+                session.lock().external.current(),
+                ExternalContinuity::Confirmed { .. }
+            ));
+        } else {
+            model.compact_release.add_permits(1);
+        }
         send_text(&session, &connection.caller(), "continue".into());
         session.wait_quiescent_owned().await;
         assert_eq!(model.creations.load(Ordering::SeqCst), 1);
@@ -1234,6 +1290,16 @@ async fn cold_host_resumes_legacy_ids_but_never_recreates_a_lost_remote() {
                 Some(FaultKind::SessionConfigConflict)
             );
             assert_eq!(model.external_turns.load(Ordering::SeqCst), 1);
+            assert!(session.lock().external.recovery.is_none());
+            assert!(
+                session
+                    .store_owned()
+                    .unwrap()
+                    .load()
+                    .unwrap()
+                    .external_recovery
+                    .is_none()
+            );
         } else {
             assert_eq!(turn.outcome, Some(TurnOutcome::Completed));
             assert_resumed(&model, &reference);
@@ -1247,19 +1313,9 @@ async fn cold_host_resumes_legacy_ids_but_never_recreates_a_lost_remote() {
 }
 
 #[tokio::test]
-async fn failed_same_session_resume_preserves_id_and_rejects_reset() {
-    let f = fixture_for(agy());
-    *f.model.recovery_scope.lock().unwrap() = Some("profile-a");
-    f.model.compact_release.add_permits(4);
-    send(&f);
-    f.session.wait_quiescent_owned().await;
-    let original = f.store.load().unwrap();
-    assert!(matches!(
-        original.data.external_continuity,
-        ExternalContinuity::Confirmed { .. }
-    ));
+async fn failed_same_session_resume_preserves_id_without_replaying_input() {
+    let (f, original) = bound_fixture().await;
     let recovery = original.external_recovery.unwrap();
-    assert_eq!(recovery.scope, "profile-a");
     for (missing, conflict) in [(true, false), (false, true), (false, false)] {
         f.model.missing_resume.store(missing, Ordering::SeqCst);
         f.model
@@ -1284,64 +1340,44 @@ async fn failed_same_session_resume_preserves_id_and_rejects_reset() {
         assert_eq!(saved.data.external_context, original.data.external_context);
         assert_eq!(last_delivery(&f), RemoteDeliveryState::NotDispatched);
     }
-    assert_reset_blocked(&f).await;
-    let saved = f.store.load().unwrap();
-    assert_eq!(saved.external_recovery.as_ref(), Some(&recovery));
-    assert_eq!(
-        saved.data.external_continuity,
-        original.data.external_continuity
-    );
     f.model.mismatched_prepare.store(false, Ordering::SeqCst);
-    send(&f);
+    send_text(&f.session, &f.connection.caller(), "new input".into());
     f.session.wait_quiescent_owned().await;
+    assert_eq!(f.model.external_turns.load(Ordering::SeqCst), 2);
+    assert_eq!(*f.model.last_prompt.lock().unwrap(), "new input");
     assert_resumed(&f.model, &recovery.reference);
     assert_eq!(f.model.creations.load(Ordering::SeqCst), 1);
 }
 
-fn reset_request(id: &SessionId, expected_config_revision: ConfigRevision) -> SessionUpdateRequest {
-    SessionUpdateRequest {
-        binding: BindingExpectation::Current {},
-        operation_id: OperationId::new().unwrap(),
-        target: id.into(),
-        expected_config_revision,
-        changes: SessionUpdateChanges {
-            reset_remote: true,
-            ..Default::default()
-        },
-    }
+async fn assert_tree_blocked(session: &Arc<SessionController>, caller: &CallerContext) {
+    let fault = session
+        .tree_select(
+            caller,
+            SessionTreeSelectRequest {
+                binding: BindingExpectation::Current {},
+                turn_id: None,
+                edit_prompt: false,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(fault.kind(), Some(FaultKind::SessionTreeUnsupported));
 }
 
-async fn assert_reset_blocked(f: &Fixture) {
-    let reset = f
-        .session
-        .update_control(&f.connection.caller(), reset_request(&f.session.id, 0))
-        .await;
-    assert_eq!(
-        reset.unwrap_err().kind(),
-        Some(FaultKind::SessionConfigInvalid)
-    );
-    assert_eq!(f.store.load().unwrap().data.config_revision, 0);
-}
-
-#[tokio::test]
-async fn enabling_scope_protects_existing_confirmed_id_before_first_resume() {
-    let f = external_fixture_with_occupancy().await;
-    let original = f.store.load().unwrap();
-    assert!(original.external_recovery.is_none());
-    let ExternalContinuity::Confirmed { reference, .. } = original.data.external_continuity else {
-        panic!("expected a pre-scope checkpoint");
-    };
+async fn bound_fixture() -> (Fixture, SessionRecord) {
+    let f = fixture_for(agy());
     *f.model.recovery_scope.lock().unwrap() = Some("profile-a");
-    assert_reset_blocked(&f).await;
-    f.model.compact_release.add_permits(1);
+    f.model.compact_release.add_permits(Semaphore::MAX_PERMITS);
     send(&f);
     f.session.wait_quiescent_owned().await;
-    assert_resumed(&f.model, &reference);
-    assert_eq!(f.model.creations.load(Ordering::SeqCst), 0);
-    assert_eq!(
-        f.store.load().unwrap().external_recovery.unwrap().reference,
-        reference
+    f.model.compact_entered.try_acquire().unwrap().forget();
+    let saved = f.store.load().unwrap();
+    let recovery = saved.external_recovery.as_ref().unwrap();
+    assert_eq!(recovery.scope, "profile-a");
+    assert!(
+        matches!(&saved.data.external_continuity, ExternalContinuity::Confirmed { reference, .. } if reference == &recovery.reference)
     );
+    (f, saved)
 }
 
 async fn rebind(
@@ -1460,19 +1496,11 @@ async fn scoped_remote_follows_host_session_across_rebind_but_not_fork_or_duplic
             assert_resumed(&model, &original.reference);
         } else if saved.data.effective_config.source.is_native() {
             assert_eq!(model.ordinary.load(Ordering::SeqCst), 1);
+            assert_tree_blocked(&host.lookup_session(&target.session_id).unwrap(), &caller).await;
         } else {
             assert!(
                 matches!(saved.data.external_continuity, ExternalContinuity::Confirmed { reference, .. } if reference.external_agent == other_driver())
             );
-            host.session_update(
-                &caller,
-                reset_request(&target.session_id, saved.data.config_revision),
-            )
-            .await
-            .unwrap();
-            let reset = load(&target);
-            assert_eq!(reset.data.external_continuity, ExternalContinuity::None {});
-            assert_eq!(reset.external_recovery.as_ref(), Some(&original));
         }
     }
     assert_eq!(model.creations.load(Ordering::SeqCst), 1);
@@ -1484,26 +1512,23 @@ async fn scoped_remote_follows_host_session_across_rebind_but_not_fork_or_duplic
     };
     let before = tree().await;
     assert!(before.selected.is_some());
-    for reset_remote in [false, true] {
-        let result = host
-            .session_tree_select(
-                &caller,
-                &target,
-                SessionTreeSelectRequest {
-                    binding: BindingExpectation::Current {},
-                    reset_remote,
-                    turn_id: None,
-                    edit_prompt: false,
-                },
-            )
-            .await;
-        assert_eq!(
-            result.unwrap_err().kind(),
-            Some(FaultKind::SessionTreeUnsupported)
-        );
-        assert_eq!(tree().await, before);
-        assert_eq!(load(&target).external_recovery.as_ref(), Some(&original));
-    }
+    let result = host
+        .session_tree_select(
+            &caller,
+            &target,
+            SessionTreeSelectRequest {
+                binding: BindingExpectation::Current {},
+                turn_id: None,
+                edit_prompt: false,
+            },
+        )
+        .await;
+    assert_eq!(
+        result.unwrap_err().kind(),
+        Some(FaultKind::SessionTreeUnsupported)
+    );
+    assert_eq!(tree().await, before);
+    assert_eq!(load(&target).external_recovery.as_ref(), Some(&original));
     let mut ids = BTreeSet::from([original.reference.session_id.clone()]);
     for placement in [SessionForkPlacement::Child, SessionForkPlacement::Sibling] {
         let copy = host
@@ -1654,13 +1679,7 @@ fn request_external_compaction(fixture: &Fixture) {
 
 #[tokio::test]
 async fn changed_or_missing_scope_blocks_resume_and_compaction() {
-    let f = fixture_for(agy());
-    *f.model.recovery_scope.lock().unwrap() = Some("profile-a");
-    f.model.compact_release.add_permits(5);
-    send(&f);
-    f.session.wait_quiescent_owned().await;
-    let original = f.store.load().unwrap();
-    f.model.compact_entered.try_acquire().unwrap().forget();
+    let (f, original) = bound_fixture().await;
     for scope in [Some("profile-b"), None] {
         *f.model.recovery_scope.lock().unwrap() = scope;
         request_external_compaction(&f);
@@ -1686,41 +1705,25 @@ async fn changed_or_missing_scope_blocks_resume_and_compaction() {
 
 #[tokio::test]
 async fn failed_same_session_compaction_keeps_only_recovery_identity() {
-    for legacy in [false, true] {
-        let f = external_fixture_with_occupancy().await;
-        assert!(f.store.load().unwrap().external_recovery.is_none());
-        *f.model.recovery_scope.lock().unwrap() = Some("profile-a");
-        f.model.compact_release.add_permits(3);
-        if !legacy {
-            send(&f);
-            f.session.wait_quiescent_owned().await;
-        }
-        let original = f.store.load().unwrap();
-        assert_eq!(original.external_recovery.is_none(), legacy);
-        let ExternalContinuity::Confirmed { reference, .. } = original.data.external_continuity
-        else {
-            panic!("expected confirmed checkpoint");
-        };
-        let before = f.model.external_turns.load(Ordering::SeqCst);
-        f.model.fail_compaction.store(1, Ordering::SeqCst);
-        request_external_compaction(&f);
-        f.session.wait_quiescent_owned().await;
-        let saved = f.store.load().unwrap();
-        let recovery = saved.external_recovery.as_ref().unwrap();
-        assert_eq!(recovery.scope, "profile-a");
-        assert_eq!(recovery.reference, reference);
-        assert_eq!(saved.data.external_continuity, ExternalContinuity::None {});
-        assert!(saved.data.external_context.is_none());
-        assert_eq!(f.session.lock().external.recovery, saved.external_recovery);
-        f.model.missing_resume.store(true, Ordering::SeqCst);
-        send(&f);
-        f.session.wait_quiescent_owned().await;
-        assert_eq!(last_delivery(&f), RemoteDeliveryState::NotDispatched);
-        assert_eq!(f.model.external_turns.load(Ordering::SeqCst), before);
-        let after = f.store.load().unwrap();
-        assert_eq!(after.external_recovery, saved.external_recovery);
-        assert_eq!(after.data.external_continuity, ExternalContinuity::None {});
-    }
+    let (f, original) = bound_fixture().await;
+    let before = f.model.external_turns.load(Ordering::SeqCst);
+    f.model.fail_compaction.store(1, Ordering::SeqCst);
+    request_external_compaction(&f);
+    f.session.wait_quiescent_owned().await;
+    let saved = f.store.load().unwrap();
+    assert_eq!(saved.external_recovery, original.external_recovery);
+    assert_eq!(saved.data.external_continuity, ExternalContinuity::None {});
+    assert!(saved.data.external_context.is_none());
+    assert_eq!(f.session.lock().external.recovery, saved.external_recovery);
+    assert_tree_blocked(&f.session, &f.connection.caller()).await;
+    f.model.missing_resume.store(true, Ordering::SeqCst);
+    send(&f);
+    f.session.wait_quiescent_owned().await;
+    assert_eq!(last_delivery(&f), RemoteDeliveryState::NotDispatched);
+    assert_eq!(f.model.external_turns.load(Ordering::SeqCst), before);
+    let after = f.store.load().unwrap();
+    assert_eq!(after.external_recovery, saved.external_recovery);
+    assert_eq!(after.data.external_continuity, ExternalContinuity::None {});
 }
 
 #[tokio::test]
@@ -2390,7 +2393,7 @@ async fn external_checkpoint_save_failure_preserves_confirmed_id_for_explicit_re
     let _io = session.metadata_lock.lock().await;
     let checkpoint = ExternalCheckpoint::current(&session.lock());
     session
-        .save_external_checkpoint(ExternalCheckpoint::unconfirmed(None))
+        .save_external_checkpoint(ExternalCheckpoint::unconfirmed())
         .await
         .unwrap();
     let path = fixture.store.canonical_path().join("session.json");
@@ -2501,20 +2504,7 @@ async fn external_occupancy_uses_only_reports_and_survives_reopen_until_model_ch
         );
     }
 
-    let fault = fixture
-        .session
-        .tree_select(
-            &caller,
-            SessionTreeSelectRequest {
-                binding: BindingExpectation::Current {},
-                turn_id: None,
-                edit_prompt: false,
-                reset_remote: false,
-            },
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(fault.kind(), Some(FaultKind::SessionTreeUnsupported));
+    assert_tree_blocked(&fixture.session, &caller).await;
 
     let store = fixture.store;
     let reopened = reopen_session(fixture.session, fixture.backend, &store).await;

@@ -156,6 +156,10 @@ belong to the Host Session across config, source and Agent changes. A new Sessio
 ID inherits neither. AGY reuses or resumes the bound ID inside `run_turn` without
 another identity write. An incompatible identity blocks use and stays recorded.
 
+Tree selection checks the Session's remote state across all drivers. A remote
+association or pending creation blocks in-place selection (`3304`); otherwise
+native selection rules apply.
+
 Only replaceable conversations may fall back to bootstrap on missing resume.
 Structured import stages `begin` and `batch` before `commit`; text bootstrap
 uses the same Host projection with an explicit `BootstrapFitPolicy`.
@@ -176,6 +180,8 @@ Consult each crate's `crates/<crate>/README.md` for module-level contracts and
   replace newer active state.
 - **Atomic metadata persistence & journal tail rollback**: a rebind guards the
   observed binding and preview revisions and replaces one `session.json`.
+  History attribution comes only from recorded execution facts; rebind never
+  infers missing origins from Agent membership.
   `Confirmed` publishes membership, `NotPublished` retains the old binding,
   and `UncertainSync` fences the Session for `session.reconcile`. History appends
   roll back partial bytes via `set_len` on write/sync failure and record
@@ -260,9 +266,10 @@ delegation-tree aggregation via single-ledger event-push tracking:
   remain dirty for the next pass. The actual blocking write retains its I/O lock
   and data-root lease even if its caller stops waiting.
 - Peak RPM/TPM sum the selected sessions and models within each natural minute,
-  then take the maximum. Schema v7 keys usage by stable `SessionId`. Migration
-  from v6 validates identities and rollup references before atomic replacement;
-  unsupported or inconsistent indexes fail explicitly.
+  then take the maximum. The ledger accepts only the current v7 format, keyed
+  by stable `SessionId`. Reads validate identities, duplicate keys and rollup
+  references without rewriting the file. Unsupported or inconsistent indexes
+  fail explicitly.
 
 ## Security & credential boundaries
 

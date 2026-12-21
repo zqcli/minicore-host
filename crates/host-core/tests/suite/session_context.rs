@@ -594,7 +594,6 @@ fn seed(path: &Path, pairs: usize, automatic: bool) -> (SessionRef, PathBuf) {
                 closed: None,
                 binding_revision: 0,
                 external_continuity: minicore_host_protocol::ExternalContinuity::None {},
-                legacy_origin: None,
                 external_context: None,
             },
         ))

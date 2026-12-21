@@ -261,7 +261,6 @@ async fn cold_history_partial_consumption_keeps_its_cursor_and_route() {
             &caller,
             SessionTreeSelectRequest {
                 binding: BindingExpectation::Current {},
-                reset_remote: false,
                 turn_id: anchor,
                 edit_prompt: false,
             },

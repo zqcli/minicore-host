@@ -692,7 +692,6 @@ async fn copied_compaction_belongs_to_the_selected_route_and_keeps_its_native_co
         &SessionTarget::from(&source),
         SessionTreeSelectRequest {
             binding: BindingExpectation::Current {},
-            reset_remote: false,
             turn_id: Some(first),
             edit_prompt: false,
         },
@@ -830,7 +829,6 @@ async fn retired_memory_usage_survives_without_an_earlier_query() {
                 operation_id: OperationId::new().unwrap(),
                 expected_config_revision: 0,
                 changes: SessionUpdateChanges {
-                    reset_remote: false,
                     title: NullablePatch::Set("private runtime-only title".into()),
                     config: Default::default(),
                 },
@@ -1136,7 +1134,6 @@ async fn first_title_update_after_reopen_advances_the_persisted_usage_clock() {
             changes: SessionUpdateChanges {
                 title: NullablePatch::Set("updated on reopen".into()),
                 config: SessionConfigPatch::default(),
-                reset_remote: false,
             },
         },
     )

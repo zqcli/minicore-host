@@ -188,7 +188,6 @@ pub(super) fn setup(
                 closed: None,
                 external_continuity: ExternalContinuity::None {},
                 binding_revision: 0,
-                legacy_origin: None,
                 external_context: None,
             },
         ))

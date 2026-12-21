@@ -207,7 +207,7 @@ impl SessionExternalAgentSink {
 
     pub(super) async fn complete(&self) -> Result<Option<String>, Fault> {
         let deadline = self.resources.options.deadline;
-        let strict = self.resources.runner.recovery_scope().is_some();
+        let scope = self.resources.runner.recovery_scope();
         let interrupted = || {
             err(
                 FaultKind::TurnModelRequestFailed,
@@ -237,9 +237,12 @@ impl SessionExternalAgentSink {
                 continue;
             }
             let active = state.runner.active.as_ref().expect("owned Turn");
-            if strict
+            if let Some(scope) = scope
                 && (active.external_turn.identity_conflict
-                    || state.external.recovery.is_none()
+                    || state.external.recovery.as_ref().is_none_or(|saved| {
+                        saved.scope != scope
+                            || active.external_turn.provisional.as_ref() != Some(&saved.reference)
+                    })
                     || state.metadata.recovery_needs_sync)
             {
                 return Err(source_mismatch());

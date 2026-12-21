@@ -119,8 +119,8 @@ Total registered leaves: **82**.
 | `3301` | `SESSION_HISTORY_WRITE_FAILED` | `HistoryWrite` | No | Appending or syncing `history.jsonl` failed (`stage: "write" \| "sync"`); Session blocks further unsafe writes |
 | `3302` | `SESSION_HISTORY_LOAD_FAILED` | `HistoryLoad` | No | Reading or validating `history.jsonl` failed (corrupt/truncated record), with `line`/`byte_offset` when known |
 | `3303` | `SESSION_HISTORY_CAPACITY_EXCEEDED` | None | No | Projected history and prompt exceed target wire frame or context capacity without silent truncation |
-| `3304` | `SESSION_TREE_UNSUPPORTED` | None | No | Tree selection requires explicit reset for a replaceable remote conversation. Pending or bound strict conversations reject in-place selection even with reset; use `/new` or `/fork` |
-| `3401` | `SESSION_CONFIG_INVALID` | None | No | Session configuration, overrides, fork/tree selection, or model preference failed validation; includes forbidden strict reset and incompatible recovery identity. Host retains the binding |
+| `3304` | `SESSION_TREE_UNSUPPORTED` | None | No | In-place tree selection is unavailable while a remote conversation is associated with the Session or its creation is pending, regardless of driver. Use `/new` or `/fork` |
+| `3401` | `SESSION_CONFIG_INVALID` | None | No | Session configuration, overrides, fork/tree selection, or model preference failed validation; includes incompatible recovery identity. Host retains the binding |
 | `3402` | `SESSION_CONFIG_CONFLICT` | None | No | Session configuration conflicts with current revision or immutable constraints, or a strict remote creation remains unresolved and blocks another creation |
 | `3403` | `SESSION_RESOURCE_MISSING` | None | No | Required execution resource (configured model, provider, toolset, or runtime executor) is unavailable |
 | `3404` | `SESSION_BINDING_CONFLICT` | None | No | Session Agent binding revision does not match the caller's expected binding revision |

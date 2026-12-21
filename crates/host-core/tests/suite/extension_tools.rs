@@ -1834,7 +1834,7 @@ async fn close_pinned_session_after_reload(fresh_builder: bool) {
         message.history_scope = Some(HistoryScope::FullRawRoute);
         let fault = host.send(&caller, message).unwrap_err();
         assert_eq!(fault.kind(), Some(FaultKind::SessionConfigInvalid));
-        assert!(fault.message().contains("reset_remote"));
+        assert!(fault.message().contains("/fork"));
     }
 
     let probe = sibling(&host, &caller, &target).await;

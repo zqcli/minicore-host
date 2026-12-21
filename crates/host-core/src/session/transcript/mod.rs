@@ -8,12 +8,10 @@ mod tests;
 pub(super) mod tree;
 
 use super::*;
+use crate::backend::origin_for;
 use crate::session::compactor::ProjectionAtSource;
-use crate::storage::LegacyExecutionBaseline;
 use crate::storage::{CompactionProjection, HistoryTree};
 use crate::usage::{SessionUsageLabels, SessionUsageSink, UsageRecordFact};
-
-pub(super) use crate::backend::{origin_for, resolve_record_execution};
 
 pub(super) fn execution_origin(state: &SessionState) -> HistoryExecutionOrigin {
     let source = state
@@ -43,10 +41,9 @@ pub(in crate::session) struct TranscriptState {
 
 impl TranscriptState {
     /// Physical metadata and partial observations have no Runtime index.
-    pub(super) fn assistant_origins<'a>(
-        &'a self,
-        legacy: Option<&'a LegacyExecutionBaseline>,
-    ) -> impl Iterator<Item = (usize, Option<HistoryExecutionOrigin>)> + 'a {
+    pub(super) fn assistant_origins(
+        &self,
+    ) -> impl Iterator<Item = (usize, Option<&HistoryExecutionOrigin>)> {
         let records = self
             .records
             .as_deref()
@@ -73,7 +70,7 @@ impl TranscriptState {
                     }
                 )
             })
-            .map(move |(record, index)| (index, resolve_record_execution(record, legacy)))
+            .map(|(record, index)| (index, record.execution.as_ref()))
     }
 
     pub(in crate::session) fn new(

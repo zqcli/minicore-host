@@ -66,10 +66,7 @@ impl RequestHistory {
             .as_ref()
             .map_or(0, |p| p.source_items);
         // Stop at a foreign or unknown response even when an older model matches.
-        for (index, origin) in state
-            .transcript
-            .assistant_origins(state.legacy_origin.as_ref())
-        {
+        for (index, origin) in state.transcript.assistant_origins() {
             if index < usage_from {
                 break;
             }

@@ -161,7 +161,6 @@ pub(in crate::session) struct SessionState {
     pending_reconcile_op: Option<OperationId>,
     initial_delivery_pending: bool,
     metadata_revision: u64,
-    legacy_origin: Option<crate::storage::LegacyExecutionBaseline>,
     pub(in crate::session) info: SessionInfo,
     pub(in crate::session) agent_enabled: Arc<AtomicBool>,
     pub(in crate::session) controller_revision: u64,
@@ -259,7 +258,6 @@ impl SessionController {
             pending_reconcile_op: None,
             initial_delivery_pending: false,
             metadata_revision: 0,
-            legacy_origin: None,
             binding_epoch: 0,
             info: SessionInfo {
                 pending_reconcile_operation_id: None,

@@ -210,7 +210,6 @@ async fn finished_transition_owns_a_revision_and_all_queries_keep_it_during_late
             op_id(),
             0,
             SessionUpdateChanges {
-                reset_remote: false,
                 title: NullablePatch::Unchanged,
                 config: SessionConfigPatch {
                     role: Some(Role {

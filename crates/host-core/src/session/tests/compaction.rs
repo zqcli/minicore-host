@@ -43,7 +43,6 @@ async fn manual_prompt_refresh_preserves_a_concurrent_persistent_update() {
             operation_id: OperationId::new().unwrap(),
             expected_config_revision: 0,
             changes: SessionUpdateChanges {
-                reset_remote: false,
                 title: NullablePatch::Unchanged,
                 config: SessionConfigPatch {
                     instructions: Some("session override".into()),
@@ -2178,7 +2177,7 @@ async fn automatic_compaction_preserves_bound_input_positions_and_cold_snapshot(
         assert_eq!(rows[3].position, 3);
         assert_eq!(state.transcript.position, 4);
         assert_eq!(state.runner.active.as_ref().unwrap().save_cursor, 2);
-        HistoryRecordData::from_record(&rows[3], None).unwrap()
+        HistoryRecordData::from_record(&rows[3]).unwrap()
     };
     backend.release.add_permits(1);
     until(&fixture, |state| {
@@ -2203,7 +2202,7 @@ async fn automatic_compaction_preserves_bound_input_positions_and_cold_snapshot(
     let disk = records(&fixture);
     let projected = disk
         .iter()
-        .map(|record| HistoryRecordData::from_record(record, None).unwrap())
+        .map(|record| HistoryRecordData::from_record(record).unwrap())
         .collect::<Vec<_>>();
     assert_eq!(
         serde_json::to_value(&rows).unwrap(),
@@ -2387,7 +2386,6 @@ async fn selecting_before_compaction_excludes_future_summary_from_actual_model_r
             &caller,
             SessionTreeSelectRequest {
                 binding: BindingExpectation::Current {},
-                reset_remote: false,
                 turn_id: Some(first),
                 edit_prompt: false,
             },
@@ -2462,7 +2460,6 @@ async fn selecting_before_compaction_excludes_future_summary_from_actual_model_r
             &caller,
             SessionTreeSelectRequest {
                 binding: BindingExpectation::Current {},
-                reset_remote: false,
                 turn_id: Some(original_tip),
                 edit_prompt: false,
             },

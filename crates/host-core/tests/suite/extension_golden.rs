@@ -1,4 +1,4 @@
-//! Wire and storage baselines captured on 0.17.10 (6c6d867).
+//! Wire and storage contracts for extension-backed Sessions.
 use crate::support::persistent;
 use minicore_host_core::{
     Host,
@@ -91,14 +91,18 @@ async fn cold_read_v3_external_history_without_driver() {
     let mut metadata: serde_json::Value =
         serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     assert_eq!(metadata["schema_version"], 3);
-    // A pre-binding v3 remote ID alone cannot prove continuity.
-    let fields = metadata["data"].as_object_mut().unwrap();
-    for key in ["binding_revision", "external_continuity", "legacy_origin"] {
-        fields.remove(key);
-    }
-    metadata["data"]["external_session"] = json!({"external_agent":"agy","session_id":"remote-1"});
+    metadata["data"]["effective_config"]["source"] = json!("agy");
+    metadata["external_recovery"] = json!({
+        "scope":"profile-a", "reference":{"external_agent":"agy","session_id":"remote-1"}
+    });
     fs::write(path, metadata.to_string()).unwrap();
+    let execution = HistoryExecutionOrigin {
+        agent_id: created.agent_id.unwrap(),
+        source: AgentSource::External("agy".parse().unwrap()),
+        usage_scope: UsageScope::TurnAggregate,
+    };
     let record = json!({"schema_version":3,"session_id":id,"position":0,"recorded_at":Timestamp::now(),
+        "execution":execution,
         "entry":{"kind":"external_compaction","data":{"compaction":{"compaction_id":"compact-1","summary":"kept"}}}});
     fs::write(dir.join("history.jsonl"), format!("{record}\n")).unwrap();
 
@@ -107,10 +111,12 @@ async fn cold_read_v3_external_history_without_driver() {
         .host(created.host_id)
         .session(id, StorageMode::Persistent);
     let saved = session.load().unwrap();
-    assert_eq!(saved.agent_id, created.agent_id.unwrap());
+    assert_eq!(saved.agent_id, execution.agent_id);
+    assert_eq!(saved.data.effective_config.source, execution.source);
     assert_eq!(saved.data.external_continuity, ExternalContinuity::None {});
     let history = session.read_history().unwrap();
     assert_eq!(history.records.len(), 1);
+    assert_eq!(history.records[0].execution.as_ref(), Some(&execution));
     assert_eq!(
         history.records[0].entry,
         HistoryEntry::ExternalCompaction {

@@ -55,7 +55,6 @@ fn session_extension_calls_and_tree_edits_require_explicit_binding() {
     assert!(serde_json::from_value::<ExtensionCallRequest>(call).is_ok());
     let selected: SessionScopedRequest<SessionTreeSelectRequest> =
         serde_json::from_value(tree).unwrap();
-    assert!(!selected.request.reset_remote);
     assert_eq!(
         selected.request.binding,
         BindingExpectation::Revision {

@@ -311,10 +311,12 @@ Refresh on conflict; use `session.reconcile` for an uncertain publication.
 
 For a send tied to an observed binding, pass `binding: {mode: "revision",
 binding_revision: ...}`. `{mode: "current"}` explicitly accepts the current
-binding. Session history and ID survive a switch. For a replaceable external
-conversation, authorize a required tree reset with `reset_remote: true`; check
-`remote_reset` and `route_changed` separately in the result. A pending or bound
-strict conversation blocks in-place tree selection even with this flag.
+binding. Session history and ID survive a switch.
+
+For every driver, `session.tree.select` rejects in-place selection (`3304`)
+while a remote conversation is associated with the Session or its creation is
+pending. Use `/new` to start over or `/fork` to branch. Otherwise, native tree
+selection rules apply.
 
 ## External Agent sessions
 
@@ -341,9 +343,8 @@ AGY uses strict recovery. Its conversation ID stays with the Host Session for
 life, including across configuration changes, source switches and Agent rebinds.
 If the AGY profile or source no longer matches, restore the original settings.
 The driver can only reuse or resume the original ID; failed resume preserves it
-and blocks dispatch. AGY rejects `changes.reset_remote: true` in `session.update`.
-Use `/new` to start over or `/fork` to branch. Each new Host Session ID gets an
-independent conversation, including duplicates.
+and blocks dispatch. Each new Host Session ID gets an independent conversation,
+including duplicates.
 
 If the first `session/new` has an unknown outcome, Host blocks another creation
 (`3402`), even after reopening a persistent Session. Only confirmed non-creation
@@ -548,8 +549,6 @@ or automatic compaction refreshes Host instructions, inherited Role and Agent
 instructions, and collaboration catalogs. Explicit Session overrides for Role
 and `instructions` survive independently, even after restart and compaction.
 Manual compaction also refreshes the prefix when no summary is needed (`Unchanged`).
-Older records without inheritance information retain both saved fields. Older
-builds that reject unknown fields cannot read records saved with `prompt_inheritance`.
 
 ## Explicit reload
 
@@ -580,9 +579,18 @@ caller disconnect and participates in the Host shutdown barrier.
 | `usage/index.json` | Single-ledger incremental usage index (schema v7, compact hourly rollups incl. delegation attribution & tool/message counts; in-place label anonymization on deletion/retirement) |
 | `tui/history.jsonl` | Confirmed TUI prompt recall (owned by TUI) |
 
-Object and history schemas are both v3; older schemas and nested Agent/Session
-layouts are rejected without silent conversion. The separate usage index
-migrates v6 to v7 atomically after validating Session IDs and rollup references.
+Object and history schemas remain v3. Migrate older data yourself before use:
+Host accepts only the 0.26.8 format and rejects obsolete or unknown fields and
+nested Agent/Session layouts. In `session.json`, `data` requires explicit
+`binding_revision`, `external_continuity` and `prompt_inheritance` values.
+For a bound AGY Session, preserve the original remote ID and matching profile
+in the top-level `external_recovery` (`reference`, `scope`). Host never derives
+that binding from a delivery confirmation or an old `data.external_session`.
+
+Host reads and writes only the current v7 format of `usage/index.json`.
+Migrate v6 indexes and earlier v7 entries with `agent_name` or missing
+`binding_revision`, `metadata_revision` or `inherited_history_len` before use.
+Host rejects invalid indexes without changing the file.
 
 ---
 

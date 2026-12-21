@@ -378,7 +378,6 @@ async fn workspace_change_refs_reject_other_or_reconfigured_roots_but_accept_sam
             operation_id: OperationId::new().unwrap(),
             expected_config_revision: 0,
             changes: SessionUpdateChanges {
-                reset_remote: false,
                 config: SessionConfigPatch {
                     workspace: NullablePatch::Set(WorkspaceRef {
                         path: b.path().to_string_lossy().into_owned(),
@@ -517,7 +516,6 @@ async fn actual_edits_remain_bound_to_original_tool_while_workspace_config_chang
                 operation_id: OperationId::new().unwrap(),
                 expected_config_revision: 0,
                 changes: SessionUpdateChanges {
-                    reset_remote: false,
                     config: SessionConfigPatch {
                         workspace: NullablePatch::Set(WorkspaceRef {
                             path: current.path().to_string_lossy().into_owned(),
@@ -1043,7 +1041,6 @@ fn query_timeout_disconnect_and_context_cancellation_leave_real_turn_running() {
                     operation_id: OperationId::new().unwrap(),
                     expected_config_revision: 0,
                     changes: SessionUpdateChanges {
-                        reset_remote: false,
                         config: SessionConfigPatch {
                             workspace: NullablePatch::Set(WorkspaceRef {
                                 path: new.path().to_string_lossy().into_owned(),
@@ -1148,7 +1145,6 @@ async fn missing_binding_and_invalid_edit_continuations_are_faults_not_empty_pag
             operation_id: OperationId::new().unwrap(),
             expected_config_revision: 0,
             changes: SessionUpdateChanges {
-                reset_remote: false,
                 config: SessionConfigPatch {
                     workspace: NullablePatch::Set(WorkspaceRef {
                         path: missing_root.to_string_lossy().into_owned(),

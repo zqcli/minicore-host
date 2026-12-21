@@ -111,17 +111,10 @@ impl SessionController {
             let mut state = self.lock();
             let revision = Self::check_binding(&state, request.binding)?;
             tree_idle(&state)?;
-            if state.external.protected() {
+            if state.external.has_remote() {
                 return Err(err(
                     FaultKind::SessionTreeUnsupported,
-                    "cannot change the route of a bound remote session; use /new or /fork",
-                ));
-            }
-            let reset = state.info.config.source.is_external() && state.external.has_remote();
-            if reset && !request.reset_remote {
-                return Err(err(
-                    FaultKind::SessionTreeUnsupported,
-                    "selecting another route requires a replaceable remote session and reset_remote; use /new or /fork",
+                    "cannot change the route while a remote session exists or creation is protected; use /fork or /new",
                 ));
             }
             state.runner.preparing = true;
@@ -133,7 +126,7 @@ impl SessionController {
                 .expect("checked executor")
                 .clone();
             state.runner.append_task = Some(executor.spawn(async move {
-                let result = owner.select_tree_owned(request, revision, reset).await;
+                let result = owner.select_tree_owned(request, revision).await;
                 {
                     let mut s = owner.lock();
                     s.runner.preparing = false;
@@ -158,13 +151,7 @@ impl SessionController {
         self: &Arc<Self>,
         request: SessionTreeSelectRequest,
         binding_revision: BindingRevision,
-        remote_reset: bool,
     ) -> Result<SessionTreeSelectionData, Fault> {
-        if request.reset_remote && !remote_reset {
-            let _io = self.metadata_lock.lock().await;
-            self.protect_remote(Some(FaultKind::SessionTreeUnsupported))
-                .await?;
-        }
         let needs_load = self.lock().transcript.records.is_none();
         let loaded = if needs_load {
             Some(self.backend.load().await?)
@@ -209,17 +196,9 @@ impl SessionController {
             (
                 record,
                 position,
-                SessionTreeSelectionData {
-                    selected,
-                    draft,
-                    remote_reset,
-                    route_changed: true,
-                },
+                SessionTreeSelectionData { selected, draft },
             )
         };
-        if remote_reset {
-            self.reset_remote_for_tree(binding_revision).await?;
-        }
         let edit_prompt = request.edit_prompt;
         if let Err(fault) =
             append::checked_save(async { self.backend.append(vec![record.clone()]).await }).await
@@ -239,14 +218,6 @@ impl SessionController {
                 .published(state.controller_revision, state.runner_revision)
             };
             failed_record.emit();
-            if remote_reset {
-                return Ok(SessionTreeSelectionData {
-                    selected: self.lock().transcript.tree.selected().cloned(),
-                    remote_reset: true,
-                    route_changed: false,
-                    draft: None,
-                });
-            }
             return Err(fault);
         }
         {
@@ -300,14 +271,7 @@ impl SessionController {
                 .transcript
                 .records
                 .as_ref()
-                .map(|r| {
-                    branch_export(
-                        r,
-                        &s.transcript.tree,
-                        turn_id.as_ref(),
-                        s.legacy_origin.as_ref(),
-                    )
-                })
+                .map(|r| branch_export(r, &s.transcript.tree, turn_id.as_ref()))
                 .transpose()?;
             Ok((revision, rows))
         })?;
@@ -325,14 +289,9 @@ impl SessionController {
             Self::check_binding(s, BindingExpectation::Revision { binding_revision })?;
             tree_idle(s)?;
             if let Some(cur) = &s.transcript.records {
-                branch_export(
-                    cur,
-                    &s.transcript.tree,
-                    turn_id.as_ref(),
-                    s.legacy_origin.as_ref(),
-                )
+                branch_export(cur, &s.transcript.tree, turn_id.as_ref())
             } else {
-                branch_export(&records, &tree, turn_id.as_ref(), s.legacy_origin.as_ref())
+                branch_export(&records, &tree, turn_id.as_ref())
             }
         })
     }
@@ -414,7 +373,6 @@ fn branch_export(
     records: &[HistoryRecord],
     tree: &HistoryTree,
     turn_id: Option<&TurnId>,
-    legacy: Option<&LegacyExecutionBaseline>,
 ) -> Result<Vec<HistoryRecord>, Fault> {
     let route = tree.route_to(turn_id).map_err(|_| anchor_missing())?;
     Ok(route
@@ -422,7 +380,6 @@ fn branch_export(
         .enumerate()
         .map(|(pos, src)| {
             let mut r = records[src].clone();
-            r.execution = resolve_record_execution(&records[src], legacy);
             r.position = pos as u64;
             if let HistoryEntry::Compaction {
                 source_position, ..

@@ -447,7 +447,6 @@ fn seed(path: &Path, entries: Vec<HistoryEntry>) -> (SessionRef, PathBuf, Vec<Hi
                 closed: None,
                 binding_revision: 0,
                 external_continuity: minicore_host_protocol::ExternalContinuity::None {},
-                legacy_origin: None,
                 external_context: None,
             },
         ))

@@ -24,17 +24,11 @@ impl SessionController {
             .validate()
             .map_err(|e| err(FaultKind::SessionHistoryCursorInvalid, e.to_string()))?;
         let window = self.history_cursor(request.cursor.as_deref(), request.direction)?;
-        let (retained, legacy) = self.read_state(caller, |state| {
+        let retained = self.read_state(caller, |state| {
             if let Some(history) = &state.transcript.records {
                 return self
-                    .history_page(
-                        history,
-                        &state.transcript.tree,
-                        state.legacy_origin.as_ref(),
-                        window,
-                        request,
-                    )
-                    .map(|p| (Some(p), state.legacy_origin.clone()));
+                    .history_page(history, &state.transcript.tree, window, request)
+                    .map(Some);
             }
             if !state.runner.preparing
                 && state.lifecycle.block_reason.is_none()
@@ -46,10 +40,10 @@ impl SessionController {
                 if page.0.data.next_cursor.is_none() {
                     state.transcript.cold_cache = None;
                 }
-                return Ok((Some(page), state.legacy_origin.clone()));
+                return Ok(Some(page));
             }
             state.transcript.cold_cache = None;
-            Ok((None, state.legacy_origin.clone()))
+            Ok(None)
         })?;
         if let Some(page) = retained {
             return Ok(page);
@@ -75,7 +69,7 @@ impl SessionController {
             });
         diagnostic::emit(failed);
         let mut content = cold.and_then(|rows| {
-            rows.map(|r| self.cold_history_page(&r, legacy.as_ref(), window, request))
+            rows.map(|r| self.cold_history_page(&r, window, request))
                 .transpose()
         });
         loop {
@@ -85,13 +79,7 @@ impl SessionController {
             let page = self.read_state(caller, |state| {
                 if let Some(history) = &state.transcript.records {
                     return self
-                        .history_page(
-                            history,
-                            &state.transcript.tree,
-                            state.legacy_origin.as_ref(),
-                            window,
-                            request,
-                        )
+                        .history_page(history, &state.transcript.tree, window, request)
                         .map(Some);
                 }
                 Self::available(state)?;
@@ -127,7 +115,6 @@ impl SessionController {
     fn cold_history_page(
         &self,
         history: &[HistoryRecord],
-        legacy: Option<&LegacyExecutionBaseline>,
         window: Option<HistoryWindow>,
         request: &HistoryReadRequest,
     ) -> Result<
@@ -140,13 +127,13 @@ impl SessionController {
     > {
         let tree = crate::storage::HistoryTree::from_records(history)
             .map_err(|e| err(FaultKind::SessionHistoryLoadFailed, e.to_string()))?;
-        let page = self.history_page(history, &tree, legacy, window, request)?;
+        let page = self.history_page(history, &tree, window, request)?;
         let cache = page
             .0
             .data
             .next_cursor
             .as_ref()
-            .and_then(|_| ColdHistoryCache::capture(history, &tree, &page.1, legacy));
+            .and_then(|_| ColdHistoryCache::capture(history, &tree, &page.1));
         Ok((page, cache, tree))
     }
 
@@ -175,14 +162,13 @@ impl SessionController {
         &self,
         history: &[HistoryRecord],
         tree: &crate::storage::HistoryTree,
-        legacy: Option<&LegacyExecutionBaseline>,
         window: Option<HistoryWindow>,
         request: &HistoryReadRequest,
     ) -> Result<HistoryReadPage, Fault> {
         let cursor = self.history_range(tree.route().len(), tree.generation(), window, request)?;
         let items = tree.route()[cursor.range.clone()]
             .iter()
-            .map(|&i| saved::route_record(&history[i], tree, legacy))
+            .map(|&i| saved::route_record(&history[i], tree))
             .collect::<Result<Vec<_>, _>>()?;
         self.history_snapshot(items, cursor)
     }
@@ -316,7 +302,6 @@ impl ColdHistoryCache {
         history: &[HistoryRecord],
         tree: &crate::storage::HistoryTree,
         page: &HistoryPageCursor,
-        legacy: Option<&LegacyExecutionBaseline>,
     ) -> Option<Self> {
         let backward = page.direction == HistoryDirection::Backward;
         let (edge, available) = if backward {
@@ -335,7 +320,7 @@ impl ColdHistoryCache {
             if serde_json::to_writer(&mut budget, record).is_err() {
                 break;
             }
-            items.push(saved::route_record(record, tree, legacy).ok()?);
+            items.push(saved::route_record(record, tree).ok()?);
         }
         if items.is_empty() {
             return None;

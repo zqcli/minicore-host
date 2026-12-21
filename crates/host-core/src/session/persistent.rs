@@ -53,12 +53,7 @@ impl SessionController {
         s.info.config_revision = record.data.config_revision;
         s.info.agent_config_revision = record.data.agent_config_revision;
         s.info.delegated_by = record.data.parent.clone();
-        s.info.delegation_root = record
-            .data
-            .delegation_root
-            .clone()
-            .or_else(|| record.data.parent.clone());
-        s.legacy_origin = record.data.legacy_origin.clone();
+        s.info.delegation_root = record.data.delegation_root.clone();
         s.external.continuity = record.data.external_continuity.clone();
         s.external.recovery = record.external_recovery.clone();
         s.external.creation = record.external_creation.clone();

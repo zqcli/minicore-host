@@ -54,12 +54,6 @@ impl Default for ExternalAgentState {
     }
 }
 impl ExternalAgentState {
-    pub(in crate::session) fn protected(&self) -> bool {
-        self.creation.is_some() || self.recovery.is_some()
-    }
-    fn unscoped_recovery(&self) -> bool {
-        self.recovery.as_ref().is_some_and(|r| r.scope.is_empty())
-    }
     pub(in crate::session) fn protects_source(&self, source: &AgentSource) -> bool {
         self.creation.as_ref().is_some_and(|c| &c.source == source)
             || self
@@ -68,7 +62,9 @@ impl ExternalAgentState {
                 .is_some_and(|r| &r.reference.external_agent == source)
     }
     pub(in crate::session) fn has_remote(&self) -> bool {
-        self.protected() || matches!(self.current(), ExternalContinuity::Confirmed { .. })
+        self.creation.is_some()
+            || self.recovery.is_some()
+            || matches!(self.current(), ExternalContinuity::Confirmed { .. })
     }
     pub(in crate::session) fn check_replay(
         &self,
@@ -81,11 +77,7 @@ impl ExternalAgentState {
         {
             return Err(err(
                 FaultKind::SessionConfigInvalid,
-                if self.protects_source(source) {
-                    "cannot replay the full route into a bound remote session; use /new or /fork"
-                } else {
-                    "full raw replay requires a replaceable remote session and reset_remote; use /new or /fork"
-                },
+                "cannot replay the full route into an existing remote session; use /new or /fork",
             ));
         }
         Ok(())

@@ -1,4 +1,4 @@
-//! Validate all Session identities and rollup foreign keys before publishing a migration.
+//! Persist the v7 usage ledger and validate Session identities and rollup references.
 use super::bucket::{ModelRollupKey, ModelRollupStats, ToolRollupKey, ToolRollupStats};
 use super::tracker::{INDEX_SCHEMA_VERSION, SessionUsageEntry};
 use crate::storage::strict_json::ObjectFields;
@@ -10,24 +10,12 @@ use std::{fs, path::Path};
 type Sessions = BTreeMap<String, SessionUsageEntry>;
 
 #[derive(Serialize, Deserialize)]
-pub(crate) struct UsageIndexFile {
+#[serde(deny_unknown_fields)]
+pub(crate) struct UsageIndexFile<S = Sessions> {
     schema_version: u32,
-    #[serde(deserialize_with = "unique_sessions")]
-    sessions: Sessions,
+    sessions: S,
     model_rollups: Vec<(String, ModelRollupKey, ModelRollupStats)>,
     tool_rollups: Vec<(String, ToolRollupKey, ToolRollupStats)>,
-}
-
-// A plain map decoder would silently keep the last occurrence of a duplicate key.
-fn unique_sessions<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Sessions, D::Error> {
-    let ObjectFields(fields) = ObjectFields::deserialize(de)?;
-    fields
-        .into_iter()
-        .map(|(key, raw)| {
-            let entry = serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)?;
-            Ok((key, entry))
-        })
-        .collect()
 }
 
 impl UsageIndexFile {
@@ -59,11 +47,30 @@ impl UsageIndexFile {
         }
         file
     }
+}
 
-    fn into_sessions(mut self) -> io::Result<Sessions> {
+// ObjectFields rejects duplicate keys and defers entry decoding until the version is known.
+impl UsageIndexFile<ObjectFields<'_>> {
+    fn into_sessions(self) -> io::Result<Sessions> {
+        if self.schema_version != INDEX_SCHEMA_VERSION {
+            return Err(invalid(format!(
+                "unsupported usage index schema version {} (expected {INDEX_SCHEMA_VERSION})",
+                self.schema_version
+            )));
+        }
+        let mut sessions = Sessions::new();
+        for (key, raw) in self.sessions.0 {
+            let mut entry: SessionUsageEntry = serde_json::from_str(raw.get()).map_err(corrupt)?;
+            if key != entry.session_id.as_str() {
+                return Err(invalid("usage Session key disagrees with identity"));
+            }
+            if entry.ephemeral || entry.deleted {
+                entry.clear_labels();
+            }
+            sessions.insert(key, entry);
+        }
         for (sk, key, stats) in self.model_rollups {
-            let entry = self
-                .sessions
+            let entry = sessions
                 .get_mut(&sk)
                 .ok_or_else(|| invalid("orphan model rollup"))?;
             if entry.model_rollups.insert(key, stats).is_some() {
@@ -71,36 +78,19 @@ impl UsageIndexFile {
             }
         }
         for (sk, key, stats) in self.tool_rollups {
-            let entry = self
-                .sessions
+            let entry = sessions
                 .get_mut(&sk)
                 .ok_or_else(|| invalid("orphan tool rollup"))?;
             if entry.tool_rollups.insert(key, stats).is_some() {
                 return Err(invalid("duplicate tool rollup"));
             }
         }
-        let mut sessions = Sessions::new();
-        for (key, mut entry) in self.sessions {
-            let expected = if self.schema_version == 6 {
-                format!("{}/{}", entry.agent_id, entry.session_id)
-            } else {
-                entry.session_id.to_string()
-            };
-            if key != expected {
-                return Err(invalid("usage Session key disagrees with identity"));
-            }
-            if entry.ephemeral || entry.deleted {
-                entry.clear_labels();
-            }
-            if sessions
-                .insert(entry.session_id.to_string(), entry)
-                .is_some()
-            {
-                return Err(invalid("duplicate usage Session ID"));
-            }
-        }
         Ok(sessions)
     }
+}
+
+fn corrupt(error: serde_json::Error) -> io::Error {
+    invalid(format!("corrupt usage index: {error}"))
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -113,22 +103,8 @@ pub(crate) fn read_index_file(root: &Path) -> io::Result<Option<Sessions>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    let file: UsageIndexFile =
-        serde_json::from_slice(&bytes).map_err(|e| invalid(format!("corrupt usage index: {e}")))?;
-    let migrate = match file.schema_version {
-        6 => true,
-        INDEX_SCHEMA_VERSION => false,
-        other => {
-            return Err(invalid(format!(
-                "unsupported usage index schema version {other} (expected {INDEX_SCHEMA_VERSION})"
-            )));
-        }
-    };
-    let sessions = file.into_sessions()?;
-    if migrate {
-        write_index_file(root, &UsageIndexFile::from_sessions(sessions.iter()))?;
-    }
-    Ok(Some(sessions))
+    let file: UsageIndexFile<ObjectFields<'_>> = serde_json::from_slice(&bytes).map_err(corrupt)?;
+    file.into_sessions().map(Some)
 }
 
 pub(crate) fn write_index_file(root: &Path, payload: &UsageIndexFile) -> io::Result<()> {

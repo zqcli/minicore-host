@@ -160,7 +160,6 @@ async fn enable_automatic(session: &SessionClient) {
             OperationId::new().unwrap(),
             0,
             SessionUpdateChanges {
-                reset_remote: false,
                 config: SessionConfigPatch {
                     execution: Some(execution),
                     ..Default::default()

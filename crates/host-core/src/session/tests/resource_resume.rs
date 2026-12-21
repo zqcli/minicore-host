@@ -105,7 +105,6 @@ impl RecoveryFixture {
                     closed: None,
                     external_continuity: ExternalContinuity::None {},
                     binding_revision: 0,
-                    legacy_origin: None,
                     external_context: None,
                 },
             );
@@ -651,7 +650,6 @@ async fn cancelled_session_update_still_commits_memory_and_disk_consistently() {
         operation_id: OperationId::new().unwrap(),
         expected_config_revision: 0,
         changes: SessionUpdateChanges {
-            reset_remote: false,
             title: NullablePatch::Set("persisted despite caller cancel".into()),
             config: SessionConfigPatch {
                 instructions: Some("updated instructions".into()),

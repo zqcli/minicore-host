@@ -33,22 +33,22 @@ fn metadata_changes_reject_empty_unknown_and_illegal_null_values() {
     assert_eq!(clear.config.workspace, NullablePatch::Clear);
     assert_eq!(
         serde_json::to_string(&clear).unwrap(),
-        r#"{"title":null,"config":{"tools":[],"workspace":null},"reset_remote":false}"#
+        r#"{"title":null,"config":{"tools":[],"workspace":null}}"#
     );
     let mut omitted = clear;
     omitted.title = NullablePatch::Unchanged;
     assert_eq!(
         serde_json::to_string(&omitted).unwrap(),
-        r#"{"config":{"tools":[],"workspace":null},"reset_remote":false}"#
+        r#"{"config":{"tools":[],"workspace":null}}"#
     );
     assert!(AgentUpdateChanges::default().validate().is_err());
 }
 #[test]
-fn reset_remote_is_an_explicit_standalone_change() {
-    let changes: SessionUpdateChanges =
-        serde_json::from_value(json!({"reset_remote":true})).unwrap();
-    assert!(changes.reset_remote);
-    assert!(serde_json::from_value::<SessionUpdateChanges>(json!({"reset_remote":false})).is_err());
+fn session_update_and_tree_select_reject_reset_remote() {
+    let changes = json!({"title":"updated","reset_remote":true});
+    let tree = json!({"binding":{"mode":"current"},"turn_id":null,"reset_remote":true});
+    assert!(serde_json::from_value::<SessionUpdateChanges>(changes).is_err());
+    assert!(serde_json::from_value::<SessionTreeSelectRequest>(tree).is_err());
 }
 #[test]
 fn saving_and_committed_receipts_have_distinct_strict_facts() {

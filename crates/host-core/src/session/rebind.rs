@@ -1,7 +1,6 @@
 //! A binding change fences execution and metadata writes before the first disk read.
 use super::*;
 use crate::persistence::{DiskWriteError, disk, disk_write};
-use crate::storage::LegacyExecutionBaseline;
 use history_projection::{ProjectionScope, select_history};
 
 pub(super) struct SessionBinding {
@@ -78,16 +77,6 @@ fn history_facts(
         )
     })?;
     Ok((selection.coverage, bytes))
-}
-
-fn legacy_origin(s: &SessionState, eof: u64) -> Option<LegacyExecutionBaseline> {
-    s.legacy_origin.clone().or_else(|| {
-        (s.binding.binding_revision == 0 && eof > 0).then(|| LegacyExecutionBaseline {
-            agent_id: s.binding.agent_id.clone(),
-            source: s.info.config.source.clone(),
-            end_position_exclusive: eof,
-        })
-    })
 }
 
 impl SessionController {
@@ -220,10 +209,6 @@ impl SessionController {
             require_barrier(&s, barrier_id)?;
             !s.transcript.loaded
         };
-        {
-            let _io = self.metadata_lock.lock().await;
-            self.protect_remote(None).await?;
-        }
         let loaded = if needs_load {
             Some(self.backend.load().await?)
         } else {
@@ -279,7 +264,6 @@ impl SessionController {
             };
             r.data.external_continuity = ExternalContinuity::None {};
             r.data.external_context = None;
-            r.data.legacy_origin = legacy_origin(&s, verified_eof);
             r
         });
         s.metadata.rebind_candidate = record.clone();
@@ -353,7 +337,6 @@ impl SessionController {
     ) -> SessionRebindCommitOutput {
         let mut s = self.lock();
         assert_eq!(s.rebind_barrier, Some(barrier_id));
-        s.legacy_origin = legacy_origin(&s, s.transcript.position);
         let binding_revision = s.binding.binding_revision + 1;
         let config_revision = s.info.config_revision + 1;
         s.binding = SessionBinding {
@@ -458,7 +441,6 @@ impl SessionController {
                 s.info.config_revision = record.data.config_revision;
                 s.info.agent_config_revision = record.data.agent_config_revision;
                 s.info.config = record.data.effective_config.clone();
-                s.legacy_origin = record.data.legacy_origin.clone();
                 s.compactor.prompt_inheritance = record.data.prompt_inheritance;
                 Some(s.external.retire_generation())
             } else {

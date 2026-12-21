@@ -26,8 +26,6 @@ impl AgentOwner {
         self.resources_owned()?
             .current()?
             .ensure_driver(&info.config.source)?;
-        // Freeze the accepted source; export materializes proven legacy origins
-        // before branch selection renumbers physical record positions.
         if info.agent_id != self.id
             || matches!(req.binding,BindingExpectation::Revision{binding_revision} if binding_revision!=info.binding_revision)
         {
@@ -36,7 +34,7 @@ impl AgentOwner {
                 "Session binding changed",
             ));
         }
-        let mut records = session
+        let records = session
             .export_for_fork(
                 caller,
                 req.turn_id.clone(),
@@ -45,17 +43,6 @@ impl AgentOwner {
                 },
             )
             .await?;
-        // With no prior binding or inherited branch, all historical records
-        // without explicit provenance predate the first ownership change.
-        if info.binding_revision == 0 && info.forked_from.is_none() {
-            for row in &mut records {
-                row.execution.get_or_insert_with(|| HistoryExecutionOrigin {
-                    agent_id: info.agent_id.clone(),
-                    source: info.config.source.clone(),
-                    usage_scope: UsageScope::for_source(&info.config.source),
-                });
-            }
-        }
         let (op, placement, turn_id, len) = (
             req.operation_id.clone(),
             req.placement,
@@ -150,7 +137,6 @@ impl AgentOwner {
                 parent: None,
                 delegation_root: None,
                 binding_revision: 0,
-                legacy_origin: None,
                 external_continuity: ExternalContinuity::None {},
                 external_context: None,
                 closed: None,

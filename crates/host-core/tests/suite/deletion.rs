@@ -544,7 +544,6 @@ async fn committed_metadata_updates_persist_when_subsequent_delete_fails() {
                 operation_id: OperationId::new().unwrap(),
                 expected_config_revision: 0,
                 changes: SessionUpdateChanges {
-                    reset_remote: false,
                     title: NullablePatch::Set("accepted before close".into()),
                     config: Default::default(),
                 },

@@ -42,8 +42,6 @@ impl Default for SessionTreeRequest {
 #[serde(deny_unknown_fields)]
 pub struct SessionTreeSelectRequest {
     pub binding: crate::BindingExpectation,
-    #[serde(default)]
-    pub reset_remote: bool,
     /// None selects the root before the first Turn.
     pub turn_id: Option<TurnId>,
     /// Select the Turn's parent and return its original user prompt as a draft.

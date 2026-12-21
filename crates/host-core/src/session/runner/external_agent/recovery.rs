@@ -1,79 +1,57 @@
 //! The creation reservation and the bound identity outlive every execution generation.
 use super::*;
-use crate::persistence::DiskWriteError;
 use crate::storage::ExternalCreation;
 
-impl SessionController {
-    // Hold metadata_lock. Resolve a legacy durable confirmation using the old config,
-    // before any operation that could discard it or change its profile.
-    pub(in crate::session) async fn protect_remote(
+impl ExternalAgentState {
+    pub(in crate::session) fn recovery_for(
         &self,
-        reset: Option<FaultKind>,
-    ) -> Result<(), Fault> {
-        let reject = |kind| {
-            err(
-                kind,
-                "cannot reset or change the route of a bound remote session; use /new or /fork",
-            )
-        };
-        let (config, unscoped) = {
-            let state = self.lock();
-            let unscoped = state.external.unscoped_recovery()
-                && state.external.protects_source(&state.info.config.source);
-            if state.external.protected() && !unscoped {
-                let Some(kind) = reset else { return Ok(()) };
-                if kind == FaultKind::SessionTreeUnsupported
-                    || state.external.protects_source(&state.info.config.source)
-                {
-                    return Err(reject(kind));
-                }
-            }
-            if !state.info.config.source.is_external()
-                || (!unscoped
-                    && reset.is_none()
-                    && matches!(state.external.continuity, ExternalContinuity::None {}))
-            {
-                return Ok(());
-            }
-            (state.info.config.clone(), unscoped)
-        };
-        let owner = self.resources_owned()?;
-        let resolver = owner.current()?;
-        let exclusions = owner.tool_environment_exclusions();
-        let scope = tokio::task::spawn_blocking(move || {
-            resolver.external_recovery_scope(&config, &exclusions)
-        })
-        .await
-        .map_err(|_| {
-            err(
-                FaultKind::SessionInternalUnexpected,
-                "external profile resolution failed",
-            )
-        })??;
-        let Some(scope) = scope else {
-            if unscoped {
-                return Err(source_mismatch());
-            }
-            return Ok(());
-        };
-        if let Some(kind) = reset {
-            return Err(reject(kind));
+        source: &AgentSource,
+        scope: Option<&str>,
+    ) -> Result<Option<&ExternalSessionRef>, Fault> {
+        if self
+            .creation
+            .as_ref()
+            .is_some_and(|pending| scope.is_some() || &pending.source == source)
+        {
+            return Err(creation_unknown());
         }
-        let checkpoint = {
-            let state = self.lock();
-            let reference = match (&state.external.recovery, &state.external.continuity) {
-                (Some(saved), _) => &saved.reference,
-                (_, ExternalContinuity::Confirmed { reference, .. }) => reference,
-                _ => return Err(source_mismatch()),
-            };
-            if reference.external_agent != state.info.config.source {
+        let confirmed = match self.current() {
+            ExternalContinuity::Confirmed { reference, .. } => Some(reference),
+            ExternalContinuity::None {} => None,
+        };
+        let Some(scope) = scope else {
+            if self.protects_source(source) {
                 return Err(source_mismatch());
             }
-            let mut checkpoint = ExternalCheckpoint::current(&state);
-            checkpoint.promotion = ExternalRecovery::bind(&state, reference, Some(&scope))?;
-            checkpoint
+            return Ok(confirmed);
         };
-        self.save_external_checkpoint(checkpoint).await
+        if scope.trim().is_empty() {
+            return Err(err(
+                FaultKind::SessionConfigInvalid,
+                "external recovery scope must not be empty",
+            ));
+        }
+        // Strict continuity describes coverage only; creation owns the identity.
+        let saved = self.recovery.as_ref();
+        if let Some(bound) = saved
+            && (bound.scope != scope
+                || &bound.reference.external_agent != source
+                || bound.reference.session_id.trim().is_empty()
+                || bound.reference.session_id.contains('\0'))
+        {
+            return Err(err(
+                FaultKind::SessionConfigConflict,
+                "external recovery identity changed; restore the original profile or use /new or /fork",
+            ));
+        }
+        let reference = saved.map(|bound| &bound.reference);
+        if confirmed.is_some() && reference != confirmed {
+            return Err(err(
+                FaultKind::SessionConfigConflict,
+                "external confirmation has no matching recovery binding; use /new or /fork",
+            ));
+        }
+        Ok(reference)
     }
 }
 
@@ -149,8 +127,10 @@ impl SessionExternalAgentSink {
                     if !continuity::valid_reference(&self.resources, source, &reference) {
                         return Err(source_mismatch());
                     }
-                    if state.external.recovery.is_some() {
-                        ExternalRecovery::bind(&state, &reference, Some(scope))?;
+                    if let Some(saved) = &state.external.recovery {
+                        if saved.scope != scope || saved.reference != reference {
+                            return Err(source_mismatch());
+                        }
                         if state.metadata.recovery_needs_sync {
                             return Err(creation_unknown());
                         }
@@ -219,15 +199,12 @@ impl SessionExternalAgentSink {
                 record
             })
         };
-        let result = match self.session.save_record_classified(record.clone()).await {
-            Ok(()) => Ok(()),
-            // The rename may already be visible. Never let an activity checkpoint
-            // overwrite a returned ID with the old Creating reservation.
-            Err(DiskWriteError::UncertainSync(fault)) if recovery.is_some() => Err(fault),
-            Err(DiskWriteError::NotPublished(fault) | DiskWriteError::UncertainSync(fault)) => {
-                return Err(fault);
-            }
-        };
+        let result = self.session.save_record(record.clone()).await;
+        // An ID returned by the peer is final, even when the local write fails.
+        // Keep it for the next save, but do not authorize dispatch until synced.
+        if recovery.is_none() && result.is_err() {
+            return result;
+        }
         let mut state = self.session.lock();
         state.metadata.record_base = record;
         state.metadata.recovery_needs_sync = result.is_err();

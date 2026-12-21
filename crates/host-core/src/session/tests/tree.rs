@@ -76,7 +76,6 @@ async fn branch_selection_changes_actual_requests_without_replaying_work() {
             &caller,
             SessionTreeSelectRequest {
                 binding: BindingExpectation::Current {},
-                reset_remote: false,
                 turn_id: Some(second.clone()),
                 edit_prompt: true,
             },
@@ -222,7 +221,6 @@ async fn branch_selection_changes_actual_requests_without_replaying_work() {
             &caller,
             SessionTreeSelectRequest {
                 binding: BindingExpectation::Current {},
-                reset_remote: false,
                 turn_id: Some(second),
                 edit_prompt: false,
             },
@@ -324,7 +322,6 @@ async fn queued_input_blocks_tree_selection_and_root_export_is_empty() {
             &caller,
             SessionTreeSelectRequest {
                 binding: BindingExpectation::Current {},
-                reset_remote: false,
                 turn_id: None,
                 edit_prompt: false,
             },
@@ -367,7 +364,6 @@ async fn failed_tree_selection_save_blocks_and_resume_reloads_disk_state() {
                 &caller,
                 SessionTreeSelectRequest {
                     binding: BindingExpectation::Current {},
-                    reset_remote: false,
                     turn_id: None,
                     edit_prompt: false,
                 },

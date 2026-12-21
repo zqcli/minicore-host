@@ -35,7 +35,7 @@ async fn stdio_rebind_preserves_session_address_and_notifies_new_agent() {
             op_id(),
             after.config_revision,
             SessionUpdateChanges {
-                reset_remote: true,
+                title: NullablePatch::Set("Rebound session".into()),
                 ..Default::default()
             },
             options(2000),
@@ -52,7 +52,6 @@ async fn stdio_rebind_preserves_session_address_and_notifies_new_agent() {
         .tree_select(
             SessionTreeSelectRequest {
                 binding,
-                reset_remote: true,
                 turn_id: None,
                 edit_prompt: false,
             },
@@ -62,10 +61,6 @@ async fn stdio_rebind_preserves_session_address_and_notifies_new_agent() {
         .unwrap();
     assert_eq!(selected.source.agent_id, destination);
     assert_eq!(selected.data.selected, None);
-    assert!(
-        !selected.data.remote_reset,
-        "a native Session has no remote to reset"
-    );
     client.close();
     server.await.unwrap().unwrap();
 }

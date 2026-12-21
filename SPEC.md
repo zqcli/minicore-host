@@ -407,7 +407,7 @@ persistent SessionId 在同一 data-root 内唯一。创建时以实际存储准
 
 消息和工具协作关联使用稳定 ID 与实体引用。目录用于定位，记录中的 host_id、agent_id 用于校验归属；两者冲突时明确失败，不自动覆盖。索引仅用于可重建的查找，不能成为另一份可独立修改的所有权清单。显示名称变化只更新元数据；委派关系不改变目标 Session 的目录，也不创建额外父子文件夹层次。
 
-`usage/index.json` v7 按稳定 `SessionId` 统计，切换 Agent 不拆分会话。v6 迁移先校验身份、重复键和汇总引用，再原子替换索引。
+`usage/index.json` 只读写当前 v7 格式，按稳定 `SessionId` 统计，切换 Agent 不拆分会话。读取时校验会话身份、重复键和汇总引用；不支持的版本或无效索引明确报错并保留原文件，旧数据由用户自行迁移。
 
 重绑仅原子替换 `sessions/<session_id>/session.json`。`Confirmed` 确认发布后递增绑定版本并通知 `SessionMembershipChanged`；`NotPublished` 保留原绑定；`UncertainSync` 表示发布后的同步未确认，须经 `session.reconcile` 对账，不能直接重试。协作资格以实时团队状态为准，历史委派记录不授予权限。
 
@@ -423,7 +423,7 @@ type StoredObject<D> = {
 
 Host 记录使用基本外形，Agent 记录在外层增加 host_id，Session 记录在外层增加 agent_id；data 不重复外层身份。对象文件已确定类型，无须再添加 kind。schema_version 表示存储格式，独立于 spec 版本；不支持的格式明确失败并保留原文件，不迁移或改写。
 
-本版对象记录 schema_version 为 3，历史记录维持原 schema_version 3；旧对象格式及旧嵌套布局明确拒绝，不自动迁移或覆盖。Host/Agent 的 data.configuration 使用互斥分支，禁止引用和正文同时存在：
+对象与历史记录的 `schema_version` 均为 3，只接受 0.26.8 当前格式。即使版本号相同，也拒绝旧字段、未知字段、缺少必需字段的记录及旧嵌套布局。旧数据由用户自行迁移，Host 不自动转换或覆盖。Host/Agent 的 data.configuration 使用互斥分支，禁止引用和正文同时存在：
 
 | 记录 | configuration 形状 |
 | --- | --- |
@@ -434,7 +434,9 @@ Host 记录使用基本外形，Agent 记录在外层增加 host_id，Session �
 
 Host data 另保存 config_revision；Agent data 另保存 mode、config_revision。fingerprint 是完整已应用类型值确定性 JSON 编码的 SHA-256 小写十六进制摘要：Host 覆盖 HostConfig，Agent 覆盖 `[name, resolved AgentConfig]`，包括展开后的 Role 正文。源码 JSON 排版或字段顺序不改变摘要；配置实际值变化按 owner 原规则递增版本，未变化的配置重启不增加版本。摘要只用于比较，不提供正文恢复，不新增配置版本库。
 
-Session data 保留当前 Agent、`binding_revision`、远端连续性及独立 effective_config、适用配置版本、可选的 `title` 与 `first_user_preview` 等元数据及已提交管理事实，例如 persistent Session 已明确 closed 的事实。`remote_generation` 是同一 Host incarnation 内按 Session 单调递增的内存代际，不写入 `session.json`。`prompt_inheritance` 分别记录 `role`、`instructions` 是否随 Agent 刷新。创建或更新时显式指定的字段即使与默认值相同也停止继承；fork 沿用来源会话的设置。缺少该信息的旧记录保留已保存的两个字段。Host 运行编号、LoadId、当前操作端、活动 Turn、两队列和运行期等待等不作为可恢复现场保存。各对象继续读写自己的记录，重启初始化与 JSONL resume 分别按本章规则处理。
+Session 的 `data` 必须显式保存 `binding_revision`、`external_continuity` 和 `prompt_inheritance`，读取时不补默认值。历史执行来源只取自记录本身，不根据 Agent 绑定推断或补写。
+
+Session data 还保留当前 Agent、独立 effective_config、适用配置版本、可选的 `title` 与 `first_user_preview` 等元数据及已提交管理事实，例如 persistent Session 已明确 closed 的事实。`remote_generation` 是同一 Host incarnation 内按 Session 单调递增的内存代际，不写入 `session.json`。`prompt_inheritance` 分别记录 `role`、`instructions` 是否随 Agent 刷新。创建或更新时显式指定的字段即使与默认值相同也停止继承；fork 沿用来源会话的设置。Host 运行编号、LoadId、当前操作端、活动 Turn、两队列和运行期等待等不作为可恢复现场保存。各对象继续读写自己的记录，重启初始化与 JSONL resume 分别按本章规则处理。
 
 ## 数据根目录的独占使用
 
@@ -1193,7 +1195,7 @@ Host 运行环境的装配代码登记可用工具模块，复用同一声明供
 - 返回 `Some(recovery_scope)` 的驱动（AGY）使用严格恢复，须支持 `Durable` 且作用域非空白。远端 ID 一经绑定即随 Host Session 终身保留。配置更新、切换 `source`、`session.rebind`、撤销连续性确认或隔离旧执行代均保留创建记录及绑定。新建、fork 或复制所得的新 Session ID 独立建立远端身份，不继承这两项记录。
 - 首次 `session/new` 前，驱动须等待 Host sink 的 `begin_remote_creation` 成功。Host 先记录 `Creating`，持久 Session 写入 `session.json` 顶层 `external_creation`（`source`、`scope`、`turn_id`）。仅明确未创建时可用 `abort_remote_creation` 撤销。超时、断线等导致结果未知时保留记录，拒绝再次创建（`3402`），持久 Session 重启后仍生效。
 - 创建成功取得 ID 后立即调用 `persist_recovery`，成功后才可投递业务输入。Host 同次保存清除 `external_creation` 并写入 `external_recovery`（`reference`、`scope`）；`memory` Session 仅在内存维护这些状态。迟到的创建结果可结算原记录，但不能授权旧执行代派发。复用或 `session/resume` 原 ID 无需再次调用 `persist_recovery`。
-- AGY 的 `scope` 由实际配置目录和应用数据子目录确定。旧记录仅有已确认引用时，在首次使用或变更可能使其失效前按原配置绑定。恢复和压缩须核对来源、恢复域与作用域；身份不兼容时拒绝使用并保留原记录。恢复失败禁止改用 `session/new` 或 `TextBootstrap`。未声明严格恢复的驱动沿用原有连续性、重置和历史引导规则。
+- AGY 的 `scope` 由实际配置目录和应用数据子目录确定。恢复和压缩须核对来源、恢复域与作用域；身份不兼容时拒绝使用并保留原记录。恢复失败禁止改用 `session/new` 或 `TextBootstrap`。未声明严格恢复的驱动沿用各自的连续性、恢复和历史引导规则。
 - 恢复身份独立于交付和历史覆盖。仅凭恢复身份续接时覆盖为 `Unknown`；首轮或后续派发中断后保留 `uncertain_or_interrupted`，仅投递新输入，禁止自动重发。
 - 结构化分批导入须支持结构化回放：`driver.history.import.begin` 和 `driver.history.import.batch` 暂存，再由 `driver.history.import.commit` 提交。文本引导统一使用 Host 的 `TextBootstrap`；`BootstrapFitPolicy` 默认拒绝超限，显式授权后才可依次裁剪工具输出和最早历史。
 
@@ -1478,10 +1480,10 @@ tool.list 描述可选或已启用工具，toolcall.* 描述一次实际执行�
 
 ### 会话路线与派生会话
 
-- 记录按原有物理顺序追加。普通旧会话自然形成线性路线；选择旧的已结束回合（或根）不删除、反做或重新执行后续回合。活动回合和未结算的会话工作不允许切换路线。
+- 记录按原有物理顺序追加。未分支的会话自然形成线性路线；选择旧的已结束回合（或根）不删除、反做或重新执行后续回合。活动回合和未结算的会话工作不允许切换路线。
 - `session.tree.get` 按完成顺序分页（`offset`、`limit`，最多 256 个节点），返回实际起点 `start_offset`、父节点、深度、短预览和选中节点。省略 `offset` 时返回包含当前选中节点的一页。既有节点的序位不因新回合而改变。客户端按导航请求读取其他页，不要求预取完整树。
 - 持久化会话的树浏览使用可重建的派生索引，不以索引作为正文、续聊、Fork 或 Duplicate 的数据来源。缺失或与当前历史不匹配的索引从权威历史重建。模型上下文和普通历史查询使用当前路线；历史分页不混入切换后的路线。
-- `session.tree.select` 由操作连接发起。严格恢复驱动禁止 `session.update` 的 `changes.reset_remote: true`（`3401`）；创建未决或已绑定时禁止原地选分支（`3304`），即使传 `reset_remote: true` 也不能覆盖。需要独立路线时用 `/new` 或 `/fork`。可替换的外部会话需要重置远端时须明确传 `reset_remote: true`；返回的 `remote_reset` 与 `route_changed` 分别表示远端重置和路线变化。选择用户提示时，选择该回合之前的路线并返回原提示词作为草稿，不接受或投递一条新消息。
+- `session.tree.select` 由操作连接发起。无论使用哪种驱动，只要 Session 已关联远端会话或远端创建未决，就拒绝原地选择分支（`3304`）；需要独立路线时用 `/new` 或 `/fork`。未关联远端且无创建未决时，沿用原生路线选择规则。选择用户提示时，选择该回合之前的路线并返回原提示词作为草稿，不接受或投递一条新消息。
 - `session.fork` 从选定的已结束回合复制该路线到独立 Session。子级派生挂在来源会话下，同级派生保留来源会话的树形父级；来源引用和树形父级独立于委派关系。已复制历史不计入新用量，也不恢复旧工具副作用、待审批、排队输入或委派资格。没有回滚工作区或创建 Git 分支的语义。
 
 ### 目录选择与文件引用

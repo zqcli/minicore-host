@@ -479,7 +479,6 @@ async fn phase1_diagnostics_cover_core_business_flows_without_leaking_private_co
             .unwrap();
 
         let update_changes = SessionUpdateChanges {
-            reset_remote: false,
             title: NullablePatch::Set(PRIVATE_TITLE.into()),
             config: SessionConfigPatch {
                 execution: Some(ExecutionSettings {
@@ -520,7 +519,6 @@ async fn phase1_diagnostics_cover_core_business_flows_without_leaking_private_co
         main_session
             .tree_select(
                 SessionTreeSelectRequest {
-                    reset_remote: false,
                     binding: BindingExpectation::Current {},
                     turn_id: Some(turn_id.clone()),
                     edit_prompt: false,

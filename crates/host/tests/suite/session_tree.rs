@@ -58,7 +58,6 @@ async fn select(session: &SessionClient, turn_id: TurnId) {
     let response = session
         .tree_select(
             SessionTreeSelectRequest {
-                reset_remote: false,
                 binding: BindingExpectation::Current {},
                 turn_id: Some(turn_id.clone()),
                 edit_prompt: false,
@@ -133,7 +132,6 @@ async fn routes_copy_and_reopen_without_replaying_turns() {
         observer
             .tree_select(
                 SessionTreeSelectRequest {
-                    reset_remote: false,
                     binding: BindingExpectation::Current {},
                     turn_id: Some(first.clone()),
                     edit_prompt: false,
@@ -147,7 +145,6 @@ async fn routes_copy_and_reopen_without_replaying_turns() {
     let draft = session
         .tree_select(
             SessionTreeSelectRequest {
-                reset_remote: false,
                 binding: BindingExpectation::Current {},
                 turn_id: Some(left.clone()),
                 edit_prompt: true,
@@ -344,7 +341,6 @@ async fn an_executing_session_cannot_reselect_or_copy_its_route() {
         session
             .tree_select(
                 SessionTreeSelectRequest {
-                    reset_remote: false,
                     binding: BindingExpectation::Current {},
                     turn_id: None,
                     edit_prompt: false,

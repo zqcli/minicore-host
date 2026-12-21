@@ -79,7 +79,6 @@ async fn turn_result_carries_original_bound_config_and_current_host_after_update
             op_id(),
             0,
             SessionUpdateChanges {
-                reset_remote: false,
                 title: NullablePatch::Unchanged,
                 config: SessionConfigPatch {
                     role: Some(Role {

@@ -241,9 +241,10 @@ impl SessionController {
                 .records
                 .as_ref()
                 .and_then(|rows| rows.get(result.records.clone()))
-                .and_then(|rows| rows.iter().find(|r| r.entry.turn_id() == Some(&info.id)))
-                .and_then(|record| {
-                    transcript::resolve_record_execution(record, state.legacy_origin.as_ref())
+                .and_then(|rows| {
+                    rows.iter()
+                        .filter(|r| r.entry.turn_id() == Some(&info.id))
+                        .find_map(|r| r.execution.as_ref())
                 })
                 .ok_or_else(|| {
                     err(
@@ -251,7 +252,7 @@ impl SessionController {
                         "retained Turn has no execution identity",
                     )
                 })?;
-            identity.session.agent_id = execution.agent_id;
+            identity.session.agent_id = execution.agent_id.clone();
         }
         Ok(identity)
     }

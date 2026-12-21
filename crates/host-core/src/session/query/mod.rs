@@ -44,11 +44,7 @@ impl SessionController {
             let rows = records[result.records.clone()]
                 .iter()
                 .filter(|r| r.entry.turn_id() == Some(id))
-                .map(|r| {
-                    let mut row = HistoryRecordData::from_record(r, state.legacy_origin.as_ref())?;
-                    row.position = state.transcript.tree.position(r.position as usize) as u64;
-                    Ok::<_, Fault>(row)
-                })
+                .map(|r| transcript::saved::route_record(r, &state.transcript.tree))
                 .collect::<Result<Vec<_>, _>>()?;
             let (records, _) = transcript::saved::project_records(id, rows);
             let identity = self.retained_identity(&state, &result.info)?;

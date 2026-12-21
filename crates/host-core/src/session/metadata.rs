@@ -1,7 +1,7 @@
 //! Direct atomic Session metadata saves and coalesced activity checkpoints.
 use super::*;
 use crate::configuration::ConfigurationOwner;
-use crate::persistence::{DiskWriteError, disk_write};
+use crate::persistence::disk;
 use crate::storage::{SessionClosure, SessionData};
 use tracing::instrument::WithSubscriber;
 
@@ -84,37 +84,6 @@ impl SessionController {
         if let Ok(resources) = self.resources_owned() {
             resources.close_external_session_generation(&self.id, generation);
         }
-    }
-
-    pub(super) async fn reset_remote_for_tree(
-        &self,
-        binding_revision: BindingRevision,
-    ) -> Result<(), Fault> {
-        let io = self.metadata_lock.lock().await;
-        self.protect_remote(Some(FaultKind::SessionTreeUnsupported))
-            .await?;
-        let candidate = {
-            let s = self.lock();
-            Self::check_binding(&s, BindingExpectation::Revision { binding_revision })?;
-            (s.info.mode == StorageMode::Persistent).then(|| {
-                let mut r = self.record(&s);
-                r.data.external_continuity = ExternalContinuity::None {};
-                r.data.external_context = None;
-                r
-            })
-        };
-        self.save_record(candidate.clone()).await?;
-        let old = {
-            let mut s = self.lock();
-            s.metadata.record_base = candidate;
-            let old = s.external.retire_generation();
-            s.binding_epoch += 1;
-            self.publish(&mut s);
-            old
-        };
-        drop(io);
-        self.close_external_generation_owned(old);
-        Ok(())
     }
 
     pub(in crate::session) fn checkpoint_activity(self: &Arc<Self>) {
@@ -220,29 +189,18 @@ impl SessionController {
         &self,
         candidate: Option<SessionRecord>,
     ) -> Result<(), Fault> {
-        self.save_record_classified(candidate)
-            .await
-            .map_err(|error| match error {
-                DiskWriteError::NotPublished(fault) | DiskWriteError::UncertainSync(fault) => fault,
-            })
-    }
-
-    pub(in crate::session) async fn save_record_classified(
-        &self,
-        candidate: Option<SessionRecord>,
-    ) -> Result<(), DiskWriteError> {
         if let Some(saved) = candidate {
             if self.lock().pending_reconcile_op.is_some() {
-                return Err(DiskWriteError::NotPublished(err(
+                return Err(err(
                     FaultKind::SessionReconcileRequired,
                     "reconcile Session metadata before writing",
-                )));
+                ));
             }
             let store = self.store_owned().ok_or_else(|| {
-                DiskWriteError::NotPublished(err(
+                err(
                     FaultKind::SessionHistoryWriteFailed,
                     "Session metadata store is unavailable",
-                ))
+                )
             })?;
             #[cfg(test)]
             let gate = self.lock().metadata.save_gate.clone();
@@ -251,8 +209,8 @@ impl SessionController {
                 gate.entered.add_permits(1);
                 gate.release.acquire().await.unwrap().forget();
             }
-            disk_write(FaultKind::SessionHistoryWriteFailed, move || {
-                store.save_classified(&saved)
+            disk(FaultKind::SessionHistoryWriteFailed, move || {
+                store.save(&saved)
             })
             .await?;
         }
@@ -317,7 +275,6 @@ impl SessionController {
             Ok(s.info.clone())
         })?;
         let binding_revision = orig.binding_revision;
-        let reset_remote = request.changes.reset_remote;
         check_revision(orig.config_revision, &request)?;
         let config = orig
             .config
@@ -357,8 +314,7 @@ impl SessionController {
             .expect("checked runtime")
             .spawn_blocking(move || {
                 let config = resolver.prepare_session_config(config)?;
-                let invalidate_remote = reset_remote
-                    || orig.config.source != config.source
+                let invalidate_remote = orig.config.source != config.source
                     || resolver.classify_config_change(&orig.config, &config)
                         == crate::extensions::ExternalConfigChangeEffect::InvalidateRemote;
                 Ok::<_, Fault>(PreparedUpdate {
@@ -420,26 +376,10 @@ impl SessionController {
     ) -> Result<SessionUpdateReceipt, Fault> {
         let io = self.metadata_lock.lock().await;
         update.check_host()?;
-        let protect = {
-            let state = self.lock();
-            Self::open(&state)?;
-            check_revision(state.info.config_revision, &request)?;
-            update.invalidate_remote
-                || state.info.config.external_agent != update.config.external_agent
-        };
-        if protect {
-            self.protect_remote(
-                request
-                    .changes
-                    .reset_remote
-                    .then_some(FaultKind::SessionConfigInvalid),
-            )
-            .await?;
-            update.check_host()?;
-        }
         let (candidate, rev) = {
             let s = self.lock();
             Self::open(&s)?;
+            check_revision(s.info.config_revision, &request)?;
             let rev = next_cfg_rev(s.info.config_revision)?;
             let mut cand = self.persistent_candidate(&s, &update.config, update.title.clone(), rev);
             if let Some(rec) = &mut cand {

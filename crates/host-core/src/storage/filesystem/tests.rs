@@ -94,7 +94,6 @@ fn failed_initial_history_sync_keeps_reserved_id_without_publishing_or_recreatin
             delegation_root: None,
             binding_revision: 0,
             external_continuity: ExternalContinuity::None {},
-            legacy_origin: None,
             closed: None,
             external_context: None,
         },
@@ -164,7 +163,6 @@ fn partial_explicit_delete_can_continue_while_closed_ownership_record_remains() 
                 delegation_root: None,
                 binding_revision: 0,
                 external_continuity: ExternalContinuity::None {},
-                legacy_origin: None,
                 closed: Some(SessionClosure {
                     reason: "explicit".into(),
                 }),

@@ -40,7 +40,6 @@ fn change_agent(target: AgentRef, name: &str, revision: u64) -> AgentUpdateReque
 }
 fn change_session(title: NullablePatch<String>, role: &str) -> SessionUpdateChanges {
     SessionUpdateChanges {
-        reset_remote: false,
         title,
         config: SessionConfigPatch {
             role: Some(Role {
@@ -370,7 +369,7 @@ async fn tls_wss_controls_use_same_owners() {
 }
 
 #[tokio::test]
-async fn stdio_reconcile_retirement_and_remote_resets_require_operation_rights() {
+async fn stdio_reconcile_retirement_update_and_tree_select_require_operation_rights() {
     let (host, _) = fixture();
     let operator = HostClient::in_process(host.clone()).unwrap();
     let source = create(&operator).await;
@@ -397,7 +396,7 @@ async fn stdio_reconcile_retirement_and_remote_resets_require_operation_rights()
                 op_id(),
                 0,
                 SessionUpdateChanges {
-                    reset_remote: true,
+                    title: NullablePatch::Set("restricted".into()),
                     ..Default::default()
                 },
                 options(2000),
@@ -408,7 +407,6 @@ async fn stdio_reconcile_retirement_and_remote_resets_require_operation_rights()
             .tree_select(
                 SessionTreeSelectRequest {
                     binding,
-                    reset_remote: true,
                     turn_id: None,
                     edit_prompt: false,
                 },
@@ -1016,7 +1014,6 @@ async fn update_wait_budget(agent: bool) {
                 op_id(),
                 0,
                 SessionUpdateChanges {
-                    reset_remote: false,
                     title: NullablePatch::Set("must not commit".into()),
                     config: Default::default(),
                 },

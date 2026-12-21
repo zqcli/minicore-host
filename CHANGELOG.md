@@ -10,7 +10,10 @@ All notable changes to `minicore-host` are documented in this file.
 
 ### 0.26.8 — local Host/Extension pairing, not yet pushed
 
-- Bind the AGY conversation ID to the Host Session across interruptions, persistent restart, configuration changes and Agent switches. Reuse or resume only that ID. Use `/new` or `/fork` instead of resetting or switching branches in place.
+- Bind the AGY conversation ID to the Host Session across interruptions, persistent restart, configuration changes and Agent switches. Reuse or resume only that ID.
+- Block in-place tree selection for all drivers while a remote conversation is associated or creation is pending. Use `/new` or `/fork`. Otherwise native selection remains available.
+- Require the current 0.26.8 storage format. Object and history schemas remain v3; users must migrate older data themselves.
+- Require the current v7 `usage/index.json` format. Host no longer migrates v6 and leaves rejected indexes untouched.
 - Reserve creation before `session/new` and save the ID immediately on success. An unknown creation outcome blocks another attempt. Recovery never authorizes replay.
 - With Extension `0.26.8`, active prompts share an inactivity timeout. Preserve AGY upstream error messages after credential redaction (`4299`) separately from local disconnects and timeouts (`4211`).
 

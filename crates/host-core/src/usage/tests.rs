@@ -505,16 +505,6 @@ fn ephemeral_retirement_strips_labels_or_drops_empty_and_persists_in_v7() {
     assert!(!index_json.contains("Subagent Title"));
     assert!(!index_json.contains("agent_name"));
 
-    // An older v7 file can contain this unused label. The same schema remains readable.
-    let mut old_v7: serde_json::Value = serde_json::from_str(&index_json).unwrap();
-    old_v7["sessions"][UsageTracker::session_key(&active_eph)]["agent_name"] =
-        serde_json::json!("Former Agent");
-    fs::write(
-        dir.path().join("usage/index.json"),
-        serde_json::to_vec(&old_v7).unwrap(),
-    )
-    .unwrap();
-
     let mut reloaded = UsageTracker::default();
     assert!(reloaded.load_if_needed(Some(dir.path())).unwrap());
     let tree = reloaded.query(
@@ -636,20 +626,25 @@ fn deleted_session_and_agent_anonymization_preserve_rollups_across_reload() {
 fn load_if_needed_rejects_legacy_schema_and_flush_failure_preserves_dirty() {
     let dir = tempfile::tempdir().unwrap();
     fs::create_dir_all(dir.path().join("usage")).unwrap();
-    let legacy_payload =
-        br#"{"schema_version":4,"sessions":{},"model_rollups":[],"tool_rollups":[]}"#;
-    fs::write(dir.path().join("usage/index.json"), legacy_payload).unwrap();
-
+    let path = dir.path().join("usage/index.json");
     let mut tracker = UsageTracker::default();
-    let err = tracker.load_if_needed(Some(dir.path())).unwrap_err();
-    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-    assert!(!tracker.is_loaded());
-    assert!(tracker.sessions.is_empty());
-    assert!(tracker.snapshot_for_flush().is_none());
-    assert_eq!(
-        fs::read(dir.path().join("usage/index.json")).unwrap(),
-        legacy_payload
-    );
+    for version in [4, 6, 8] {
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "schema_version": version, "sessions": {}, "model_rollups": [], "tool_rollups": []
+        }))
+        .unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let err = tracker.load_if_needed(Some(dir.path())).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(
+            err.to_string()
+                .contains(&format!("unsupported usage index schema version {version}"))
+        );
+        assert!(!tracker.is_loaded());
+        assert!(tracker.sessions.is_empty());
+        assert!(tracker.snapshot_for_flush().is_none());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
 
     // Corrupt JSON also errors explicitly without marking loaded.
     fs::write(dir.path().join("usage/index.json"), b"{not valid json").unwrap();
@@ -1066,40 +1061,18 @@ fn stale_labels_preserve_rebinding_without_losing_facts_or_relabeling_queries() 
 }
 
 #[test]
-fn v6_index_migrates_all_keys_and_preserves_rollups_and_cursors() {
+fn v7_index_validates_references_and_preserves_rollups_and_cursors() {
     let dir = tempfile::tempdir().unwrap();
     fs::create_dir_all(dir.path().join("usage")).unwrap();
-    let agent_id = AgentId::new().unwrap();
-    let session_id = SessionId::new().unwrap();
-    let key = format!("{agent_id}/{session_id}");
-    let hour = bucket_hour_ms(1_795_860_000_000);
+    let mut entry = entry_from(false);
+    entry.ingested_records = 3;
+    entry.inherited_history_len = 1;
+    entry.turns_total = 1;
+    let key = entry.session_id.to_string();
+    let hour = bucket_hour_ms(entry.last_activity_ms);
     let payload = serde_json::json!({
-        "schema_version": 6,
-        "sessions": {
-            &key: {
-                "agent_id": agent_id,
-                "session_id": session_id,
-                "agent_name": "default-agent",
-                "title": "Legacy v6",
-                "preview": "hello",
-                "default_model": "prov/old-default",
-                "is_delegated": false,
-                "delegated_tasks": 0,
-                "ephemeral": false,
-                "deleted": false,
-                "delegated_by": null,
-                "delegation_root": null,
-                "member_name": null,
-                "created_at_ms": 1_795_860_000_000u64,
-                "last_activity_ms": 1_795_860_005_000i64,
-                "ingested_records": 3,
-                "inherited_history_len": 1,
-                "messages": { "user": 1, "assistant": 1, "tool": 1, "err": 0 },
-                "turns_total": 1,
-                "turns_completed": 1,
-                "turns_failed": 0
-            }
-        },
+        "schema_version": 7,
+        "sessions": { &key: entry },
         "model_rollups": [[
             &key,
             {
@@ -1109,13 +1082,8 @@ fn v6_index_migrates_all_keys_and_preserves_rollups_and_cursors() {
             },
             {
                 "requests": 2,
-                "succeeded": 2,
-                "failed": 0,
                 "total_tokens": 300,
                 "has_total": true,
-                "total_duration_ms": 2500,
-                "duration_samples": 2,
-                "active_minutes_mask": 3,
                 "minute_buckets": {
                     "0": { "requests": 1, "tokens": 100 },
                     "1": { "requests": 1, "tokens": 200 }
@@ -1126,12 +1094,11 @@ fn v6_index_migrates_all_keys_and_preserves_rollups_and_cursors() {
         "tool_rollups": [[
             &key,
             { "bucket_hour_ms": hour, "tool_name": "bash" },
-            { "calls": 1, "succeeded": 1, "failed": 0, "total_duration_ms": 120 }
+            { "calls": 1, "succeeded": 1 }
         ]]
     });
     let path = dir.path().join("usage/index.json");
-    let reject = |bad: serde_json::Value| {
-        let bytes = serde_json::to_vec(&bad).unwrap();
+    let reject = |bytes: Vec<u8>| {
         fs::write(&path, &bytes).unwrap();
         assert_eq!(
             super::read_index_file(dir.path()).unwrap_err().kind(),
@@ -1139,48 +1106,64 @@ fn v6_index_migrates_all_keys_and_preserves_rollups_and_cursors() {
         );
         assert_eq!(fs::read(&path).unwrap(), bytes);
     };
+    let field = format!("\"{key}\":{}", payload["sessions"][&key]);
+    reject(
+        payload
+            .to_string()
+            .replacen(&field, &format!("{field},{field}"), 1)
+            .into_bytes(),
+    );
+    let mut bad = payload.clone();
+    bad["sessions"][&key]["session_id"] = serde_json::json!(SessionId::new().unwrap());
+    reject(serde_json::to_vec(&bad).unwrap());
+    let mut bad = payload.clone();
+    bad["sessions"][&key]["agent_name"] = serde_json::json!("Former Agent");
+    reject(serde_json::to_vec(&bad).unwrap());
+    for field in [
+        "binding_revision",
+        "metadata_revision",
+        "inherited_history_len",
+    ] {
+        let mut bad = payload.clone();
+        bad["sessions"][&key].as_object_mut().unwrap().remove(field);
+        reject(serde_json::to_vec(&bad).unwrap());
+    }
     for table in ["model_rollups", "tool_rollups"] {
         let mut bad = payload.clone();
         bad[table][0][0] = serde_json::json!("orphan");
-        reject(bad);
+        reject(serde_json::to_vec(&bad).unwrap());
+        let mut duplicate = payload.clone();
+        duplicate[table]
+            .as_array_mut()
+            .unwrap()
+            .push(payload[table][0].clone());
+        reject(serde_json::to_vec(&duplicate).unwrap());
     }
-    let mut duplicate = payload.clone();
-    let other = AgentId::new().unwrap();
-    let second = format!("{other}/{session_id}");
-    duplicate["sessions"][&second] = payload["sessions"][&key].clone();
-    duplicate["sessions"][&second]["agent_id"] = serde_json::json!(other);
-    reject(duplicate);
     for flag in ["ephemeral", "deleted"] {
         let mut retained = payload.clone();
         retained["sessions"][&key][flag] = serde_json::json!(true);
-        fs::write(&path, serde_json::to_vec(&retained).unwrap()).unwrap();
+        let bytes = serde_json::to_vec(&retained).unwrap();
+        fs::write(&path, &bytes).unwrap();
         let sessions = super::read_index_file(dir.path()).unwrap().unwrap();
-        let saved = &sessions[session_id.as_str()];
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        let saved = &sessions[&key];
         assert_eq!(saved.model_rollups.len(), 1);
         assert_eq!(saved.tool_rollups.len(), 1);
         assert_eq!(saved.ingested_records, 3);
         assert!(saved.title.is_none() && saved.preview.is_none());
-        let migrated = fs::read_to_string(&path).unwrap();
-        assert!(!migrated.contains("Legacy v6"));
-        assert!(!migrated.contains("default-agent"));
     }
     fs::write(&path, serde_json::to_vec(&payload).unwrap()).unwrap();
-
+    let sessions = super::read_index_file(dir.path()).unwrap().unwrap();
+    let index = super::index::UsageIndexFile::from_sessions(sessions.iter());
+    super::write_index_file(dir.path(), &index).unwrap();
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved, payload);
     let mut reloaded = UsageTracker::default();
     assert!(reloaded.load_if_needed(Some(dir.path())).unwrap());
-    let stable = session_id.as_str();
-    let migrated: serde_json::Value =
-        serde_json::from_slice(&fs::read(dir.path().join("usage/index.json")).unwrap()).unwrap();
-    assert_eq!(migrated["schema_version"], 7);
-    assert!(migrated["sessions"].get(&key).is_none());
-    assert_eq!(migrated["sessions"][stable]["inherited_history_len"], 1);
-    for table in ["model_rollups", "tool_rollups"] {
-        assert_eq!(migrated[table][0][0], stable);
-    }
-    let mut reloaded = UsageTracker::default();
-    assert!(reloaded.load_if_needed(Some(dir.path())).unwrap());
-    assert_eq!(reloaded.sessions[stable].ingested_records, 3);
-    assert_eq!(reloaded.sessions[stable].turns_total, 1);
+    let saved = &reloaded.sessions[&key];
+    assert_eq!(saved.inherited_history_len, 1);
+    assert_eq!(saved.ingested_records, 3);
+    assert_eq!(saved.turns_total, 1);
     let res = reloaded.query(&UsageQueryRequest::default(), 1_795_860_120_000, &[]);
     assert_eq!(res.tokens.total, Some(300));
     assert_eq!(res.requests_total, 2);

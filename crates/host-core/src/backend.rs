@@ -1,6 +1,6 @@
 use crate::storage::{
-    HistoryRecord, HistoryTree, LegacyExecutionBaseline, SessionJournal, SessionStore,
-    StorageError, TREE_INDEX_PAGE_SIZE, TreeIndexMeta,
+    HistoryRecord, HistoryTree, SessionJournal, SessionStore, StorageError, TREE_INDEX_PAGE_SIZE,
+    TreeIndexMeta,
 };
 use crate::{SessionTreeData, SessionTreeNode};
 use minicore_host_protocol::{
@@ -384,16 +384,6 @@ pub(crate) fn origin_for(agent_id: &AgentId, source: &AgentSource) -> HistoryExe
         source: source.clone(),
         usage_scope: UsageScope::for_source(source),
     }
-}
-
-pub(crate) fn resolve_record_execution(
-    record: &HistoryRecord,
-    legacy_origin: Option<&LegacyExecutionBaseline>,
-) -> Option<HistoryExecutionOrigin> {
-    record.execution.clone().or_else(|| {
-        let legacy = legacy_origin.filter(|l| record.position < l.end_position_exclusive)?;
-        Some(origin_for(&legacy.agent_id, &legacy.source))
-    })
 }
 
 fn retired_history() -> Fault {

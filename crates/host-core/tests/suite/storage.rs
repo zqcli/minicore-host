@@ -107,7 +107,6 @@ impl Fixture {
                     closed: None,
                     binding_revision: 0,
                     external_continuity: minicore_host_protocol::ExternalContinuity::None {},
-                    legacy_origin: None,
                     external_context: None,
                 },
             ))
@@ -271,19 +270,6 @@ fn stable_identity_discovery_and_atomic_object_roundtrip() {
     assert_eq!(root.load_host::<HostConfig>().unwrap().unwrap().id, id);
 }
 #[test]
-fn sessions_without_prompt_inheritance_keep_saved_fields() {
-    let f = Fixture::new();
-    let path = f.session.canonical_path().join("session.json");
-    let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    json["data"]
-        .as_object_mut()
-        .unwrap()
-        .remove("prompt_inheritance");
-    fs::write(path, serde_json::to_vec(&json).unwrap()).unwrap();
-    let flags = f.session.load().unwrap().data.prompt_inheritance;
-    assert!(!flags.role && !flags.instructions);
-}
-#[test]
 fn unsupported_objects_and_ownership_mismatch_are_not_rewritten() {
     let f = Fixture::new();
     let path = f.session.canonical_path().join("session.json");
@@ -291,6 +277,7 @@ fn unsupported_objects_and_ownership_mismatch_are_not_rewritten() {
     for (field, value) in [
         ("schema_version", serde_json::json!(1)),
         ("schema_version", serde_json::json!(2)),
+        ("schema_version", serde_json::json!(SCHEMA_VERSION + 1)),
         ("agent_id", serde_json::json!(AgentId::new().unwrap())),
         ("id", serde_json::json!(SessionId::new().unwrap())),
     ] {
@@ -356,7 +343,6 @@ fn memory_records_create_no_files_and_cannot_open_a_journal() {
                 closed: None,
                 binding_revision: 0,
                 external_continuity: minicore_host_protocol::ExternalContinuity::None {},
-                legacy_origin: None,
                 external_context: None,
             },
         ))
@@ -1137,7 +1123,6 @@ fn create_sibling_session(host: &HostStore, agent: &AgentStore) -> SessionStore 
                 closed: None,
                 binding_revision: 0,
                 external_continuity: minicore_host_protocol::ExternalContinuity::None {},
-                legacy_origin: None,
                 external_context: None,
             },
         ))

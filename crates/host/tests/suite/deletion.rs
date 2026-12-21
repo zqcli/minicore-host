@@ -266,7 +266,6 @@ async fn prepared_agent_and_session_updates_cannot_publish_after_delete_admissio
                             op_id(),
                             0,
                             SessionUpdateChanges {
-                                reset_remote: false,
                                 title: NullablePatch::Set("must not publish".into()),
                                 config: Default::default(),
                             },

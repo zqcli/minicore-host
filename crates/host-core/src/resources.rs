@@ -395,14 +395,6 @@ pub trait ResourceResolver: Send + Sync + 'static {
     ) -> Option<&crate::extensions::CommandBinding> {
         None
     }
-    /// Resolve a pre-scope durable checkpoint before replacing its original configuration.
-    fn external_recovery_scope(
-        &self,
-        _config: &SessionConfig,
-        _exclusions: &crate::ToolEnvironmentExclusions,
-    ) -> Result<Option<String>, Fault> {
-        Ok(None)
-    }
     /// Pure identity lookup for saved external references, independent of peer health.
     fn external_resume_domain(
         &self,

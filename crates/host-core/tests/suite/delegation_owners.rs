@@ -367,7 +367,6 @@ async fn metadata_and_config_use_one_snapshot_revision_and_conflicts_do_not_over
                 operation_id: OperationId::new().unwrap(),
                 expected_config_revision: snapshot.config_revision,
                 changes: SessionUpdateChanges {
-                    reset_remote: false,
                     title: NullablePatch::Set("new title".into()),
                     config: SessionConfigPatch {
                         role: Some(config.role.clone()),
@@ -392,7 +391,6 @@ async fn metadata_and_config_use_one_snapshot_revision_and_conflicts_do_not_over
                     operation_id: OperationId::new().unwrap(),
                     expected_config_revision: snapshot.config_revision,
                     changes: SessionUpdateChanges {
-                        reset_remote: false,
                         title: NullablePatch::Set("stale title".into()),
                         config: Default::default(),
                     },
@@ -514,7 +512,6 @@ async fn persisted_title_and_name_are_confirmed_with_the_same_config_candidate()
                 operation_id: OperationId::new().unwrap(),
                 expected_config_revision: session.config_revision,
                 changes: SessionUpdateChanges {
-                    reset_remote: false,
                     title: NullablePatch::Set("persisted title".into()),
                     config: SessionConfigPatch {
                         role: Some(config.role.clone()),

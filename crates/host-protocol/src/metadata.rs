@@ -27,12 +27,10 @@ validated_dto!(#[derive(Default)] SessionUpdateChanges, SessionUpdateChangesWire
     title: NullablePatch<String>,
     #[serde(default)]
     config: SessionConfigPatch,
-    #[serde(default)]
-    reset_remote: bool,
 });
 impl SessionUpdateChanges {
     pub fn validate(&self) -> Result<(), ValidationError> {
-        if !self.reset_remote && self.title.is_unchanged() && self.config.is_empty() {
+        if self.title.is_unchanged() && self.config.is_empty() {
             return Err(invalid("Session changes must include an allowed field"));
         }
         if let NullablePatch::Set(title) = &self.title {

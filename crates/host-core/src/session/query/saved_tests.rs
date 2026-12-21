@@ -502,66 +502,42 @@ async fn saved_results_keep_public_response_indexes_within_one_public_turn() {
 }
 
 #[tokio::test]
-async fn failed_route_append_after_remote_reset_does_not_restore_remote() {
+async fn failed_route_append_for_unbound_external_session_preserves_selection() {
     let fixture = fixture(0, true);
     let caller = fixture.connection.caller();
     let store = fixture.store.as_ref().unwrap();
-    // Only a completed Turn is a selectable branch tip.
     let original = seed_terminal(&fixture, TurnOutcome::Completed);
+    let path = store.canonical_path().join("history.jsonl");
+    let before = read_history_bytes(&path).unwrap();
     let mut saved = store.load().unwrap();
     let source = AgentSource::External("agy".parse().unwrap());
-    let continuity = ExternalContinuity::Confirmed {
-        reference: ExternalSessionRef {
-            external_agent: source.clone(),
-            session_id: "remote".into(),
-            resume_domain: None,
-        },
-        binding_revision: 0,
-        route_generation: 0,
-        confirmed_position_exclusive: 2,
-        coverage: ExternalHistoryCoverage::FullActiveRoute {},
-    };
     saved.data.effective_config.source = source.clone();
-    saved.data.external_continuity = continuity.clone();
     store.save(&saved).unwrap();
     {
         let mut state = fixture.session.lock();
         state.info.config.source = source;
         state.metadata.record_base = Some(saved);
-        state.external.continuity = continuity.clone();
     }
-    let select = |reset_remote| {
-        fixture.session.tree_select(
-            &caller,
-            SessionTreeSelectRequest {
-                binding: BindingExpectation::Current {},
-                reset_remote,
-                turn_id: None,
-                edit_prompt: false,
-            },
-        )
-    };
-    assert_eq!(
-        select(false).await.unwrap_err().kind(),
-        Some(FaultKind::SessionTreeUnsupported)
-    );
-    assert_eq!(store.load().unwrap().data.external_continuity, continuity);
     fixture
         .journal
         .as_ref()
         .unwrap()
         .inject_next_append_fault(TestAppendFault::NoWrite);
-    let outcome = select(true).await.unwrap();
-    assert!(outcome.remote_reset);
-    assert!(!outcome.route_changed);
-    assert_eq!(outcome.selected.as_ref(), Some(&original));
-    assert_eq!(
-        store.load().unwrap().data.external_continuity,
-        ExternalContinuity::None {}
-    );
+    let fault = fixture
+        .session
+        .tree_select(
+            &caller,
+            SessionTreeSelectRequest {
+                binding: BindingExpectation::Current {},
+                turn_id: None,
+                edit_prompt: false,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(fault.kind(), Some(FaultKind::SessionHistoryWriteFailed));
+    assert_eq!(read_history_bytes(path).unwrap(), before);
     let state = fixture.session.lock();
-    assert_eq!(state.external.current(), &ExternalContinuity::None {});
-    assert_eq!(state.external.next_remote_generation, 1);
     assert_eq!(state.transcript.tree.selected(), Some(&original));
     assert_eq!(state.transcript.tree.generation(), 0);
 }

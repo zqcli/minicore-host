@@ -188,7 +188,6 @@ fn fixture(rounds: usize, persistent: bool) -> Fixture {
                     delegation_root: None,
                     closed: None,
                     binding_revision: 0,
-                    legacy_origin: None,
                     external_continuity: ExternalContinuity::None {},
                     external_context: None,
                 },

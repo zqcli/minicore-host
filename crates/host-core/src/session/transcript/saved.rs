@@ -88,10 +88,7 @@ impl HistoryItemData {
 }
 
 impl HistoryRecordData {
-    pub(in crate::session) fn from_record(
-        record: &HistoryRecord,
-        legacy: Option<&LegacyExecutionBaseline>,
-    ) -> Result<Self, Fault> {
+    pub(in crate::session) fn from_record(record: &HistoryRecord) -> Result<Self, Fault> {
         let response_index = match &record.entry {
             HistoryEntry::Runtime {
                 response_index,
@@ -109,7 +106,7 @@ impl HistoryRecordData {
                     "history metadata record has no public projection",
                 )
             })?;
-        let execution = resolve_record_execution(record, legacy);
+        let execution = record.execution.clone();
         if let HistoryItemData::Assistant { response } = &mut item {
             response.usage_scope = execution
                 .as_ref()
@@ -127,12 +124,11 @@ impl HistoryRecordData {
     }
 }
 
-pub(super) fn route_record(
+pub(in crate::session) fn route_record(
     record: &HistoryRecord,
     tree: &crate::storage::HistoryTree,
-    legacy: Option<&LegacyExecutionBaseline>,
 ) -> Result<HistoryRecordData, Fault> {
-    let mut row = HistoryRecordData::from_record(record, legacy)?;
+    let mut row = HistoryRecordData::from_record(record)?;
     row.position = tree.position(record.position as usize) as u64;
     if let HistoryItemData::Compaction {
         source_position, ..
@@ -152,18 +148,15 @@ impl SessionController {
         if let Some(result) = self.retained_result_snapshot(caller, id)? {
             return Ok(result);
         }
-        let (resident, legacy) = self.read_state(caller, |s| {
+        let resident = self.read_state(caller, |s| {
             let transcript = &s.transcript;
-            Ok((
-                transcript.records.as_ref().map(|records| {
-                    (
-                        records.clone(),
-                        transcript.tree.clone(),
-                        transcript.flushed_position,
-                    )
-                }),
-                s.legacy_origin.clone(),
-            ))
+            Ok(transcript.records.as_ref().map(|records| {
+                (
+                    records.clone(),
+                    transcript.tree.clone(),
+                    transcript.flushed_position,
+                )
+            }))
         })?;
         let project = async {
             let (records, tree, flushed_position) = match resident {
@@ -184,7 +177,7 @@ impl SessionController {
                             .map_err(|e| err(FaultKind::SessionHistoryLoadFailed, e.to_string()))?,
                     ),
                 };
-                saved_rows(&id, records, &tree, legacy.as_ref())
+                saved_rows(&id, records, &tree)
             })
             .await
             .map_err(|_| saved_read_failed())?
@@ -226,6 +219,16 @@ impl SessionController {
         let mut identity = self.identity();
         if let Some(agent_id) = agent_id {
             identity.agent_id = agent_id;
+        } else {
+            // A journal entry without execution metadata has no unambiguous
+            // owner once its Session has changed hands or inherited history.
+            let state = self.lock();
+            if state.binding.binding_revision != 0 || state.info.forked_from.is_some() {
+                return Err(err(
+                    FaultKind::SessionHistoryLoadFailed,
+                    "saved Turn has no execution identity",
+                ));
+            }
         }
         Ok(TurnResultSnapshot {
             session: identity,
@@ -242,17 +245,15 @@ fn saved_read_failed() -> Fault {
     )
 }
 
-/// Resolve provenance at physical positions before deriving branch-relative rows.
 fn saved_rows(
     id: &TurnId,
     records: &[HistoryRecord],
     tree: &crate::storage::HistoryTree,
-    legacy: Option<&LegacyExecutionBaseline>,
 ) -> Result<Vec<HistoryRecordData>, Fault> {
     records
         .iter()
         .filter(|record| record.entry.turn_id() == Some(id))
-        .map(|record| route_record(record, tree, legacy))
+        .map(|record| route_record(record, tree))
         .collect()
 }
 

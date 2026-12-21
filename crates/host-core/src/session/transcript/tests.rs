@@ -1,24 +1,31 @@
 use super::*;
+use crate::HistoryRecordData;
 
 #[test]
-fn explicit_execution_wins_and_legacy_proof_stops_at_physical_eof() {
-    let legacy = LegacyExecutionBaseline {
-        agent_id: AgentId::new().unwrap(),
-        source: AgentSource::External("agy".parse().unwrap()),
-        end_position_exclusive: 5,
-    };
-    let mut row = HistoryRecord::new(SessionId::new().unwrap(), 4, HistoryEntry::UtilityUsage);
-    assert_eq!(resolve_record_execution(&row, None), None);
-    let resolved = resolve_record_execution(&row, Some(&legacy)).unwrap();
-    assert_eq!(resolved.agent_id, legacy.agent_id);
-    assert_eq!(resolved.usage_scope, UsageScope::TurnAggregate);
-    let explicit = origin_for(&AgentId::new().unwrap(), &AgentSource::Native);
-    row.execution = Some(explicit.clone());
-    assert_eq!(
-        resolve_record_execution(&row, Some(&legacy)),
-        Some(explicit)
+fn history_projection_preserves_explicit_and_missing_execution() {
+    let mut row = HistoryRecord::new(
+        SessionId::new().unwrap(),
+        4,
+        HistoryEntry::TurnFinished {
+            remote_delivery: None,
+            turn_id: TurnId::new().unwrap(),
+            finished_at: Timestamp::now(),
+            requests: 0,
+            tool_rounds: 0,
+            model_attempts: Vec::new(),
+            outcome: TurnOutcome::Completed,
+            reason: None,
+        },
     );
-    row.execution = None;
-    row.position = 5;
-    assert_eq!(resolve_record_execution(&row, Some(&legacy)), None);
+    assert_eq!(
+        HistoryRecordData::from_record(&row).unwrap().execution,
+        None
+    );
+    row.execution = Some(origin_for(
+        &AgentId::new().unwrap(),
+        &AgentSource::External("agy".parse().unwrap()),
+    ));
+    let execution = HistoryRecordData::from_record(&row).unwrap().execution;
+    assert_eq!(execution, row.execution);
+    assert_eq!(execution.unwrap().usage_scope, UsageScope::TurnAggregate);
 }

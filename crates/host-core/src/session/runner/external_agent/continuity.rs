@@ -2,48 +2,6 @@
 use super::*;
 use crate::resources::{ExternalTurnSettlement, RemoteContinuityEvidence};
 
-impl ExternalRecovery {
-    // A legacy Confirmed checkpoint acquires its profile on the first bound use.
-    pub(in crate::session) fn bind(
-        state: &SessionState,
-        reference: &ExternalSessionRef,
-        scope: Option<&str>,
-    ) -> Result<Option<Self>, Fault> {
-        let Some(scope) = scope else {
-            return if state.external.protects_source(&state.info.config.source) {
-                Err(source_mismatch())
-            } else {
-                Ok(None)
-            };
-        };
-        if scope.trim().is_empty()
-            || reference.session_id.trim().is_empty()
-            || reference.session_id.contains('\0')
-        {
-            return Err(source_mismatch());
-        }
-        if let Some(saved) = &state.external.recovery {
-            if saved.scope == scope && &saved.reference == reference {
-                return Ok(None);
-            }
-            // A migrated 0.25 identity has no scope until its original profile is resolved.
-            if !saved.scope.is_empty() || &saved.reference != reference {
-                return Err(err(
-                    FaultKind::SessionConfigConflict,
-                    "external recovery identity changed; restore the original profile or use /new or /fork",
-                ));
-            }
-        }
-        if state.external.creation.is_some() {
-            return Err(creation_unknown());
-        }
-        Ok(Some(Self {
-            scope: scope.to_owned(),
-            reference: reference.clone(),
-        }))
-    }
-}
-
 pub(super) fn valid_reference(
     resources: &BoundExternalAgentResources,
     source: &AgentSource,
@@ -172,7 +130,6 @@ impl ExternalTurnState {
                 window_tokens,
             });
         Some(ExternalCheckpoint {
-            promotion: None,
             continuity: ExternalContinuity::Confirmed {
                 reference,
                 binding_revision: active.binding_revision,
@@ -196,8 +153,6 @@ impl ActiveTurn {
 
 #[derive(Clone)]
 pub(in crate::session) struct ExternalCheckpoint {
-    // A legacy confirmation may supply the first binding. Ordinary checkpoints never own it.
-    pub(super) promotion: Option<ExternalRecovery>,
     pub(in crate::session) continuity: ExternalContinuity,
     pub(in crate::session) instance: Option<u64>,
     pub(in crate::session) context: Option<ExternalContextSnapshot>,
@@ -206,7 +161,6 @@ pub(in crate::session) struct ExternalCheckpoint {
 impl ExternalCheckpoint {
     pub(in crate::session) fn current(state: &SessionState) -> Self {
         Self {
-            promotion: None,
             continuity: state.external.current().clone(),
             instance: state
                 .external
@@ -216,9 +170,8 @@ impl ExternalCheckpoint {
             context: state.external.context.clone(),
         }
     }
-    pub(in crate::session) fn unconfirmed(promotion: Option<ExternalRecovery>) -> Self {
+    pub(in crate::session) fn unconfirmed() -> Self {
         Self {
-            promotion,
             continuity: ExternalContinuity::None {},
             instance: None,
             context: None,
@@ -280,9 +233,6 @@ impl SessionController {
             let state = self.lock();
             (state.info.mode == StorageMode::Persistent && durable).then(|| {
                 let mut record = self.record(&state);
-                if let Some(recovery) = &checkpoint.promotion {
-                    record.external_recovery = Some(recovery.clone());
-                }
                 record.data.external_continuity = checkpoint.continuity.clone();
                 record.data.external_context = checkpoint.context.clone();
                 record
@@ -302,9 +252,6 @@ impl SessionController {
         } else {
             state.external.continuity = checkpoint.continuity;
             state.external.process_local = None;
-        }
-        if let Some(recovery) = checkpoint.promotion {
-            state.external.recovery = Some(recovery);
         }
         state.external.context = checkpoint.context;
         self.publish(&mut state);

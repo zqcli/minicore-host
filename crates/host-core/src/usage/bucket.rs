@@ -39,6 +39,7 @@ impl UsageKind {
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ModelRollupKey {
     pub bucket_hour_ms: i64,
     pub model: String,
@@ -89,6 +90,7 @@ impl ModelRollupKey {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ModelRollupStats {
     pub requests: u64,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
@@ -153,6 +155,7 @@ pub(crate) struct ModelRollupStats {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct MinuteRollupStats {
     pub requests: u64,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
@@ -332,12 +335,14 @@ impl ModelRollupStats {
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ToolRollupKey {
     pub bucket_hour_ms: i64,
     pub tool_name: String,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ToolRollupStats {
     pub calls: u64,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
