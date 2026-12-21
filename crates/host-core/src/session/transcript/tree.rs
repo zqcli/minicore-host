@@ -178,6 +178,7 @@ impl SessionController {
                 return Ok(SessionTreeSelectionData {
                     selected: state.transcript.tree.selected().cloned(),
                     draft,
+                    read_only: true,
                 });
             }
             let mut record = HistoryRecord::new(self.id.clone(), state.transcript.position, entry);
@@ -237,7 +238,11 @@ impl SessionController {
             position,
         )
         .emit();
-        Ok(SessionTreeSelectionData { selected, draft })
+        Ok(SessionTreeSelectionData {
+            selected,
+            draft,
+            read_only: false,
+        })
     }
 
     pub(crate) async fn export_for_fork(

@@ -85,6 +85,8 @@ pub struct SessionTreeSnapshot {
 pub struct SessionTreeSelectionData {
     pub selected: Option<SessionTreeAnchor>,
     pub draft: Option<String>,
+    /// The draft was read without selecting a route.
+    pub read_only: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

@@ -163,6 +163,7 @@ async fn routes_copy_and_reopen_without_replaying_turns() {
         .unwrap();
     assert_eq!(draft.data.selected, Some(at(1)));
     assert_eq!(draft.data.draft.as_deref(), Some(long_input.as_str()));
+    assert!(!draft.data.read_only);
     assert_eq!(fixture.model.calls.load(Ordering::SeqCst), 2);
     let right = completed(&session, &fixture, "new branch").await;
 
