@@ -3,10 +3,12 @@ use crate::config::ProcessExtensionDeclaration;
 use crate::extensions::process::{
     automation::AUTOMATION_WRITE_TIMEOUT, logging::ProcessLogger, protocol::*,
 };
+use crate::process_tree;
 use minicore_host_protocol::{Fault, JsonRpcVersion, RpcNotification, SessionId};
 use minicore_host_runtime::framing::{
     FrameReadError, FrameReader, FrameWriteError, FrameWriter, LineReader, LineWriter,
 };
+use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
 use serde::Serialize;
 use serde_json::json;
 use std::{
@@ -16,7 +18,7 @@ use std::{
 };
 use tokio::{
     io::BufReader,
-    process::{Child, Command},
+    process::Command,
     sync::{Notify, Semaphore, mpsc, watch},
     time::{Instant, timeout},
 };
@@ -34,7 +36,6 @@ impl ProcessTransport {
         }
         let mut cmd = Command::new(&config.command);
         cmd.args(&config.args)
-            .kill_on_drop(true)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -57,11 +58,13 @@ impl ProcessTransport {
             }
             cmd.env(name, value);
         }
-        let mut child = cmd
+        let mut command = CommandWrap::from(cmd);
+        process_tree::wrap_scope(&mut command);
+        command.wrap(KillOnDrop);
+        #[cfg(unix)]
+        let mut child = command
             .spawn()
             .map_err(|_| fault("extension process spawn failed"))?;
-        let stdin = child.stdin.take().expect("piped stdin");
-        let stdout = child.stdout.take().expect("piped stdout");
         let (closes, notifications) = mpsc::channel(64);
         let (replies, responses) = mpsc::channel(32);
         let (rejections, stale) = mpsc::channel(4);
@@ -69,6 +72,7 @@ impl ProcessTransport {
         let logger = ProcessLogger::new(params);
         let shared = Arc::new(Shared {
             automation,
+            in_flight: Arc::default(),
             rejections,
             replies,
             state: Mutex::default(),
@@ -90,11 +94,33 @@ impl ProcessTransport {
         let grace = Duration::from_millis(config.shutdown_timeout_ms);
         let owner = shared.clone();
         tokio::spawn(async move {
+            // Windows startup includes an asynchronous suspended-root handshake.
+            // Keep it owned by the same task as shutdown, even on launch timeout.
+            #[cfg(windows)]
+            let (mut child, completion) = match process_tree::windows_job::spawn(&mut command).await
+            {
+                Ok(started) => started,
+                Err(error) => {
+                    owner.fail(Failure::Io);
+                    let result = if error.cleanup_confirmed {
+                        Ok(())
+                    } else {
+                        Err(fault(Failure::ReapFailed))
+                    };
+                    finished.send_replace(Some(result));
+                    return;
+                }
+            };
+            drop(command);
+            let stdin = child.stdin().take().expect("piped stdin");
+            let stdout = child.stdout().take().expect("piped stdout");
             let stdout = LineReader::bounded(BufReader::new(stdout), MAX_FRAME_BYTES);
             let stdin = LineWriter::bounded(stdin, MAX_FRAME_BYTES);
             let result = supervise(
                 &owner,
                 child,
+                #[cfg(windows)]
+                completion,
                 stdout,
                 writer(
                     &owner,
@@ -318,14 +344,16 @@ async fn reader(
     }
 }
 
-pub(super) async fn supervise(
+async fn supervise(
     shared: &Shared,
-    mut child: Child,
+    mut child: Box<dyn ChildWrapper>,
+    #[cfg(windows)] completion: process_tree::windows_job::Completion,
     stdout: impl FrameReader,
     write: impl Future<Output = Result<(), Failure>>,
     logger: Option<ProcessLogger>,
     grace: Duration,
 ) -> Result<(), Fault> {
+    let pid = child.id().expect("spawned process has a PID");
     tokio::pin!(write);
     let mut write_finished = false;
     tokio::select! {
@@ -342,32 +370,43 @@ pub(super) async fn supervise(
                 shared.fail(result.err().unwrap_or(Failure::Io));
             }
         }
-        result = child.wait() => {
-            shared.fail(Failure::Stopped);
-            if result.is_ok() { return Ok(()); }
-        }
+        // A descendant may keep stdout open after the leader has exited.
+        _ = child.inner_mut().wait() => shared.fail(Failure::Stopped),
     }
     if !shared.failed.is_cancelled() {
         let grace = shared.stop(Failure::Stopped).map_or(grace, |cancel| {
             grace.min(cancel.saturating_duration_since(Instant::now()))
         });
-        let graceful = async {
-            if !write_finished {
-                let _ = write.await;
-            }
-            child.wait().await
-        };
-        tokio::select! {
-            _ = shared.failed.cancelled() => (),
-            result = timeout(grace, graceful) => {
-                if let Ok(Ok(_)) = result { return Ok(()); }
+        let deadline = tokio::time::sleep(grace);
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                _ = shared.failed.cancelled() => break,
+                _ = &mut deadline => break,
+                _ = child.inner_mut().wait() => break,
+                _ = &mut write, if !write_finished => write_finished = true,
             }
         }
     }
-    child
-        .kill()
-        .await
-        .map_err(|_| fault("extension process kill or reap failed"))
+    // One cleanup path for explicit shutdown, failed I/O and early root exit.
+    // Only the inner wait is cancellation-safe; fully join the wrapper once.
+    let stopped = process_tree::stop_scope(&mut child, pid);
+    if child.id().is_some() {
+        let _ = child.inner_mut().start_kill();
+    }
+    #[cfg(unix)]
+    let scope = {
+        let _ = child.inner_mut().wait().await;
+        process_tree::finish_scope(pid)
+    };
+    #[cfg(windows)]
+    let scope = completion.finish(std::time::Instant::now() + Duration::from_secs(1));
+    let (reaped, gone) = tokio::join!(child.wait(), scope);
+    if stopped.is_err() || reaped.is_err() || !matches!(gone, Ok(true)) {
+        tracing::warn!(pid, "extension process tree cleanup unconfirmed");
+        return Err(fault(Failure::ReapFailed));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -385,4 +424,46 @@ async fn activation_bounds_even_an_already_stalled_forward_write() {
     assert!(futures_util::poll!(&mut write).is_pending());
     tokio::time::advance(AUTOMATION_WRITE_TIMEOUT).await;
     assert!(matches!(write.await, Err(Failure::Timeout)));
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn early_root_exit_reaps_a_descendant_holding_stdout() {
+    use crate::config::ProcessLogMode;
+    use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
+
+    // Release the root only after observing the live descendant. Its inherited
+    // stdout prevents EOF from triggering the reader's ordinary failure path.
+    let script = r#"
+        read -r request || exit 1
+        sleep 30 &
+        printf '{"jsonrpc":"2.0","id":1,"result":%s}\n' "$!"
+        read -r release
+    "#;
+    let config = serde_json::from_value(json!({
+        "command":"/bin/bash", "args":["--noprofile", "--norc", "-c", script]
+    }))
+    .unwrap();
+    let params = InitializeParams {
+        instance_id: 1,
+        logging: ProcessLogMode::None,
+        host_capabilities: host_capabilities(),
+        extension_id: "tree".into(),
+        ext_protocol_version: EXT_PROTOCOL_VERSION,
+        settings: json!({}),
+        grants: vec![],
+    };
+    let transport = ProcessTransport::spawn(&config, &[], &params).unwrap();
+    let pid = transport
+        .short_request::<_, i32>("observe", &(), None)
+        .await
+        .unwrap();
+    let member = Pid::from_raw(pid);
+    assert_eq!(kill(member, None), Ok(()));
+    transport.send_turn_notification("release", ()).unwrap();
+    timeout(Duration::from_secs(5), transport.wait_reaped())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(kill(member, None), Err(Errno::ESRCH));
 }

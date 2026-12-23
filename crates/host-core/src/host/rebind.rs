@@ -92,6 +92,11 @@ impl Candidate {
         config.validate().map_err(|e| invalid(e.to_string()))?;
         if compatible {
             let resources = ConfigurationOwner::resources(&snapshot)?;
+            crate::runtime_resources::external_agent_config::normalize_session(
+                snapshot.extensions.as_deref(),
+                &mut config,
+            )
+            .await?;
             config = tokio::task::spawn_blocking(move || resources.prepare_session_config(config))
                 .await
                 .map_err(worker_failed)??;
@@ -243,7 +248,7 @@ impl Host {
         let s = self.session(caller, &request.target)?;
         let source = s.preview_rebind_state(caller)?;
         let target = self.target_info(&source.agent_id, &request.target_agent_id, source.mode)?;
-        let snapshot = self.configuration.snapshot();
+        let (snapshot, _lease) = self.configuration.acquire_generation()?;
         let mut blocking_reasons = Vec::new();
         if let Err(f) = self.ensure_scope_free(&s.id) {
             blocking_reasons.push(f.message().to_owned());
@@ -346,11 +351,11 @@ impl Host {
         caller: &CallerContext,
         request: SessionRebindRequest,
     ) -> Result<SessionRebindReceipt, Fault> {
-        let (reservation, source, target, snapshot) =
+        let (reservation, source, target, snapshot, lease) =
             self.access.accept_business(caller, || {
                 let mut gate = self.coordinate();
                 let s = self.lookup_session(&request.target.session_id)?;
-                let snapshot = self.configuration.snapshot();
+                let (snapshot, lease) = self.configuration.acquire_generation()?;
                 if self.incarnation != request.expected_host_incarnation
                     || snapshot.revision != request.expected_host_config_revision
                 {
@@ -383,11 +388,14 @@ impl Host {
                     return Err(stale());
                 }
                 self.ensure_scope_free(&s.id)?;
-                Ok((reservation, source, target, snapshot))
+                Ok((reservation, source, target, snapshot, lease))
             })?;
-        tokio::spawn(async move { reservation.run(source, target, snapshot, request).await })
-            .await
-            .map_err(worker_failed)?
+        tokio::spawn(async move {
+            let _lease = lease;
+            reservation.run(source, target, snapshot, request).await
+        })
+        .await
+        .map_err(worker_failed)?
     }
     pub async fn session_reconcile(
         &self,

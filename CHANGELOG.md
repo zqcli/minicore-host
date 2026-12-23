@@ -1,12 +1,18 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.26.11` · **Updated**: `2026-12-22`
+> - **Baseline**: `0.26.12` · **Updated**: `2026-12-23`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
 
 ## [Unreleased]
+
+## [0.26.12] - 2026-12-23
+
+- [Install AGY as a standalone process](docs/guide.md#extension-features) for both CLI and embedded Host. Replace the old static registration with an `extensions.json` entry; retain the existing data root and profile.
+- Extend process protocol v4 with opt-in strict recovery, explicit dispatch, configuration inspection, profile attribution and idle supervision. Cancellation allows a pending remote creation to settle; reload drains admitted work.
+- Support concurrent Host tools with per-request cancellation, acknowledged wave metadata, compaction failure reasons and usage, live credential exclusions and process-tree cleanup.
 
 ## [0.26.11] - 2026-12-22
 

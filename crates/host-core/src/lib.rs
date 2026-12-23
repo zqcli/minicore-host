@@ -16,6 +16,7 @@ pub use history_tool::FIND_HISTORY_TOOL_NAME;
 pub mod hooks;
 pub use hooks::*;
 pub mod local_tools;
+pub(crate) mod process_tree;
 pub mod runtime_resources;
 pub mod storage;
 pub mod team;

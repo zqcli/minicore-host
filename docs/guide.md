@@ -1,7 +1,7 @@
 # Host Configuration & Tool Approval Guide
 
 > - **Purpose**: Operator and user reference for the Host JSON configuration directory, `default_model` fallback, instruction layers, explicit reload, and built-in tool approval.
-> - **Baseline**: `0.26.11` · **Updated**: `2026-12-22`
+> - **Baseline**: `0.26.12` · **Updated**: `2026-12-23`
 > - **Update when**: Changing `host.json`/`extensions.json`/`agents/*.json`/`roles/*.json` schemas, CLI startup flags, fallback rules, or tool approval policies. Keep protocol semantics in `SPEC.md`.
 
 ## Table of Contents
@@ -86,9 +86,37 @@ Existing files and the embedded fallback are not changed.
 The CLI and `minicore_host::default_host_builder()` provide native resources
 and support protocol v4 process plugins. No in-process packages are registered
 by default. Embedders can call `with_extension()` before `prepare()` to add
-packages. The ACP framework and Antigravity adapter live in `minicore-extension`.
-To use an existing `agy` configuration, run an embedder that registers
-`AgyPackage`. An `extensions.json` entry alone cannot install a Rust package.
+an `ExtensionPackage`.
+
+Install trusted standalone binaries under `~/.minicore/extensions/<id>/`
+(Windows: `%USERPROFILE%\.minicore\extensions\<id>\`). Host does not scan this
+directory. The sole activation source for process extensions is
+`<config-dir>/extensions.json`. Use explicit absolute executable paths, expanding
+the home directory yourself. Apply changes with `host.reload` or restart.
+
+For Antigravity, upgrade the CLI or embedded Host to 0.26.12 or later, install
+`minicore-ext-agy` from `minicore-extension` separately from the `agy` CLI and
+merge this entry under `extensions` (use `.exe` on Windows):
+
+```json
+{
+  "agy": {
+    "backend": {
+      "kind": "process",
+      "process": {
+        "command": "/home/alex/.minicore/extensions/agy/minicore-ext-agy",
+        "args": ["serve"], "shutdown_timeout_ms": 10000
+      },
+      "grants": { "driver": true, "driver_approval": true },
+      "required": { "driver": true }
+    }
+  }
+}
+```
+
+Remove any static registration of the same ID. Keep the original data root,
+Agent `source`, provider `api` and profile. The Agent's `external_agent.command`
+points to the downstream `agy` executable. See [recovery](#external-agent-sessions).
 
 Call `host.extensions` with `{}` (Rust: `HostClient::host_extensions(CallOptions::default())`; extension commands use `HostClient::extension_call(request, CallOptions::default())`). Inspect
 `packages` for kind, enabled state, health, tools, hook points, commands, `model_provider` and
@@ -112,7 +140,7 @@ programs.
       ] } },
       "backend": {
         "kind": "process",
-        "process": { "command": "python3", "args": ["-u", "/opt/minicore/panel.py"] },
+        "process": { "command": "/usr/bin/python3", "args": ["-u", "/opt/minicore/panel.py"] },
         "settings": { "title": "Local status" },
         "grants": { "commands": true },
         "required": { "commands": ["show"] }
@@ -214,8 +242,10 @@ Keep stdout exclusively for JSON-RPC. Host discards child stderr. Process
 options include `cwd`, `env`, `startup_timeout_ms` (10000), `call_timeout_ms`
 (30000), `shutdown_timeout_ms` (5000) and `max_concurrency` (4). Host removes
 known credential environment variables and blocks their reintroduction via
-`env`. Other environment variables can be inherited. Plugins run with the
-launching account's OS permissions; grants do not sandbox them.
+`env`. Other environment variables can be inherited. Before each downstream
+launch, AGY checks current exclusions and builds an allowlisted environment
+from scratch. Plugins run with the launching account's OS permissions;
+grants do not sandbox them.
 
 When replacing resources with a fresh embedded builder, call
 `builder.with_environment_exclusions(host.tool_environment_exclusions())`
@@ -333,10 +363,9 @@ Set the Agent's `source` and the provider's `api` to the same external driver
 ID. Use `external_agent` for driver-specific settings. Host retains Session
 ownership, history and controls; the driver manages the backend conversation.
 If the driver is missing, saved history remains readable, but new Sessions,
-message submission and manual compaction require the driver. A process driver
-must declare a matching nonblank `resume_domain` to reuse a saved remote
-conversation. A Rust driver using the default unscoped policy can reuse only
-references saved without a domain.
+message submission and manual compaction require the driver. Ordinary durable
+process drivers require a matching `resume_domain`. Strict drivers also verify
+the recovery scope and may omit the domain to reuse only unscoped references.
 
 In `persistent` mode Host saves metadata and observed content in `session.json`
 and `history.jsonl`, including the external conversation reference needed for

@@ -1,9 +1,9 @@
-//! Pre-business operations have no callback route. An import is scoped to one
-//! runner and cannot be reused even if its future is dropped mid-request.
+//! Prepare permits only live environment queries. History imports have no callback
+//! route and cannot be reused even if their future is dropped mid-request.
 use super::{
     ExternalAgentTurnRequest, ExternalPrepareOutcome, ExternalTurnHistoryMode,
-    ExternalTurnSettlement, Failure, OnDispatch, ProcessExternalAgentRunner, driver_turn_fault,
-    fault, rejected,
+    ExternalTurnSettlement, Failure, OnDispatch, ProcessExternalAgentRunner, ProcessTransport,
+    driver_turn_fault, fault, rejected,
 };
 use crate::resources::RemoteContinuityEvidence;
 use minicore_host_protocol::{
@@ -16,7 +16,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use tokio::time::timeout;
+use tokio::time::sleep;
 
 pub(super) enum Phase {
     New(Option<OnDispatch>),
@@ -26,8 +26,23 @@ pub(super) enum Phase {
 
 #[derive(Deserialize)]
 pub(super) struct TurnReply {
+    #[serde(default)]
+    delivery: Option<RemoteDeliveryState>,
     continuity_confirmed: bool,
     remote_session_id: Option<String>,
+}
+
+impl TurnReply {
+    fn checked_delivery(&self, attempted: bool) -> Result<RemoteDeliveryState, Fault> {
+        // Legacy v4 peers only reported successful delivery on a successful RPC.
+        let delivery = self.delivery.unwrap_or(RemoteDeliveryState::Delivered);
+        if (self.continuity_confirmed && delivery != RemoteDeliveryState::Delivered)
+            || (attempted && delivery == RemoteDeliveryState::NotDispatched)
+        {
+            return Err(rejected());
+        }
+        Ok(delivery)
+    }
 }
 
 #[derive(Deserialize)]
@@ -153,6 +168,8 @@ impl ProcessExternalAgentRunner {
         Ok(
             json!({"session_id":self.ctx.key.session_id,"remote_generation":self.ctx.key.remote_generation,
             "model":self.ctx.provider_model,"workspace":self.ctx.workspace_cwd.to_str().ok_or_else(rejected)?,
+            "excluded_env_vars":self.ctx.environment_exclusions.names(),
+            "model_timeout_ms":self.ctx.model_timeout.as_millis() as u64,
             "external_agent":self.ctx.external_agent,"resume_remote_session_id":resume}),
         )
     }
@@ -163,18 +180,40 @@ impl ProcessExternalAgentRunner {
         method: &'static str,
         params: &P,
     ) -> Result<R, Failure> {
+        self.setup_with_callbacks(req, method, params, None, std::future::pending())
+            .await
+    }
+
+    async fn setup_with_callbacks<P: Serialize + Sync, R: DeserializeOwned>(
+        &self,
+        req: &ExternalAgentTurnRequest,
+        method: &'static str,
+        params: &P,
+        token: Option<String>,
+        callbacks: impl Future<Output = Failure>,
+    ) -> Result<R, Failure> {
         let cancel = req.cancellation.child_token();
-        let request = self
-            .transport
-            .driver_request(method, params, cancel.clone(), None, None);
+        let request = self.transport.driver_request(
+            method,
+            params,
+            cancel.clone(),
+            token.map(|token| (token, Box::new(|| {}) as Box<dyn FnOnce() + Send>)),
+            None,
+        );
         tokio::pin!(request);
-        let result = match timeout(self.transport.call_timeout, &mut request).await {
+        let terminal = tokio::select! {
+            biased;
+            result = &mut request => Ok(result),
+            _ = sleep(self.transport.call_timeout) => Err(Failure::Timeout),
+            failure = callbacks => Err(failure),
+        };
+        let result = match terminal {
             Ok(result) => result,
-            Err(_) => {
+            Err(reason) => {
                 cancel.cancel();
                 match request.await {
                     Err(Failure::ReapFailed) => Err(Failure::ReapFailed),
-                    _ => Err(Failure::Timeout),
+                    _ => Err(reason),
                 }
             }
         };
@@ -200,7 +239,10 @@ impl ProcessExternalAgentRunner {
             return Ok(ExternalPrepareOutcome::Ready);
         }
         let resume = self.resume_id(req)?;
-        let params = self.session_params(resume)?;
+        let mut params = self.session_params(resume)?;
+        let token = ProcessTransport::turn_token()?;
+        let mut route = self.transport.register_compact_route(token.clone())?;
+        params["callback_token"] = json!(token);
         let commit = {
             let mut phase = self.phase.lock().unwrap();
             let Phase::New(commit) = &mut *phase else {
@@ -211,10 +253,39 @@ impl ProcessExternalAgentRunner {
             commit
         };
         let candidate = self.candidate(commit)?;
+        let callbacks = async {
+            loop {
+                let callback = tokio::select! {
+                    biased;
+                    _ = route.overloaded.cancelled() => return Failure::Protocol,
+                    next = route.rx.recv() => match next {
+                        Some(callback) => callback,
+                        None => return Failure::Stopped,
+                    },
+                };
+                let Some(id) = &callback.id else {
+                    return Failure::Protocol;
+                };
+                // The compact route rejects business callbacks at admission.
+                let value = (!req.cancellation.is_cancelled()
+                    && !callback.cancellation().is_cancelled())
+                .then(|| json!({"excluded_env_vars":self.ctx.environment_exclusions.names()}));
+                if let Err(reason) = self.transport.reply(id, value) {
+                    return reason;
+                }
+            }
+        };
         let reply: PrepareReply = self
-            .setup(req, "driver.session.prepare", &params)
+            .setup_with_callbacks(
+                req,
+                "driver.session.prepare",
+                &params,
+                Some(token),
+                callbacks,
+            )
             .await
             .map_err(|e| driver_turn_fault(self.ctx.key.driver_id.as_str(), e))?;
+        drop(route);
         match reply {
             PrepareReply::Ready { remote_session_id } => {
                 validate_prepared_identity(resume, remote_session_id.as_deref())?;
@@ -291,9 +362,9 @@ impl ProcessExternalAgentRunner {
         let attempted = Arc::new(AtomicBool::new(false));
         let result = self.dispatch(req, attempted.clone()).await;
         match result {
-            Ok(continuity) => ExternalTurnSettlement {
+            Ok((delivery, continuity)) => ExternalTurnSettlement {
                 result: Ok(()),
-                delivery: RemoteDeliveryState::Delivered,
+                delivery,
                 continuity,
             },
             Err(fault) if attempted.load(Ordering::Acquire) => ExternalTurnSettlement {
@@ -309,7 +380,7 @@ impl ProcessExternalAgentRunner {
         &self,
         req: ExternalAgentTurnRequest,
         attempted: Arc<AtomicBool>,
-    ) -> Result<RemoteContinuityEvidence, Fault> {
+    ) -> Result<(RemoteDeliveryState, RemoteContinuityEvidence), Fault> {
         let resume = self.resume_id(&req)?;
         let (mut commit, mut candidate) = match self.consume() {
             Phase::New(commit) if !self.capabilities.separate_session_prepare => (commit, None),
@@ -329,11 +400,16 @@ impl ProcessExternalAgentRunner {
             }
             import_id = Some(self.import(&req, entries).await?);
         }
-        let reply = self.run(req, import_id, commit, attempted).await?;
-        let reference = reply
-            .remote_session_id
-            .map(|id| self.reference(id))
-            .transpose()?;
+        let reply = self.run(req, import_id, commit, attempted.clone()).await?;
+        let delivery = reply.checked_delivery(attempted.load(Ordering::Acquire))?;
+        let reference = if delivery == RemoteDeliveryState::Delivered {
+            reply
+                .remote_session_id
+                .map(|id| self.reference(id))
+                .transpose()?
+        } else {
+            None
+        };
         let continuity = if reply.continuity_confirmed {
             let capability = self.capabilities.resume_capability;
             if capability == ExternalResumeCapability::None {
@@ -349,8 +425,27 @@ impl ProcessExternalAgentRunner {
         if let Some(candidate) = candidate {
             candidate.release();
         }
-        Ok(continuity)
+        Ok((delivery, continuity))
     }
+}
+
+#[test]
+fn successful_rpc_cannot_retract_dispatch_or_confirm_uncertain_delivery() {
+    use RemoteDeliveryState::{Delivered, NotDispatched, UncertainOrInterrupted};
+    let mut reply: TurnReply = serde_json::from_str(r#"{"continuity_confirmed":false}"#).unwrap();
+    assert_eq!(reply.checked_delivery(true).unwrap(), Delivered);
+    reply.delivery = Some(NotDispatched);
+    assert_eq!(reply.checked_delivery(false).unwrap(), NotDispatched);
+    assert!(reply.checked_delivery(true).is_err());
+    reply.continuity_confirmed = true;
+    assert!(reply.checked_delivery(false).is_err());
+    reply.delivery = Some(UncertainOrInterrupted);
+    assert!(reply.checked_delivery(true).is_err());
+    reply.continuity_confirmed = false;
+    assert_eq!(
+        reply.checked_delivery(true).unwrap(),
+        UncertainOrInterrupted
+    );
 }
 
 #[test]

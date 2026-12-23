@@ -53,9 +53,38 @@ impl ExternalResumeDomain {
     }
 }
 
+/// Runtime-only profile facts resolved using the current environment exclusions.
+pub struct ExternalDriverRuntimeInspect {
+    pub recovery_scope: Option<String>,
+    pub profile_name: Option<String>,
+    pub idle_timeout: Option<Duration>,
+}
+
 pub trait ExternalAgentDriver: Send + Sync + 'static {
     fn id(&self) -> &ExternalAgentId;
     fn capabilities(&self) -> ExternalAgentCapabilities;
+    fn supports_async_config_inspect(&self) -> bool {
+        false
+    }
+    fn normalize_config_async<'a>(
+        &'a self,
+        raw: Option<&'a ExternalAgentConfig>,
+    ) -> BoxFuture<'a, Result<Option<ExternalAgentConfig>, Fault>> {
+        Box::pin(async move { self.normalize_config(raw) })
+    }
+    fn inspect_runtime_async<'a>(
+        &'a self,
+        config: Option<&'a ExternalAgentConfig>,
+        exclusions: &'a crate::ToolEnvironmentExclusions,
+    ) -> BoxFuture<'a, Result<ExternalDriverRuntimeInspect, Fault>> {
+        Box::pin(async move {
+            Ok(ExternalDriverRuntimeInspect {
+                recovery_scope: self.recovery_scope(config, exclusions)?,
+                profile_name: None,
+                idle_timeout: None,
+            })
+        })
+    }
     /// Resolve the non-secret identity of a profile requiring same-session recovery.
     fn recovery_scope(
         &self,

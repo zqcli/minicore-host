@@ -1,7 +1,7 @@
 # Architecture
 
 > - **Purpose**: Workspace module overview, direct ownership hierarchy, crate layering, concurrency boundaries, and core execution invariants.
-> - **Baseline**: `0.26.11` · **Updated**: `2026-12-22`
+> - **Baseline**: `0.26.12` · **Updated**: `2026-12-23`
 > - **Update when**: Adding/splitting crates or major modules, changing lock/ownership boundaries, storage schema, or execution/compaction/usage architecture.
 
 ## Table of Contents
@@ -89,8 +89,8 @@ host → host-core → host-provider → host-runtime → host-protocol
    candidate. Native Turns retain Host tool execution, retries and usage tracking.
 4. **Packages and assembly**: `host` exposes `default_host_builder()` for the
    CLI and embedders. It calls `HostResourceBuilder::builtins()` with an empty
-   extension registry. Embedders can register packages from `minicore-extension`
-   or other sources with `with_extension()` before resource preparation.
+   extension registry. Embedders can add an `ExtensionPackage` with `with_extension()`.
+   Both CLI and TUI load AGY as a standalone process via `extensions.json`.
 
 ### Transport boundaries
 
@@ -146,10 +146,14 @@ The [v4 protocol](../SPEC.md#本机进程协议与权限) negotiates drivers and
 providers independently. The single stdout reader routes callbacks by Turn
 token and model events by stream token. A terminal reply seals its model queue;
 Runtime drains admitted events before consuming the terminal result. Driver
-cancellation waits for a reply or process reaping before Session reuse.
+cancellation waits for a reply or process-tree cleanup before Session reuse.
+The reader routes individual Host-tool cancellations by request ID and Turn
+token. Cancellation leaves a narrow settlement window for a pending strict
+creation. Normal reload retains old-generation leases until in-flight work ends.
+Compaction has its own token for live environment exclusions only.
 
 `remote_generation` fences retired executions. `driver.session.prepare`
-probes resume separately from dispatch. Host withdraws `ExternalContinuity`
+probes resume separately from dispatch for non-strict drivers. Host withdraws `ExternalContinuity`
 confirmation before remote writes. Recovery alone grants neither delivery nor
 history coverage.
 

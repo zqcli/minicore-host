@@ -1,7 +1,7 @@
 use crate::config::ProcessLogMode;
 pub(super) use crate::present;
 pub(super) use minicore_host_protocol::RpcRawError as RpcError;
-use minicore_host_protocol::{ApprovalRisk, ExtensionCommandDescription};
+use minicore_host_protocol::{ApprovalRisk, ExtensionCommandDescription, ExternalAgentConfig};
 use minicore_host_runtime::tools::ToolSpec;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
@@ -15,6 +15,9 @@ pub(crate) fn host_capabilities() -> Vec<String> {
         "driver.observed_tool_lifecycle",
         "driver.approval",
         "driver.dynamic_prompt_fragments",
+        "driver.strict_recovery",
+        "driver.idle_timeout",
+        "driver.host_tool_cancel",
         "ext.log",
         "model.provider",
         "automation",
@@ -74,8 +77,91 @@ pub struct DriverCaps {
     pub chunked_history_import: bool,
     #[serde(default)]
     pub separate_session_prepare: bool,
+    #[serde(default)]
+    pub strict_recovery: bool,
+    #[serde(default)]
+    pub idle_timeout: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_domain: Option<String>,
+}
+
+pub(crate) const MAX_IDLE_TIMEOUT_MS: u64 = 86_400_000;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ConfigInspectMode {
+    Validate,
+    Runtime,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ConfigInspectParams {
+    pub mode: ConfigInspectMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_agent: Option<ExternalAgentConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_env_vars: Vec<String>,
+}
+
+// Derived struct decoders also accept positional arrays. Require a JSON object
+// without routing ordered driver config through a serde_json::Value map.
+fn inspect_object<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let raw = <&RawValue>::deserialize(deserializer)?;
+    if !raw.get().trim_start().starts_with('{') {
+        return Err(serde::de::Error::custom("expected JSON object"));
+    }
+    serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)
+}
+
+#[derive(Serialize)]
+pub(crate) struct ConfigValidateResult {
+    pub normalized_config: Option<ExternalAgentConfig>,
+}
+
+impl<'de> Deserialize<'de> for ConfigValidateResult {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            // Only an explicit null may clear config.
+            #[serde(deserialize_with = "Option::deserialize")]
+            normalized_config: Option<ExternalAgentConfig>,
+        }
+        let Fields { normalized_config } = inspect_object(deserializer)?;
+        Ok(Self { normalized_config })
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct ConfigRuntimeResult {
+    pub recovery_scope: Option<String>,
+    pub profile_name: Option<String>,
+    pub idle_timeout_ms: Option<u64>,
+}
+
+impl<'de> Deserialize<'de> for ConfigRuntimeResult {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            #[serde(default)]
+            recovery_scope: Option<String>,
+            #[serde(default)]
+            profile_name: Option<String>,
+            #[serde(default)]
+            idle_timeout_ms: Option<u64>,
+        }
+        let fields: Fields = inspect_object(deserializer)?;
+        Ok(Self {
+            recovery_scope: fields.recovery_scope,
+            profile_name: fields.profile_name,
+            idle_timeout_ms: fields.idle_timeout_ms,
+        })
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -182,9 +268,20 @@ pub(super) struct Callback {
     pub params: Box<RawValue>,
 }
 
+#[derive(Deserialize)]
+struct CancelParams {
+    id: RpcId,
+    #[serde(default, deserialize_with = "present")]
+    callback_token: Option<String>,
+}
+
 pub(super) enum Incoming {
     ModelEvent(Box<RawValue>, usize),
     Callback(Callback, usize),
+    CancelRequest {
+        id: RpcId,
+        callback_token: Option<String>,
+    },
     HostRpc {
         id: Option<RpcId>,
         method: String,
@@ -203,6 +300,10 @@ fn is_driver_callback(method: &str) -> bool {
     matches!(
         method,
         "turn.delta"
+            | "turn.progress"
+            | "turn.remote_creation"
+            | "turn.dispatched"
+            | "driver.env_exclusions"
             | "turn.remote_session"
             | "turn.observed_tool_start"
             | "turn.observed_tool_output"
@@ -238,6 +339,18 @@ pub(super) fn decode(bytes: &[u8]) -> Option<Incoming> {
             id,
             result: Err(error),
         }),
+        (None, Some("$/cancelRequest"), Some(params), None, None) => {
+            // Serde also accepts positional tuples for structs; cancellation requires an object.
+            if !params.get().starts_with('{') {
+                return None;
+            }
+            let CancelParams { id, callback_token } = serde_json::from_str(params.get()).ok()?;
+            if matches!(id, RpcId::Invalid(_)) {
+                return None;
+            }
+            Some(Incoming::CancelRequest { id, callback_token })
+        }
+        (_, Some("$/cancelRequest"), ..) => None,
         (None, Some("ext.log"), params, None, None) => Some(Incoming::Log(params)),
         (None, Some("model.event"), Some(params), None, None) => {
             Some(Incoming::ModelEvent(params, bytes.len()))
@@ -266,4 +379,73 @@ pub(super) fn decode(bytes: &[u8]) -> Option<Incoming> {
         }),
         _ => None,
     }
+}
+
+#[test]
+fn reverse_cancellation_requires_a_notification_with_a_valid_request_id() {
+    assert!(matches!(
+        decode(br#"{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":42}}"#),
+        Some(Incoming::CancelRequest {
+            id: RpcId::Number(42),
+            callback_token: None
+        })
+    ));
+    assert!(matches!(
+        decode(br#"{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":"tool","callback_token":"turn"}}"#),
+        Some(Incoming::CancelRequest { id: RpcId::String(id), callback_token: Some(token) }) if id == "tool" && token == "turn"
+    ));
+    for wire in [
+        r#"{"jsonrpc":"2.0","id":1,"method":"$/cancelRequest","params":{"id":42}}"#,
+        r#"{"jsonrpc":"2.0","method":"$/cancelRequest"}"#,
+        r#"{"jsonrpc":"2.0","method":"$/cancelRequest","params":{}}"#,
+        r#"{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":null}}"#,
+        r#"{"jsonrpc":"2.0","method":"$/cancelRequest","params":[42]}"#,
+    ] {
+        assert!(decode(wire.as_bytes()).is_none());
+    }
+}
+
+#[test]
+fn config_inspection_preserves_driver_key_order() {
+    let result: ConfigValidateResult =
+        serde_json::from_str(r#"{"normalized_config":{"z":1,"a":2}}"#).unwrap();
+    let params = ConfigInspectParams {
+        mode: ConfigInspectMode::Runtime,
+        external_agent: result.normalized_config,
+        excluded_env_vars: vec![],
+    };
+    assert_eq!(
+        serde_json::to_string(&params).unwrap(),
+        r#"{"mode":"runtime","external_agent":{"z":1,"a":2}}"#
+    );
+}
+
+#[test]
+fn config_inspection_requires_explicit_normalization_and_matching_mode() {
+    let clear = r#"{"normalized_config":null}"#;
+    let runtime = r#"{"recovery_scope":"scope-A"}"#;
+    let result: ConfigValidateResult = serde_json::from_str(clear).unwrap();
+    assert!(result.normalized_config.is_none());
+    assert!(serde_json::from_str::<ConfigValidateResult>("{}").is_err());
+    assert!(serde_json::from_str::<ConfigValidateResult>(runtime).is_err());
+    let unknown = r#"{"normalized_config":null,"unknown":true}"#;
+    assert!(serde_json::from_str::<ConfigValidateResult>(unknown).is_err());
+    assert!(serde_json::from_str::<ConfigRuntimeResult>(runtime).is_ok());
+    assert!(serde_json::from_str::<ConfigRuntimeResult>(clear).is_err());
+}
+
+#[test]
+fn config_inspection_rejects_positional_results() {
+    for wire in [
+        "[null]",
+        r#"[{"z":1,"a":2}]"#,
+        r#"["scope-A"]"#,
+        r#"["scope-A", "default", 1000]"#,
+    ] {
+        assert!(serde_json::from_str::<ConfigValidateResult>(wire).is_err());
+        assert!(serde_json::from_str::<ConfigRuntimeResult>(wire).is_err());
+    }
+    let wire = r#"{"recovery_scope":"scope-A","profile_name":"default","idle_timeout_ms":1000}"#;
+    let result: ConfigRuntimeResult = serde_json::from_str(wire).unwrap();
+    assert_eq!(serde_json::to_string(&result).unwrap(), wire);
 }

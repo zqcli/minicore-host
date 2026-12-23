@@ -4,7 +4,9 @@ use super::*;
 use crate::config::{AgentDefinition, LoadedConfiguration, load_config_directory};
 use crate::persistence::disk;
 use crate::storage::{DataRoot, HostConfiguration, configuration_fingerprint};
+use futures_util::FutureExt;
 use std::collections::BTreeSet;
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 
 pub(super) type ConfiguredOwners = BTreeMap<String, (Arc<AgentOwner>, AgentInfo)>;
@@ -70,6 +72,26 @@ where
         return Err(crate::configuration::invalid(
             "resource preparation changed directory values",
         ));
+    }
+    for agent in &mut loaded.agents {
+        let validation = crate::runtime_resources::external_agent_config::normalize(
+            cand.extensions.as_deref(),
+            &agent.config.source,
+            &mut agent.config.external_agent,
+        );
+        if let Err(fault) = AssertUnwindSafe(validation)
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|_| {
+                Err(cfg_err(
+                    FaultKind::HostInternalUnexpected,
+                    "Agent validation panicked",
+                ))
+            })
+        {
+            cand.abort_processes().await?;
+            return Err(fault);
+        }
     }
     let res = cand.resources.clone();
     let agents = tokio::task::spawn_blocking(move || {

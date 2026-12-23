@@ -208,19 +208,25 @@ pub(super) fn validate(result: &InitializeResult, grants: &ExtensionGrants) -> R
                 "chunked history import requires structured history replay",
             ));
         }
-        if driver.resume_capability == minicore_host_protocol::ExternalResumeCapability::Durable
-            && driver.resume_domain.is_none()
-        {
+        let durable =
+            driver.resume_capability == minicore_host_protocol::ExternalResumeCapability::Durable;
+        if driver.strict_recovery {
+            if !durable {
+                return Err(invalid("strict recovery requires durable resume"));
+            }
+            if driver.separate_session_prepare || driver.structured_history_replay {
+                return Err(invalid(
+                    "strict recovery forbids separate session prepare and structured history replay",
+                ));
+            }
+        } else if durable && driver.resume_domain.is_none() {
             return Err(invalid("durable resume requires a resume domain"));
         }
-    }
-    if let Some(domain) = result
-        .driver
-        .as_ref()
-        .and_then(|d| d.resume_domain.as_ref())
-        && (domain.trim().is_empty() || domain.len() > 128 || domain.contains(char::is_control))
-    {
-        return Err(invalid("invalid process driver resume domain"));
+        if let Some(domain) = &driver.resume_domain
+            && (domain.trim().is_empty() || domain.len() > 128 || domain.contains(char::is_control))
+        {
+            return Err(invalid("invalid process driver resume domain"));
+        }
     }
     for hook in &result.hooks {
         let granted = match hook.point {
@@ -554,4 +560,33 @@ fn observe_params(id: &str, ctx: &ObserveHookContext, allow_payload: bool) -> Va
         }
     };
     params
+}
+
+#[test]
+fn strict_recovery_requires_durable_resume_without_prepare_or_replay() {
+    let grants = ExtensionGrants {
+        driver: true,
+        ..Default::default()
+    };
+    let check = |driver: Value| {
+        let init =
+            serde_json::from_value(json!({"ext_protocol_version":4, "driver":driver})).unwrap();
+        validate(&init, &grants)
+    };
+    assert!(check(json!({"resume_capability":"durable"})).is_err());
+    assert!(check(json!({"strict_recovery":true})).is_err());
+    let strict = json!({"resume_capability":"durable", "strict_recovery":true});
+    check(strict.clone()).unwrap();
+    for field in ["separate_session_prepare", "structured_history_replay"] {
+        let mut driver = strict.clone();
+        driver[field] = json!(true);
+        assert!(check(driver).is_err());
+    }
+    let mut driver = strict;
+    driver["resume_domain"] = json!("a".repeat(128));
+    check(driver.clone()).unwrap();
+    for domain in [" ".to_owned(), "a\nb".to_owned(), "a".repeat(129)] {
+        driver["resume_domain"] = json!(domain);
+        assert!(check(driver.clone()).is_err());
+    }
 }

@@ -160,13 +160,11 @@ impl SessionExternalAgentSink {
             }
         };
         let beginning = creation.is_some();
-        let aborting = !beginning && recovery.is_none();
         self.save_creation(creation, recovery).await?;
-        if !aborting && !self.creation_current() {
-            // The caller has not yet received permission to send session/new.
-            if beginning {
-                self.save_creation(None, None).await?;
-            }
+        // Only Begin authorizes session/new. A late Bind acknowledges persistence;
+        // authorize_business_input separately checks the live generation.
+        if beginning && !self.creation_current() {
+            self.save_creation(None, None).await?;
             return Err(dispatch::interrupted());
         }
         Ok(())

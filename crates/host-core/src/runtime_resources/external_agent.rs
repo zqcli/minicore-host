@@ -1,6 +1,9 @@
 //! External agent turn and compaction bindings.
 use super::model::PreparedModel;
-use crate::extensions::{ExternalAgentDriver, ExternalDriverResolveRequest, ExternalSessionKey};
+use crate::extensions::{
+    ExternalAgentDriver, ExternalDriverResolveRequest, ExternalDriverRuntimeInspect,
+    ExternalSessionKey,
+};
 use crate::resources::{ExternalPrepareOutcome, ExternalTurnSettlement};
 use crate::runtime_resources::{
     approval_policy,
@@ -15,6 +18,22 @@ use futures_util::future::BoxFuture;
 use minicore_host_protocol::{AgentSource, Fault, SessionConfig};
 use minicore_host_runtime::model::{ModelDescriptor, ModelUsageSource};
 use std::{path::PathBuf, sync::Arc};
+
+async fn inspect_runtime(
+    driver: &dyn ExternalAgentDriver,
+    config: &SessionConfig,
+    exclusions: &crate::ToolEnvironmentExclusions,
+) -> Result<ExternalDriverRuntimeInspect, Fault> {
+    let raw = config.external_agent.as_deref();
+    if driver.supports_async_config_inspect() {
+        return driver.inspect_runtime_async(raw, exclusions).await;
+    }
+    Ok(ExternalDriverRuntimeInspect {
+        recovery_scope: driver.recovery_scope(raw, exclusions)?,
+        profile_name: None,
+        idle_timeout: None,
+    })
+}
 
 fn external_cwd(workspace: Option<&crate::workspace::Workspace>) -> Result<PathBuf, Fault> {
     match workspace {
@@ -158,10 +177,13 @@ impl ProductionResources {
         self.check_external_compaction_binding(&request)?;
         let driver = self.extensions.require(&request.config.source)?;
         Ok(crate::PreparedExternalCompaction {
-            recovery_scope: driver.recovery_scope(
-                request.config.external_agent.as_deref(),
+            recovery_scope: inspect_runtime(
+                driver.as_ref(),
+                &request.config,
                 &request.environment_exclusions,
-            )?,
+            )
+            .await?
+            .recovery_scope,
             request,
             binding: Some((cwd, provider.clone(), provider_model.clone())),
             close_routes: None,
@@ -194,11 +216,13 @@ impl ProductionResources {
         }
         self.check_external_compaction_binding(&request)?;
         let driver = self.extensions.require(&request.config.source)?;
-        if driver.recovery_scope(
-            request.config.external_agent.as_deref(),
+        let runtime = inspect_runtime(
+            driver.as_ref(),
+            &request.config,
             &request.environment_exclusions,
-        )? != request.recovery_scope
-        {
+        )
+        .await?;
+        if runtime.recovery_scope != request.recovery_scope {
             return Err(session_invalid("external compaction profile changed"));
         }
         let local_routes = self.extensions.direct_session_routes();
@@ -221,6 +245,7 @@ impl ProductionResources {
                     provider,
                     provider_model,
                     Some(on_dispatch),
+                    runtime,
                 )
                 .await
         } else {
@@ -350,9 +375,9 @@ impl ProductionResources {
 
         let options = self.execution_options(&config.execution)?;
 
+        let runtime = inspect_runtime(driver.as_ref(), config, &environment_exclusions).await?;
         let resolve_req = ExternalDriverResolveRequest {
-            recovery_scope: driver
-                .recovery_scope(config.external_agent.as_deref(), &environment_exclusions)?,
+            recovery_scope: runtime.recovery_scope.clone(),
             environment_exclusions,
             key: key.clone(),
             provider,
@@ -380,7 +405,7 @@ impl ProductionResources {
                 routes.close_session_generation(&key.session_id, key.remote_generation);
             });
             process_driver
-                .resolve_turn_with_commit(resolve_req, on_dispatch, on_abort)
+                .resolve_turn_with_commit(resolve_req, on_dispatch, on_abort, runtime)
                 .await?
         } else {
             let recovery_scope = resolve_req.recovery_scope.clone();

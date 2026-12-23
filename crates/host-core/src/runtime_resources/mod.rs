@@ -9,6 +9,7 @@
 mod approval;
 mod builder;
 mod external_agent;
+pub(crate) mod external_agent_config;
 mod model;
 mod outbound;
 mod prompt;

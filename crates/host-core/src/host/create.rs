@@ -1,5 +1,6 @@
 use super::*;
 use crate::persistence::disk;
+use crate::runtime_resources::external_agent_config::{ConfigValidation, normalize};
 use crate::storage::{AgentConfiguration, AgentData, AgentRecord};
 use futures_util::FutureExt;
 use minicore_host_runtime::diagnostics::Context;
@@ -11,6 +12,12 @@ macro_rules! ferr {
     ($k:ident, $m:expr) => {
         Fault::new(FaultKind::$k, $m)
     };
+}
+
+struct PreparedAgentCreation {
+    req: AgentCreate,
+    src: Option<AgentConfigurationSource>,
+    validation: ConfigValidation,
 }
 
 impl Host {
@@ -73,14 +80,24 @@ impl Host {
                 )
             })?;
             let mut req = req;
-            if src.is_none() {
-                // Directory definitions were prepared before fingerprinting.
-                let res = self.resources_owned()?;
+            let owner = self.resources_owned()?;
+            let validation = if src.is_some() {
+                ConfigValidation::prepared_directory(owner)?
+            } else {
+                let validation = ConfigValidation::acquire(owner.into())?;
+                normalize(
+                    validation.extensions.as_deref(),
+                    &req.config.source,
+                    &mut req.config.external_agent,
+                )
+                .await?;
+                let resolver = validation.resolver.clone();
                 req.config = rt
-                    .spawn_blocking(move || res.current()?.prepare_agent_config(req.config))
+                    .spawn_blocking(move || resolver.prepare_agent_config(req.config))
                     .await
                     .map_err(|_| ferr!(HostInternalUnexpected, "validation task ended"))??;
-            }
+                validation
+            };
             let id = AgentId::new().map_err(|e| ferr!(HostInternalUnexpected, e.to_string()))?;
             let msg_id = req.initial_message.as_ref().map(|v| v.message_id.clone());
             let steps = AgentCreateSteps {
@@ -104,6 +121,7 @@ impl Host {
                 ctx.clone(),
             );
             let admission = || {
+                validation.check_current(FaultKind::HostConfigConflict)?;
                 let mut st = self.lock_state();
                 let dir = caller.is_none() && src.is_some();
                 if st.lifecycle != HostLifecycle::Running
@@ -126,8 +144,13 @@ impl Host {
                 let origin = caller.map_or(SessionOrigin::User {}, CallerContext::session_origin);
                 let task = rt.spawn(
                     async move {
+                        let prepared = PreparedAgentCreation {
+                            req,
+                            src,
+                            validation,
+                        };
                         owner
-                            .run_agent_creation_task(tid, req, cctx, src, origin, tx)
+                            .run_agent_creation_task(tid, prepared, cctx, origin, tx)
                             .await
                     }
                     .instrument(span.take().expect("span"))
@@ -160,15 +183,17 @@ impl Host {
     async fn run_agent_creation_task(
         self: Arc<Self>,
         id: AgentId,
-        req: AgentCreate,
+        prepared: PreparedAgentCreation,
         ctx: Context,
-        src: Option<AgentConfigurationSource>,
         origin: SessionOrigin,
         tx: oneshot::Sender<AgentCreateReceipt>,
     ) {
-        let (key, mode) = (src.as_ref().map(|s| s.key.clone()), req.mode);
+        let (key, mode) = (
+            prepared.src.as_ref().map(|s| s.key.clone()),
+            prepared.req.mode,
+        );
         let outcome =
-            AssertUnwindSafe(self.create_agent_work(id.clone(), req, ctx.clone(), src, origin))
+            AssertUnwindSafe(self.create_agent_work(id.clone(), prepared, ctx.clone(), origin))
                 .catch_unwind()
                 .await
                 .unwrap_or_else(|_| {
@@ -243,11 +268,18 @@ impl Host {
     async fn create_agent_work(
         self: &Arc<Self>,
         id: AgentId,
-        req: AgentCreate,
+        prepared: PreparedAgentCreation,
         ctx: Context,
-        src: Option<AgentConfigurationSource>,
         origin: SessionOrigin,
     ) -> Result<AgentCreateReceipt, (&'static str, Fault)> {
+        let PreparedAgentCreation {
+            req,
+            src,
+            validation,
+        } = prepared;
+        validation
+            .check_current(FaultKind::HostConfigConflict)
+            .map_err(|f| ("agent_creation", f))?;
         let (op, mode, cfg_creation) = (req.operation_id.clone(), req.mode, src.is_some());
         if !cfg_creation {
             self.access
@@ -327,7 +359,7 @@ impl Host {
         let s = agent
             .create_initial_session_owned(
                 op.clone(),
-                SessionOptions::default(),
+                validation,
                 req.initial_message,
                 cfg_creation,
                 origin,

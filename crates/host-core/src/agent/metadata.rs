@@ -205,7 +205,7 @@ impl AgentOwner {
             .validate()
             .map_err(|e| err(FaultKind::AgentConfigInvalid, e.to_string()))?;
         let expected = req.expected_config_revision;
-        let (orig, cand) = self.patch_cfg(caller, expected, &req.changes.config)?;
+        let (orig, mut cand) = self.patch_cfg(caller, expected, &req.changes.config)?;
         let name = req.changes.name.unwrap_or(orig.name);
         if name.trim().is_empty() || name.contains('\0') {
             return Err(err(
@@ -213,32 +213,44 @@ impl AgentOwner {
                 "Agent name must not be blank",
             ));
         }
-        let res = self.resources_owned()?;
+        let validation =
+            crate::runtime_resources::external_agent_config::ConfigValidation::acquire(
+                self.resources_owned()?,
+            )?;
         let rt = tokio::runtime::Handle::try_current().map_err(|_| {
             err(
                 FaultKind::AgentLifecycleUnavailable,
                 "missing Tokio runtime",
             )
         })?;
-        let cfg = rt
-            .spawn_blocking(move || res.current()?.prepare_agent_config(cand))
-            .await
-            .map_err(|_| {
-                err(
-                    FaultKind::AgentInternalUnexpected,
-                    "validation task panicked",
-                )
-            })
-            .and_then(|r| r)
-            .inspect_err(|f| {
-                self.metadata_refusal_record(Some(req.operation_id.clone()), f)
-                    .emit()
-            })?;
+        let cfg = async {
+            crate::runtime_resources::external_agent_config::normalize(
+                validation.extensions.as_deref(),
+                &cand.source,
+                &mut cand.external_agent,
+            )
+            .await?;
+            let resolver = validation.resolver.clone();
+            rt.spawn_blocking(move || resolver.prepare_agent_config(cand))
+                .await
+                .map_err(|_| {
+                    err(
+                        FaultKind::AgentInternalUnexpected,
+                        "validation task panicked",
+                    )
+                })?
+        }
+        .await
+        .inspect_err(|f| {
+            self.metadata_refusal_record(Some(req.operation_id.clone()), f)
+                .emit()
+        })?;
         let op = req.operation_id;
         let plan = self.access.accept_business(caller, || {
             let host = self.access.host_owned()?;
             let gate = host.coordinate();
             gate.ensure_unpinned(&self.id)?;
+            validation.check_current(FaultKind::AgentConfigConflict)?;
             let mut s = self.lock_state();
             let next = self.stage_cfg_inner(&s, expected, name.clone(), cfg.clone())?;
             if self.store().is_none() {
@@ -264,6 +276,7 @@ impl AgentOwner {
                         }
                         let _io = owner.lock_metadata_io().await;
                         let res = async {
+                            validation.check_current(FaultKind::AgentConfigConflict)?;
                             let next = {
                                 let s = owner.lock_state();
                                 owner.stage_cfg_inner(&s, expected, name, cfg)?

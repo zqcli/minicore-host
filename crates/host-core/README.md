@@ -1,7 +1,7 @@
 # In-process owners
 
 > - **Purpose**: Internal architecture and contracts for `minicore-host-core` (`Host -> {AgentOwner, SessionController}`).
-> - **Baseline**: `0.26.2` · **Updated**: `2026-12-19`
+> - **Baseline**: `0.26.12` · **Updated**: `2026-12-23`
 > - **Update when**: Changing direct owner modules, extension/hook contracts, persistence/rollback rules, team collaboration, or usage ledger contracts.
 
 `minicore-host-core` implements Host-owned Agent and Session registries. The existing Session task drives a whole Turn and calls the internal `host-runtime` model and tool primitives directly. Memory and persistent Sessions share the same queues, configuration binding and result handling. A connection grants access; it never replaces the target's direct owner.
@@ -28,6 +28,8 @@ API has no Host owner, RPC, panel configuration or rendering responsibilities.
 `session.rs` keeps `SessionController` and `SessionState` across focused modules under `session/` (`transcript/`, `runner/`, `live_output/`, `compactor/`, `query/`, `diagnostics/`, `input`, `loading`, `metadata`, `close`, `deletion`, `retirement`, and `team_slot`), while crate-root [`observation.rs`](src/observation.rs) owns event and subscription projection. `query/` reads actual retained/saved data. `session/compactor/` prepares a request from the Session's shared history view and retains one manual/automatic commit path. Ordinary steps borrow the same history storage rather than copy a second cumulative history; only actual compaction captures an engine snapshot.
 
 `config/extensions.rs` validates declarations from `extensions.json` and computes `depends_on` levels. `extensions/registry.rs` resolves dependencies against registered built-ins and starts processes in level and ID order. `extensions/process/adapters.rs` checks protocol v4 before decoding contributions. `extensions/mod.rs` defines the native `ModelProvider` SPI. The process adapter binds Runtime models independently of external Agent drivers; see the [wire contract](../../SPEC.md#本机进程协议与权限).
+
+AGY uses the standalone process backend; the generic `ExtensionPackage` SPI remains available to embedders. Strict process drivers validate candidate configuration before publication and resolve recovery identity at execution time. The Session owns durable creation and dispatch state; the process transport owns callback admission, per-call cancellation and process-tree cleanup.
 
 `backend.rs` defines the `HistoryBackend` trait and its `JournalHistory` / `MemoryHistory` implementations (releasing in-memory loaded buffers cleanly on `session.unload` while keeping cold reads available); `resources.rs` defines the immutable `ResourceResolver` and external-agent execution/compaction ports. `extensions/registry.rs` holds package records and a shared tool binding index for built-in and process tools. `extensions/supervisor.rs` manages admission, leases and retirement per generation. `turn_binding.rs` contains active-Turn authority, while `collaboration.rs` and `team/` implement single-track team collaboration and handoff. Public crate-root exports remain available. Agent shutdown uses the existing strategy type, with monotonic graceful-to-force progression, instead of a numeric phase convention.
 

@@ -1,7 +1,7 @@
 # AGENTS.md
 
 > - **Purpose**: AI agent entry point and progressive-disclosure navigation map for `minicore-host`.
-> - **Baseline**: `0.26.11` · **Updated**: `2026-12-22`
+> - **Baseline**: `0.26.12` · **Updated**: `2026-12-23`
 > - **Update when**: Workspace crate layout, quality-gate commands, doc routes, or non-negotiable rules change. Current package version lives in `Cargo.toml`.
 
 `minicore-host` is the Rust 2024 multi-agent, multi-session backend workspace
@@ -55,7 +55,7 @@ defines the active-route projection shared with external history handoff.
 
 MiniCore is organized into four sibling repositories under the same parent directory:
 - **Backend (`../minicore-host`)**: this repository (execution, protocol, storage, tools).
-- **Extensions (`../minicore-extension`)**: ACP driver framework and Antigravity adapter. Host does not depend on these packages.
+- **Extensions (`../minicore-extension`)**: ACP driver framework and standalone `minicore-ext-agy serve` process. Host and TUI use protocol v4 via `extensions.json`; neither pins the adapter. See [installation](docs/guide.md#extension-features).
 - **Terminal Frontend (`../minicore-tui`)**: fullscreen ratatui TUI embedding Host in-process → `../minicore-tui/AGENTS.md` (requirements: `../minicore-tui/docs/requirements.md`).
 - **Web Frontend (`../minicore-web`)**: browser client connecting over WSS/WS → `../minicore-web/AGENTS.md`.
 

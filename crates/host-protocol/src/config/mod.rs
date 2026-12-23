@@ -1,8 +1,10 @@
+mod dollar;
 mod ordered_json;
 pub use ordered_json::OrderedJsonObject;
 mod external_agent;
 mod patch;
 
+pub use dollar::{DollarValue, is_valid_env_identifier, parse_dollar_value};
 pub use external_agent::*;
 pub use patch::*;
 

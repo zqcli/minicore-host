@@ -28,19 +28,23 @@ impl fmt::Debug for RemoteError {
     }
 }
 
+pub(super) fn sanitize_reason(reason: &str) -> String {
+    let mut end = reason.len().min(2048);
+    while !reason.is_char_boundary(end) {
+        end -= 1;
+    }
+    reason[..end].replace(
+        |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'),
+        " ",
+    )
+}
+
 impl From<RpcError> for RemoteError {
     fn from(error: RpcError) -> Self {
         let mut data = error.data.unwrap_or_default();
-        let mut end = error.message.len().min(2048);
-        while !error.message.is_char_boundary(end) {
-            end -= 1;
-        }
         Self {
             code: error.code,
-            message: error.message[..end].replace(
-                |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'),
-                " ",
-            ),
+            message: sanitize_reason(&error.message),
             retryable: data.get("retryable").and_then(Value::as_bool),
             error_kind: data
                 .get_mut("error_kind")
@@ -95,15 +99,30 @@ fn model_fault(id: &str, failure: Failure, kind: FaultKind) -> Fault {
     fault
 }
 
+pub(super) fn driver_config_kind(remote: &RemoteError) -> Option<FaultKind> {
+    remote.fault_kind.filter(|kind| {
+        matches!(
+            kind,
+            FaultKind::HostConfigInvalid
+                | FaultKind::AgentConfigInvalid
+                | FaultKind::SessionConfigInvalid
+                | FaultKind::SessionConfigConflict
+        )
+    })
+}
+
 pub(super) fn driver_turn_fault(id: &str, failure: Failure) -> Fault {
     if let Failure::Conflict(fault) = failure {
         return fault;
     }
     let kind = match &failure {
-        Failure::Remote(remote) => remote.fault_kind,
+        Failure::Remote(remote) => driver_config_kind(remote).or_else(|| {
+            remote.fault_kind.filter(|kind| {
+                kind.is_a(FaultClass::TurnModel) || *kind == FaultKind::TurnExternalSessionNotFound
+            })
+        }),
         _ => None,
     }
-    .filter(|kind| kind.is_a(FaultClass::TurnModel))
     .unwrap_or(FaultKind::TurnModelRequestFailed);
     model_fault(id, failure, kind)
 }
@@ -131,4 +150,31 @@ pub(super) fn tool_error(id: &str, failure: Failure) -> ToolError {
 
 pub(super) fn hook_fault(id: &str, failure: Failure) -> String {
     message(id, &failure)
+}
+
+#[test]
+fn driver_faults_only_accept_scoped_wire_kinds() {
+    use FaultKind::*;
+    for kind in [
+        HostConfigInvalid,
+        AgentConfigInvalid,
+        SessionConfigInvalid,
+        SessionConfigConflict,
+        TurnExternalSessionNotFound,
+        TurnModelUpstreamAuthenticationFailed,
+        HostInternalUnexpected,
+    ] {
+        let error = RpcError {
+            code: -32000,
+            message: "profile\nerror\u{2028}detail".into(),
+            data: Some(serde_json::json!({"fault_kind":kind})),
+        };
+        let fault = driver_turn_fault("fixture", Failure::Remote(Box::new(error.into())));
+        let expected = match kind {
+            HostInternalUnexpected => TurnModelRequestFailed,
+            other => other,
+        };
+        assert_eq!(fault.kind(), Some(expected));
+        assert_eq!(fault.message(), "[ext:fixture] profile error detail");
+    }
 }

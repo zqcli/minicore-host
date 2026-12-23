@@ -1,19 +1,23 @@
 use super::fork::SessionForkSeed;
 use super::*;
+use crate::runtime_resources::external_agent_config::{ConfigValidation, normalize_session};
 use futures_util::FutureExt;
 use minicore_host_runtime::diagnostics::Context;
 use std::panic::AssertUnwindSafe;
 use tokio::sync::oneshot;
 use tracing::{Instrument, instrument::WithSubscriber};
 
-#[derive(Clone, Copy)]
 pub(super) enum CreationOrigin {
     SessionRequest,
-    AgentCreation,
-    ConfigurationCreation,
+    Initial {
+        validation: ConfigValidation,
+        cfg_creation: bool,
+    },
 }
 
 struct PreparedSession {
+    validation: ConfigValidation,
+    initial: bool,
     session_origin: SessionOrigin,
     cfg_creation: bool,
     id: SessionId,
@@ -67,18 +71,25 @@ impl AgentOwner {
     pub(crate) async fn create_initial_session_owned(
         self: &Arc<Self>,
         op: OperationId,
-        opts: SessionOptions,
+        validation: ConfigValidation,
         msg: Option<MessageInput>,
         cfg_creation: bool,
         session_origin: SessionOrigin,
     ) -> Result<SessionCreateReceipt, Fault> {
-        let origin = if cfg_creation {
-            CreationOrigin::ConfigurationCreation
-        } else {
-            CreationOrigin::AgentCreation
+        let origin = CreationOrigin::Initial {
+            validation,
+            cfg_creation,
         };
-        self.create_session_internal(None, op, opts, msg, origin, session_origin, None)
-            .await
+        self.create_session_internal(
+            None,
+            op,
+            SessionOptions::default(),
+            msg,
+            origin,
+            session_origin,
+            None,
+        )
+        .await
     }
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn create_session_internal(
@@ -114,15 +125,28 @@ impl AgentOwner {
             {
                 return Err(forbidden("automation cannot create this Session"));
             }
-            if fork.is_none() && source.is_external() {
-                self.resources_owned()?.current()?.ensure_driver(&source)?;
+            let (validation, initial, cfg_creation) = match origin {
+                CreationOrigin::SessionRequest => (
+                    ConfigValidation::acquire(self.resources_owned()?)?,
+                    false,
+                    false,
+                ),
+                CreationOrigin::Initial {
+                    validation,
+                    cfg_creation,
+                } => (validation, true, cfg_creation),
+            };
+            if !cfg_creation && fork.is_none() && source.is_external() {
+                validation.resolver.ensure_driver(&source)?;
             }
             let accept = || {
                 self.accept_session_creation(
                     op,
                     opts,
                     msg,
-                    origin,
+                    validation,
+                    initial,
+                    cfg_creation,
                     session_origin,
                     fork,
                     &source,
@@ -156,15 +180,16 @@ impl AgentOwner {
         op: OperationId,
         opts: SessionOptions,
         msg: Option<MessageInput>,
-        origin: CreationOrigin,
+        validation: ConfigValidation,
+        initial: bool,
+        cfg_creation: bool,
         session_origin: SessionOrigin,
         fork: Option<SessionForkSeed>,
         source: &AgentSource,
         ctx: Context,
         span: &mut Option<tracing::Span>,
     ) -> Result<oneshot::Receiver<SessionCreateReceipt>, Fault> {
-        let initial = !matches!(origin, CreationOrigin::SessionRequest);
-        let cfg_creation = matches!(origin, CreationOrigin::ConfigurationCreation);
+        validation.check_current(FaultKind::SessionConfigConflict)?;
         if !cfg_creation {
             self.access.ensure_execution_owned()?;
         }
@@ -179,13 +204,16 @@ impl AgentOwner {
         let mut s = self.lock_state();
         if cfg_creation
             && (msg.is_some()
+                || fork.is_some()
+                || opts != SessionOptions::default()
                 || s.creation_committed
+                || s.info.config_revision != 0
                 || s.info.mode != StorageMode::Persistent
                 || s.info.configuration_source.is_none())
         {
             return Err(err(
                 FaultKind::AgentConfigConflict,
-                "config creation requires original persistent Agent without message",
+                "directory creation requires the original persistent Agent and default Session",
             ));
         }
         if s.info.lifecycle != AgentLifecycle::Active
@@ -223,6 +251,8 @@ impl AgentOwner {
             ),
         };
         let prep = PreparedSession {
+            validation,
+            initial,
             session_origin,
             cfg_creation,
             id: id.clone(),
@@ -341,21 +371,29 @@ impl AgentOwner {
                 .map_err(|f| ("resources", f))?;
         }
         let host = self.access.host_owned().map_err(|f| ("resources", f))?;
-        let res = self.resources_owned().map_err(|f| ("resources", f))?;
-        prep.config =
-            tokio::task::spawn_blocking(move || res.current()?.prepare_session_config(prep.config))
-                .await
-                .map_err(|_| {
-                    (
-                        "resources",
-                        err(
-                            FaultKind::AgentInternalUnexpected,
-                            "Session validation panicked",
-                        ),
-                    )
-                })?
-                .map_err(|f| ("resources", f))?;
+        let validation = prep.validation;
+        // Directory preflight validated this exact default Session on the pinned
+        // snapshot. Finishing its metadata write must not require a live process.
         if !prep.cfg_creation {
+            if !prep.initial {
+                normalize_session(validation.extensions.as_deref(), &mut prep.config)
+                    .await
+                    .map_err(|f| ("resources", f))?;
+            }
+            let resolver = validation.resolver.clone();
+            prep.config =
+                tokio::task::spawn_blocking(move || resolver.prepare_session_config(prep.config))
+                    .await
+                    .map_err(|_| {
+                        (
+                            "resources",
+                            err(
+                                FaultKind::AgentInternalUnexpected,
+                                "Session validation panicked",
+                            ),
+                        )
+                    })?
+                    .map_err(|f| ("resources", f))?;
             self.access
                 .ensure_execution_owned()
                 .map_err(|f| ("resources", f))?;
@@ -377,6 +415,9 @@ impl AgentOwner {
         } else {
             "resources"
         };
+        validation
+            .check_current(FaultKind::SessionConfigConflict)
+            .map_err(|f| ("resources", f))?;
         let session = self
             .persist_new_session(
                 &prep.id,

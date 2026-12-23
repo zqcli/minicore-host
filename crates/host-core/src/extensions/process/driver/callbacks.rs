@@ -1,4 +1,5 @@
 use super::super::protocol::{Callback, Stream};
+use super::{AtomicBool, BoxFuture, Ordering, idle::Clock};
 use super::{ContextUsage, ProcessExternalAgentRunner, rejected};
 use crate::ExternalAgentTurnSink;
 use minicore_host_protocol::{ApprovalRisk, Fault};
@@ -18,6 +19,7 @@ struct Wave {
     text: String,
     reasoning: String,
     calls: Vec<ToolCall>,
+    finish_reason: Option<ModelFinishReason>,
 }
 
 struct Active {
@@ -26,9 +28,19 @@ struct Active {
     name: ToolName,
 }
 
+#[derive(PartialEq, Eq)]
+enum CreationState {
+    Fresh,
+    Reserved,
+    Bound,
+}
+
 pub(super) struct Turn<'a> {
     runner: &'a ProcessExternalAgentRunner,
-    sink: &'a dyn ExternalAgentTurnSink,
+    sink: &'a Arc<dyn ExternalAgentTurnSink>,
+    attempted: Arc<AtomicBool>,
+    pub(super) clock: Clock,
+    creation: CreationState,
     loop_id: LoopId,
     wave: Wave,
     // Plugin IDs are correlation keys only. Never expose them as Host IDs.
@@ -36,6 +48,12 @@ pub(super) struct Turn<'a> {
     calls: HashMap<String, Option<Active>>,
     pub(super) completed: bool,
 }
+
+pub(super) enum Reply {
+    Ready(Value),
+    Work(BoxFuture<'static, Result<Value, CallbackError>>),
+}
+use Reply::Ready;
 
 pub(super) enum CallbackError {
     Invalid,
@@ -59,11 +77,21 @@ fn valid_id(id: &str) -> bool {
 impl<'a> Turn<'a> {
     pub(super) fn new(
         runner: &'a ProcessExternalAgentRunner,
-        sink: &'a dyn ExternalAgentTurnSink,
+        sink: &'a Arc<dyn ExternalAgentTurnSink>,
+        attempted: Arc<AtomicBool>,
+        resumed: bool,
+        clock: Clock,
         loop_id: LoopId,
     ) -> Self {
         Self {
             runner,
+            attempted,
+            creation: if resumed {
+                CreationState::Bound
+            } else {
+                CreationState::Fresh
+            },
+            clock,
             sink,
             loop_id,
             wave: Wave::default(),
@@ -82,7 +110,13 @@ impl<'a> Turn<'a> {
     fn steering(&self, steering: Option<String>) -> Value {
         match steering {
             None => json!({"steering":null}),
-            Some(text) => json!({"steering":text,"team_snapshot":self.runner.team_snapshot()}),
+            Some(text) => {
+                let mut value = json!({"steering":text});
+                if let Some(snapshot) = self.runner.team_snapshot() {
+                    value["team_snapshot"] = Value::String(snapshot);
+                }
+                value
+            }
         }
     }
 
@@ -90,7 +124,8 @@ impl<'a> Turn<'a> {
         &mut self,
         callback: &Callback,
         cancel: CancellationToken,
-    ) -> Result<Value, CallbackError> {
+        busy: bool,
+    ) -> Result<Reply, CallbackError> {
         if cancel.is_cancelled() {
             return Err(Invalid);
         }
@@ -98,6 +133,94 @@ impl<'a> Turn<'a> {
         let raw = callback.params.get();
         let request = callback.id.is_some();
         match callback.method.as_str() {
+            "driver.env_exclusions" if request => {
+                return Ok(Ready(
+                    json!({"excluded_env_vars":self.runner.ctx.environment_exclusions.names()}),
+                ));
+            }
+            "turn.remote_creation"
+                if request && self.runner.strict && !self.attempted.load(Ordering::Acquire) =>
+            {
+                #[derive(Deserialize)]
+                struct Creation {
+                    action: String,
+                    remote_session_id: Option<String>,
+                }
+                let creation: Creation = decode(raw)?;
+                match creation.action.as_str() {
+                    "begin" if self.creation == CreationState::Fresh => {
+                        sink.begin_remote_creation().await?;
+                        self.creation = CreationState::Reserved;
+                    }
+                    "bind" if self.creation == CreationState::Reserved => {
+                        let id = creation.remote_session_id.ok_or(Invalid)?;
+                        sink.persist_recovery(self.runner.reference(id).map_err(|_| Invalid)?)
+                            .await?;
+                        self.creation = CreationState::Bound;
+                    }
+                    "abort" if self.creation == CreationState::Reserved => {
+                        sink.abort_remote_creation().await?;
+                        self.creation = CreationState::Fresh;
+                    }
+                    _ => return Err(Invalid),
+                }
+            }
+            "turn.dispatched" if request => {
+                if self.runner.strict {
+                    if self.creation != CreationState::Bound
+                        || self.attempted.load(Ordering::Acquire)
+                        || cancel.is_cancelled()
+                    {
+                        return Err(Invalid);
+                    }
+                    sink.authorize_business_input()?;
+                    self.attempted.store(true, Ordering::Release);
+                    self.clock.progress();
+                }
+            }
+            _ if self.runner.strict
+                && !self.attempted.load(Ordering::Acquire)
+                && !matches!(
+                    callback.method.as_str(),
+                    "turn.context_usage" | "turn.title" | "turn.external_compaction"
+                ) =>
+            {
+                return Err(Invalid);
+            }
+            "turn.progress"
+                if self.runner.idle.is_some() && self.attempted.load(Ordering::Acquire) =>
+            {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Progress {
+                    #[serde(rename = "callback_token")]
+                    _token: String,
+                    kind: ProgressKind,
+                    #[serde(default)]
+                    call_id: Option<String>,
+                    #[serde(default)]
+                    awaiting_older: Option<bool>,
+                }
+                #[derive(Deserialize, PartialEq, Eq)]
+                #[serde(rename_all = "snake_case")]
+                enum ProgressKind {
+                    ToolStateAdvanced,
+                    PromptReplySettled,
+                }
+                let progress: Progress = decode(raw)?;
+                match (progress.kind, progress.call_id, progress.awaiting_older) {
+                    (ProgressKind::ToolStateAdvanced, Some(id), None)
+                        if matches!(self.calls.get(&id), Some(Some(_))) =>
+                    {
+                        self.clock.progress()
+                    }
+                    (ProgressKind::PromptReplySettled, None, Some(true)) => {
+                        self.clock.settle_older()
+                    }
+                    (ProgressKind::PromptReplySettled, None, _) => self.clock.progress(),
+                    _ => return Err(Invalid),
+                }
+            }
             "turn.delta" => {
                 #[derive(Deserialize)]
                 struct Delta {
@@ -113,9 +236,12 @@ impl<'a> Turn<'a> {
                     "reasoning" => self.wave.reasoning.push_str(&delta),
                     _ => return Err(Invalid),
                 }
+                if !delta.is_empty() {
+                    self.clock.progress();
+                }
                 sink.emit_model_delta(self.index().into(), &channel, &delta);
             }
-            "turn.remote_session" if request => {
+            "turn.remote_session" if request && !self.runner.strict => {
                 #[derive(Deserialize)]
                 struct Remote {
                     remote_session_id: String,
@@ -155,6 +281,7 @@ impl<'a> Turn<'a> {
                     start.name.as_str(),
                     call.arguments().clone(),
                 );
+                self.clock.progress();
                 self.wave.calls.push(call);
                 self.calls.insert(
                     start.call_id,
@@ -180,6 +307,9 @@ impl<'a> Turn<'a> {
                     Stream::Stdout => "stdout",
                     Stream::Stderr => "stderr",
                 };
+                if !output.chunk.is_empty() {
+                    self.clock.progress();
+                }
                 sink.emit_tool_output(active.id.as_str(), stream, &output.chunk);
             }
             "turn.observed_tool_finish" => {
@@ -200,6 +330,7 @@ impl<'a> Turn<'a> {
                     self.flush(Usage::default()).await?;
                 }
                 self.finish(&finish.call_id, finish.outcome, output).await?;
+                self.clock.progress();
             }
             "turn.request_approval" if request && self.runner.capabilities.approval => {
                 #[derive(Deserialize)]
@@ -213,10 +344,16 @@ impl<'a> Turn<'a> {
                 if !valid_id(&a.call_id) || a.prompt.trim().is_empty() {
                     return Err(Invalid);
                 }
-                let approved = sink
-                    .request_approval(a.tool_name.as_str(), a.prompt, a.risk, cancel)
-                    .await?;
-                return Ok(json!({"approved":approved}));
+                let sink = sink.clone();
+                return Ok(Reply::Work(Box::pin(async move {
+                    if cancel.is_cancelled() {
+                        return Err(Invalid);
+                    }
+                    let approved = sink
+                        .request_approval(a.tool_name.as_str(), a.prompt, a.risk, cancel)
+                        .await?;
+                    Ok(json!({"approved":approved}))
+                })));
             }
             "turn.execute_host_tool" if request => {
                 #[derive(Deserialize)]
@@ -232,10 +369,22 @@ impl<'a> Turn<'a> {
                 if cancel.is_cancelled() {
                     return Err(Invalid);
                 }
-                let result = sink
-                    .execute_host_tool(&call.name, call.arguments, cancel)
-                    .await?;
-                return Ok(json!({"outcome":result.outcome,"output":result.output.content()}));
+                let sink = sink.clone();
+                let team = self.runner.ctx.team_snapshot_provider.clone();
+                return Ok(Reply::Work(Box::pin(async move {
+                    if cancel.is_cancelled() {
+                        return Err(Invalid);
+                    }
+                    let result = sink
+                        .execute_host_tool(&call.name, call.arguments, cancel)
+                        .await?;
+                    let mut value =
+                        json!({"outcome":result.outcome,"output":result.output.content()});
+                    if let Some(snapshot) = team.and_then(|f| f()) {
+                        value["team_snapshot"] = Value::String(snapshot);
+                    }
+                    Ok(value)
+                })));
             }
             "turn.context_usage" => {
                 let usage: ContextUsage = decode(raw)?;
@@ -254,16 +403,25 @@ impl<'a> Turn<'a> {
                 struct Finish {
                     #[serde(default)]
                     usage: Usage,
+                    finish_reason: Option<ModelFinishReason>,
                 }
                 let finish: Finish = decode(raw)?;
+                if finish.finish_reason.is_some_and(|reason| {
+                    reason == ModelFinishReason::ContentFiltered
+                        || (!self.wave.calls.is_empty() && reason != ModelFinishReason::ToolCalls)
+                }) {
+                    return Err(Invalid);
+                }
+                self.wave.finish_reason = finish.finish_reason;
                 self.index();
                 self.flush(finish.usage).await?;
+                self.clock.progress();
             }
             "turn.claim_steering" | "turn.try_complete" if request => {
                 let claim = callback.method == "turn.claim_steering";
-                let active = self.calls.values().any(Option::is_some);
+                let active = busy || self.calls.values().any(Option::is_some);
                 if !claim && active {
-                    return Ok(json!({"completed":false}));
+                    return Ok(Ready(json!({"completed":false})));
                 }
                 self.flush(Usage::default()).await?;
                 if claim {
@@ -272,7 +430,10 @@ impl<'a> Turn<'a> {
                     } else {
                         sink.claim_steering()
                     };
-                    return Ok(self.steering(steering));
+                    if steering.as_deref().is_some_and(|s| !s.is_empty()) {
+                        self.clock.progress();
+                    }
+                    return Ok(Ready(self.steering(steering)));
                 }
                 // A cancelled callback may drain a commit, never a terminal claim.
                 let steering = tokio::select! {
@@ -281,13 +442,16 @@ impl<'a> Turn<'a> {
                     result = sink.try_complete_turn() => result?,
                 };
                 self.completed = steering.is_none();
+                if steering.as_deref().is_some_and(|s| !s.is_empty()) {
+                    self.clock.next_wave();
+                }
                 let mut result = self.steering(steering);
                 result["completed"] = json!(self.completed);
-                return Ok(result);
+                return Ok(Ready(result));
             }
             _ => return Err(Invalid),
         }
-        Ok(json!({}))
+        Ok(Ready(json!({})))
     }
 
     async fn flush(&mut self, usage: Usage) -> Result<(), Fault> {
@@ -305,7 +469,7 @@ impl<'a> Turn<'a> {
             content.push(AssistantPart::Text(Arc::from(wave.text)));
         }
         let finish_reason = if wave.calls.is_empty() {
-            ModelFinishReason::Stop
+            wave.finish_reason.unwrap_or(ModelFinishReason::Stop)
         } else {
             content.extend(wave.calls.into_iter().map(AssistantPart::ToolCall));
             ModelFinishReason::ToolCalls

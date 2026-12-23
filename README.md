@@ -1,7 +1,7 @@
 # minicore-host
 
 > - **Purpose**: Human landing page, quickstart, and top-level documentation index for `minicore-host`.
-> - **Baseline**: `0.26.8` · **Updated**: `2026-12-21`
+> - **Baseline**: `0.26.12` · **Updated**: `2026-12-23`
 > - **Update when**: Quickstart commands, core capabilities, or top-level doc links change. Keep detailed config/approval rules in `docs/guide.md`.
 
 Multi-agent, multi-session Host backend workspace for MiniCore (5 crates). The
@@ -17,10 +17,10 @@ to check model compatibility and whether history may cross backends.
 
 The CLI and embedders share `minicore_host::default_host_builder()`. It provides
 native resources with no pre-registered extension packages. Embedders can add
-packages with `with_extension()`. The ACP framework and Antigravity adapter
-live in the separate `minicore-extension` repository.
-[AGY interruption recovery](docs/guide.md#external-agent-sessions) requires
-the matching Extension `0.26.8`.
+an `ExtensionPackage` with `with_extension()`. For Antigravity, [install the
+standalone adapter](docs/guide.md#extension-features) from `minicore-extension`.
+`minicore-ext-agy serve` negotiates [strict recovery](docs/guide.md#external-agent-sessions)
+over protocol v4 with Host 0.26.12 or later.
 Use [extensions.json](example-config/extensions.json) to toggle packages,
 declare `depends_on` or launch trusted protocol v4 processes without rebuilding Host.
 Discover tools, hooks, commands, drivers and model providers with `host.extensions`; invoke a

@@ -32,7 +32,7 @@ fn runner(transport: Arc<ProcessTransport>, calls: Arc<AtomicUsize>) -> ProcessE
         resume_domain: None,
         ctx: ExternalDriverResolveRequest {
             environment_exclusions: Default::default(),
-            recovery_scope: None,
+            recovery_scope: Some("scope-test".into()),
             key: ExternalSessionKey {
                 host_incarnation: HostIncarnation::new().unwrap(),
                 driver_id: "fixture".parse().unwrap(),
@@ -64,7 +64,9 @@ fn runner(transport: Arc<ProcessTransport>, calls: Arc<AtomicUsize>) -> ProcessE
             tool_specs: vec![],
             model_timeout: Duration::from_secs(10),
         },
-        usage: source("test".into()),
+        strict: true,
+        idle: Some(Duration::from_secs(4)),
+        usage: source("test".into(), None),
         phase: Mutex::new(Phase::New(None)),
         bootstrap: Mutex::new(None),
         on_abort: None,
@@ -83,6 +85,10 @@ async fn bootstrap_reservations_match_actual_frame_across_decimal_id_boundaries(
         }
         let calls = Arc::new(AtomicUsize::new(0));
         let runner = runner(transport.clone(), calls.clone());
+        runner
+            .ctx
+            .environment_exclusions
+            .include(["AT_MEASURE".into()]);
         let turn = TurnId::new().unwrap();
         let fragments = ["quoted \"fragment\"\n".to_owned()];
         let mut measured = vec![];
@@ -94,6 +100,10 @@ async fn bootstrap_reservations_match_actual_frame_across_decimal_id_boundaries(
             "{prefix}{}",
             "x".repeat(MAX_FRAME_BYTES + extra - measured.len())
         );
+        runner
+            .ctx
+            .environment_exclusions
+            .include(["AFTER_MEASURE".into()]);
         measured.clear();
         runner
             .write_text_bootstrap_frame(&turn, &prompt, &fragments, &mut measured)
@@ -108,6 +118,10 @@ async fn bootstrap_reservations_match_actual_frame_across_decimal_id_boundaries(
             params,
         } = frame;
         assert_eq!(token.len(), 40);
+        assert_eq!(params["expected_recovery_scope"], "scope-test");
+        assert_eq!(params["model_timeout_ms"], 10_000);
+        assert_eq!(params["effective_idle_timeout_ms"], 4_000);
+        assert_eq!(params["excluded_env_vars"], json!(["AT_MEASURE"]));
         let route = transport.register_turn_route(token.clone()).unwrap();
         assert_eq!(reserved.request(START, &params).id, id);
         assert_eq!(

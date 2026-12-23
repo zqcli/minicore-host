@@ -42,6 +42,11 @@ impl ProcessExternalAgentRunner {
         let token = ProcessTransport::turn_token()?;
         params["callback_token"] = json!(token);
         params["turn_id"] = json!(turn_id);
+        params["expected_recovery_scope"] = json!(self.ctx.recovery_scope);
+        params["model_timeout_ms"] = json!(self.ctx.model_timeout.as_millis());
+        params["effective_idle_timeout_ms"] =
+            json!(self.idle.unwrap_or(self.ctx.model_timeout).as_millis());
+        params["excluded_env_vars"] = json!(self.ctx.environment_exclusions.names());
         params["reasoning"] = json!(self.ctx.reasoning);
         params["input_messages"] = json!([{"role":"user","content":null}]);
         if let Some(id) = import_id {

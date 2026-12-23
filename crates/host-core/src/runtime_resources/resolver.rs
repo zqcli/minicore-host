@@ -466,11 +466,13 @@ impl ResourceResolver for ProductionResources {
                 .extensions
                 .require(&config.source)
                 .map_err(|e| Fault::new(FaultKind::AgentConfigInvalid, e.message()))?;
-            let normalized = driver
-                .normalize_config(config.external_agent.as_deref())?
-                .map(Box::new);
-            config.external_agent = normalized.clone();
-            effective.external_agent = normalized;
+            if !driver.supports_async_config_inspect() {
+                let normalized = driver
+                    .normalize_config(config.external_agent.as_deref())?
+                    .map(Box::new);
+                config.external_agent = normalized.clone();
+                effective.external_agent = normalized;
+            }
         }
         self.validate(&effective)?;
         Ok(config)
@@ -478,13 +480,15 @@ impl ResourceResolver for ProductionResources {
     fn prepare_session_config(&self, mut config: SessionConfig) -> Result<SessionConfig, Fault> {
         if config.source.is_external() {
             let driver = self.extensions.require(&config.source)?;
-            config.external_agent = driver
-                .normalize_config(config.external_agent.as_deref())
-                .map_err(|error| match error.kind() {
-                    Some(FaultKind::AgentConfigInvalid) => session_invalid(error.message()),
-                    _ => error,
-                })?
-                .map(Box::new);
+            if !driver.supports_async_config_inspect() {
+                config.external_agent = driver
+                    .normalize_config(config.external_agent.as_deref())
+                    .map_err(|error| match error.kind() {
+                        Some(FaultKind::AgentConfigInvalid) => session_invalid(error.message()),
+                        _ => error,
+                    })?
+                    .map(Box::new);
+            }
         }
         self.validate(&config)?;
         Ok(config)

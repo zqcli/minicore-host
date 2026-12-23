@@ -136,17 +136,9 @@ pub trait ExternalAgentTurnSink: Send + Sync + 'static {
         name: &'a str,
         arguments: serde_json::Value,
         cancel: CancellationToken,
-    ) -> Pin<
-        Box<
-            dyn Future<Output = Result<minicore_host_runtime::ToolResultHistory, Fault>>
-                + Send
-                + 'a,
-        >,
-    >;
+    ) -> BoxFuture<'a, Result<minicore_host_runtime::ToolResultHistory, Fault>>;
     /// After flushing the current prompt, atomically claim completion or return a continuation.
-    fn try_complete_turn(
-        &self,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<String>, Fault>> + Send + '_>>;
+    fn try_complete_turn(&self) -> BoxFuture<'_, Result<Option<String>, Fault>>;
     /// Streams incremental `"text"` or `"reasoning"` UTF-8 output deltas.
     fn emit_model_delta(&self, response_index: u64, channel: &str, delta: &str);
     /// Registers and starts an observed tool call on the active Turn.
@@ -164,7 +156,7 @@ pub trait ExternalAgentTurnSink: Send + Sync + 'static {
     fn commit_history_items<'a>(
         &'a self,
         items: Vec<HistoryItem>,
-    ) -> Pin<Box<dyn Future<Output = Result<(), Fault>> + Send + 'a>>;
+    ) -> BoxFuture<'a, Result<(), Fault>>;
     /// Requests user approval through the Session's standard interaction channel.
     fn request_approval<'a>(
         &'a self,
@@ -172,7 +164,7 @@ pub trait ExternalAgentTurnSink: Send + Sync + 'static {
         prompt: String,
         risk: ApprovalRisk,
         cancel: CancellationToken,
-    ) -> Pin<Box<dyn Future<Output = Result<bool, Fault>> + Send + 'a>>;
+    ) -> BoxFuture<'a, Result<bool, Fault>>;
     /// A cleanup candidate only. Never establishes durable continuity.
     fn register_provisional_remote(&self, reference: ExternalSessionRef);
     /// Strict drivers must await this immediately before dispatching session/new.
@@ -197,6 +189,11 @@ pub trait ExternalAgentTurnSink: Send + Sync + 'static {
     fn persist_recovery(&self, reference: ExternalSessionRef) -> BoxFuture<'_, Result<(), Fault>>;
     /// Called at business prompt dispatch, never for setup, replay or cleanup.
     fn mark_business_input_dispatched(&self);
+    /// Strict drivers must obtain authorization before sending business input.
+    fn authorize_business_input(&self) -> Result<(), Fault> {
+        self.mark_business_input_dispatched();
+        Ok(())
+    }
     /// Whether mid-Turn steering inputs are currently ready to be claimed.
     fn has_pending_steering(&self) -> bool {
         false

@@ -1,4 +1,5 @@
 mod automation;
+mod cancel;
 mod io;
 mod model;
 mod route;
@@ -10,6 +11,7 @@ use minicore_host_protocol::{
     ExtensionHealthState, Fault, FaultKind, JsonRpcVersion, RpcNotification, RpcRequest, SessionId,
 };
 use minicore_host_runtime::tools::ToolContext;
+pub(super) use route::Admitted;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::value::RawValue;
 use std::{
@@ -22,7 +24,7 @@ use std::{
 };
 use tokio::{
     sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
-    time::{Instant, sleep_until, timeout},
+    time::{Instant, timeout},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -114,6 +116,7 @@ struct State {
 }
 
 struct Shared {
+    in_flight: Arc<cancel::InFlight>,
     automation: Arc<automation::Automation>,
     replies: mpsc::Sender<Vec<u8>>,
     rejections: mpsc::Sender<Vec<u8>>,
@@ -126,29 +129,6 @@ struct Shared {
 }
 
 impl Shared {
-    // The supervisor checks deadlines independently of stdin backpressure.
-    // A response removes the entry; a stale wake-up just rechecks the map.
-    async fn cancellation_expired(&self) {
-        loop {
-            let deadline = self
-                .state
-                .lock()
-                .unwrap()
-                .pending
-                .values()
-                .filter_map(|entry| entry.cancel_deadline)
-                .min();
-            match deadline {
-                Some(at) if at <= Instant::now() => return,
-                Some(at) => tokio::select! {
-                    _ = sleep_until(at) => (),
-                    _ = self.cancellation.notified() => (),
-                },
-                None => self.cancellation.notified().await,
-            }
-        }
-    }
-
     fn stop(&self, reason: Failure) -> Option<Instant> {
         self.automation.deactivate();
         let pending = {
@@ -182,6 +162,10 @@ impl Shared {
         logger: Option<&mut ProcessLogger>,
     ) -> Result<Option<Vec<u8>>, Failure> {
         match incoming {
+            Incoming::CancelRequest { id, callback_token } => {
+                self.in_flight
+                    .cancel_in_flight(&id, callback_token.as_deref());
+            }
             Incoming::ModelEvent(params, size) => self.dispatch_model(&params, size),
             Incoming::Callback(callback, size) => self.dispatch_callback(callback, size),
             Incoming::HostRpc {
@@ -369,35 +353,6 @@ impl ProcessTransport {
         .await
     }
 
-    fn begin_cancel(&self, id: u64, grace: Duration) -> bool {
-        let mut state = self.shared.state.lock().unwrap();
-        let Some(entry) = state.pending.get_mut(&id) else {
-            // Entry was already removed by dispatch or stop; caller must still
-            // await rx to receive the terminal reply or wait for process reap.
-            return true;
-        };
-        if !entry.started {
-            state.pending.remove(&id);
-            return false;
-        }
-        if entry.cancel_deadline.is_some() {
-            return true;
-        }
-        // A cancelled JSON-RPC request still receives a terminal response. Keep
-        // its ID reserved until then, with a hard bound on unresponsive peers.
-        let output = entry.output.take();
-        entry.model.take();
-        entry.cancel_deadline = Some(Instant::now() + grace);
-        drop(state);
-        if self.cancel.try_send(id).is_err() {
-            self.shared.fail(Failure::Io);
-        } else {
-            self.shared.cancellation.notify_one();
-        }
-        drop(output);
-        true
-    }
-
     pub(super) fn reserve_request_id(&self) -> ReservedRequestId {
         ReservedRequestId(self.next.fetch_add(1, Ordering::Relaxed))
     }
@@ -406,7 +361,7 @@ impl ProcessTransport {
         &self,
         method: &'static str,
         params: &P,
-        cancel: CancellationToken,
+        cancel: impl Into<cancel::DriverCancel>,
         activate_route: Option<Activation>,
         on_dispatch: Option<OnDispatch>,
     ) -> Result<R, Failure> {
@@ -426,10 +381,11 @@ impl ProcessTransport {
         reserved: ReservedRequestId,
         method: &'static str,
         params: &P,
-        cancel: CancellationToken,
+        cancel: impl Into<cancel::DriverCancel>,
         activate_route: Option<Activation>,
         on_dispatch: Option<OnDispatch>,
     ) -> Result<R, Failure> {
+        let cancel = cancel.into();
         self.send_call(
             method,
             params,
@@ -440,8 +396,8 @@ impl ProcessTransport {
                 on_dispatch,
                 model: None,
             },
-            LONG_CANCEL_GRACE,
-            Some(&cancel),
+            cancel.grace,
+            Some(&cancel.token),
         )
         .await
     }

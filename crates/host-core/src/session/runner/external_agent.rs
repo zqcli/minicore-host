@@ -31,6 +31,14 @@ struct SessionExternalAgentSink {
 }
 
 impl SessionExternalAgentSink {
+    fn active_mut<'a>(&self, state: &'a mut SessionState) -> Option<&'a mut ActiveTurn> {
+        state
+            .runner
+            .active
+            .as_mut()
+            .filter(|a| a.info.id == self.turn_id)
+    }
+
     fn callback(&self) -> Result<tokio::sync::RwLockReadGuard<'_, bool>, Fault> {
         self.callbacks
             .try_read()
@@ -51,9 +59,7 @@ impl ExternalAgentTurnSink for SessionExternalAgentSink {
             return;
         };
         let mut state = self.session.lock();
-        if let Some(active) = state.runner.active.as_mut()
-            && active.info.id == self.turn_id
-        {
+        if let Some(active) = self.active_mut(&mut state) {
             active.tool_cleanup.record_unconfirmed(fault);
         }
     }
@@ -65,15 +71,13 @@ impl ExternalAgentTurnSink for SessionExternalAgentSink {
         let mut state = self.session.lock();
         let active = state.runner.active.as_ref().expect("owned Turn");
         let response_index = active.info.requests;
-        let started = {
-            self.session.enter_model_step_locked(
-                &mut state,
-                &self.turn_id,
-                response_index,
-                false,
-                1,
-            )
-        };
+        let started = self.session.enter_model_step_locked(
+            &mut state,
+            &self.turn_id,
+            response_index,
+            false,
+            1,
+        );
         drop(state);
         if let Some((source, loop_id, model)) = started {
             SessionController::emit_model_started(&source, loop_id, response_index, &model);
@@ -133,12 +137,7 @@ impl ExternalAgentTurnSink for SessionExternalAgentSink {
             return;
         };
         let mut state = self.session.lock();
-        let Some(active) = state
-            .runner
-            .active
-            .as_mut()
-            .filter(|a| a.info.id == self.turn_id)
-        else {
+        let Some(active) = self.active_mut(&mut state) else {
             return;
         };
         if active.info.phase != Some(TurnPhase::Tools) {
@@ -182,22 +181,14 @@ impl ExternalAgentTurnSink for SessionExternalAgentSink {
         let Ok(_callback) = self.callback() else {
             return;
         };
-        if channel.is_empty() || text.is_empty() {
-            return;
-        }
-        if !call_id.starts_with("po_") {
+        if channel.is_empty() || text.is_empty() || !call_id.starts_with("po_") {
             return;
         }
         let Ok(id) = ToolCallId::new(call_id) else {
             return;
         };
         let mut state = self.session.lock();
-        let Some(active) = state
-            .runner
-            .active
-            .as_ref()
-            .filter(|a| a.info.id == self.turn_id)
-        else {
+        let Some(active) = self.active_mut(&mut state) else {
             return;
         };
         let source = self.session.turn_identity(&active.info);
@@ -271,13 +262,7 @@ impl ExternalAgentTurnSink for SessionExternalAgentSink {
             return;
         };
         // The registry installs the generation-specific close route before setup/write.
-        let mut state = self.session.lock();
-        if let Some(active) = state
-            .runner
-            .active
-            .as_mut()
-            .filter(|a| a.info.id == self.turn_id)
-        {
+        if let Some(active) = self.active_mut(&mut self.session.lock()) {
             active.external_turn.register_remote(reference);
         }
     }
@@ -296,6 +281,41 @@ impl ExternalAgentTurnSink for SessionExternalAgentSink {
         };
         self.observe(HostObservedDelivery::MayHaveBeenDispatched);
     }
+    fn authorize_business_input(&self) -> Result<(), Fault> {
+        let _callback = self.callback()?;
+        let Some(scope) = self.resources.runner.recovery_scope() else {
+            return Err(source_mismatch());
+        };
+        let mut state = self.session.lock();
+        let Some(active) = &state.runner.active else {
+            return Err(dispatch::interrupted());
+        };
+        if active.info.id != self.turn_id
+            || !active.external_current(&state)
+            || active.info.state != TurnState::Running
+            || self.cancellation.is_cancelled()
+        {
+            return Err(dispatch::interrupted());
+        }
+        let source = &active.info.config.source;
+        let Some(reference) = state.external.recovery_for(source, Some(scope))? else {
+            return Err(creation_unknown());
+        };
+        if state.metadata.recovery_needs_sync {
+            return Err(creation_unknown());
+        }
+        if self.resources.capabilities.resume_capability != ExternalResumeCapability::Durable
+            || active.external_turn.identity_conflict
+            || active.external_turn.provisional.as_ref() != Some(reference)
+            || !continuity::valid_reference(&self.resources, source, reference)
+        {
+            return Err(source_mismatch());
+        }
+        let active = state.runner.active.as_mut().expect("owned Turn");
+        let observed = &mut active.external_turn.observed;
+        *observed = (*observed).max(HostObservedDelivery::MayHaveBeenDispatched);
+        Ok(())
+    }
 
     fn has_pending_steering(&self) -> bool {
         let Ok(_callback) = self.callback() else {
@@ -305,9 +325,7 @@ impl ExternalAgentTurnSink for SessionExternalAgentSink {
             .has_pending_external_agent_steering(&self.turn_id)
     }
     fn claim_steering(&self) -> Option<String> {
-        let Ok(_callback) = self.callback() else {
-            return None;
-        };
+        let _callback = self.callback().ok()?;
         self.session.consume_external_agent_steering(&self.turn_id)
     }
 
@@ -316,16 +334,11 @@ impl ExternalAgentTurnSink for SessionExternalAgentSink {
             return;
         };
         let mut state = self.session.lock();
-        let state = &mut *state;
-        let Some(active) = state
-            .runner
-            .active
-            .as_mut()
-            .filter(|a| a.info.id == self.turn_id)
-        else {
+        let epoch = state.binding_epoch;
+        let Some(active) = self.active_mut(&mut state) else {
             return;
         };
-        if active.binding_epoch != state.binding_epoch {
+        if active.binding_epoch != epoch {
             return;
         }
         let window = window_tokens
@@ -337,7 +350,7 @@ impl ExternalAgentTurnSink for SessionExternalAgentSink {
         active.info.context_window_tokens = window;
         active.external_turn.pending_external_context = Some((used_tokens, window));
         if live_changed {
-            self.session.publish(state);
+            self.session.publish(&mut state);
         }
     }
 
@@ -347,11 +360,8 @@ impl ExternalAgentTurnSink for SessionExternalAgentSink {
         };
         let mut state = self.session.lock();
         let epoch = state.binding_epoch;
-        if let Some(active) = state
-            .runner
-            .active
-            .as_mut()
-            .filter(|active| active.info.id == self.turn_id && active.binding_epoch == epoch)
+        if let Some(active) = self.active_mut(&mut state)
+            && active.binding_epoch == epoch
         {
             // Only a subsequent usage_update can describe the new checkpoint.
             active.info.context_used_tokens = None;
@@ -384,13 +394,7 @@ impl ExternalAgentTurnSink for SessionExternalAgentSink {
         }
         let clamped: String = cleaned.chars().take(120).collect();
         let mut state = self.session.lock();
-        if state.info.title.is_some()
-            || state
-                .runner
-                .active
-                .as_ref()
-                .is_none_or(|a| a.info.id != self.turn_id)
-        {
+        if state.info.title.is_some() || self.active_mut(&mut state).is_none() {
             return;
         }
         state.info.title = Some(clamped);

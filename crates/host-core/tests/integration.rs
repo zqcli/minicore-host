@@ -53,6 +53,8 @@ mod native_configuration_reads;
 mod persistent_owners;
 #[path = "suite/process_control.rs"]
 mod process_control;
+#[path = "suite/process_driver_strict.rs"]
+mod process_driver_strict;
 #[path = "suite/prompt_history.rs"]
 mod prompt_history;
 #[path = "suite/resource_resume.rs"]

@@ -1336,7 +1336,7 @@ for line in sys.stdin:
                     signal = json.loads(sys.stdin.readline())
                     assert signal['method'] == 'driver.turn.steer_available' and signal['params'] == {'callback_token':token}
                 claimed = callback('claim_steering',token)
-                assert claimed['steering'] == 'continue' and 'team_snapshot' in claimed
+                assert claimed == {'steering': 'continue'}
         if mode == 'security':
             callback('execute_host_tool',previous or 'forged',bad=True,name='extension_echo',arguments={'block':False})
             callback('request_approval',token,bad=True,call_id='a',tool_name='peer',prompt='prompt',risk='medium')

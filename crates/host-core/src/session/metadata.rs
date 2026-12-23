@@ -1,7 +1,7 @@
 //! Direct atomic Session metadata saves and coalesced activity checkpoints.
 use super::*;
-use crate::configuration::ConfigurationOwner;
 use crate::persistence::disk;
+use crate::runtime_resources::external_agent_config::{ConfigValidation, normalize_session};
 use crate::storage::{SessionClosure, SessionData};
 use tracing::instrument::WithSubscriber;
 
@@ -36,7 +36,7 @@ impl Drop for SessionUpdateGuard {
 }
 
 struct PreparedUpdate {
-    host: Option<(Arc<ConfigurationOwner>, ConfigRevision)>,
+    validation: ConfigValidation,
     config: SessionConfig,
     title: Option<String>,
     invalidate_remote: bool,
@@ -44,15 +44,8 @@ struct PreparedUpdate {
 
 impl PreparedUpdate {
     fn check_host(&self) -> Result<(), Fault> {
-        if let Some((owner, revision)) = &self.host
-            && owner.snapshot().revision != *revision
-        {
-            return Err(err(
-                FaultKind::SessionConfigConflict,
-                "Host configuration changed",
-            ));
-        }
-        Ok(())
+        self.validation
+            .check_current(FaultKind::SessionConfigConflict)
     }
 }
 
@@ -277,7 +270,7 @@ impl SessionController {
         })?;
         let binding_revision = orig.binding_revision;
         check_revision(orig.config_revision, &request)?;
-        let config = orig
+        let mut config = orig
             .config
             .apply_patch(&request.changes.config)
             .map_err(|e| err(FaultKind::SessionConfigInvalid, e.to_string()))?;
@@ -299,27 +292,19 @@ impl SessionController {
             .validate()
             .map_err(|e| err(FaultKind::SessionConfigInvalid, e.to_string()))?;
         self.ensure_executor()?;
-        let resources = self.resources_owned()?;
-        let (resolver, host) = match &resources {
-            OwnerResources::Direct(r) => (Arc::clone(r), None),
-            OwnerResources::Published(owner) => {
-                let snapshot = owner.snapshot();
-                (
-                    ConfigurationOwner::resources(&snapshot)?,
-                    Some((owner.clone(), snapshot.revision)),
-                )
-            }
-        };
+        let validation = ConfigValidation::acquire(self.resources_owned()?)?;
+        normalize_session(validation.extensions.as_deref(), &mut config).await?;
         let update = self
             .executor()
             .expect("checked runtime")
             .spawn_blocking(move || {
+                let resolver = &validation.resolver;
                 let config = resolver.prepare_session_config(config)?;
                 let invalidate_remote = orig.config.source != config.source
                     || resolver.classify_config_change(&orig.config, &config)
                         == crate::extensions::ExternalConfigChangeEffect::InvalidateRemote;
                 Ok::<_, Fault>(PreparedUpdate {
-                    host,
+                    validation,
                     config,
                     title,
                     invalidate_remote,

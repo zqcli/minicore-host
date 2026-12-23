@@ -5,37 +5,9 @@ use crate::config::{InlineSecrets, invalid};
 use minicore_host_protocol::{DIRECT_NETWORK, Fault, ProviderApi, ResponsesStream};
 use minicore_host_provider::{validate_http_header_name, validate_http_header_value};
 use serde::{Deserialize, Serialize};
-use std::{borrow::Cow, collections::BTreeMap, fmt, net::SocketAddr, path::Path};
+use std::{collections::BTreeMap, fmt, net::SocketAddr, path::Path};
 
-/// Parsed `"$ENV_VAR"` or literal value (with `"$$..."` escaping a leading `$`).
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum DollarValue<'a> {
-    Literal(Cow<'a, str>),
-    Env(&'a str),
-}
-
-pub fn is_valid_env_identifier(value: &str) -> bool {
-    let mut bytes = value.bytes();
-    bytes
-        .next()
-        .is_some_and(|b| b == b'_' || b.is_ascii_alphabetic())
-        && bytes.all(|b| b == b'_' || b.is_ascii_alphanumeric())
-}
-
-pub fn parse_dollar_value(raw: &str) -> Result<DollarValue<'_>, Fault> {
-    if let Some(escaped) = raw.strip_prefix("$$") {
-        return Ok(DollarValue::Literal(Cow::Owned(format!("${escaped}"))));
-    }
-    if let Some(env) = raw.strip_prefix('$') {
-        if is_valid_env_identifier(env) {
-            return Ok(DollarValue::Env(env));
-        }
-        return Err(invalid(
-            "invalid environment variable reference; expected $ENV_VAR",
-        ));
-    }
-    Ok(DollarValue::Literal(Cow::Borrowed(raw)))
-}
+pub use minicore_host_protocol::{DollarValue, is_valid_env_identifier, parse_dollar_value};
 
 pub(crate) fn validate_proxy_literal(raw: &str) -> Result<url::Url, Fault> {
     minicore_host_provider::validate_proxy_url(raw).map_err(|err| invalid(err.to_string()))
