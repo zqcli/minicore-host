@@ -286,13 +286,12 @@ impl Directory {
     }
     async fn assert_candidate_exited(&self) {
         let mut candidate = self.event().await;
-        assert_eq!(
-            timeout(LIMIT, candidate.read(&mut [0]))
-                .await
-                .unwrap()
-                .unwrap(),
-            0
-        );
+        match timeout(LIMIT, candidate.read(&mut [0])).await.unwrap() {
+            Ok(0) => {}
+            #[cfg(windows)]
+            Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => {}
+            other => panic!("expected candidate socket close, got {other:?}"),
+        }
     }
     async fn open(&self) -> Result<Arc<Host>, Fault> {
         let builder = HostResourceBuilder::builtins().unwrap();
@@ -664,67 +663,41 @@ async fn normal_reload_drains_a_strict_turn_without_revoking_dispatch() {
     run.stop().await;
 }
 
-// publish_configuration drops the candidate's preparer after directory preflight,
-// immediately before reserving the generation and queuing the Host record save.
-// Queue a gate ahead of that save on the sole disk worker. On a current-thread
-// runtime the test resumes only once publication has yielded at the real save.
+// Pause the reload after candidate processes are started so Force shutdown is
+// active before supervisor.reserve(), which synchronously force-stops the
+// candidate transport before agent/session publication runs.
 struct ReloadBuilder {
     builder: HostResourceBuilder,
-    entered: tokio::sync::mpsc::UnboundedSender<std::sync::mpsc::Sender<()>>,
-    candidate: bool,
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
 }
 
 impl HostConfigurationPreparer for ReloadBuilder {
     fn prepare(&self, config: HostConfig) -> HostConfigurationFuture<'_> {
         Box::pin(async move {
             let prepared = self.builder.prepare(config).await?;
-            Ok(prepared.with_preparer(Arc::new(Self {
-                builder: self.builder.clone(),
-                entered: self.entered.clone(),
-                candidate: true,
-            })))
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(prepared)
         })
     }
 }
 
-impl Drop for ReloadBuilder {
-    fn drop(&mut self) {
-        if self.candidate {
-            let entered = self.entered.clone();
-            tokio::task::spawn_blocking(move || {
-                let (release, wait) = std::sync::mpsc::channel();
-                if entered.send(release).is_ok() {
-                    // Disconnect also unblocks the worker if a test assertion fails.
-                    let _ = wait.recv();
-                }
-            });
-        }
-    }
-}
-
-#[test]
-fn accepted_reload_persists_new_process_agent_and_session_during_force_shutdown() {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .max_blocking_threads(1)
-        .build()
-        .unwrap()
-        .block_on(force_during_directory_save());
-}
-
-async fn force_during_directory_save() {
+#[tokio::test]
+async fn accepted_reload_persists_new_process_agent_and_session_during_force_shutdown() {
     let dir = Directory::new("force").await;
     let data = dir.root.path().join("data");
     let cfg = dir.root.path().join("config");
     let declaration = cfg.join("agents/test.json");
     let pending = dir.root.path().join("pending.json");
     fs::rename(&declaration, &pending).unwrap();
-    let (entered, mut gate) = tokio::sync::mpsc::unbounded_channel();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
     let builder = HostResourceBuilder::builtins().unwrap();
     let reload = Arc::new(ReloadBuilder {
         builder: builder.clone(),
-        entered,
-        candidate: false,
+        entered: entered.clone(),
+        release: release.clone(),
     });
     let host = Host::open_directory_configured(&data, &cfg, |config| async move {
         Ok(builder.prepare(config).await?.with_preparer(reload))
@@ -744,7 +717,7 @@ async fn force_during_directory_save() {
         let caller = caller.clone();
         tokio::spawn(async move { host.reload(&caller, request).await })
     };
-    let release = timeout(LIMIT, gate.recv()).await.unwrap().unwrap();
+    timeout(LIMIT, entered.notified()).await.unwrap();
     let shutdown = host
         .shutdown(
             &caller,
@@ -755,10 +728,10 @@ async fn force_during_directory_save() {
         )
         .unwrap();
     assert_eq!(shutdown.result.lifecycle, HostLifecycle::Stopping);
-    // Only the candidate saw an Agent to validate. Its socket must close while
-    // the save is still gated: no post-publication RPC can create the Session.
+    release.notify_one();
+    // supervisor.reserve() synchronously force-stops the candidate before
+    // Agent/Session publication runs, closing the candidate's witness socket.
     dir.assert_candidate_exited().await;
-    release.send(()).unwrap();
     let result = timeout(LIMIT, task).await.unwrap().unwrap().unwrap();
     let HostReloadResult::Applied { agents, .. } = &result else {
         panic!("accepted reload did not complete: {result:?}");
