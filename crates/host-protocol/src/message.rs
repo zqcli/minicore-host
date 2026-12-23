@@ -1,6 +1,6 @@
 use crate::{
-    AgentConfig, AgentId, AgentRef, BindingExpectation, BootstrapFitPolicy, Fault, HistoryScope,
-    HostId, HostIncarnation, LoadId, MessageId, OperationId, Revision, SessionId, SessionOverrides,
+    AgentConfig, AgentId, AgentRef, BindingExpectation, Fault, HistoryScope, HostId,
+    HostIncarnation, LoadId, MessageId, OperationId, Revision, SessionId, SessionOverrides,
     SessionRef, SessionTarget, StorageMode, ValidationError, invalid,
 };
 use serde::{Deserialize, Serialize};
@@ -60,8 +60,6 @@ pub struct SendMessage {
     pub binding: BindingExpectation,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_scope: Option<HistoryScope>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bootstrap_fit: Option<BootstrapFitPolicy>,
 }
 impl SendMessage {
     /// Address the current binding. Set `binding` to `Revision` to guard a
@@ -75,7 +73,6 @@ impl SendMessage {
             target: target.into(),
             binding: BindingExpectation::Current {},
             history_scope: None,
-            bootstrap_fit: None,
         }
     }
     pub fn input(&self) -> MessageInput {

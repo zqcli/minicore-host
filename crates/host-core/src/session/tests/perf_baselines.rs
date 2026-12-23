@@ -72,7 +72,6 @@ fn attach_active_turn(session: &Arc<SessionController>, turn_id: &TurnId) {
         external_turn: Default::default(),
         replay_origin: None,
         history_scope: Default::default(),
-        bootstrap_fit: Default::default(),
         binding_epoch: state.binding_epoch,
         started_at: Instant::now(),
         _activation: activation,

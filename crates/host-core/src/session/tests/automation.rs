@@ -176,14 +176,7 @@ async fn agent_origin_is_hidden_even_before_delegation() {
     assert_eq!(session.context(&caller).await.unwrap_err().kind(), denied);
     assert_eq!(
         session
-            .send_with_source(
-                &caller,
-                message("hidden"),
-                caller.source(),
-                REVISION,
-                None,
-                None
-            )
+            .send_with_source(&caller, message("hidden"), caller.source(), REVISION, None)
             .unwrap_err()
             .kind(),
         denied
@@ -228,8 +221,7 @@ async fn automation_limits_follow_the_actual_inbox_and_preserve_order() {
     session.pause(&human).unwrap();
     let connection = automation_connection(&fixture);
     let caller = connection.caller();
-    let enqueue =
-        |msg| session.send_with_source(&caller, msg, caller.source(), REVISION, None, None);
+    let enqueue = |msg| session.send_with_source(&caller, msg, caller.source(), REVISION, None);
     let first = message("x");
     assert_eq!(
         session.send(&caller, first.clone()).unwrap_err().kind(),

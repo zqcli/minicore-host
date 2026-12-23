@@ -50,6 +50,7 @@ impl ModelRequest {
             .map(|tool| tool["function"]["name"].as_str().unwrap())
             .collect();
         let mut expected = expected.to_vec();
+        expected.push("find_history");
         names.sort();
         expected.sort();
         assert_eq!(names, expected);

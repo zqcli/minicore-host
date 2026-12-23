@@ -99,6 +99,30 @@ async fn production_compaction_resolver_normalizes_tools_and_rejects_invalid_sel
         session_prefixes: SessionPrefixCache::default(),
     });
     let mut expected = None;
+    assert!(
+        resources
+            .resolve(&config)
+            .await
+            .unwrap()
+            .execution
+            .tools()
+            .specs()
+            .is_empty()
+    );
+    for explicit in [false, true] {
+        let mut selection = config.clone();
+        if explicit {
+            selection.tools.push(ToolBinding {
+                name: "find_history".into(),
+            });
+        }
+        let bound = resources
+            .clone()
+            .resolve_for_compaction(selection)
+            .await
+            .unwrap();
+        assert_eq!(bound.tools, [crate::history_tool::find_history_tool_spec()]);
+    }
     for names in [
         sorted,
         [
@@ -135,7 +159,15 @@ async fn production_compaction_resolver_normalizes_tools_and_rejects_invalid_sel
                 .iter()
                 .map(|spec| spec.name().as_str())
                 .collect::<Vec<_>>(),
-            sorted
+            [
+                "apply_patch",
+                "bash",
+                "edit",
+                "extension_echo",
+                "find_history",
+                "read",
+                "write"
+            ]
         );
         if let Some(expected) = &expected {
             assert_eq!(
@@ -336,6 +368,7 @@ async fn production_resolver_supports_multi_provider_concurrent_networks_and_run
 fn builtin_tool_schemas_are_flat_objects() {
     let mut specs = crate::local_tools::local_tool_specs().to_vec();
     specs.push(crate::team::agent_tool_spec());
+    specs.push(crate::history_tool::find_history_tool_spec());
     for spec in specs {
         let schema = spec.input_schema();
         assert_eq!(

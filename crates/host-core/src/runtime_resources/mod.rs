@@ -52,11 +52,32 @@ impl resolver::ProductionResources {
     }
 }
 
-fn approval_policy(mode: ApprovalMode, workspace: Option<&Workspace>) -> Arc<approval::Policy> {
+pub(crate) fn effective_tool_names<'a>(
+    selections: &'a [minicore_host_protocol::ToolBinding],
+    intrinsic_find_history: bool,
+    resources: &dyn crate::ResourceResolver,
+) -> std::collections::BTreeSet<&'a str> {
+    selections
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .filter(|name| !resources.dormant_tool(name))
+        .chain(intrinsic_find_history.then_some(crate::FIND_HISTORY_TOOL_NAME))
+        .collect()
+}
+
+fn approval_policy(
+    mode: ApprovalMode,
+    workspace: Option<&Workspace>,
+    tools: &minicore_host_runtime::tools::ToolSet,
+) -> Arc<approval::Policy> {
     Arc::new(approval::Policy::new(
         mode,
         true,
         true,
+        tools
+            .specs()
+            .iter()
+            .any(|s| s.name().as_str() == crate::FIND_HISTORY_TOOL_NAME),
         workspace.map(|ws| ws.root().to_path_buf()),
     ))
 }

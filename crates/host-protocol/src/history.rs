@@ -18,6 +18,11 @@ pub enum ExternalHistoryCoverage {
         compacted_items: u64,
     },
     ExternalCompacted {},
+    CompactHandoff {
+        omitted_turns: u64,
+        truncated_items: u64,
+    },
+    /// Coverage recorded by older persisted checkpoints.
     ExplicitTrimmed {
         omitted_turns: u64,
         truncated_tool_outputs: u64,
@@ -60,14 +65,6 @@ pub enum HistoryScope {
     #[default]
     EffectiveContext,
     FullRawRoute,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BootstrapFitPolicy {
-    #[default]
-    Reject,
-    ExplicitTrimToolOutputsThenOldest,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

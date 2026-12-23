@@ -1,12 +1,18 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.26.10` · **Updated**: `2026-12-21`
+> - **Baseline**: `0.26.11` · **Updated**: `2026-12-22`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
 
 ## [Unreleased]
+
+## [0.26.11] - 2026-12-22
+
+- Agents with `supports_tools: true` now get read-only `find_history` by default. Search or page through the current Session's active route, with a 24 KiB Host response limit. ACP peers need HTTP MCP for tools; set `supports_tools: false` for chat-only peers without MCP.
+- External drivers without structured replay receive one compact first-turn history format. Host budgets history separately from the transport frame and reports omissions and truncation in `ExternalHistoryCoverage::CompactHandoff`. Existing `ExplicitTrimmed` checkpoints remain readable.
+- **Breaking: wire and Rust API.** Remove `message.send.bootstrap_fit`, `BootstrapFitPolicy` and the corresponding `SessionClient::send_message` argument. `history_scope` still applies to one send.
 
 ## [0.26.10] - 2026-12-21
 

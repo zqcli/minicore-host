@@ -11,6 +11,8 @@ pub mod compaction;
 pub mod config;
 pub mod extensions;
 pub use extensions::{AutomationRpcDispatcher, AutomationRpcFuture, AutomationRpcOutcome};
+mod history_tool;
+pub use history_tool::FIND_HISTORY_TOOL_NAME;
 pub mod hooks;
 pub use hooks::*;
 pub mod local_tools;

@@ -16,6 +16,7 @@ pub(crate) struct Policy {
     mode: ApprovalMode,
     builtin_read: bool,
     builtin_agent: bool,
+    builtin_find_history: bool,
     workspace_root: Option<PathBuf>,
 }
 
@@ -29,12 +30,14 @@ impl Policy {
         mode: ApprovalMode,
         builtin_read: bool,
         builtin_agent: bool,
+        builtin_find_history: bool,
         workspace_root: Option<PathBuf>,
     ) -> Self {
         Self {
             mode,
             builtin_read,
             builtin_agent,
+            builtin_find_history,
             workspace_root,
         }
     }
@@ -43,6 +46,7 @@ impl Policy {
         let name = request.invocation.tool_name().as_str();
         let arguments = request.invocation.arguments();
         Ok(match name {
+            crate::FIND_HISTORY_TOOL_NAME if self.builtin_find_history => PolicyDecision::Allow,
             "read" if self.builtin_read => {
                 if let Some(outside) = self.outside_workspace_path(arguments, "path", None)
                     && !is_in_output_log_dir(&outside)

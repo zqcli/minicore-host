@@ -261,6 +261,20 @@ async fn manual_compact(
 }
 
 async fn manual_compaction_with_tools(names: &[&str]) {
+    let mut expected = names.to_vec();
+    expected.push("find_history");
+    expected.sort_unstable();
+    let assert_tools = |request: &Value| {
+        assert_eq!(
+            request["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tool| tool["name"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            expected
+        );
+    };
     let directory = tempfile::tempdir().unwrap();
     let mut server = Server::start(vec![
         (
@@ -304,17 +318,7 @@ async fn manual_compaction_with_tools(names: &[&str]) {
         );
         let ordinary = server.request().await;
         assert_responses_request(&ordinary);
-        if !names.is_empty() {
-            assert_eq!(
-                ordinary["tools"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|tool| tool["name"].as_str().unwrap())
-                    .collect::<Vec<_>>(),
-                ["bash", "edit", "read", "write"]
-            );
-        }
+        assert_tools(&ordinary);
         let turns = settled(&host, &caller, &target, index + 1).await;
         assert!(
             turns
@@ -360,9 +364,7 @@ async fn manual_compaction_with_tools(names: &[&str]) {
     let next = server.request().await;
     assert_responses_request(&next);
     assert!(next.to_string().contains("A concise fixture summary."));
-    if !names.is_empty() {
-        assert_eq!(next["tools"].as_array().unwrap().len(), names.len());
-    }
+    assert_tools(&next);
     let turns = settled(&host, &caller, &target, 3).await;
     assert!(
         turns

@@ -25,7 +25,15 @@ use tokio_util::sync::CancellationToken;
 
 pub type HookFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-pub const CORE_TOOL_NAMES: [&str; 6] = ["read", "write", "edit", "apply_patch", "bash", "agent"];
+pub const CORE_TOOL_NAMES: [&str; 7] = [
+    "read",
+    "write",
+    "edit",
+    "apply_patch",
+    "bash",
+    "agent",
+    crate::FIND_HISTORY_TOOL_NAME,
+];
 const MAX_PROMPT_BYTES: usize = 32 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq)]

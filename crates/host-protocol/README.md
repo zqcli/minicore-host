@@ -1,7 +1,7 @@
 # MiniCore Host protocol foundation
 
 > - **Purpose**: Shared wire DTOs, IDs, Fault registry (`src/fault.rs`), and canonical 60-method RPC catalog (`src/catalog.rs`).
-> - **Baseline**: `0.26.10` · **Updated**: `2026-12-21`
+> - **Baseline**: `0.26.11` · **Updated**: `2026-12-22`
 > - **Update when**: Public wire DTOs, ID grammars, Fault kinds, or RPC catalog entries change.
 
 Shared value contracts for the design in [SPEC.md](../../SPEC.md).
@@ -52,8 +52,11 @@ keep their requests, facts, and receipts together:
   and team scope retirement. Omitted overrides preserve the Session selection;
   explicit null clears only `workspace` or `web_search`.
 - [`history.rs`](src/history.rs) defines execution and replay provenance,
-  portable history entries, continuity and delivery facts. `history_scope` and
-  `bootstrap_fit` apply to one send only. Chunked import requires structured replay.
+  portable history entries, continuity and delivery facts. `history_scope` applies
+  to one send. Version 0.26.11 removes `message.send.bootstrap_fit` and
+  `BootstrapFitPolicy`. Chunked import requires structured replay. Text handoff
+  coverage uses `compact_handoff` with `omitted_turns` and `truncated_items`;
+  persisted `explicit_trimmed` checkpoints retain `truncated_tool_outputs`.
 - [`observation.rs`](src/observation.rs) defines scopes, source identities,
   UTF-8 range contracts, and `ModelRetryProgress` (`Waiting` / `Requesting`).
 - [`usage.rs`](src/usage.rs) contains `UsageQueryRequest`/`UsageQueryResult` DTOs.

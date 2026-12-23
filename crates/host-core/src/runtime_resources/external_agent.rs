@@ -299,7 +299,13 @@ impl ProductionResources {
                 });
 
         let environment_exclusions = binding.tool_environment_exclusions()?;
-        let selected = self.bind_tools(&config.tools, binding, workspace.as_ref())?;
+        let selected = self.bind_tools(
+            &config.tools,
+            descriptor.supports_tools,
+            binding,
+            workspace.as_ref(),
+        )?;
+        let policy = approval_policy(config.execution.approval, workspace.as_deref(), &selected);
         let tool_specs = selected.specs().to_vec();
 
         // Non-native prompt assembly evaluated lazily once Turn capability is active:
@@ -392,11 +398,7 @@ impl ProductionResources {
             resume_domain: crate::extensions::ExternalResumeDomain::bind(driver.as_ref()),
             capabilities: driver.capabilities(),
             runner,
-            tools: Some((
-                selected,
-                approval_policy(config.execution.approval, workspace.as_deref()),
-                config.reasoning,
-            )),
+            tools: Some((selected, policy, config.reasoning)),
             options,
         }))
     }

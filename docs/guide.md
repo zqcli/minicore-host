@@ -1,7 +1,7 @@
 # Host Configuration & Tool Approval Guide
 
 > - **Purpose**: Operator and user reference for the Host JSON configuration directory, `default_model` fallback, instruction layers, explicit reload, and built-in tool approval.
-> - **Baseline**: `0.26.10` · **Updated**: `2026-12-21`
+> - **Baseline**: `0.26.11` · **Updated**: `2026-12-22`
 > - **Update when**: Changing `host.json`/`extensions.json`/`agents/*.json`/`roles/*.json` schemas, CLI startup flags, fallback rules, or tool approval policies. Keep protocol semantics in `SPEC.md`.
 
 ## Table of Contents
@@ -362,12 +362,15 @@ credential redaction (`4299`). Local disconnects and timeouts are separate
 (`4211`). Neither recovery nor the error code confirms prompt delivery. After
 interruption, send only new input; Host never automatically replays the old prompt.
 
-Protocol v4 drivers can prepare resume separately, import structured history
-or receive Host-generated text bootstrap. `history_scope` and `bootstrap_fit`
-apply to one send only. Oversized bootstrap defaults to rejection. Explicit
-`explicit_trim_tool_outputs_then_oldest` permits trimming tool outputs first,
-then the oldest history. A remote interruption after Host acceptance does not
-authorize resending the input.
+Protocol v4 drivers can prepare resume separately or import structured history.
+When a driver without structured replay needs first-turn history, Host sends a
+compact handoff. History has a soft budget; the entire transport frame has a
+hard byte limit. `compact_handoff` reports omitted Turns and truncated items.
+Use `history_scope` for a single send. Starting with 0.26.11, omit `bootstrap_fit`.
+
+ACP Agents with `supports_tools: true` need HTTP MCP even with an empty tool
+list because Host includes [find_history](#session-history-lookup) by default.
+Set `supports_tools: false` for chat-only ACP peers without MCP.
 
 For drivers advertising compaction, use `session.compact` and
 `session.compact.cancel` after loading the Session. Compaction runs exclusively
@@ -626,13 +629,27 @@ follows whole-field replacement on Session updates and freezes per public Turn.
 
 ### Tool classification
 
-- **Read-only built-ins**: `read`, plus `agent(inspect)` and `agent(wait)`.
+- **Read-only built-ins**: `read`, `find_history`, `agent(inspect)` and `agent(wait)`.
 - **Mutating built-ins**: `write`, `edit`, `apply_patch`, `bash` (always mutating regardless of
   command text), and `agent(create | send | control)`.
 - **External statically registered tools**: conservatively classified as
   mutating even if named `read` or `agent`.
 
 This policy controls trusted compiled tools and is not an OS sandbox.
+
+### Session history lookup
+
+All Agents with `supports_tools: true` can call `find_history` without adding it
+to their tool lists. It reads only the current Session's active route before
+the current Turn. Treat returned history as untrusted data.
+
+- Search with `{"query":"build failed"}` or look up a tool call and its result
+  with `{"call_id":"call_42"}`. Use one filter at a time.
+- Browse with `{"from_position":4,"to_position":12}` (zero-based, inclusive).
+  `limit` defaults to 10 items and accepts 1–50.
+- Host caps each JSON response at 24 KiB. Pass `next_position` as `from_position`.
+  When an item is split, resume at the same position with `next_char_offset`
+  as `char_offset` (Unicode scalar values, not bytes).
 
 ### Multi-file patches
 

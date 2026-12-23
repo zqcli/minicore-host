@@ -26,15 +26,13 @@ impl SessionClient {
         request: MessageInput,
         options: CallOptions,
     ) -> Result<MessageAccepted, CallError> {
-        self.send_message(binding, request, None, None, options)
-            .await
+        self.send_message(binding, request, None, options).await
     }
     pub async fn send_message(
         &self,
         binding: BindingExpectation,
         request: MessageInput,
         history_scope: Option<HistoryScope>,
-        bootstrap_fit: Option<BootstrapFitPolicy>,
         options: CallOptions,
     ) -> Result<MessageAccepted, CallError> {
         self.client
@@ -42,7 +40,6 @@ impl SessionClient {
                 SendMessage {
                     binding,
                     history_scope,
-                    bootstrap_fit,
                     ..SendMessage::new(request, self.target())
                 },
                 options,

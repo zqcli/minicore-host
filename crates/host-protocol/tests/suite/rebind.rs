@@ -141,6 +141,20 @@ fn continuity_requires_confirmed_position_and_coverage() {
 }
 
 #[test]
+fn compact_handoff_coverage_round_trips() {
+    let coverage = ExternalHistoryCoverage::CompactHandoff {
+        omitted_turns: 2,
+        truncated_items: 3,
+    };
+    let wire = json!({"kind":"compact_handoff","omitted_turns":2,"truncated_items":3});
+    assert_eq!(json!(coverage), wire);
+    assert_eq!(
+        serde_json::from_value::<ExternalHistoryCoverage>(wire).unwrap(),
+        coverage
+    );
+}
+
+#[test]
 fn chunked_import_requires_structured_replay() {
     let mut wire = json!({"id":"demo","supports_compaction":false,"resume_capability":"process_local",
         "structured_history_replay":false,"chunked_history_import":true,"separate_session_prepare":true});
@@ -160,13 +174,8 @@ fn send_options_are_single_use_and_current_is_explicit() {
     let mut request = SendMessage::new(input.clone(), ID.parse::<SessionId>().unwrap());
     assert_eq!(json!(request)["binding"], json!({"mode":"current"}));
     request.history_scope = Some(HistoryScope::FullRawRoute);
-    request.bootstrap_fit = Some(BootstrapFitPolicy::ExplicitTrimToolOutputsThenOldest);
     let wire = json!(request);
     assert_eq!(wire["history_scope"], "full_raw_route");
-    assert_eq!(
-        wire["bootstrap_fit"],
-        "explicit_trim_tool_outputs_then_oldest"
-    );
     assert_eq!(
         serde_json::from_value::<SendMessage>(wire).unwrap().input(),
         input

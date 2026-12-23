@@ -1,5 +1,5 @@
 > - **Purpose**: Normative backend, object-ownership, execution, and protocol specification (single source of truth for Host semantics).
-> - **Baseline**: `0.26.10` · **Updated**: `2026-12-21`
+> - **Baseline**: `0.26.11` · **Updated**: `2026-12-22`
 > - **Update when**: Changing any protocol schema, ownership boundary, Turn/delegation/tree rule, persistence semantics, or acceptance invariant. Keep operational config details in `docs/guide.md`.
 
 **设计基线：v4.11.22｜2026-12-03。** Host 管理自身与直属对象，其他 Host 的连接与调用归工具。对象按直接归属标识，会话内操作复用已有 Session 调用上下文；普通消息正文仅为 text。异步委派采用 DSH 模式：启动工具返回受理事实后结束，子 Session 独立执行，最终结果作为新消息通知原直接父方。主会话与委派子会话遵循统一的权威运行生命周期状态 `SessionStatus`（`idle`／`running`／`waiting_input`／`paused`／`compacting`／`blocked`／`closing`／`closed`）与正交的 `last_outcome`（`completed`／`failed`／`cancelled`）：每轮 Turn 结束后会话回到 `idle` 并保留完整上下文，随时可接受后续消息；仅显式关闭（`closed`）或内存 LRU 回收（`released`）后不可再投递。SessionController 通过可复用的 `InputLanes` 抽象分别持有独立的 User 队列（`next_step` / `next_turn`）与 Agent 队列（`agent_next_step` / `agent_next_turn`），由既有任务唯一驱动完整 Turn，并保持人工优先消费顺序；同 workspace 的内部 Runtime 提供模型调用和工具执行原语。`MessageSource::Agent` 由 Host 权威补齐 `member`、`agent_name`、`role`、`relation` 与 `message_kind`，Agent 来源的 `Input context` 额外附带 `mode` 与 `received_at`。`AgentSummary` 与 `SessionSummary` 暴露 `role`、`status`、`last_outcome` 与双通道排队计数。模型响应结束、Turn 结束和子执行结束分别表达。核心流程保留明确的状态、交接与竞争边界；辅助接口首版提供实际对接所需的基本功能。回执、事件、状态、读取、持久记录、执行交接、配置、错误与交互共用已有身份和类型定义，各自表达对应事实。
@@ -771,7 +771,7 @@ type MessageInput = {
 };
 
 type SendMessage = MessageInput & { target: SessionTarget; binding: BindingExpectation;
-  history_scope?: HistoryScope; bootstrap_fit?: BootstrapFitPolicy };
+  history_scope?: HistoryScope };
 ```
 
 message.send 向明确 Session 投递 text，steer 对应 next-step，follow_up 对应 next-turn；返回实际接收队列。当前活动已取消但尚未结束时到达的 waking 输入留给 next-turn，原请求 mode 和实际队列分别保留。普通工具进度与 ToolResult 仍用标准工具接口；独立子任务最终结果是新的普通消息，不补回启动 ToolCall，也不另设工具邮箱。
@@ -784,7 +784,7 @@ ToolCallRef 用于定位调用或追溯委派起因，不授予权限。普通�
 
 ## 目标与绑定校验
 
-`SessionTarget` 仅含稳定的 `session_id`。`SessionRef` 记录事件或历史发生时的 Agent 和 Session 身份。`BindingExpectation` 的 `revision` 要求绑定版本相同，`current` 明确接受当前绑定；基于快照的发送和变更应携带已观察的版本。`history_scope` 与 `bootstrap_fit` 仅影响本次发送。
+`SessionTarget` 仅含稳定的 `session_id`。`SessionRef` 记录事件或历史发生时的 Agent 和 Session 身份。`BindingExpectation` 的 `revision` 要求绑定版本相同，`current` 明确接受当前绑定；基于快照的发送和变更应携带已观察的版本。`history_scope` 仅影响本次发送。0.26.11 移除 `BootstrapFitPolicy` 与 `message.send.bootstrap_fit`，客户端须省略该字段。
 
 目标已关闭或回收时明确拒绝；与关闭发生竞争时以该 Session 的接受决定为准，不改投其他 Session。
 
@@ -1209,7 +1209,8 @@ Automation 请求 ID 为非空字符串（最多 128 字节），双向帧各限
 - 创建成功取得 ID 后立即调用 `persist_recovery`，成功后才可投递业务输入。Host 同次保存清除 `external_creation` 并写入 `external_recovery`（`reference`、`scope`）；`memory` Session 仅在内存维护这些状态。迟到的创建结果可结算原记录，但不能授权旧执行代派发。复用或 `session/resume` 原 ID 无需再次调用 `persist_recovery`。
 - AGY 的 `scope` 由实际配置目录和应用数据子目录确定。恢复和压缩须核对来源、恢复域与作用域；身份不兼容时拒绝使用并保留原记录。恢复失败禁止改用 `session/new` 或 `TextBootstrap`。未声明严格恢复的驱动沿用各自的连续性、恢复和历史引导规则。
 - 恢复身份独立于交付和历史覆盖。仅凭恢复身份续接时覆盖为 `Unknown`；首轮或后续派发中断后保留 `uncertain_or_interrupted`，仅投递新输入，禁止自动重发。
-- 结构化分批导入须支持结构化回放：`driver.history.import.begin` 和 `driver.history.import.batch` 暂存，再由 `driver.history.import.commit` 提交。文本引导统一使用 Host 的 `TextBootstrap`；`BootstrapFitPolicy` 默认拒绝超限，显式授权后才可依次裁剪工具输出和最早历史。
+- 结构化分批导入须支持结构化回放：`driver.history.import.begin` 和 `driver.history.import.batch` 暂存，再由 `driver.history.import.commit` 提交。
+- 不支持结构化回放的外部 Agent 首轮需要历史引导时，Host 统一生成单一格式的精简交接包。历史软预算只约束历史内容；传输硬预算按实际序列化的完整帧核算，不得为适配预算截断当前输入。`ExternalHistoryCoverage::CompactHandoff`（`kind: compact_handoff`）记录省略的 Turn 数 `omitted_turns` 和截断的条目数 `truncated_items`。已持久化的 `ExplicitTrimmed` 检查点仍可读取。
 
 - `driver.turn.start` 使用当前 Turn 专属 `callback_token`，并发额度与工具及 Hook 分开；伪造或过期令牌无效。驱动声明动态片段能力后可接收 `prompt_fragments`。整个 Turn 共用一份模型超时预算，等待审批期间暂停，回调不重置预算。取消后须等终态回复或进程回收才可跨代复用该会话。
 - `turn.remote_session` 绑定由 Host 持久化。进程驱动声明的 `resume_domain` 不得为空白、含控制字符或超过 128 字节；绑定须有域，恢复和压缩须与有效来源及域匹配。`ExternalAgentDriver::resume_domain_policy()` 在驱动代内保持稳定。默认 `ExternalResumeDomain::Unscoped` 只接受未保存域的引用（`saved.is_none()`）；`Required(Some(domain))` 要求非空白且完全匹配，`Required(None)` 禁止恢复。进程驱动使用 `Required` 策略。
@@ -1217,6 +1218,12 @@ Automation 请求 ID 为非空字符串（最多 128 字节），双向帧各限
 - `turn.delta` 投递增量，`turn.wave_finish` 结清本波；`turn.context_usage`、`turn.title`、`turn.external_compaction` 分别报告上下文用量、标题和外部压缩。Producer 侧单槽合并 steering 唤醒，`driver.turn.steer_available` 只提示有引导，正文由 `turn.claim_steering` 领取。`turn.try_complete` 由 Host 检查待处理引导并裁定完成；尚有活动观察工具时不得领取或完成。
 - 三段式观察取代旧一步式 `turn.observed_tool`：`turn.observed_tool_start` 登记 Turn 内唯一 `call_id`，仅活动调用可发送零到多次 `turn.observed_tool_output` 和一次 `turn.observed_tool_finish`。观察不授权执行。独立 `turn.request_approval` 要求 `driver`、`driver_approval` 授权及 `driver.approval` 声明，返回 `approved`；`turn.execute_host_tool` 仍由 Host 绑定身份并执行门控与审批。
 - `driver.session.compact` 回复的 `outcome` 四态互斥：`compacted` 必须携带有效 `compaction`，`unchanged`、`cancelled`、`failed` 不得携带压缩结果。`context` 与 `usage` 独立报告；取消期间仍保留已确认的检查点和实际用量。
+
+### 内置只读历史工具 `find_history`
+
+`supports_tools: true` 的 Agent 默认获得 `find_history`，即使配置的工具列表为空。Host 不改写持久化的 `SessionConfig.tools`。声明支持工具的 ACP Agent 须支持 HTTP MCP；无 MCP 能力的纯聊天 ACP 对端应配置 `supports_tools: false`。
+
+工具只读当前 Session 在本 Turn 开始前的活跃路由，不接受跨 Session 目标。`from_position` 与 `to_position` 使用从零开始的闭区间；可按 `query` 做大小写不敏感的子串搜索，或按 `call_id` 精确匹配，两者互斥。`limit` 默认 10，范围 1–50。Host 返回的 JSON 上限为 24 KiB，历史内容标记为不可信。条目截断时 `next_position` 保持当前路由位置，续读用 `char_offset` 传入 `next_char_offset`（Unicode 标量偏移）。
 
 ### 内置本地工具边界（`read`、`write`、`edit`、`apply_patch`、`bash`）
 

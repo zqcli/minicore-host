@@ -335,7 +335,6 @@ impl Host {
             source,
             request.binding,
             request.history_scope,
-            request.bootstrap_fit,
         )
     }
 }

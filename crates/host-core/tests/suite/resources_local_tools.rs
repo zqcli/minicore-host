@@ -252,7 +252,7 @@ async fn ordinary_tools_execute_and_retain_actual_results_edits_and_output_witho
         .map(|spec| spec.name().as_str())
         .collect();
     declared.sort();
-    assert_eq!(declared, ["bash", "edit", "read", "write"]);
+    assert_eq!(declared, ["bash", "edit", "find_history", "read", "write"]);
     for completed_tools in 0..6 {
         let request = server.request().await;
         let mut names: Vec<_> = request["tools"]
@@ -318,8 +318,9 @@ async fn unselected_registered_write_is_rejected_before_any_filesystem_side_effe
     let target = create(&host, &caller, selection(&["read"]), workspace(root.path())).await;
     send(&host, &caller, &target, "selected read only");
     let request = server.request().await;
-    assert_eq!(request["tools"].as_array().unwrap().len(), 1);
-    assert_eq!(request["tools"][0]["function"]["name"], "read");
+    assert_eq!(request["tools"].as_array().unwrap().len(), 2);
+    assert_eq!(request["tools"][0]["function"]["name"], "find_history");
+    assert_eq!(request["tools"][1]["function"]["name"], "read");
     let turn = settled(&host, &caller, &target, 1).await.remove(0);
     assert_eq!(turn.outcome, Some(TurnOutcome::Failed));
     assert!(!root.path().join("forbidden").exists());
@@ -529,7 +530,10 @@ async fn current_local_tool_workspace_and_selection_stay_frozen_across_reload_an
     );
     for request in [&first_request, &second_request, &final_request] {
         assert_eq!(request["model"], "provider-A");
-        assert_eq!(request["tools"].as_array().unwrap().len(), 2);
+        assert_eq!(request["tools"].as_array().unwrap().len(), 3);
+        assert_eq!(request["tools"][0]["function"]["name"], "find_history");
+        assert_eq!(request["tools"][1]["function"]["name"], "read");
+        assert_eq!(request["tools"][2]["function"]["name"], "write");
         let messages = request["messages"].as_array().unwrap();
         assert!(messages.iter().any(|message| {
             message["content"]
@@ -560,8 +564,9 @@ async fn current_local_tool_workspace_and_selection_stay_frozen_across_reload_an
     assert_eq!(second.config_revision, 1);
     assert_eq!(second.outcome, Some(TurnOutcome::Completed));
     assert_eq!(new_request["model"], "provider-B");
-    assert_eq!(new_request["tools"].as_array().unwrap().len(), 1);
-    assert_eq!(new_request["tools"][0]["function"]["name"], "read");
+    assert_eq!(new_request["tools"].as_array().unwrap().len(), 2);
+    assert_eq!(new_request["tools"][0]["function"]["name"], "find_history");
+    assert_eq!(new_request["tools"][1]["function"]["name"], "read");
     assert!(
         new_request["messages"].as_array().unwrap().iter().any(
             |message| message["content"] == "<role_instructions>\nROLE B\n</role_instructions>"

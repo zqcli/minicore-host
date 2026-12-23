@@ -85,11 +85,11 @@ impl ProductionResources {
             )));
         }
         for tool in &config.tools {
-            if !self.enabled.contains(&tool.name) {
+            if tool.name != crate::FIND_HISTORY_TOOL_NAME && !self.enabled.contains(&tool.name) {
                 return Err(missing(format!("tool {} is not configured", tool.name)));
             }
         }
-        if !config.tools.is_empty() && !model.descriptor().supports_tools {
+        if !model.descriptor().supports_tools && !config.tools.is_empty() {
             return Err(session_invalid(format!(
                 "model {} does not support tools",
                 config.model
@@ -115,12 +115,10 @@ impl ProductionResources {
     pub(super) fn bind_tools(
         &self,
         selections: &[ToolBinding],
+        supports_tools: bool,
         binding: PreparedTurnBinding,
         workspace: Option<&Arc<Workspace>>,
     ) -> Result<ToolSet, Fault> {
-        if selections.is_empty() {
-            return Ok(ToolSet::default());
-        }
         let local = if Self::requires_local(selections) {
             let ws = workspace
                 .expect("validated local workspace")
@@ -131,18 +129,19 @@ impl ProductionResources {
             None
         };
         let mut builder = ToolSet::builder();
-        for selection in selections {
-            if self.dormant_tool(&selection.name) {
-                continue;
-            }
-            if selection.name == "agent" {
+        for name in super::effective_tool_names(selections, supports_tools, self) {
+            if name == crate::FIND_HISTORY_TOOL_NAME {
+                builder.register(crate::history_tool::FindHistoryTool::new(
+                    binding.capability(),
+                ));
+            } else if name == "agent" {
                 builder.register(AgentTool::new(
                     binding.capability(),
                     Arc::clone(&self.scopes),
                 ));
-            } else if let Some(tool) = local.as_ref().and_then(|l| l.tool(&selection.name)) {
+            } else if let Some(tool) = local.as_ref().and_then(|l| l.tool(name)) {
                 builder.register(tool);
-            } else if let Some((id, spec, provider)) = self.extensions.tools.get(&selection.name) {
+            } else if let Some((id, spec, provider)) = self.extensions.tools.get(name) {
                 let source = binding.source();
                 let tool = provider.bind(
                     id,
@@ -164,10 +163,7 @@ impl ProductionResources {
                     .register_arc_checked(tool, spec)
                     .map_err(|e| session_invalid(e.to_string()))?;
             } else {
-                return Err(missing(format!(
-                    "tool {} is not registered",
-                    selection.name
-                )));
+                return Err(missing(format!("tool {name} is not registered")));
             }
         }
         builder
@@ -236,23 +232,33 @@ impl ProductionResources {
         let (prompt, pending_pin) =
             self.build_native_prompt(config, binding.as_ref(), workspace.clone(), true);
 
-        let selected = if config.tools.is_empty() {
-            ToolSet::default()
-        } else {
-            let binding = binding.ok_or_else(|| {
-                session_invalid("selected tools require an owner-prepared Turn binding")
-            })?;
-            self.bind_tools(&config.tools, binding, workspace.as_ref())?
-        };
         let model = self.resolve_model(config)?;
+        let selected = match binding {
+            Some(binding) => self.bind_tools(
+                &config.tools,
+                model.descriptor().supports_tools,
+                binding,
+                workspace.as_ref(),
+            )?,
+            None if config
+                .tools
+                .iter()
+                .all(|t| t.name == crate::FIND_HISTORY_TOOL_NAME) =>
+            {
+                ToolSet::default()
+            }
+            None => {
+                return Err(session_invalid(
+                    "selected tools require an owner-prepared Turn binding",
+                ));
+            }
+        };
+        let policy = approval_policy(config.execution.approval, workspace.as_deref(), &selected);
         let execution = ExecutionConfig::new(
             model,
             config.reasoning,
             selected,
-            Some(approval_policy(
-                config.execution.approval,
-                workspace.as_deref(),
-            )),
+            Some(policy),
             Arc::new(prompt),
         )
         .map_err(|error| session_invalid(error.to_string()))?
@@ -392,19 +398,18 @@ impl ResourceResolver for ProductionResources {
                 }
                 None => None,
             };
-            let mut tools = config
-                .tools
-                .iter()
-                .filter(|selection| !self.dormant_tool(&selection.name))
-                .map(|selection| {
-                    Self::tool_spec(&self.extensions, &selection.name).ok_or_else(|| {
-                        missing(format!("tool {} is not registered", selection.name))
-                    })
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            // Match ordinary ToolSet ordering without binding executable tools.
-            tools.sort_by(|left, right| left.name().cmp(right.name()));
             let model = self.resolve_model(&config)?;
+            let tools = super::effective_tool_names(
+                &config.tools,
+                model.descriptor().supports_tools,
+                self.as_ref(),
+            )
+            .into_iter()
+            .map(|name| {
+                Self::tool_spec(&self.extensions, name)
+                    .ok_or_else(|| missing(format!("tool {name} is not registered")))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
             Ok(BoundCompactionResources {
                 replay_origin: self.replay_origins.get(&config.model).cloned(),
                 model,

@@ -25,7 +25,9 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 impl ProductionResources {
     pub(super) fn tool_spec(extensions: &ExtensionRegistry, name: &str) -> Option<ToolSpec> {
-        if name == "agent" {
+        if name == crate::FIND_HISTORY_TOOL_NAME {
+            Some(crate::history_tool::find_history_tool_spec())
+        } else if name == "agent" {
             Some(crate::team::agent_tool_spec())
         } else {
             crate::local_tools::local_tool_spec(name)
@@ -277,15 +279,6 @@ impl HostResourceBuilder {
         let team_tails = self.team_tails.clone();
         let session_prefixes = self.session_prefixes.clone();
         tokio::task::spawn_blocking(move || {
-            let mut selected_specs = Vec::new();
-            for selection in &config.tools {
-                if extensions.dormant_tool(&selection.name) {
-                    continue;
-                }
-                let spec = ProductionResources::tool_spec(&extensions, &selection.name)
-                    .ok_or_else(|| invalid(format!("tool {} is not registered", selection.name)))?;
-                selected_specs.push(spec);
-            }
             let mut networks: BTreeMap<String, Result<OutboundTransport, Fault>> = BTreeMap::new();
             networks.insert(
                 DIRECT_NETWORK.to_owned(),
@@ -503,14 +496,25 @@ impl HostResourceBuilder {
                 team_tails,
                 session_prefixes,
             });
-            let mut candidate = PreparedHostConfiguration::from_validated(
+            let selected_specs = super::effective_tool_names(
+                &config.tools,
+                config.models.iter().any(|m| m.supports_tools),
+                resources.as_ref(),
+            )
+            .into_iter()
+            .map(|name| {
+                ProductionResources::tool_spec(&extensions, name)
+                    .ok_or_else(|| invalid(format!("tool {name} is not registered")))
+            })
+            .collect::<Result<_, _>>()?;
+            let candidate = PreparedHostConfiguration::from_validated(
                 config,
                 plan,
                 resources,
                 selected_specs,
                 access_key,
+                Some(extensions),
             )?;
-            candidate.extensions = Some(extensions);
             Ok(candidate.with_hooks(hooks)?.with_preparer(preparer))
         })
         .await

@@ -217,6 +217,21 @@ impl TurnCapability {
     pub fn check_active(&self) -> Result<(), Fault> {
         self.access()?.read(&self.caller()?, || Ok(()))
     }
+    pub(crate) fn history_snapshot(
+        &self,
+    ) -> Result<crate::session::history_projection::HistorySnapshot, Fault> {
+        self.access()?.read(&self.caller()?, || {
+            if !self.authority.active.load(Ordering::Acquire) {
+                return Err(inactive());
+            }
+            self.owner()?
+                .active_history_snapshot(
+                    &self.source().turn.turn_id,
+                    self.authority.binding_revision,
+                )
+                .ok_or_else(inactive)
+        })
+    }
     pub fn max_active_team_members(&self) -> Result<NonZeroUsize, Fault> {
         let host = self.host()?;
         self.access()?.read(&self.caller()?, || {

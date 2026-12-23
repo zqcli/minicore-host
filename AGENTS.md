@@ -1,7 +1,7 @@
 # AGENTS.md
 
 > - **Purpose**: AI agent entry point and progressive-disclosure navigation map for `minicore-host`.
-> - **Baseline**: `0.26.10` · **Updated**: `2026-12-21`
+> - **Baseline**: `0.26.11` · **Updated**: `2026-12-22`
 > - **Update when**: Workspace crate layout, quality-gate commands, doc routes, or non-negotiable rules change. Current package version lives in `Cargo.toml`.
 
 `minicore-host` is the Rust 2024 multi-agent, multi-session backend workspace
@@ -32,6 +32,8 @@ In `crates/host-core/src/`, `extensions/mod.rs` defines the `ModelProvider` SPI.
 `runtime_resources/model.rs` binds prepared models, `runtime_resources/outbound.rs`
 prepares HTTP transports and headers, `runtime_resources/prompt.rs` builds native
 prompts, and `runtime_resources/external_agent.rs` binds external Turns and compaction.
+`history_tool.rs` implements read-only `find_history`; `session/history_projection.rs`
+defines the active-route projection shared with external history handoff.
 
 ## Documentation (Read On Demand)
 

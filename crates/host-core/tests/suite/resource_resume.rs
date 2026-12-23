@@ -213,6 +213,143 @@ fn selection() -> Vec<ToolBinding> {
 }
 
 #[tokio::test]
+async fn implicit_history_is_read_only_and_scoped_to_prior_turns() {
+    let mut server = Server::start(vec![
+        (answer("earlier response"), None),
+        (
+            crate::support::resources::tool_answer("retrieve", "find_history", json!({})),
+            None,
+        ),
+        (answer("done"), None),
+    ])
+    .await;
+    let builder = HostResourceBuilder::builtins().unwrap();
+    let host =
+        Host::memory_configured(prepare(&builder, config(&server.endpoint), "key").await).unwrap();
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+    let mut creation = request(vec![], None);
+    creation.config.session_defaults.execution.approval = ApprovalMode::Ask;
+    let receipt = host.create_agent_async(&caller, creation).await.unwrap();
+    let target = SessionRef {
+        agent_id: receipt.agent_id.unwrap(),
+        session_id: receipt.session_id.unwrap(),
+    };
+    send(&host, &caller, &target, "earlier input");
+    server.request().await;
+    settled(&host, &caller, &target, 1).await;
+    send(&host, &caller, &target, "current input");
+    server.request().await;
+    let response = server.request().await;
+    let result = response["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "tool")
+        .unwrap();
+    let page: Value = serde_json::from_str(result["content"].as_str().unwrap()).unwrap();
+    assert_eq!(page["untrusted_history"], true);
+    assert_eq!(page["items"].as_array().unwrap().len(), 2);
+    assert_eq!(page["items"][0]["text"], "earlier input");
+    assert_eq!(page["items"][1]["text"], "earlier response");
+    settled(&host, &caller, &target, 2).await;
+    assert!(
+        host.session_info(&caller, &SessionTarget::from(&target))
+            .unwrap()
+            .config
+            .tools
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn custom_history_selection_is_consistent_across_catalogs_and_rebind() {
+    let mut cfg = config("http://127.0.0.1:1/v1");
+    cfg.models[0].model = "test/model".parse().unwrap();
+    cfg.tools = vec![ToolBinding {
+        name: "find_history".into(),
+    }];
+    let spec = minicore_host_runtime::tools::ToolSpec::new(
+        "find_history".parse().unwrap(),
+        "Custom resolver declaration",
+        json!({"type":"object"}),
+    )
+    .unwrap();
+    let (resolver, _) = crate::support::persistent::resources();
+    let mut selected = request(cfg.tools.clone(), None);
+    selected.config.session_defaults.model = cfg.models[0].model.clone();
+    let mut empty = request(vec![], None);
+    empty.name = "No tools".into();
+    empty.config.session_defaults.model = cfg.models[0].model.clone();
+    let prepared =
+        PreparedHostConfiguration::new(cfg, resolver, vec![spec.clone()], Some("key".into()))
+            .unwrap();
+    let host = Host::memory_configured(prepared).unwrap();
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+    let source = host.create_agent_async(&caller, selected).await.unwrap();
+    let destination = host.create_agent_async(&caller, empty).await.unwrap();
+    let agent = AgentRef {
+        host_id: host.info(&caller).unwrap().host_id,
+        agent_id: source.agent_id.unwrap(),
+    };
+    let target = SessionTarget::from(source.session_id.unwrap());
+    let expected = [spec];
+    assert_eq!(host.tool_list(&caller).unwrap(), expected);
+    assert_eq!(host.tool_list_for_agent(&caller, &agent).unwrap(), expected);
+    assert_eq!(
+        host.tool_list_for_session(&caller, &target).unwrap(),
+        expected
+    );
+    let preview = host
+        .session_rebind_preview(
+            &caller,
+            SessionRebindPreviewRequest {
+                target,
+                target_agent_id: destination.agent_id.unwrap(),
+                overrides: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(preview.tools_diff.removed, ["find_history"]);
+    assert!(preview.tools_diff.added.is_empty());
+}
+
+#[tokio::test]
+async fn model_without_tool_support_has_no_implicit_history_tool() {
+    let mut server = Server::start(vec![(answer("done"), None)]).await;
+    let builder = HostResourceBuilder::builtins().unwrap();
+    let mut cfg = config(&server.endpoint);
+    cfg.models[0].supports_tools = false;
+    let host = Host::memory_configured(prepare(&builder, cfg, "key").await).unwrap();
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+    let explicit = request(
+        vec![ToolBinding {
+            name: "find_history".into(),
+        }],
+        None,
+    );
+    let error = host
+        .create_agent_async(&caller, explicit)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), Some(FaultKind::SessionConfigInvalid));
+    assert!(error.message().contains("does not support tools"));
+    let target = create(&host, &caller, vec![], None).await;
+    assert!(host.tool_list(&caller).unwrap().is_empty());
+    assert!(
+        host.tool_list_for_session(&caller, &SessionTarget::from(&target))
+            .unwrap()
+            .is_empty()
+    );
+    send(&host, &caller, &target, "plain");
+    assert!(server.request().await.get("tools").is_none());
+    settled(&host, &caller, &target, 1).await;
+}
+
+#[tokio::test]
 async fn old_turn_keeps_actual_model_tools_role_agent_instructions_and_workspace_after_reload() {
     old_turn_resources_after_reload(false).await;
 }
@@ -321,8 +458,9 @@ async fn old_turn_resources_after_reload(network_operator: bool) {
     let role_agent_a = "<role_instructions>\nROLE A\n</role_instructions>\n\n<agent_instructions>\nAGENT A\n</agent_instructions>";
     for body in [&first, &second] {
         assert_eq!(body["model"], "provider-A");
-        assert_eq!(body["tools"].as_array().unwrap().len(), 1);
-        assert_eq!(body["tools"][0]["function"]["name"], "read");
+        assert_eq!(body["tools"].as_array().unwrap().len(), 2);
+        assert_eq!(body["tools"][0]["function"]["name"], "find_history");
+        assert_eq!(body["tools"][1]["function"]["name"], "read");
         let messages = body["messages"].as_array().unwrap();
         assert_eq!(
             messages
@@ -370,7 +508,8 @@ async fn old_turn_resources_after_reload(network_operator: bool) {
     let third = server_b.request().await;
     settled(&host, &caller, &target, 2).await;
     assert_eq!(third["model"], "provider-B");
-    assert!(third.get("tools").is_none() || third["tools"].as_array().is_some_and(Vec::is_empty));
+    assert_eq!(third["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(third["tools"][0]["function"]["name"], "find_history");
     let messages = third["messages"].as_array().unwrap();
     let role_agent_b = "<role_instructions>\nROLE B\n</role_instructions>\n\n<agent_instructions>\nAGENT B\n</agent_instructions>";
     assert_eq!(
@@ -626,7 +765,9 @@ async fn reload_rejects_restart_invalid_stale_and_readonly_without_rotating_keys
         models[0].supported_reasoning,
         vec![ReasoningPreference::Auto]
     );
-    assert!(host.tool_list(&caller).unwrap().is_empty());
+    let tools = host.tool_list(&caller).unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].name().as_str(), "find_history");
 }
 
 #[tokio::test]
@@ -755,21 +896,18 @@ async fn model_references_and_tool_queries_use_real_available_and_owner_selected
         all.iter()
             .map(|tool| tool.name().as_str())
             .collect::<Vec<_>>(),
-        ["edit", "read"]
+        ["edit", "find_history", "read"]
     );
     assert_eq!(
         host.tool_list_for_session(&caller, &SessionTarget::from(&target))
             .unwrap(),
-        vec![all[1].clone()]
+        all[1..]
     );
     let agent = AgentRef {
         host_id: host.info(&caller).unwrap().host_id,
         agent_id: target.agent_id.clone(),
     };
-    assert_eq!(
-        host.tool_list_for_agent(&caller, &agent).unwrap(),
-        vec![all[1].clone()]
-    );
+    assert_eq!(host.tool_list_for_agent(&caller, &agent).unwrap(), all[1..]);
     host.session_update(
         &caller,
         SessionUpdateRequest {
@@ -788,15 +926,12 @@ async fn model_references_and_tool_queries_use_real_available_and_owner_selected
     )
     .await
     .unwrap();
-    assert!(
-        host.tool_list_for_session(&caller, &SessionTarget::from(&target))
-            .unwrap()
-            .is_empty()
-    );
     assert_eq!(
-        host.tool_list_for_agent(&caller, &agent).unwrap(),
+        host.tool_list_for_session(&caller, &SessionTarget::from(&target))
+            .unwrap(),
         vec![all[1].clone()]
     );
+    assert_eq!(host.tool_list_for_agent(&caller, &agent).unwrap(), all[1..]);
     let public = serde_json::to_string(&(models, all)).unwrap();
     assert!(
         !public.contains("fixture-model-secret")

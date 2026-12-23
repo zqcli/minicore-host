@@ -78,7 +78,7 @@ fn bootstrap(
     };
     // The frame serializer may consult live team/prompt owners; invoke it outside the Session lock.
     let strict = resources.runner.recovery_scope().is_some();
-    let (entries, tree, start_record, history_scope, bootstrap_fit, origin) = {
+    let (entries, tree, start_record, history_scope, origin) = {
         let state = session.lock();
         let active = state.runner.active.as_ref().expect("owned Turn");
         (
@@ -86,7 +86,6 @@ fn bootstrap(
             state.transcript.tree.clone(),
             active.start_record,
             active.history_scope,
-            active.bootstrap_fit,
             strict.then(|| {
                 (
                     active.info.config.source.clone(),
@@ -146,8 +145,13 @@ fn bootstrap(
     let packed = pack_external_text_bootstrap(
         &selection,
         &req.prompt_text,
-        bootstrap_fit,
+        resources.runner.descriptor().context_window,
         limit,
+        resources.tools.as_ref().is_some_and(|(set, _, _)| {
+            set.specs()
+                .iter()
+                .any(|s| s.name().as_str() == "find_history")
+        }),
         |text, _, writer| {
             resources.runner.write_text_bootstrap_frame(
                 &req.turn_id,

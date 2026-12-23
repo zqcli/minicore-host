@@ -1251,7 +1251,6 @@ async fn automatic_compaction_only_anchors_to_usage_from_the_current_projection(
                 }),
                 BindingExpectation::Current {},
                 None,
-                None,
             )
             .unwrap();
         model.utility_gate.as_ref().unwrap().add_permits(16);

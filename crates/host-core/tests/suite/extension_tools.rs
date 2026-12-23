@@ -135,6 +135,9 @@ fn rejects_impersonation_duplicates_and_conflicts_atomically() {
             r.register_tool_provider(echo("other", "read"))
         })),
         registry.register_package(&package("other", |r| {
+            r.register_tool_provider(echo("other", "find_history"))
+        })),
+        registry.register_package(&package("other", |r| {
             r.register_tool_provider(echo("other", NAME))
         })),
         registry.register_package(&package("other", |r| {
@@ -322,7 +325,8 @@ impl ExternalAgentDriver for MockDriver {
     ) -> BoxFuture<'_, Result<Arc<dyn ExternalAgentRunner>, Fault>> {
         Box::pin(async move {
             let specs = req.tool_specs;
-            assert_eq!(specs.len(), 1);
+            assert_eq!(specs.len(), 2);
+            assert_eq!(specs[1].name().as_str(), "find_history");
             assert_eq!(specs[0].name().as_str(), NAME);
             let remote = self.views.as_ref().map(|views| {
                 views.send(req.environment_exclusions).unwrap();
@@ -704,7 +708,7 @@ async fn hot_toggle_removes_only_the_disabled_packages_tools_and_gates() {
         let model_request = server.request().await;
         assert_eq!(
             model_request["tools"].as_array().unwrap().len(),
-            if enabled { 2 } else { 1 }
+            if enabled { 3 } else { 2 }
         );
         server.request().await;
         assert_eq!(
@@ -1127,11 +1131,11 @@ async fn process_tool_gate_and_observer_follow_real_directory_reload() {
         .await
         .unwrap_err();
     assert_eq!(error.kind(), Some(FaultKind::HostMethodUnavailable));
-    assert!(
-        host.tool_list_for_session(&caller, &SessionTarget::from(&target))
-            .unwrap()
-            .is_empty()
-    );
+    let tools = host
+        .tool_list_for_session(&caller, &SessionTarget::from(&target))
+        .unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].name().as_str(), "find_history");
     assert_eq!(
         host.extensions(&caller).unwrap().packages[0].health,
         ExtensionHealthState::Disabled

@@ -39,7 +39,8 @@ fn system_messages(body: &Value) -> Vec<String> {
 // No Host, caller, created receipt or target ID is passed into this function.
 fn first_delegation(body: &Value) -> Value {
     let tools = body["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 1);
+    assert_eq!(tools.len(), 2);
+    assert_eq!(tools[1]["function"]["name"], "find_history");
     assert_eq!(tools[0]["function"]["name"], "agent");
     let current = current_context(body);
     json!({
@@ -140,7 +141,7 @@ async fn first_agent_call_uses_only_bound_http_context_and_receives_real_child_c
     for _ in 0..2 {
         let next = fixture.next().await;
         if next.is_role_agent("PARENT", "AGENT INSTRUCTIONS\n\nCHILD EXTRA") {
-            assert_eq!(next.body["tools"].as_array().unwrap().len(), 1);
+            assert_eq!(next.body["tools"].as_array().unwrap().len(), 2);
             child_request = Some(next);
         } else {
             assert_eq!(current_context(&next.body), identity);
@@ -250,7 +251,11 @@ async fn registered_but_unselected_agent_adds_no_current_context() {
         None,
     );
     let ordinary = fixture.next().await;
-    assert!(ordinary.body.get("tools").is_none());
+    assert_eq!(ordinary.body["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        ordinary.body["tools"][0]["function"]["name"],
+        "find_history"
+    );
     assert!(!ordinary.body.to_string().contains(CONTEXT_OPEN));
     ordinary.finish(answer("ordinary completion"));
     settled(&host, &caller, &target, 1).await;

@@ -204,8 +204,9 @@ async fn http_manual_compaction_uses_real_model_prompt_specs_without_a_turn_or_t
             .as_str()
             .is_some_and(|text| text.starts_with("<compaction-summary>"))
     }));
-    assert_eq!(next["tools"][0]["function"]["name"], "read");
-    assert_eq!(next["tools"][1]["function"]["name"], "write");
+    assert_eq!(next["tools"][0]["function"]["name"], "find_history");
+    assert_eq!(next["tools"][1]["function"]["name"], "read");
+    assert_eq!(next["tools"][2]["function"]["name"], "write");
 }
 
 #[tokio::test]

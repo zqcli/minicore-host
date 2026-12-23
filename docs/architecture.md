@@ -1,7 +1,7 @@
 # Architecture
 
 > - **Purpose**: Workspace module overview, direct ownership hierarchy, crate layering, concurrency boundaries, and core execution invariants.
-> - **Baseline**: `0.26.10` · **Updated**: `2026-12-21`
+> - **Baseline**: `0.26.11` · **Updated**: `2026-12-22`
 > - **Update when**: Adding/splitting crates or major modules, changing lock/ownership boundaries, storage schema, or execution/compaction/usage architecture.
 
 ## Table of Contents
@@ -168,8 +168,16 @@ association or pending creation blocks in-place selection (`3304`); otherwise
 native selection rules apply.
 
 Only replaceable conversations may fall back to bootstrap on missing resume.
-Structured import stages `begin` and `batch` before `commit`; text bootstrap
-uses the same Host projection with an explicit `BootstrapFitPolicy`.
+Structured import stages `begin` and `batch` before `commit`. For drivers without
+structured replay, Host projects first-turn history into one compact handoff
+format. A soft history budget controls selection; the hard transport limit
+applies to the complete serialized frame. `ExternalHistoryCoverage::CompactHandoff`
+records omitted Turns and truncated items separately.
+
+`find_history` uses the same portable projection. Its Turn capability snapshots
+the bound Session's active route up to the start of the Turn. Scanning runs
+outside owner locks. Tool-capable models get the read-only tool in their
+effective tool set without changing persisted Session selections.
 
 Consult each crate's `crates/<crate>/README.md` for module-level contracts and
 [SPEC.md](../SPEC.md) for the complete normative baseline.

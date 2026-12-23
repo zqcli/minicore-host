@@ -284,8 +284,9 @@ async fn readonly_queries_share_real_config_models_and_explicit_tool_selections(
             .unwrap();
     }
     let expected_tools = resources.host.tool_list(&operator.caller()).unwrap();
-    assert_eq!(expected_tools.len(), 1);
+    assert_eq!(expected_tools.len(), 2);
     assert_eq!(expected_tools[0].name().as_str(), "agent");
+    assert_eq!(expected_tools[1].name().as_str(), "find_history");
     let peers = QueryClients::new(resources.host.clone(), HOST_KEY, options()).await;
     for client in &peers.clients {
         assert!(!client.initial_info().can_operate);
@@ -345,7 +346,7 @@ async fn readonly_queries_share_real_config_models_and_explicit_tool_selections(
                 if agent_enabled {
                     expected_tools.clone()
                 } else {
-                    vec![]
+                    vec![expected_tools[1].clone()]
                 }
             );
             assert_eq!(
@@ -353,7 +354,7 @@ async fn readonly_queries_share_real_config_models_and_explicit_tool_selections(
                 if session_enabled {
                     expected_tools.clone()
                 } else {
-                    vec![]
+                    vec![expected_tools[1].clone()]
                 }
             );
         }

@@ -50,12 +50,19 @@ fn assert_mode_decision(mode: ApprovalMode, decision: ToolDecision, read_only: b
 #[test]
 fn ordinary_and_external_tools_follow_the_two_mode_table() {
     for mode in [ApprovalMode::Ask, ApprovalMode::Auto] {
-        let policy = Policy::new(mode, true, true, None);
-        for name in ["read", "write", "edit", "bash", "registered_external"] {
+        let policy = Policy::new(mode, true, true, true, None);
+        for name in [
+            "read",
+            "find_history",
+            "write",
+            "edit",
+            "bash",
+            "registered_external",
+        ] {
             assert_mode_decision(
                 mode,
                 policy.decide(request(name, json!({})).request()).unwrap(),
-                name == "read",
+                matches!(name, "read" | "find_history"),
             );
         }
     }
@@ -106,7 +113,7 @@ fn all_valid_agent_branches_are_classified_from_the_dispatch_parser() {
         (json!({"action":"wait","timeout_ms":0}), true),
     ];
     for mode in [ApprovalMode::Ask, ApprovalMode::Auto] {
-        let policy = Policy::new(mode, true, true, None);
+        let policy = Policy::new(mode, true, true, true, None);
         for (arguments, read_only) in &actions {
             AgentAction::parse(arguments.clone()).expect("valid production dispatch branch");
             assert_mode_decision(
@@ -124,7 +131,7 @@ fn all_valid_agent_branches_are_classified_from_the_dispatch_parser() {
 fn malformed_agent_arguments_fail_before_policy_approval_or_execution() {
     let missing_member_cancel = json!({"action":"control","command":"cancel"});
     for mode in [ApprovalMode::Ask, ApprovalMode::Auto] {
-        let policy = Policy::new(mode, true, true, None);
+        let policy = Policy::new(mode, true, true, true, None);
         for arguments in [
             json!({"action":"unknown"}),
             json!({"action":"update"}),
@@ -168,6 +175,7 @@ fn approvals_do_not_cache_or_copy_arguments_into_prompts() {
             ApprovalMode::Ask,
             true,
             true,
+            true,
             Some(workspace.path().to_path_buf()),
         );
         for _ in 0..2 {
@@ -191,11 +199,12 @@ fn approvals_do_not_cache_or_copy_arguments_into_prompts() {
 }
 
 #[test]
-fn external_names_cannot_claim_either_builtin_read_only_exemption() {
+fn external_names_cannot_claim_any_builtin_read_only_exemption() {
     for mode in [ApprovalMode::Ask, ApprovalMode::Auto] {
-        let policy = Policy::new(mode, false, false, None);
+        let policy = Policy::new(mode, false, false, false, None);
         for (name, arguments) in [
             ("read", json!({})),
+            ("find_history", json!({})),
             ("agent", json!({"action":"wait","timeout_ms":0})),
             ("agent", json!({"action":"inspect","target":"team"})),
         ] {
@@ -220,8 +229,14 @@ fn cross_workspace_paths_require_approval_in_ask_and_allow_in_auto() {
     #[cfg(unix)]
     std::os::unix::fs::symlink(&sibling, workspace.join("ext-link")).unwrap();
 
-    let ask = Policy::new(ApprovalMode::Ask, true, true, Some(workspace.clone()));
-    let auto = Policy::new(ApprovalMode::Auto, true, true, Some(workspace.clone()));
+    let ask = Policy::new(ApprovalMode::Ask, true, true, true, Some(workspace.clone()));
+    let auto = Policy::new(
+        ApprovalMode::Auto,
+        true,
+        true,
+        true,
+        Some(workspace.clone()),
+    );
 
     // Inside workspace read is allowed without approval in Ask mode.
     assert_eq!(
@@ -290,7 +305,13 @@ fn cross_workspace_paths_require_approval_in_ask_and_allow_in_auto() {
 #[test]
 fn apply_patch_approves_all_targets_without_echoing_content() {
     let root = tempfile::tempdir().unwrap();
-    let ask = Policy::new(ApprovalMode::Ask, true, true, Some(root.path().to_owned()));
+    let ask = Policy::new(
+        ApprovalMode::Ask,
+        true,
+        true,
+        true,
+        Some(root.path().to_owned()),
+    );
     let mut patch = String::from("*** Begin Patch\n");
     for i in 0..13 {
         patch.push_str(&format!("*** Add File: new-{i}\n+private text\n"));

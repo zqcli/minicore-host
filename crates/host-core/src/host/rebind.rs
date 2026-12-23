@@ -7,7 +7,6 @@ use crate::observation::{ObservationEvent, StateEvent};
 use crate::persistence::DiskWriteError;
 use crate::session::{RebindSessionSnapshot, history_projection::estimate_tokens};
 use crate::usage::SessionUsageSink;
-use std::collections::BTreeSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 fn same_native_provider(config: &HostConfig, old: &ModelRef, new: &ModelRef) -> bool {
@@ -259,8 +258,8 @@ impl Host {
         .await?;
         let config = &candidate.config;
         let old = &source.config;
-        let from: BTreeSet<_> = old.tools.iter().map(|t| t.name.clone()).collect();
-        let to: BTreeSet<_> = config.tools.iter().map(|t| t.name.clone()).collect();
+        let from = snapshot.selected_tool_names(&old.model, &old.tools)?;
+        let to = snapshot.selected_tool_names(&config.model, &config.tools)?;
         let source_changed = old.source != config.source;
         let bytes = source.approx_bytes;
         let capacity_status = bytes.map_or(CapacityStatus::Unknown, |b| {
@@ -294,8 +293,14 @@ impl Host {
             target_context_window: candidate.context_window,
             capacity_status,
             tools_diff: RebindToolsDiff {
-                added: to.difference(&from).cloned().collect(),
-                removed: from.difference(&to).cloned().collect(),
+                added: to
+                    .difference(&from)
+                    .map(|name| (*name).to_owned())
+                    .collect(),
+                removed: from
+                    .difference(&to)
+                    .map(|name| (*name).to_owned())
+                    .collect(),
             },
             approval_diff: (old.execution.approval != config.execution.approval).then_some(
                 RebindApprovalDiff {
@@ -482,6 +487,7 @@ impl Reservation {
                 && (matches!(
                     coverage,
                     ExternalHistoryCoverage::Unknown {}
+                        | ExternalHistoryCoverage::CompactHandoff { .. }
                         | ExternalHistoryCoverage::ExplicitTrimmed { .. }
                 ) || bytes.is_some_and(|b| {
                     matches!(

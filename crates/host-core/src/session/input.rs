@@ -7,7 +7,6 @@ const MAX_AUTOMATION_QUEUED_BYTES: usize = 256 * 1024;
 #[derive(Clone)]
 pub(super) struct QueuedInput {
     pub(super) history_scope: Option<HistoryScope>,
-    pub(super) bootstrap_fit: Option<BootstrapFitPolicy>,
     pub(super) received_at: Timestamp,
     pub(super) message: MessageInput,
     pub(super) source: MessageSource,
@@ -159,7 +158,6 @@ impl SessionController {
             caller.source(),
             BindingExpectation::Current {},
             None,
-            None,
         )
     }
     pub(crate) fn send_with_source(
@@ -169,16 +167,8 @@ impl SessionController {
         source: MessageSource,
         binding: BindingExpectation,
         history_scope: Option<HistoryScope>,
-        bootstrap_fit: Option<BootstrapFitPolicy>,
     ) -> Result<MessageAccepted, Fault> {
-        self.send_checked(
-            Some(caller),
-            message,
-            source,
-            binding,
-            history_scope,
-            bootstrap_fit,
-        )
+        self.send_checked(Some(caller), message, source, binding, history_scope)
     }
     pub(crate) fn send_owned(
         self: &Arc<Self>,
@@ -189,7 +179,6 @@ impl SessionController {
             message,
             MessageSource::User {},
             BindingExpectation::Current {},
-            None,
             None,
         )
     }
@@ -236,12 +225,10 @@ impl SessionController {
         source: MessageSource,
         binding: BindingExpectation,
         history_scope: Option<HistoryScope>,
-        bootstrap_fit: Option<BootstrapFitPolicy>,
     ) -> Result<MessageAccepted, Fault> {
         let policy = caller.and_then(CallerContext::automation_policy);
         if let Some(policy) = policy
             && (history_scope.is_some()
-                || bootstrap_fit.is_some()
                 || (message.mode == MessageMode::Steer && !policy.allow_steer)
                 || !matches!(binding, BindingExpectation::Revision { .. })
                 || source.automation_id() != Some(&policy.id))
@@ -284,7 +271,6 @@ impl SessionController {
                 self.prepare_input_locked(&mut state, message, runtime, source, Vec::new())?;
             if initiator {
                 entry.history_scope = history_scope;
-                entry.bootstrap_fit = bootstrap_fit;
             }
             let accepted = self.enqueue_input_locked(&mut state, entry);
             Ok((accepted, Self::labels_from_state(&state)))
@@ -348,7 +334,6 @@ impl SessionController {
         let order = state.inbox.lanes_mut(channel).alloc_order(queue)?;
         Ok(QueuedInput {
             history_scope: None,
-            bootstrap_fit: None,
             delegations,
             received_at: Timestamp::now(),
             message,

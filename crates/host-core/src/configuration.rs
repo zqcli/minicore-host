@@ -96,7 +96,7 @@ impl PreparedHostConfiguration {
         access_key: Option<String>,
     ) -> Result<Self, Fault> {
         let plan = config.validate_candidate()?;
-        Self::from_validated(config, plan, resources, tools, access_key)
+        Self::from_validated(config, plan, resources, tools, access_key, None)
     }
 
     pub(crate) fn from_validated(
@@ -105,6 +105,7 @@ impl PreparedHostConfiguration {
         resources: Arc<dyn ResourceResolver>,
         mut tools: Vec<ToolSpec>,
         access_key: Option<String>,
+        extensions: Option<Arc<ExtensionRegistry>>,
     ) -> Result<Self, Fault> {
         if access_key.as_ref().is_some_and(|key| key.trim().is_empty())
             || config.remote.access_key_env.is_some() != access_key.is_some()
@@ -115,22 +116,19 @@ impl PreparedHostConfiguration {
         }
         tools.sort_by(|a, b| a.name().cmp(b.name()));
         let names: BTreeSet<_> = tools.iter().map(|tool| tool.name().as_str()).collect();
-        if names.len() != tools.len()
-            || names
-                != config
-                    .tools
-                    .iter()
-                    .map(|tool| tool.name.as_str())
-                    .filter(|name| !resources.dormant_tool(name))
-                    .collect()
-        {
+        let expected = crate::runtime_resources::effective_tool_names(
+            &config.tools,
+            extensions.is_some() && config.models.iter().any(|model| model.supports_tools),
+            resources.as_ref(),
+        );
+        if names.len() != tools.len() || names != expected {
             return Err(invalid(
                 "prepared tool declarations differ from configured selections",
             ));
         }
         Ok(Self {
             automation_dispatcher: None,
-            extensions: None,
+            extensions,
             pending_processes: None,
             environment: ToolEnvironmentExclusions::default(),
             credential_names: plan.credentials,
@@ -242,6 +240,26 @@ pub(crate) struct PublishedConfiguration {
     pub(crate) directories: Arc<crate::workspace::WorkspaceDirectories>,
     // Retired only after the real Host shutdown barrier has settled all work.
     pub(crate) resources: Option<Arc<dyn ResourceResolver>>,
+}
+impl PublishedConfiguration {
+    pub(crate) fn selected_tool_names<'a>(
+        &self,
+        model: &minicore_host_protocol::ModelRef,
+        tools: &'a [minicore_host_protocol::ToolBinding],
+    ) -> Result<BTreeSet<&'a str>, Fault> {
+        let resources = ConfigurationOwner::resources(self)?;
+        let intrinsic_find_history = self.extensions.is_some()
+            && self
+                .config
+                .models
+                .iter()
+                .any(|m| &m.model == model && m.supports_tools);
+        Ok(crate::runtime_resources::effective_tool_names(
+            tools,
+            intrinsic_find_history,
+            resources.as_ref(),
+        ))
+    }
 }
 impl ConfigurationOwner {
     pub(crate) fn new(

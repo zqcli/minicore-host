@@ -93,40 +93,40 @@ impl Host {
         c: &CallerContext,
         t: &AgentRef,
     ) -> Result<Vec<ToolSpec>, Fault> {
-        self.selected_tools(c, &self.agent_info(c, t)?.config.session_defaults.tools)
+        let defaults = self.agent_info(c, t)?.config.session_defaults;
+        self.selected_tools(c, &defaults.model, &defaults.tools)
     }
     pub fn tool_list_for_session(
         &self,
         c: &CallerContext,
         t: &SessionTarget,
     ) -> Result<Vec<ToolSpec>, Fault> {
-        self.selected_tools(c, &self.session_info(c, t)?.config.tools)
+        let config = self.session_info(c, t)?.config;
+        self.selected_tools(c, &config.model, &config.tools)
     }
     fn selected_tools(
         &self,
         c: &CallerContext,
+        model: &ModelRef,
         sel: &[ToolBinding],
     ) -> Result<Vec<ToolSpec>, Fault> {
         let snapshot = self.access.read(c, || Ok(self.configuration.snapshot()))?;
-        let resources = ConfigurationOwner::resources(&snapshot)?;
         let avail = &snapshot.tools;
-        let mut res: Vec<_> = sel
-            .iter()
-            .filter(|b| !resources.dormant_tool(&b.name))
-            .map(|b| {
+        snapshot
+            .selected_tool_names(model, sel)?
+            .into_iter()
+            .map(|name| {
                 avail
-                    .binary_search_by(|s| s.name().as_str().cmp(&b.name))
+                    .binary_search_by(|s| s.name().as_str().cmp(name))
                     .map(|index| avail[index].clone())
                     .map_err(|_| {
                         cfg_err(
                             FaultKind::SessionResourceMissing,
-                            format!("selected tool {} is not configured", b.name),
+                            format!("selected tool {name} is not configured"),
                         )
                     })
             })
-            .collect::<Result<_, _>>()?;
-        res.sort_by(|a, b| a.name().cmp(b.name()));
-        Ok(res)
+            .collect()
     }
 
     async fn run_cfg_task<T: Send + 'static>(
