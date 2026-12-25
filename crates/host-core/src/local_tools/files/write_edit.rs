@@ -1,7 +1,7 @@
 #[cfg(windows)]
 use super::windows;
 use super::{
-    EditInput, Failure, PatchInput, WriteInput, canonicalize_best_effort, parse_patch,
+    EditInput, Failure, PatchInput, WriteInput, canonicalize_new_path, parse_patch,
     validate_path_str,
 };
 use crate::local_tools::{Binding, check, completed, failed};
@@ -193,7 +193,7 @@ fn write_target(workspace: &Workspace, path: &str) -> Result<WriteTarget, Failur
         workspace.root().join(path)
     };
     check_writable_file(&candidate)?;
-    let target = canonicalize_best_effort(&candidate);
+    let target = canonicalize_new_path(&candidate)?;
     if target.parent().is_none() {
         return Err(Failure::Invalid("target is not a regular file"));
     }

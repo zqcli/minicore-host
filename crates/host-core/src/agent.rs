@@ -159,8 +159,8 @@ impl AgentOwner {
             .clone()
             .ok_or_else(|| {
                 Fault::new(
-                    FaultKind::HostLifecycleUnavailable,
-                    "Host execution resources were retired",
+                    FaultKind::AgentLifecycleUnavailable,
+                    "Agent execution resources were retired",
                 )
             })
     }

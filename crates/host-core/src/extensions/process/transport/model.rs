@@ -58,16 +58,17 @@ impl Shared {
             #[serde(borrow)]
             event: Option<&'a RawValue>,
         }
-        let Ok(params) = serde_json::from_str::<Params>(params.get()) else {
+        let route = serde_json::from_str::<Params>(params.get())
+            .ok()
+            .and_then(|p| {
+                let id = p.stream_token.parse::<u64>().ok()?;
+                (p.stream_token == id.to_string()).then_some((id, p.event))
+            });
+        let Some((id, raw_event)) = route else {
+            tracing::warn!("discarded model.event with invalid stream_token");
             return;
         };
-        let Ok(id) = params.stream_token.parse::<u64>() else {
-            return;
-        };
-        if params.stream_token != id.to_string() {
-            return;
-        }
-        let event = params.event.and_then(|raw| model::event(raw.get()).ok());
+        let event = raw_event.and_then(|raw| model::event(raw.get()).ok());
         let mut state = self.state.lock().unwrap();
         if let Some(entry) = state.pending.get_mut(&id)
             && entry.started

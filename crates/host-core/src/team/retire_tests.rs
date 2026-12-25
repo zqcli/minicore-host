@@ -155,3 +155,69 @@ async fn failed_drain_keeps_obligation_and_denies_rebind_until_explicit_retry() 
     assert!(team.begin_retire_scope(id, false).is_err());
     assert_eq!(team.begin_retire_scope(id, true).unwrap().handoffs.len(), 1);
 }
+
+#[tokio::test]
+async fn failed_team_cleanup_retains_unreclaimed_member_and_can_retry() {
+    let (manager, scope, spec) = fixture(true);
+    for _ in 0..2 {
+        // The fixture's weak host is unavailable. No reclaim succeeded.
+        assert!(scope.cleanup_members(&manager).await.is_err());
+        let entries = scope.entries();
+        let child = &entries[&spec.child.session_id];
+        assert!(!child.closed && !child.released);
+        drop(entries);
+        assert!(
+            manager
+                .registry()
+                .roots
+                .contains_key(&scope.root.session_id)
+        );
+    }
+}
+
+#[tokio::test]
+async fn late_close_hook_keeps_new_team_and_unrelated_root() {
+    let (manager, old, spec) = fixture(false);
+    old.cleanup_members(&manager).await.unwrap();
+    let (new, _) = manager.install_idle_member(old.root.clone(), spec.child.clone(), false);
+    let independent = SessionRef {
+        agent_id: spec.root.agent_id.clone(),
+        session_id: SessionId::new().unwrap(),
+    };
+    let child = SessionRef {
+        agent_id: spec.root.agent_id.clone(),
+        session_id: SessionId::new().unwrap(),
+    };
+    let (separate, _) = manager.install_idle_member(independent, child, false);
+    manager.on_root_closed(&old);
+    assert!(!new.closing.is_cancelled());
+    assert!(Arc::ptr_eq(
+        &manager.registry().roots[&new.root.session_id],
+        &new
+    ));
+    new.cleanup_members(&manager).await.unwrap();
+    let reg = manager.registry();
+    assert!(!reg.roots.contains_key(&new.root.session_id));
+    assert!(!separate.closing.is_cancelled());
+    assert!(Arc::ptr_eq(
+        &reg.roots[&separate.root.session_id],
+        &separate
+    ));
+}
+
+#[test]
+fn named_team_close_cannot_select_self_or_root() {
+    let (manager, _, spec) = fixture(false);
+    assert_eq!(
+        manager.resolve_close_member(&spec.root, "worker").unwrap(),
+        spec.child
+    );
+    assert_eq!(
+        manager
+            .resolve_close_member(&spec.child, "worker")
+            .unwrap_err()
+            .kind(),
+        Some(FaultKind::SessionInputInvalid)
+    );
+    assert!(manager.resolve_close_member(&spec.child, "root").is_err());
+}

@@ -163,7 +163,11 @@ impl AgentOwner {
             ));
         }
         let children = self.session_handles();
-        if !self.access.host_owned()?.failures_for(&self.id).is_empty() {
+        if self
+            .access
+            .host_owned()?
+            .unavailable_children(&self.id, s.info.mode)
+        {
             return Err(err(
                 FaultKind::AgentDeleteInvalid,
                 "unavailable retained Sessions block deletion",

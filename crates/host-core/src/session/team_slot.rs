@@ -29,7 +29,7 @@ pub(in crate::session) struct TeamSlot {
     pub(in crate::session) member_name: Option<String>,
     pub(in crate::session) is_root_scope: bool,
     pub(in crate::session) root_sealed: bool,
-    pub(in crate::session) root_seal_token: Option<CancellationToken>,
+    pub(in crate::session) root_seal_token: Option<Arc<CancellationToken>>,
     pub(in crate::session) root_close_hook: Option<RootCloseHook>,
     pub(in crate::session) idle_hook: Option<SessionIdleHook>,
     pub(in crate::session) active_child: Option<ActiveChildHook>,
@@ -106,7 +106,7 @@ impl SessionController {
 
     pub(crate) fn bind_root_scope_with_seal_owned(
         &self,
-        seal_token: Option<CancellationToken>,
+        seal_token: Option<Arc<CancellationToken>>,
         on_root_close: RootCloseHook,
     ) -> Result<(), Fault> {
         let delegated = self.is_delegated_owned();
@@ -137,7 +137,13 @@ impl SessionController {
     pub(crate) fn ensure_root_scope_open_local(&self) -> Result<(), Fault> {
         let s = self.lock();
         Self::open(&s)?;
-        if s.lifecycle.deleting || s.team.root_sealed {
+        if s.lifecycle.deleting
+            || s.team.root_sealed
+            || s.team
+                .root_seal_token
+                .as_ref()
+                .is_some_and(|t| t.is_cancelled())
+        {
             return Err(err(
                 FaultKind::SessionLifecycleClosing,
                 "delegation root scope is sealed",
@@ -146,18 +152,18 @@ impl SessionController {
         Ok(())
     }
 
-    pub(crate) fn seal_root_scope_local(&self) -> Result<(), Fault> {
+    pub(crate) fn detach_root_scope(&self, token: &Arc<CancellationToken>) {
         let mut s = self.lock();
-        Self::available(&s)?;
-        if !s.team.is_root_scope {
-            return Err(err(
-                FaultKind::SessionOwnershipMismatch,
-                "Session does not own a root collaboration scope",
-            ));
+        if s.team
+            .root_seal_token
+            .as_ref()
+            .is_some_and(|t| Arc::ptr_eq(t, token))
+        {
+            s.team.is_root_scope = false;
+            s.team.root_seal_token = None;
+            s.team.root_close_hook = None;
+            self.publish(&mut s);
         }
-        s.team.seal_root();
-        self.publish(&mut s);
-        Ok(())
     }
 
     pub(crate) fn sender_facts_owned(&self) -> SessionSenderFacts {

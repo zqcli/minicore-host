@@ -153,7 +153,7 @@ for line in sys.stdin:
             call('turn.delta', channel='text', delta='legacy')
             call('turn.wave_finish', usage=dict(output_tokens=3))
             assert call('turn.try_complete')['completed']
-            write(id=frame['id'], result=dict(continuity_confirmed=True, remote_session_id='remote-A'))
+            write(id=frame['id'], result=dict(delivery='delivered', continuity_confirmed=True, remote_session_id='remote-A'))
             continue
         # A decoder that accepts ['scope-A'] would apply the default timeout.
         # Let it finish normally so this fixture cannot mask the regression.
@@ -181,7 +181,7 @@ for line in sys.stdin:
                 call('turn.remote_creation', action='bind', remote_session_id='remote-A')
                 call('turn.dispatched', rejected=True)
                 witness.sendall(b'!')
-                write(id=frame['id'], result=dict(continuity_confirmed=False))
+                write(id=frame['id'], result=dict(delivery='delivered', continuity_confirmed=False))
                 continue
             if mode == 'drain': gate()
             call('turn.remote_creation', action='bind', remote_session_id=remote_id)
@@ -213,10 +213,10 @@ for line in sys.stdin:
         if mode == 'steering':
             assert 'team_snapshot' not in completed
             witness = signal()
-        result = dict(continuity_confirmed=True, remote_session_id=remote_id)
+        result = dict(delivery='delivered', continuity_confirmed=True, remote_session_id=remote_id)
         if mode in ('uncertain','regression','false_continuity'):
             if mode != 'false_continuity':
-                result = dict(continuity_confirmed=False, remote_session_id=None)
+                result = dict(delivery='delivered', continuity_confirmed=False, remote_session_id=None)
             result['delivery'] = 'not_dispatched' if mode == 'regression' else 'uncertain_or_interrupted'
             witness = signal()
     write(id=frame['id'], result=result)

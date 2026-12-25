@@ -286,10 +286,13 @@ async fn last_close_races_new_session_admission_at_the_agent_boundary() {
                 );
                 close_session(&host, &caller, &current).unwrap();
             }
-            Err(fault) => assert!(matches!(
-                fault.kind(),
-                Some(FaultKind::HostAgentNotFound | FaultKind::AgentLifecycleUnavailable)
-            )),
+            Err(fault) => assert!(
+                matches!(
+                    fault.kind(),
+                    Some(FaultKind::HostAgentNotFound | FaultKind::AgentLifecycleUnavailable)
+                ),
+                "{fault:?}"
+            ),
         }
         until(|| host.agents(&caller).unwrap().is_empty().then_some(())).await;
     }

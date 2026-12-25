@@ -1,7 +1,7 @@
 # Architecture
 
 > - **Purpose**: Workspace module overview, direct ownership hierarchy, crate layering, concurrency boundaries, and core execution invariants.
-> - **Baseline**: `0.26.12` · **Updated**: `2026-12-23`
+> - **Baseline**: `0.26.13` · **Updated**: `2026-12-25`
 > - **Update when**: Adding/splitting crates or major modules, changing lock/ownership boundaries, storage schema, or execution/compaction/usage architecture.
 
 ## Table of Contents
@@ -252,7 +252,7 @@ Consult each crate's `crates/<crate>/README.md` for module-level contracts and
     wakes immediately on any consumable `Steer` input, watched member
     settlement, or timeout while returning live member summaries.
   - `control` supports `command: "cancel"` (`member`, optional `keep_inbox`) and
-    `command: "close"` (`member` or `scope: true`).
+    `command: "close"` (`member` or `scope: true`). Scope close retires the team, not the root Session; explicit root Session close still retires its team.
   - Settled delegation associations retain `terminal_turn_id` alongside the
     first task MessageId. The original tool state and parent result message
     carry this endpoint, including through history replay, so a preview cannot

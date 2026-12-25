@@ -216,10 +216,11 @@ fn render_session_context(
     capability: &TurnCapability,
     scopes: &TeamManager,
 ) -> (String, bool) {
-    let infos = capability.agent_infos().unwrap_or_default();
+    let infos = capability.agent_infos();
     let self_agent = infos
-        .iter()
-        .find(|info| info.id == source.session.agent_id)
+        .as_ref()
+        .ok()
+        .and_then(|infos| infos.iter().find(|info| info.id == source.session.agent_id))
         .map(agent_selector)
         .unwrap_or_else(|| source.session.agent_id.as_str().to_owned());
     let delegation = scopes.member_prompt_snapshot(&source.session);
@@ -232,9 +233,17 @@ fn render_session_context(
     payload.insert("agent_id".into(), json!(source.session.agent_id));
     payload.insert("session_id".into(), json!(source.session.session_id));
     if include_catalog {
-        let available = crate::team::available_agents_from_infos(&infos, &source.session.agent_id);
         payload.insert("available_models".into(), json!(models));
-        payload.insert("available_agents".into(), json!(available));
+        match infos {
+            Ok(infos) => {
+                let available =
+                    crate::team::available_agents_from_infos(&infos, &source.session.agent_id);
+                payload.insert("available_agents".into(), json!(available));
+            }
+            Err(_) => {
+                payload.insert("available_agents".into(), Value::Null);
+            }
+        }
     }
     let is_delegated = delegation.is_some();
     if let Some(snapshot) = delegation {

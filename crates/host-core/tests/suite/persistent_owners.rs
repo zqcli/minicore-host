@@ -309,7 +309,7 @@ async fn damaged_session_metadata_does_not_hide_healthy_sibling() {
         .join("session.json");
     let mut damaged: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&bad).unwrap()).unwrap();
-    damaged["data"]["effective_config"] = serde_json::json!({});
+    damaged["data"]["effective_config"] = serde_json::json!({"private-key-not-for-logs":42});
     let damaged = serde_json::to_vec(&damaged).unwrap();
     std::fs::write(&bad, &damaged).unwrap();
     let (resources, _) = resources();
@@ -326,6 +326,10 @@ async fn damaged_session_metadata_does_not_hide_healthy_sibling() {
     let failures = host.session_load_failures(&caller, &agent).unwrap();
     assert_eq!(failures.len(), 1);
     assert_eq!(failures[0].session_id, ids[0]);
+    assert_eq!(
+        failures[0].fault.message(),
+        format!("sessions/{}/session.json: invalid session metadata", ids[0])
+    );
     assert!(
         host.send(&caller, SendMessage::new(input("no redirect"), &ids[0]))
             .is_err()
@@ -1403,27 +1407,72 @@ async fn review_check_restart_uses_saved_context_with_fresh_turn_and_load() {
     assert!(serialized.contains("fixture response"));
 }
 
-#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn unsafe_session_directory_blocks_startup_without_guessing_ownership() {
-    use std::os::unix::fs::PermissionsExt;
-    let directory = tempfile::tempdir().unwrap();
-    let (_, _, ids) = seed(directory.path());
-    let bad = directory.path().join("sessions").join(ids[0].as_str());
-    let before = std::fs::read(directory.path().join("host.json")).unwrap();
-    let metadata = std::fs::read(bad.join("session.json")).unwrap();
-    std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o777)).unwrap();
-    let (resources, _) = resources();
-    assert!(
-        Host::open_persistent(directory.path(), settings("ignored"), resources)
+async fn unsafe_session_directory_or_metadata_is_isolated_without_guessing_ownership() {
+    for part in ["", "/session.json"] {
+        let directory = tempfile::tempdir().unwrap();
+        let (host_id, agent_id, ids) = seed(directory.path());
+        let bad = directory.path().join("sessions").join(ids[0].as_str());
+        let before = std::fs::read(directory.path().join("host.json")).unwrap();
+        let metadata = std::fs::read(bad.join("session.json")).unwrap();
+        let entry = if part.is_empty() {
+            bad.clone()
+        } else {
+            bad.join("session.json")
+        };
+        crate::storage::set_mode(&entry, if part.is_empty() { 0o777 } else { 0o666 });
+        let (resources, _) = resources();
+        let host = Host::open_persistent(directory.path(), settings("ignored"), resources)
             .await
-            .is_err()
-    );
-    assert_eq!(
-        std::fs::read(directory.path().join("host.json")).unwrap(),
-        before
-    );
-    assert_eq!(std::fs::read(bad.join("session.json")).unwrap(), metadata);
+            .unwrap();
+        let connection = host.connect().unwrap();
+        let caller = connection.caller();
+        let agent = AgentRef {
+            host_id,
+            agent_id: agent_id.clone(),
+        };
+        assert!(
+            host.session_load_failures(&caller, &agent)
+                .unwrap()
+                .is_empty()
+        );
+        let fault = host
+            .send(&caller, SendMessage::new(input("unavailable"), &ids[0]))
+            .unwrap_err();
+        assert_eq!(fault.kind(), Some(FaultKind::SessionHistoryLoadFailed));
+        assert!(
+            fault
+                .message()
+                .contains(&format!("sessions/{}{part}", ids[0]))
+        );
+        // An unreadable binding must not allow a partial cascade or stop a healthy sibling.
+        let fault = host
+            .agent_delete(
+                &caller,
+                AgentDeleteRequest {
+                    target: agent,
+                    operation_id: OperationId::new().unwrap(),
+                    scope: AgentDeleteScope::Sessions {
+                        session_ids: vec![ids[1].clone()],
+                        close: true,
+                    },
+                },
+            )
+            .unwrap_err();
+        assert_eq!(fault.kind(), Some(FaultKind::AgentDeleteInvalid));
+        let good = SessionRef {
+            agent_id,
+            session_id: ids[1].clone(),
+        };
+        host.send(&caller, SendMessage::new(input("healthy"), good.clone()))
+            .unwrap();
+        completed(&host, &caller, &good).await;
+        assert_eq!(
+            std::fs::read(directory.path().join("host.json")).unwrap(),
+            before
+        );
+        assert_eq!(std::fs::read(bad.join("session.json")).unwrap(), metadata);
+    }
 }
 
 #[test]

@@ -5,13 +5,15 @@ use minicore_host_protocol::*;
 use std::{collections::VecDeque, sync::Arc};
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard};
 
+type ScopeOperationLease = (Arc<TeamScope>, OwnedRwLockReadGuard<()>);
+
 #[derive(Default)]
 pub(super) struct ScopeWork {
     pub delivering: usize,
     pub reclaiming: usize,
     pub pending: VecDeque<Arc<PendingHandoff>>,
-    failed_reclaims: Vec<SessionRef>,
-    retiring: bool,
+    pub(super) failed_reclaims: Vec<SessionRef>,
+    pub(super) retiring: bool,
 }
 
 pub(super) struct PendingHandoff {
@@ -56,6 +58,7 @@ impl TeamManager {
         if !succeeded {
             work.failed_reclaims.push(child);
         }
+        scope.state_changed.notify_waiters();
     }
 }
 
@@ -142,7 +145,7 @@ impl TeamManager {
     pub(super) fn operation_lease(
         &self,
         cap: &TurnCapability,
-    ) -> Result<Option<OwnedRwLockReadGuard<()>>, Fault> {
+    ) -> Result<Option<ScopeOperationLease>, Fault> {
         let caller = &cap.source().session;
         let (scope, lease) = {
             let reg = self.registry();
@@ -159,7 +162,7 @@ impl TeamManager {
             return Err(closed());
         }
         scope.ensure_open()?;
-        Ok(Some(lease))
+        Ok(Some((scope, lease)))
     }
 
     pub(crate) fn rebind_scope_blockers(

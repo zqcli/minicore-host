@@ -187,6 +187,20 @@ impl<'a> Assembler<'a> {
                 }
                 Ok(None)
             }
+            ModelEvent::ToolCallArgumentsSnapshot {
+                tool_call_id,
+                arguments,
+            } => {
+                let tool = self.tool_mut(&tool_call_id)?;
+                if tool.call.is_some() {
+                    return Err(assembler_error(
+                        ModelErrorKind::InvalidProviderResponse,
+                        "invalid model provider response (arguments snapshot after tool call end)",
+                    ));
+                }
+                tool.arguments_text = arguments;
+                Ok(None)
+            }
             ModelEvent::ToolCallEnd { tool_call_id } => {
                 let tool = self.tool_mut(&tool_call_id)?;
                 if tool.call.is_some() || tool.arguments_text.is_empty() {

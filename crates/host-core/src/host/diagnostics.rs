@@ -14,7 +14,7 @@ diagnostic_events! {
     const AGENT_REMOVED: (Level::INFO, Scope::Host, "host.owner", "host.agent_removed", "Host removed its retired Agent from the direct owner index", ["mode", "phase"]);
     const SHUTDOWN_FAILED: (Level::ERROR, Scope::Host, "host.owner", "host.shutdown_failed", "Host could not join its owned shutdown work", ["mode", "phase"]);
     const HOST_READY: (Level::INFO, Scope::Host, "host.owner", "host.ready", "Host initialized and ready", ["mode", "agents_loaded", "agents_failed", "sessions_loaded", "sessions_failed", "models_count", "tools_count"]);
-    const RECOVERY_ITEM_FAILED: (Level::ERROR, Scope::Host, "host.owner", "host.recovery_item_failed", "Persisted Agent record could not be loaded during Host startup", ["item_kind"]);
+    const RECOVERY_ITEM_FAILED: (Level::ERROR, Scope::Host, "host.owner", "host.recovery_item_failed", "Persisted object could not be loaded during Host startup", ["item_kind", "storage_issue"]);
     const RELOAD_STARTED: (Level::INFO, Scope::Host, "host.config", "host.reload_started", "Host configuration reload accepted", ["expected_revision"]);
     const RELOAD_RESTART_REQUIRED: (Level::WARN, Scope::Host, "host.config", "host.reload_restart_required", "Host configuration reload requires a process restart", ["config_revision", "fields"]);
     const RELOAD_FAILED: (Level::ERROR, Scope::Host, "host.config", "host.reload_failed", "Host configuration reload failed; previous configuration remains active", ["config_revision", "save_failed"]);
@@ -134,6 +134,15 @@ impl Host {
     }
     pub(super) fn recovery_item_failed_record(&self, aid: &AgentId, f: &Fault) -> Record {
         rec!(RECOVERY_ITEM_FAILED, self.d(None, Some(aid)).fault(f), "item_kind" => "agent")
+    }
+    pub(super) fn unassigned_session_failed_record(&self, id: &SessionId, f: &Fault) -> Record {
+        let data = EventData::default()
+            .context(Context {
+                session_id: Some(id.clone()),
+                ..self.diagnostic_context()
+            })
+            .fault(f);
+        rec!(RECOVERY_ITEM_FAILED, data, "item_kind" => "session", "storage_issue" => f.message())
     }
     pub(super) fn reload_started_record(
         &self,

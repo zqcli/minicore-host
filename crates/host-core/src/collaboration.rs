@@ -112,6 +112,18 @@ impl TeamHostHandle {
         self.host()?.reclaim_ephemeral_if_idle_owned(target).await
     }
 
+    pub(crate) fn detach_root_scope(
+        &self,
+        target: &SessionRef,
+        token: &Arc<tokio_util::sync::CancellationToken>,
+    ) {
+        if let Ok(host) = self.host()
+            && let Some(session) = host.session_owned(target)
+        {
+            session.detach_root_scope(token);
+        }
+    }
+
     pub(crate) fn bind_idle_hook(&self, target: &SessionRef, hook: SessionIdleHook) {
         if let Ok(host) = self.host()
             && let Some(session) = host.session_owned(target)

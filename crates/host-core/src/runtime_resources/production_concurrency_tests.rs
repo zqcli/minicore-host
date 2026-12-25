@@ -387,7 +387,7 @@ for line in sys.stdin:
         assert 'result' in json.loads(sys.stdin.readline())
         write(id='done', method='turn.try_complete', params=dict(callback_token=p['callback_token']))
         assert json.loads(sys.stdin.readline())['result']['completed']
-        result = dict(continuity_confirmed=False)
+        result = dict(delivery='delivered', continuity_confirmed=False)
     write(id=frame['id'], result=result)
 "#;
     let builder = HostResourceBuilder::builtins().unwrap();

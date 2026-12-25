@@ -13,7 +13,7 @@ diagnostic_events! {
     const DELEGATION_SETTLE_FAILED: (Level::ERROR, Scope::Session, "agent.delegation", "delegation.settle_failed", "Delegated member settlement failed", ["delegation_name", "delegated_by", "delegated_by_agent", "delegation_root", "depth", "temporary", "outcome", "delivered", "scope_closed", "duration_ms"]);
     const DELEGATION_CAPACITY_REJECTED: (Level::WARN, Scope::Session, "agent.delegation", "delegation.capacity_rejected", "Delegation rejected because active team capacity limit was reached", ["delegation_name", "delegation_root", "active_members", "max_members"]);
     const DELEGATION_MEMORY_EVICTED: (Level::WARN, Scope::Session, "agent.delegation", "delegation.memory_evicted", "Settled temporary delegated Session evicted by LRU retention cap", ["delegation_name", "delegated_by", "retained_limit", "closed_ok"]);
-    const DELEGATION_SCOPE_CLOSE_FAILED: (Level::ERROR, Scope::Session, "agent.delegation", "delegation.scope_close_failed", "Background delegation scope root close failed");
+    const DELEGATION_SCOPE_CLOSE_FAILED: (Level::ERROR, Scope::Session, "agent.delegation", "delegation.scope_close_failed", "Delegation team cleanup failed");
     const DELEGATION_WAIT_STARTED: (Level::DEBUG, Scope::Turn, "agent.delegation", "delegation.wait_started", "Agent wait tool started waiting", ["targets_count", "watch_children", "timeout_ms"]);
     const DELEGATION_WAIT_FINISHED: (Level::DEBUG, Scope::Turn, "agent.delegation", "delegation.wait_finished", "Agent wait tool finished waiting", ["targets_count", "watch_children", "wake_reason", "duration_ms"]);
 }
@@ -157,7 +157,7 @@ pub(crate) fn delegation_scope_close_failed(
     hid: &HostId,
     hinc: &HostIncarnation,
     root: &SessionRef,
-    op: &OperationId,
+    op: Option<&OperationId>,
     fault: &Fault,
 ) {
     DELEGATION_SCOPE_CLOSE_FAILED.emit(|| {
@@ -166,7 +166,7 @@ pub(crate) fn delegation_scope_close_failed(
             host_incarnation: Some(hinc.clone()),
             agent_id: Some(root.agent_id.clone()),
             session_id: Some(root.session_id.clone()),
-            operation_id: Some(op.clone()),
+            operation_id: op.cloned(),
             ..Context::default()
         };
         EventData::default().context(ctx).fault(fault)

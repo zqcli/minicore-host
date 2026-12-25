@@ -56,14 +56,15 @@ impl TeamManager {
                 let depth = entry.depth;
                 let ms = u64::try_from(entry.started_at.elapsed().as_millis()).ok();
                 entry.active_spec = None;
-                entry.closed = scope_closed || settlement.closed;
+                entry.closed = settlement.closed;
                 entry.last_outcome = Some(outcome_str.clone());
                 entry.finished_at_ms = Some(now_unix_ms());
                 entry.delivered = None;
                 entry.result_preview = preview;
                 if spec.temporary
                     && !settlement.closed
-                    && (scope_closed || self.retained_temporary_limit == 0)
+                    && !scope_closed
+                    && self.retained_temporary_limit == 0
                 {
                     entry.released = true;
                     entry.closed = true;
@@ -91,7 +92,11 @@ impl TeamManager {
                 reg.prune_retired_lru();
                 reg.retained_lru
                     .retain(|(_, s)| s.session_id != spec.child.session_id);
-                if immediate_evict.is_none() && spec.temporary && !settlement.closed {
+                if !scope_closed
+                    && immediate_evict.is_none()
+                    && spec.temporary
+                    && !settlement.closed
+                {
                     reg.retained_lru
                         .push_back((Arc::downgrade(scope), spec.child.clone()));
                     needs_lru_pass = reg.retained_lru.len() > self.retained_temporary_limit;
@@ -104,7 +109,7 @@ impl TeamManager {
             return;
         };
 
-        if immediate_evict.is_none() && spec.temporary && !settlement.closed {
+        if !scope_closed && immediate_evict.is_none() && spec.temporary && !settlement.closed {
             let manager = Arc::downgrade(self);
             scope.host_handle.bind_idle_hook(
                 &spec.child,
@@ -292,6 +297,7 @@ impl TeamManager {
                 }
             };
 
+            scope.state_changed.notify_waiters();
             if let Some(ok) = emit_evicted {
                 diagnostics::delegation_memory_evicted(
                     &scope.host_handle.host_id,

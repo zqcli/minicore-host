@@ -76,8 +76,8 @@ impl TeamManager {
         caller: &SessionRef,
         cap: &TurnCapability,
     ) -> Result<Value, Fault> {
-        let agents_list = available_agents(cap).unwrap_or_default();
-        let models_list = cap.available_models().unwrap_or_default();
+        let agents_list = available_agents(cap)?;
+        let models_list = cap.available_models()?;
         let limit = cap.max_active_team_members()?;
         let (scope, used) = {
             let reg = self.registry();
@@ -106,7 +106,12 @@ impl TeamManager {
         let self_e = members
             .iter()
             .find(|m| m.session_id == caller.session_id)
-            .unwrap_or(&members[0]);
+            .ok_or_else(|| {
+                Fault::new(
+                    FaultKind::SessionOwnershipMismatch,
+                    "caller is not in its team",
+                )
+            })?;
         let parent_val = self_e
             .parent_session_id
             .as_ref()

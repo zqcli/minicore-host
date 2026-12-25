@@ -180,6 +180,20 @@ impl TeamManager {
             .ok_or_else(|| unknown_member_fault(&known_names(&entries)))
     }
 
+    pub(super) fn resolve_close_member(
+        &self,
+        caller: &SessionRef,
+        member: &str,
+    ) -> Result<SessionRef, Fault> {
+        let target = self.resolve_member_session(caller, member)?;
+        if target.session_id == caller.session_id {
+            return Err(super::action::invalid(
+                "a team member cannot close its own session",
+            ));
+        }
+        Ok(target)
+    }
+
     pub(crate) fn resolve_wait_targets(
         &self,
         caller: &SessionRef,

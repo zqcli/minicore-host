@@ -141,7 +141,7 @@ pub(super) enum SlotBody {
     Tool {
         call_id: ToolCallId,
         name: ToolName,
-        arguments_emitted: bool,
+        arguments_closed: bool,
     },
     WebSearch {
         emitted_phase: WebSearchPhase,
@@ -242,14 +242,8 @@ impl Decoder {
                     .ok_or("output_item.done missing item object")?;
                 self.finish_item(index, item, pending)
             }
-            "response.output_text.delta" => {
-                self.message_delta(&obj, false, pending);
-                Ok(())
-            }
-            "response.refusal.delta" => {
-                self.message_delta(&obj, true, pending);
-                Ok(())
-            }
+            "response.output_text.delta" => self.message_delta(&obj, false, pending),
+            "response.refusal.delta" => self.message_delta(&obj, true, pending),
             "response.reasoning_text.delta" => {
                 self.reasoning_delta(&obj, false, pending);
                 Ok(())
@@ -285,7 +279,24 @@ impl Decoder {
                 Ok(())
             }
             "response.function_call_arguments.done" => {
-                self.arguments_done(&obj, pending);
+                if let Some(Slot {
+                    id,
+                    body:
+                        SlotBody::Tool {
+                            call_id,
+                            arguments_closed,
+                            ..
+                        },
+                    ..
+                }) = self.active_slot_mut(&obj)
+                    && obj
+                        .get("item_id")
+                        .and_then(Value::as_str)
+                        .is_none_or(|item_id| item_id == id.as_str())
+                {
+                    *arguments_closed = true;
+                    emit_tool_args_snapshot(call_id, &mut obj, pending)?;
+                }
                 Ok(())
             }
             _ => Ok(()),
@@ -302,24 +313,25 @@ impl Decoder {
         obj: &Map<String, Value>,
         refusal: bool,
         pending: &mut VecDeque<ModelEvent>,
-    ) {
+    ) -> Result<(), &'static str> {
         let Some(delta) = obj
             .get("delta")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         else {
-            return;
+            return Ok(());
         };
         let content_index = wire::optional_usize(obj, "content_index").unwrap_or(0);
         let Some(slot) = self.active_slot_mut(obj) else {
-            return;
+            return Ok(());
         };
         if let SlotBody::Message { emitted, parts, .. } = &mut slot.body {
-            wire::append_message_delta(parts, content_index, refusal, delta);
+            wire::append_message_delta(parts, content_index, refusal, delta)?;
             *emitted = true;
             self.refusal |= refusal;
             pending.push_back(ModelEvent::text_delta(delta));
         }
+        Ok(())
     }
 
     fn reasoning_delta(
@@ -463,47 +475,33 @@ impl Decoder {
         };
         if let SlotBody::Tool {
             call_id,
-            arguments_emitted,
+            arguments_closed: false,
             ..
-        } = &mut slot.body
+        } = &slot.body
         {
-            *arguments_emitted = true;
             pending.push_back(ModelEvent::tool_call_arguments_delta(
                 call_id.clone(),
                 delta,
             ));
         }
     }
-
-    fn arguments_done(&mut self, obj: &Map<String, Value>, pending: &mut VecDeque<ModelEvent>) {
-        let args = obj.get("arguments").and_then(Value::as_str);
-        let Some(slot) = self.active_slot_mut(obj) else {
-            return;
-        };
-        if let SlotBody::Tool {
-            call_id,
-            arguments_emitted,
-            ..
-        } = &mut slot.body
-        {
-            emit_tool_args(call_id, arguments_emitted, args, pending);
-        }
-    }
 }
 
-pub(super) fn emit_tool_args(
+fn emit_tool_args_snapshot(
     call_id: &ToolCallId,
-    arguments_emitted: &mut bool,
-    args: Option<&str>,
+    raw: &mut Map<String, Value>,
     pending: &mut VecDeque<ModelEvent>,
-) {
-    if !*arguments_emitted
-        && let Some(args) = args
-        && !args.is_empty()
-    {
-        *arguments_emitted = true;
-        pending.push_back(ModelEvent::tool_call_arguments_delta(call_id.clone(), args));
+) -> Result<(), &'static str> {
+    if let Some(value) = raw.remove("arguments") {
+        let Value::String(arguments) = value else {
+            return Err("function call arguments must be a string");
+        };
+        pending.push_back(ModelEvent::ToolCallArgumentsSnapshot {
+            tool_call_id: call_id.clone(),
+            arguments,
+        });
     }
+    Ok(())
 }
 
 fn is_consumed_event(kind: &str) -> bool {

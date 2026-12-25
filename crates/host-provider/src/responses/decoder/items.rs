@@ -10,7 +10,7 @@ use minicore_host_runtime::{
 };
 use serde_json::{Map, Value};
 
-use super::{Decoder, Slot, SlotBody, emit_tool_args};
+use super::{Decoder, Slot, SlotBody, emit_tool_args_snapshot};
 use crate::responses::wire::{self, Content, Item};
 
 impl Decoder {
@@ -158,14 +158,8 @@ impl Decoder {
             tool_call_id: call_id.clone(),
             tool_name: name.clone(),
         });
-        let mut arguments_emitted = false;
-        if !from_done {
-            emit_tool_args(
-                &call_id,
-                &mut arguments_emitted,
-                item.arguments.as_deref(),
-                pending,
-            );
+        if !from_done && let Some(args) = item.arguments.filter(|s| !s.is_empty()) {
+            pending.push_back(ModelEvent::tool_call_arguments_delta(call_id.clone(), args));
         }
         self.slots.insert(
             index,
@@ -176,7 +170,7 @@ impl Decoder {
                 body: SlotBody::Tool {
                     call_id,
                     name,
-                    arguments_emitted,
+                    arguments_closed: false,
                 },
             },
         );
@@ -186,7 +180,7 @@ impl Decoder {
     pub(super) fn finish_item(
         &mut self,
         index: usize,
-        raw: Map<String, Value>,
+        mut raw: Map<String, Value>,
         pending: &mut VecDeque<ModelEvent>,
     ) -> Result<(), &'static str> {
         let from_done = !self.slots.contains_key(&index);
@@ -238,7 +232,7 @@ impl Decoder {
                     native,
                 } = &mut slot.body
                 {
-                    emit_unemitted_message(parts, &item, emitted, &mut self.refusal, pending);
+                    emit_unemitted_message(parts, &item, emitted, &mut self.refusal, pending)?;
                     wire::merge_message_snapshot(native, parts, item);
                 }
                 slot.incomplete = incomplete;
@@ -252,19 +246,9 @@ impl Decoder {
                     _ => return Err("unexpected function_call terminal status"),
                 };
                 let slot = self.slots.get_mut(&index).expect("tool slot");
-                if let SlotBody::Tool {
-                    call_id,
-                    name,
-                    arguments_emitted,
-                } = &mut slot.body
-                {
+                if let SlotBody::Tool { call_id, name, .. } = &slot.body {
                     check_tool_identity(&raw, call_id, name)?;
-                    emit_tool_args(
-                        call_id,
-                        arguments_emitted,
-                        raw.get("arguments").and_then(Value::as_str),
-                        pending,
-                    );
+                    emit_tool_args_snapshot(call_id, &mut raw, pending)?;
                 }
                 slot.incomplete = incomplete;
                 slot.done = true;
@@ -369,7 +353,7 @@ pub(super) fn emit_unemitted_message(
     emitted: &mut bool,
     refusal: &mut bool,
     pending: &mut VecDeque<ModelEvent>,
-) {
+) -> Result<(), &'static str> {
     for (idx, part) in item
         .content
         .as_deref()
@@ -380,28 +364,22 @@ pub(super) fn emit_unemitted_message(
         let Some(text) = part.text().filter(|t| !t.is_empty()) else {
             continue;
         };
-        let already_emitted = parts
-            .get(&idx)
-            .and_then(Content::text)
-            .is_some_and(|t| !t.is_empty());
-        if already_emitted {
-            continue;
-        }
         let is_refusal = part.kind == "refusal";
-        if is_refusal {
-            *refusal = true;
-        }
         let entry = parts
             .entry(idx)
             .or_insert_with(|| wire::empty_message_part(is_refusal));
-        if entry.kind == part.kind && entry.text().is_none_or(str::is_empty) {
-            wire::push_part_text(entry, is_refusal, text);
-        } else if entry.kind != part.kind {
-            *entry = part.clone();
+        if entry.kind != part.kind {
+            return Err("message content_index changed part type");
         }
+        if entry.text().is_some_and(|t| !t.is_empty()) {
+            continue;
+        }
+        *refusal |= is_refusal;
+        wire::push_part_text(entry, is_refusal, text);
         *emitted = true;
         pending.push_back(ModelEvent::text_delta(text));
     }
+    Ok(())
 }
 
 pub(super) fn update_web_search(

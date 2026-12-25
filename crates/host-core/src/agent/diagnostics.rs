@@ -7,7 +7,7 @@ use tracing::Level;
 diagnostic_events! {
     const SESSION_REMOVED: (Level::INFO, Scope::Agent, "agent.owner", "agent.session_removed", "Agent removed its retired Session from the direct owner index", ["mode", "phase"]);
     const RESOURCE_RELEASE_FAILED: (Level::ERROR, Scope::Agent, "agent.owner", "agent.resource_release_failed", "Agent could not finish its owned resource release", ["mode", "phase"]);
-    const RECOVERY_ITEM_FAILED: (Level::ERROR, Scope::Agent, "agent.owner", "agent.recovery_item_failed", "Persisted Session record could not be loaded during Agent startup", ["item_kind"]);
+    const RECOVERY_ITEM_FAILED: (Level::ERROR, Scope::Agent, "agent.owner", "agent.recovery_item_failed", "Persisted Session record could not be loaded during Agent startup", ["item_kind", "storage_issue"]);
     const SESSION_CLOSE_FAILED: (Level::ERROR, Scope::Session, "agent.owner", "session.close_failed", "Agent owner could not finish closing Session", ["phase"]);
     const SESSION_DELETE_ACCEPTED: (Level::INFO, Scope::Session, "agent.owner", "session.delete_accepted", "Agent owner accepted Session deletion", ["mode", "close"]);
     const SESSION_DELETE_FINISHED: (Level::INFO, Scope::Session, "agent.owner", "session.delete_finished", "Agent owner completed Session deletion", ["mode"]);
@@ -158,7 +158,7 @@ impl AgentOwner {
         )
     }
     pub(crate) fn recovery_item_failed_record(&self, id: &SessionId, f: &Fault) -> Record {
-        rec!(RECOVERY_ITEM_FAILED, self.d(Some(id), None).fault(f), "item_kind" => "session")
+        rec!(RECOVERY_ITEM_FAILED, self.d(Some(id), None).fault(f), "item_kind" => "session", "storage_issue" => f.message())
     }
     pub(super) fn session_close_failed_record(
         &self,

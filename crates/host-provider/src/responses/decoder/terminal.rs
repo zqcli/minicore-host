@@ -6,7 +6,7 @@ use minicore_host_runtime::model::{ModelEvent, ProviderReplay};
 use serde_json::{Map, Value};
 
 use super::{
-    Decoder, SlotBody, emit_tool_args,
+    Decoder, SlotBody, emit_tool_args_snapshot,
     items::{check_tool_identity, emit_unemitted_message, update_web_search},
 };
 use crate::responses::{
@@ -75,7 +75,7 @@ impl Decoder {
                         !in_completed,
                         "invalid message item in terminal output",
                     )?;
-                    emit_unemitted_message(parts, &item, emitted, &mut self.refusal, pending);
+                    emit_unemitted_message(parts, &item, emitted, &mut self.refusal, pending)?;
                     wire::merge_message_snapshot(native, parts, item);
                 }
                 SlotBody::Reasoning {
@@ -104,11 +104,7 @@ impl Decoder {
                     }
                 }
                 SlotBody::Reasoning { native: None, .. } => {}
-                SlotBody::Tool {
-                    call_id,
-                    name,
-                    arguments_emitted,
-                } => {
+                SlotBody::Tool { call_id, name, .. } => {
                     check_tool_identity(&obj, call_id, name)?;
                     if in_completed
                         && obj
@@ -118,12 +114,7 @@ impl Decoder {
                     {
                         return Err("unfinished function_call in terminal output");
                     }
-                    emit_tool_args(
-                        call_id,
-                        arguments_emitted,
-                        obj.get("arguments").and_then(Value::as_str),
-                        pending,
-                    );
+                    emit_tool_args_snapshot(call_id, &mut obj, pending)?;
                 }
                 SlotBody::WebSearch { .. } | SlotBody::Ignored => {}
             }

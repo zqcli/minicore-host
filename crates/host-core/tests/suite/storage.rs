@@ -20,7 +20,8 @@ mod tree_index_tests;
 #[path = "../../src/storage/testing/read.rs"]
 mod history_fixture;
 use history_fixture::read_history_bytes;
-use test_support::{set_mode, symlink};
+pub(super) use test_support::set_mode;
+use test_support::symlink;
 
 fn inline_host<C>(record: &HostRecord<C>) -> &C {
     match &record.data.configuration {
@@ -254,7 +255,7 @@ fn stable_identity_discovery_and_atomic_object_roundtrip() {
     assert_eq!(f.root.load_host::<HostConfig>().unwrap().unwrap().id, id);
     assert_eq!(f.host.list_agents().unwrap(), vec![f.agent.id().clone()]);
     assert_eq!(
-        f.agent.list_sessions().unwrap(),
+        f.agent.list_sessions().unwrap().sessions,
         vec![f.session.id().clone()]
     );
     let mut record = f.agent.load().unwrap();
@@ -917,7 +918,7 @@ fn journal_write_failure_probe() {
         StorageMode::Persistent,
     );
     let session = host.session(
-        agent.list_sessions().unwrap().remove(0),
+        agent.list_sessions().unwrap().sessions.remove(0),
         StorageMode::Persistent,
     );
     let mut journal = session.open_journal().unwrap();
@@ -980,7 +981,7 @@ fn real_os_partial_history_write_rolls_back_partial_tail() {
         StorageMode::Persistent,
     );
     let session = host.session(
-        agent.list_sessions().unwrap().remove(0),
+        agent.list_sessions().unwrap().sessions.remove(0),
         StorageMode::Persistent,
     );
     assert!(session.read_history().unwrap().records.is_empty());
@@ -1091,7 +1092,13 @@ fn broken_session_does_not_block_agent_record_or_healthy_sibling_initialization(
     let broken = serde_json::to_vec(&broken).unwrap();
     fs::write(&metadata, &broken).unwrap();
     assert_eq!(f.agent.load().unwrap(), agent);
-    assert!(f.agent.list_sessions().unwrap().contains(healthy.id()));
+    assert!(
+        f.agent
+            .list_sessions()
+            .unwrap()
+            .sessions
+            .contains(healthy.id())
+    );
     assert!(healthy.load().is_ok());
     assert!(f.session.load().is_err());
     assert_eq!(fs::read(&metadata).unwrap(), broken);
@@ -1099,7 +1106,13 @@ fn broken_session_does_not_block_agent_record_or_healthy_sibling_initialization(
     fs::remove_file(f.history_path()).unwrap();
     assert_eq!(f.agent.load().unwrap(), agent);
     assert!(f.session.load().is_err());
-    assert!(f.agent.list_sessions().unwrap().contains(healthy.id()));
+    assert!(
+        f.agent
+            .list_sessions()
+            .unwrap()
+            .sessions
+            .contains(healthy.id())
+    );
     assert!(healthy.load().is_ok());
     assert!(!f.history_path().exists());
 }
@@ -1198,7 +1211,10 @@ fn unsafe_session_owner_discovery_fails_without_following_links_or_modifying_sib
             ),
             "{kind:?}"
         );
-        assert!(f.agent.list_sessions().is_err());
+        let listing = f.agent.list_sessions().unwrap();
+        assert_eq!(listing.sessions, vec![healthy.id().clone()]);
+        assert_eq!(listing.unassigned_count, 1);
+        assert!(f.agent.delete_empty().is_err());
         assert!(
             matches!(f.session.load(), Err(StorageError::UnsafePath { .. })),
             "{kind:?}"
@@ -1302,7 +1318,10 @@ fn unsafe_child_agent_entries_are_isolated_without_following_links() {
         };
         assert_eq!(fs::read(preserved).unwrap(), original);
         assert!(healthy.load_record().is_ok());
-        assert_eq!(healthy.list_sessions().unwrap(), vec![session.id().clone()]);
+        assert_eq!(
+            healthy.list_sessions().unwrap().sessions,
+            vec![session.id().clone()]
+        );
         assert_healthy_session_can_persist(&session);
     }
 }
@@ -1541,7 +1560,7 @@ fn flat_session_admission_never_overwrites_another_agents_record_or_an_empty_res
         before
     );
     assert_eq!(fs::read(f.history_path()).unwrap(), b"");
-    assert!(other.list_sessions().unwrap().is_empty());
+    assert!(other.list_sessions().unwrap().sessions.is_empty());
     assert!(
         f.root
             .canonical_path()

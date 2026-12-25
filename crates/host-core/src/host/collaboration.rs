@@ -21,16 +21,6 @@ impl Host {
         }
         Ok(session)
     }
-    pub(crate) fn seal_root_scope_owned(
-        &self,
-        c: &CallerContext,
-        root: &SessionRef,
-    ) -> Result<(), Fault> {
-        let s = self.collaboration_session(c, root)?;
-        self.access
-            .accept_internal_owned(|| s.seal_root_scope_local())
-    }
-
     pub(crate) fn dispatch_delegated_child_owned(
         &self,
         turn: &TurnCapability,

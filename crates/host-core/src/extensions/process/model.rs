@@ -264,12 +264,11 @@ pub(super) fn failure(id: &str, failure: Failure, delivered: bool) -> ModelError
         kind,
         K::RateLimited | K::ProviderUnavailable | K::TransportUnavailable | K::Unavailable
     );
-    let error =
-        if delivery == DeliveryState::NotStarted && transient && remote.retryable != Some(false) {
-            ModelError::not_started(kind, retry_after, diagnostic)
-        } else {
-            ModelError::permanent(kind, delivery, diagnostic)
-        };
+    let error = if delivery == DeliveryState::NotStarted && transient && remote.retryable {
+        ModelError::not_started(kind, retry_after, diagnostic)
+    } else {
+        ModelError::permanent(kind, delivery, diagnostic)
+    };
     let mut upstream = ModelUpstreamDetails {
         retry_after,
         ..Default::default()

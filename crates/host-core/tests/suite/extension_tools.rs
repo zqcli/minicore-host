@@ -1276,7 +1276,7 @@ for line in sys.stdin:
                 else:
                     assert signal['method'] == '$/cancelRequest' and signal['params']['id'] == frame['id']
                     log('cancelled')
-            write(id=frame['id'],result=dict(continuity_confirmed=False))
+            write(id=frame['id'],result=dict(delivery='delivered', continuity_confirmed=False))
             continue
         if mode == 'queued':
             if previous is None:
@@ -1298,7 +1298,7 @@ for line in sys.stdin:
                 with open(sys.argv[2],'w') as f: print('busy',file=f)
                 assert read()['method'] == '$/cancelRequest'
                 write(id=request['id'],result=dict(status='failed',output='cancelled'))
-                write(id=frame['id'],result=dict(continuity_confirmed=False))
+                write(id=frame['id'],result=dict(delivery='delivered', continuity_confirmed=False))
                 continue
         if mode in ('hang','next'):
             # The old process holds this lock until exit. Its successor must acquire
@@ -1353,7 +1353,7 @@ for line in sys.stdin:
                 log('occupying')
                 cancel = read()
                 assert cancel['method'] == '$/cancelRequest'
-                write(id=frame['id'],result=dict(continuity_confirmed=False))
+                write(id=frame['id'],result=dict(delivery='delivered', continuity_confirmed=False))
                 continue
             else:
                 callback('remote_session',token,remote_session_id='remote-1')
@@ -1395,7 +1395,7 @@ for line in sys.stdin:
         if mode == 'security':
             callback('remote_session',token,bad=True,remote_session_id='tampered')
         previous = token
-        result = dict(continuity_confirmed=True, remote_session_id='remote-1')
+        result = dict(delivery='delivered', continuity_confirmed=True, remote_session_id='remote-1')
     write(id=frame['id'],result=result)
 "#;
 

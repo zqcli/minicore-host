@@ -30,6 +30,25 @@ impl SessionUsageSink for Host {
 }
 
 impl Host {
+    fn report_usage_failure(&self, phase: &'static str, fault: &Fault) {
+        use minicore_host_runtime::diagnostics::{EventData, Scope};
+        crate::diagnostics::Record::new(
+            crate::diagnostics::event(
+                tracing::Level::ERROR,
+                Scope::Host,
+                "host.usage",
+                "usage.persistence_failed",
+                "Host could not persist or initialize usage",
+                &["phase"],
+            ),
+            EventData::default()
+                .context(self.diagnostic_context())
+                .fault(fault)
+                .attribute("phase", phase),
+        )
+        .emit();
+    }
+
     fn ledger(&self) -> std::sync::MutexGuard<'_, UsageLedger> {
         self.usage_ledger
             .lock()
@@ -141,14 +160,20 @@ impl Host {
         if !has_agents && !index_exists {
             return;
         }
-        let Ok(bootstrapped) = self.ensure_usage_ready_owned().await else {
-            return;
+        let bootstrapped = match self.ensure_usage_ready_owned().await {
+            Ok(value) => value,
+            Err(fault) => {
+                self.report_usage_failure("startup_load", &fault);
+                return;
+            }
         };
         if !bootstrapped {
             self.catch_up_cold_usage().await;
         }
-        if self.ledger().dirty {
-            let _ = self.flush_usage_barrier().await;
+        if self.ledger().dirty
+            && let Err(error) = self.flush_usage_barrier().await
+        {
+            self.report_usage_failure("startup_flush", &usage_storage_fault(error));
         }
     }
 
@@ -202,17 +227,28 @@ impl Host {
         self.usage_flush_stopped.store(true, Ordering::Release);
         self.usage_flush_notify.notify_waiters();
         let task = self.lock_state().usage_flush_task.take();
-        if let Some(t) = task {
-            let _ = t.await;
+        if let Some(t) = task
+            && let Err(error) = t.await
+        {
+            self.report_usage_failure(
+                "shutdown_join",
+                &usage_storage_fault(std::io::Error::other(error)),
+            );
         }
         let should_init = {
             let ledger = self.ledger();
             !ledger.is_ready() && ledger.has_pending()
         };
-        if should_init && self.data_root_path().is_some() {
-            let _ = self.ensure_usage_ready_owned().await;
+        if should_init
+            && self.data_root_path().is_some()
+            && let Err(fault) = self.ensure_usage_ready_owned().await
+        {
+            self.report_usage_failure("shutdown_load", &fault);
+            return;
         }
-        let _ = self.flush_usage_barrier().await;
+        if let Err(error) = self.flush_usage_barrier().await {
+            self.report_usage_failure("shutdown_flush", &usage_storage_fault(error));
+        }
     }
 
     pub(crate) async fn record_ephemeral_session_usage(&self, session: &SessionController) {
@@ -276,11 +312,16 @@ impl Host {
         &self,
         deleted: &std::collections::BTreeSet<SessionId>,
     ) {
-        if self.data_root_path().is_some() && self.ensure_usage_ready_owned().await.is_err() {
+        if self.data_root_path().is_some()
+            && let Err(fault) = self.ensure_usage_ready_owned().await
+        {
+            self.report_usage_failure("agent_delete_load", &fault);
             return;
         }
         self.ledger().anonymize_deleted_agent(deleted);
-        let _ = self.flush_usage_barrier().await;
+        if let Err(error) = self.flush_usage_barrier().await {
+            self.report_usage_failure("agent_delete_flush", &usage_storage_fault(error));
+        }
     }
 
     pub async fn usage_query(
@@ -320,12 +361,16 @@ async fn run_usage_flush_worker(host: Weak<Host>, notify: Arc<tokio::sync::Notif
             (ledger.is_ready() && ledger.dirty) || (!ledger.is_ready() && ledger.has_pending())
         };
         if needs_work && owner.data_root_path().is_some() {
-            if !owner.ledger().is_ready() && owner.ensure_usage_ready_owned().await.is_err() {
+            if !owner.ledger().is_ready()
+                && let Err(fault) = owner.ensure_usage_ready_owned().await
+            {
+                owner.report_usage_failure("background_load", &fault);
                 drop(owner);
                 notified.await;
                 continue;
             }
-            if owner.flush_usage_barrier().await.is_err() {
+            if let Err(error) = owner.flush_usage_barrier().await {
+                owner.report_usage_failure("background_flush", &usage_storage_fault(error));
                 drop(owner);
                 notified.await;
                 continue;

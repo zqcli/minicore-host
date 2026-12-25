@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 #[derive(Default)]
 pub(super) struct SessionRegistry {
     sessions: HashMap<SessionId, Arc<SessionController>>,
-    session_load_failures: BTreeMap<SessionId, (AgentId, Fault)>,
+    session_load_failures: BTreeMap<SessionId, (Option<AgentId>, Fault)>,
 }
 
 #[derive(Clone)]
@@ -57,8 +57,17 @@ impl Host {
         self.sessions.lock().expect("Session registry poisoned")
     }
     pub(crate) fn lookup_session(&self, id: &SessionId) -> Result<Arc<SessionController>, Fault> {
+        self.lookup_session_for(id, None)
+    }
+    pub(super) fn lookup_session_for(
+        &self,
+        id: &SessionId,
+        caller: Option<&CallerContext>,
+    ) -> Result<Arc<SessionController>, Fault> {
         let r = self.registry();
-        if let Some((_, f)) = r.session_load_failures.get(id) {
+        if let Some((owner, f)) = r.session_load_failures.get(id)
+            && (owner.is_some() || caller.is_some_and(|c| c.session_origin().is_user()))
+        {
             return Err(f.clone());
         }
         r.sessions
@@ -121,14 +130,23 @@ impl Host {
         r.sessions.remove(&s.id);
         true
     }
-    pub(crate) fn register_failure(&self, id: SessionId, agent: AgentId, f: Fault) {
+    pub(crate) fn register_failure(&self, id: SessionId, agent: Option<AgentId>, f: Fault) {
         self.registry().session_load_failures.insert(id, (agent, f));
+    }
+    pub(crate) fn unavailable_children(&self, agent: &AgentId, mode: StorageMode) -> bool {
+        self.registry()
+            .session_load_failures
+            .values()
+            .any(|(owner, _)| match owner {
+                Some(owner) => owner == agent,
+                None => mode == StorageMode::Persistent,
+            })
     }
     pub(crate) fn failures_for(&self, agent: &AgentId) -> Vec<SessionLoadFailure> {
         self.registry()
             .session_load_failures
             .iter()
-            .filter(|(_, (owner, _))| owner == agent)
+            .filter(|(_, (owner, _))| owner.as_ref() == Some(agent))
             .map(|(id, (_, fault))| SessionLoadFailure {
                 session_id: id.clone(),
                 fault: fault.clone(),

@@ -61,29 +61,51 @@ impl Directory {
         // pin must already be the root lease. A separate no-delete pin would
         // prevent that lease's DELETE access; releasing it first would leave
         // an unguarded namespace window.
-        let profile_is_root = match fs::canonicalize(path) {
-            Ok(existing) => existing == profile_path,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-            Err(error) => return Err(io_error("resolve existing data root", path, error)),
-        };
-        let profile =
-            open_directory(&profile_path, profile_is_root, profile_is_root).map_err(|e| {
-                if profile_is_root && matches!(e.raw_os_error(), Some(32 | 33)) {
-                    StorageError::RootInUse
-                } else {
-                    io_error("pin current user profile", &profile_path, e)
+        // Decide against the real nearest existing ancestor (the requested root
+        // need not exist and may have a junction in its path).
+        let requested =
+            std::path::absolute(path).map_err(|e| io_error("resolve data root", path, e))?;
+        let mut ancestor = requested.as_path();
+        let (under_profile, profile_is_root) = loop {
+            match fs::canonicalize(ancestor) {
+                Ok(real) => {
+                    break (
+                        real.starts_with(&profile_path),
+                        ancestor == requested && real == profile_path,
+                    );
                 }
-            })?;
-        check_directory(&profile)?;
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::NotFound && ancestor.parent().is_some() =>
+                {
+                    ancestor = ancestor.parent().unwrap();
+                }
+                Err(e) => return Err(io_error("resolve data root ancestor", ancestor, e)),
+            }
+        };
+        let profile = if under_profile {
+            let pin =
+                open_directory(&profile_path, profile_is_root, profile_is_root).map_err(|e| {
+                    if profile_is_root && matches!(e.raw_os_error(), Some(32 | 33)) {
+                        StorageError::RootInUse
+                    } else {
+                        io_error("pin current user profile", &profile_path, e)
+                    }
+                })?;
+            check_directory(&pin)?;
+            Some(pin)
+        } else {
+            None
+        };
         fs::create_dir_all(path).map_err(|e| io_error("create data root", path, e))?;
         let canonical =
             fs::canonicalize(path).map_err(|e| io_error("resolve data root", path, e))?;
-        if profile_is_root != (canonical == profile_path) {
+        if profile_is_root != (canonical == profile_path)
+            || under_profile != canonical.starts_with(&profile_path)
+        {
             return Err(StorageError::UncertainWrite);
         }
-        let file = if profile_is_root {
-            profile
-                .try_clone()
+        let file = if let Some(pin) = profile.as_ref().filter(|_| profile_is_root) {
+            pin.try_clone()
                 .map_err(|e| io_error("retain profile root lease", &canonical, e))?
         } else {
             open_directory(&canonical, true, true).map_err(|e| {
@@ -96,24 +118,21 @@ impl Directory {
         };
         check_directory(&file)?;
         check_ntfs(&canonical, &file)?;
-        let under_profile = canonical.starts_with(&profile_path);
-        if canonical == profile_path && identity(&file)? != identity(&profile)? {
-            return Err(StorageError::UncertainWrite);
-        }
         let mut ancestors = Vec::new();
         for parent in canonical.ancestors().skip(1) {
             let needs_sync = !under_profile || parent.starts_with(&profile_path);
             let handle = open_directory(parent, needs_sync, false)
                 .map_err(|e| io_error("open root ancestor", parent, e))?;
             check_directory_kind(&handle)?;
-            if parent == profile_path && identity(&handle)? != identity(&profile)? {
+            if let Some(pin) = &profile
+                && parent == profile_path
+                && identity(&handle)? != identity(pin)?
+            {
                 return Err(StorageError::UncertainWrite);
             }
             ancestors.push(handle);
         }
-        if under_profile {
-            ancestors.push(profile);
-        }
+        ancestors.extend(profile);
         sync_file(&file, &canonical, "sync data root")?;
         let root = Self {
             file: Arc::new(FileHandle::unlocked(file)),

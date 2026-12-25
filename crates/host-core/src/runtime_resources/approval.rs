@@ -48,7 +48,7 @@ impl Policy {
         Ok(match name {
             crate::FIND_HISTORY_TOOL_NAME if self.builtin_find_history => PolicyDecision::Allow,
             "read" if self.builtin_read => {
-                if let Some(outside) = self.outside_workspace_path(arguments, "path", None)
+                if let Some(outside) = self.outside_workspace_path(arguments, "path", None)?
                     && !is_in_output_log_dir(&outside)
                 {
                     PolicyDecision::RequireApproval {
@@ -60,7 +60,7 @@ impl Policy {
                 }
             }
             "write" | "edit" => {
-                if let Some(outside) = self.outside_workspace_path(arguments, "path", None) {
+                if let Some(outside) = self.outside_workspace_path(arguments, "path", None)? {
                     PolicyDecision::RequireApproval {
                         prompt: outside_prompt(name, &outside),
                         risk: ApprovalRisk::High,
@@ -97,7 +97,7 @@ impl Policy {
                 PolicyDecision::RequireApproval { prompt, risk }
             }
             "bash" => {
-                if let Some(outside) = self.outside_workspace_path(arguments, "cwd", Some(".")) {
+                if let Some(outside) = self.outside_workspace_path(arguments, "cwd", Some("."))? {
                     PolicyDecision::RequireApproval {
                         prompt: outside_prompt("bash", &outside),
                         risk: ApprovalRisk::High,
@@ -135,14 +135,17 @@ impl Policy {
         arguments: &serde_json::Value,
         field: &str,
         default: Option<&str>,
-    ) -> Option<PathBuf> {
-        let root = self.workspace_root.as_deref()?;
+    ) -> Result<Option<PathBuf>, String> {
+        let Some(root) = self.workspace_root.as_deref() else {
+            return Ok(None);
+        };
         let raw = arguments
             .get(field)
             .and_then(serde_json::Value::as_str)
-            .or(default)?;
-        let resolved = resolve_policy_path(root, raw).ok()?;
-        (!resolved.in_workspace).then_some(resolved.path)
+            .or(default)
+            .ok_or_else(|| format!("missing or invalid {field}"))?;
+        let resolved = resolve_policy_path(root, raw)?;
+        Ok((!resolved.in_workspace).then_some(resolved.path))
     }
 }
 

@@ -1,12 +1,19 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.26.12` · **Updated**: `2026-12-23`
+> - **Baseline**: `0.26.13` · **Updated**: `2026-12-25`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
 
 ## [Unreleased]
+
+## [0.26.13] - 2026-12-25
+
+- Isolate individual invalid or inaccessible Session records; preserve failure of untrusted shared storage and protect ownership-sensitive deletion. Reuse confirmed recovery metadata rather than loading it twice.
+- Retire a delegation team without closing its root Session or interrupting its current Turn; explicit root Session close still owns whole-team cleanup.
+- Preserve actual path, usage persistence, output spill, and tree-index failures in diagnostics; do not invent unavailable team observations or approve unresolved paths.
+- **Breaking:** external driver success must report delivery; model retries require explicit eligibility. Respect complete Responses tool argument snapshots over streamed drafts.
 
 ## [0.26.12] - 2026-12-23
 

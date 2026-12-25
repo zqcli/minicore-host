@@ -1,7 +1,7 @@
 # In-process owners
 
 > - **Purpose**: Internal architecture and contracts for `minicore-host-core` (`Host -> {AgentOwner, SessionController}`).
-> - **Baseline**: `0.26.12` · **Updated**: `2026-12-23`
+> - **Baseline**: `0.26.13` · **Updated**: `2026-12-25`
 > - **Update when**: Changing direct owner modules, extension/hook contracts, persistence/rollback rules, team collaboration, or usage ledger contracts.
 
 `minicore-host-core` implements Host-owned Agent and Session registries. The existing Session task drives a whole Turn and calls the internal `host-runtime` model and tool primitives directly. Memory and persistent Sessions share the same queues, configuration binding and result handling. A connection grants access; it never replaces the target's direct owner.
@@ -80,9 +80,12 @@ Constructor/source mismatches are errors. Session effective configuration remain
 independent. Identity records use schema 3 and flat `agents/<id>.json` plus
 `sessions/<id>/` paths; old formats/layouts are not migrated.
 
-An untrusted or unknown Session owner makes discovery fail. Once ownership is
-known, invalid child configuration/history is exposed via the existing load
-failure facts without hiding healthy siblings. Unsupported data is never overwritten with defaults.
+An unavailable shared storage root, collection or lease fails Host startup.
+An individual unreadable or invalid Session is isolated without blocking healthy
+siblings. Known owners receive existing load-failure facts; unknown or untrusted
+bindings are reported only as Host recovery diagnostics and must not be guessed.
+Incomplete ownership discovery must not authorize destructive Agent deletion.
+Unsupported data is never overwritten with defaults.
 
 P/P, P/M and M/M are supported. M/P is rejected. Memory descendants of a persistent Host retain its root lease during accepted work but create no identity/history files of their own.
 

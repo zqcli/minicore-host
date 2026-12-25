@@ -332,3 +332,23 @@ fn apply_patch_approves_all_targets_without_echoing_content() {
     assert!(prompt.contains("Update ../external.txt (outside workspace: "));
     assert!(!prompt.contains("private text"));
 }
+
+#[cfg(unix)]
+#[test]
+fn unresolved_symlink_is_not_classified_as_inside_workspace() {
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path();
+    std::os::unix::fs::symlink(root.join("absent"), root.join("dangling")).unwrap();
+    assert!(resolve_policy_path(root, "dangling/file.txt").is_err());
+    assert!(
+        resolve_policy_path(root, "fresh/file.txt")
+            .unwrap()
+            .in_workspace
+    );
+    let ask = Policy::new(ApprovalMode::Ask, true, true, true, Some(root.to_owned()));
+    assert!(!matches!(
+        ask.decide(request("read", json!({"path":"dangling/file.txt"})).request())
+            .unwrap(),
+        ToolDecision::Allow
+    ));
+}

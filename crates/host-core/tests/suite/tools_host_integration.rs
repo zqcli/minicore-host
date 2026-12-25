@@ -31,7 +31,7 @@ struct FixtureModel {
     agent: Mutex<Option<AgentRef>>,
     round: AtomicUsize,
     five_actions: bool,
-    close_scope: bool,
+    close_gate: Option<Arc<Semaphore>>,
     child_mode: StorageMode,
     child: Mutex<Option<SessionRef>>,
     child_gate: Arc<Semaphore>,
@@ -74,7 +74,7 @@ impl Model for FixtureModel {
                 _ => None,
             });
         self.calls.send((round, request)).unwrap();
-        let events = if self.close_scope && round == 1 {
+        let events = if self.close_gate.is_some() && round == 1 {
             let call = "close-root".parse().unwrap();
             vec![
                 ModelEvent::ToolCallStart {
@@ -135,8 +135,13 @@ impl Model for FixtureModel {
                     reason: ModelFinishReason::ToolCalls,
                 },
             ]
-        } else if !self.five_actions && round == 0 {
-            let call = "upstream-delegate".parse().unwrap();
+        } else if !self.five_actions && (round == 0 || (self.close_gate.is_some() && round == 3)) {
+            let call_id = if round == 0 {
+                "upstream-delegate"
+            } else {
+                "second-delegate"
+            };
+            let call = call_id.parse().unwrap();
             let arguments = json!({"action":"create","member":"child-work","mode":self.child_mode,"text":"child work"});
             vec![
                 ModelEvent::ToolCallStart {
@@ -144,11 +149,11 @@ impl Model for FixtureModel {
                     tool_name: "agent".parse().unwrap(),
                 },
                 ModelEvent::tool_call_arguments_delta(
-                    "upstream-delegate".parse().unwrap(),
+                    call_id.parse().unwrap(),
                     arguments.to_string(),
                 ),
                 ModelEvent::ToolCallEnd {
-                    tool_call_id: "upstream-delegate".parse().unwrap(),
+                    tool_call_id: call_id.parse().unwrap(),
                 },
                 ModelEvent::Finish {
                     reason: ModelFinishReason::ToolCalls,
@@ -166,9 +171,14 @@ impl Model for FixtureModel {
                 },
             ]
         };
-        Box::pin(
-            async move { Ok(Box::pin(stream::iter(events.into_iter().map(Ok))) as ModelStream) },
-        )
+        Box::pin(async move {
+            if round == 1
+                && let Some(gate) = &self.close_gate
+            {
+                gate.acquire().await.unwrap().forget();
+            }
+            Ok(Box::pin(stream::iter(events.into_iter().map(Ok))) as ModelStream)
+        })
     }
 }
 struct Resources {
@@ -259,7 +269,7 @@ async fn run_host_delegation(delete_persistent: bool, delete_root: bool) {
         agent: Mutex::new(None),
         round: AtomicUsize::new(0),
         five_actions: false,
-        close_scope: false,
+        close_gate: None,
         child_mode: if delete_persistent {
             StorageMode::Persistent
         } else {
@@ -761,7 +771,7 @@ async fn all_five_actions_execute_through_real_owners_and_one_runtime_turn() {
         agent: Mutex::new(None),
         round: AtomicUsize::new(0),
         five_actions: true,
-        close_scope: false,
+        close_gate: None,
         child_mode: StorageMode::Memory,
         child: Mutex::new(None),
         child_gate: Arc::clone(&gate),
@@ -900,7 +910,7 @@ async fn actual_factory_binding_failure_keeps_input_queued_without_a_turn() {
         agent: Mutex::new(None),
         round: AtomicUsize::new(0),
         five_actions: false,
-        close_scope: false,
+        close_gate: None,
         child_mode: StorageMode::Memory,
         child: Mutex::new(None),
         child_gate: Arc::new(Semaphore::new(0)),
@@ -976,7 +986,7 @@ async fn actual_factory_binding_failure_keeps_input_queued_without_a_turn() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn real_close_scope_does_not_join_its_own_runtime_tool() {
+async fn real_close_scope_preserves_current_turn_queued_input_and_next_team() {
     let (calls, mut requests) = mpsc::unbounded_channel();
     let model = Arc::new(FixtureModel {
         descriptor: ModelDescriptor::new(
@@ -989,16 +999,24 @@ async fn real_close_scope_does_not_join_its_own_runtime_tool() {
         agent: Mutex::new(None),
         round: AtomicUsize::new(0),
         five_actions: false,
-        close_scope: true,
+        close_gate: Some(Arc::new(Semaphore::new(0))),
         child_mode: StorageMode::Memory,
         child: Mutex::new(None),
         child_gate: Arc::new(Semaphore::new(0)),
         calls,
     });
-    let host = Host::memory(Arc::new(Resources {
-        model: Arc::clone(&model),
-        scopes: TeamManager::new(),
-    }))
+    let directory = tempfile::tempdir().unwrap();
+    let host = Host::open_persistent(
+        directory.path(),
+        minicore_host_core::HostSettings {
+            name: "close scope fixture".into(),
+        },
+        Arc::new(Resources {
+            model: Arc::clone(&model),
+            scopes: TeamManager::new(),
+        }),
+    )
+    .await
     .unwrap();
     let connection = host.connect().unwrap();
     let mut config = AgentConfig::default();
@@ -1006,6 +1024,22 @@ async fn real_close_scope_does_not_join_its_own_runtime_tool() {
     config.session_defaults.tools = vec![ToolBinding {
         name: "agent".into(),
     }];
+    // Super-agent project Workers are separate persistent roots, not team members.
+    let independent = host
+        .create_agent_async(
+            &connection.caller(),
+            AgentCreate {
+                operation_id: OperationId::new().unwrap(),
+                name: "independent-worker".into(),
+                mode: StorageMode::Persistent,
+                config: config.clone(),
+                initial_message: None,
+            },
+        )
+        .await
+        .unwrap()
+        .session_id
+        .unwrap();
     let created = host
         .create_agent_async(
             &connection.caller(),
@@ -1040,44 +1074,106 @@ async fn real_close_scope_does_not_join_its_own_runtime_tool() {
         ),
     )
     .unwrap();
-    let finished = tokio::time::timeout(Duration::from_secs(5), async {
-        while requests.recv().await.unwrap().0 != 1 {}
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut first_child = None;
         loop {
-            if host.agents(&connection.caller()).unwrap().is_empty() {
-                break;
+            let (round, request) = requests.recv().await.unwrap();
+            if !matches!(round, 1 | 2 | 4) {
+                continue;
             }
+            let json = request
+                .messages()
+                .iter()
+                .rev()
+                .find_map(|msg| match msg {
+                    ModelMessage::Tool { output, .. } => {
+                        serde_json::from_str::<Value>(output.content().as_str()).ok()
+                    }
+                    _ => None,
+                })
+                .expect("root received a team tool result");
+            match round {
+                1 => {
+                    // Queue another input while the first root Turn is awaiting its team tool.
+                    host.send(
+                        &connection.caller(),
+                        SendMessage::new(
+                            MessageInput {
+                                message_id: MessageId::new().unwrap(),
+                                mode: MessageMode::FollowUp,
+                                text: "start another team".into(),
+                                in_reply_to: None,
+                            },
+                            root.clone(),
+                        ),
+                    )
+                    .unwrap();
+                    model.close_gate.as_ref().unwrap().add_permits(1);
+                    first_child = Some(
+                        serde_json::from_value::<SessionId>(json["session_id"].clone()).unwrap(),
+                    );
+                }
+                2 => {
+                    assert_eq!(json["accepted"], true, "first Turn survived close");
+                }
+                _ => {
+                    let second_child: SessionId =
+                        serde_json::from_value(json["session_id"].clone()).unwrap();
+                    let first_child = first_child.unwrap();
+                    assert_ne!(second_child, first_child);
+                    assert!(
+                        host.session_info(
+                            &connection.caller(),
+                            &SessionTarget {
+                                session_id: first_child
+                            }
+                        )
+                        .is_err()
+                    );
+                    assert!(
+                        host.session_info(
+                            &connection.caller(),
+                            &SessionTarget {
+                                session_id: second_child
+                            }
+                        )
+                        .is_ok()
+                    );
+                    break;
+                }
+            }
+        }
+        // Real, user-issued session.close still closes the root and its *new* team.
+        host.session_close(
+            &connection.caller(),
+            SessionCloseRequest {
+                target: (&root).into(),
+                binding: BindingExpectation::Current {},
+                operation_id: OperationId::new().unwrap(),
+            },
+        )
+        .unwrap();
+        while host
+            .agents(&connection.caller())
+            .unwrap()
+            .iter()
+            .any(|a| a.id == root.agent_id)
+        {
             tokio::task::yield_now().await;
         }
     })
-    .await;
-    if let Err(error) = finished {
-        panic!(
-            "close scope timed out: {error}; agents={:?}; root={:?}; sessions={:?}",
-            host.agents(&connection.caller()),
-            host.session_state(&connection.caller(), &SessionTarget::from(&root)),
-            host.sessions(
-                &connection.caller(),
-                model.agent.lock().unwrap().as_ref().unwrap()
-            )
-            .map(|sessions| sessions
-                .into_iter()
-                .map(|info| host.session_state(
-                    &connection.caller(),
-                    &SessionTarget {
-                        session_id: info.id
-                    }
-                ))
-                .collect::<Vec<_>>())
-        );
-    }
+    .await
+    .expect("close team, continue root turn, consume queued input and explicitly close root");
     assert!(
-        host.session_info(&connection.caller(), &SessionTarget::from(&root))
-            .is_err()
+        host.session_info(
+            &connection.caller(),
+            &SessionTarget {
+                session_id: independent
+            }
+        )
+        .is_ok()
     );
     assert_eq!(model.child_gate.available_permits(), 0);
-    // The child never needed a model finish to permit actual close/cancel/join.
-    // The root may reach a request boundary after the control acceptance and
-    // before its independent close owner cancels the still-current Turn.
 }
 
 #[tokio::test]

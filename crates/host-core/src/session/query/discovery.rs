@@ -34,7 +34,12 @@ impl SessionController {
             tool_cleanup: active
                 .is_some_and(|a| a.info.state == TurnState::Finalizing && a.tool_cleanup.pending()),
             scope_cleanup: state.team.is_root_scope
-                && state.team.root_sealed
+                && (state.team.root_sealed
+                    || state
+                        .team
+                        .root_seal_token
+                        .as_ref()
+                        .is_some_and(|t| t.is_cancelled()))
                 && state.team.root_close_hook.is_some(),
             result_handoff: state.team.handoff_pending,
         })

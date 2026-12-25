@@ -1,5 +1,5 @@
 > - **Purpose**: Normative backend, object-ownership, execution, and protocol specification (single source of truth for Host semantics).
-> - **Baseline**: `0.26.12` · **Updated**: `2026-12-23`
+> - **Baseline**: `0.26.13` · **Updated**: `2026-12-25`
 > - **Update when**: Changing any protocol schema, ownership boundary, Turn/delegation/tree rule, persistence semantics, or acceptance invariant. Keep operational config details in `docs/guide.md`.
 
 **设计基线：v4.11.22｜2026-12-03。** Host 管理自身与直属对象，其他 Host 的连接与调用归工具。对象按直接归属标识，会话内操作复用已有 Session 调用上下文；普通消息正文仅为 text。异步委派采用 DSH 模式：启动工具返回受理事实后结束，子 Session 独立执行，最终结果作为新消息通知原直接父方。主会话与委派子会话遵循统一的权威运行生命周期状态 `SessionStatus`（`idle`／`running`／`waiting_input`／`paused`／`compacting`／`blocked`／`closing`／`closed`）与正交的 `last_outcome`（`completed`／`failed`／`cancelled`）：每轮 Turn 结束后会话回到 `idle` 并保留完整上下文，随时可接受后续消息；仅显式关闭（`closed`）或内存 LRU 回收（`released`）后不可再投递。SessionController 通过可复用的 `InputLanes` 抽象分别持有独立的 User 队列（`next_step` / `next_turn`）与 Agent 队列（`agent_next_step` / `agent_next_turn`），由既有任务唯一驱动完整 Turn，并保持人工优先消费顺序；同 workspace 的内部 Runtime 提供模型调用和工具执行原语。`MessageSource::Agent` 由 Host 权威补齐 `member`、`agent_name`、`role`、`relation` 与 `message_kind`，Agent 来源的 `Input context` 额外附带 `mode` 与 `received_at`。`AgentSummary` 与 `SessionSummary` 暴露 `role`、`status`、`last_outcome` 与双通道排队计数。模型响应结束、Turn 结束和子执行结束分别表达。核心流程保留明确的状态、交接与竞争边界；辅助接口首版提供实际对接所需的基本功能。回执、事件、状态、读取、持久记录、执行交接、配置、错误与交互共用已有身份和类型定义，各自表达对应事实。
@@ -370,7 +370,7 @@ closed 对两种 mode 都是终态。普通会话无论 persistent 或 memory，
 
 输入接受、绑定和进入 closing 由同一 Session 边界裁定。接受先成立，输入按其队列规则保留和处置；closing 先成立，后来输入明确拒绝。普通会话不能因刚结束一个 Turn 就丢弃已接受通知；临时子方回收与收件也必须遵守同一先后，不按点击时间或跨设备时钟决定。
 
-临时子方的收尾顺序为：固定本次结果并将必要数据交给范围所有者，结束自身执行与资源，按契约通知仍可接收的直接父 Session，再移除本次委派登记。范围所有者只暂存当前交付需要的数据，不建立结束后的子结果仓库。根范围关闭则先封闭新的委派与唤醒，再逐个通过实际所有者完成后代和根方收尾；物理目录与历史删除另按存储规则处理。
+临时子方的收尾顺序为：固定本次结果并将必要数据交给范围所有者，结束自身执行与资源，按契约通知仍可接收的直接父 Session，再移除本次委派登记。范围所有者只暂存当前交付需要的数据，不建立结束后的子结果仓库。工具收尾根协作范围时先封闭该团队的新委派与通知，再通过实际所有者收尾团队后代，不关闭根 Session、不取消根当前 Turn 或清除其用户队列；旧团队清理成功后根可建立新团队。用户明确关闭根 Session 才同时收尾根方；物理目录与历史删除另按存储规则处理。
 
 显式暂停时，通知可以接收但不消费。普通取消不自动暂停或取消独立后代；普通失败或取消若留下未消费输入，按实际暂停／阻塞状态驻留，Turn 结果仍可观察，但尚不发布整个委派的最终通知。若运行故障使正常结束事实无法提交，且没有后来的有效结束事实覆盖该故障，范围所有者按真实错误终止委派并明确处置剩余输入；这不是把所有 failed 结果或持久化失败都当作强制回收条件。实际委派结束并交出必要结果后，才按真实原因通知一次。沿用已明确的执行期限，不新增 memory TTL、全局委派名额或通用任务期限。
 
@@ -403,7 +403,7 @@ persistent 保存身份、配置、会话历史和已提交的持久管理事实
 
 存储适配一次扫描 Session 元数据，由 Host 校验记录中的 Agent 绑定并按稳定 SessionId 装配，不建立第二份持久所有权索引。各对象读写自己的记录，SessionController 在 resume 或相应加载入口读取本 Session 的 JSONL。存储适配可复用文件定位、读写和同步能力，不接管业务所有权。这是内部存储加载；公开历史查询供客户端查看已保留内容，不承担逐个查询 Turn／ToolCall 来重建执行上下文的流程。
 
-persistent SessionId 在同一 data-root 内唯一。创建时以实际存储准入拒绝同 ID 已有目录或记录，不覆盖、改号重试或引入统一发号服务；持久写入、历史读取和删除继续校验记录的 agent_id。能确认归属的单 Session 元数据或历史故障按原规则交直接 Agent/Session 报告；无法读出可信归属、记录与目录身份冲突或所属 Agent 不存在时明确报告初始化错误，不猜测归属或静默跳过。日志路径保护同时覆盖 host.json、agents/ 与 sessions/。
+persistent SessionId 在同一 data-root 内唯一。创建时以实际存储准入拒绝同 ID 已有目录或记录，不覆盖、改号重试或引入统一发号服务；持久写入、历史读取和删除继续校验记录的 agent_id。共享存储基础（数据根、公共会话目录或独占租约）不可信时拒绝 Host 初始化；单 Session 故障隔离，不加载、运行或覆盖原件。可信归属已知时由直接 Agent/Session 报告；归属不可信、与目录身份冲突或所属 Agent 不存在时由 Host 报告实际失败，不猜测归属、不向无权限方泄漏异常对象，不因此阻断其他健康会话。无法确定归属时不得基于不完整列表宣称 Agent 为空并删除。日志路径保护同时覆盖 host.json、agents/ 与 sessions/。
 
 消息和工具协作关联使用稳定 ID 与实体引用。目录用于定位，记录中的 host_id、agent_id 用于校验归属；两者冲突时明确失败，不自动覆盖。索引仅用于可重建的查找，不能成为另一份可独立修改的所有权清单。显示名称变化只更新元数据；委派关系不改变目标 Session 的目录，也不创建额外父子文件夹层次。
 
@@ -1207,7 +1207,7 @@ Host 按调用场景校验 `error.data.fault_kind`，上游详情和重试提示
 
 原生 Agent 可通过 `ProviderApi::Extension(ExtensionId)` 选择扩展模型，`providers.<key>.api` 必须使用 `{"kind":"extension","extension_id":"..."}`。除内置 HTTP API 名外，裸字符串仍仅表示 `External` 驱动 ID，两种语法互斥。扩展模型不使用 Host HTTP 端点、密钥、请求头或传输选择。`ModelProvider` SPI 为候选资源中的每个配置模型绑定 Runtime `Model`，工具执行、重试与用量归属沿用原生 Turn 路径。
 
-进程 `model.request.start` 传递 `provider`、`model`、`request` 和 `stream_token`（当前连接内请求 ID 的规范十进制字符串）。按接收顺序处理 `model.event` 通知中的同令牌 `event`，支持文本、推理、工具开始／参数片段／结束及至多一次用量。终态回复封闭队列，已接纳事件先交付；成功结果严格为 `{"finish_reason":...}`。首个接纳事件即确定交付已开始，后续错误不得降级为未开始。仅首事件前明确 `delivery_state: "not_started"` 的可重试瞬时错误可进入 Runtime 重试策略；等待提示超过 30 秒则停止重试。超过 4 MiB 的请求本地拒绝，不发送；P1 进程模型不支持 opaque replay 或托管 `web_search`。
+进程 `model.request.start` 传递 `provider`、`model`、`request` 和 `stream_token`（当前连接内请求 ID 的规范十进制字符串）。按接收顺序处理 `model.event` 通知中的同令牌 `event`，支持文本、推理、工具开始／参数片段／结束及至多一次用量。终态回复封闭队列，已接纳事件先交付；成功结果严格为 `{"finish_reason":...}`。首个接纳事件即确定交付已开始，后续错误不得降级为未开始。仅首事件前明确 `delivery_state: "not_started"` 且 `retryable: true` 的瞬时错误可进入 Runtime 重试策略；等待提示超过 30 秒则停止重试。超过 4 MiB 的请求本地拒绝，不发送；P1 进程模型不支持 opaque replay 或托管 `web_search`。
 
 #### 外部 Agent 进程驱动
 
@@ -1223,7 +1223,7 @@ Host 按调用场景校验 `error.data.fault_kind`，上游详情和重试提示
 - Host 仅向严格驱动发送 `driver.config.inspect`，传入 `mode` 与可选 `external_agent`。两种模式的 `result` 顶层均须为 JSON 对象，拒绝按字段位置编码的数组。`validate` 仅作纯校验，必须显式返回 `normalized_config` 键（对象保留外层键顺序，`null` 表示清空），不得返回运行时字段、启动下游进程或解析运行环境。加载或 reload 校验失败须回收候选代并保留原发布。`runtime` 按实际运行环境和 `excluded_env_vars` 解析非空 `recovery_scope`、可选 `profile_name`（用于用量 `key_profile`）和可选 `idle_timeout_ms`（1–86,400,000 ms）。
 - `driver.turn.start` 使用当前 Turn 专属 `callback_token`，并发额度与工具及 Hook 分开；伪造或过期令牌无效。声明动态片段后可接收 `prompt_fragments`。严格驱动核对 `expected_recovery_scope`。普通驱动用 `turn.remote_session` 登记远端引用。进程驱动声明的 `resume_domain` 不得为空白、含控制字符或超过 128 字节；普通 durable 驱动必须声明域，严格驱动可省略。`ExternalAgentDriver::resume_domain_policy()` 在驱动代内保持稳定。`Unscoped` 只接受无域引用，`Required(Some(domain))` 要求完全匹配，`Required(None)` 禁止恢复。
 - 严格驱动通过 `turn.remote_creation` 请求依次确认 `action: "begin"` 和 `action: "bind"`（带 `remote_session_id`），明确未创建时用 `action: "abort"`。复用原 ID 跳过创建。业务输入派发前必须取得 `turn.dispatched` 成功回复；仅写出 start 控制帧后失败为 `NotDispatched`，获准后断线为 `UncertainOrInterrupted`。获准前禁止工具、审批、波次等业务回调。
-- `driver.turn.start` 成功回复可选 `delivery`（缺省 `delivered`）；获准派发后禁止回退到 `not_dispatched`，`uncertain_or_interrupted` 可与 Turn 成功并存，只有 `delivered` 允许 `continuity_confirmed: true`。
+- `driver.turn.start` 成功回复必须显式携带 `delivery`；获准派发后禁止回退到 `not_dispatched`，`uncertain_or_interrupted` 可与 Turn 成功并存，只有 `delivered` 允许 `continuity_confirmed: true`。
 - 严格 Turn 取消进入 10 秒 Settle-Only 窗口，仅允许原创建记录的迟到 `bind` 或 `abort`，不得开始新创建或派发。迟到的 `bind` ACK 仅确认绑定已保存，业务派发须独立授权。须等终态回复或进程树回收才可跨代复用该会话。正常 `/reload` 仅停止旧代新准入，已接纳的 Turn 持原代租约自然排空，仍可正常派发和回调。
 - `idle_timeout` 监督分三阶段：Host 采用检查结果或默认 `model_timeout_ms`，通过 `effective_idle_timeout_ms` 下发有效空闲预算。准备阶段预算为 `max(model_timeout, effective_idle_timeout, 60s)`；`turn.dispatched` 获准后切换为 `effective_idle_timeout`。非空增量、观察工具开始／非空输出／结束、波次提交和实际领取引导重置空闲预算；活跃 Host 工具或审批暂停计时，全部结束后刷新。取消后进入独立、有界的结算期，进展不能续期。未声明该能力时整个 Turn 共享模型超时预算，等待审批暂停，回调不续期。
 - 启用 `idle_timeout` 的驱动在派发后可用 `turn.progress` 报告活动工具状态推进（`kind: "tool_state_advanced"`，带 `call_id`）或提示回复结算（`kind: "prompt_reply_settled"`），禁止用作心跳；进入 `awaiting_older: true` 等待旧回复后，确认期限固定，不再延展。
@@ -1273,7 +1273,7 @@ Host 按调用场景校验 `error.data.fault_kind`，上游详情和重试提示
 | send | 默认以 `steer` 投递，显式 `follow_up` 留给下一 Turn；`target` 支持 `"parent"`、`"children"` 或 `"<member>"`（亦可用 `member` 字段）；返回接收事实，不等待任务完成 | `message.send`；仅限当前协作范围成员间协作，不允许任意 `session_id` 劫持 |
 | inspect | 默认 `target:"team"`（返回实时成员列表、容量与 `available_agents`／`available_models`），也支持 `"parent"`、`"self"` 或 `"<member>"`（含可选 `cursor`／`limit` 分页历史） | 既有查询与读取，不从旧启动回执虚构最终结果 |
 | wait | 等待活跃子成员或可消费的 `next-step` 输入；暂停仅排队，不消费消息、不代表指定子任务成功 | 标准工具等待、输入可用通知与取消；不轮询模型或生成伪结果 |
-| control | `command:"cancel"`（指定 `member`，可选 `keep_inbox`）或 `command:"close"`（指定 `member` 或在根会话传 `scope:true` 结束全部范围） | 既有对象控制与工具范围收尾，交实际所有者执行 |
+| control | `command:"cancel"`（指定 `member`，可选 `keep_inbox`）或 `command:"close"`（指定 `member` 或在根会话传 `scope:true` 收尾团队成员，不关闭根 Session） | 既有对象控制与工具范围收尾，交实际所有者执行 |
 
 各 action 共用单层扁平 JSON 对象 schema（无 `oneOf`/`anyOf`/`allOf`/`$defs`/`$ref`），工具层按 `action` 校验必填字段与有效组合，不提供 `update`、`create(agent)` 或跨协作域 `session_id` 直接控制，也不把完整 Host 方法目录暴露为模型转发器。host.shutdown、访问密钥和删除历史等管理能力不暴露给模型。
 
@@ -1361,7 +1361,7 @@ Session 等待 Runtime 工具原语按标准工具协议结清当前工具批次
 
 启动调用未受理前取消，按已发生的创建和投递事实清理；目标已受理并被范围接管后，父 ToolCall 或父 Turn 的结束／取消不自动撤销子执行。独立 `wait` 超时只结束本次等待，不证明子方已取消或已成功。真正取消子方时，通过 `control(command:"cancel", member)` 或公共 `session.cancel` 执行。
 
-`turn.cancel`／`session.cancel` 默认取消当前父活动并清除当时两队列，`keep_inbox=true` 可保留；不自动设置显式暂停，也不取消已独立受理的子方。之后到达的有效完成通知可启动新 Turn，除非父方已暂停、阻塞或关闭。单个中间成员 close 只结束本方；根协作范围 close 则先停止新委派与通知唤醒，再逐层收尾范围内后代。TUI 切换和断线不等于上述取消或关闭。
+`turn.cancel`／`session.cancel` 默认取消当前父活动并清除当时两队列，`keep_inbox=true` 可保留；不自动设置显式暂停，也不取消已独立受理的子方。之后到达的有效完成通知可启动新 Turn，除非父方已暂停、阻塞或关闭。单个成员 close 只结束指定成员，不能以团队工具关闭调用者自身或根方；根协作范围工具 close 先停止该团队新委派与通知，再收尾后代，不关闭根方及其当前工作。显式 session.close 根 Session 仍收尾团队。TUI 切换和断线不等于上述取消或关闭。
 
 普通工具的迟到返回仍按原运行、Turn、ToolCall 拒绝重复结算；异步子执行的完成通知则是新消息，父 Turn `finished`、启动 ToolCall 已结束或父 Runner 已换 `LoadId` 都不自动使它失效。其有效性来自本次仍存活的委派范围和原目标 Session 的接收资格。Host 重启后旧范围失效，不从历史重建通知、不自动恢复中间父方。
 
@@ -2745,7 +2745,7 @@ interface LoggingStatus {
 | 普通根 memory Session 的 T1 完成 | 会话可保持 open／idle；子通知可启动 T2，不靠保留 T1 等待 |
 | 一次性根入口等待整体工作 | 等根方 idle、范围内推进及交接后再次核对新通知；不以某次父 final 代表整项工作成功 |
 | 中间临时子方结束，后代仍执行 | 中间方可以释放，后代继续归根范围；直接父方已不存在时通知终止，不恢复父方或改投根 |
-| 根协作范围显式关闭 | 先封闭新委派与通知唤醒，再经各实际所有者收尾范围内后代及根方，不跨层删数据 |
+| 工具收尾根协作范围 | 先封闭旧团队新委派与通知，再经各实际所有者收尾后代、解除已收尾的团队登记，保留根会话和当前工作；用户显式 session.close 根方时才一并关闭根方。 |
 | 单中间成员取消／关闭 | 只处理明确对象，不自动取消其已独立受理后代；根范围仍持有后代责任 |
 | 父 Turn 默认取消 | 原活动收尾、已有两队列清除，独立子执行继续；后来有效通知可开启新 Turn，显式暂停／关闭另行生效 |
 | 父 Runner 卸载后通知到达 | 本次运行的有效目标可正常接受，旧父 LoadId 不导致错误拒收 |

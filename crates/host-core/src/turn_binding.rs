@@ -328,16 +328,13 @@ impl TurnCapability {
     }
     pub(crate) fn bind_root_scope(
         &self,
-        seal_token: tokio_util::sync::CancellationToken,
+        seal_token: Arc<tokio_util::sync::CancellationToken>,
         on_root_close: RootCloseHook,
     ) -> Result<(), Fault> {
         let owner = self.owner()?;
         self.access()?.accept_business(&self.caller()?, || {
             owner.bind_root_scope_with_seal_owned(Some(seal_token), on_root_close)
         })
-    }
-    pub(crate) fn seal_root_scope(&self, root: &SessionRef) -> Result<(), Fault> {
-        self.host()?.seal_root_scope_owned(&self.caller()?, root)
     }
     pub(crate) fn dispatch_delegated_child(
         &self,

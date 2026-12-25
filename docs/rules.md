@@ -1,7 +1,7 @@
 # Engineering Rules
 
 > - **Purpose**: Single authoritative source of engineering, architecture, protocol, error-handling, verification, and Git rules for `minicore-host`.
-> - **Baseline**: `0.26.2` · **Updated**: `2026-12-19`
+> - **Baseline**: `0.26.13` · **Updated**: `2026-12-25`
 > - **Update when**: Any engineering principle, protocol boundary rule, error-design rule, verification gate, or cross-repo collaboration discipline changes. Keep normative backend semantics in [SPEC.md](../SPEC.md) and build/CI/release procedures in [docs/development.md](development.md).
 
 Read this document before non-trivial implementation work. [AGENTS.md](../AGENTS.md) stays a concise navigation map with top-level red lines; this document consolidates the rules that previously lived across multiple files.
@@ -34,6 +34,9 @@ Read this document before non-trivial implementation work. [AGENTS.md](../AGENTS
    A single-object or bounded-range read should not assemble every sibling object and discard the rest. Derive watermarks and counts from existing lengths or facts without materializing bodies. Reuse an already parsed input rather than serializing and parsing it again. Borrow values for read-only validation and consume disposable owned values instead of cloning another complete intermediate. Prefer a direct traversal or projection over adding a cache, registry or revision mechanism solely to hide avoidable work; introduce an index only when its real consumer and invalidation rules justify it.
 9. **Remove an unnecessary mechanism as a whole.**
    Replacing SHA-256 with another digest, text ranges or full-value comparison does not simplify a design that never needed a second consistency proof. Remove the obsolete fields, accumulation, reconstruction, comparisons, dedicated helpers, errors and implementation-only tests together. Preserve tests of actual wire output, persistence, permissions and lifecycle behavior. Report compatibility changes and resource trade-offs; fewer source lines alone do not establish a better design.
+
+10. **Contain failure and control at the actual owner boundary.**
+    A fault in one persisted object blocks that object's use, not every sibling. Reject the whole owner only when its shared storage, authorization or another required shared invariant cannot be established. Report the precise safe failure location; do not hide unknown ownership, invent success, or permit destructive decisions based on incomplete discovery. A team-control operation retires the resources it owns, not the initiating Session; actual Session close belongs to the Session lifecycle API.
 
 ### Case study: Responses replay
 

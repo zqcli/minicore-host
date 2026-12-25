@@ -26,16 +26,14 @@ pub(super) enum Phase {
 
 #[derive(Deserialize)]
 pub(super) struct TurnReply {
-    #[serde(default)]
-    delivery: Option<RemoteDeliveryState>,
+    delivery: RemoteDeliveryState,
     continuity_confirmed: bool,
     remote_session_id: Option<String>,
 }
 
 impl TurnReply {
     fn checked_delivery(&self, attempted: bool) -> Result<RemoteDeliveryState, Fault> {
-        // Legacy v4 peers only reported successful delivery on a successful RPC.
-        let delivery = self.delivery.unwrap_or(RemoteDeliveryState::Delivered);
+        let delivery = self.delivery;
         if (self.continuity_confirmed && delivery != RemoteDeliveryState::Delivered)
             || (attempted && delivery == RemoteDeliveryState::NotDispatched)
         {
@@ -432,14 +430,21 @@ impl ProcessExternalAgentRunner {
 #[test]
 fn successful_rpc_cannot_retract_dispatch_or_confirm_uncertain_delivery() {
     use RemoteDeliveryState::{Delivered, NotDispatched, UncertainOrInterrupted};
-    let mut reply: TurnReply = serde_json::from_str(r#"{"continuity_confirmed":false}"#).unwrap();
+    for invalid in [
+        r#"{"continuity_confirmed":false}"#,
+        r#"{"delivery":null,"continuity_confirmed":false}"#,
+    ] {
+        assert!(serde_json::from_str::<TurnReply>(invalid).is_err());
+    }
+    let mut reply: TurnReply =
+        serde_json::from_str(r#"{"delivery":"delivered","continuity_confirmed":false}"#).unwrap();
     assert_eq!(reply.checked_delivery(true).unwrap(), Delivered);
-    reply.delivery = Some(NotDispatched);
+    reply.delivery = NotDispatched;
     assert_eq!(reply.checked_delivery(false).unwrap(), NotDispatched);
     assert!(reply.checked_delivery(true).is_err());
     reply.continuity_confirmed = true;
     assert!(reply.checked_delivery(false).is_err());
-    reply.delivery = Some(UncertainOrInterrupted);
+    reply.delivery = UncertainOrInterrupted;
     assert!(reply.checked_delivery(true).is_err());
     reply.continuity_confirmed = false;
     assert_eq!(

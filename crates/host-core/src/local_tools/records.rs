@@ -93,9 +93,11 @@ pub fn output_log_dir() -> PathBuf {
 
 /// True when `path` resolves inside [`output_log_dir`].
 pub fn is_in_output_log_dir(path: &Path) -> bool {
-    let dir = crate::local_tools::files::canonicalize_best_effort(&output_log_dir());
-    let resolved = crate::local_tools::files::canonicalize_best_effort(path);
-    resolved.starts_with(&dir)
+    use crate::local_tools::files::canonicalize_new_path;
+    let Ok(dir) = canonicalize_new_path(&output_log_dir()) else {
+        return false;
+    };
+    canonicalize_new_path(path).is_ok_and(|resolved| resolved.starts_with(&dir))
 }
 
 fn sanitize_call_id(id: &str) -> String {
@@ -121,9 +123,9 @@ fn spill_stream_output(
     call_id: &ToolCallId,
     channel: OutputChannel,
     bytes: &[u8],
-) -> Option<String> {
+) -> std::io::Result<String> {
     let dir = output_log_dir();
-    fs::create_dir_all(&dir).ok()?;
+    fs::create_dir_all(&dir)?;
     let channel_name = match channel {
         OutputChannel::Stdout => "stdout",
         OutputChannel::Stderr => "stderr",
@@ -144,11 +146,12 @@ fn spill_stream_output(
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(&path).ok()?;
-    file.write_all(bytes).ok()?;
-    file.flush().ok()?;
-    let canonical = fs::canonicalize(&path).unwrap_or(path);
-    Some(canonical.to_string_lossy().into_owned())
+    let mut file = options.open(&path)?;
+    file.write_all(bytes)?;
+    file.flush()?;
+    // The path already names the successful write; resolving an additional
+    // display name is not required to establish that fact.
+    Ok(path.to_string_lossy().into_owned())
 }
 
 impl CommandStream {
@@ -205,8 +208,31 @@ impl CommandStream {
             OutputData::Bytes(bytes) => (MODEL_STREAM_EDGE, bytes.len() - MODEL_STREAM_EDGE),
         };
         let omitted = tail - head;
-        let saved_path =
-            spill.and_then(|(call_id, channel)| spill_stream_output(call_id, channel, bytes));
+        let saved_path = spill.and_then(|(call_id, channel)| {
+            match spill_stream_output(call_id, channel, bytes) {
+                Ok(path) => Some(path),
+                Err(error) => {
+                    use minicore_host_protocol::{Fault, FaultKind};
+                    use minicore_host_runtime::diagnostics::{EventData, Scope};
+                    crate::diagnostics::Record::new(
+                        crate::diagnostics::event(
+                            tracing::Level::WARN,
+                            Scope::Host,
+                            "host.tools",
+                            "tool.output_spill_failed",
+                            "Could not save full command output for model inspection",
+                            &[],
+                        ),
+                        EventData::default().fault(&Fault::new(
+                            FaultKind::HostStorageUnavailable,
+                            error.to_string(),
+                        )),
+                    )
+                    .emit();
+                    None
+                }
+            }
+        });
         let mut kept = bytes[..head].to_vec();
         if matches!(self.output, OutputData::Utf8(_)) {
             let notice = match &saved_path {

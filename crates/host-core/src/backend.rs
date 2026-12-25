@@ -192,12 +192,13 @@ impl HistoryBackend for JournalHistory {
             let mut journal = store.open_journal().map_err(load_fault)?;
             let recs = journal.take_loaded_history().records;
             let src = journal.tree_index_source();
-            cur.indexed_nodes = store.tree_index_node_count().ok().flatten().or_else(|| {
-                let tree = HistoryTree::from_records(&recs).ok()?;
-                tree.write_index(&store, src, recs.len() as u64)
-                    .ok()?
-                    .then(|| tree.len())
-            });
+            cur.indexed_nodes = derived_index(&store, store.tree_index_node_count())
+                .flatten()
+                .or_else(|| {
+                    let tree = HistoryTree::from_records(&recs).ok()?;
+                    derived_index(&store, tree.write_index(&store, src, recs.len() as u64))?
+                        .then(|| tree.len())
+                });
             cur.journal = Some(journal);
             Ok(recs)
         })
@@ -235,13 +236,16 @@ impl HistoryBackend for JournalHistory {
                     return Ok(());
                 };
                 if j.positions().persisted == Some(cp.records_len) {
-                    let updated = cp.tree.write_index_from(
+                    let updated = derived_index(
                         &store,
-                        j.tree_index_source(),
-                        cp.records_len,
-                        old_count,
-                    )?;
-                    if updated {
+                        cp.tree.write_index_from(
+                            &store,
+                            j.tree_index_source(),
+                            cp.records_len,
+                            old_count,
+                        ),
+                    );
+                    if updated == Some(true) {
                         cur.indexed_nodes = Some(cp.tree.len());
                     }
                 }
@@ -341,12 +345,42 @@ fn parse_tree(records: &[HistoryRecord]) -> Result<HistoryTree, Fault> {
     HistoryTree::from_records(records).map_err(|e| Fault::new(LoadErr, e.to_string()))
 }
 
+/// The index is derived. A genuine filesystem error is observable but never
+/// substituted for the native history result.
+fn derived_index<T>(store: &SessionStore, outcome: Result<T, StorageError>) -> Option<T> {
+    match outcome {
+        Ok(value) => Some(value),
+        Err(error) => {
+            use minicore_host_runtime::diagnostics::{Context, EventData, Scope};
+            crate::diagnostics::Record::new(
+                crate::diagnostics::event(
+                    tracing::Level::WARN,
+                    Scope::Session,
+                    "session.tree",
+                    "tree.index_io_failed",
+                    "Derived tree index unavailable; authoritative history retained",
+                    &[],
+                ),
+                EventData::default()
+                    .context(Context {
+                        session_id: Some(store.id().clone()),
+                        ..Context::default()
+                    })
+                    .fault(&load_fault(error)),
+            )
+            .emit();
+            None
+        }
+    }
+}
+
 fn tree_page_blocking(
     slot: &RwLock<Option<SessionStore>>,
     state: &Mutex<JournalState>,
     req: SessionTreeRequest,
 ) -> Result<Option<SessionTreeData>, Fault> {
-    let page = |s: &SessionStore| s.read_tree_page(req.offset, req.limit).ok().flatten();
+    let page =
+        |s: &SessionStore| derived_index(s, s.read_tree_page(req.offset, req.limit)).flatten();
     if let Some(p) = page(slot.read().unwrap().as_ref().ok_or_else(retired_history)?) {
         return Ok(Some(p));
     }
@@ -366,7 +400,10 @@ fn tree_page_blocking(
     let source = store.tree_index_source().map_err(load_fault)?;
     let records = store.read_history().map_err(load_fault)?.records;
     let tree = parse_tree(&records)?;
-    let _ = tree.write_index(&store, source, records.len() as u64);
+    let _ = derived_index(
+        &store,
+        tree.write_index(&store, source, records.len() as u64),
+    );
     Ok(Some(tree.page(req)))
 }
 

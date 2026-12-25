@@ -171,6 +171,11 @@ pub enum ModelEvent {
         tool_call_id: ToolCallId,
         delta: String,
     },
+    /// A provider's complete argument snapshot supersedes provisional deltas.
+    ToolCallArgumentsSnapshot {
+        tool_call_id: ToolCallId,
+        arguments: String,
+    },
     /// Ends one argument stream for Runtime validation, not the complete model response.
     ToolCallEnd {
         tool_call_id: ToolCallId,
@@ -241,6 +246,14 @@ impl fmt::Debug for ModelEvent {
                 .debug_struct("ToolCallArgumentsDelta")
                 .field("tool_call_id", tool_call_id)
                 .field("delta_bytes", &delta.len())
+                .finish(),
+            Self::ToolCallArgumentsSnapshot {
+                tool_call_id,
+                arguments,
+            } => formatter
+                .debug_struct("ToolCallArgumentsSnapshot")
+                .field("tool_call_id", tool_call_id)
+                .field("argument_bytes", &arguments.len())
                 .finish(),
             Self::ToolCallEnd { tool_call_id } => formatter
                 .debug_struct("ToolCallEnd")

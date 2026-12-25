@@ -131,7 +131,7 @@ fn schema() -> Value {
             "scope": {
                 "type": "boolean",
                 "default": false,
-                "description": "On `control` with `command:\"close\"`: set `true` on root to close all temporary children and seal the delegation scope."
+                "description": "On `control` with `command:\"close\"`: set `true` on root to close the current team, not the root session. The root can continue and create a new team."
             }
         }
     })

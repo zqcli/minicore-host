@@ -1,7 +1,7 @@
 # Host Configuration & Tool Approval Guide
 
 > - **Purpose**: Operator and user reference for the Host JSON configuration directory, `default_model` fallback, instruction layers, explicit reload, and built-in tool approval.
-> - **Baseline**: `0.26.12` · **Updated**: `2026-12-23`
+> - **Baseline**: `0.26.13` · **Updated**: `2026-12-25`
 > - **Update when**: Changing `host.json`/`extensions.json`/`agents/*.json`/`roles/*.json` schemas, CLI startup flags, fallback rules, or tool approval policies. Keep protocol semantics in `SPEC.md`.
 
 ## Table of Contents
@@ -627,6 +627,16 @@ the immutable `SessionOrigin` at `data.origin`: `{"kind":"agent"}` for delegated
 Sessions with a `parent`, `{"kind":"user"}` for user-created Sessions. Preserve
 Host, Agent and history records at v3. Unmigrated Sessions are isolated as
 `SessionHistoryLoadFailed` without blocking Host or persistent Agent startup.
+
+A shared storage root or collection that cannot be trusted or leased still
+prevents Host startup (`HOST_STORAGE_UNAVAILABLE`, 1101). An individual invalid
+or inaccessible Session is isolated without changing its files or stopping other
+Sessions. Recovery diagnostics identify its safe relative location and reason;
+the trusted client can query an exact unavailable Session ID and receive
+`SESSION_HISTORY_LOAD_FAILED` (3302). If ownership is uncertain, Agent deletion
+is rejected rather than assuming the incomplete Session list is exhaustive.
+Restore the original storage permissions or recover the record before restarting;
+Host never automatically broadens access or rewrites an invalid record.
 
 Host rejects obsolete or unknown fields and nested Agent/Session layouts.
 In `session.json`, `data` also requires explicit

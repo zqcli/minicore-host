@@ -30,6 +30,11 @@ for line in sys.stdin:
         cancel = json.loads(sys.stdin.readline())
         assert cancel['method'] == '$/cancelRequest' and cancel['params']['id'] == req['id']
         event('text_delta',delta='stale')
+    elif mode in ('missing','false','wrong-type'):
+        data = dict(error_kind='rate_limited', delivery_state='not_started')
+        if mode != 'missing': data['retryable'] = False if mode == 'false' else 'true'
+        send(id=req['id'], error=dict(code=-32000,message='upstream busy',data=data))
+        continue
     elif mode in ['started','long','internal','timeout','cancelled','panicked']:
         if mode == 'started': event('text_delta',delta='partial')
         data = dict(error_kind='rate_limited' if mode in ('started','long') else mode,
@@ -43,6 +48,8 @@ for line in sys.stdin:
         for i in range(129 if mode=='count' else 2):
             event('text_delta',delta='x'*(1 if mode=='count' else 2*1024*1024))
     else:
+        for invalid in (None, 'bad', '0'+token):
+            send(method='model.event',params=dict(stream_token=invalid,event=dict(type='text_delta',delta='wrong')))
         event('reasoning_delta',delta='think')
         event('text_delta',delta='answer')
         event('usage',usage={'input_tokens':7})
@@ -239,7 +246,20 @@ async fn paused_delivery_and_retry_delay_are_authoritative_for_the_runtime() {
             }
         }
     }
-    assert_eq!(barrier(&provider).await, 7);
+    for mode in ["missing", "false", "wrong-type"] {
+        let mut stream = bind(&provider, mode)
+            .start(request(), context())
+            .await
+            .unwrap();
+        let error = stream.next().await.unwrap().unwrap_err();
+        assert_eq!(error.kind(), ModelErrorKind::RateLimited);
+        assert_eq!(error.retry_hint(), &RetryHint::Never);
+        assert_eq!(
+            error.diagnostic().message().as_str(),
+            "[ext:fixture] upstream busy"
+        );
+    }
+    assert_eq!(barrier(&provider).await, 10);
     provider.transport.shutdown().await.unwrap();
 }
 

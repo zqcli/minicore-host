@@ -68,6 +68,37 @@ pub struct HostStore {
     root: DataRoot,
     host_id: HostId,
 }
+/// One safely opened metadata snapshot used for both attribution and recovery.
+pub(crate) struct StoredSessionFile {
+    pub owner: AgentId,
+    directory: Directory,
+    bytes: Vec<u8>,
+    value: serde_json::Value,
+}
+impl StoredSessionFile {
+    pub(crate) fn restore(
+        self,
+        store: &SessionStore,
+    ) -> Result<SessionRecord, (&'static str, StorageError)> {
+        let record = decode_object(&self.bytes, self.value, SESSION_SCHEMA_VERSION)
+            .and_then(|r| {
+                store.validate(&r)?;
+                Ok(r)
+            })
+            .map_err(|err| ("/session.json", err))?;
+        self.directory
+            .open_file("history.jsonl", false, false)
+            .map_err(|err| ("/history.jsonl", err))?;
+        Ok(record)
+    }
+}
+
+/// Read-only query: unknown owners are never counted as belonging to this Agent.
+#[derive(Debug)]
+pub struct AgentSessionListing {
+    pub sessions: Vec<SessionId>,
+    pub unassigned_count: usize,
+}
 impl HostStore {
     pub fn id(&self) -> &HostId {
         &self.host_id
@@ -87,7 +118,7 @@ impl HostStore {
         Ok(record)
     }
     pub fn save_host<C: Serialize>(&self, record: &HostRecord<C>) -> Result<(), StorageError> {
-        check_schema_version(record.schema_version, SCHEMA_VERSION)?;
+        check_schema_version(u64::from(record.schema_version), SCHEMA_VERSION)?;
         record.data.configuration.validate()?;
         if record.id != self.host_id {
             return Err(StorageError::OwnershipMismatch);
@@ -133,40 +164,66 @@ impl HostStore {
     pub fn discover_all_sessions(&self) -> Result<BTreeMap<SessionId, AgentId>, StorageError> {
         let agents: BTreeSet<_> = self.list_agents()?.into_iter().collect();
         let mut sessions = BTreeMap::new();
-        if !self.root.inner.directory.contains("sessions")? {
-            return Ok(sessions);
-        }
-        let directory = self.root.inner.directory.child("sessions", false)?;
-        for id in list_ids::<SessionId>(&directory)? {
-            let child = directory.child(id.as_str(), false)?;
-            let value = strict_json::value(&child.read_metadata("session.json")?)
-                .map_err(|reason| StorageError::InvalidObject { reason })?;
-            let stored_id: SessionId = serde_json::from_value(
-                value.get("id").cloned().unwrap_or_default(),
-            )
-            .map_err(|error| StorageError::InvalidObject {
-                reason: error.to_string(),
-            })?;
-            let agent: AgentId =
-                serde_json::from_value(value.get("agent_id").cloned().unwrap_or_default())
-                    .map_err(|error| StorageError::InvalidObject {
-                        reason: error.to_string(),
-                    })?;
-            if stored_id != id || !agents.contains(&agent) {
+        self.visit_session_files(|id, file| {
+            let file = file.map_err(|(_, err)| err)?;
+            if !agents.contains(&file.owner) {
                 return Err(StorageError::OwnershipMismatch);
             }
-            if sessions.insert(id, agent).is_some() {
-                return Err(StorageError::InvalidObject {
-                    reason: "duplicate Session ID".into(),
-                });
-            }
-        }
+            sessions.insert(id, file.owner);
+            Ok(())
+        })?;
         Ok(sessions)
     }
+
+    /// Caller already validated Host identity. Errors of the shared collection and
+    /// errors of an individual canonical child have deliberately different scopes.
+    pub(crate) fn visit_session_files(
+        &self,
+        mut visit: impl FnMut(
+            SessionId,
+            Result<StoredSessionFile, (&'static str, StorageError)>,
+        ) -> Result<(), StorageError>,
+    ) -> Result<(), StorageError> {
+        let root = &self.root.inner.directory;
+        if !root.contains("sessions")? {
+            return Ok(());
+        }
+        let sessions = root.child("sessions", false)?;
+        for id in list_ids::<SessionId>(&sessions)? {
+            let file = (|| {
+                let directory = sessions.child(id.as_str(), false).map_err(|e| ("", e))?;
+                let bytes = directory
+                    .read_metadata("session.json")
+                    .map_err(|e| ("/session.json", e))?;
+                let value = metadata_value(&bytes).map_err(|e| ("/session.json", e))?;
+                let owner = value
+                    .get("agent_id")
+                    .and_then(|s| s.as_str())
+                    .and_then(|s| s.parse::<AgentId>().ok())
+                    .ok_or(("/session.json", StorageError::OwnershipMismatch))?;
+                if value.get("id").and_then(|s| s.as_str()) != Some(id.as_str()) {
+                    return Err(("/session.json", StorageError::OwnershipMismatch));
+                }
+                Ok(StoredSessionFile {
+                    owner,
+                    directory,
+                    bytes,
+                    value,
+                })
+            })();
+            visit(id, file)?;
+        }
+        sessions.verify_attached()
+    }
     fn check_host(&self) -> Result<(), StorageError> {
-        // Only identity is needed here. The Host remains the owner of its actual
-        // typed configuration and must load/validate that config during startup.
-        self.load_host::<serde_json::Value>().map(drop)
+        // This operation needs the binding, not a decode/serialization of all configuration.
+        let root = &self.root.inner.directory;
+        let value = metadata_value(&root.read_metadata("host.json")?)?;
+        check_stored_version(&value, SCHEMA_VERSION)?;
+        if value.get("id").and_then(|v| v.as_str()) != Some(self.host_id.as_str()) {
+            return Err(StorageError::OwnershipMismatch);
+        }
+        Ok(())
     }
 }
 
@@ -194,8 +251,16 @@ impl AgentStore {
         format!("{}.json", self.agent_id)
     }
     pub fn load_record(&self) -> Result<AgentRecord, StorageError> {
+        if self.mode != StorageMode::Persistent {
+            return Err(StorageError::InvalidStorageMode);
+        }
+        self.host.check_host()?;
+        self.load_after_host_check()
+    }
+    pub(crate) fn load_after_host_check(&self) -> Result<AgentRecord, StorageError> {
+        let directory = self.host.root.inner.directory.child("agents", false)?;
         let record: AgentRecord =
-            read_object_version(&self.directory(false)?, &self.filename(), SCHEMA_VERSION)?;
+            read_object_version(&directory, &self.filename(), SCHEMA_VERSION)?;
         self.validate(&record)?;
         Ok(record)
     }
@@ -203,7 +268,7 @@ impl AgentStore {
         self.load_record()
     }
     fn validate(&self, record: &AgentRecord) -> Result<(), StorageError> {
-        check_schema_version(record.schema_version, SCHEMA_VERSION)?;
+        check_schema_version(u64::from(record.schema_version), SCHEMA_VERSION)?;
         if record.id != self.agent_id || record.host_id != self.host.host_id {
             return Err(StorageError::OwnershipMismatch);
         }
@@ -223,17 +288,31 @@ impl AgentStore {
         write_object(&dir, &filename, record)
     }
     /// Explicit query for this Agent; startup uses one Host-wide discovery pass.
-    pub fn list_sessions(&self) -> Result<Vec<SessionId>, StorageError> {
+    pub fn list_sessions(&self) -> Result<AgentSessionListing, StorageError> {
         self.load_record()?;
-        Ok(self
-            .host
-            .discover_sessions()?
-            .remove(&self.agent_id)
-            .unwrap_or_default())
+        let mut result = AgentSessionListing {
+            sessions: Vec::new(),
+            unassigned_count: 0,
+        };
+        self.host.visit_session_files(|id, file| {
+            match file {
+                Ok(file) if file.owner == self.agent_id => result.sessions.push(id),
+                Ok(_) => (),
+                Err(_) => result.unassigned_count += 1,
+            }
+            Ok(())
+        })?;
+        Ok(result)
     }
-    /// The direct owner has stopped the Agent and deleted its exact child scope.
+    /// Unlike a read-only listing, deletion must account for every potential child.
     pub fn delete_empty(&self) -> Result<(), StorageError> {
-        if !self.list_sessions()?.is_empty() {
+        self.load_record()?;
+        if self
+            .host
+            .discover_all_sessions()?
+            .values()
+            .any(|owner| owner == &self.agent_id)
+        {
             return Err(StorageError::DirectoryNotEmpty);
         }
         self.directory(false)?.remove_file(&self.filename())
@@ -272,7 +351,7 @@ impl SessionStore {
             .child(self.session_id.as_str(), create)
     }
     fn validate(&self, record: &SessionRecord) -> Result<(), StorageError> {
-        check_schema_version(record.schema_version, SESSION_SCHEMA_VERSION)?;
+        check_schema_version(u64::from(record.schema_version), SESSION_SCHEMA_VERSION)?;
         if record.id != self.session_id {
             return Err(StorageError::OwnershipMismatch);
         }
@@ -283,11 +362,6 @@ impl SessionStore {
             return Err(StorageError::InvalidObject {
                 reason: "delegated session must have agent origin".into(),
             });
-        }
-        if self.mode == StorageMode::Persistent {
-            self.host
-                .agent(record.agent_id.clone(), self.mode)
-                .load_record()?;
         }
         if let Some(creation) = &record.external_creation
             && (record.external_recovery.is_some()
@@ -332,6 +406,22 @@ impl SessionStore {
             })?;
         Ok(())
     }
+    fn check_parent(&self, owner: &AgentId) -> Result<(), StorageError> {
+        // The enclosing operation has already checked Host identity. Only the
+        // persisted Agent binding is required here, not all of its configuration.
+        let dir = self.host.root.inner.directory.child("agents", false)?;
+        let value = metadata_value(&dir.read_metadata(&format!("{owner}.json"))?)?;
+        check_stored_version(&value, SCHEMA_VERSION)?;
+        if value["id"].as_str() != Some(owner.as_str())
+            || value["host_id"].as_str() != Some(self.host.id().as_str())
+        {
+            return Err(StorageError::OwnershipMismatch);
+        }
+        if value["data"]["mode"].as_str() != Some("persistent") {
+            return Err(StorageError::InvalidStorageMode);
+        }
+        Ok(())
+    }
     pub fn load(&self) -> Result<SessionRecord, StorageError> {
         let dir = self.directory(false)?;
         let record = self.load_from_directory(&dir)?;
@@ -345,6 +435,7 @@ impl SessionStore {
     ) -> Result<SessionRecord, StorageError> {
         let record = read_object_version(dir, "session.json", SESSION_SCHEMA_VERSION)?;
         self.validate(&record)?;
+        self.check_parent(&record.agent_id)?;
         Ok(record)
     }
     /// Initial admission reserves the Session ID with an exclusive directory
@@ -363,6 +454,8 @@ impl SessionStore {
         if self.mode == StorageMode::Memory {
             return Ok(());
         }
+        self.host.check_host()?;
+        self.check_parent(&record.agent_id)?;
         let parent = self.host.root.inner.directory.child("sessions", true)?;
         let dir = parent.create_child(self.session_id.as_str())?;
         let history = dir.open_file("history.jsonl", true, true)?;
@@ -393,6 +486,7 @@ impl SessionStore {
             return Ok(());
         }
         let dir = self.directory(false)?;
+        self.check_parent(&record.agent_id)?;
         dir.open_file("session.json", false, false)?;
         let bytes = serde_json::to_vec(record).map_err(|e| StorageError::InvalidObject {
             reason: e.to_string(),
@@ -459,10 +553,10 @@ fn list_ids<I: std::str::FromStr>(dir: &Directory) -> Result<Vec<I>, StorageErro
         })
         .collect()
 }
-fn check_schema_version(version: u32, expected: u32) -> Result<(), StorageError> {
-    if version != expected {
+fn check_schema_version(version: u64, expected: u32) -> Result<(), StorageError> {
+    if version != u64::from(expected) {
         Err(StorageError::UnsupportedSchema {
-            found: u64::from(version),
+            found: version,
             supported: expected,
             position: None,
         })
@@ -476,24 +570,30 @@ fn read_object_version<T: DeserializeOwned + Serialize>(
     expected: u32,
 ) -> Result<T, StorageError> {
     let bytes = dir.read_metadata(name)?;
-    let value =
-        strict_json::value(&bytes).map_err(|reason| StorageError::InvalidObject { reason })?;
+    let value = metadata_value(&bytes)?;
+    decode_object(&bytes, value, expected)
+}
+fn metadata_value(bytes: &[u8]) -> Result<serde_json::Value, StorageError> {
+    strict_json::value(bytes).map_err(|reason| StorageError::InvalidObject { reason })
+}
+fn check_stored_version(value: &serde_json::Value, expected: u32) -> Result<(), StorageError> {
     let version = value
         .get("schema_version")
         .and_then(serde_json::Value::as_u64)
         .ok_or_else(|| StorageError::InvalidObject {
             reason: "missing or invalid schema_version".into(),
         })?;
-    if version != u64::from(expected) {
-        return Err(StorageError::UnsupportedSchema {
-            found: version,
-            supported: expected,
-            position: None,
-        });
-    }
+    check_schema_version(version, expected)
+}
+fn decode_object<T: DeserializeOwned + Serialize>(
+    bytes: &[u8],
+    value: serde_json::Value,
+    expected: u32,
+) -> Result<T, StorageError> {
+    check_stored_version(&value, expected)?;
     // Value maps sort keys. Decode metadata from the original bytes so opaque
     // external-agent configurations keep their wire order across reads/saves.
-    let record = serde_json::from_slice(&bytes).map_err(|e| StorageError::InvalidObject {
+    let record = serde_json::from_slice(bytes).map_err(|e| StorageError::InvalidObject {
         reason: e.to_string(),
     })?;
     strict_json::checked(value, record).map_err(|reason| StorageError::InvalidObject { reason })

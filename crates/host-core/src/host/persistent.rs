@@ -2,46 +2,89 @@ use super::*;
 use crate::agent::PersistentAgent;
 use crate::config::AgentDefinition;
 use crate::persistence::disk;
-use crate::storage::{AgentConfiguration, AgentRecord, DataRoot, HostConfiguration};
+use crate::storage::{
+    AgentConfiguration, AgentRecord, DataRoot, HostConfiguration, SessionRecord, StorageError,
+};
 use std::path::Path;
 
+type RecoveredSession = (SessionId, Result<SessionRecord, Fault>);
+
+#[derive(Default)]
+pub(super) struct StoredOwners {
+    pub agents: BTreeMap<AgentId, StoredAgent>,
+    unassigned: Vec<(SessionId, Fault)>,
+}
 pub(super) struct StoredAgent {
-    pub id: AgentId,
     pub record: Result<AgentRecord, Fault>,
-    pub sessions: Vec<SessionId>,
+    sessions: Vec<RecoveredSession>,
 }
 
-pub(super) async fn read_agents(store: HostStore) -> Result<Vec<StoredAgent>, Fault> {
+pub(super) async fn read_agents(store: HostStore) -> Result<StoredOwners, Fault> {
     disk(FaultKind::HostStorageUnavailable, move || {
-        let mut sessions = BTreeMap::<AgentId, Vec<SessionId>>::new();
-        for (sid, aid) in store.discover_all_sessions()? {
-            sessions.entry(aid).or_default().push(sid);
-        }
-        Ok(store
-            .list_agents()?
-            .into_iter()
-            .map(|id| {
-                let record = store
-                    .agent(id.clone(), StorageMode::Persistent)
-                    .load_record()
-                    .map_err(|e| Fault::new(FaultKind::AgentConfigInvalid, e.to_string()));
+        let mut saved = StoredOwners::default();
+        for id in store.list_agents()? {
+            let record = store
+                .agent(id.clone(), StorageMode::Persistent)
+                .load_after_host_check()
+                .map_err(|e| Fault::new(FaultKind::AgentConfigInvalid, e.to_string()));
+            saved.agents.insert(
+                id,
                 StoredAgent {
-                    sessions: sessions.remove(&id).unwrap_or_default(),
-                    id,
                     record,
+                    sessions: Vec::new(),
+                },
+            );
+        }
+        store.visit_session_files(|id, file| {
+            let failure = |(part, error): (&str, StorageError)| {
+                // This message is also a structured-log attribute. Decoder and
+                // I/O errors must not leak arbitrary persisted text or OS paths.
+                let reason = match error {
+                    StorageError::InvalidObject { .. } => "invalid session metadata".into(),
+                    StorageError::InvalidHistory { .. } => "invalid session history".into(),
+                    StorageError::Io {
+                        operation, source, ..
+                    } => format!("{operation}: {}", source.kind()),
+                    other => other.to_string(), // remaining variants contain only constants/numbers
+                };
+                Fault::new(
+                    FaultKind::SessionHistoryLoadFailed,
+                    format!("sessions/{id}{part}: {reason}"),
+                )
+            };
+            match file {
+                Ok(file) => {
+                    if let Some(agent) = saved.agents.get_mut(&file.owner) {
+                        let result = match &agent.record {
+                            Ok(_) => file
+                                .restore(&store.session(id.clone(), StorageMode::Persistent))
+                                .map_err(failure),
+                            Err(f) => Err(f.clone()),
+                        };
+                        agent.sessions.push((id, result));
+                    } else {
+                        let f = failure(("/session.json", StorageError::OwnershipMismatch));
+                        saved.unassigned.push((id, f));
+                    }
                 }
-            })
-            .collect())
+                Err(e) => {
+                    let f = failure(e);
+                    saved.unassigned.push((id, f));
+                }
+            }
+            Ok(())
+        })?;
+        Ok(saved)
     })
     .await
 }
 
 pub(super) fn validate_sources(
-    saved: &[StoredAgent],
+    saved: &StoredOwners,
     defs: Option<&[AgentDefinition]>,
 ) -> Result<(), Fault> {
     let mut keys = std::collections::BTreeSet::new();
-    for agent in saved {
+    for agent in saved.agents.values() {
         let Ok(rec) = &agent.record else {
             if defs.is_some() {
                 return Err(agent.record.clone().unwrap_err());
@@ -112,7 +155,7 @@ impl Host {
             ));
         }
         let agents = if fresh {
-            Vec::new()
+            StoredOwners::default()
         } else {
             read_agents(store.clone()).await?
         };
@@ -144,11 +187,14 @@ impl Host {
 
     pub(super) async fn load_persistent_agents_owned(
         self: &Arc<Self>,
-        saved: Vec<StoredAgent>,
+        saved: StoredOwners,
         defs: &[AgentDefinition],
     ) -> Result<(), Fault> {
-        for saved in saved {
-            let id = saved.id;
+        for (id, fault) in saved.unassigned {
+            self.unassigned_session_failed_record(&id, &fault).emit();
+            self.register_failure(id, None, fault);
+        }
+        for (id, saved) in saved.agents {
             let res = match saved.record {
                 Err(f) => Err(f),
                 Ok(record) => {
@@ -176,11 +222,11 @@ impl Host {
             match res {
                 Ok(agent) => {
                     self.lock_state().agents.insert(id, agent.clone());
-                    self.load_bound_sessions(&agent, saved.sessions).await?;
+                    self.load_bound_sessions(&agent, saved.sessions)?;
                 }
                 Err(fault) => {
-                    for sid in saved.sessions {
-                        self.register_failure(sid, id.clone(), fault.clone());
+                    for (sid, _) in saved.sessions {
+                        self.register_failure(sid, Some(id.clone()), fault.clone());
                     }
                     self.recovery_item_failed_record(&id, &fault).emit();
                     self.lock_state().load_failures.insert(id, fault);
@@ -189,26 +235,14 @@ impl Host {
         }
         Ok(())
     }
-    async fn load_bound_sessions(
+    fn load_bound_sessions(
         self: &Arc<Self>,
         agent: &AgentOwner,
-        ids: Vec<SessionId>,
+        sessions: Vec<RecoveredSession>,
     ) -> Result<(), Fault> {
         let store = self.store().expect("persistent Host");
-        for id in ids {
+        for (id, loaded) in sessions {
             let child_store = store.session(id.clone(), StorageMode::Persistent);
-            let source = child_store.clone();
-            let loaded = disk(FaultKind::SessionHistoryLoadFailed, move || source.load())
-                .await
-                .and_then(|record| {
-                    if record.agent_id != agent.id {
-                        return Err(Fault::new(
-                            FaultKind::SessionOwnershipMismatch,
-                            "Session binding changed during discovery",
-                        ));
-                    }
-                    Ok(record)
-                });
             match loaded {
                 Ok(record) => {
                     let inheritance = record.data.prompt_inheritance;
@@ -233,7 +267,7 @@ impl Host {
                 }
                 Err(fault) => {
                     agent.recovery_item_failed_record(&id, &fault).emit();
-                    self.register_failure(id, agent.id.clone(), fault);
+                    self.register_failure(id, Some(agent.id.clone()), fault);
                 }
             }
         }

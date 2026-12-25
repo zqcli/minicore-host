@@ -1,7 +1,7 @@
 use std::{
     fs::{self, File},
     io::{self, BufRead, BufReader},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -104,62 +104,43 @@ pub struct ResolvedPolicyPath {
     pub in_workspace: bool,
 }
 
-pub(crate) fn canonicalize_best_effort(candidate: &Path) -> PathBuf {
-    if let Ok(real) = fs::canonicalize(candidate) {
-        return real;
-    }
-    let mut comps: Vec<Component<'_>> = candidate.components().collect();
-    let mut tail: Vec<Component<'_>> = Vec::new();
-    while let Some(last) = comps.pop() {
-        tail.push(last);
-        if comps.is_empty() {
-            break;
-        }
-        let prefix: PathBuf = comps.iter().collect();
-        if let Ok(mut real) = fs::canonicalize(&prefix) {
-            for comp in tail.into_iter().rev() {
-                match comp {
-                    Component::Normal(part) => real.push(part),
-                    Component::ParentDir => {
-                        real.pop();
-                    }
-                    Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
-                }
+/// Resolve existing paths using the OS. Only a missing component may be
+/// projected from its real parent; an unresolved symlink or other I/O error
+/// must not be treated as a known destination.
+pub(crate) fn canonicalize_new_path(candidate: &Path) -> io::Result<PathBuf> {
+    match fs::canonicalize(candidate) {
+        Ok(real) => return Ok(real),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            match fs::symlink_metadata(candidate) {
+                Err(missing) if missing.kind() == io::ErrorKind::NotFound => {}
+                Err(other) => return Err(other),
+                Ok(_) => return Err(error),
             }
-            return real;
         }
+        Err(error) => return Err(error),
     }
-    let mut out = PathBuf::new();
-    for comp in candidate.components() {
-        match comp {
-            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
-            Component::RootDir => out.push(comp.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::Normal(part) => out.push(part),
-        }
-    }
-    out
+    let parent = candidate
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no existing path ancestor"))?;
+    let name = candidate
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unresolved path component"))?;
+    Ok(canonicalize_new_path(parent)?.join(name))
 }
 
 /// Resolve a tool path argument relative to `workspace_root` (or directly if
 /// absolute) and report whether its canonical target stays inside the workspace.
-pub fn resolve_policy_path(
-    workspace_root: &Path,
-    raw: &str,
-) -> Result<ResolvedPolicyPath, &'static str> {
+pub fn resolve_policy_path(workspace_root: &Path, raw: &str) -> Result<ResolvedPolicyPath, String> {
     if raw.contains('\0') {
-        return Err("path contains NUL");
+        return Err("path contains NUL".into());
     }
-    let canonical_root = canonicalize_best_effort(workspace_root);
+    let canonical_root = fs::canonicalize(workspace_root).map_err(|error| error.to_string())?;
     let candidate = if Path::new(raw).is_absolute() {
         PathBuf::from(raw)
     } else {
         canonical_root.join(raw)
     };
-    let path = canonicalize_best_effort(&candidate);
+    let path = canonicalize_new_path(&candidate).map_err(|error| error.to_string())?;
     let in_workspace = path.starts_with(&canonical_root);
     Ok(ResolvedPolicyPath { path, in_workspace })
 }
@@ -173,7 +154,7 @@ pub(super) fn validate_path_str(path: &str, allow_empty: bool) -> Result<(), &'s
     }
     #[cfg(windows)]
     for part in Path::new(path).components() {
-        if let Component::Normal(name) = part
+        if let std::path::Component::Normal(name) = part
             && !is_valid_windows_component(name)
         {
             return Err("alternate streams and ambiguous Windows paths are not supported");

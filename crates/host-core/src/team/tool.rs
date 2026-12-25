@@ -50,13 +50,20 @@ impl AgentTool {
         ctx: ToolContext,
     ) -> Result<Value, ToolFailure> {
         self.capability.check_active()?;
-        let _lease = self.scopes.operation_lease(&self.capability)?;
+        let lease = if matches!(action, AgentAction::Control(ControlAction::CloseScope)) {
+            None // Team cleanup must drain other operations, not itself.
+        } else {
+            self.scopes.operation_lease(&self.capability)?
+        };
         match action {
             AgentAction::Create(a) => self.create(a, origin, &ctx).await.map_err(Into::into),
             AgentAction::Send(r) => self.send(r, origin, ctx).await,
             AgentAction::Inspect(r) => self.inspect(r).await,
-            AgentAction::Wait(r) => self.wait(r, &origin, ctx).await,
-            AgentAction::Control(a) => self.control(a).map_err(Into::into),
+            AgentAction::Wait(r) => {
+                self.wait(r, &origin, ctx, lease.as_ref().map(|(s, _)| s.as_ref()))
+                    .await
+            }
+            AgentAction::Control(a) => self.control(a).await.map_err(Into::into),
         }
     }
 
@@ -268,6 +275,7 @@ impl AgentTool {
         req: WaitAction,
         origin: &ToolCallRef,
         ctx: ToolContext,
+        scope: Option<&super::registry::TeamScope>,
     ) -> Result<Value, ToolFailure> {
         const MAX_WAIT_TIMEOUT_MS: u64 = 120_000;
         let ms = req
@@ -305,9 +313,16 @@ impl AgentTool {
                 std::future::pending().await
             }
         };
+        let scope_closed = async {
+            match scope {
+                Some(scope) => scope.closing.cancelled().await,
+                None => std::future::pending().await,
+            }
+        };
         let (reason, outcome) = tokio::select! {
             biased;
             _ = ctx.cancellation.cancelled() => ("cancelled", Err(ToolFailure::Cancelled)),
+            _ = scope_closed => ("scope_closed", Err(super::registry::closed().into())),
             r = self.capability.wait_input() => match r {
                 Ok(()) => ("input_available", Ok(wrap("input_available"))),
                 Err(f) => ("input_error", Err(f.into())),
@@ -332,7 +347,7 @@ impl AgentTool {
         outcome
     }
 
-    fn control(&self, action: ControlAction) -> Result<Value, Fault> {
+    async fn control(&self, action: ControlAction) -> Result<Value, Fault> {
         let caller = &self.capability.source().session;
         match action {
             ControlAction::Cancel { member, keep_inbox } => {
@@ -346,7 +361,7 @@ impl AgentTool {
                 caller,
                 &member,
             )?),
-            ControlAction::CloseScope => encoded(self.scopes.close_scope(&self.capability)?),
+            ControlAction::CloseScope => encoded(self.scopes.close_scope(&self.capability).await?),
         }
     }
 }
@@ -381,7 +396,12 @@ impl Tool for AgentTool {
                     return Ok(ToolExecutionOutcome::Failed(out));
                 }
             };
-            let res = if matches!(&action, AgentAction::Create(_) | AgentAction::Send(_)) {
+            let res = if matches!(
+                &action,
+                AgentAction::Create(_)
+                    | AgentAction::Send(_)
+                    | AgentAction::Control(ControlAction::CloseScope)
+            ) {
                 let owned = self.clone();
                 tokio::spawn(async move { owned.dispatch(action, origin, ctx).await })
                     .await

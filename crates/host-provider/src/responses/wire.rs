@@ -344,22 +344,16 @@ pub(super) fn append_message_delta(
     content_index: usize,
     refusal: bool,
     delta: &str,
-) {
+) -> Result<(), &'static str> {
     let expected = if refusal { "refusal" } else { "output_text" };
     let part = parts
         .entry(content_index)
         .or_insert_with(|| empty_message_part(refusal));
     if part.kind != expected {
-        let Some(next_key) = parts.keys().next_back().and_then(|key| key.checked_add(1)) else {
-            return;
-        };
-        let fallback = parts
-            .entry(next_key)
-            .or_insert_with(|| empty_message_part(refusal));
-        push_part_text(fallback, refusal, delta);
-        return;
+        return Err("message content_index changed part type");
     }
     push_part_text(part, refusal, delta);
+    Ok(())
 }
 
 pub(super) fn push_part_text(part: &mut Content, refusal: bool, value: &str) {

@@ -231,8 +231,9 @@ impl Host {
         caller: &CallerContext,
         target: &SessionTarget,
     ) -> Result<Arc<SessionController>, Fault> {
-        self.access
-            .read(caller, || self.lookup_session(&target.session_id))
+        self.access.read(caller, || {
+            self.lookup_session_for(&target.session_id, Some(caller))
+        })
     }
     fn check_host(&self, id: &HostId) -> Result<(), Fault> {
         if id == &self.id {

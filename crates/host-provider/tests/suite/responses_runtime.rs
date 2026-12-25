@@ -727,7 +727,7 @@ async fn responses_done_snapshots_never_append_or_overwrite_streamed_output() {
 }
 
 #[tokio::test]
-async fn responses_mismatched_argument_snapshot_keeps_original_fragments() {
+async fn responses_mismatched_argument_snapshot_uses_complete_arguments_in_call_and_replay() {
     let mut script = Script::new();
     let index = script.add_call("fc_snapshot", "call_snapshot");
     script.arguments(index, "{\"value\":\"original\"}");
@@ -743,7 +743,7 @@ async fn responses_mismatched_argument_snapshot_keeps_original_fragments() {
             _ => {}
         }
     }
-    script.output[index]["arguments"] = json!("{\"value\":\"changed\"}");
+    script.output[index]["arguments"] = json!("{\"value\":\"terminal\"}");
     script.finish(None);
     let fixture = Fixture::start(vec![
         Reply::sse(script.body()),
@@ -755,7 +755,7 @@ async fn responses_mismatched_argument_snapshot_keeps_original_fragments() {
     let response = answer(&report);
     assert_eq!(
         response.parts()[0].as_tool_call().unwrap().arguments(),
-        &json!({"value":"original"})
+        &json!({"value":"terminal"})
     );
     let next = ModelRequest::new(
         vec![
@@ -776,8 +776,41 @@ async fn responses_mismatched_argument_snapshot_keeps_original_fragments() {
     let requests = fixture.finish().await;
     assert_eq!(
         requests[1].body["input"][0]["arguments"],
-        "{\"value\":\"original\"}"
+        "{\"value\":\"terminal\"}"
     );
+}
+
+#[tokio::test]
+async fn same_content_index_cannot_switch_from_text_to_refusal() {
+    for target in [
+        "response.output_text.delta",
+        "response.output_item.done",
+        "response.completed",
+    ] {
+        let mut script = Script::new();
+        script.message("msg_kind", None, &["one", "two"]);
+        script.finish(None);
+        let event = script
+            .events
+            .iter_mut()
+            .rev()
+            .find(|e| e["type"] == target)
+            .unwrap();
+        let refusal = json!({"type":"refusal","refusal":"blocked"});
+        match target {
+            "response.output_text.delta" => event["type"] = json!("response.refusal.delta"),
+            "response.output_item.done" => event["item"]["content"][0] = refusal,
+            _ => event["response"]["output"][0]["content"][0] = refusal,
+        }
+        let fixture = Fixture::start(vec![Reply::sse(script.body())]).await;
+        let report = call(provider(&fixture.endpoint).as_ref(), request(false)).await;
+        assert_eq!(
+            report.outcome.unwrap_err().error().kind(),
+            ModelErrorKind::InvalidProviderResponse,
+            "{target}"
+        );
+        assert_eq!(fixture.finish().await.len(), 1);
+    }
 }
 
 #[tokio::test]
@@ -1587,14 +1620,11 @@ async fn stream_arguments_done_fills_unstreamed_and_preserves_streamed_fragments
                 _ => {}
             }
         }
-        let mut expected: Vec<String> = [initial, delta]
+        let expected: Vec<String> = [initial, delta]
             .into_iter()
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .collect();
-        if expected.is_empty() {
-            expected.push(full.to_owned());
-        }
         assert_eq!(fragments, expected);
         assert_eq!(ends, 1);
         let report = call(model.as_ref(), request(true)).await;
@@ -1616,7 +1646,7 @@ async fn stream_fix_arguments_guards_and_json_validation() {
         let index = script.add_call("fc_guard", "call_guard");
         // Use valid JSON `{}` for duplicate `output_item.done` so the test isolates
         // the duplicate-done guard instead of failing on truncated JSON.
-        let prefix = if problem == "duplicate" { "{}" } else { "{" };
+        let prefix = if problem == "eof" { "{" } else { "{}" };
         script.arguments(index, prefix);
         let full = if problem == "json" { "{invalid" } else { "{}" };
         script.output[index]["arguments"] = json!(full);
@@ -1650,7 +1680,7 @@ async fn stream_fix_arguments_guards_and_json_validation() {
             "{problem}"
         );
         assert_eq!(
-            partial.incomplete_tool_calls[0].arguments_text, prefix,
+            partial.incomplete_tool_calls[0].arguments_text, full,
             "{problem}"
         );
         assert_eq!(fixture.finish().await.len(), 1);

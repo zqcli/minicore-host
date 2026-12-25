@@ -12,7 +12,7 @@ pub(super) struct RemoteError {
     pub message: String,
     pub fault_kind: Option<FaultKind>,
     pub error_kind: Option<minicore_host_runtime::model::ModelErrorKind>,
-    pub retryable: Option<bool>,
+    pub retryable: bool,
     pub details: Option<UpstreamDetails>,
     pub retry_after_ms: Option<u64>,
     pub delivery_state: Option<String>,
@@ -45,7 +45,7 @@ impl From<RpcError> for RemoteError {
         Self {
             code: error.code,
             message: sanitize_reason(&error.message),
-            retryable: data.get("retryable").and_then(Value::as_bool),
+            retryable: data.get("retryable") == Some(&Value::Bool(true)),
             error_kind: data
                 .get_mut("error_kind")
                 .and_then(|v| serde_json::from_value(v.take()).ok()),

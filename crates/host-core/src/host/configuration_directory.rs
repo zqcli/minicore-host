@@ -144,15 +144,14 @@ impl Host {
         .await?;
         let agents = match &prev {
             Some(rec) => super::persistent::read_agents(root.host(rec.id.clone())).await?,
-            None => Vec::new(),
+            None => super::persistent::StoredOwners::default(),
         };
         let loaded = load_directory(config_dir.as_ref().to_path_buf()).await?;
         validate_grants(&loaded.host, |id| {
-            agents.iter().any(|a| {
-                &a.id == id
-                    && a.record
-                        .as_ref()
-                        .is_ok_and(|r| r.data.mode == StorageMode::Persistent)
+            agents.agents.get(id).is_some_and(|a| {
+                a.record
+                    .as_ref()
+                    .is_ok_and(|r| r.data.mode == StorageMode::Persistent)
             })
         })?;
         super::persistent::validate_sources(&agents, Some(&loaded.agents))?;
