@@ -439,15 +439,18 @@ impl RateAccumulator {
             .values()
             .fold((0u64, 0u64), |(pr, pt), &(r, t)| (pr.max(r), pt.max(t)));
 
-        let mins = self.minute_totals.len() as f64;
+        let mins = std::num::NonZeroUsize::new(self.minute_totals.len()).map(|n| n.get() as f64);
         let rates = UsageRateTotals {
-            active_rpm: (mins > 0.0).then(|| self.total_requests as f64 / mins),
+            active_rpm: mins.map(|mins| self.total_requests as f64 / mins),
             peak_rpm: (self.total_requests > 0).then_some(peak_rpm),
-            active_tpm: (mins > 0.0 && !self.incomplete).then(|| self.total_tok as f64 / mins),
+            active_tpm: mins
+                .filter(|_| !self.incomplete)
+                .map(|mins| self.total_tok as f64 / mins),
             peak_tpm: (self.total_requests > 0 && !self.incomplete).then_some(peak_tpm),
-            avg_ttft_ms: (self.ttft_n > 0).then(|| self.ttft_sum as f64 / self.ttft_n as f64),
-            speed_tok_s: (self.speed_ms > 0)
-                .then(|| self.speed_tok as f64 / (self.speed_ms as f64 / 1_000.0)),
+            avg_ttft_ms: std::num::NonZeroU64::new(self.ttft_n)
+                .map(|n| self.ttft_sum as f64 / n.get() as f64),
+            speed_tok_s: std::num::NonZeroU64::new(self.speed_ms)
+                .map(|ms| self.speed_tok as f64 / (ms.get() as f64 / 1_000.0)),
         };
         (self.total_requests, rates)
     }

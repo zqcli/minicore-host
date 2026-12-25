@@ -383,7 +383,9 @@ impl CacheReadRatio {
     }
 
     pub(crate) fn pct(&self) -> Option<f64> {
-        (!self.incomplete && self.prompt > 0)
-            .then(|| (self.read as f64 / self.prompt as f64) * 100.0)
+        if self.incomplete || self.prompt == 0 {
+            return None;
+        }
+        Some((self.read as f64 / self.prompt as f64) * 100.0)
     }
 }
