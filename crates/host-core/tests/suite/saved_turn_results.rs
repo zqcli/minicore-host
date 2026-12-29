@@ -1,5 +1,6 @@
 //! Actual Host/Runtime, production provider, loopback HTTP/SSE and JSONL.
 //! Scripted HTTP responses are not a live model/TUI test or a Runtime double.
+use crate::support::owners;
 use crate::support::provider as support;
 use minicore_host_core::storage::testing::read_history_bytes;
 use minicore_host_core::{
@@ -295,16 +296,7 @@ impl Rig {
         self.connection = self.host.connect().unwrap();
     }
     async fn load(&self) {
-        self.host
-            .session_load(
-                &self.caller(),
-                SessionControlRequest {
-                    target: self.target.session_id.clone().into(),
-                    binding: BindingExpectation::Current {},
-                    operation_id: OperationId::new().unwrap(),
-                },
-            )
-            .unwrap();
+        owners::load_session(&self.host, &self.caller(), &self.target).unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
             while self
                 .host

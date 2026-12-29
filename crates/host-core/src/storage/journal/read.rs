@@ -66,16 +66,6 @@ pub struct LoadedHistory {
     pub records: Vec<HistoryRecord>,
     pub next_position: u64,
 }
-impl LoadedHistory {
-    /// Original native transcript, never the compressed model projection.
-    pub fn runtime_history(&self) -> Vec<HistoryItem> {
-        self.records
-            .iter()
-            .filter_map(HistoryRecord::runtime_item)
-            .collect()
-    }
-}
-
 impl SessionStore {
     /// Internal full validation for load/resume, not public pagination. Never
     /// returns a prefix after an error and never writes or repairs the file.

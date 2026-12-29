@@ -204,7 +204,7 @@ async fn rebind_fences_admission_and_only_matching_owner_can_release() {
     );
     assert!(!session.lock().inbox.has_any_input());
     session.promote_rebind_barrier(2).unwrap();
-    let (_, eof, _, _) = session.load_cold_history_for_rebind(2).await.unwrap();
+    let (_, eof, _) = session.load_cold_history_for_rebind(2).await.unwrap();
     assert_eq!(eof, 0);
     let plan = session
         .prepare_rebind_record(2, &target, 1, before.config.clone(), eof)
@@ -264,7 +264,7 @@ async fn uncertain_publication_requires_exact_operation_before_recovery() {
     let current = BindingExpectation::Current {};
     let before = session.try_acquire_rebind_barrier(3, current).unwrap();
     session.promote_rebind_barrier(3).unwrap();
-    let (_, eof, _, _) = session.load_cold_history_for_rebind(3).await.unwrap();
+    let (_, eof, _) = session.load_cold_history_for_rebind(3).await.unwrap();
     let plan = session
         .prepare_rebind_record(3, &target, 1, before.config, eof)
         .unwrap();

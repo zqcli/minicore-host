@@ -153,13 +153,6 @@ impl HostStore {
             mode,
         }
     }
-    pub fn discover_sessions(&self) -> Result<BTreeMap<AgentId, Vec<SessionId>>, StorageError> {
-        let mut grouped: BTreeMap<AgentId, Vec<SessionId>> = BTreeMap::new();
-        for (id, agent) in self.discover_all_sessions()? {
-            grouped.entry(agent).or_default().push(id);
-        }
-        Ok(grouped)
-    }
     /// Only discover identities here; individual loads validate the full metadata.
     pub fn discover_all_sessions(&self) -> Result<BTreeMap<SessionId, AgentId>, StorageError> {
         let agents: BTreeSet<_> = self.list_agents()?.into_iter().collect();

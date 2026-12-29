@@ -186,7 +186,6 @@ fn fixture(rounds: usize, persistent: bool) -> Fixture {
                     effective_config: config.clone(),
                     prompt_inheritance: Default::default(),
                     parent: None,
-                    delegation_root: None,
                     created_by_session_id: None,
                     closed: None,
                     binding_revision: 0,

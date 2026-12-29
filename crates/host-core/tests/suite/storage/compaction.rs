@@ -94,7 +94,7 @@ fn repeated_compaction_reload_keeps_raw_bytes_and_both_markers() {
     let mut journal = f.session.open_journal().unwrap();
     append(&mut journal, original.clone());
     let first_prefix = read_history_bytes(f.history_path()).unwrap();
-    let first = projection(6, 3, "first actual summary fixture").into_entry();
+    let first = projection(6, 3, "first actual summary fixture").into_entry_with_tokens(None);
     append(&mut journal, vec![first.clone()]);
     let first_compacted = read_history_bytes(f.history_path()).unwrap();
     assert!(first_compacted.starts_with(&first_prefix));
@@ -108,7 +108,8 @@ fn repeated_compaction_reload_keeps_raw_bytes_and_both_markers() {
     original.extend(next.clone());
     append(&mut journal, next);
     let second_prefix = read_history_bytes(f.history_path()).unwrap();
-    let second = projection(10, 5, "second summary includes the earlier summary").into_entry();
+    let second = projection(10, 5, "second summary includes the earlier summary")
+        .into_entry_with_tokens(None);
     let range = append(&mut journal, vec![second.clone()]);
     assert_eq!(range, SaveRange { start: 10, end: 11 });
     let second_compacted = read_history_bytes(f.history_path()).unwrap();
@@ -161,7 +162,8 @@ fn current_envelopes_and_literal_summary_remain_exact_when_compaction_is_appende
             .iter()
             .all(|record| !matches!(record.entry, HistoryEntry::Compaction { .. }))
     );
-    let marker = projection(10, 5, "replacement with explicit cumulative coverage").into_entry();
+    let marker = projection(10, 5, "replacement with explicit cumulative coverage")
+        .into_entry_with_tokens(None);
     let mut journal = f.session.open_journal().unwrap();
     append(&mut journal, vec![marker.clone()]);
     drop(journal);
@@ -191,7 +193,7 @@ fn old_and_unknown_history_versions_fail_without_changes() {
         let mut record = HistoryRecord::new(
             f.session.id().clone(),
             3,
-            projection(3, 1, "summary").into_entry(),
+            projection(3, 1, "summary").into_entry_with_tokens(None),
         );
         record.schema_version = version;
         let mut bytes = prefix.clone();
@@ -208,7 +210,7 @@ fn marker_fields_are_required_typed_and_strict_without_guessing_coverage() {
     let marker = HistoryRecord::new(
         f.session.id().clone(),
         3,
-        projection(3, 1, "summary").into_entry(),
+        projection(3, 1, "summary").into_entry_with_tokens(None),
     );
     let valid = serde_json::to_value(marker).unwrap();
     let mut invalid = Vec::new();
@@ -257,12 +259,15 @@ fn invalid_source_empty_out_of_range_and_nonadvancing_markers_are_rejected_by_pr
     ] {
         assert!(candidate.validate(&original, 3, 0).is_err());
     }
-    append(&mut journal, vec![projection(3, 1, "first").into_entry()]);
+    append(
+        &mut journal,
+        vec![projection(3, 1, "first").into_entry_with_tokens(None)],
+    );
     for covered in [0, 1] {
         let candidate = projection(4, covered, "nonadvancing");
         assert!(candidate.validate(&original, 4, 1).is_err());
     }
-    let marker = projection(4, 2, "advancing").into_entry();
+    let marker = projection(4, 2, "advancing").into_entry_with_tokens(None);
     append(&mut journal, vec![marker.clone()]);
     drop(journal);
     assert_eq!(f.session.read_history().unwrap().records[4].entry, marker);
@@ -330,7 +335,10 @@ fn historical_missing_and_mixed_results_remain_raw_without_fabricated_outcomes()
     let candidate = projection(7, 3, "historical missing call is unknown");
     candidate.validate(&original, 7, 0).unwrap();
     let mut journal = f.session.open_journal().unwrap();
-    append(&mut journal, vec![candidate.clone().into_entry()]);
+    append(
+        &mut journal,
+        vec![candidate.clone().into_entry_with_tokens(None)],
+    );
     drop(journal);
     let loaded = f.session.read_history().unwrap();
     assert_eq!(loaded.runtime_history(), original);
@@ -339,7 +347,10 @@ fn historical_missing_and_mixed_results_remain_raw_without_fabricated_outcomes()
             .unwrap()
             .starts_with(&bytes)
     );
-    assert_eq!(loaded.records[7].entry, candidate.clone().into_entry());
+    assert_eq!(
+        loaded.records[7].entry,
+        candidate.clone().into_entry_with_tokens(None)
+    );
     let projected = candidate.project(&loaded.runtime_history()).unwrap();
     assert_eq!(&projected[1..], &original[3..]);
     assert_eq!(
@@ -372,7 +383,10 @@ fn a_later_result_cannot_cross_already_committed_coverage() {
     append(&mut journal, entries.clone());
     let candidate = projection(2, 1, "old call with no recorded result");
     candidate.validate(&raw(&entries), 2, 0).unwrap();
-    append(&mut journal, vec![candidate.clone().into_entry()]);
+    append(
+        &mut journal,
+        vec![candidate.clone().into_entry_with_tokens(None)],
+    );
     drop(journal);
     let mut crossing = entries;
     crossing.push(tool_result(turn, loop_id));
@@ -416,7 +430,7 @@ fn coverage_cannot_stop_between_results_in_one_multi_tool_batch() {
     }
     let valid = projection(4, 4, "whole exchange");
     valid.validate(&native, 4, 0).unwrap();
-    let marker = valid.into_entry();
+    let marker = valid.into_entry_with_tokens(None);
     append(&mut journal, vec![marker.clone()]);
     drop(journal);
     let loaded = f.session.read_history().unwrap();

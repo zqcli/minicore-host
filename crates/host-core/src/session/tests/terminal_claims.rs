@@ -28,7 +28,7 @@ async fn terminal_claim_failure_precedes_cancel_during_original_partial_save() {
     until(&fixture, |state| state.runner.completed.len() == 1).await;
     assert_eq!(before.state, TurnState::Finalizing);
     assert_eq!(before.outcome, Some(TurnOutcome::Failed));
-    assert_eq!(cancel.status, controls::CancelStatus::AlreadyEnding);
+    assert_eq!(cancel, controls::CancelStatus::AlreadyEnding);
     let result = fixture
         .session
         .turn_result(&fixture.connection.caller(), &before.id)
@@ -67,7 +67,7 @@ async fn terminal_claim_cancel_precedes_later_history_failure() {
             BindingExpectation::Current {},
         )
         .unwrap();
-    assert_eq!(cancel.status, controls::CancelStatus::Claimed);
+    assert_eq!(cancel, controls::CancelStatus::Claimed);
     release.add_permits(1);
     until_blocked(&fixture).await;
     {
@@ -151,7 +151,7 @@ async fn terminal_claim_cancel_precedes_real_runtime_panic_report() {
             BindingExpectation::Current {},
         )
         .unwrap();
-    assert_eq!(cancel.status, controls::CancelStatus::Claimed);
+    assert_eq!(cancel, controls::CancelStatus::Claimed);
     until(&fixture, |state| state.runner.completed.len() == 1).await;
     let result = fixture
         .session

@@ -7,8 +7,8 @@ use read::decode_history;
 use read::{invalid, read_verified_history, validate_envelope};
 
 use crate::storage::{
-    FilePosition, HistoryEntry, HistoryProblem, HistoryRecord, SaveRange, SessionStore,
-    StorageError, file_handle::FileHandle, filesystem::Directory,
+    FilePosition, HistoryProblem, HistoryRecord, SaveRange, SessionStore, StorageError,
+    file_handle::FileHandle, filesystem::Directory,
 };
 use minicore_host_protocol::SessionId;
 #[cfg(unix)]
@@ -167,10 +167,6 @@ impl SessionJournal {
         let restored = backend.file.seek(SeekFrom::Start(position));
         result.and(restored.map(|_| ()))
     }
-    /// Borrow the full validated baseline loaded on open, not later appends.
-    pub fn loaded_records(&self) -> &[HistoryRecord] {
-        &self.loaded.records
-    }
     /// Move the initial context to its Session owner exactly once.
     pub fn take_loaded_history(&mut self) -> LoadedHistory {
         std::mem::replace(
@@ -209,25 +205,6 @@ impl SessionJournal {
             return Err(StorageError::UncertainWrite);
         }
         Ok(history)
-    }
-
-    pub fn append_entries(
-        &mut self,
-        entries: Vec<HistoryEntry>,
-    ) -> Result<SaveRange, StorageError> {
-        let start = self.positions.accepted;
-        let records = entries
-            .into_iter()
-            .enumerate()
-            .map(|(index, entry)| {
-                let offset = u64::try_from(index).map_err(|_| StorageError::PositionOverflow)?;
-                let position = start
-                    .checked_add(offset)
-                    .ok_or(StorageError::PositionOverflow)?;
-                Ok(HistoryRecord::new(self.session_id.clone(), position, entry))
-            })
-            .collect::<Result<Vec<_>, StorageError>>()?;
-        self.append_batch(records)
     }
 
     /// Atomically append caller-supplied records with tail rollback on write or
@@ -435,6 +412,28 @@ enum TestFailure {
     ReplaceFileAfterSync,
     #[cfg(test)]
     ReplaceDirectoryAfterSync,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl super::testing::JournalTestExt for SessionJournal {
+    fn append_entries(
+        &mut self,
+        entries: Vec<super::HistoryEntry>,
+    ) -> Result<SaveRange, StorageError> {
+        let start = self.positions.accepted;
+        let records = entries
+            .into_iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                let offset = u64::try_from(index).map_err(|_| StorageError::PositionOverflow)?;
+                let position = start
+                    .checked_add(offset)
+                    .ok_or(StorageError::PositionOverflow)?;
+                Ok(HistoryRecord::new(self.session_id.clone(), position, entry))
+            })
+            .collect::<Result<Vec<_>, StorageError>>()?;
+        self.append_batch(records)
+    }
 }
 
 #[cfg(test)]

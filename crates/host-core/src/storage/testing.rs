@@ -9,7 +9,28 @@ mod read;
 pub use read::read_history_bytes;
 use std::{io, path::Path};
 
-use crate::storage::{HistoryRecord, SaveRange, SessionJournal, StorageError};
+use crate::storage::{
+    HistoryEntry, HistoryRecord, LoadedHistory, SaveRange, SessionJournal, StorageError,
+};
+use minicore_host_runtime::history::HistoryItem;
+
+pub trait JournalTestExt {
+    fn append_entries(&mut self, entries: Vec<HistoryEntry>) -> Result<SaveRange, StorageError>;
+}
+
+pub trait LoadedHistoryTestExt {
+    /// Original native transcript, never the compressed model projection.
+    fn runtime_history(&self) -> Vec<HistoryItem>;
+}
+
+impl LoadedHistoryTestExt for LoadedHistory {
+    fn runtime_history(&self) -> Vec<HistoryItem> {
+        self.records
+            .iter()
+            .filter_map(HistoryRecord::runtime_item)
+            .collect()
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub enum AppendFailure {

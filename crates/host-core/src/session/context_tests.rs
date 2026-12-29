@@ -26,6 +26,14 @@ use minicore_host_runtime::{
 use std::{collections::BTreeSet, sync::atomic::AtomicUsize, time::Duration};
 use tokio::sync::Semaphore;
 
+fn compact_request(id: &SessionId) -> CompactRequest {
+    CompactRequest {
+        target: id.into(),
+        binding: BindingExpectation::Current {},
+        operation_id: OperationId::new().unwrap(),
+    }
+}
+
 fn agy() -> AgentSource {
     AgentSource::External("agy".parse().unwrap())
 }
@@ -598,7 +606,6 @@ fn scripted_fixture(
             effective_config: SessionConfig::from_agent(&config, &SessionOverrides::default())
                 .unwrap(),
             parent: None,
-            delegation_root: None,
             created_by_session_id: None,
             closed: None,
             binding_revision: 0,
@@ -814,11 +821,7 @@ async fn compaction_candidate_is_not_a_committed_projection_during_pending_or_fa
         .session
         .compact(
             &fixture.connection.caller(),
-            CompactRequest {
-                binding: BindingExpectation::Current {},
-                target: (&fixture.session.id).into(),
-                operation_id: OperationId::new().unwrap(),
-            },
+            compact_request(&fixture.session.id),
         )
         .unwrap();
     gate(&fixture).await;
@@ -870,11 +873,7 @@ async fn compaction_candidate_is_not_a_committed_projection_during_pending_or_fa
         .session
         .compact(
             &fixture.connection.caller(),
-            CompactRequest {
-                binding: BindingExpectation::Current {},
-                target: (&fixture.session.id).into(),
-                operation_id: OperationId::new().unwrap(),
-            },
+            compact_request(&fixture.session.id),
         )
         .unwrap();
     let committed = until(&fixture, |context| {
@@ -1635,14 +1634,7 @@ async fn process_local_context_and_compaction_reject_replacement_before_next_tur
         assert!(read(&f).await.data.occupancy.is_none());
         let fault = f
             .session
-            .compact(
-                &f.connection.caller(),
-                CompactRequest {
-                    binding: BindingExpectation::Current {},
-                    target: (&f.session.id).into(),
-                    operation_id: OperationId::new().unwrap(),
-                },
-            )
+            .compact(&f.connection.caller(), compact_request(&f.session.id))
             .unwrap_err();
         assert_eq!(fault.kind(), Some(FaultKind::SessionConfigInvalid));
         assert!(f.session.lock().compactor.active.is_none());
@@ -1670,11 +1662,7 @@ fn request_external_compaction(fixture: &Fixture) {
         .session
         .compact(
             &fixture.connection.caller(),
-            CompactRequest {
-                binding: BindingExpectation::Current {},
-                target: (&fixture.session.id).into(),
-                operation_id: OperationId::new().unwrap(),
-            },
+            compact_request(&fixture.session.id),
         )
         .unwrap();
 }
@@ -1783,14 +1771,7 @@ async fn missing_driver_keeps_cold_history_readable_but_rejects_execution() {
         )
         .unwrap_err();
     let compact = session
-        .compact(
-            &caller,
-            CompactRequest {
-                binding: BindingExpectation::Current {},
-                target: target.clone(),
-                operation_id: OperationId::new().unwrap(),
-            },
-        )
+        .compact(&caller, compact_request(&target.session_id))
         .unwrap_err();
     let fork = host
         .session_fork(
@@ -1938,14 +1919,7 @@ async fn external_cleanup_failure_preserves_outcome_and_blocks_reloaded_driver()
         assert!(fault.diagnostic_id().is_some());
         let busy = fixture
             .session
-            .compact(
-                &caller,
-                CompactRequest {
-                    binding: BindingExpectation::Current {},
-                    target: (&fixture.session.id).into(),
-                    operation_id: OperationId::new().unwrap(),
-                },
-            )
+            .compact(&caller, compact_request(&fixture.session.id))
             .unwrap_err();
         assert_eq!(busy.kind(), Some(FaultKind::SessionBusy));
     }
@@ -1964,14 +1938,7 @@ async fn external_compaction_reap_failure_blocks_reloaded_turn_and_second_compac
     fixture.model.fail_compaction.store(1, Ordering::SeqCst);
     fixture.model.compact_release.add_permits(1);
     session
-        .compact(
-            &caller,
-            CompactRequest {
-                binding: BindingExpectation::Current {},
-                target: (&session.id).into(),
-                operation_id: OperationId::new().unwrap(),
-            },
-        )
+        .compact(&caller, compact_request(&session.id))
         .unwrap();
     let ordinary = until(&fixture, |ctx| {
         ctx.data
@@ -2026,14 +1993,7 @@ async fn check_reap_failure(fixture: Fixture, fail_mode: usize) {
         .fail_compaction
         .store(fail_mode, Ordering::SeqCst);
     session
-        .compact(
-            &caller,
-            CompactRequest {
-                binding: BindingExpectation::Current {},
-                target: (&session.id).into(),
-                operation_id: OperationId::new().unwrap(),
-            },
-        )
+        .compact(&caller, compact_request(&session.id))
         .unwrap();
     tokio::time::timeout(
         Duration::from_secs(5),
@@ -2132,14 +2092,7 @@ async fn check_reap_failure(fixture: Fixture, fail_mode: usize) {
     }
     assert_eq!(read(&fixture).await.data.queued_inputs.next_turn, 1);
     let err = session
-        .compact(
-            &caller,
-            CompactRequest {
-                binding: BindingExpectation::Current {},
-                target: (&session.id).into(),
-                operation_id: OperationId::new().unwrap(),
-            },
-        )
+        .compact(&caller, compact_request(&session.id))
         .unwrap_err();
     assert_blocked(&err);
 }
@@ -2199,11 +2152,7 @@ async fn wrong_remote_source_is_rejected_before_dispatch_to_that_remote() {
         .session
         .compact(
             &fixture.connection.caller(),
-            CompactRequest {
-                target: (&fixture.session.id).into(),
-                binding: BindingExpectation::Current {},
-                operation_id: OperationId::new().unwrap(),
-            },
+            compact_request(&fixture.session.id),
         )
         .unwrap_err();
     assert_eq!(fault.kind(), Some(FaultKind::SessionConfigInvalid));
@@ -2296,17 +2245,9 @@ async fn external_compaction_preserves_facts_after_model_update_or_late_cancel()
         let before = read(&fixture).await;
         let history_path = fixture.store.canonical_path().join("history.jsonl");
         let original = read_history_bytes(&history_path).unwrap();
-        let operation_id = OperationId::new().unwrap();
-        session
-            .compact(
-                &caller,
-                CompactRequest {
-                    binding: BindingExpectation::Current {},
-                    target: (&session.id).into(),
-                    operation_id: operation_id.clone(),
-                },
-            )
-            .unwrap();
+        let request = compact_request(&session.id);
+        let operation_id = request.operation_id.clone();
+        session.compact(&caller, request).unwrap();
         tokio::time::timeout(
             Duration::from_secs(5),
             fixture.model.compact_entered.acquire(),

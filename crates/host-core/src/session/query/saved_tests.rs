@@ -1,6 +1,7 @@
 //! Actual Session/Runtime and production journal. Async gates and terminal-only
 //! seed records below are explicit deterministic scheduling/storage fixtures.
 use super::*;
+use crate::storage::testing::JournalTestExt as _;
 use crate::storage::testing::read_history_bytes;
 use tokio::sync::Semaphore;
 

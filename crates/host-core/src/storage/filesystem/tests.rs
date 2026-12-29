@@ -46,60 +46,7 @@ fn child_retry_syncs_parent_after_mkdir_succeeded_but_sync_failed() {
 }
 #[test]
 fn failed_initial_history_sync_keeps_reserved_id_without_publishing_or_recreating() {
-    use crate::storage::*;
-    use minicore_host_protocol::*;
-    let temp = tempfile::tempdir().unwrap();
-    let root = DataRoot::acquire(temp.path().join("host")).unwrap();
-    let host = root.host(HostId::new().unwrap());
-    host.save_host(&HostRecord::new(
-        host.id().clone(),
-        serde_json::json!({}),
-        1,
-    ))
-    .unwrap();
-    let agent = host.agent(AgentId::new().unwrap(), StorageMode::Persistent);
-    agent
-        .save(&AgentRecord::new(
-            agent.id().clone(),
-            host.id().clone(),
-            AgentData {
-                configuration: crate::storage::AgentConfiguration::Inline {
-                    name: "test".into(),
-                    config: AgentConfig::default(),
-                },
-                mode: StorageMode::Persistent,
-                config_revision: 1,
-            },
-        ))
-        .unwrap();
-    let session = host.session(SessionId::new().unwrap(), StorageMode::Persistent);
-    let record = SessionRecord::new(
-        session.id().clone(),
-        agent.id().clone(),
-        SessionData {
-            origin: SessionOrigin::User {},
-            created_by_session_id: None,
-            tree_parent: None,
-            forked_from: None,
-            inherited_history_len: 0,
-            created_at: minicore_host_protocol::Timestamp::now(),
-            last_activity_at: minicore_host_protocol::Timestamp::now(),
-            title: None,
-            first_user_preview: None,
-            last_outcome: None,
-            mode: StorageMode::Persistent,
-            agent_config_revision: 1,
-            config_revision: 1,
-            effective_config: SessionConfig::default(),
-            prompt_inheritance: Default::default(),
-            parent: None,
-            delegation_root: None,
-            binding_revision: 0,
-            external_continuity: ExternalContinuity::None {},
-            closed: None,
-            external_context: None,
-        },
-    );
+    let (_temp, _, session, record) = crate::storage::test_support::persistent_session();
     let history = session.canonical_path().join("history.jsonl");
     fail(&history);
     assert!(session.create(&record).is_err());
@@ -116,64 +63,11 @@ fn failed_initial_history_sync_keeps_reserved_id_without_publishing_or_recreatin
 
 #[test]
 fn partial_explicit_delete_can_continue_while_closed_ownership_record_remains() {
-    use crate::storage::*;
-    use minicore_host_protocol::*;
-    let temp = tempfile::tempdir().unwrap();
-    let root = DataRoot::acquire(temp.path().join("host")).unwrap();
-    let host = root.host(HostId::new().unwrap());
-    host.save_host(&HostRecord::new(
-        host.id().clone(),
-        serde_json::json!({}),
-        1,
-    ))
-    .unwrap();
-    let agent = host.agent(AgentId::new().unwrap(), StorageMode::Persistent);
-    agent
-        .save(&AgentRecord::new(
-            agent.id().clone(),
-            host.id().clone(),
-            AgentData {
-                configuration: crate::storage::AgentConfiguration::Inline {
-                    name: "test".into(),
-                    config: AgentConfig::default(),
-                },
-                mode: StorageMode::Persistent,
-                config_revision: 1,
-            },
-        ))
-        .unwrap();
-    let session = host.session(SessionId::new().unwrap(), StorageMode::Persistent);
-    session
-        .create(&SessionRecord::new(
-            session.id().clone(),
-            agent.id().clone(),
-            SessionData {
-                origin: SessionOrigin::User {},
-                created_by_session_id: None,
-                tree_parent: None,
-                forked_from: None,
-                inherited_history_len: 0,
-                created_at: minicore_host_protocol::Timestamp::now(),
-                last_activity_at: minicore_host_protocol::Timestamp::now(),
-                title: None,
-                first_user_preview: None,
-                last_outcome: None,
-                mode: StorageMode::Persistent,
-                agent_config_revision: 1,
-                config_revision: 1,
-                effective_config: SessionConfig::default(),
-                prompt_inheritance: Default::default(),
-                parent: None,
-                delegation_root: None,
-                binding_revision: 0,
-                external_continuity: ExternalContinuity::None {},
-                closed: Some(SessionClosure {
-                    reason: "explicit".into(),
-                }),
-                external_context: None,
-            },
-        ))
-        .unwrap();
+    let (_temp, _, session, mut record) = crate::storage::test_support::persistent_session();
+    record.data.closed = Some(crate::storage::SessionClosure {
+        reason: "explicit".into(),
+    });
+    session.create(&record).unwrap();
     let path = session.canonical_path();
     fail(&path);
     assert!(session.delete_closed().is_err());

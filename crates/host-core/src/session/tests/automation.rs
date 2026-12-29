@@ -1,4 +1,5 @@
 use super::*;
+use crate::storage::testing::JournalTestExt as _;
 
 const REVISION: BindingExpectation = BindingExpectation::Revision {
     binding_revision: 0,

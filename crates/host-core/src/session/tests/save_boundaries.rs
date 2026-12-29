@@ -1,4 +1,5 @@
 use super::*;
+use crate::storage::testing::LoadedHistoryTestExt as _;
 
 #[tokio::test]
 async fn real_files_confirm_response_tool_and_turn_boundaries_before_continuation() {
@@ -500,8 +501,7 @@ async fn cancellation_during_save_keeps_save_owner_and_complete_response() {
                 BindingExpectation::Current {}
             )
             .unwrap()
-            .0
-            .status,
+            .0,
         controls::CancelStatus::Claimed
     );
     assert!(

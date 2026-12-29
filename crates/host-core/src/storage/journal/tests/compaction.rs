@@ -39,7 +39,7 @@ fn compaction_entry() -> HistoryEntry {
             content: Text::new("actual summary fixture"),
         },
     )
-    .into_entry()
+    .into_entry_with_tokens(None)
 }
 
 #[test]
@@ -105,7 +105,7 @@ fn compaction_file_sync_failure_rolls_back_tail_and_allows_retry_without_duplica
                         content: Text::new("must not replay")
                     }
                 )
-                .into_entry()
+                .into_entry_with_tokens(None)
             )])
             .is_err()
     );

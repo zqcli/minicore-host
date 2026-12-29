@@ -464,7 +464,7 @@ async fn cancellation_after_binding_before_model_keeps_each_input_once_without_m
             BindingExpectation::Current {},
         )
         .unwrap();
-    assert_eq!(cancel.status, controls::CancelStatus::Claimed);
+    assert_eq!(cancel, controls::CancelStatus::Claimed);
     until(&fixture, |state| state.runner.completed.len() == 1).await;
     assert!(model.requests.lock().unwrap().is_empty());
     let result = fixture

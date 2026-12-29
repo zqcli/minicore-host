@@ -10,6 +10,14 @@ use minicore_host_runtime::{
 };
 use std::time::Duration;
 
+fn control_request(session: &SessionController) -> SessionControlRequest {
+    SessionControlRequest {
+        binding: BindingExpectation::Current {},
+        target: session.session_ref().into(),
+        operation_id: OperationId::new().unwrap(),
+    }
+}
+
 #[tokio::test]
 async fn manual_prompt_refresh_preserves_a_concurrent_persistent_update() {
     let fixture = setup(
@@ -395,11 +403,7 @@ async fn seed_history(fixture: &Fixture, automatic: bool, entries: Vec<HistoryEn
         .session
         .control(
             &fixture.connection.caller(),
-            SessionControlRequest {
-                binding: BindingExpectation::Current {},
-                target: fixture.session.session_ref().into(),
-                operation_id: OperationId::new().unwrap(),
-            },
+            control_request(&fixture.session),
             SessionControlAction::Load,
         )
         .unwrap();
@@ -544,11 +548,7 @@ async fn compaction_repeated_durable_coverage_reloads_without_touching_raw_histo
         .session
         .control(
             &fixture.connection.caller(),
-            SessionControlRequest {
-                binding: BindingExpectation::Current {},
-                target: fixture.session.session_ref().into(),
-                operation_id: OperationId::new().unwrap(),
-            },
+            control_request(&fixture.session),
             SessionControlAction::Unload,
         )
         .unwrap();
@@ -556,11 +556,7 @@ async fn compaction_repeated_durable_coverage_reloads_without_touching_raw_histo
         .session
         .control(
             &fixture.connection.caller(),
-            SessionControlRequest {
-                binding: BindingExpectation::Current {},
-                target: fixture.session.session_ref().into(),
-                operation_id: OperationId::new().unwrap(),
-            },
+            control_request(&fixture.session),
             SessionControlAction::Load,
         )
         .unwrap();
@@ -634,11 +630,7 @@ async fn compaction_manual_keeps_both_queues_and_explicit_pause_and_stale_cancel
             .session
             .control(
                 &fixture.connection.caller(),
-                SessionControlRequest {
-                    binding: BindingExpectation::Current {},
-                    target: fixture.session.session_ref().into(),
-                    operation_id: OperationId::new().unwrap()
-                },
+                control_request(&fixture.session),
                 SessionControlAction::Unload
             )
             .unwrap_err()
@@ -966,7 +958,7 @@ async fn compaction_original_failure_survives_cancel_and_independent_save_failur
                     BindingExpectation::Current {},
                 )
                 .unwrap();
-            assert_eq!(cancel.status, controls::CancelStatus::AlreadyEnding);
+            assert_eq!(cancel, controls::CancelStatus::AlreadyEnding);
             TurnOutcome::Failed
         } else {
             TurnOutcome::Failed
@@ -1495,11 +1487,7 @@ async fn compaction_memory_releases_ram_on_unload_and_reloads_projection_without
     session
         .control(
             &connection.caller(),
-            SessionControlRequest {
-                binding: BindingExpectation::Current {},
-                target: session.session_ref().into(),
-                operation_id: OperationId::new().unwrap(),
-            },
+            control_request(&session),
             SessionControlAction::Load,
         )
         .unwrap();
@@ -1546,11 +1534,7 @@ async fn compaction_memory_releases_ram_on_unload_and_reloads_projection_without
     session
         .control(
             &connection.caller(),
-            SessionControlRequest {
-                binding: BindingExpectation::Current {},
-                target: session.session_ref().into(),
-                operation_id: OperationId::new().unwrap(),
-            },
+            control_request(&session),
             SessionControlAction::Unload,
         )
         .unwrap();
@@ -1572,11 +1556,7 @@ async fn compaction_memory_releases_ram_on_unload_and_reloads_projection_without
     session
         .control(
             &connection.caller(),
-            SessionControlRequest {
-                binding: BindingExpectation::Current {},
-                target: session.session_ref().into(),
-                operation_id: OperationId::new().unwrap(),
-            },
+            control_request(&session),
             SessionControlAction::Load,
         )
         .unwrap();
@@ -1771,11 +1751,7 @@ async fn compaction_old_missing_result_remains_unknown_and_no_tool_is_replayed()
         .session
         .control(
             &fixture.connection.caller(),
-            SessionControlRequest {
-                binding: BindingExpectation::Current {},
-                target: fixture.session.session_ref().into(),
-                operation_id: OperationId::new().unwrap(),
-            },
+            control_request(&fixture.session),
             SessionControlAction::Load,
         )
         .unwrap();

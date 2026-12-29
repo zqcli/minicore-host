@@ -1,3 +1,4 @@
+use minicore_host_core::storage::testing::{JournalTestExt, LoadedHistoryTestExt};
 use minicore_host_core::storage::*;
 use minicore_host_protocol::{
     AgentConfig, AgentId, HostId, MessageId, MessageMode, MessageSource, SessionConfig, SessionId,
@@ -105,7 +106,6 @@ impl Fixture {
                     effective_config: SessionConfig::default(),
                     prompt_inheritance: Default::default(),
                     parent: None,
-                    delegation_root: None,
                     created_by_session_id: None,
                     closed: None,
                     binding_revision: 0,
@@ -347,7 +347,6 @@ fn memory_records_create_no_files_and_cannot_open_a_journal() {
                 effective_config: SessionConfig::default(),
                 prompt_inheritance: Default::default(),
                 parent: None,
-                delegation_root: None,
                 created_by_session_id: None,
                 closed: None,
                 binding_revision: 0,
@@ -423,7 +422,7 @@ fn writes_confirm_exact_boundaries_and_reopen_native_content() {
         }
     );
     assert_eq!(reopened.take_loaded_history(), loaded);
-    assert!(reopened.loaded_records().is_empty());
+    assert!(reopened.take_loaded_history().records.is_empty());
 }
 #[test]
 fn duplicate_writer_and_pending_or_duplicate_batches_are_rejected() {
@@ -1141,7 +1140,6 @@ fn create_sibling_session(host: &HostStore, agent: &AgentStore) -> SessionStore 
                 effective_config: SessionConfig::default(),
                 prompt_inheritance: Default::default(),
                 parent: None,
-                delegation_root: None,
                 created_by_session_id: None,
                 closed: None,
                 binding_revision: 0,
@@ -1209,7 +1207,7 @@ fn unsafe_session_owner_discovery_fails_without_following_links_or_modifying_sib
         make_child_entry_unsafe(&path, &outside, kind);
         assert!(
             matches!(
-                f.host.discover_sessions(),
+                f.host.discover_all_sessions(),
                 Err(StorageError::UnsafePath { .. })
             ),
             "{kind:?}"
@@ -1615,7 +1613,7 @@ fn unknown_ownership_and_legacy_layout_fail_discovery_without_rewriting_records(
     let invalid = serde_json::to_vec(&invalid).unwrap();
     fs::write(&path, &invalid).unwrap();
     assert!(matches!(
-        f.host.discover_sessions(),
+        f.host.discover_all_sessions(),
         Err(StorageError::OwnershipMismatch)
     ));
     assert_eq!(fs::read(&path).unwrap(), invalid);

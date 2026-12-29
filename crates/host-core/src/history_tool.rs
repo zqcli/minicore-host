@@ -458,7 +458,7 @@ mod tests {
                     content: Text::new("summary"),
                 },
             )
-            .into_entry(),
+            .into_entry_with_tokens(None),
             input(&TurnId::new().unwrap(), "active", MessageMode::FollowUp),
         ]);
         data.2 -= 1;

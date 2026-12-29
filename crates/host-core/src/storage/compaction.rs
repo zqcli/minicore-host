@@ -25,10 +25,6 @@ impl CompactionProjection {
 
     /// Construct the one append-only record. The journal validates it against
     /// actual prior records; construction alone does not confirm a commit.
-    pub fn into_entry(self) -> HistoryEntry {
-        self.into_entry_with_tokens(None)
-    }
-
     pub fn into_entry_with_tokens(
         self,
         context_tokens: Option<minicore_host_protocol::CompactionContextTokens>,
@@ -144,7 +140,7 @@ impl CompactionProjection {
                 "compaction source does not match its Session-local position",
             ));
         }
-        if self.covered_items == 0 || self.covered_items <= previous_coverage {
+        if self.covered_items <= previous_coverage {
             return Err(bad(
                 "compaction coverage must advance the previous raw prefix",
             ));

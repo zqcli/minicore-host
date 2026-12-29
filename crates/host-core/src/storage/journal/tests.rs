@@ -1,8 +1,7 @@
 use super::*;
-use crate::storage::{AgentData, AgentRecord, DataRoot, HostRecord, SessionData, SessionRecord};
-use minicore_host_protocol::{
-    AgentConfig, AgentId, HostId, SessionConfig, SessionOrigin, SessionRef, StorageMode,
-};
+use crate::storage::testing::{JournalTestExt, LoadedHistoryTestExt};
+use crate::storage::{DataRoot, HistoryEntry};
+use minicore_host_protocol::{AgentId, SessionOrigin, SessionRef, StorageMode};
 use minicore_host_runtime::{Text, history::SummaryHistory};
 use std::io::Read;
 
@@ -12,60 +11,8 @@ fn fixture() -> (tempfile::TempDir, SessionStore) {
 }
 
 fn fixture_with_host() -> (tempfile::TempDir, crate::storage::HostStore, SessionStore) {
-    let temp = tempfile::tempdir().unwrap();
-    let root = DataRoot::acquire(temp.path().join("host")).unwrap();
-    let host = root.host(HostId::new().unwrap());
-    host.save_host(&HostRecord::new(
-        host.id().clone(),
-        serde_json::json!({"test":true}),
-        1,
-    ))
-    .unwrap();
-    let agent = host.agent(AgentId::new().unwrap(), StorageMode::Persistent);
-    agent
-        .save(&AgentRecord::new(
-            agent.id().clone(),
-            host.id().clone(),
-            AgentData {
-                configuration: crate::storage::AgentConfiguration::Inline {
-                    name: "test".into(),
-                    config: AgentConfig::default(),
-                },
-                mode: StorageMode::Persistent,
-                config_revision: 1,
-            },
-        ))
-        .unwrap();
-    let session = host.session(SessionId::new().unwrap(), StorageMode::Persistent);
-    session
-        .create(&SessionRecord::new(
-            session.id().clone(),
-            agent.id().clone(),
-            SessionData {
-                origin: SessionOrigin::User {},
-                created_by_session_id: None,
-                tree_parent: None,
-                forked_from: None,
-                inherited_history_len: 0,
-                created_at: minicore_host_protocol::Timestamp::now(),
-                last_activity_at: minicore_host_protocol::Timestamp::now(),
-                title: None,
-                first_user_preview: None,
-                last_outcome: None,
-                mode: StorageMode::Persistent,
-                agent_config_revision: 1,
-                config_revision: 1,
-                effective_config: SessionConfig::default(),
-                prompt_inheritance: Default::default(),
-                parent: None,
-                delegation_root: None,
-                closed: None,
-                external_continuity: minicore_host_protocol::ExternalContinuity::None {},
-                binding_revision: 0,
-                external_context: None,
-            },
-        ))
-        .unwrap();
+    let (temp, host, session, record) = crate::storage::test_support::persistent_session();
+    session.create(&record).unwrap();
     (temp, host, session)
 }
 
@@ -101,6 +48,35 @@ fn v3_session_is_rejected_while_v3_host_and_agent_still_load() {
     );
     let agent = host.agent(record.agent_id, StorageMode::Persistent);
     assert_eq!(agent.load().unwrap().schema_version, 3);
+}
+
+#[test]
+fn retired_delegation_root_is_rejected_without_rewriting_or_blocking_its_parent() {
+    let (_temp, host, parent) = fixture_with_host();
+    let original = parent.load().unwrap();
+    let child = host.session(SessionId::new().unwrap(), StorageMode::Persistent);
+    let mut record = original.clone();
+    record.id = child.id().clone();
+    record.data.origin = SessionOrigin::Agent {};
+    record.data.parent = Some(SessionRef {
+        agent_id: original.agent_id.clone(),
+        session_id: original.id.clone(),
+    });
+    child.create(&record).unwrap();
+    assert_eq!(child.load().unwrap(), record);
+    let path = child.canonical_path().join("session.json");
+    let mut old: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(old["schema_version"], 4);
+    old["data"]["delegation_root"] = old["data"]["parent"].clone();
+    let bytes = serde_json::to_vec(&old).unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+    assert!(matches!(
+        child.load(),
+        Err(StorageError::InvalidObject { reason }) if reason.contains("delegation_root")
+    ));
+    assert_eq!(parent.load().unwrap(), original);
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
 }
 
 #[test]

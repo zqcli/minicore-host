@@ -1,5 +1,6 @@
 //! Real Session scheduling/storage, with an explicitly mocked model.
 use super::*;
+use crate::storage::testing::JournalTestExt as _;
 use minicore_host_protocol::SessionTreeAnchor::Message as at;
 use minicore_host_runtime::model::ModelMessage;
 

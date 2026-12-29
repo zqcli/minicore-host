@@ -1,4 +1,5 @@
 use super::*;
+use crate::storage::testing::JournalTestExt as _;
 use crate::storage::testing::read_history_bytes;
 
 async fn read(fixture: &Fixture) -> Vec<HistoryItemData> {
