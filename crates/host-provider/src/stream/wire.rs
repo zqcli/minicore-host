@@ -5,20 +5,17 @@ use serde_json::Value;
 #[derive(Deserialize)]
 pub(super) struct Chunk {
     pub request_id: Option<Value>,
-    #[serde(default)]
     pub error: Option<Value>,
     #[serde(default, rename = "id")]
     pub _id: Option<String>,
     #[serde(default, deserialize_with = "crate::null_as_default")]
     pub choices: Vec<Choice>,
-    #[serde(default)]
     pub usage: Option<ProviderUsage>,
 }
 
 #[derive(Deserialize)]
 pub(super) struct ErrorEnvelope {
     pub request_id: Option<Value>,
-    #[serde(default)]
     pub error: Option<Value>,
     // These fields are irrelevant to a rejection, but repeated envelope fields
     // are still malformed. Their nested normal-response types are not decoded.
@@ -35,42 +32,31 @@ pub(super) struct Choice {
     pub index: u32,
     #[serde(default, deserialize_with = "crate::null_as_default")]
     pub delta: Delta,
-    #[serde(default)]
     pub finish_reason: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
 pub(super) struct Delta {
-    #[serde(default)]
     pub role: Option<String>,
-    #[serde(default)]
     pub content: Option<String>,
-    #[serde(default)]
     pub reasoning_content: Option<String>,
-    #[serde(default)]
     pub reasoning: Option<String>,
-    #[serde(default)]
     pub refusal: Option<String>,
-    #[serde(default)]
     pub tool_calls: Option<Vec<ToolDelta>>,
 }
 
 #[derive(Deserialize)]
 pub(super) struct ToolDelta {
     pub index: u32,
-    #[serde(default)]
     pub id: Option<String>,
     #[serde(rename = "type", default)]
     pub kind: Option<String>,
-    #[serde(default)]
     pub function: Option<FunctionDelta>,
 }
 
 #[derive(Default, Deserialize)]
 pub(super) struct FunctionDelta {
-    #[serde(default)]
     pub name: Option<String>,
-    #[serde(default)]
     pub arguments: Option<String>,
 }
 

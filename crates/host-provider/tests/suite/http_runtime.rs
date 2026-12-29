@@ -26,6 +26,7 @@ use std::{
 };
 use support::{Fixture, Reply};
 use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 fn frame(delta: Value, finish: Option<&str>) -> String {
@@ -118,7 +119,7 @@ async fn call_cancelable(
         )
         .await
 }
-async fn join_call(task: tokio::task::JoinHandle<ModelCallReport>) -> ModelCallReport {
+async fn join_call(task: JoinHandle<ModelCallReport>) -> ModelCallReport {
     tokio::time::timeout(Duration::from_secs(5), task)
         .await
         .unwrap()
@@ -1713,8 +1714,11 @@ async fn sse_retry_after_must_fit_the_original_model_or_turn_deadline() {
     }
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn cancellation_interrupts_real_sse_retry_wait_without_another_request() {
+async fn start_sse_retry_wait(
+    model_timeout: Duration,
+    turn_timeout: Option<Duration>,
+    cancellation: CancellationToken,
+) -> (Fixture, JoinHandle<ModelCallReport>, ModelError) {
     let fixture = Fixture::start(vec![
         sse_rejection(
             "Retry-After: 10\r\n",
@@ -1726,21 +1730,29 @@ async fn cancellation_interrupts_real_sse_retry_wait_without_another_request() {
     .await;
     let (model, mut observed) = observe_provider(&fixture.endpoint);
     let options = ExecutionOptions {
-        model_timeout: Duration::from_secs(60),
+        model_timeout,
+        deadline: turn_timeout.map(|timeout| tokio::time::Instant::now() + timeout),
         model_retry_base_delay: Duration::from_millis(1),
         ..ExecutionOptions::default()
     };
-    let cancellation = CancellationToken::new();
     let task = tokio::spawn(call_cancelable(
         model,
         ToolSet::default(),
         options,
-        cancellation.clone(),
+        cancellation,
     ));
     let error = rejection(&mut observed).await;
     assert!(
         matches!(error.retry_hint(), RetryHint::Retryable { retry_after: Some(delay) } if *delay > Duration::from_secs(3))
     );
+    (fixture, task, error)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cancellation_interrupts_real_sse_retry_wait_without_another_request() {
+    let cancellation = CancellationToken::new();
+    let (fixture, task, error) =
+        start_sse_retry_wait(Duration::from_secs(60), None, cancellation.clone()).await;
     // Prove that the real driver remains in the header-directed wait before
     // cancelling it, without a wall-clock sleep or another network attempt.
     tokio::time::pause();
@@ -1756,26 +1768,8 @@ async fn cancellation_interrupts_real_sse_retry_wait_without_another_request() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn model_timeout_during_real_sse_retry_wait_preserves_primary_rejection() {
-    let fixture = Fixture::start(vec![
-        sse_rejection(
-            "Retry-After: 10\r\n",
-            json!({"error":{"type":"rate_limit_error"}}),
-            "",
-        ),
-        Reply::sse(final_text("must not happen")),
-    ])
-    .await;
-    let (model, mut observed) = observe_provider(&fixture.endpoint);
-    let options = ExecutionOptions {
-        model_timeout: Duration::from_secs(20),
-        model_retry_base_delay: Duration::from_millis(1),
-        ..ExecutionOptions::default()
-    };
-    let task = tokio::spawn(call_with_options(model, ToolSet::default(), options));
-    let error = rejection(&mut observed).await;
-    assert!(
-        matches!(error.retry_hint(), RetryHint::Retryable { retry_after: Some(delay) } if *delay > Duration::from_secs(3))
-    );
+    let (fixture, task, error) =
+        start_sse_retry_wait(Duration::from_secs(20), None, CancellationToken::new()).await;
     assert_eq!(fixture.request_count(), 1);
     // Real TCP has already delivered the rejection. Freeze only now so Tokio
     // cannot auto-advance time while that real network I/O is still pending.
@@ -1790,27 +1784,12 @@ async fn model_timeout_during_real_sse_retry_wait_preserves_primary_rejection() 
 
 #[tokio::test(flavor = "current_thread")]
 async fn turn_deadline_during_real_sse_retry_wait_cancels_without_another_request() {
-    let fixture = Fixture::start(vec![
-        sse_rejection(
-            "Retry-After: 10\r\n",
-            json!({"error":{"type":"rate_limit_error"}}),
-            "",
-        ),
-        Reply::sse(final_text("must not happen")),
-    ])
+    let (fixture, task, error) = start_sse_retry_wait(
+        Duration::from_secs(60),
+        Some(Duration::from_secs(20)),
+        CancellationToken::new(),
+    )
     .await;
-    let (model, mut observed) = observe_provider(&fixture.endpoint);
-    let options = ExecutionOptions {
-        model_timeout: Duration::from_secs(60),
-        deadline: Some(tokio::time::Instant::now() + Duration::from_secs(20)),
-        model_retry_base_delay: Duration::from_millis(1),
-        ..ExecutionOptions::default()
-    };
-    let task = tokio::spawn(call_with_options(model, ToolSet::default(), options));
-    let error = rejection(&mut observed).await;
-    assert!(
-        matches!(error.retry_hint(), RetryHint::Retryable { retry_after: Some(delay) } if *delay > Duration::from_secs(3))
-    );
     assert_eq!(fixture.request_count(), 1);
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(30)).await;

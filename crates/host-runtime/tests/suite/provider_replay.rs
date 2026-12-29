@@ -42,28 +42,28 @@ fn envelope_preserves_payload_and_validates_format_and_depth() {
 }
 
 #[test]
-fn assistant_messages_share_a_representation_and_preserve_wire_formats() {
+fn assistant_messages_use_structured_content_with_optional_replay() {
     let parts = vec![AssistantPart::Text("answer".into())];
-    let old = ModelMessage::assistant(parts.clone()).unwrap();
+    let plain = ModelMessage::assistant(parts.clone()).unwrap();
     assert!(matches!(
-        &old,
+        &plain,
         ModelMessage::Assistant {
             provider_replay: None,
             ..
         }
     ));
-    assert!(format!("{old:?}").starts_with("ModelMessage::Assistant {"));
-    let wire = serde_json::to_value(&old).unwrap();
-    assert_eq!(wire, json!({"role": "assistant", "content": parts}));
-    assert_eq!(serde_json::from_value::<ModelMessage>(wire).unwrap(), old);
+    assert!(format!("{plain:?}").starts_with("ModelMessage::Assistant {"));
+    let wire = serde_json::to_value(&plain).unwrap();
     assert_eq!(
-        serde_json::from_value::<ModelMessage>(json!({
-            "role": "assistant", "content": {"parts": parts}
-        }))
-        .unwrap(),
-        old
+        wire,
+        json!({"role": "assistant", "content": {"parts": parts}})
     );
-    for content in [json!([]), json!({"parts": [], "provider_replay": null})] {
+    assert_eq!(serde_json::from_value::<ModelMessage>(wire).unwrap(), plain);
+    for content in [
+        json!(parts),
+        json!([]),
+        json!({"parts": [], "provider_replay": null}),
+    ] {
         assert!(
             serde_json::from_value::<ModelMessage>(json!({
                 "role": "assistant", "content": content
@@ -71,14 +71,14 @@ fn assistant_messages_share_a_representation_and_preserve_wire_formats() {
             .is_err()
         );
     }
-    let old_response = ModelResponse::new(parts.clone(), ModelFinishReason::Stop, None).unwrap();
+    let response = ModelResponse::new(parts.clone(), ModelFinishReason::Stop, None).unwrap();
     assert!(
-        serde_json::to_value(&old_response)
+        serde_json::to_value(&response)
             .unwrap()
             .get("provider_replay")
             .is_none()
     );
-    assert!(old_response.provider_replay().is_none());
+    assert!(response.provider_replay().is_none());
     assert!(ModelMessage::assistant(vec![]).is_err());
     assert!(ModelResponse::new(vec![], ModelFinishReason::Stop, None).is_err());
     for parts in [parts, vec![]] {

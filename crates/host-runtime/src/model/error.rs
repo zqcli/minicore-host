@@ -82,7 +82,6 @@ pub enum RetryHint {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RetryableWire {
-    #[serde(default)]
     retry_after: Option<Duration>,
 }
 
@@ -171,7 +170,6 @@ struct ModelErrorWire {
     delivery: DeliveryState,
     retry_hint: RetryHint,
     diagnostic: DiagnosticSummary,
-    #[serde(default)]
     upstream: Option<Box<ModelUpstreamDetails>>,
 }
 

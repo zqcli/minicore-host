@@ -69,7 +69,6 @@ struct ModelResponseWire {
     parts: Vec<AssistantPart>,
     finish_reason: ModelFinishReason,
     usage: Option<Usage>,
-    #[serde(default)]
     provider_replay: Option<ProviderReplay>,
 }
 

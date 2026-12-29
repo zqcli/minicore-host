@@ -247,7 +247,16 @@ async fn timeout_during_stream_drops_stream_and_reports_unknown() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn start_and_stream_panics_become_unknown_nonretryable_errors() {
-    for behavior in [Behavior::StartPanic, Behavior::FuturePanic] {
+    let dropped = StreamProbe::shared();
+    for behavior in [
+        Behavior::StartPanic,
+        Behavior::FuturePanic,
+        Behavior::ProbedStream {
+            events: Vec::new(),
+            terminal: StreamTerminal::Panic,
+            probe: Arc::clone(&dropped),
+        },
+    ] {
         let model = ScriptModel::new(descriptor(), vec![behavior]);
         let driver = model.driver(&with_retry(RetryPolicySnapshot::new(4, Duration::ZERO)));
         let (progress, _receiver) = progress_channel();
@@ -264,29 +273,5 @@ async fn start_and_stream_panics_become_unknown_nonretryable_errors() {
         assert_eq!(error.retry_hint(), &RetryHint::Never);
         assert_eq!(model.starts(), 1);
     }
-
-    let dropped = StreamProbe::shared();
-    let model = ScriptModel::new(
-        descriptor(),
-        vec![Behavior::ProbedStream {
-            events: Vec::new(),
-            terminal: StreamTerminal::Panic,
-            probe: Arc::clone(&dropped),
-        }],
-    );
-    let driver = model.driver(&with_retry(RetryPolicySnapshot::new(4, Duration::ZERO)));
-    let (progress, _receiver) = progress_channel();
-    let error = driver
-        .run(
-            request(),
-            context(CancellationToken::new(), Duration::from_secs(30)),
-            &progress,
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(error.kind(), ModelErrorKind::Panicked);
-    assert_eq!(error.delivery(), DeliveryState::Unknown);
-    assert_eq!(error.retry_hint(), &RetryHint::Never);
-    assert_eq!(model.starts(), 1);
     assert!(dropped.dropped());
 }

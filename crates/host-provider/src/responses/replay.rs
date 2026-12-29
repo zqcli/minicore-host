@@ -12,9 +12,7 @@ pub(super) const PARTIAL_FORMAT: &str = "minicore-host.openai-responses.partial.
 #[derive(Deserialize, Serialize)]
 pub(super) struct Replay {
     pub model: String,
-    #[serde(default)]
     pub response_id: Option<String>,
-    #[serde(default)]
     pub status: Option<String>,
     #[serde(default)]
     pub items: Vec<ReplayItem>,

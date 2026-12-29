@@ -107,7 +107,7 @@ pub struct PreparedPrompt {
     pub messages: Vec<ModelMessage>,
     /// Optional explicit mapping from each canonical history index
     /// to its exact index in `messages` when append-only runtime blocks (such as
-    /// `<current-team>`) are interleaved after history items. When `None`,
+    /// `<delegations>`) are interleaved after history items. When `None`,
     /// `messages` ends with the 1-to-1 projection of `history`.
     pub history_indices: Option<Vec<usize>>,
 }

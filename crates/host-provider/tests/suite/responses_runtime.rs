@@ -270,6 +270,16 @@ fn final_text(text: &str) -> String {
     script.body()
 }
 
+fn follow_up(message: ModelMessage, text: &str) -> ModelRequest {
+    ModelRequest::new(
+        vec![message, ModelMessage::user(text).unwrap()],
+        vec![],
+        ModelLimits::default(),
+        ReasoningPreference::Auto,
+    )
+    .unwrap()
+}
+
 fn replay_message(response: &ModelResponse) -> ModelMessage {
     ModelMessage::assistant_with_provider_replay(
         response.parts().to_vec(),
@@ -451,16 +461,7 @@ async fn responses_replay_preserves_native_text_and_phase_apart_from_normalized_
     assert!(
         matches!(&response.parts()[0],AssistantPart::Text(text) if text.as_ref() == "a\nb\t 🐈")
     );
-    let next = ModelRequest::new(
-        vec![
-            replay_message(response),
-            ModelMessage::user("next").unwrap(),
-        ],
-        vec![],
-        ModelLimits::default(),
-        ReasoningPreference::Auto,
-    )
-    .unwrap();
+    let next = follow_up(replay_message(response), "next");
     assert!(call(model.as_ref(), next).await.outcome.is_ok());
     let requests = fixture.finish().await;
     let input = &requests[1].body["input"];
@@ -526,16 +527,7 @@ async fn responses_replay_retains_raw_deltas_and_annotations_when_snapshots_omit
             response.provider_replay().unwrap().payload()["items"][0]["item"],
             expected
         );
-        let next = ModelRequest::new(
-            vec![
-                replay_message(response),
-                ModelMessage::user("continue").unwrap(),
-            ],
-            vec![],
-            ModelLimits::default(),
-            ReasoningPreference::Auto,
-        )
-        .unwrap();
+        let next = follow_up(replay_message(response), "continue");
         assert!(call(model.as_ref(), next).await.outcome.is_ok());
         let requests = fixture.finish().await;
         assert_eq!(requests[1].body["input"][0], expected);
@@ -586,16 +578,7 @@ async fn responses_replay_keeps_native_item_order_when_text_deltas_interleave() 
     let report = call(model.as_ref(), request(false)).await;
     let response = answer(&report);
     assert!(matches!(&response.parts()[0], AssistantPart::Text(text) if text.as_ref() == "abAB"));
-    let next = ModelRequest::new(
-        vec![
-            replay_message(response),
-            ModelMessage::user("continue").unwrap(),
-        ],
-        vec![],
-        ModelLimits::default(),
-        ReasoningPreference::Auto,
-    )
-    .unwrap();
+    let next = follow_up(replay_message(response), "continue");
     assert!(call(model.as_ref(), next).await.outcome.is_ok());
     let requests = fixture.finish().await;
     assert_eq!(requests[1].body["input"][0], script.output[0]);
@@ -1233,13 +1216,7 @@ async fn responses_cancelled_start_sends_nothing_and_corrupted_replay_degrades()
             Some(replay),
         )
         .unwrap();
-        let request = ModelRequest::new(
-            vec![message, ModelMessage::user("continue").unwrap()],
-            vec![],
-            ModelLimits::default(),
-            ReasoningPreference::Auto,
-        )
-        .unwrap();
+        let request = follow_up(message, "continue");
         assert!(call(model.as_ref(), request).await.outcome.is_ok());
     }
     let requests = fixture.finish().await;
@@ -1353,16 +1330,7 @@ async fn responses_encrypted_only_reasoning_round_trips_without_fake_text() {
     let report = call(model.as_ref(), request(false)).await;
     let response = answer(&report);
     assert!(response.parts().is_empty());
-    let request = ModelRequest::new(
-        vec![
-            replay_message(response),
-            ModelMessage::user("next").unwrap(),
-        ],
-        vec![],
-        ModelLimits::default(),
-        ReasoningPreference::Auto,
-    )
-    .unwrap();
+    let request = follow_up(replay_message(response), "next");
     assert!(call(model.as_ref(), request.clone()).await.outcome.is_ok());
     let target = provider_for_model(&fixture.endpoint, "different-model");
     assert!(call(target.as_ref(), request).await.outcome.is_ok());
@@ -1414,13 +1382,7 @@ async fn responses_cross_model_replay_keeps_text_without_native_identity() {
     let report = call(source.as_ref(), request(false)).await;
     let message = replay_message(answer(&report));
     let saved = serde_json::to_value(&message).unwrap();
-    let next = ModelRequest::new(
-        vec![message.clone(), ModelMessage::user("continue").unwrap()],
-        vec![],
-        ModelLimits::default(),
-        ReasoningPreference::Auto,
-    )
-    .unwrap();
+    let next = follow_up(message.clone(), "continue");
     assert!(call(target.as_ref(), next).await.outcome.is_ok());
     assert_eq!(serde_json::to_value(&message).unwrap(), saved);
     let requests = fixture.finish().await;
@@ -1750,16 +1712,7 @@ async fn stream_fix_terminal_reasoning_enrichment_replays() {
             response.provider_replay().unwrap().payload()["items"][0]["item"]["encrypted_content"],
             "final-cipher"
         );
-        let next = ModelRequest::new(
-            vec![
-                replay_message(response),
-                ModelMessage::user("next").unwrap(),
-            ],
-            vec![],
-            ModelLimits::default(),
-            ReasoningPreference::Auto,
-        )
-        .unwrap();
+        let next = follow_up(replay_message(response), "next");
         assert!(call(model.as_ref(), next).await.outcome.is_ok());
         let requests = fixture.finish().await;
         assert_eq!(requests.len(), 2);
@@ -2110,13 +2063,7 @@ async fn responses_incomplete_reasoning_degrades_safely_in_complete_replay() {
     let message =
         ModelMessage::assistant_with_provider_replay(response.parts().to_vec(), Some(replay))
             .unwrap();
-    let next = ModelRequest::new(
-        vec![message, ModelMessage::user("next").unwrap()],
-        vec![],
-        ModelLimits::default(),
-        ReasoningPreference::Auto,
-    )
-    .unwrap();
+    let next = follow_up(message, "next");
     assert!(call(model.as_ref(), next).await.outcome.is_ok());
     let requests = fixture.finish().await;
     assert_eq!(requests.len(), 2);
@@ -2265,16 +2212,7 @@ async fn responses_tolerates_unknown_output_items_and_lifecycle_extensions() {
         [AssistantPart::Text(text)] if text.as_ref() == "answer"
     ));
 
-    let next = ModelRequest::new(
-        vec![
-            replay_message(response),
-            ModelMessage::user("next").unwrap(),
-        ],
-        vec![],
-        ModelLimits::default(),
-        ReasoningPreference::Auto,
-    )
-    .unwrap();
+    let next = follow_up(replay_message(response), "next");
     assert!(call(model.as_ref(), next).await.outcome.is_ok());
 
     let only_ignored = call(model.as_ref(), request(false)).await;
@@ -2451,16 +2389,7 @@ async fn responses_azure_backfills_encrypted_content_and_keeps_unknown_reasoning
     let item = &response.provider_replay().unwrap().payload()["items"][0]["item"];
     assert_eq!(item["encrypted_content"], "azure-cipher");
     assert_eq!(item["future_meta"], json!({"tier":2}));
-    let next = ModelRequest::new(
-        vec![
-            replay_message(response),
-            ModelMessage::user("continue").unwrap(),
-        ],
-        vec![],
-        ModelLimits::default(),
-        ReasoningPreference::Auto,
-    )
-    .unwrap();
+    let next = follow_up(replay_message(response), "continue");
     assert!(call(model.as_ref(), next).await.outcome.is_ok());
     let requests = fixture.finish().await;
     assert_eq!(

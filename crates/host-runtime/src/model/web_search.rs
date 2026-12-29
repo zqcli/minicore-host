@@ -135,7 +135,6 @@ pub struct WebSearchCall {
 struct WebSearchCallWire {
     id: String,
     phase: WebSearchPhase,
-    #[serde(default)]
     action: Option<WebSearchAction>,
 }
 

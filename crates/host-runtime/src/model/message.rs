@@ -2,7 +2,7 @@ use super::{ModelValueError, ProviderReplay, WebSearchCall};
 use crate::ids::ToolCallId;
 use crate::tools::{ToolName, ToolOutput, ToolResultOutcome};
 use crate::value::{normalize_model_text, valid_text};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeSet, fmt, sync::Arc};
 
@@ -280,13 +280,15 @@ impl<'de> Deserialize<'de> for ToolCall {
     }
 }
 
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq, Serialize)]
+#[serde(tag = "role", content = "content", rename_all = "snake_case")]
 pub enum ModelMessage {
     System(Arc<str>),
     User(Arc<str>),
     /// Canonical assistant parts plus non-display provider-owned metadata.
     Assistant {
         parts: Vec<AssistantPart>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         provider_replay: Option<ProviderReplay>,
     },
     Tool {
@@ -302,77 +304,15 @@ pub enum ModelMessage {
 enum ModelMessageWire {
     System(Arc<str>),
     User(Arc<str>),
-    Assistant(AssistantMessageWire),
+    Assistant {
+        parts: Vec<AssistantPart>,
+        provider_replay: Option<ProviderReplay>,
+    },
     Tool {
         tool_call_id: ToolCallId,
         output: ToolOutput,
         outcome: ToolResultOutcome,
     },
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum AssistantMessageWire {
-    Legacy(Vec<AssistantPart>),
-    Replay(AssistantReplayWire),
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AssistantReplayWire {
-    parts: Vec<AssistantPart>,
-    #[serde(default)]
-    provider_replay: Option<ProviderReplay>,
-}
-
-impl Serialize for ModelMessage {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        #[derive(Serialize)]
-        #[serde(tag = "role", content = "content", rename_all = "snake_case")]
-        enum Wire<'a> {
-            System(&'a str),
-            User(&'a str),
-            Assistant(Content<'a>),
-            Tool {
-                tool_call_id: &'a ToolCallId,
-                output: &'a ToolOutput,
-                outcome: ToolResultOutcome,
-            },
-        }
-        #[derive(Serialize)]
-        #[serde(untagged)]
-        enum Content<'a> {
-            Legacy(&'a [AssistantPart]),
-            Replay {
-                parts: &'a [AssistantPart],
-                provider_replay: &'a ProviderReplay,
-            },
-        }
-        let wire = match self {
-            Self::System(text) => Wire::System(text),
-            Self::User(text) => Wire::User(text),
-            Self::Assistant {
-                parts,
-                provider_replay,
-            } => Wire::Assistant(match provider_replay {
-                Some(provider_replay) => Content::Replay {
-                    parts,
-                    provider_replay,
-                },
-                None => Content::Legacy(parts),
-            }),
-            Self::Tool {
-                tool_call_id,
-                output,
-                outcome,
-            } => Wire::Tool {
-                tool_call_id,
-                output,
-                outcome: *outcome,
-            },
-        };
-        wire.serialize(serializer)
-    }
 }
 
 impl fmt::Debug for ModelMessage {
@@ -486,15 +426,12 @@ impl<'de> Deserialize<'de> for ModelMessage {
         let value = match ModelMessageWire::deserialize(deserializer)? {
             ModelMessageWire::System(text) => Self::System(text),
             ModelMessageWire::User(text) => Self::User(text),
-            ModelMessageWire::Assistant(content) => match content {
-                AssistantMessageWire::Legacy(parts) => Self::Assistant {
-                    parts,
-                    provider_replay: None,
-                },
-                AssistantMessageWire::Replay(content) => Self::Assistant {
-                    parts: content.parts,
-                    provider_replay: content.provider_replay,
-                },
+            ModelMessageWire::Assistant {
+                parts,
+                provider_replay,
+            } => Self::Assistant {
+                parts,
+                provider_replay,
             },
             ModelMessageWire::Tool {
                 tool_call_id,

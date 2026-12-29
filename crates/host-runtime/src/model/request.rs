@@ -76,7 +76,6 @@ struct ModelRequestWire {
     tools: Vec<ToolSpec>,
     limits: ModelLimits,
     reasoning: ReasoningPreference,
-    #[serde(default)]
     web_search: Option<WebSearchMode>,
 }
 
