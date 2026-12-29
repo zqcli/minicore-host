@@ -509,7 +509,7 @@ impl Reservation {
                 "Select a model compatible with the target Agent source",
             ));
         }
-        let (route, eof, coverage, bytes) = s.load_cold_history_for_rebind(barrier).await?;
+        let (route, eof, bytes) = s.load_cold_history_for_rebind(barrier).await?;
         if source
             .route_generation
             .is_some_and(|expected| expected != route)
@@ -517,17 +517,12 @@ impl Reservation {
                 .history_position
                 .is_some_and(|expected| expected != eof)
             || (!source.cold_history_loaded
-                && (matches!(
-                    coverage,
-                    ExternalHistoryCoverage::Unknown {}
-                        | ExternalHistoryCoverage::CompactHandoff { .. }
-                        | ExternalHistoryCoverage::ExplicitTrimmed { .. }
-                ) || bytes.is_some_and(|b| {
+                && bytes.is_some_and(|b| {
                     matches!(
                         estimate_tokens(b, candidate.context_window),
                         CapacityStatus::EstimatedExceeds { .. }
                     )
-                })))
+                }))
         {
             return Err(stale());
         }

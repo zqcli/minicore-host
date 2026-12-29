@@ -1,4 +1,5 @@
 //! Actual Host -> Agent -> Session -> Runtime ownership; only models are gated fixtures.
+use crate::support::owners;
 use futures_util::{FutureExt, stream};
 use minicore_host_core::*;
 use minicore_host_protocol::*;
@@ -204,28 +205,6 @@ async fn finished(f: &Fixture, target: &SessionRef, turn: &TurnId) {
         .await
         .unwrap();
 }
-fn pause(host: &Host, caller: &CallerContext, target: &SessionRef) {
-    host.session_pause(
-        caller,
-        SessionControlRequest {
-            binding: BindingExpectation::Current {},
-            target: target.session_id.clone().into(),
-            operation_id: OperationId::new().unwrap(),
-        },
-    )
-    .unwrap();
-}
-fn resume(host: &Host, caller: &CallerContext, target: &SessionRef) {
-    host.session_resume(
-        caller,
-        SessionControlRequest {
-            binding: BindingExpectation::Current {},
-            target: target.session_id.clone().into(),
-            operation_id: OperationId::new().unwrap(),
-        },
-    )
-    .unwrap();
-}
 fn cancel_session(host: &Host, caller: &CallerContext, target: &SessionRef, keep_inbox: bool) {
     host.session_cancel(
         caller,
@@ -286,7 +265,7 @@ async fn active_capability_outlives_external_connection_but_not_original_turn() 
     send(&f, &parent);
     let cap = recv(&mut f.bindings).await.capability();
     recv(&mut f.starts).await;
-    pause(&f.host, &f.connection.caller(), &target);
+    owners::pause_session(&f.host, &f.connection.caller(), &target).unwrap();
     f.connection.close();
     cap.check_active().unwrap();
     let message = input(MessageMode::FollowUp);
@@ -325,7 +304,7 @@ async fn wait_ignores_next_turn_and_paused_next_step_without_consuming() {
         )
         .unwrap();
     assert!(waiting.as_mut().now_or_never().is_none());
-    pause(&f.host, &f.connection.caller(), &parent);
+    owners::pause_session(&f.host, &f.connection.caller(), &parent).unwrap();
     let steer = input(MessageMode::Steer);
     f.host
         .send(
@@ -334,7 +313,7 @@ async fn wait_ignores_next_turn_and_paused_next_step_without_consuming() {
         )
         .unwrap();
     assert!(waiting.as_mut().now_or_never().is_none());
-    resume(&f.host, &f.connection.caller(), &parent);
+    owners::resume_session(&f.host, &f.connection.caller(), &parent).unwrap();
     waiting.await.unwrap();
     assert!(
         f.host
@@ -355,7 +334,7 @@ async fn metadata_and_config_use_one_snapshot_revision_and_conflicts_do_not_over
     let cap = recv(&mut f.bindings).await.capability();
     recv(&mut f.starts).await;
     let caller = f.connection.caller();
-    let snapshot = cap.session_snapshot(&parent).unwrap();
+    let snapshot = cap.session_info_by_id(&parent.session_id).unwrap();
     let mut config = snapshot.config.clone();
     config.role.instructions = "new effective role".into();
     f.host
@@ -377,7 +356,7 @@ async fn metadata_and_config_use_one_snapshot_revision_and_conflicts_do_not_over
         )
         .await
         .unwrap();
-    let updated = cap.session_snapshot(&parent).unwrap();
+    let updated = cap.session_info_by_id(&parent.session_id).unwrap();
     assert_eq!(updated.title.as_deref(), Some("new title"));
     assert_eq!(updated.config, config);
     assert_eq!(updated.config_revision, snapshot.config_revision + 1);
@@ -402,7 +381,10 @@ async fn metadata_and_config_use_one_snapshot_revision_and_conflicts_do_not_over
         Some(FaultKind::SessionConfigConflict)
     );
     assert_eq!(
-        cap.session_snapshot(&parent).unwrap().title.as_deref(),
+        cap.session_info_by_id(&parent.session_id)
+            .unwrap()
+            .title
+            .as_deref(),
         Some("new title")
     );
     let target = AgentRef {
@@ -453,7 +435,7 @@ async fn metadata_and_config_use_one_snapshot_revision_and_conflicts_do_not_over
         Some(FaultKind::AgentConfigConflict)
     );
     assert_eq!(
-        cap.session_snapshot(&parent)
+        cap.session_info_by_id(&parent.session_id)
             .unwrap()
             .config
             .role
@@ -500,7 +482,7 @@ async fn persisted_title_and_name_are_confirmed_with_the_same_config_candidate()
     let cap = recv(&mut f.bindings).await.capability();
     recv(&mut f.starts).await;
     let caller = f.connection.caller();
-    let session = cap.session_snapshot(&parent).unwrap();
+    let session = cap.session_info_by_id(&parent.session_id).unwrap();
     let mut config = session.config;
     config.role.instructions = "persisted role".into();
     f.host
@@ -674,31 +656,11 @@ async fn parent_pause_is_independent_of_delegated_children_and_their_explicit_pa
     let root = f.next(&parent).await;
 
     // Explicitly pause child_b before pausing parent.
-    let child_b_paused = f
-        .host
-        .session_pause(
-            &caller,
-            SessionControlRequest {
-                binding: BindingExpectation::Current {},
-                target: child_b.session_id.clone().into(),
-                operation_id: OperationId::new().unwrap(),
-            },
-        )
-        .unwrap();
+    let child_b_paused = owners::pause_session(&f.host, &caller, &child_b).unwrap();
     assert_eq!(child_b_paused.result.pause_reasons, [PauseReason::Explicit]);
 
     // Pausing the caller changes only its own scheduling.
-    let parent_paused = f
-        .host
-        .session_pause(
-            &caller,
-            SessionControlRequest {
-                binding: BindingExpectation::Current {},
-                target: parent.session_id.clone().into(),
-                operation_id: OperationId::new().unwrap(),
-            },
-        )
-        .unwrap();
+    let parent_paused = owners::pause_session(&f.host, &caller, &parent).unwrap();
     assert_eq!(parent_paused.result.pause_reasons, [PauseReason::Explicit]);
 
     let state_a = f
@@ -725,17 +687,7 @@ async fn parent_pause_is_independent_of_delegated_children_and_their_explicit_pa
         Scheduling::Paused
     );
 
-    let parent_resumed = f
-        .host
-        .session_resume(
-            &caller,
-            SessionControlRequest {
-                binding: BindingExpectation::Current {},
-                target: parent.session_id.clone().into(),
-                operation_id: OperationId::new().unwrap(),
-            },
-        )
-        .unwrap();
+    let parent_resumed = owners::resume_session(&f.host, &caller, &parent).unwrap();
     assert_eq!(parent_resumed.result.scheduling, Scheduling::Auto);
 
     let state_a_after = f
@@ -752,7 +704,7 @@ async fn parent_pause_is_independent_of_delegated_children_and_their_explicit_pa
     assert_eq!(state_b_after.data.scheduling, Scheduling::Paused);
     assert_eq!(state_b_after.data.pause_reasons, [PauseReason::Explicit]);
 
-    resume(&f.host, &caller, &child_b);
+    owners::resume_session(&f.host, &caller, &child_b).unwrap();
     child_a_second.complete("child_a second done");
     child_b_call.complete("child_b done");
     root.complete("parent done");

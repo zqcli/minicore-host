@@ -278,7 +278,7 @@ impl SessionController {
     pub(crate) async fn load_cold_history_for_rebind(
         self: &Arc<Self>,
         barrier_id: u64,
-    ) -> Result<(u64, u64, ExternalHistoryCoverage, Option<u64>), Fault> {
+    ) -> Result<(u64, u64, Option<u64>), Fault> {
         let needs_load = {
             let s = self.lock();
             require_barrier(&s, barrier_id)?;
@@ -303,8 +303,8 @@ impl SessionController {
         })?;
         let tree = s.transcript.tree.clone();
         drop(s);
-        let (coverage, bytes) = history_facts(&records, &tree)?;
-        Ok((tree.generation(), records.len() as u64, coverage, bytes))
+        let (_, bytes) = history_facts(&records, &tree)?;
+        Ok((tree.generation(), records.len() as u64, bytes))
     }
 
     pub(crate) fn prepare_rebind_record(

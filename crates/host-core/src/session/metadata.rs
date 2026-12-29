@@ -149,7 +149,6 @@ impl SessionController {
         d.last_outcome = state.runner.last_outcome;
         d.created_by_session_id = state.info.created_by_session_id.clone();
         d.parent = state.info.delegated_by.clone();
-        d.delegation_root = state.info.delegation_root.clone();
         d.external_continuity = state.external.continuity.clone();
         d.external_context =
             if matches!(d.external_continuity, ExternalContinuity::Confirmed { .. }) {

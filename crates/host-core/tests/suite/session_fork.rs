@@ -1,6 +1,7 @@
 //! Independent copies use real owners, storage and Runtime with a scripted model.
 //! These checks do not call a live provider or launch the TUI.
 use crate::support::input_context;
+use crate::support::owners;
 use futures_util::stream;
 use minicore_host_core::storage::SessionRecord;
 use minicore_host_core::*;
@@ -300,6 +301,12 @@ async fn memory_copy_keeps_selected_native_context_but_starts_fresh_execution_an
         .session_info(&caller, &SessionTarget::from(&child))
         .unwrap();
     assert_eq!(info.tree_parent.as_ref(), Some(&source));
+    assert!(
+        serde_json::to_value(&info)
+            .unwrap()
+            .get("delegation_root")
+            .is_none()
+    );
     assert_eq!(
         info.forked_from.unwrap(),
         SessionForkOrigin {
@@ -310,7 +317,7 @@ async fn memory_copy_keeps_selected_native_context_but_starts_fresh_execution_an
         }
     );
     assert_eq!(info.first_user_preview.as_deref(), Some("first path"));
-    assert!(info.delegated_by.is_none() && info.delegation_root.is_none());
+    assert!(info.delegated_by.is_none());
     assert_eq!(
         info.config,
         host.session_info(&caller, &SessionTarget::from(&source))
@@ -373,6 +380,72 @@ async fn memory_copy_keeps_selected_native_context_but_starts_fresh_execution_an
 }
 
 #[tokio::test]
+async fn retired_fork_turn_id_is_isolated_on_restart_without_rewriting_metadata() {
+    let directory = tempfile::tempdir().unwrap();
+    let (resources, _) = resources();
+    let host = open(directory.path(), resources.clone()).await;
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+    let source = create(&host, &caller, StorageMode::Persistent).await;
+    let turn = send(&host, &caller, &source, "persistent source").await;
+    let child = copy(
+        &host,
+        &caller,
+        &source,
+        Some(turn.clone()),
+        SessionForkPlacement::Child,
+    )
+    .await;
+    stop(&host, &caller).await;
+    drop(connection);
+    drop(host);
+
+    let path = directory
+        .path()
+        .join("sessions")
+        .join(child.session_id.as_str())
+        .join("session.json");
+    let mut old: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let origin = old["data"]["forked_from"].as_object_mut().unwrap();
+    let anchor = origin.remove("anchor").unwrap();
+    assert_eq!(anchor, serde_json::json!(turn));
+    origin.insert("turn_id".into(), anchor);
+    let bytes = serde_json::to_vec(&old).unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+
+    let host = open(directory.path(), resources).await;
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+    let agent = AgentRef {
+        host_id: host.info(&caller).unwrap().host_id,
+        agent_id: source.agent_id.clone(),
+    };
+    let failures = host.session_load_failures(&caller, &agent).unwrap();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].session_id, child.session_id);
+    assert_eq!(
+        failures[0].fault.message(),
+        format!(
+            "sessions/{}/session.json: invalid session metadata",
+            child.session_id
+        )
+    );
+    assert!(
+        host.session_info(&caller, &SessionTarget::from(&child))
+            .is_err()
+    );
+    assert!(
+        history(&host, &caller, &source)
+            .await
+            .iter()
+            .any(|row| row.turn_id.as_ref() == Some(&turn))
+    );
+    stop(&host, &caller).await;
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+}
+
+#[tokio::test]
 async fn persistent_copy_survives_restart_and_source_deletion_without_recounting_usage() {
     let directory = tempfile::tempdir().unwrap();
     let (resources, seen) = resources();
@@ -397,7 +470,13 @@ async fn persistent_copy_survives_restart_and_source_deletion_without_recounting
     let record: SessionRecord =
         serde_json::from_slice(&std::fs::read(child_dir.join("session.json")).unwrap()).unwrap();
     assert!(record.data.inherited_history_len > 0);
-    assert!(record.data.parent.is_none() && record.data.delegation_root.is_none());
+    assert!(record.data.parent.is_none());
+    assert!(
+        serde_json::to_value(&record.data)
+            .unwrap()
+            .get("delegation_root")
+            .is_none()
+    );
     let copied = std::fs::read_to_string(child_dir.join("history.jsonl")).unwrap();
     assert!(copied.contains("durable first"));
     assert!(!copied.contains("excluded later"));
@@ -856,15 +935,7 @@ async fn retired_memory_usage_survives_without_an_earlier_query() {
         if let Some(strategy) = finish {
             stop_with_strategy(&host, &caller, strategy).await;
         } else {
-            host.session_close(
-                &caller,
-                SessionCloseRequest {
-                    target: temporary.session_id.clone().into(),
-                    binding: BindingExpectation::Current {},
-                    operation_id: OperationId::new().unwrap(),
-                },
-            )
-            .unwrap();
+            owners::close_session(&host, &caller, &temporary).unwrap();
             until(|| {
                 host.session_info(&caller, &SessionTarget::from(&temporary))
                     .is_err()
@@ -877,7 +948,7 @@ async fn retired_memory_usage_survives_without_an_earlier_query() {
         drop(host);
         let ledger = std::fs::read_to_string(usage_dir.join("index.json")).unwrap();
         let index: serde_json::Value = serde_json::from_str(&ledger).unwrap();
-        assert_eq!(index["schema_version"], 7);
+        assert_eq!(index["schema_version"], 8);
         assert!(!ledger.contains("private first") && !ledger.contains("private second"));
         assert!(!ledger.contains("private runtime-only title"));
         let reopened = open(directory.path(), resources).await;
@@ -898,7 +969,13 @@ async fn retired_memory_usage_survives_without_an_earlier_query() {
         assert_eq!(exact.requests_total, 3);
         assert_eq!(exact.top_sessions.len(), 1);
         let row = &exact.top_sessions[0];
-        assert!(row.title.is_none() && row.preview.is_none() && row.member_name.is_none());
+        assert!(row.title.is_none() && row.preview.is_none());
+        assert!(
+            serde_json::to_value(row)
+                .unwrap()
+                .get("member_name")
+                .is_none()
+        );
         stop(&reopened, &caller).await;
     }
 }
@@ -949,15 +1026,7 @@ async fn retention_write_failure_logs_child() {
             send(&host, &caller, &temporary, text).await;
         }
         assert_eq!(usage(&host, &caller).await, 12000);
-        host.session_close(
-            &caller,
-            SessionCloseRequest {
-                target: temporary.session_id.clone().into(),
-                binding: BindingExpectation::Current {},
-                operation_id: OperationId::new().unwrap(),
-            },
-        )
-        .unwrap();
+        owners::close_session(&host, &caller, &temporary).unwrap();
         until(|| {
             host.session_info(&caller, &SessionTarget::from(&temporary))
                 .is_err()
@@ -1118,7 +1187,7 @@ async fn first_title_update_after_reopen_advances_the_persisted_usage_clock() {
         || serde_json::from_slice::<serde_json::Value>(&std::fs::read(&index).unwrap()).unwrap();
     let mut saved = read();
     let key = target.session_id.to_string();
-    assert_eq!(saved["schema_version"], 7);
+    assert_eq!(saved["schema_version"], 8);
     saved["sessions"][&key]["metadata_revision"] = 90_000.into();
     std::fs::write(&index, serde_json::to_vec(&saved).unwrap()).unwrap();
 

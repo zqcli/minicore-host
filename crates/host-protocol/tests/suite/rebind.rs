@@ -29,8 +29,8 @@ fn live_addresses_ignore_frozen_agent_identity_without_accepting_it_on_the_wire(
         root_session: Some(frozen.session_id.clone()),
         ..Default::default()
     };
-    assert!(query.includes_session(&frozen.session_id, None, None, false));
-    assert!(query.includes_session(&SessionId::new().unwrap(), None, Some(&frozen), true));
+    assert!(query.includes_session(&frozen.session_id, None, false));
+    assert!(query.includes_session(&SessionId::new().unwrap(), Some(&frozen), true));
 }
 
 #[test]
@@ -117,7 +117,7 @@ fn continuity_requires_confirmed_position_and_coverage() {
             "external_continuity":{
                 "kind":"confirmed", "reference":{"external_agent":"demo","session_id":"remote"},
                 "binding_revision":7,"route_generation":3,"confirmed_position_exclusive":12,
-                "coverage":{"kind":"explicit_trimmed","omitted_turns":1,"truncated_tool_outputs":2}
+                "coverage":{"kind":"compact_handoff","omitted_turns":1,"truncated_items":2}
             }
         }
     });
@@ -152,6 +152,17 @@ fn compact_handoff_coverage_round_trips() {
         serde_json::from_value::<ExternalHistoryCoverage>(wire).unwrap(),
         coverage
     );
+    let retired = json!({"kind":"explicit_trimmed","omitted_turns":2,"truncated_tool_outputs":3});
+    assert!(serde_json::from_value::<ExternalHistoryCoverage>(retired).is_err());
+}
+
+#[test]
+fn fork_origin_accepts_anchor_and_rejects_the_turn_id_alias() {
+    let session = json!({"agent_id":ID,"session_id":ID});
+    let current = json!({"session":session,"anchor":ID});
+    let retired = json!({"session":session,"turn_id":ID});
+    assert!(serde_json::from_value::<SessionForkOrigin>(current).is_ok());
+    assert!(serde_json::from_value::<SessionForkOrigin>(retired).is_err());
 }
 
 #[test]

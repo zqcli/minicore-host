@@ -343,8 +343,6 @@ impl SessionController {
             ephemeral: state.info.mode == StorageMode::Memory,
             created_by_session_id: state.info.created_by_session_id.clone(),
             delegated_by: state.info.delegated_by.clone(),
-            delegation_root: state.info.delegation_root.clone(),
-            member_name: None,
             last_activity_ms: state.info.last_activity_at.unix_milliseconds(),
         })
     }

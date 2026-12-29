@@ -279,7 +279,6 @@ impl SessionController {
                 config_revision: 0,
                 config,
                 delegated_by: None,
-                delegation_root: None,
                 created_by_session_id: None,
             },
             agent_enabled,

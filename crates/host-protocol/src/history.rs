@@ -22,11 +22,6 @@ pub enum ExternalHistoryCoverage {
         omitted_turns: u64,
         truncated_items: u64,
     },
-    /// Coverage recorded by older persisted checkpoints.
-    ExplicitTrimmed {
-        omitted_turns: u64,
-        truncated_tool_outputs: u64,
-    },
     Unknown {},
 }
 

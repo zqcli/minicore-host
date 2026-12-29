@@ -95,7 +95,6 @@ impl SessionController {
                 end_reason: state.lifecycle.end_reason.clone(),
                 created_by_session_id: state.info.created_by_session_id.clone(),
                 delegated_by: state.info.delegated_by.clone(),
-                delegation_root: state.info.delegation_root.clone(),
             }))
         })
     }

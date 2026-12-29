@@ -1,4 +1,4 @@
-//! Single-ledger event-push usage tracker backed by `data_root/usage/index.json` (v7).
+//! Single-ledger event-push usage tracker backed by `data_root/usage/index.json` (v8).
 //!
 //! Security boundary: attribution identifies the model's actual credential
 //! source (if known), never its credential value.
@@ -26,7 +26,7 @@ use super::bucket::{
 use super::calendar::bucket_hour_ms;
 use super::query;
 
-pub(crate) const INDEX_SCHEMA_VERSION: u32 = 7;
+pub(crate) const INDEX_SCHEMA_VERSION: u32 = 8;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct SessionUsageLabels {
@@ -41,8 +41,6 @@ pub(crate) struct SessionUsageLabels {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by_session_id: Option<SessionId>,
     pub delegated_by: Option<SessionRef>,
-    pub delegation_root: Option<SessionRef>,
-    pub member_name: Option<String>,
     pub last_activity_ms: i64,
 }
 
@@ -69,8 +67,6 @@ pub(crate) struct SessionUsageEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by_session_id: Option<SessionId>,
     pub delegated_by: Option<SessionRef>,
-    pub delegation_root: Option<SessionRef>,
-    pub member_name: Option<String>,
     pub last_activity_ms: i64,
     pub ingested_records: u64,
     pub messages: UsageMessageTotals,
@@ -100,8 +96,6 @@ impl SessionUsageEntry {
             deleted: false,
             created_by_session_id: l.created_by_session_id.clone(),
             delegated_by: l.delegated_by.clone(),
-            delegation_root: l.delegation_root.clone(),
-            member_name: l.member_name.clone(),
             last_activity_ms: l.last_activity_ms,
             ingested_records: 0,
             messages: UsageMessageTotals::default(),
@@ -136,12 +130,7 @@ impl SessionUsageEntry {
         sync!(binding_revision, metadata_revision, agent_id);
         sync!(title, preview);
         sync!(is_delegated, ephemeral);
-        sync!(
-            created_by_session_id,
-            delegated_by,
-            delegation_root,
-            member_name
-        );
+        sync!(created_by_session_id, delegated_by);
         if l.last_activity_ms > self.last_activity_ms {
             self.last_activity_ms = l.last_activity_ms;
             c = true;
@@ -153,7 +142,6 @@ impl SessionUsageEntry {
     pub(crate) fn clear_labels(&mut self) {
         self.title = None;
         self.preview = None;
-        self.member_name = None;
     }
 
     pub(crate) fn record_model_call(

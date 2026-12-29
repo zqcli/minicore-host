@@ -96,11 +96,7 @@ pub(super) fn aggregate_usage_checked(
         if creation_root.is_some() {
             let creator = live.map_or(&s.created_by_session_id, |l| &l.created_by_session_id);
             let parent = live.map_or(&s.delegated_by, |l| &l.delegated_by);
-            let root = live.map_or(&s.delegation_root, |l| &l.delegation_root);
-            for id in creator
-                .iter()
-                .chain(parent.iter().chain(root).map(|r| &r.session_id))
-            {
+            for id in creator.iter().chain(parent.iter().map(|r| &r.session_id)) {
                 children.entry(id).or_default().push(&s.session_id);
             }
         }
@@ -110,7 +106,7 @@ pub(super) fn aggregate_usage_checked(
         }
     }
 
-    // Follow mixed legacy and creation edges at most once, even for cyclic data.
+    // Follow delegation and creation edges at most once, even for cyclic data.
     let mut descendants = HashSet::new();
     let mut pending: Vec<_> = creation_root.into_iter().collect();
     while let Some(id) = pending.pop() {
@@ -138,16 +134,11 @@ pub(super) fn aggregate_usage_checked(
     for &(s, live) in sessions {
         let is_delegated = live.map_or(s.is_delegated, |l| l.is_delegated);
         let delegated_by = live.map_or(&s.delegated_by, |l| &l.delegated_by);
-        let delegation_root = live.map_or(&s.delegation_root, |l| &l.delegation_root);
         if s.deleted && (request.session.is_some() || request.root_session.is_some()) {
             continue;
         }
-        if !request.includes_session(
-            &s.session_id,
-            delegated_by.as_ref(),
-            delegation_root.as_ref(),
-            is_delegated,
-        ) && !descendants.contains(&s.session_id)
+        if !request.includes_session(&s.session_id, delegated_by.as_ref(), is_delegated)
+            && !descendants.contains(&s.session_id)
         {
             continue;
         }
@@ -307,8 +298,6 @@ pub(super) fn aggregate_usage_checked(
                         .max(live.map_or(i64::MIN, |l| l.last_activity_ms)),
                     ephemeral: live.map_or(s.ephemeral, |l| l.ephemeral),
                     delegated_by: delegated_by.clone(),
-                    delegation_root: delegation_root.clone(),
-                    member_name: live.map_or(&s.member_name, |l| &l.member_name).clone(),
                 });
             }
         }

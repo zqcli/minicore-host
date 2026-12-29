@@ -93,7 +93,7 @@ async fn fixture() -> (
 fn stored_title(root: &std::path::Path, labels: &SessionUsageLabels) -> String {
     let index: serde_json::Value =
         serde_json::from_slice(&std::fs::read(root.join("usage/index.json")).unwrap()).unwrap();
-    assert_eq!(index["schema_version"], 7);
+    assert_eq!(index["schema_version"], 8);
     index["sessions"][UsageLedger::session_key(&labels.session_id)]["title"]
         .as_str()
         .unwrap()

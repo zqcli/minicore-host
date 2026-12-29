@@ -229,7 +229,7 @@ fn create_requests_validate_mode_config_and_target_semantics() {
     )
     .unwrap();
     assert_eq!(
-        request.resolved_mode(StorageMode::Memory).unwrap(),
+        StorageMode::Memory.session_mode(request.mode).unwrap(),
         StorageMode::Memory
     );
     let mut initial = input();

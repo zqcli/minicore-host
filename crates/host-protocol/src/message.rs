@@ -360,9 +360,3 @@ pub struct SessionCreate {
     )]
     pub initial_message: Option<MessageInput>,
 }
-impl SessionCreate {
-    /// The actual direct Agent supplies its mode, never the requester.
-    pub fn resolved_mode(&self, owner_mode: StorageMode) -> Result<StorageMode, ValidationError> {
-        owner_mode.session_mode(self.mode)
-    }
-}

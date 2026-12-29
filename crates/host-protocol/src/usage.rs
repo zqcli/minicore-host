@@ -41,9 +41,7 @@ impl UsageRangeKind {
 pub struct UsageQueryRequest {
     #[serde(default)]
     pub range: UsageRangeKind,
-    #[serde(default)]
     pub model: Option<String>,
-    #[serde(default)]
     pub key_profile: Option<String>,
     #[serde(default = "default_true")]
     pub include_delegated: bool,
@@ -51,15 +49,11 @@ pub struct UsageQueryRequest {
     #[serde(default)]
     pub tz_offset_minutes: i32,
     /// Optional `YYYY-MM-DD` date drilldown filter applied to `top_sessions`.
-    #[serde(default)]
     pub date: Option<String>,
-    #[serde(default)]
     pub top_sessions_limit: Option<usize>,
     /// Optional root session filter; matches the root session plus any delegated descendants.
-    #[serde(default)]
     pub root_session: Option<SessionId>,
     /// Optional exact single-session filter (matches live, persistent, or reclaimed ephemeral).
-    #[serde(default)]
     pub session: Option<SessionId>,
 }
 
@@ -68,20 +62,15 @@ impl UsageQueryRequest {
         &self,
         session_id: &SessionId,
         delegated_by: Option<&SessionRef>,
-        delegation_root: Option<&SessionRef>,
         is_delegated: bool,
     ) -> bool {
         if let Some(target) = &self.session {
             return session_id == target;
         }
         if let Some(root) = &self.root_session {
-            let is_root = session_id == root;
-            return is_root
+            return session_id == root
                 || (self.include_delegated
-                    && ([delegation_root, delegated_by]
-                        .into_iter()
-                        .flatten()
-                        .any(|identity| &identity.session_id == root)));
+                    && delegated_by.is_some_and(|parent| &parent.session_id == root));
         }
         self.include_delegated || !is_delegated
     }
@@ -263,10 +252,6 @@ pub struct SessionUsageRow {
     pub ephemeral: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegated_by: Option<SessionRef>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub delegation_root: Option<SessionRef>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub member_name: Option<String>,
 }
 
 /// Full structured snapshot returned by `usage.query`.

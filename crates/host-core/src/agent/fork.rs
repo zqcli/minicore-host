@@ -150,7 +150,6 @@ impl AgentOwner {
                 effective_config: config,
                 prompt_inheritance,
                 parent: None,
-                delegation_root: None,
                 created_by_session_id,
                 binding_revision: 0,
                 external_continuity: ExternalContinuity::None {},

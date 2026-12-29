@@ -40,8 +40,6 @@ fn labels(agent_id: AgentId, session_id: SessionId, ephemeral: bool) -> SessionU
         ephemeral,
         created_by_session_id: None,
         delegated_by: None,
-        delegation_root: None,
-        member_name: None,
         last_activity_ms: 1_795_860_000_000,
     }
 }
@@ -427,7 +425,7 @@ fn push_ingestion_is_idempotent_across_overlapping_and_replayed_slices() {
 }
 
 #[test]
-fn ephemeral_retirement_strips_labels_or_drops_empty_and_persists_in_v7() {
+fn ephemeral_retirement_strips_labels_or_drops_empty_and_persists_in_v8() {
     let dir = tempfile::tempdir().unwrap();
     let mut tracker = UsageTracker::default();
     assert!(!tracker.load_if_needed(Some(dir.path())).unwrap());
@@ -459,8 +457,6 @@ fn ephemeral_retirement_strips_labels_or_drops_empty_and_persists_in_v7() {
     let mut active_lbl = labels(agent_id.clone(), active_eph.clone(), true);
     active_lbl.is_delegated = true;
     active_lbl.delegated_by = Some(main_ref.clone());
-    active_lbl.delegation_root = Some(main_ref.clone());
-    active_lbl.member_name = Some("edge_audit".into());
     active_lbl.title = Some("Subagent Title".into());
 
     let model: ModelRef = "cus-resp/gpt-6-luna".parse().unwrap();
@@ -502,7 +498,8 @@ fn ephemeral_retirement_strips_labels_or_drops_empty_and_persists_in_v7() {
 
     let index_json = fs::read_to_string(dir.path().join("usage/index.json")).unwrap();
     assert!(index_json.contains(&format!("\"schema_version\":{INDEX_SCHEMA_VERSION}")));
-    assert!(!index_json.contains("edge_audit"));
+    assert!(!index_json.contains("\"delegation_root\""));
+    assert!(!index_json.contains("\"member_name\""));
     assert!(!index_json.contains("Subagent Title"));
     assert!(!index_json.contains("agent_name"));
 
@@ -520,10 +517,9 @@ fn ephemeral_retirement_strips_labels_or_drops_empty_and_persists_in_v7() {
     assert_eq!(tree.sessions_total, 1);
     assert_eq!(tree.delegated_sessions, 1);
     assert_eq!(tree.tokens.total, Some(2_600));
-    assert_eq!(tree.top_sessions[0].member_name, None);
     assert_eq!(tree.top_sessions[0].title, None);
     assert!(tree.top_sessions[0].ephemeral);
-    assert_eq!(tree.top_sessions[0].delegation_root, Some(main_ref));
+    assert_eq!(tree.top_sessions[0].delegated_by, Some(main_ref));
 }
 
 #[test]
@@ -622,6 +618,17 @@ fn recovery_faults_follow_the_same_descendants_as_usage_even_without_ledger_rows
         ledger.query_checked(request, now, &live, faults)
     };
     let fault = query(&request, &faults).unwrap_err();
+    assert_eq!(fault.message(), failure.message());
+    // The live leaf can also be linked by its first delegation, through a retired creator.
+    let mut mixed = live.clone();
+    mixed[1].created_by_session_id = None;
+    mixed[1].delegated_by = Some(SessionRef {
+        agent_id: middle.agent_id,
+        session_id: middle.session_id,
+    });
+    let fault = ledger
+        .query_checked(&request, now, &mixed, &faults)
+        .unwrap_err();
     assert_eq!(fault.message(), failure.message());
     request.include_delegated = false;
     assert!(query(&request, &faults).is_ok());
@@ -734,9 +741,11 @@ fn load_if_needed_rejects_legacy_schema_and_flush_failure_preserves_dirty() {
     fs::create_dir_all(dir.path().join("usage")).unwrap();
     let path = dir.path().join("usage/index.json");
     let mut tracker = UsageTracker::default();
-    for version in [4, 6, 8] {
+    for version in [4, 6, 7, 9] {
         let bytes = serde_json::to_vec(&serde_json::json!({
-            "schema_version": version, "sessions": {}, "model_rollups": [], "tool_rollups": []
+            "schema_version": version,
+            "sessions": {"legacy": {"delegation_root": null, "member_name": null}},
+            "model_rollups": [], "tool_rollups": []
         }))
         .unwrap();
         fs::write(&path, &bytes).unwrap();
@@ -1167,7 +1176,7 @@ fn stale_labels_preserve_rebinding_without_losing_facts_or_relabeling_queries() 
 }
 
 #[test]
-fn v7_index_validates_references_and_preserves_rollups_and_cursors() {
+fn v8_index_validates_references_and_preserves_rollups_and_cursors() {
     let dir = tempfile::tempdir().unwrap();
     fs::create_dir_all(dir.path().join("usage")).unwrap();
     let mut entry = entry_from(false);
@@ -1177,7 +1186,7 @@ fn v7_index_validates_references_and_preserves_rollups_and_cursors() {
     let key = entry.session_id.to_string();
     let hour = bucket_hour_ms(entry.last_activity_ms);
     let payload = serde_json::json!({
-        "schema_version": 7,
+        "schema_version": INDEX_SCHEMA_VERSION,
         "sessions": { &key: entry },
         "model_rollups": [[
             &key,

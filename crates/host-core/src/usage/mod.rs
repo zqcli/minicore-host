@@ -1,5 +1,5 @@
 //! Native Host single-ledger event-push usage tracking and cross-session
-//! aggregation (`data_root/usage/index.json`, schema v7).
+//! aggregation (`data_root/usage/index.json`, schema v8).
 //!
 //! Security boundary: attribution identifies the model's actual credential
 //! source (if known), never its credential value.

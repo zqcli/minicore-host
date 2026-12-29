@@ -21,7 +21,6 @@ pub enum SessionForkPlacement {
 #[serde(deny_unknown_fields)]
 pub struct SessionForkOrigin {
     pub session: SessionRef,
-    #[serde(alias = "turn_id")]
     pub anchor: Option<SessionTreeAnchor>,
 }
 

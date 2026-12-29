@@ -301,9 +301,6 @@ pub struct SessionData {
     pub prompt_inheritance: PromptInheritance,
     /// First accepted delegation parent, never a resumable delegation.
     pub parent: Option<SessionRef>,
-    /// Historical root Session of the first accepted delegation scope.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub delegation_root: Option<SessionRef>,
     pub binding_revision: BindingRevision,
     pub external_continuity: ExternalContinuity,
     #[serde(default, skip_serializing_if = "Option::is_none")]
