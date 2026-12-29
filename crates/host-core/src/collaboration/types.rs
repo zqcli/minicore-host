@@ -193,10 +193,6 @@ impl CollaborationHostHandle {
         self.access.upgrade().ok_or_else(unavailable)?.host_owned()
     }
 
-    pub fn has_host(&self) -> bool {
-        self.host().is_ok()
-    }
-
     pub(crate) fn deliver_handoff(
         &self,
         snapshot: &DelegationSnapshot,

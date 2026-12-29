@@ -8,12 +8,6 @@ pub(crate) enum CancelStatus {
     AlreadyEnding,
     NotActive,
 }
-pub(crate) struct CancelResult {
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) status: CancelStatus,
-    #[allow(dead_code)]
-    pub(crate) cleared: Vec<MessageId>,
-}
 pub(crate) enum SessionCancelReceiptKind {
     Session(SessionCancelReceipt),
     Turn(TurnCancelReceipt),
@@ -173,7 +167,7 @@ impl SessionController {
         keep_inbox: bool,
         operation: Option<OperationId>,
         binding: BindingExpectation,
-    ) -> Result<(CancelResult, Option<SessionCancelReceiptKind>), Fault> {
+    ) -> Result<(CancelStatus, Option<SessionCancelReceiptKind>), Fault> {
         let policy = caller.automation_policy();
         if policy.is_some()
             && (target.is_none()
@@ -277,18 +271,9 @@ impl SessionController {
                     })
                 }
             });
-            Ok((
-                CancelResult {
-                    status,
-                    cleared: cleared.message_ids,
-                },
-                receipt,
-                handle,
-                record,
-                cleared.dropped,
-            ))
+            Ok((status, receipt, handle, record, cleared.dropped))
         };
-        let (result, receipt, handle, record, dropped) = if policy.is_some() {
+        let (status, receipt, handle, record, dropped) = if policy.is_some() {
             self.access
                 .accept_execution_allowed(caller, AutomationMethod::TurnCancel, accept)?
         } else {
@@ -299,7 +284,7 @@ impl SessionController {
             handle.cancel();
         }
         self.settle_dropped_owned(dropped);
-        Ok((result, receipt))
+        Ok((status, receipt))
     }
 
     pub(crate) fn on_agent_enabled_changed(

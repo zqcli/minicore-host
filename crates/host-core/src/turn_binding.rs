@@ -312,9 +312,6 @@ impl TurnCapability {
     pub fn session_summary(&self, t: &SessionRef) -> Result<Option<crate::SessionSummary>, Fault> {
         self.host()?.session_summary(&self.caller()?, t)
     }
-    pub fn session_snapshot(&self, target: &SessionRef) -> Result<SessionInfo, Fault> {
-        self.host()?.session_info(&self.caller()?, &target.into())
-    }
     pub fn session_state(&self, target: &SessionRef) -> Result<SessionSnapshot, Fault> {
         self.host()?.session_state(&self.caller()?, &target.into())
     }

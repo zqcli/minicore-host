@@ -105,7 +105,7 @@ pub(crate) struct RouteMetadata {
     pub(crate) route_len: usize,
     pub(crate) input_delivery: BTreeMap<TurnId, InputDeliveryStatus>,
     pub(crate) compacted_before_route_pos: usize,
-    pub(crate) latest_compaction_route_pos: Option<usize>,
+    latest_compaction: Option<(usize, u64)>,
 }
 
 pub(crate) fn route_metadata(
@@ -154,7 +154,7 @@ fn scan_route(
                     .validate_metadata(record.position, covered, raw_count)
                     .map_err(|_| PromptError::InvalidHistory)?;
                 covered = *covered_items;
-                marker = Some(pos);
+                marker = Some((pos, covered));
             }
             HistoryEntry::Input {
                 turn_id,
@@ -218,7 +218,7 @@ fn scan_route(
         route_len: prefix.len(),
         input_delivery: delivery,
         compacted_before_route_pos: boundary,
-        latest_compaction_route_pos: marker,
+        latest_compaction: marker,
     })
 }
 
@@ -252,11 +252,8 @@ pub(crate) fn select_history<'a>(
     let mut provenance = InputProvenance::default();
     #[cfg(test)]
     let mut canonical = 0;
-    let mut coverage = if let Some(route_position) = metadata.latest_compaction_route_pos {
+    let mut coverage = if let Some((route_position, compacted_items)) = metadata.latest_compaction {
         let record = &entries[prefix[route_position]];
-        let HistoryEntry::Compaction { covered_items, .. } = &record.entry else {
-            unreachable!()
-        };
         items.push(SelectedItem {
             record,
             route_position,
@@ -267,9 +264,7 @@ pub(crate) fn select_history<'a>(
         {
             canonical += 1;
         }
-        ExternalHistoryCoverage::CompactedEffectiveRoute {
-            compacted_items: *covered_items,
-        }
+        ExternalHistoryCoverage::CompactedEffectiveRoute { compacted_items }
     } else {
         ExternalHistoryCoverage::FullActiveRoute {}
     };

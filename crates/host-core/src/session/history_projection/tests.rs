@@ -388,7 +388,7 @@ fn compaction_counts_only_native_items_and_keeps_pre_marker_suffix_on_active_bra
                 content: Text::new("summary"),
             },
         )
-        .into_entry(),
+        .into_entry_with_tokens(None),
         HistoryEntry::ExternalCompaction {
             compaction: ExternalCompaction {
                 compaction_id: "external".into(),
@@ -861,7 +861,7 @@ fn long_model_text_and_summary_keep_both_ends_and_honor_dynamic_frame_limit() {
                 content: Text::new(format!("FIRST{}LAST", "<".repeat(6000))),
             },
         )
-        .into_entry(),
+        .into_entry_with_tokens(None),
     ];
     for _ in 0..4 {
         entries.push(assistant(
@@ -932,15 +932,15 @@ fn route_metadata_matches_selection_for_steers_partial_and_compaction() {
                 content: Text::new("summary"),
             },
         )
-        .into_entry(),
+        .into_entry_with_tokens(None),
     ]);
     let tree = HistoryTree::from_records(&rows).unwrap();
     let meta = route_metadata(&rows, &tree, rows.len()).unwrap();
     let selected = select(&rows);
     assert_eq!(meta.route_len, selected.route_len);
     assert_eq!(
-        meta.latest_compaction_route_pos,
-        Some(selected.items[0].route_position)
+        meta.latest_compaction,
+        Some((selected.items[0].route_position, 2))
     );
     assert_eq!(meta.compacted_before_route_pos, 4);
     assert_eq!(
@@ -955,7 +955,7 @@ fn route_metadata_matches_selection_for_steers_partial_and_compaction() {
     );
     let prior = route_metadata(&rows, &tree, 5).unwrap();
     assert_eq!(prior.route_len, 5);
-    assert_eq!(prior.latest_compaction_route_pos, None);
+    assert_eq!(prior.latest_compaction, None);
     assert!(!prior.input_delivery.contains_key(&second));
 }
 

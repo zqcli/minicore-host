@@ -61,8 +61,6 @@ pub struct SessionInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegated_by: Option<SessionRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub delegation_root: Option<SessionRef>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by_session_id: Option<SessionId>,
 }
 
@@ -72,27 +70,6 @@ pub struct InputSummary {
     pub mode: MessageMode,
     pub queue: InputQueue,
     pub order: u64,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub enum MessageBinding {
-    Queued,
-    Bound { turn_id: TurnId },
-    Removed,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct MessageRecord {
-    pub received_at: Timestamp,
-    pub history_position: Option<u64>,
-    pub input: MessageInput,
-    pub source: MessageSource,
-    pub queue: InputQueue,
-    pub order: u64,
-    pub binding: MessageBinding,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub delegations: Vec<DelegationAssociation>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -171,22 +148,6 @@ pub struct TurnInfo {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TurnResult {
     pub info: TurnInfo,
-}
-
-/// Controller cancellation outcome. Only `Claimed` authorizes the optional
-/// queue clear. Repeated or stale cancellation is a factual no-op.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CancelStatus {
-    Claimed,
-    AlreadyEnding,
-    NotActive,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct CancelResult {
-    pub status: CancelStatus,
-    pub cleared: Vec<MessageId>,
 }
 
 /// Name-only convenience for embedding construction. Persistent storage always

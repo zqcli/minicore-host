@@ -140,23 +140,6 @@ impl CollaborationRegistry {
         })
     }
 
-    pub fn register_alias(
-        &self,
-        caller: &SessionId,
-        alias: String,
-        target: SessionId,
-    ) -> Result<(), Fault> {
-        let mut state = self.lock();
-        state.check_eviction(Some(caller), Some(&target))?;
-        state.check_alias(caller, &alias, Some(&target))?;
-        state
-            .aliases
-            .entry(caller.clone())
-            .or_default()
-            .insert(alias, target);
-        Ok(())
-    }
-
     pub fn reserve(
         self: &Arc<Self>,
         params: ReserveParams,
@@ -240,10 +223,6 @@ impl CollaborationRegistry {
             registry: Some(Arc::downgrade(self)),
             context,
         })
-    }
-
-    pub fn reject_reservation(&self, reservation: DelegationReservation) {
-        drop(reservation);
     }
 
     pub(super) fn release_reservation(&self, context: &Arc<DelegationContext>) {
@@ -394,10 +373,9 @@ mod tests {
         assert!(reg.has_outgoing_active_for_tree(&a.session_id));
         assert!(reg.baseline_snapshots().is_empty());
         assert!(reg.resolve_alias(&a.session_id, "worker").is_none());
-        assert!(
-            reg.register_alias(&a.session_id, "worker".into(), c.session_id.clone())
-                .is_err()
-        );
+        let mut conflict = params(&a, &c);
+        conflict.alias = p.alias.clone();
+        assert!(reg.reserve(conflict.clone()).is_err());
         let mut other = params(&c, &b);
         other.max_active = 1;
         assert_eq!(
@@ -407,18 +385,18 @@ mod tests {
         drop(r);
         assert_eq!(reg.inflight_work(), 0);
         assert!(!reg.has_active_for_rebind(&b.session_id));
-        reg.reject_reservation(reg.reserve(other).unwrap());
+        drop(reg.reserve(other).unwrap());
         let q = reg.confirm_queued(reg.reserve(p).unwrap(), b.clone(), Timestamp::now());
-        reg.register_alias(&a.session_id, "worker".into(), b.session_id.clone())
-            .unwrap();
+        let mut same = params(&a, &b);
+        same.alias = conflict.alias.clone();
+        drop(reg.reserve(same).unwrap());
         assert_eq!(
-            reg.register_alias(&a.session_id, "worker".into(), c.session_id.clone())
-                .unwrap_err()
-                .kind(),
+            reg.reserve(conflict).unwrap_err().kind(),
             Some(FaultKind::SessionInputInvalid)
         );
-        reg.register_alias(&c.session_id, "worker".into(), a.session_id.clone())
-            .unwrap();
+        reg.reserve_create_alias(&c.session_id, "worker".into())
+            .unwrap()
+            .confirm(a.session_id.clone());
         reg.settle_dropped(vec![dropped(q.task_message_id, &b)]);
         assert_eq!(
             reg.resolve_alias(&a.session_id, "worker"),

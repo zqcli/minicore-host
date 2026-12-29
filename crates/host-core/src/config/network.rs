@@ -354,9 +354,7 @@ impl NetworkProfile {
 #[serde(deny_unknown_fields)]
 pub struct RemoteSettings {
     /// Listener startup value. Reload does not start, replace, or stop listeners.
-    #[serde(default)]
     pub listen: Option<SocketAddr>,
-    #[serde(default)]
     pub access_key_env: Option<String>,
 }
 
